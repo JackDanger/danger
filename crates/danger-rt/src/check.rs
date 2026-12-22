@@ -804,7 +804,7 @@ impl<M: Model> Explorer<M> {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
             println!("  Every fair process keeps moving in the cycle, so fairness does not rule it out: the program itself never reaches the goal.");
             let entry = component[0];
-            let mut steps = prefix_to(entry);
+            let mut steps = prefix_to(entry)?;
             let loop_from = steps.len();
             for (to, pid) in fair_cycle(&live.edges, entry, &members) {
                 steps.push((pid as usize, to));
