@@ -4,7 +4,7 @@ mod host;
 mod locations;
 mod remote;
 pub(super) use remote::RemoteBuild;
-pub(crate) use host::{BuildHost, Capture};
+pub(crate) use host::{BuildHost, Capture, LocalToolchain};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -173,14 +173,92 @@ impl Build<'_> {
         let started = Instant::now();
         match self.backend {
             Backend::Rustc => self.rustc(edition, rust_options)?,
+            Backend::Rattle | Backend::RattleO3 if !self.verdict => {
+                if !self.try_compile_local_rattle(edition)? {
+                    write_executable(
+                        self.output,
+                        &self.remote_build(edition, false)?.download(false)?,
+                    )?;
+                }
+            }
             _ => write_executable(self.output, &self.remote_build(edition, false)?.download(false)?)?,
         }
         if verbose {
-            eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
+            let secs = started.elapsed().as_secs_f64();
+            if secs < 1.0 {
+                eprintln!("danger: {} back end {:.1} ms", self.describe(), secs * 1000.0);
+            } else {
+                eprintln!("danger: {} back end {:.2} s", self.describe(), secs);
+            }
         } else if self.backend != Backend::Rustc {
             eprintln!("danger: {}", self.describe());
         }
         Ok(())
+    }
+
+    fn try_compile_local_rattle(&self, edition: &str) -> Result<bool, String> {
+        let host = BuildHost::choose()?;
+        let Some(tc) = host.local_toolchain() else {
+            return Ok(false);
+        };
+        for variant in self.variants {
+            validate_feature_name("variant", variant)?;
+        }
+        let canonical = self
+            .source
+            .canonicalize()
+            .unwrap_or_else(|_| self.source.to_path_buf());
+        let (stdlib_key, stdlib_specs) =
+            crate::daemon::ensure_stdlib_built(&tc, self.target, self.release)?;
+        let mut extra_options = Vec::new();
+        if canonical.extension().and_then(|e| e.to_str()) == Some("rs") {
+            extra_options.push("--edition".to_string());
+            extra_options.push(format!("{}/{edition}", self.crate_name));
+        }
+        for variant in self.variants {
+            extra_options.push("--feature".to_string());
+            extra_options.push(format!("{}/{variant}", self.crate_name));
+        }
+        if self.release {
+            extra_options.push("--no-debug-assertions".to_string());
+            extra_options.push(self.crate_name.to_string());
+        }
+        let user_specs = vec![format!(
+            "{}={},core,std",
+            self.crate_name,
+            canonical.display()
+        )];
+        let mut key_mat = format!(
+            "standalone-v1\n{}\n{}\n{}\n{}\n{edition}\n{}\n",
+            canonical.display(),
+            self.crate_name,
+            self.target.name(),
+            self.release,
+            self.output.display(),
+        );
+        for v in self.variants {
+            key_mat.push_str(v);
+            key_mat.push('\n');
+        }
+        let daemon_key = crate::cli::toolchain::sha256_bytes(key_mat.as_bytes())[..24].to_string();
+        let spec = crate::daemon::DirectRattleSpec {
+            rattle: tc.rattle.clone(),
+            backend: self.backend,
+            target: self.target,
+            crate_name: self.crate_name.to_string(),
+            output: self.output.to_path_buf(),
+            stdlib_specs,
+            user_specs,
+            extra_options,
+            work_dir: None,
+        };
+        if self.backend == Backend::Rattle && crate::daemon::enabled() {
+            let label = format!("file:{} ({})", self.crate_name, canonical.display());
+            crate::daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, None)?;
+        } else {
+            crate::daemon::run_direct_once(&spec, None)?;
+        }
+        Ok(true)
     }
 
     fn describe(&self) -> String {

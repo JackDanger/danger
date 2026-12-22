@@ -163,6 +163,18 @@ fn workspace(manifest: &Path) -> Result<Json, String> {
 /// The workspace default when neither target environment override was selected by
 /// `project_cache`. Keep Cargo's own config files, even for workspace members.
 pub(crate) fn target_directory(manifest: &Path) -> Result<PathBuf, String> {
+    let canonical = manifest.canonicalize().unwrap_or_else(|_| manifest.to_path_buf());
+    let cache = target_dir_cache_slot(&canonical);
+    if let Some((ref cache_path, ref fp)) = cache {
+        if let Ok(text) = std::fs::read_to_string(cache_path) {
+            let mut lines = text.lines();
+            if lines.next() == Some(fp.as_str()) {
+                if let Some(dir) = lines.next().filter(|d| !d.is_empty()) {
+                    return Ok(PathBuf::from(dir));
+                }
+            }
+        }
+    }
     let text = run(
         Command::new("cargo")
             .env_remove("CARGO_TARGET_DIR")
@@ -176,7 +188,56 @@ pub(crate) fn target_directory(manifest: &Path) -> Result<PathBuf, String> {
         .str()
         .filter(|dir| !dir.is_empty())
         .ok_or_else(|| format!("cargo metadata reported no target_directory for {}", manifest.display()))?;
+    if let Some((cache_path, fp)) = cache {
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, format!("{fp}\n{dir}\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, &cache_path);
+        }
+    }
     Ok(PathBuf::from(dir))
+}
+
+fn target_dir_cache_slot(canonical_manifest: &Path) -> Option<(PathBuf, String)> {
+    let home = crate::home::Home::find().ok()?;
+    let key = crate::cli::toolchain::sha256_bytes(canonical_manifest.as_os_str().as_encoded_bytes());
+    let cache_path = home.work.join("target-dir-cache").join(format!("{}.txt", &key[..24]));
+    let mut fp = format!("td-v1\n{}\n", canonical_manifest.display());
+    if let Ok(val) = std::env::var("CARGO_BUILD_TARGET_DIR") {
+        fp.push_str(&format!("env={val}\n"));
+    }
+    if let Some(dir) = canonical_manifest.parent() {
+        for anc in dir.ancestors() {
+            for rel in ["Cargo.toml", ".cargo/config.toml", ".cargo/config"] {
+                let p = anc.join(rel);
+                let st = crate::daemon::FileStamp::of(&p)
+                    .map(crate::daemon::FileStamp::encode)
+                    .unwrap_or_else(|| "-".into());
+                fp.push_str(&format!("{}={st}\n", p.display()));
+            }
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+    if let Some(ch) = cargo_home {
+        for rel in ["config.toml", "config"] {
+            let p = ch.join(rel);
+            let st = crate::daemon::FileStamp::of(&p)
+                .map(crate::daemon::FileStamp::encode)
+                .unwrap_or_else(|| "-".into());
+            fp.push_str(&format!("{}={st}\n", p.display()));
+        }
+    }
+    let digest = crate::cli::toolchain::sha256_bytes(fp.as_bytes());
+    Some((cache_path, digest))
 }
 
 pub(super) fn member_manifest(manifest: &Path, name: &str) -> Result<PathBuf, String> {
