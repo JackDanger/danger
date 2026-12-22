@@ -61,9 +61,8 @@ fn checks_durability_and_recovery_coverage() {
             store header_data = 1;
             store primary_bit = true;
         }
-        recovery {
-            let _ = primary_bit;
-        }
+        invariant consistent: !primary_bit || header_data == 1;
+        recovery {}
     "#;
     let prog = parse_dg(src);
     let report = analyze_program("hdr", Path::new("hdr.dg"), &prog, MemoryModel::Rc11, false);
@@ -266,4 +265,25 @@ fn malformed_or_assumed_translation_contracts_are_never_discharged() {
         assert_eq!(remaining.contracts.len(), 1);
         assert_eq!(findings[0].severity, Severity::Error);
     }
+}
+
+#[test]
+fn durability_checks_real_predicates_before_flush_and_beyond_eight_writes() {
+    let template = format!("
+        #[durable] shared payload: u64 = 0;
+        #[durable] shared published: u64 = 0;
+        proc writer {{ {}
+            store published = 1;
+            persist_barrier();
+        }}
+        invariant ok: published == 0 || payload == 1;",
+        "store payload = 1;".repeat(8));
+    let check = |src: &str| super::durability::analyze("dur", &parse_dg(src))[0].severity;
+    assert_eq!(check(&template), Severity::Error);
+    assert_eq!(check(&template.replace("store published", "persist_barrier(); store published")), Severity::Pass);
+    assert_eq!(check(&format!("{template} recovery {{ store payload = 1; }}")), Severity::Pass);
+    assert_eq!(check(&format!("{template} recovery {{ repair(); }}")), Severity::Info);
+    assert_eq!(check(&template.replace("store published = 1", "store published = make_flag()")), Severity::Info);
+    assert_eq!(check(&template.replace("persist_barrier()", "do_not_persist()")), Severity::Info);
+    assert_eq!(check(template.split("invariant").next().unwrap()), Severity::Info);
 }
