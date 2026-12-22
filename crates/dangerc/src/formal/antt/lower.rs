@@ -54,6 +54,7 @@ impl Generated {
             };
             let mut updates = BTreeSet::new();
             let mut const_sets = BTreeSet::new();
+            let mut wide_cas = BTreeSet::new();
             let goal = match inv.expr.as_slice() {
                 [token] if token.is("true") || token.is("false") => {
                     if token.is("true") {
@@ -80,15 +81,21 @@ impl Generated {
                     if p.word.bits == 8 {
                         updates.extend(p.word.writes.iter().copied().map(byte_update));
                     } else {
-                        let mut has_non_set = false;
+                        let mut has_non_closed = false;
                         for write in &p.word.writes {
-                            if let Update::Set(value) = *write {
-                                const_sets.insert(value);
-                            } else {
-                                has_non_set = true;
+                            match *write {
+                                Update::Set(value) => {
+                                    const_sets.insert(value);
+                                }
+                                Update::Cas(old, new) => {
+                                    wide_cas.insert((old, new));
+                                }
+                                Update::Fetch(_, _) => {
+                                    has_non_closed = true;
+                                }
                             }
                         }
-                        if has_non_set {
+                        if has_non_closed {
                             findings.push(Finding::info(
                                 module,
                                 "antt",
@@ -112,6 +119,16 @@ impl Generated {
             for (j, value) in const_sets.iter().enumerate() {
                 let lemma = format!("closure_{i}_set_{j}");
                 emit(format!("pub {lemma} : pred_{i} {value} ≡ true"));
+                emit(format!("{lemma} = refl"));
+                out.lemmas.push(lemma);
+                out.steps += 1;
+            }
+            // A failed CAS preserves x; a successful CAS only transitions from
+            // `old` to `new`, so checking `not (pred old) || pred new` is exact
+            // for every integer width.
+            for (j, (old, new)) in wide_cas.iter().enumerate() {
+                let lemma = format!("closure_{i}_cas_{j}");
+                emit(format!("pub {lemma} : (not (pred_{i} {old}) || pred_{i} {new}) ≡ true"));
                 emit(format!("{lemma} = refl"));
                 out.lemmas.push(lemma);
                 out.steps += 1;
