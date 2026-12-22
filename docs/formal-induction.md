@@ -35,11 +35,12 @@ does not invoke Z3.
 
 ## What a pass establishes
 
-For a predicate P over one word, the checker asks Z3 whether either of
-these bit-vector formulas has a witness.
+The compiler defines the complete predicate P once and passes it to
+`danger_rt::engines::smt_induction::prove_inductive` in the fixed-width
+bit-vector logic `QF_BV`. The runtime asks Z3 two separate questions.
 
-1. **Initial violation** — `¬P(initial)`.
-2. **Failure of closure** — `P(x) ∧ T(x, y) ∧ ¬P(y)`.
+1. Does any initial value violate P? It checks `x = initial ∧ ¬P(x)`.
+2. Can a step break P? It checks `P(x) ∧ T(x, y) ∧ ¬P(y)`.
 
 The transition relation T permits the word to stay unchanged or to take
 the result of any written update to that word. Stores and swaps replace
@@ -56,15 +57,19 @@ therefore start at an unreachable value or use an operation that is no
 longer enabled. The diagnostic reports failure of induction. A reachable
 counterexample needs a separate execution trace.
 
-A proof needs two `unsat` answers, the final completion marker, a successful
-Z3 exit and no diagnostics. Missing Z3, timeout, `unknown`, malformed or
-incomplete output, and unsupported models all leave the obligation unproved.
+A bounded run can pass while induction fails. Starting a `u8` at 1, one
+addition of 1 leaves it positive. Yet the transition from 255 to 0
+violates `x >= 1`, so that predicate fails the second check.
+
+Each query needs its own `unsat` answer, completion marker, successful Z3
+exit and empty diagnostic stream. Missing Z3, timeout, `unknown`, malformed
+or incomplete output, and unsupported models leave the obligation unproved.
 
 [FormalInduction.antt](../proofs/src/FormalInduction.antt), declaration
-`every_prefix_satisfies`, proves the rule for arbitrary concrete states,
-actions and projections onto a word. Assuming every concrete step is
-covered by T and neither query has a witness, the predicate holds after
-every finite run. The Rust translation and Z3's answers are trusted inputs
+`from_runtime_queries`, proves the rule for arbitrary concrete states,
+actions and projections onto a word. Assuming the initial condition admits
+the start, every concrete step is covered by T, and neither query has a
+witness, the predicate holds after every finite run. The Rust translation and Z3's answers are trusted inputs
 to that theorem. Run `proofs/check.sh` for the theorem and
 `cargo test -p dangerc formal::` with Z3 available for the translation
 and live solver checks.
