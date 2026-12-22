@@ -42,7 +42,7 @@ func TestCLIStateLimit(t *testing.T) {
 	const src = "package main\nfunc main() { go func() {}() }"
 	// After spawn either goroutine may return first. Both paths end at
 	// the same state, so a limit of five can finish on a revisit.
-	for _, n := range []string{"0", "-1"} {
+	for _, n := range []string{"0", "-1", "invalid", "18446744073709551616"} {
 		r := checkJSON(t, src, "--max-states", n)
 		if r.ExitCode != 2 || r.Outcome != "error" || r.Error == nil || r.Verdict != nil {
 			t.Fatalf("invalid limit %s: %+v", n, r)
@@ -73,8 +73,32 @@ func main() {
 }
 `
 	r := checkJSON(t, src)
-	if r.ExitCode != 0 || r.Outcome != "pass" || r.States <= 200_000 {
+	if r.ExitCode != 0 || r.Outcome != "pass" || r.States != 205_004 {
 		t.Fatalf("unlimited exploration: %+v", r)
 	}
 	t.Logf("%d distinct states", r.States)
+}
+
+func TestTraceAfterReleasingExpandedStates(t *testing.T) {
+	f := &FuncModel{Name: "main"}
+	for i := 1; i <= 32; i++ {
+		f.Insts = append(f.Insts, Inst{Kind: OpNop, Loc: Loc{File: "main.go", Line: i}})
+	}
+	f.Insts = append(f.Insts, Inst{Kind: OpPanic, Loc: Loc{File: "main.go", Line: 33}})
+	prog := &ProgramModel{Funcs: map[string]*FuncModel{"main": f}}
+	if r := exploreEntry(prog, "main", 0); r.Outcome != "incomplete" || r.States != 0 {
+		t.Fatalf("zero slots: %+v", r)
+	}
+	if r := exploreEntry(prog, "main", 32); r.Outcome != "incomplete" || r.States != 32 {
+		t.Fatalf("cutoff before failure: %+v", r)
+	}
+	r := exploreEntry(prog, "main", 33)
+	if r.Outcome != "fail" || r.Finding == nil || r.Finding.Kind != ViolationPanic || len(r.Finding.Trace) != 33 {
+		t.Fatalf("failure at exact limit: %+v", r)
+	}
+	for i, step := range r.Finding.Trace {
+		if step.Step != i+1 || step.Line != i+1 || step.File != "main.go" {
+			t.Fatalf("trace step %d: %+v", i+1, step)
+		}
+	}
 }

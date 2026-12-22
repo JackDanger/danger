@@ -21,8 +21,7 @@ func run(args []string) int {
 	verbose := fs.Bool("verbose", false, "verbose output")
 
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 2
+		return emitError(*jsonOut, ".", err.Error())
 	}
 	target := "."
 	if fs.NArg() > 0 {
