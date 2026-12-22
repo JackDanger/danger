@@ -12,7 +12,7 @@ ghost { from RattleLemmas.Quantifiers use All };
 ghost { from RattleLemmas.Results use IfOk };
 
 use crate::attributes::{default_variant, paths};
-use crate::collect::Declared;
+use crate::collect::{Declared, Kind};
 use crate::definitions::Home;
 use crate::error::{Outcome, at};
 use crate::headers::WrittenType;
@@ -30,7 +30,7 @@ use expansion::projections_in;
 use parallel::Cut;
 use syntax::ItemKind as Written;
 use types::proved::Inference;
-use types::{Head, Item, ItemKind, LangItem, Origin};
+use types::{Head, Impl, Item, ItemKind, LangItem, Origin, Visibility};
 
 /// The impls that each type's `#[derive]` asks for.
 pub(crate) fn derives<'s>(
@@ -67,7 +67,7 @@ pub(crate) fn derived_methods<'s>(
 {
     let (mut batch, mut edited) = (Batch::new(definitions), Edited::new());
     for index in cut.start()..cut.end() {
-        if let Some(item) = push_derived(definitions, &locations[index], &mut batch) {
+        if let Some(item) = push_derived(definitions, locations, &locations[index], &mut batch) {
             edited.push(definitions.items(), item);
         }
     }
@@ -77,6 +77,7 @@ pub(crate) fn derived_methods<'s>(
 /// Gives the impl with its new members, if it has any.
 fn push_derived<'s>(
     definitions: &Definitions,
+    locations: &[Place<'s>],
     location: &Place<'s>,
     batch: &mut Batch<'s>,
 ) -> Option<Item>
@@ -93,6 +94,12 @@ fn push_derived<'s>(
     let ItemKind::Impl(it) = item.kind() else {
         return None;
     };
+    if it.implements().is_none()
+        && !item.is_impl_for_dyn()
+        && let Some(trait_id) = it.unsized_trait()
+    {
+        return push_unsized_defaults(definitions, locations, location, item, it, trait_id, batch);
+    }
     let (module, owner) = (location.module, Some(location.id));
     let wanted = Unwritten::compiled_for(definitions, module, item, it)?;
 
@@ -106,6 +113,91 @@ fn push_derived<'s>(
     let mut draft = item.draft();
     draft.set_members(with_ids(it.members(), &methods));
     batch.push_all(methods, Home { module, owner }, location.origin);
+    Some(item.edited(draft))
+}
+
+/// Copies a local trait's default methods onto an unsized impl (`impl Trait for str` / `[T]`),
+/// resolving each signature and body against the impl's concrete unsized `Self`.
+fn push_unsized_defaults<'s>(
+    definitions: &Definitions,
+    locations: &[Place<'s>],
+    location: &Place<'s>,
+    item: &Item,
+    it: &Impl,
+    trait_id: ItemId,
+    batch: &mut Batch<'s>,
+) -> Option<Item> {
+    let items = definitions.items();
+    let trait_item = items.find_known(trait_id)?;
+    let ItemKind::Trait(trait_def) = trait_item.kind() else {
+        return None;
+    };
+    let owner_impl = match location.item.kind() {
+        Written::Impl(written) => Some(written),
+        _ => None,
+    };
+    let mut added = Vec::new();
+    for &method_id in trait_def.methods() {
+        let Some(declared) = items.find_known(method_id) else {
+            continue;
+        };
+        let ItemKind::Function(sig) = declared.kind() else {
+            continue;
+        };
+        if !sig.has_body() {
+            continue;
+        }
+        let target_id = item.id().child(declared.name());
+        if it.members().contains(&target_id) {
+            continue;
+        }
+        let Some(trait_place) = locations.iter().find(|place| place.id == method_id) else {
+            continue;
+        };
+        let Written::Function(written_fn) = trait_place.item.kind() else {
+            continue;
+        };
+        let synth = Declared {
+            item: trait_place.item,
+            origin: trait_place.origin,
+            kind: Kind::Function,
+            path: item.path().child(declared.name()),
+            visibility: Visibility::Public,
+            home: Home {
+                module: trait_place.module,
+                owner: Some(item.id()),
+            },
+            file: trait_place.file,
+            foreign: None,
+        };
+        if let Ok((method_item, extra)) = headers::function_in_impl(
+            definitions,
+            cleared(&mut batch.types),
+            &synth,
+            written_fn,
+            owner_impl,
+        ) {
+            added.push(method_item.id());
+            batch.push(&synth, method_item);
+            if !extra.is_empty() {
+                batch.push_all(
+                    extra,
+                    Home {
+                        module: trait_place.module,
+                        owner: None,
+                    },
+                    trait_place.origin,
+                );
+            }
+        }
+    }
+    if added.is_empty() {
+        return None;
+    }
+    let mut all = it.members().to_vec();
+    all.extend_from_slice(&added);
+    let mut draft = item.draft();
+    draft.set_members(all);
     Some(item.edited(draft))
 }
 
