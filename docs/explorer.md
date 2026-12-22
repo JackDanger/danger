@@ -128,8 +128,9 @@ ordered mailboxes. Dictionary lookups use full equality. A search can
 compare a candidate directly with those values. The 16-bit indexes
 are private to the cache. If a dictionary fills, the checker drops
 the cache and falls back to replay. State numbers remain host-sized.
-If the breadth-first queue outgrows the packed ring, the checker saves
-batches of rows before overwriting them. An evicted row can be read
+If the breadth-first queue outgrows the packed ring, or if a transition
+revisits an evicted row, the checker starts saving batches of rows before
+overwriting them. An evicted row can be read
 directly by state number. Rows refer to the same immutable dictionaries.
 This second temporary file counts toward `DANGER_STATE_DISK_MB` and
 the free-space reserve. The checker can discard it to make room for

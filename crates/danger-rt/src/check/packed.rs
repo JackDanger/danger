@@ -4,6 +4,7 @@
 //! the discovery log and the oracle still suffice for exact replay.
 
 use super::{History, StateHash, StateSize};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash};
 use std::mem::size_of;
@@ -137,6 +138,10 @@ pub(super) struct Cache<S> {
     origin: usize,
     first: usize,
     end: usize,
+    // A back edge can outlive its target's place in the ring, even
+    // when every unexpanded state still fits. Start saving future
+    // evictions after the first such miss.
+    archive_requested: Cell<bool>,
 }
 
 impl<S> Cache<S> {
@@ -147,6 +152,7 @@ impl<S> Cache<S> {
         Self {
             codec, remaining, words: Vec::new(), row: Vec::new(), width: 0,
             capacity: (bytes - remaining) / size_of::<u16>(), origin: first, first, end: first,
+            archive_requested: Cell::new(false),
         }
     }
 
@@ -179,9 +185,15 @@ impl<S> Cache<S> {
     /// Preserve unexpanded rows immediately before the oldest slots in
     /// this ring are reused. History accounts for both scratch files.
     pub fn save_pending(&self, cursor: usize, history: &mut History) {
-        if self.width != 0 && self.end - self.first == self.capacity {
+        if self.width == 0 || self.end - self.first != self.capacity {
+            return;
+        }
+        if self.first >= cursor {
+            self.archive_requested.set(true);
+        }
+        if self.archive_requested.get() {
             let offset = ((self.first - self.origin) % self.capacity) * self.width;
-            history.save_rows(self.first, cursor, self.width, &self.words[offset..]);
+            history.save_rows(self.first, self.width, &self.words[offset..]);
         }
     }
 
@@ -197,6 +209,10 @@ impl<S> Cache<S> {
         if let Some(row) = self.reader(id) {
             return run(row);
         }
+        if !(self.origin..self.first).contains(&id) {
+            return None;
+        }
+        self.archive_requested.set(true);
         let archive = history.archived_row(id)?;
         run(Reader(&archive))
     }
