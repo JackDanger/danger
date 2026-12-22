@@ -7,6 +7,7 @@
 
 pub(crate) mod emit;
 pub(crate) mod guide;
+mod vet;
 
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
@@ -448,8 +449,12 @@ pub(crate) fn ensure_go_checker(verbose: bool) -> Result<PathBuf, String> {
 
     let started = Instant::now();
     let tmp_bin = bin_dir.join(format!("{exe_name}.{}.partial", std::process::id()));
+    // This helper runs on the host. Apply user tool wrappers only to
+    // their program, after command-line flags have overridden GOFLAGS.
     let output = Command::new("go")
-        .args(["build", "-o"])
+        .env_remove("GOOS")
+        .env_remove("GOARCH")
+        .args(["build", "-toolexec=", "-o"])
         .arg(&tmp_bin)
         .arg(".")
         .current_dir(&src_dir)
@@ -636,6 +641,8 @@ fn takes_danger_value(flag: &str) -> bool {
             | "-count"
             | "-ldflags"
             | "-gcflags"
+            | "-toolexec"
+            | "--toolexec"
     )
 }
 
@@ -1106,6 +1113,7 @@ fn drive_go_module(
     let mut go_pkgs: Vec<OsString> = Vec::new();
     let mut prog_args: Vec<OsString> = Vec::new();
     let mut has_go_test_flag = false;
+    let mut toolexec = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1171,6 +1179,16 @@ fn drive_go_module(
             }
             other if other.starts_with("--entry=") => {
                 entry_filter = Some(other["--entry=".len()..].to_string());
+            }
+            "-toolexec" | "--toolexec" => {
+                i += 1;
+                let tool = args.get(i).and_then(|v| v.to_str()).ok_or("-toolexec needs a command")?;
+                toolexec = Some(tool);
+                go_flags.push(format!("-toolexec={tool}").into());
+            }
+            other if other.starts_with("-toolexec=") || other.starts_with("--toolexec=") => {
+                toolexec = other.split_once('=').map(|(_, value)| value);
+                go_flags.push(args[i].clone());
             }
             other if other.starts_with("-o=") => {
                 let val = &other["-o=".len()..];
@@ -1297,6 +1315,9 @@ fn drive_go_module(
             let overlay = build_overlay(&mod_dir, &variants, verbose)?;
             let mut go_args: Vec<OsString> = vec!["test".into()];
             if let Some(ov) = overlay {
+                if let Some(tool) = vet::tool(&mod_dir, &ov, toolexec, verbose)? {
+                    go_flags.push(tool);
+                }
                 go_args.push(format!("-overlay={}", ov.display()).into());
             }
             go_args.extend(go_flags);

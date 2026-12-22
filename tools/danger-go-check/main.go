@@ -15,6 +15,9 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) >= 3 && args[0] == "--overlay-vet" {
+		return runOverlayTool(args[1], args[2:])
+	}
 	fs := flag.NewFlagSet("danger-go-check", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", false, "emit JSON report")
 	// Validate after parsing, so --json works on either side of a bad limit.
