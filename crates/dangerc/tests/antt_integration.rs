@@ -270,3 +270,37 @@ fn inconsistent_report_fields_cannot_select_the_first_verdict() {
     );
     assert!(text.contains("duplicate fields"), "{text}");
 }
+
+#[test]
+fn real_kernel_checks_wide_constant_store_closure() {
+    if !live() {
+        return;
+    }
+    let p = Project::new();
+    p.write(
+        "model.dg",
+        "shared x: u64 = 2;
+proc worker { store x = 4; swap x = 8; }
+invariant even: (x & 1) == 0;
+expect [] => pass;",
+    );
+    let text = p.prove(true);
+    assert!(
+        text.contains("AnTT verified 1 initial predicate(s) and 2 "),
+        "{text}"
+    );
+    assert!(!text.contains("AnTT step unsupported"), "{text}");
+
+    p.write(
+        "model.dg",
+        "shared x: u64 = 2;
+proc worker { store x = 3; }
+invariant even: (x & 1) == 0;
+expect [] => pass;",
+    );
+    let text = p.prove(false);
+    assert!(
+        text.contains("AnTT proof failed") && text.contains("model.dg:3: TypeMismatch"),
+        "{text}"
+    );
+}

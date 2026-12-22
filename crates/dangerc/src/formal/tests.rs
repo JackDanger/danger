@@ -210,9 +210,9 @@ fn induction_is_opt_in_and_must_prove_the_requested_predicate() {
         invariant stays_zero: seq == 0;
     ");
     for prove in [false, true] {
-        let mut checks = super::antt::Checks::default();
-        let report = super::analyze_program_with_options(
-            "counter", Path::new("counter.dg"), &prog, MemoryModel::Rc11, false, prove.then_some(&mut checks),
+        let checks = std::sync::Mutex::new(super::antt::Checks::default());
+        let report = super::analyze_program_with_options_sync(
+            "counter", Path::new("counter.dg"), &prog, MemoryModel::Rc11, false, prove.then_some(&checks),
         );
         let found = report.findings.iter().find(|f| f.analysis == "unbounded").unwrap();
         assert_eq!(found.severity, if prove { Severity::Error } else { Severity::Info });
