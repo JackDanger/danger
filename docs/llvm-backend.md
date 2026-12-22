@@ -544,6 +544,22 @@ earlier `stlr` and before every later access. The obligation is to prove that ag
 memory models, and to prove that `volatile` stops LLVM from reordering the operations in any way
 the C++ model forbids for `seq_cst`. The `fence` rule above stays as it is.
 
+### Waiting on an armed channel
+
+The standard library's [MPSC signal](../rattle/rattle/library/std/src/lang/rust/sync/mpsc/signal.rt)
+reserves the low bit of a counter to register one waiter. A timeout can leave
+the bit set. On another wait for the same generation, the acquire load sees
+the registration and the waiter can go straight to the futex. First waits
+still spin briefly before trying to set the bit.
+
+[ArmedWait.antt](../proofs/src/ArmedWait.antt) checks the two possible orders
+of the sender's exchange and the futex comparison. A send before the
+comparison clears the bit, so the expected word cannot match. A send after
+a successful comparison sees the bit and owes a wake. The argument assumes
+a single waiter and an atomic futex comparison and enqueue. The
+[differential test](../rattle/rattle/tools/mir-llvm/tests/programs/mpsc_rearm.rs)
+exercises repeated timeouts, delivery and disconnect.
+
 ## Debug information
 
 MIR carries no spans. `compiler/mir/src/body.rt` has no location field, and the `.rtm` format
