@@ -66,6 +66,7 @@ impl Keys {
 struct Digest {
     plain: u64,
     pointers: Vec<(BlockId, Option<u64>)>,
+    symbols: Vec<u64>,
 }
 
 /// The digests of blocks and of their chunks of bytes that the explorer has walked, by allocation. A
@@ -100,6 +101,7 @@ pub(crate) struct Canon<'t, 'a> {
     digests: &'t mut Digests,
     words: Vec<u64>,
     dangling: HashMap<u64, u64>,
+    symbols: Vec<u64>,
     runs: Vec<Vec<u64>>,
 }
 
@@ -123,6 +125,7 @@ impl<'t, 'a> Canon<'t, 'a> {
             digests,
             words: Vec::with_capacity(128),
             dangling: HashMap::new(),
+            symbols: Vec::new(),
             runs: Vec::new(),
         };
         canon.collect_runs(views);
@@ -235,6 +238,7 @@ impl<'t, 'a> Canon<'t, 'a> {
             }
             Provenance::Symbol(_) => {
                 self.word(3);
+                self.symbols.push(pointer.address);
                 let symbol = self.symbol(pointer);
                 self.word(symbol);
             }
@@ -244,7 +248,6 @@ impl<'t, 'a> Canon<'t, 'a> {
     fn symbol(&mut self, pointer: Pointer) -> u64 {
         let types = self.types;
         let start = self.words.len();
-        self.word(pointer.address);
         match types.symbol_of(pointer) {
             Some(Symbol::Function(callee)) => {
                 self.word(1);
@@ -263,7 +266,13 @@ impl<'t, 'a> Canon<'t, 'a> {
                 let id = self.type_key(*witness);
                 self.word(id);
             }
-            None => self.word(4),
+            None => {
+                self.word(4);
+                self.word(pointer.address);
+                if let Provenance::Symbol(number) = pointer.provenance {
+                    self.word(number as u64);
+                }
+            }
         }
         self.take(start)
     }
@@ -538,12 +547,28 @@ impl<'t, 'a> Canon<'t, 'a> {
         let start = self.words.len();
         self.history();
         self.fold(start);
+        self.symbol_aliases();
         self.words
+    }
+
+    /// A script may pick a new address for the same function or table.
+    /// Remember the equality pattern, including distinct pointers to the
+    /// same function. Valid symbols themselves are keyed by their targets.
+    fn symbol_aliases(&mut self) {
+        let start = self.words.len();
+        let mut classes = HashMap::new();
+        for address in self.symbols.iter() {
+            let next = classes.len() as u64;
+            let class = *classes.entry(*address).or_insert(next);
+            self.words.push(class);
+        }
+        self.fold(start);
     }
 
     fn memory(&mut self) {
         let world = self.world;
         let start = self.words.len();
+        let mut symbol_blocks = Vec::new();
         for part in world.memory.blocks.parts() {
             let part_key = Arc::as_ptr(part).addr();
             if let Some((_, ids)) = self.digests.by_part.get(&part_key) {
@@ -559,6 +584,11 @@ impl<'t, 'a> Canon<'t, 'a> {
                     self.digests.by_block.insert(key, (Arc::downgrade(found), digest));
                 }
                 if let Some((_, digest)) = self.digests.by_block.get(&key) {
+                    if !digest.symbols.is_empty() {
+                        is_lasting = false;
+                        let name = self.digests.keys.name(found.name);
+                        symbol_blocks.push((name, key));
+                    }
                     if digest.pointers.is_empty() {
                         self.words.push(digest.plain);
                     } else {
@@ -578,6 +608,16 @@ impl<'t, 'a> Canon<'t, 'a> {
             if is_lasting {
                 let ids = self.words.get(first..).unwrap_or(&[]).to_vec();
                 self.digests.by_part.insert(part_key, (Arc::downgrade(part), ids));
+            }
+        }
+        // Give symbol occurrences a canonical order independent of block
+        // allocation order. Resolve them again even for a shared block.
+        symbol_blocks.sort_unstable();
+        for (_, key) in symbol_blocks {
+            if let Some((_, digest)) = self.digests.by_block.get(&key) {
+                self.symbols.extend_from_slice(&digest.symbols);
+            } else {
+                unreachable!();
             }
         }
         // A partition is keyed by ephemeral BlockId. Sort across parts,
@@ -612,33 +652,42 @@ impl<'t, 'a> Canon<'t, 'a> {
         }
         self.word(length as u64);
         let mut pointers = Vec::new();
+        let mut symbols = Vec::new();
         for (index, chunk) in written.chunks.iter().enumerate() {
             let start = index * CHUNK;
             if start >= length {
                 break;
             }
             let part_plain = if start + chunk.len() <= length {
-                self.chunk_digest(chunk, &mut pointers)
+                self.chunk_digest(chunk, &mut pointers, &mut symbols)
             } else {
                 let part = self.bytes_digest(chunk.get(..length - start).unwrap_or(&[]));
                 pointers.extend(part.pointers.iter().copied());
+                symbols.extend_from_slice(&part.symbols);
                 part.plain
             };
             self.word(part_plain);
         }
         let plain = self.take(from);
-        Digest { plain, pointers }
+        Digest { plain, pointers, symbols }
     }
 
-    fn chunk_digest(&mut self, chunk: &Arc<Vec<Byte>>, pointers: &mut Vec<(BlockId, Option<u64>)>) -> u64 {
+    fn chunk_digest(
+        &mut self,
+        chunk: &Arc<Vec<Byte>>,
+        pointers: &mut Vec<(BlockId, Option<u64>)>,
+        symbols: &mut Vec<u64>,
+    ) -> u64 {
         let key = Arc::as_ptr(chunk).addr();
         if let Some((_, digest)) = self.digests.by_chunk.get(&key) {
             pointers.extend(digest.pointers.iter().copied());
+            symbols.extend_from_slice(&digest.symbols);
             return digest.plain;
         }
         let digest = self.bytes_digest(chunk);
         let plain = digest.plain;
         pointers.extend(digest.pointers.iter().copied());
+        symbols.extend_from_slice(&digest.symbols);
         self.digests.by_chunk.insert(key, (Arc::downgrade(chunk), digest));
         plain
     }
@@ -650,6 +699,7 @@ impl<'t, 'a> Canon<'t, 'a> {
         self.word(0x800);
         self.word(bytes.len() as u64);
         let mut pointers = Vec::new();
+        let mut symbols = Vec::new();
         let mut at = 0;
         while at < bytes.len() {
             let Some(byte) = bytes.get(at) else {
@@ -672,6 +722,7 @@ impl<'t, 'a> Canon<'t, 'a> {
                                 pointers.push((target, Some(address)));
                             }
                             _ => {
+                                symbols.push(address);
                                 let symbol = self.symbol(Pointer { address, provenance });
                                 self.word(0x301);
                                 self.word(symbol);
@@ -698,7 +749,7 @@ impl<'t, 'a> Canon<'t, 'a> {
             }
         }
         let plain = self.take(start);
-        Digest { plain, pointers }
+        Digest { plain, pointers, symbols }
     }
 
     fn history(&mut self) {

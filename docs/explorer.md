@@ -152,10 +152,19 @@ lengths. The memory key sorts block IDs across all partitions. Accesses
 replicated across history lines are sorted and deduplicated. Atomic write
 messages retain their order. Each wake carries both the address and its view.
 
+Valid function and table pointers carry their target's structural key.
+Separate labels record address equality across symbol occurrences, in
+frame, named block and history order. Two copies of one pointer share a
+label. A second pointer to the same target at a different address has its
+own label. This assumes that raw numeric addresses of symbols are opaque.
+
 [MIR component proofs](../proofs/src/MirKeys.antt) show that the next ID
 retrieves the newly appended row (`fresh`), that appending rows preserves
 earlier lookups (`stable`), and that using the same ID across snapshots
-gives equal components (`same_code`). This assumes a dictionary that
+gives equal components (`same_code`). The label relation preserves address
+equality among recorded occurrences in both directions (`alias_kept` and
+`aliases_reflect`) when each label retrieves its introducing address.
+This assumes a dictionary that
 compares rows by equality. It covers the representation of normalized
 components. Correct normalization of machine states is a separate obligation.
 
