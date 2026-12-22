@@ -310,3 +310,43 @@ fn refinement_verdict_comes_from_the_declared_map_and_actions() {
         }
     }
 }
+
+#[test]
+fn formal_errors_and_module_selection_agree_in_human_and_json_results() {
+    let path = write_temp_dg("selected", "shared x: u64 = 0;
+        proc w { store x = 1; }
+        invariant bounded: x <= 1;
+        expect [] => pass;");
+    let root = path.parent().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\nname='scope'\nversion='0.1.0'\nedition='2021'\n").unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::copy(&path, root.join("src/good.dg")).unwrap();
+    fs::write(root.join("src/bad.dg"), "shared x: u64 = 0;
+        shared y: u64 = 0;
+        proc a { store @relaxed x = 1; let u = load @relaxed y; }
+        proc b { store @relaxed y = 1; let v = load @relaxed x; }
+        expect [] => pass;").unwrap();
+    let run = |args: &[&str]| Command::new(danger_bin()).current_dir(root)
+        .env("DANGER_TARGET_DIR", root.join("cache"))
+        .args(["check", "--arch=aarch64", "--explorer=local"]).args(args).output().unwrap();
+    let good = run(&["--json", "--module=good"]);
+    let text = stdout_of(&good);
+    assert!(good.status.success() && text.contains(r#""outcome":"pass""#), "{good:?}");
+    assert!(text.contains(r#""formal":{"#) && !text.contains("SB violation"), "{text}");
+    for args in [vec!["--module=bad"], vec!["--module=bad", "--json"]] {
+        let bad = run(&args);
+        let text = stdout_of(&bad);
+        assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+        assert!(text.contains("SB violation") && !text.contains("RESULT: PASS"), "{text}");
+        if args.len() == 2 {
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(text.contains(r#""outcome":"error","verdict":null,"exit_code":1"#), "{text}");
+        }
+    }
+    let batch = run(&["--json"]);
+    assert!(!batch.status.success());
+    let text = stdout_of(&batch);
+    assert!(text.contains(r#""passed":1,"failed":1"#) && text.contains("SB violation"), "{text}");
+    fs::remove_dir_all(root).unwrap();
+}

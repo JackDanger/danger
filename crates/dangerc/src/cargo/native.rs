@@ -373,7 +373,8 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
             | "--model" | "-o" | "--output" | "--module" | "--explorer" | "--spec" | "--fine"
             | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--edition" | "--json"
-            | "--on-host" | "--rattle-deps" => {
+            | "--on-host" | "--rattle-deps" | "--arch" | "--memory-model" | "--strict"
+            | "--optimize" | "--synthesize-orderings" => {
                 danger = true;
                 // Our parser will handle all remaining options and their values.
                 break;
