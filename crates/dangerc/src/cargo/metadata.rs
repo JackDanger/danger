@@ -219,25 +219,34 @@ fn target_dir_cache_slot(canonical_manifest: &Path) -> Option<(PathBuf, String)>
             }
         }
     }
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".cargo"))
-        });
-    if let Some(ch) = cargo_home {
-        for rel in ["config.toml", "config"] {
-            let p = ch.join(rel);
-            let st = crate::daemon::FileStamp::of(&p)
-                .map(crate::daemon::FileStamp::encode)
-                .unwrap_or_else(|| "-".into());
-            fp.push_str(&format!("{}={st}\n", p.display()));
-        }
+    for p in cargo_config_files() {
+        let st = crate::daemon::FileStamp::of(&p)
+            .map(crate::daemon::FileStamp::encode)
+            .unwrap_or_else(|| "-".into());
+        fp.push_str(&format!("{}={st}\n", p.display()));
     }
     let digest = crate::cli::toolchain::sha256_bytes(fp.as_bytes());
     Some((cache_path, digest))
+}
+
+/// Cargo consults the invocation directory even for --manifest-path.
+pub(super) fn cargo_config_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            for name in [".cargo/config.toml", ".cargo/config", "rust-toolchain", "rust-toolchain.toml"] {
+                files.push(ancestor.join(name));
+            }
+        }
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty()).map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".cargo")));
+    if let Some(home) = cargo_home {
+        files.push(home.join("config.toml"));
+        files.push(home.join("config"));
+    }
+    files
 }
 
 pub(super) fn member_manifest(manifest: &Path, name: &str) -> Result<PathBuf, String> {
