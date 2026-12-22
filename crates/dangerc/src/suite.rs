@@ -1,4 +1,4 @@
-//! Build a test plan once and report the same verdicts for each explorer.
+//! Build a test plan with one exact expected verdict per case and explorer.
 use crate::backend::Explore;
 use crate::cli::report::{Case, Report};
 use crate::{cargo, Explorer, Invocation, Source, Verdict};
@@ -30,7 +30,7 @@ fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool
                 variants: e.variants.clone(),
                 model: e.model.clone(),
                 spec: None,
-                expected: e.verdict.clone(),
+                expected: e.expected(local).clone(),
             });
         }
     }

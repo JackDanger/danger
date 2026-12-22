@@ -48,7 +48,7 @@ at the end.
 | `refines NAME { VAR: EXPR, .. }` | A refinement mapping from the program's state to the spec's |
 | `monitor NAME observes TYPE { .. }` | A P-style specification machine, fed by `announce` |
 | `model [NAME] { CONST = EXPR; .. }` | Constants for checking; the unnamed block is the default, `--model NAME` picks another |
-| `[#[slow]] expect [FEATURES] [model NAME] => VERDICT;` | A claim that `danger test` checks |
+| `expect [FEATURES] [model NAME] => VERDICT;` | A claim that `danger test` checks. Supports `#[slow]` and `#[expect_local(VERDICT)]`. |
 
 Constants are ordinary `const` items holding the native build's values, which a `model` block
 overrides in the model build only. `#[model]` and `#[native]` keep an item, `proc` or `machine` in
@@ -279,6 +279,28 @@ expect [never_whiten] => violates detected;
 expect [] model big => pass;
 ```
 
+Ordinarily both explorers require the same verdict. When they model a
+wait differently, put one local override on the same declaration.
+
+```danger
+#[expect_local(deadlock)]
+expect [miss] => violates delivered;
+```
+
+In [this example](../crates/dangerc/tests/fixtures/wait_until.dg), `miss`
+skips publication. The local checker disables the waiting process at
+`load published until |v| v`. Once the publisher finishes, no process can
+move and both local modes must report `deadlock`. MIR executes a loop that
+yields and retries the load. A fair schedule can retry forever, so MIR
+must report `violates delivered`. A different property name fails the test.
+
+`#[expect_local(...)]` takes exactly one verdict and can accompany `#[slow]`.
+For a named local violation, use `#[expect_local(violates(delivered))]`.
+The parentheses around the name follow Rattle's attribute syntax.
+The [expectation proofs](../proofs/src/Expectations.antt) show that a
+missing verdict never matches, and that a single result can satisfy both
+explorers only when their selected verdicts agree.
+
 **Verdicts**
 - `pass`
 - `violates NAME`: an invariant, transition, property, monitor or `refines` (named by its spec)
@@ -286,8 +308,8 @@ expect [] model big => pass;
 - `deadlock`
 
 **`danger test FILE`**
-- **Runs:** checks each expectation in both atomicity modes, then each spec that states
-  properties.
+- **Runs:** checks each expectation in both local modes or the selected MIR mode,
+  then each spec that states properties.
 - **Output:** prints one line per run, with the state count and time.
 - **Exit code:** fails if any verdict differs.
 - `--quick` skips expectations marked `#[slow]`.

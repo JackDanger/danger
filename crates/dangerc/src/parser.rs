@@ -153,13 +153,8 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 program.models.push(p.model_config(line)?);
             }
             "expect" if p.peek_at_is(1, "[") => {
-                let slow = match render(&attrs).as_str() {
-                    "" => false,
-                    "# [ slow ]" => true,
-                    _ => return Err(Error::at(line, "an `expect` takes only `#[slow]`")),
-                };
                 p.bump();
-                program.expectations.push(p.expectation(slow, line)?);
+                program.expectations.push(p.expectation(&attrs, line)?);
             }
             _ => program.rust_items.push(p.rust_item(attrs)?),
         }
@@ -181,7 +176,39 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
             program.properties.push(hot_property(proc));
         }
     }
+    if program.expectations.iter().any(|e| e.local_verdict.is_some()) {
+        check_local_expectations(&program)?;
+    }
     Ok(program)
+}
+
+// Validate before choosing an explorer, including in a read-only test plan.
+fn check_local_expectations(program: &Program) -> Result<()> {
+    let mut cases = std::collections::BTreeMap::new();
+    for e in &program.expectations {
+        let variants = e.variants.iter().collect::<std::collections::BTreeSet<_>>();
+        if e.local_verdict.is_some() && variants.len() != e.variants.len() {
+            return Err(Error::at(e.line, "duplicate variant on an `expect` with `#[expect_local(...)]`"));
+        }
+        if let Some(previous) = cases.insert((&e.model, variants), e) {
+            if previous.local_verdict.is_some() || e.local_verdict.is_some() {
+                return Err(Error::at(e.line, format!(
+                    "duplicate `expect` for the same variants and model as line {}. Use one declaration with `#[expect_local(...)]`",
+                    previous.line
+                )));
+            }
+        }
+        if let Some(Verdict::Violates(name)) = &e.local_verdict {
+            let known = program.invariants.iter().chain(&program.transitions).any(|p| p.name == *name)
+                || program.properties.iter().any(|p| p.name == *name)
+                || program.monitors.iter().any(|m| m.name == *name)
+                || program.refinements.iter().any(|r| r.spec == *name);
+            if !known {
+                return Err(Error::at(e.line, format!("unknown rule `{name}` in `#[expect_local(violates({name}))]`")));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Names that begin with `__` belong to the compiler, and v2 spellings that v3 replaced get the
@@ -1163,7 +1190,43 @@ impl Parser {
         Ok(ModelConfig { name, values, constraints, line })
     }
 
-    fn expectation(&mut self, slow: bool, line: u32) -> Result<Expectation> {
+    fn expectation(&mut self, attrs: &[Token], line: u32) -> Result<Expectation> {
+        let mut slow = false;
+        let mut local_verdict = None;
+        for tokens in attribute_groups(attrs) {
+            let mut attr = Parser { tokens, at: 2, fresh: 0, machine_states: None };
+            let at = attr.line();
+            match attr.ident()?.as_str() {
+                "slow" if slow => return Err(Error::at(at, "duplicate `#[slow]`")),
+                "slow" => slow = true,
+                "expect_local" => {
+                    if local_verdict.is_some() {
+                        return Err(Error::at(at, "duplicate `#[expect_local(...)]`"));
+                    }
+                    attr.expect("(")?;
+                    // Rattle's attribute grammar requires a nested argument
+                    // for the name, unlike the two words after the arrow.
+                    local_verdict = Some(if attr.eat("violates") {
+                        if !attr.eat("(") {
+                            return Err(Error::at(at, "name a rule with `#[expect_local(violates(NAME))]`"));
+                        }
+                        let name = attr.ident()?;
+                        attr.expect(")")?;
+                        Verdict::Violates(name)
+                    } else {
+                        attr.verdict()?
+                    });
+                    attr.expect(")")?;
+                }
+                other => return Err(Error::at(at, format!(
+                    "unknown attribute `{other}` on `expect`. Use `#[slow]` or `#[expect_local(VERDICT)]`"
+                ))),
+            }
+            attr.expect("]")?;
+            if !attr.done() {
+                return Err(Error::at(at, "unexpected tokens after expectation attribute"));
+            }
+        }
         self.expect("[")?;
         let mut variants = Vec::new();
         while !self.eat("]") {
@@ -1172,7 +1235,14 @@ impl Parser {
         }
         let model = if self.eat("model") { Some(self.ident()?) } else { None };
         self.expect("=>")?;
-        let verdict = match self.ident()?.as_str() {
+        let verdict = self.verdict()?;
+        self.expect(";")?;
+        Ok(Expectation { variants, model, verdict, local_verdict, slow, line })
+    }
+
+    fn verdict(&mut self) -> Result<Verdict> {
+        let line = self.line();
+        Ok(match self.ident()?.as_str() {
             "pass" => Verdict::Pass,
             "violates" => Verdict::Violates(self.ident()?),
             "assertion" => Verdict::Assertion,
@@ -1189,9 +1259,7 @@ impl Parser {
             other => {
                 return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, overflow, deadlock, leak or barrier")))
             }
-        };
-        self.expect(";")?;
-        Ok(Expectation { variants, model, verdict, slow, line })
+        })
     }
 
     fn block(&mut self) -> Result<Vec<Stmt>> {

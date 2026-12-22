@@ -63,7 +63,7 @@ impl GoGuide {
                     Ok(src) => {
                         if fault.is_none() {
                             if let Some(e) = src.program.expectations.iter().find(|e| {
-                                e.verdict != Verdict::Pass
+                                e.expected(true) != &Verdict::Pass
                                     && e.variants.len() == 1
                                     && e.model.is_none()
                                     && !e.slow

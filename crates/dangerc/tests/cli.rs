@@ -769,6 +769,68 @@ fn json_errors_remain_machine_readable_before_the_checker_starts() {
 
 #[cfg(unix)]
 #[test]
+fn local_expectation_uses_one_exact_verdict_for_each_explorer() {
+    let p = Project::new("expect-local");
+    let model = include_str!("fixtures/wait_until.dg");
+    p.file("wait.dg", model);
+    let local = stdout(p.run(&["test", "wait.dg", "--explorer", "local", "--json"]));
+    assert!(local.contains(r#""passed":4,"failed":0"#), "{local}");
+    assert_eq!(local.matches(r#""expected":"deadlock""#).count(), 2);
+    let failed = p.run(&["check", "wait.dg", "--variant", "miss"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8(failed.stderr).unwrap().contains("expects `deadlock`"));
+
+    let mir = stdout(p.run(&["test", "wait.dg", "--explorer", "mir", "--list", "--json"]));
+    assert!(mir.contains(r#""planned":2"#) && mir.contains(r#""expected":"violates delivered""#), "{mir}");
+    assert!(!mir.contains("deadlock"), "{mir}");
+    // Give MIR the exact same deadlock as the local checker. It must fail
+    // the expectation, even though the local result matched.
+    let stub = r#"cat >/dev/null
+a='RESULT: PASS, 8 states'
+b='DEADLOCK
+RESULT: FAIL, 3 states'
+printf 'danger-mir-v1 0 0 1 %s 0\n%s' "${#a}" "$a"
+printf 'danger-mir-v1 1 1 1 %s 0\n%s' "${#b}" "$b""#;
+    let out = p.cmd().env("DANGER_BUILD_HOST", stub)
+        .args(["test", "wait.dg", "--explorer", "mir", "--json"]).output().unwrap();
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{json}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(json.contains(r#""matched":false"#) && json.contains(r#""verdict":"deadlock""#)
+        && json.contains(r#""expected":"violates delivered""#), "{json}");
+}
+
+#[test]
+fn local_expectation_validates_attributes_even_on_an_unexecuted_mir_plan() {
+    let p = Project::new("expect-local-errors");
+    for (declaration, error) in [
+        ("#[expect_lcoal(deadlock)] expect [] => pass;", "expect_lcoal"),
+        ("#[expect_local(dealock)] expect [] => pass;", "unknown verdict"),
+        ("#[expect_local(violates)] expect [] => pass;", "violates(NAME)"),
+        ("#[expect_local(violates a)] expect [] => pass;", "violates(NAME)"),
+        ("#[expect_local(violates())] expect [] => pass;", "expected a name"),
+        ("#[expect_local(violates(misspelled))] expect [] => pass;", "unknown rule"),
+        ("#[expect_local(deadlock, pass)] expect [] => pass;", "expected `)`"),
+        ("#[expect_local(deadlock)] #[expect_local(pass)] expect [] => pass;", "duplicate"),
+        ("#[slow] #[slow] expect [] => pass;", "duplicate"),
+        ("#[expect_local(deadlock)] expect [a,b] => pass; expect [b,a] => deadlock;", "duplicate"),
+        ("#[expect_local(deadlock)] expect [a,a] => pass;", "duplicate"),
+    ] {
+        p.file("wait.dg", &format!("variant a; variant b; proc p {{}} {declaration}"));
+        let out = p.run(&["test", "wait.dg", "--explorer", "mir", "--list", "--json"]);
+        let json = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{declaration}\n{json}");
+        assert!(json.contains(error) && json.contains(r#""outcome":"error""#), "{json}");
+    }
+    p.file("wait.dg", "variant miss; proc worker {} property sent: eventually true;
+        #[slow] #[expect_local(violates(sent))] expect [miss] => pass;");
+    let plan = stdout(p.run(&["test", "wait.dg", "--explorer", "local", "--list", "--json"]));
+    assert_eq!(plan.matches(r#""expected":"violates sent""#).count(), 2, "{plan}");
+    let quick = stdout(p.run(&["test", "wait.dg", "--list", "--quick", "--json"]));
+    assert!(quick.contains(r#""planned":0,"skipped":1"#), "{quick}");
+}
+
+#[cfg(unix)]
+#[test]
 fn mir_script_success_is_a_replay_even_with_an_older_toolchain() {
     let p = Project::new("script-replay");
     p.file("model.dg", "proc worker {} expect [] => pass;");
