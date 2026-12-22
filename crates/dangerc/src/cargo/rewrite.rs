@@ -832,6 +832,24 @@ fn scan_match_body(
                 edits.push((tokens.list[attr_start].start, tokens.list[attr_close].end, String::new()));
             }
         }
+        // Rewrite deprecated Rust 2015 inclusive range patterns (`a ... b`) to `a ..= b`.
+        let mut p = i;
+        while p + 2 < arrow_pos {
+            if tokens.is_ident(p, "if") {
+                break;
+            }
+            if tokens.is_punct(p, b'.')
+                && tokens.is_punct(p + 1, b'.')
+                && tokens.is_punct(p + 2, b'.')
+                && tokens.list[p].end == tokens.list[p + 1].start
+                && tokens.list[p + 1].end == tokens.list[p + 2].start
+            {
+                edits.push((tokens.list[p].start, tokens.list[p + 2].end, "..=".to_string()));
+                p += 3;
+                continue;
+            }
+            p += 1;
+        }
         scan_match_cfgs(tokens, body_start, arm_end, cfg, edits);
         i = arm_end;
     }
