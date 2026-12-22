@@ -171,8 +171,8 @@ fn checks_csl_dpor_and_secret_branching() {
     let prog = parse_dg(src);
     let report = analyze_program("sec", Path::new("sec.dg"), &prog, MemoryModel::Arm64, false);
     assert!(report.findings.iter().any(|f| f.analysis == "csl" && f.severity == Severity::Pass));
-    assert!(report.findings.iter().any(|f| f.analysis == "dpor-mover" && f.severity == Severity::Pass));
-    assert!(report.findings.iter().any(|f| f.analysis == "const-time" && f.severity == Severity::Error));
+    assert!(report.findings.iter().any(|f| f.analysis == "dpor-mover" && f.severity == Severity::Info));
+    assert!(report.findings.iter().any(|f| f.analysis == "const-time" && f.severity == Severity::Warning));
 }
 
 #[test]
@@ -286,4 +286,17 @@ fn durability_checks_real_predicates_before_flush_and_beyond_eight_writes() {
     assert_eq!(check(&template.replace("store published = 1", "store published = make_flag()")), Severity::Info);
     assert_eq!(check(&template.replace("persist_barrier()", "do_not_persist()")), Severity::Info);
     assert_eq!(check(template.split("invariant").next().unwrap()), Severity::Info);
+}
+
+#[test]
+fn timing_reports_neither_invented_probabilities_nor_leaks_from_constant_comparisons() {
+    let looped = parse_dg("shared seq: u8 = 0; proc worker { loop { fetch seq += 1; } }");
+    assert!(super::prob_timing::analyze("loop", &looped).is_empty());
+    for (cmp, sensitive) in [("> 0", true), ("> 255", false), ("== 19", true), (">= 0", false)] {
+        let program = parse_dg(&format!("shared secret: u8 = 0;
+            proc worker {{ let s = load secret; if s {cmp} {{ let a: u64 = 0; }} }}"));
+        let findings = super::prob_timing::analyze("branch", &program);
+        assert_eq!(findings.iter().any(|f| f.analysis == "const-time"), sensitive);
+        assert!(findings.iter().all(|f| f.analysis != "spectre-v1" && f.severity != Severity::Pass));
+    }
 }

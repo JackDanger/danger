@@ -80,12 +80,12 @@ pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
         return Vec::new();
     }
 
-    vec![Finding::pass(
+    vec![Finding::info(
         module,
         "dpor-mover",
         None,
         format!(
-            "{total_ops} op(s) reduce to {atomic_blocks} conflict-verified mover block(s) ({reducible} cut(s), {conflict_free_both} both-mover)"
+            "static mover candidates for {total_ops} op(s): {atomic_blocks} block(s), {reducible} potential cut(s), {conflict_free_both} both-mover"
         ),
     )]
 }

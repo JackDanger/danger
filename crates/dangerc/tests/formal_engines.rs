@@ -265,7 +265,7 @@ fn e2e_mpst_and_security_and_abstract_interp() {
         }
         "#,
     );
-    let out_sec = run_check(&bad_sec, &[]);
+    let out_sec = run_check(&bad_sec, &["--strict"]);
     let txt_sec = stdout_of(&out_sec);
     assert!(!out_sec.status.success(), "expected non-interference error, got:\n{txt_sec}");
     assert!(txt_sec.contains("non-interference violated"), "got:\n{txt_sec}");
