@@ -368,7 +368,6 @@ mod tests {
     use super::*;
     use crate::formal::Severity;
     use crate::{lexer, parser};
-    use std::process::Command;
 
     fn parse(src: &str) -> Program {
         parser::parse(lexer::lex(src).unwrap()).unwrap()
@@ -443,7 +442,7 @@ mod tests {
 
     #[test]
     fn z3_checks_initial_state_closure_and_fixed_width_arithmetic() {
-        if Command::new("z3").arg("--version").output().is_err() {
+        if !danger_rt::engines::smt_induction::z3_available() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }

@@ -135,6 +135,9 @@ fn prepare(smt: &str) -> Option<String> {
 /// Z3's `-model` emits a model only after `sat`. An unconditional get-model
 /// after `unsat` would force a solver error even on a valid proof.
 pub fn run_z3(smt: &str) -> SmtResult {
+    if !z3_available() {
+        return SmtResult::Unavailable;
+    }
     let Some(query) = prepare(smt) else {
         return SmtResult::Unavailable;
     };
@@ -231,7 +234,7 @@ mod tests {
 
     #[test]
     fn proves_two_variable_invariant_and_catches_both_failures_with_z3() {
-        if Command::new("z3").arg("--version").output().is_err() {
+        if !z3_available() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }

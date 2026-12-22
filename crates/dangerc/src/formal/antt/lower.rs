@@ -53,6 +53,7 @@ impl Generated {
                 out.source.push('\n');
             };
             let mut updates = BTreeSet::new();
+            let mut const_sets = BTreeSet::new();
             let goal = match inv.expr.as_slice() {
                 [token] if token.is("true") || token.is("false") => {
                     if token.is("true") {
@@ -78,16 +79,26 @@ impl Generated {
                     emit(format!("pred_{i} x = {}", compare(&p)));
                     if p.word.bits == 8 {
                         updates.extend(p.word.writes.iter().copied().map(byte_update));
-                    } else if !p.word.writes.is_empty() {
-                        findings.push(Finding::info(
-                            module,
-                            "antt",
-                            Some(line),
-                            format!(
-                                "AnTT step unsupported for {} invariant `{}`: initial state only, Z3 checks induction",
-                                p.word.prim, inv.name
-                            ),
-                        ));
+                    } else {
+                        let mut has_non_set = false;
+                        for write in &p.word.writes {
+                            if let Update::Set(value) = *write {
+                                const_sets.insert(value);
+                            } else {
+                                has_non_set = true;
+                            }
+                        }
+                        if has_non_set {
+                            findings.push(Finding::info(
+                                module,
+                                "antt",
+                                Some(line),
+                                format!(
+                                    "AnTT step unsupported for {} invariant `{}`: initial state only, Z3 checks induction",
+                                    p.word.prim, inv.name
+                                ),
+                            ));
+                        }
                     }
                     format!("pred_{i} {}", p.word.init)
                 }
@@ -96,6 +107,15 @@ impl Generated {
             emit(format!("initial_{i} = refl"));
             out.lemmas.push(format!("initial_{i}"));
             out.initial += 1;
+            // Constant stores on wider words do not depend on the previous value,
+            // so AnTT checks them directly by reduction.
+            for (j, value) in const_sets.iter().enumerate() {
+                let lemma = format!("closure_{i}_set_{j}");
+                emit(format!("pub {lemma} : pred_{i} {value} ≡ true"));
+                emit(format!("{lemma} = refl"));
+                out.lemmas.push(lemma);
+                out.steps += 1;
+            }
             // Each lemma quantifies over the entire byte, including all the
             // inputs that wrap. A failed CAS and stutter preserve x trivially.
             for (j, update) in updates.iter().enumerate() {

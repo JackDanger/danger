@@ -266,9 +266,7 @@ impl Analysis {
         }
         let model = inv.arch.unwrap_or(MemoryModel::Rc11);
         let mut inputs = Vec::new();
-        let mut antt = antt::Checks::default();
-        let mut parsed = Vec::new();
-        let mut modules = Vec::new();
+        let mut prepared = Vec::new();
         for (name, source) in sources {
             source.validate_case(&inv.variants, inv.model.as_deref(), inv.spec.as_deref())?;
             let locate = |err| crate::located(&source.display, &source.text, err);
@@ -278,35 +276,86 @@ impl Analysis {
                 crate::sema::analyze(&program).map_err(locate)?;
                 inputs.push((source.file.clone(), source.text.clone()));
             }
-            if !inv.variants.is_empty() || inv.spec.is_some() {
-                modules.push(ModuleReport {
-                    name: name.into(), path: source.file.clone(), orderings: Vec::new(),
-                    findings: vec![Finding::info(name, "scope", None, "static checks unavailable for variant or specification selection")],
-                });
-                continue;
-            }
-            let module = analyze_program_with_options(
-                name, &source.file, &program, model, inv.optimize || inv.verbose, inv.prove.then_some(&mut antt),
-            );
-            if inv.prove {
-                let proved = module.findings.iter()
-                    .filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass)
-                    .count();
-                if (proved == 0 || proved != program.invariants.len())
-                    && !module.findings.iter().any(|f| f.severity == Severity::Error)
-                {
-                    return Err(format!("--prove: {name} lacks an inductive proof for every invariant"));
-                }
-            }
-            modules.push(module);
-            parsed.push((name.to_owned(), program));
+            prepared.push((name, source, program));
         }
-        if modules.is_empty() {
+        if prepared.is_empty() {
             return if inv.prove {
                 Err("--prove requires at least one .dg model".into())
             } else {
                 Ok(None)
             };
+        }
+        let synthesize = inv.optimize || inv.verbose;
+        let antt = std::sync::Mutex::new(antt::Checks::default());
+        let results: Vec<ModuleReport> = if prepared.len() > 1 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = prepared
+                    .iter()
+                    .map(|(name, source, program)| {
+                        let antt = &antt;
+                        scope.spawn(move || {
+                            if !inv.variants.is_empty() || inv.spec.is_some() {
+                                return ModuleReport {
+                                    name: (*name).into(),
+                                    path: source.file.clone(),
+                                    orderings: Vec::new(),
+                                    findings: vec![Finding::info(
+                                        name,
+                                        "scope",
+                                        None,
+                                        "static checks unavailable for variant or specification selection",
+                                    )],
+                                };
+                            }
+                            let proof = inv.prove.then_some(antt);
+                            analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("formal analysis worker panicked")).collect()
+            })
+        } else {
+            prepared
+                .iter()
+                .map(|(name, source, program)| {
+                    if !inv.variants.is_empty() || inv.spec.is_some() {
+                        return ModuleReport {
+                            name: (*name).into(),
+                            path: source.file.clone(),
+                            orderings: Vec::new(),
+                            findings: vec![Finding::info(
+                                name,
+                                "scope",
+                                None,
+                                "static checks unavailable for variant or specification selection",
+                            )],
+                        };
+                    }
+                    let proof = inv.prove.then_some(&antt);
+                    analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof)
+                })
+                .collect()
+        };
+        let antt = antt.into_inner().expect("antt checks mutex poisoned");
+        let mut parsed = Vec::new();
+        let mut modules = Vec::with_capacity(results.len());
+        for ((name, _source, program), module) in prepared.into_iter().zip(results) {
+            if inv.variants.is_empty() && inv.spec.is_none() {
+                if inv.prove {
+                    let proved = module
+                        .findings
+                        .iter()
+                        .filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass)
+                        .count();
+                    if (proved == 0 || proved != program.invariants.len())
+                        && !module.findings.iter().any(|f| f.severity == Severity::Error)
+                    {
+                        return Err(format!("--prove: {name} lacks an inductive proof for every invariant"));
+                    }
+                }
+                parsed.push((name.to_owned(), program));
+            }
+            modules.push(module);
         }
         let report = VerifyReport {
             model,
@@ -342,13 +391,13 @@ impl Analysis {
     }
 }
 
-fn analyze_program_with_options(
+fn analyze_program_with_options_sync(
     name: &str,
     path: &Path,
     program: &Program,
     model: MemoryModel,
     synthesize: bool,
-    proof: Option<&mut antt::Checks>,
+    proof: Option<&std::sync::Mutex<antt::Checks>>,
 ) -> ModuleReport {
     let mut findings = Vec::new();
     let (wm_findings, orderings) = weak_mem::analyze(name, program, model, synthesize);
@@ -369,7 +418,8 @@ fn analyze_program_with_options(
     let lowered = proof.as_ref().map(|_| unbounded::lower_program(&induction));
     findings.extend(unbounded::analyze_with_smt(name, &induction, lowered.as_ref()));
     if let (Some(checks), Some(lowered)) = (proof, lowered) {
-        findings.extend(checks.analyze(name, path, &induction, &lowered));
+        let mut guard = checks.lock().expect("antt checks mutex poisoned");
+        findings.extend(guard.analyze(name, path, &induction, &lowered));
     }
     findings.extend(bind::analyze(name, path, program));
     findings.extend(translation_val::analyze(name, path, program));
@@ -392,7 +442,7 @@ pub fn analyze_program(
     model: MemoryModel,
     synthesize: bool,
 ) -> ModuleReport {
-    analyze_program_with_options(name, path, program, model, synthesize, None)
+    analyze_program_with_options_sync(name, path, program, model, synthesize, None)
 }
 
 fn json_escape(s: &str) -> String {
