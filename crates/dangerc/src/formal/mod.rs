@@ -32,7 +32,6 @@ mod tests;
 use std::path::{Path, PathBuf};
 
 use crate::ast::Program;
-use crate::{lexer, parser};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryModel {
@@ -248,67 +247,86 @@ impl VerifyReport {
     }
 }
 
-/// An explicit proof covers the very models selected for exploration. Keep
-/// their bytes until the end, since MIR and package builds reopen these paths.
-pub(crate) struct Proof {
+/// Analyze only the cases selected for exploration. Keep the original
+/// bytes of explicit proof inputs since MIR and package builds reopen them.
+pub(crate) struct Analysis {
     pub report: VerifyReport,
     inputs: Vec<(PathBuf, String)>,
 }
 
-impl Proof {
+impl Analysis {
     pub(crate) fn check<'a>(
         inv: &crate::Invocation,
         sources: impl IntoIterator<Item = (&'a str, &'a crate::Source)>,
     ) -> Result<Option<Self>, String> {
-        if !inv.prove {
+        if inv.command != "check" {
             return Ok(None);
         }
         let model = inv.arch.unwrap_or(MemoryModel::Rc11);
         let mut inputs = Vec::new();
         let mut parsed = Vec::new();
+        let mut modules = Vec::new();
         for (name, source) in sources {
             source.validate_case(&inv.variants, inv.model.as_deref(), inv.spec.as_deref())?;
             let locate = |err| crate::located(&source.display, &source.text, err);
             let mut program = source.program.for_build(crate::ast::Only::Model);
             program.apply_model(inv.model.as_deref()).map_err(locate)?;
-            crate::sema::analyze(&program).map_err(locate)?;
-            inputs.push((source.file.clone(), source.text.clone()));
-            parsed.push((name.to_owned(), program));
-        }
-        if parsed.is_empty() {
-            return Err("--prove requires at least one .dg model".into());
-        }
-
-        let mut modules = Vec::new();
-        for ((name, program), (path, _)) in parsed.iter().zip(&inputs) {
+            if inv.prove {
+                crate::sema::analyze(&program).map_err(locate)?;
+                inputs.push((source.file.clone(), source.text.clone()));
+            }
+            if !inv.variants.is_empty() || inv.spec.is_some() {
+                modules.push(ModuleReport {
+                    name: name.into(), path: source.file.clone(), orderings: Vec::new(),
+                    findings: vec![Finding::info(name, "scope", None, "static checks unavailable for variant or specification selection")],
+                });
+                continue;
+            }
             let module = analyze_program_with_options(
-                name, path, program, model, inv.optimize || inv.verbose, true,
+                name, &source.file, &program, model, inv.optimize || inv.verbose, inv.prove,
             );
-            let proved = module.findings.iter()
-                .filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass)
-                .count();
-            if (proved == 0 || proved != program.invariants.len())
-                && !module.findings.iter().any(|f| f.severity == Severity::Error)
-            {
-                return Err(format!("--prove: {name} lacks an inductive proof for every invariant"));
+            if inv.prove {
+                let proved = module.findings.iter()
+                    .filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass)
+                    .count();
+                if (proved == 0 || proved != program.invariants.len())
+                    && !module.findings.iter().any(|f| f.severity == Severity::Error)
+                {
+                    return Err(format!("--prove: {name} lacks an inductive proof for every invariant"));
+                }
             }
             modules.push(module);
+            parsed.push((name.to_owned(), program));
+        }
+        if modules.is_empty() {
+            return if inv.prove {
+                Err("--prove requires at least one .dg model".into())
+            } else {
+                Ok(None)
+            };
         }
         let report = VerifyReport {
             model,
             modules,
             cross_module_findings: contracts::analyze_composition(&parsed),
         };
-        let errors: Vec<_> = report.all_findings()
-            .filter(|f| f.severity == Severity::Error || (inv.strict && f.severity == Severity::Warning))
+        let analysis = Self { report, inputs };
+        if inv.prove {
+            if let Some(reason) = analysis.failure(inv.strict, None) {
+                return Err(format!("--prove: {reason}"));
+            }
+            analysis.ensure_current()?;
+        }
+        Ok(Some(analysis))
+    }
+
+    pub(crate) fn failure(&self, strict: bool, module: Option<&str>) -> Option<String> {
+        let errors: Vec<_> = self.report.all_findings()
+            .filter(|f| module.is_none_or(|m| m == f.module))
+            .filter(|f| f.severity == Severity::Error || (strict && f.severity == Severity::Warning))
             .map(|f| format!("{} [{}] {}", f.module, f.analysis, f.message))
             .collect();
-        if !errors.is_empty() {
-            return Err(format!("--prove: {}", errors.join("\n")));
-        }
-        let proof = Self { report, inputs };
-        proof.ensure_current()?;
-        Ok(Some(proof))
+        (!errors.is_empty()).then(|| errors.join("\n"))
     }
 
     pub(crate) fn ensure_current(&self) -> Result<(), String> {
@@ -370,39 +388,6 @@ pub fn analyze_program(
     analyze_program_with_options(name, path, program, model, synthesize, false)
 }
 
-pub fn analyze_path_with_options(
-    path: &Path,
-    model: MemoryModel,
-    synthesize: bool,
-    prove: bool,
-) -> Result<VerifyReport, String> {
-    let files = collect_dg_files(path)?;
-    if files.is_empty() {
-        return Err(format!("no .dg models found under {}", path.display()));
-    }
-    let mut parsed = Vec::new();
-    let mut modules = Vec::new();
-    for file in files {
-        let text = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-        let display = file.display().to_string();
-        let tokens = lexer::lex(&text).map_err(|e| format!("{display}:{}: {}", e.line, e.message))?;
-        let program = parser::parse(tokens).map_err(|e| format!("{display}:{}: {}", e.line, e.message))?;
-        let name = file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("model")
-            .to_owned();
-        modules.push(analyze_program_with_options(&name, &file, &program, model, synthesize, prove));
-        parsed.push((name, program));
-    }
-    let cross_module_findings = contracts::analyze_composition(&parsed);
-    Ok(VerifyReport {
-        model,
-        modules,
-        cross_module_findings,
-    })
-}
-
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -417,43 +402,4 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
-}
-
-fn collect_dg_files(path: &Path) -> Result<Vec<PathBuf>, String> {
-    if path.is_file() {
-        if path.extension().is_some_and(|e| e == "dg") {
-            return Ok(vec![path.to_owned()]);
-        }
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        return collect_dir_dg(parent);
-    }
-    collect_dir_dg(path)
-}
-
-fn collect_dir_dg(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let src = dir.join("src");
-    let root = if src.is_dir() { src } else { dir.to_owned() };
-    let mut out = Vec::new();
-    walk_dg(&root, &mut out)?;
-    out.sort();
-    Ok(out)
-}
-
-fn walk_dg(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if path.is_dir() {
-            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
-                continue;
-            }
-            walk_dg(&path, out)?;
-        } else if path.extension().is_some_and(|e| e == "dg") {
-            out.push(path);
-        }
-    }
-    Ok(())
 }

@@ -42,12 +42,15 @@ fn command_text(argv: &[String]) -> String {
 fn proof_args(args: &mut Vec<String>, inv: &Invocation) {
     if inv.prove {
         args.push("--prove".into());
-        if let Some(arch) = inv.arch {
-            args.extend(["--arch".into(), arch.slug().into()]);
-        }
-        if inv.strict {
-            args.push("--strict".into());
-        }
+    }
+    if let Some(arch) = inv.arch {
+        args.extend(["--arch".into(), arch.slug().into()]);
+    }
+    if inv.strict {
+        args.push("--strict".into());
+    }
+    if inv.optimize {
+        args.push("--optimize".into());
     }
 }
 
@@ -395,11 +398,35 @@ pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> 
     checked_model(inv, explorer, output, None)
 }
 
-fn proof_result(inv: &Invocation, proof: Option<&crate::formal::Proof>) -> Result<String, String> {
-    if !inv.prove {
-        return Ok(String::new());
+/// A formal failure is not an explorer counterexample. Stop before printing
+/// a contradictory PASS. A batch still checks each unaffected sibling.
+pub(crate) fn start_analysis(
+    inv: &Invocation, analysis: Option<&crate::formal::Analysis>, batch: bool,
+) -> Option<ExitCode> {
+    let analysis = analysis?;
+    if inv.prove {
+        return None;
     }
-    let proof = proof.ok_or("--prove: no inductive proof for the selected model")?;
+    if !inv.json {
+        print!("{}", analysis.report.to_text(inv.optimize || inv.verbose));
+    }
+    if batch {
+        return None;
+    }
+    let failure = analysis.failure(inv.strict, None)?;
+    if inv.json {
+        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":1,\"error\":{},\"formal\":{}}}",
+            quoted(&inv.file.to_string_lossy()), quoted(&failure), analysis.report.to_json());
+    }
+    Some(ExitCode::from(1))
+}
+
+fn analysis_result(inv: &Invocation, analysis: Option<&crate::formal::Analysis>) -> Result<String, String> {
+    if !inv.prove {
+        return Ok(analysis.filter(|_| inv.json)
+            .map(|a| format!(",\"formal\":{}", a.report.to_json())).unwrap_or_default());
+    }
+    let proof = analysis.ok_or("--prove: no inductive proof for the selected model")?;
     proof.ensure_current()?;
     if inv.json {
         Ok(format!(",\"proof\":{}", proof.report.to_json()))
@@ -413,14 +440,14 @@ pub(crate) fn checked_model(
     inv: &Invocation,
     explorer: &str,
     output: ExploreOutput,
-    proof: Option<&crate::formal::Proof>,
+    analysis: Option<&crate::formal::Analysis>,
 ) -> ExitCode {
     // Induction cannot stand in for an explorer that returned no verdict.
     if inv.prove && output.exit_code == 0 && Outcome::read(&output).status != "pass" {
         error("--prove: the explorer exited successfully without a passing verdict");
         return ExitCode::from(2);
     }
-    let proof = match proof_result(inv, proof) {
+    let details = match analysis_result(inv, analysis) {
         Ok(field) => field,
         Err(message) => {
             error(&message);
@@ -429,7 +456,7 @@ pub(crate) fn checked_model(
     };
     if inv.json {
         let result = Outcome::read(&output);
-        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"fine\":{},\"options\":[{}],{}{proof} }}",
+        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"fine\":{},\"options\":[{}],{}{details} }}",
             quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true));
         if output.exit_code == 0 && result.status != "pass" {
             return ExitCode::from(2);
@@ -567,7 +594,7 @@ impl<'a> Report<'a> {
     pub fn defaults(
         mut self,
         modules: &[(String, std::path::PathBuf)],
-        proof: Option<&crate::formal::Proof>,
+        analysis: Option<&crate::formal::Analysis>,
         mut run: impl FnMut(&str, &std::path::Path) -> Result<ExploreOutput, String>,
     ) -> ExitCode {
         let inv = self.inv;
@@ -596,7 +623,11 @@ impl<'a> Report<'a> {
                 eprint!("  Checking {name}");
             }
             let started = std::time::Instant::now();
-            let output = run(module, path).unwrap_or_else(|message| ExploreOutput {
+            let run_result = match analysis.and_then(|a| a.failure(inv.strict, Some(name))) {
+                Some(failure) => Err(failure),
+                None => run(module, path),
+            };
+            let output = run_result.unwrap_or_else(|message| ExploreOutput {
                 exit_code: 2,
                 stdout: String::new(),
                 stderr: message,
@@ -680,7 +711,7 @@ impl<'a> Report<'a> {
             }
         }
         let failed = total - passed;
-        let proof = match proof_result(inv, proof) {
+        let details = match analysis_result(inv, analysis) {
             Ok(field) => field,
             Err(message) => {
                 error(&message);
@@ -689,7 +720,7 @@ impl<'a> Report<'a> {
         };
         if inv.json {
             let verdict = if exit == 0 { Some("pass") } else { None };
-            println!("{{\"version\":1,\"command\":\"check\",\"kind\":\"model_checks\",\"input\":{},\"explorer\":{},\"outcome\":{},\"verdict\":{},\"states\":null,\"exit_code\":{exit},\"passed\":{passed},\"failed\":{failed},\"complete\":{complete},\"results\":[{}]{proof}}}",
+            println!("{{\"version\":1,\"command\":\"check\",\"kind\":\"model_checks\",\"input\":{},\"explorer\":{},\"outcome\":{},\"verdict\":{},\"states\":null,\"exit_code\":{exit},\"passed\":{passed},\"failed\":{failed},\"complete\":{complete},\"results\":[{}]{details}}}",
                 quoted(&inv.file.to_string_lossy()),quoted(self.explorer),quoted(status),string(verdict),self.results.join(","));
         } else {
             println!("\n{passed} of {total} models passed within the checked bounds.");

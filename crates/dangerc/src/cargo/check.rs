@@ -21,7 +21,7 @@ pub(crate) fn check(
 ) -> Result<std::process::ExitCode, String> {
     let modules = model_modules(manifest.parent().unwrap_or(Path::new(".")))?;
     if modules.is_empty() {
-        if request.prove
+        if request.prove || request.arch.is_some() || request.optimize || request.strict
             || request.module.is_some()
             || request.model.is_some()
             || request.spec.is_some()
@@ -46,15 +46,23 @@ pub(crate) fn check(
     // Parse the selected modules once. A single malformed input must fail
     // the proof request before any explorer can report a passing model.
     let mut loaded = std::collections::BTreeMap::new();
-    if request.prove {
-        for (name, path) in &modules {
-            let label = models::label(name);
-            if loaded.insert(label, crate::Source::load(path)?).is_some() {
-                return Err(format!("ambiguous --prove module `{label}`"));
-            }
+    for (name, path) in &modules {
+        let label = models::label(name);
+        let source = match crate::Source::load(path) {
+            Ok(source) => source,
+            // Ordinary checks retain per-module parse and setup errors.
+            // The MIR frontend can also accept syntax unavailable locally.
+            Err(_) if !request.prove && request.arch.is_none() && !request.strict && !request.optimize => continue,
+            Err(message) => return Err(message),
+        };
+        if loaded.insert(label, source).is_some() {
+            return Err(format!("ambiguous model module `{label}`"));
         }
     }
-    let proof = crate::formal::Proof::check(request, loaded.iter().map(|(&name, source)| (name, source)))?;
+    let analysis = crate::formal::Analysis::check(request, loaded.iter().map(|(&name, source)| (name, source)))?;
+    if let Some(code) = crate::cli::report::start_analysis(request, analysis.as_ref(), modules.len() > 1) {
+        return Ok(code);
+    }
     let mut load = |name: &str, path: &Path| match loaded.remove(models::label(name)) {
         Some(source) => Ok(source),
         None => crate::Source::load(path),
@@ -70,7 +78,7 @@ pub(crate) fn check(
             if let Some(reason) = models::reason(&source.program) {
                 return Err(models::need_mir(name, &reason));
             }
-            return crate::drive_loaded_model(&selected, path, source, proof.as_ref());
+            return crate::drive_loaded_model(&selected, path, source, analysis.as_ref());
         }
         if !request.variants.is_empty() || request.model.is_some() || request.spec.is_some() {
             load(name, path)?.validate_case(
@@ -84,7 +92,7 @@ pub(crate) fn check(
             request.model.as_deref(),
             request.spec.as_deref(),
         )?;
-        return Ok(crate::cli::report::checked_model(&selected, "mir", output, proof.as_ref()));
+        return Ok(crate::cli::report::checked_model(&selected, "mir", output, analysis.as_ref()));
     }
 
     if !local {
@@ -96,7 +104,7 @@ pub(crate) fn check(
     let report = crate::cli::report::Report::start(request, engine);
     report.begin_defaults(modules.len());
     if !local {
-        return Ok(report.defaults(&modules, proof.as_ref(), |name, _| {
+        return Ok(report.defaults(&modules, analysis.as_ref(), |name, _| {
             prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)
         }));
     }
@@ -117,7 +125,7 @@ pub(crate) fn check(
         plans.insert(name.as_str(), plan);
     }
     batch.build(request)?;
-    Ok(report.defaults(&modules, proof.as_ref(), |name, _| {
+    Ok(report.defaults(&modules, analysis.as_ref(), |name, _| {
         let (source, id) = plans[name].as_ref().map_err(Clone::clone)?;
         let (binary, _) = batch.binary(id, source)?;
         crate::suite::local_check(binary, source, request, request.fine, None, false)

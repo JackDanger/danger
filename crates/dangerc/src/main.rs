@@ -189,6 +189,11 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         invocation.fine = true;
         invocation.passthrough.retain(|flag| flag != "--fine");
     }
+    if (invocation.arch.is_some() || invocation.optimize || invocation.strict)
+        && (invocation.command != "check" || !(is_dg || is_cargo))
+    {
+        return Err("formal analysis options require `danger check` on a .dg model".into());
+    }
     if invocation.prove {
         if invocation.command != "check" || !(is_dg || is_cargo) {
             return Err("--prove requires `danger check` on a .dg file or a Cargo package with .dg models".into());
@@ -772,9 +777,7 @@ fn drive() -> Result<ExitCode, String> {
         }
     }
     if let Some(manifest) = cargo::manifest_of(&invocation.file) {
-        let formal_failed = run_formal_on_check(&invocation, &manifest)?;
-        let code = drive_cargo(&invocation, manifest)?;
-        return Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code });
+        return drive_cargo(&invocation, manifest);
     }
     if let Some(direct) = direct_source_of(&invocation.file) {
         return drive_direct_source(&invocation, direct);
@@ -782,29 +785,16 @@ fn drive() -> Result<ExitCode, String> {
     drive_model(&invocation, &invocation.file)
 }
 
-fn run_formal_on_check(invocation: &Invocation, path: &Path) -> Result<bool, String> {
-    // Explicit proofs use only the selected, validated models below.
-    if invocation.command != "check" || invocation.prove {
-        return Ok(false);
-    }
-    let model = invocation.arch.unwrap_or(formal::MemoryModel::Rc11);
-    let synthesize = invocation.optimize || invocation.verbose;
-    let Ok(report) = formal::analyze_path_with_options(path, model, synthesize, false) else {
-        return Ok(false);
-    };
-    if !invocation.json {
-        print!("{}", report.to_text(synthesize));
-    }
-    Ok(report.error_count() > 0 || (invocation.strict && report.warning_count() > 0))
-}
-
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
     let source = Source::load(file)?;
-    let proof = formal::Proof::check(invocation, [(source.stem.as_str(), &source)])?;
-    drive_loaded_model(invocation, file, source, proof.as_ref())
+    let analysis = formal::Analysis::check(invocation, [(source.stem.as_str(), &source)])?;
+    if let Some(code) = cli::report::start_analysis(invocation, analysis.as_ref(), false) {
+        return Ok(code);
+    }
+    drive_loaded_model(invocation, file, source, analysis.as_ref())
 }
 
-fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, proof: Option<&formal::Proof>) -> Result<ExitCode, String> {
+fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, analysis: Option<&formal::Analysis>) -> Result<ExitCode, String> {
     source.show_timings = invocation.verbose;
     source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
     let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
@@ -830,7 +820,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         }
         .run()?;
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
-        return Ok(cli::report::checked_model(invocation, "mir", output, proof));
+        return Ok(cli::report::checked_model(invocation, "mir", output, analysis));
     }
     if invocation.command == "check" && source.program.unwinds {
         return Err(cli::report::unwind_notice(invocation));
@@ -848,7 +838,6 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         return source.drive_native(invocation);
     }
     cli::report::local_intro(invocation, &source);
-    let formal_failed = run_formal_on_check(invocation, file)?;
     let mut run = Command::new(source.build_checker(&invocation.variants)?);
     run.args(&invocation.passthrough);
     if invocation.fine {
@@ -864,12 +853,10 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         if !invocation.json {
             eprint!("{}", String::from_utf8_lossy(&output.stderr));
         }
-        let code = cli::report::checked_model(invocation, "local", output.into(), proof);
-        return Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code });
+        return Ok(cli::report::checked_model(invocation, "local", output.into(), analysis));
     }
     let status = run.status().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
-    let code = ExitCode::from(status.code().unwrap_or(1) as u8);
-    Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code })
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
 fn verdict_of(output: &str) -> Option<Verdict> {
