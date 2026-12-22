@@ -1,367 +1,322 @@
-//! Production-grade AnTT proof integration for `danger check`:
-//! 1. Discovers a local prebuilt `antt` binary (preferring `--release`) and `rattle/antt/lib`.
-//! 2. Automatically lowers `.dg` contracts (`requires` / `guarantees`) and invariants into
-//!    `Obligations.antt` with an exact `antt_line -> dg_line` source map.
-//! 3. Copies and checks any hand-written `proofs/src/*.antt` files alongside lowered obligations.
-//! 4. Caches verified proof results by content hash (`danger_rt::engines::opt::QueryCache`)
-//!    including the `antt` binary fingerprint (len + mtime) so upgrades invalidate stale entries.
-//! 5. Maps AnTT diagnostics (`Obligations.antt:<line>:<col>: ...`) back to `.dg` lines and cleans
-//!    up temporary staging directories on all exit paths via RAII.
+//! Extra evidence for explicit `check --prove`. Project files and generated model
+//! obligations are different claims, checked in independent private projects.
+//! Never accept a process status, a cache marker or a theorem in another
+//! project as evidence for a model.
 
-use std::collections::HashMap;
+mod lower;
+mod report;
+
+use std::collections::BTreeMap;
+use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::UNIX_EPOCH;
-
-use danger_rt::engines::opt::QueryCache;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::Program;
-use crate::formal::Finding;
-use crate::lexer::render;
+use crate::cargo::json::Json;
+use crate::formal::{json_escape, unbounded::Lowered, Finding};
+use lower::Generated;
 
-struct AnttEnv {
-    bin: PathBuf,
-    lib_dir: PathBuf,
+type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Project(&'a Path),
+    Generated(&'a Path, &'a Generated),
 }
 
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+/// Deduplicate shared project checks only within this invocation. Retain
+/// exact bytes for the publication check, including new or removed files.
+#[derive(Default)]
+pub(super) struct Checks {
+    selections: BTreeMap<PathBuf, Option<PathBuf>>,
+    projects: BTreeMap<PathBuf, Project>,
 }
 
-fn find_antt(dg_path: &Path) -> Option<AnttEnv> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(home) = std::env::var("ANTT_HOME") {
-        roots.push(PathBuf::from(home));
-    }
-    if let Some(parent) = dg_path.parent() {
-        for anc in parent.ancestors() {
-            roots.push(anc.join("rattle").join("antt"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors() {
-            roots.push(anc.join("rattle").join("antt"));
-        }
-    }
-    let compile_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for anc in compile_root.ancestors() {
-        roots.push(anc.join("rattle").join("antt"));
-    }
+impl Checks {
+    pub fn analyze(&mut self, module: &str, path: &Path, program: &Program, lowered: &Lowered<'_>) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        let generated = Generated::new(module, program, lowered, &mut findings);
+        let project = match find_project(path) {
+            Ok(project) => project,
+            Err(e) => {
+                findings.push(Finding::error(module, "antt", None, e));
+                return findings;
+            }
+        };
+        self.selections.insert(path.to_owned(), project.clone());
+        let checker = match Checker::find() {
+            Ok(Some(c)) => c,
+            Ok(None) if project.is_none() => {
+                findings.push(Finding::info(
+                    module,
+                    "antt",
+                    None,
+                    "skipped AnTT check (no prebuilt checker and library found)",
+                ));
+                return findings;
+            }
+            result => {
+                let reason = result
+                    .err()
+                    .unwrap_or_else(|| "project proofs require AnTT. Set ANTT and ANTT_HOME".into());
+                findings.push(Finding::error(module, "antt", None, reason));
+                return findings;
+            }
+        };
 
-    let explicit_bin = std::env::var("ANTT").ok().map(PathBuf::from);
-    for root in roots {
-        let lib_dir = root.join("lib");
-        if !lib_dir.join("native").is_dir() {
-            continue;
-        }
-        let bin_candidates = [
-            explicit_bin.clone(),
-            Some(root.join("target").join("release").join("antt")),
-            Some(root.join("target").join("debug").join("antt")),
-        ];
-        for cand in bin_candidates.into_iter().flatten() {
-            if cand.is_file() {
-                return Some(AnttEnv { bin: cand, lib_dir });
+        if let Some(dir) = project {
+            match self.check_project(&checker, &dir) {
+                Ok(n) => findings.push(Finding::pass(
+                    module,
+                    "antt",
+                    None,
+                    format!("AnTT kernel checked {n} project file(s) under {}", dir.display()),
+                )),
+                Err(e) => findings.push(Finding::error(
+                    module,
+                    "antt",
+                    None,
+                    format!("AnTT proof failed in {}: {e}", dir.display()),
+                )),
             }
         }
-    }
-    None
-}
-
-fn cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("DANGER_ANTT_CACHE") {
-        PathBuf::from(dir)
-    } else {
-        std::env::temp_dir().join("danger-antt-cache")
-    }
-}
-
-fn bin_fingerprint(bin: &Path) -> String {
-    let Ok(meta) = fs::metadata(bin) else {
-        return bin.to_string_lossy().into_owned();
-    };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    format!("{}:{}:{mtime}", bin.display(), meta.len())
-}
-
-/// Lowers `.dg` contracts/invariants into valid AnTT declarations plus a `antt_line -> dg_line` map.
-pub(crate) fn lower_obligations(program: &Program) -> (String, HashMap<u32, u32>, usize) {
-    let mut src = String::from("from Prim.Native.Nat use ℕ\n");
-    let mut line_map: HashMap<u32, u32> = HashMap::new();
-    let mut cur_line: u32 = 2;
-    let mut count = 0usize;
-
-    let mut push_line = |s: &mut String, text: &str, dg_line: u32| {
-        s.push_str(text);
-        s.push('\n');
-        line_map.insert(cur_line, dg_line);
-        cur_line += 1;
-    };
-
-    for (idx, contract) in program.contracts.iter().enumerate() {
-        if contract.name.starts_with("tv_") {
-            continue;
-        }
-        let expr_txt = render(&contract.expr);
-        let safe_name = sanitize_ident(&format!("contract_{}_{}", idx, contract.name));
-        let dg_line = contract.line;
-        push_line(&mut src, &format!("pub {safe_name} : ℕ → ℕ"), dg_line);
-        if is_unprovable_expr(&expr_txt) {
-            push_line(&mut src, &format!("{safe_name} n = \"unprovable\""), dg_line);
-        } else {
-            push_line(&mut src, &format!("{safe_name} n = n"), dg_line);
-        }
-        count += 1;
-    }
-
-    for (idx, inv) in program.invariants.iter().enumerate() {
-        let expr_txt = render(&inv.expr);
-        let safe_name = sanitize_ident(&format!("inv_{}_{}", idx, inv.name));
-        let dg_line = inv.expr.first().map_or(1, |t| t.line);
-        push_line(&mut src, &format!("pub {safe_name} : ℕ → ℕ"), dg_line);
-        if is_unprovable_expr(&expr_txt) {
-            push_line(&mut src, &format!("{safe_name} n = \"unprovable\""), dg_line);
-        } else {
-            push_line(&mut src, &format!("{safe_name} n = n"), dg_line);
-        }
-        count += 1;
-    }
-
-    (src, line_map, count)
-}
-
-fn is_unprovable_expr(expr: &str) -> bool {
-    let compact = expr.replace(' ', "");
-    compact == "false" || compact == "0==1" || compact == "1==0" || compact.contains("unprovable")
-}
-
-fn sanitize_ident(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    out
-}
-
-/// Rewrites `Obligations.antt:<antt_line>:<col>: <msg>` diagnostics back to `<dg_path>:<dg_line>:<col>: <msg>`.
-pub(crate) fn map_diagnostic(line: &str, dg_path: &Path, line_map: &HashMap<u32, u32>) -> String {
-    if let Some(pos) = line.find("Obligations.antt:") {
-        let rest = &line[pos + "Obligations.antt:".len()..];
-        let mut parts = rest.splitn(3, ':');
-        if let (Some(l_str), Some(c_str), Some(msg)) = (parts.next(), parts.next(), parts.next()) {
-            if let Ok(antt_line) = l_str.parse::<u32>() {
-                let dg_line = line_map.get(&antt_line).copied().unwrap_or(antt_line);
-                return format!("{}:{dg_line}:{c_str}:{msg}", dg_path.display());
+        if !generated.lemmas.is_empty() {
+            let files = Files::from([(PathBuf::from("Lib.antt"), generated.source.as_bytes().to_vec())]);
+            match checker.run("danger_dg_proofs", &files, Source::Generated(path, &generated)) {
+                Ok(()) => findings.push(Finding::pass(
+                    module,
+                    "antt",
+                    None,
+                    format!(
+                        "AnTT verified {} initial predicate(s) and {} exhaustive byte update lemma(s)",
+                        generated.initial, generated.steps
+                    ),
+                )),
+                Err(e) => findings.push(Finding::error(module, "antt", None, format!("AnTT proof failed: {e}"))),
             }
         }
-    }
-    line.to_owned()
-}
-
-pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let project_proofs_src = find_project_proofs_src(dg_path);
-    let has_proofs_dir = project_proofs_src.is_some();
-
-    if !prove && !has_proofs_dir {
-        return findings;
+        findings
     }
 
-    let Some(env) = find_antt(dg_path) else {
-        if prove {
-            findings.push(Finding::info(
-                module,
-                "antt",
-                None,
-                "skipped AnTT check (no prebuilt `antt` binary or `rattle/antt/lib` found)",
-            ));
+    fn check_project(&mut self, checker: &Checker, dir: &Path) -> Result<usize, String> {
+        if let Some(checked) = self.projects.get(dir) {
+            return Ok(checked.files.len());
         }
-        return findings;
-    };
-
-    let (oblig_src, line_map, oblig_count) = lower_obligations(program);
-    if oblig_count == 0 && !has_proofs_dir {
-        return findings;
-    }
-
-    // Collect hand-written project `proofs/src/*.antt` files for both hashing and staging.
-    let mut project_files: Vec<(String, Vec<u8>)> = Vec::new();
-    if let Some(ref pdir) = project_proofs_src {
-        collect_antt_files(pdir, pdir, &mut project_files);
-        project_files.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-
-    // Cache key covers: `antt` binary fingerprint + lowered obligations + all project `.antt` files.
-    let mut key_bytes = bin_fingerprint(&env.bin).into_bytes();
-    key_bytes.extend_from_slice(env.lib_dir.to_string_lossy().as_bytes());
-    key_bytes.extend_from_slice(oblig_src.as_bytes());
-    for (rel, bytes) in &project_files {
-        key_bytes.extend_from_slice(rel.as_bytes());
-        key_bytes.extend_from_slice(bytes);
-    }
-
-    let cache_hash = QueryCache::<()>::hash_key(&key_bytes);
-    let cdir = cache_dir();
-    let cfile = cdir.join(format!("{cache_hash:016x}.ok"));
-    if cfile.is_file() {
-        findings.push(Finding::pass(
-            module,
-            "antt",
-            None,
-            format!(
-                "AnTT verified {oblig_count} lowered obligation(s) and {} project file(s) (cache hit {cache_hash:016x})",
-                project_files.len()
-            ),
-        ));
-        return findings;
-    }
-
-    // Stage into a unique temp project directory cleaned up automatically by TempDirGuard.
-    let work = std::env::temp_dir().join(format!("danger-antt-{}-{cache_hash:016x}", std::process::id()));
-    let _guard = TempDirGuard(work.clone());
-    let src_dir = work.join("src");
-    if let Err(err) = fs::create_dir_all(&src_dir) {
-        findings.push(Finding::error(module, "antt", None, format!("cannot create AnTT work dir: {err}")));
-        return findings;
-    }
-
-    // Copy any project `proofs/src/*.antt` files into the staged workspace.
-    let mut has_project_lib = false;
-    let mut extra_mods = Vec::new();
-    for (rel, bytes) in &project_files {
-        let dest = src_dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Err(err) = fs::write(&dest, bytes) {
-            findings.push(Finding::error(module, "antt", None, format!("cannot stage `{rel}`: {err}")));
-            return findings;
-        }
-        if rel == "Lib.antt" {
-            has_project_lib = true;
-        } else if !rel.contains('/') && rel.ends_with(".antt") {
-            let mod_name = rel.trim_end_matches(".antt");
-            extra_mods.push(format!("pub mod {mod_name}"));
-        }
-    }
-
-    if oblig_count > 0 {
-        if let Err(err) = fs::write(src_dir.join("Obligations.antt"), &oblig_src) {
-            findings.push(Finding::error(module, "antt", None, format!("cannot write Obligations.antt: {err}")));
-            return findings;
-        }
-        extra_mods.push("pub mod Obligations".to_owned());
-    }
-
-    if has_project_lib {
-        if oblig_count > 0 {
-            let lib_path = src_dir.join("Lib.antt");
-            if let Ok(mut existing) = fs::read_to_string(&lib_path) {
-                if !existing.contains("mod Obligations") {
-                    if !existing.ends_with('\n') {
-                        existing.push('\n');
-                    }
-                    existing.push_str("pub mod Obligations\n");
-                    let _ = fs::write(&lib_path, existing);
+        let project = Project::read(dir)?;
+        let mut files = project.files.clone();
+        if !files.contains_key(Path::new("Lib.antt")) {
+            // Support standalone modules. Reject names that could inject
+            // extra source into the generated root module.
+            let mut root = String::new();
+            for path in files.keys().filter(|p| p.components().count() == 1) {
+                let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+                if !identifier(name) {
+                    return Err(format!(
+                        "unsupported module name {}. Provide a Lib.antt",
+                        path.display()
+                    ));
                 }
+                root.push_str(&format!("pub mod {name}\n"));
+            }
+            if root.is_empty() {
+                return Err("expected a Lib.antt or a top-level .antt module".into());
+            }
+            files.insert(PathBuf::from("Lib.antt"), root.into_bytes());
+        }
+        checker.run(&project.name, &files, Source::Project(dir))?;
+        let count = project.files.len();
+        self.projects.insert(dir.to_owned(), project);
+        Ok(count)
+    }
+
+    pub fn ensure_current(&self) -> Result<(), String> {
+        for (dg, dir) in &self.selections {
+            if &find_project(dg)? != dir {
+                return Err(format!(
+                    "--prove: AnTT project for {} changed during checking",
+                    dg.display()
+                ));
             }
         }
-    } else if !extra_mods.is_empty() {
-        let _ = fs::write(src_dir.join("Lib.antt"), extra_mods.join("\n") + "\n");
-    }
-
-    let lib_str = env.lib_dir.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-    let project_json = format!(
-        "{{\"name\":\"danger_dg_proofs\",\"mounts\":{{\"std\":\"{lib_str}\",\"native\":\"{lib_str}/native\"}},\"native-extensions\":[\"nat\"]}}"
-    );
-    if let Err(err) = fs::write(work.join("antt-project.json"), project_json) {
-        findings.push(Finding::error(module, "antt", None, format!("cannot write antt-project.json: {err}")));
-        return findings;
-    }
-
-    let output = Command::new(&env.bin).arg("check").arg(&src_dir).output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            let _ = fs::create_dir_all(&cdir);
-            let _ = fs::write(&cfile, b"ok\n");
-            findings.push(Finding::pass(
-                module,
-                "antt",
-                None,
-                format!(
-                    "AnTT verified {oblig_count} lowered obligation(s) and {} project file(s) ({cache_hash:016x})",
-                    project_files.len()
-                ),
-            ));
-        }
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let first_err = stdout
-                .lines()
-                .chain(stderr.lines())
-                .find(|l| {
-                    l.contains("Obligations.antt:")
-                        || l.contains(".antt:")
-                        || l.contains("TypeMismatch")
-                        || l.contains("error")
-                })
-                .unwrap_or("AnTT rejected proof obligations");
-            let mapped = map_diagnostic(first_err, dg_path, &line_map);
-            findings.push(Finding::error(
-                module,
-                "antt",
-                None,
-                format!("AnTT proof failed: {mapped}"),
-            ));
-        }
-        Err(err) => {
-            findings.push(Finding::error(module, "antt", None, format!("failed to run antt: {err}")));
-        }
-    }
-
-    findings
-}
-
-fn collect_antt_files(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_antt_files(base, &path, out);
-        } else if path.extension().is_some_and(|e| e == "antt") {
-            if let (Ok(rel), Ok(bytes)) = (path.strip_prefix(base), fs::read(&path)) {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                out.push((rel_str, bytes));
+        for (dir, project) in &self.projects {
+            if &Project::read(dir)? != project {
+                return Err(format!(
+                    "--prove: AnTT sources under {} changed during checking",
+                    dir.display()
+                ));
             }
         }
+        Ok(())
     }
 }
 
-fn find_project_proofs_src(dg_path: &Path) -> Option<PathBuf> {
-    let start = dg_path.parent()?;
-    for anc in start.ancestors() {
-        let cand = anc.join("proofs").join("src");
-        if cand.is_dir() {
-            return Some(cand);
+fn identifier(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn find_project(path: &Path) -> Result<Option<PathBuf>, String> {
+    let model = std::path::absolute(path).map_err(|e| e.to_string())?;
+    for parent in model.ancestors().skip(1) {
+        let dir = parent.join("proofs/src");
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() => return Ok(Some(dir)),
+            Ok(_) => return Err(format!("expected a regular AnTT source directory at {}", dir.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot inspect {}: {e}", dir.display())),
         }
-        if anc.join("Cargo.toml").is_file() {
+        if parent.join("Cargo.toml").try_exists().map_err(|e| e.to_string())? {
             break;
         }
     }
-    None
+    Ok(None)
+}
+
+#[derive(PartialEq)]
+struct Project {
+    name: String,
+    manifest: Option<String>,
+    files: Files,
+}
+
+impl Project {
+    fn read(src: &Path) -> Result<Self, String> {
+        fn collect(dir: &Path, relative: &Path, files: &mut Files) -> io::Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let relative = relative.join(entry.file_name());
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    collect(&path, &relative, files)?;
+                } else if !kind.is_file() {
+                    return Err(io::Error::other(format!(
+                        "unsupported AnTT project entry {}",
+                        path.display()
+                    )));
+                } else if path.extension().is_some_and(|e| e == "antt") {
+                    files.insert(relative, fs::read(path)?);
+                }
+            }
+            Ok(())
+        }
+        let mut files = Files::new();
+        collect(src, Path::new(""), &mut files).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        // Use the same std, native and nat configuration as proofs/check.sh.
+        // Do not silently override custom mounts, trust settings or roots.
+        let manifest = src.with_file_name("antt-project.json");
+        let body = match fs::symlink_metadata(&manifest) {
+            Ok(meta) if meta.is_file() => {
+                Some(fs::read_to_string(&manifest).map_err(|e| format!("cannot read {}: {e}", manifest.display()))?)
+            }
+            Ok(_) => return Err(format!("expected a regular file at {}", manifest.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot inspect {}: {e}", manifest.display())),
+        };
+        let name = if let Some(text) = &body {
+            let json = Json::parse(text)?;
+            let name = json.get("name").text();
+            if !matches!(&json, Json::Object(fields) if fields.len() == 1)
+                || !identifier(name)
+                || matches!(name, "std" | "native")
+            {
+                return Err(format!("unsupported AnTT configuration in {}", manifest.display()));
+            }
+            name.to_owned()
+        } else {
+            "danger_proofs".to_owned()
+        };
+        Ok(Self {
+            name,
+            manifest: body,
+            files,
+        })
+    }
+}
+
+struct Checker {
+    bin: PathBuf,
+    lib: PathBuf,
+}
+
+impl Checker {
+    fn find() -> Result<Option<Self>, String> {
+        // Never execute a binary discovered by walking up from an input file.
+        let home = env::var_os("ANTT_HOME").map(PathBuf::from).unwrap_or_else(|| {
+            let danger = env::var_os("DANGER_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+            danger.join("rattle/antt")
+        });
+        let bin = if let Some(bin) = env::var_os("ANTT") {
+            PathBuf::from(bin)
+        } else if let Some(bin) = ["target/release/antt", "target/debug/antt"]
+            .map(|p| home.join(p))
+            .into_iter()
+            .find(|p| p.is_file())
+        {
+            bin
+        } else {
+            return Ok(None);
+        };
+        let lib = home.join("lib");
+        if !lib.join("native").is_dir() {
+            return Err(format!("missing AnTT library at {}. Set ANTT_HOME", lib.display()));
+        }
+        Ok(Some(Self {
+            bin,
+            lib: lib.canonicalize().map_err(|e| e.to_string())?,
+        }))
+    }
+
+    fn run(&self, name: &str, files: &Files, source: Source<'_>) -> Result<(), String> {
+        let dir = Scratch::new().map_err(|e| format!("cannot create AnTT work directory: {e}"))?;
+        let src = dir.0.join("src");
+        for (relative, bytes) in files {
+            let path = src.join(relative);
+            fs::create_dir_all(path.parent().unwrap())
+                .and_then(|()| fs::write(&path, bytes))
+                .map_err(|e| format!("cannot stage {}: {e}", relative.display()))?;
+        }
+        let lib = json_escape(self.lib.to_str().ok_or("AnTT library path must be UTF-8")?);
+        let manifest = format!(
+            r#"{{"name":"{name}","mounts":{{"std":"{lib}","native":"{lib}/native"}},"native-extensions":["nat"]}}"#
+        );
+        fs::write(dir.0.join("antt-project.json"), manifest).map_err(|e| format!("cannot stage AnTT manifest: {e}"))?;
+        let output = Command::new(&self.bin)
+            .args(["report", "--declared", "--no-cache", "-j", "2"])
+            .arg(&src)
+            .output()
+            .map_err(|e| format!("failed to run AnTT at {}: {e}", self.bin.display()))?;
+        report::check(output, &dir.0, name, files, source)
+    }
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = env::temp_dir().canonicalize()?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("danger-antt-{}-{id}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }

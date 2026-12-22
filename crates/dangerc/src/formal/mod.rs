@@ -253,6 +253,7 @@ impl VerifyReport {
 pub(crate) struct Analysis {
     pub report: VerifyReport,
     inputs: Vec<(PathBuf, String)>,
+    antt: antt::Checks,
 }
 
 impl Analysis {
@@ -265,6 +266,7 @@ impl Analysis {
         }
         let model = inv.arch.unwrap_or(MemoryModel::Rc11);
         let mut inputs = Vec::new();
+        let mut antt = antt::Checks::default();
         let mut parsed = Vec::new();
         let mut modules = Vec::new();
         for (name, source) in sources {
@@ -284,7 +286,7 @@ impl Analysis {
                 continue;
             }
             let module = analyze_program_with_options(
-                name, &source.file, &program, model, inv.optimize || inv.verbose, inv.prove,
+                name, &source.file, &program, model, inv.optimize || inv.verbose, inv.prove.then_some(&mut antt),
             );
             if inv.prove {
                 let proved = module.findings.iter()
@@ -311,7 +313,7 @@ impl Analysis {
             modules,
             cross_module_findings: contracts::analyze_composition(&parsed),
         };
-        let analysis = Self { report, inputs };
+        let analysis = Self { report, inputs, antt };
         if inv.prove {
             if let Some(reason) = analysis.failure(inv.strict, None) {
                 return Err(format!("--prove: {reason}"));
@@ -336,17 +338,17 @@ impl Analysis {
                 return Err(format!("--prove: {} changed during checking. Rerun the check.", path.display()));
             }
         }
-        Ok(())
+        self.antt.ensure_current()
     }
 }
 
-pub fn analyze_program_with_options(
+fn analyze_program_with_options(
     name: &str,
     path: &Path,
     program: &Program,
     model: MemoryModel,
     synthesize: bool,
-    prove: bool,
+    proof: Option<&mut antt::Checks>,
 ) -> ModuleReport {
     let mut findings = Vec::new();
     let (wm_findings, orderings) = weak_mem::analyze(name, program, model, synthesize);
@@ -359,13 +361,16 @@ pub fn analyze_program_with_options(
     findings.extend(abstract_interp::analyze(name, program));
     findings.extend(distributed::analyze(name, program));
     findings.extend(contracts::analyze_module(name, program));
-    let induction = if prove {
+    let induction = if proof.is_some() {
         translation_val::discharge(name, program, &mut findings)
     } else {
         std::borrow::Cow::Borrowed(program)
     };
-    findings.extend(unbounded::analyze_with_smt(name, &induction, prove));
-    findings.extend(antt::analyze(name, path, program, prove));
+    let lowered = proof.as_ref().map(|_| unbounded::lower_program(&induction));
+    findings.extend(unbounded::analyze_with_smt(name, &induction, lowered.as_ref()));
+    if let (Some(checks), Some(lowered)) = (proof, lowered) {
+        findings.extend(checks.analyze(name, path, &induction, &lowered));
+    }
     findings.extend(bind::analyze(name, path, program));
     findings.extend(translation_val::analyze(name, path, program));
     findings.extend(prob_timing::analyze(name, program));
@@ -387,7 +392,7 @@ pub fn analyze_program(
     model: MemoryModel,
     synthesize: bool,
 ) -> ModuleReport {
-    analyze_program_with_options(name, path, program, model, synthesize, false)
+    analyze_program_with_options(name, path, program, model, synthesize, None)
 }
 
 fn json_escape(s: &str) -> String {

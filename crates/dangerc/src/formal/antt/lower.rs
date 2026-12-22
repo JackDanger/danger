@@ -1,0 +1,151 @@
+//! Generate closed computations and exhaustive byte-sized step lemmas.
+//! No identifier or unchecked expression from the model enters AnTT.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ast::{FetchOp, Program};
+use crate::formal::unbounded::{self, Comparison, Predicate, Update};
+use crate::formal::Finding;
+
+const IMPORTS: &str = "\
+from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌, ◌<◌, bit_and, bit_or, bit_xor
+from std.Bool use Bool, true, false, cond, not, ◌||◌
+from std.Path use refl, ◌≡◌
+from native.Bool use of_all_below, eqb, ltb, leb
+";
+
+pub(super) struct Generated {
+    pub source: String,
+    pub lines: BTreeMap<usize, u32>,
+    pub lemmas: Vec<String>,
+    pub initial: usize,
+    pub steps: usize,
+}
+
+impl Generated {
+    pub fn new(module: &str, program: &Program, lowered: &unbounded::Lowered<'_>, findings: &mut Vec<Finding>) -> Self {
+        let mut out = Self {
+            source: IMPORTS.to_owned(),
+            lines: BTreeMap::new(),
+            lemmas: Vec::new(),
+            initial: 0,
+            steps: 0,
+        };
+        let words = match lowered {
+            Ok(words) => words,
+            Err(reason) => {
+                findings.push(Finding::error(
+                    module,
+                    "antt",
+                    None,
+                    format!("AnTT lowering unsupported: {reason}"),
+                ));
+                return out;
+            }
+        };
+        let mut next = IMPORTS.lines().count() + 1;
+        for (i, inv) in program.invariants.iter().enumerate() {
+            let line = inv.expr.first().map_or(1, |t| t.line);
+            let mut emit = |text: String| {
+                out.lines.insert(next, line);
+                next += 1;
+                out.source.push_str(&text);
+                out.source.push('\n');
+            };
+            let mut updates = BTreeSet::new();
+            let goal = match inv.expr.as_slice() {
+                [token] if token.is("true") || token.is("false") => {
+                    if token.is("true") {
+                        "true".to_owned()
+                    } else {
+                        "false".to_owned()
+                    }
+                }
+                tokens => {
+                    let p = match unbounded::predicate(words, tokens) {
+                        Ok(p) => p,
+                        Err(reason) => {
+                            findings.push(Finding::error(
+                                module,
+                                "antt",
+                                Some(line),
+                                format!("AnTT lowering unsupported for invariant `{}`: {reason}", inv.name),
+                            ));
+                            continue;
+                        }
+                    };
+                    emit(format!("abbrev pred_{i} : ℕ → Bool"));
+                    emit(format!("pred_{i} x = {}", compare(&p)));
+                    if p.word.bits == 8 {
+                        updates.extend(p.word.writes.iter().copied().map(byte_update));
+                    } else if !p.word.writes.is_empty() {
+                        findings.push(Finding::info(
+                            module,
+                            "antt",
+                            Some(line),
+                            format!(
+                                "AnTT step unsupported for {} invariant `{}`: initial state only, Z3 checks induction",
+                                p.word.prim, inv.name
+                            ),
+                        ));
+                    }
+                    format!("pred_{i} {}", p.word.init)
+                }
+            };
+            emit(format!("pub initial_{i} : {goal} ≡ true"));
+            emit(format!("initial_{i} = refl"));
+            out.lemmas.push(format!("initial_{i}"));
+            out.initial += 1;
+            // Each lemma quantifies over the entire byte, including all the
+            // inputs that wrap. A failed CAS and stutter preserve x trivially.
+            for (j, update) in updates.iter().enumerate() {
+                let step = format!("step_{i}_{j}");
+                let lemma = format!("closure_{i}_{j}");
+                emit(format!("abbrev {step} : ℕ → Bool"));
+                emit(format!("{step} x = not (pred_{i} x) || pred_{i} {update}"));
+                emit(format!("pub {lemma} : (x : ℕ) → x < 256 → {step} x ≡ true"));
+                emit(format!("{lemma} = of_all_below 256 {step} refl"));
+                out.lemmas.push(lemma);
+                out.steps += 1;
+            }
+        }
+        out
+    }
+}
+
+fn compare(p: &Predicate<'_>) -> String {
+    let mut a = p
+        .mask
+        .map_or_else(|| "x".to_owned(), |mask| format!("(bit_and x {mask})"));
+    let mut b = p.constant.to_string();
+    // Rotating both sides by half the modulus turns signed order into
+    // unsigned order. Do this after masking, including for i64::MIN.
+    if p.word.prim.starts_with('i') && !matches!(p.comparison, Comparison::Eq | Comparison::Ne) {
+        let modulus = 1u128 << p.word.bits;
+        let half = modulus / 2;
+        a = format!("(({a} + {half}) % {modulus})");
+        b = ((u128::from(p.constant) + half) % modulus).to_string();
+    }
+    match p.comparison {
+        Comparison::Eq => format!("eqb {a} {b}"),
+        Comparison::Ne => format!("not (eqb {a} {b})"),
+        Comparison::Lt => format!("ltb {a} {b}"),
+        Comparison::Le => format!("leb {a} {b}"),
+        Comparison::Gt => format!("ltb {b} {a}"),
+        Comparison::Ge => format!("leb {b} {a}"),
+    }
+}
+
+fn byte_update(update: Update) -> String {
+    match update {
+        Update::Set(value) => value.to_string(),
+        Update::Cas(old, new) => format!("(cond (eqb x {old}) {new} x)"),
+        Update::Fetch(op, value) => match op {
+            FetchOp::Add => format!("((x + {value}) % 256)"),
+            FetchOp::Sub => format!("((x + {}) % 256)", 256 - value),
+            FetchOp::And => format!("(bit_and x {value})"),
+            FetchOp::Or => format!("(bit_or x {value})"),
+            FetchOp::Xor => format!("(bit_xor x {value})"),
+        },
+    }
+}

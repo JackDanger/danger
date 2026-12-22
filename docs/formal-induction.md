@@ -79,6 +79,61 @@ and Z3's answers are trusted inputs to that theorem. Run `proofs/check.sh` for t
 `cargo test -p dangerc formal::` with Z3 available for the translation
 and live solver checks.
 
+## Checking the same model with AnTT
+
+With a prebuilt AnTT checker, `danger check even.dg --prove --json` runs
+both backends. Set `ANTT` to the executable and `ANTT_HOME` to the
+`rattle/antt` directory containing `lib/native`. Without overrides, Danger
+looks under its own `rattle/antt` for a release or debug build. An ordinary
+`check` does not start AnTT. With no configured checker and no project
+proofs, a proof request reports that it skipped AnTT. The Z3 induction
+checks and explorer are still required. An explicit checker that cannot
+run or a project requiring a missing checker fails the request.
+
+The compiler shares the validated word widths, two’s-complement literals,
+masks and update operations with the SMT backend. It generates a separate
+AnTT library for the model. Each initial lemma reduces the actual predicate
+at the declared initial value to `true`. For `u8` and `i8`, each distinct
+writer also gets a lemma stating that every byte satisfying the predicate
+still satisfies it after that update. AnTT checks all 256 inputs with
+`native.Bool.of_all_below`. Arithmetic wraps modulo 256. Signed comparisons
+order the bit patterns after rotating by half the modulus. A failed
+compare-and-swap preserves the old byte. For wider words AnTT checks only
+the initial predicate and reports that limit when the word has writers.
+Z3 checks induction at every supported width. Neither backend takes an
+unsupported expression as an assumption. The separate translation
+validator handles supported `tv_` contracts.
+
+[FormalInduction.antt](../proofs/src/FormalInduction.antt) proves in
+`from_byte_lemmas` that the initial and per-update facts imply preservation
+along any finite sequence of byte updates. The theorem assumes updates
+produce bytes. Applying it to a program relies on the compiler accurately
+covering its writers, and on AnTT’s kernel and native natural-number
+operations. Run `proofs/check.sh` to check the theorem. With `ANTT` and
+`ANTT_HOME` set, `cargo test -p dangerc --test antt_integration` exercises
+both successful and failing generated proofs.
+
+### Hand-written project proofs
+
+Danger also checks the nearest `proofs/src` up to the containing Cargo
+package. It copies the actual `.antt` files recursively, preserving
+`Lib.antt`, nested modules and any project-owned `Obligations.antt`.
+Without a root module, Danger lists the top-level modules in a generated
+root. This convention uses the standard and native libraries and the
+`nat` extension from `proofs/check.sh`. A project can supply a name in
+`proofs/antt-project.json`. Other manifest options and symlinked source
+entries are unsupported. Project declarations and model lemmas have
+separate results. A hand-written proof establishes only its own statement.
+
+Each invocation asks for fresh kernel reports using
+`antt report --declared --no-cache`. Success requires accepted reports
+covering every staged file and generated lemma, with no holes, additional
+assumptions or rejected declarations. Generated errors identify the
+model’s source line. Hand-written proof errors identify the source module.
+Projects shared by several selected models are checked once per invocation.
+Danger checks the selected paths and file contents again before publishing
+the verdict. It ignores old `DANGER_ANTT_CACHE` marker files.
+
 ## Runtime SMT API
 
 `danger_rt::engines::smt_induction::prove_inductive` checks caller-written

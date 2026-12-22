@@ -11,8 +11,10 @@ use crate::ast::{FetchOp, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, St
 use crate::formal::Finding;
 use crate::lexer::{Kind, Token};
 
-pub fn analyze_with_smt(module: &str, program: &Program, use_smt: bool) -> Vec<Finding> {
-    if !use_smt {
+pub(super) type Lowered<'a> = Result<Words<'a>, String>;
+
+pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<&Lowered<'_>>) -> Vec<Finding> {
+    let Some(lowered) = lowered else {
         return program
             .invariants
             .iter()
@@ -25,12 +27,12 @@ pub fn analyze_with_smt(module: &str, program: &Program, use_smt: bool) -> Vec<F
                 )
             })
             .collect();
-    }
+    };
     if program.invariants.is_empty() {
         return vec![Finding::error(module, "unbounded", None, "--prove requires a state invariant")];
     }
 
-    let words = match lower_program(program) {
+    let words = match lowered {
         Ok(words) => words,
         Err(reason) => return vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))],
     };
@@ -39,7 +41,7 @@ pub fn analyze_with_smt(module: &str, program: &Program, use_smt: bool) -> Vec<F
         .iter()
         .map(|inv| {
             let line = inv.expr.first().map(|t| t.line);
-            let result = query(&words, &inv.expr).and_then(Obligation::prove);
+            let result = query(words, &inv.expr).and_then(Obligation::prove);
             match result {
                 Ok(()) => Finding::pass(
                     module,
@@ -58,19 +60,45 @@ pub fn analyze_with_smt(module: &str, program: &Program, use_smt: bool) -> Vec<F
         .collect()
 }
 
-type Words<'a> = BTreeMap<&'a str, Word<'a>>;
+pub(super) type Words<'a> = BTreeMap<&'a str, Word<'a>>;
 
-struct Word<'a> {
-    prim: &'a str,
-    bits: u32,
-    init: String,
-    writes: BTreeSet<String>,
+// The solver and AnTT use these same checked bit patterns and transitions.
+// Neither emitted proof can contain raw source tokens.
+pub(super) struct Word<'a> {
+    pub prim: &'a str,
+    pub bits: u32,
+    pub init: u64,
+    pub writes: Vec<Update>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Update {
+    Set(u64),
+    Fetch(FetchOp, u64),
+    Cas(u64, u64),
+}
+
+pub(super) struct Predicate<'a> {
+    pub word: &'a Word<'a>,
+    pub mask: Option<u64>,
+    pub constant: u64,
+    pub comparison: Comparison,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 impl Word<'_> {
     // Only validated numbers reach SMT. In particular, signed comparisons and
     // the single representable minimum negative value use the declared width.
-    fn literal(&self, tokens: &[Token]) -> Result<String, String> {
+    fn literal(&self, tokens: &[Token]) -> Result<u64, String> {
         let invalid = || format!("expected an in-range integer literal of type `{}`", self.prim);
         let signed = self.prim.starts_with('i');
         let (negative, token) = match tokens {
@@ -84,37 +112,30 @@ impl Word<'_> {
         if magnitude >= limit && !(negative && magnitude == limit) {
             return Err(invalid());
         }
-        let value = if negative { (modulus - magnitude) % modulus } else { magnitude };
-        Ok(format!("(_ bv{value} {})", self.bits))
+        let value = if negative {
+            (modulus - magnitude) % modulus
+        } else {
+            magnitude
+        };
+        Ok(value as u64)
     }
 
     fn record(&mut self, op: &Op) -> Result<(), String> {
         let update = match op {
-            Op::Store { value, .. } | Op::Swap { value, .. } => self.literal(value)?,
-            Op::Fetch { kind, value, .. } => {
-                // Atomic fetch arithmetic wraps. This also includes every successful
-                // checked model step. Inductiveness does not prove overflow freedom.
-                let f = match kind {
-                    FetchOp::Add => "bvadd",
-                    FetchOp::Sub => "bvsub",
-                    FetchOp::And => "bvand",
-                    FetchOp::Or => "bvor",
-                    FetchOp::Xor => "bvxor",
-                };
-                format!("({f} x {})", self.literal(value)?)
-            }
-            Op::Cas { old, new, .. } => {
-                format!("(ite (= x {}) {} x)", self.literal(old)?, self.literal(new)?)
-            }
+            Op::Store { value, .. } | Op::Swap { value, .. } => Update::Set(self.literal(value)?),
+            // Atomic fetch arithmetic wraps, including every successful checked
+            // model step. Inductiveness does not prove overflow freedom.
+            Op::Fetch { kind, value, .. } => Update::Fetch(*kind, self.literal(value)?),
+            Op::Cas { old, new, .. } => Update::Cas(self.literal(old)?, self.literal(new)?),
             Op::Load { until: None, .. } => return Ok(()),
             _ => return Err("unsupported atomic operation".into()),
         };
-        self.writes.insert(format!("(= y {update})"));
+        self.writes.push(update);
         Ok(())
     }
 }
 
-fn lower_program(program: &Program) -> Result<Words<'_>, String> {
+pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
     let (_, infos) = crate::sema::analyze(program).map_err(|e| e.to_string())?;
     // Translation validation removes only the guarantees it has already proved.
     // A remaining contract can neither supply an assumption nor inherit a pass.
@@ -158,7 +179,7 @@ fn lower_program(program: &Program) -> Result<Words<'_>, String> {
             "i64" | "u64" => 64,
             _ => return Err(format!("unsupported atomic type `{prim}`")),
         };
-        let mut word = Word { prim, bits, init: String::new(), writes: BTreeSet::new() };
+        let mut word = Word { prim, bits, init: 0, writes: Vec::new() };
         word.init = word.literal(&shared.init)?;
         words.insert(&shared.name, word);
     }
@@ -250,7 +271,7 @@ impl Obligation {
 
 // Match the whole predicate. No source identifier or unchecked token is copied
 // into the query. Other words, reads, and failed CAS operations stutter on x.
-fn query(words: &Words<'_>, predicate: &[Token]) -> Result<Obligation, String> {
+pub(super) fn predicate<'a>(words: &'a Words<'a>, predicate: &[Token]) -> Result<Predicate<'a>, String> {
     let unsupported = "expected a comparison between one atomic word (optionally masked) and a literal";
     let tokens = unparen(predicate);
     if tokens.iter().any(|t| t.is("&&") || t.is("||")) {
@@ -266,35 +287,78 @@ fn query(words: &Words<'_>, predicate: &[Token]) -> Result<Obligation, String> {
     let (term, constant) = if reversed { (rhs, lhs) } else { (lhs, rhs) };
     let (name, rest) = term.split_first().ok_or(unsupported)?;
     let word = words.get(name.text.as_str()).ok_or(unsupported)?;
-    let term = match rest {
-        [] => "x".to_string(),
-        [and, mask @ ..] if and.is("&") => format!("(bvand x {})", word.literal(mask)?),
+    let mask = match rest {
+        [] => None,
+        [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
         _ => return Err(unsupported.into()),
     };
     let constant = word.literal(constant)?;
-    let (a, b) = if reversed { (constant, term) } else { (term, constant) };
-    let compare = match (tokens[i].text.as_str(), word.prim.starts_with('i')) {
-        ("==", _) => "=",
-        ("!=", _) => "distinct",
-        ("<", true) => "bvslt",
-        ("<", false) => "bvult",
-        ("<=", true) => "bvsle",
-        ("<=", false) => "bvule",
-        (">", true) => "bvsgt",
-        (">", false) => "bvugt",
-        (">=", true) => "bvsge",
-        (">=", false) => "bvuge",
+    let comparison = match (tokens[i].text.as_str(), reversed) {
+        ("==", _) => Comparison::Eq,
+        ("!=", _) => Comparison::Ne,
+        ("<", false) | (">", true) => Comparison::Lt,
+        ("<=", false) | (">=", true) => Comparison::Le,
+        (">", false) | ("<", true) => Comparison::Gt,
+        (">=", false) | ("<=", true) => Comparison::Ge,
         _ => return Err(unsupported.into()),
     };
+    Ok(Predicate {
+        word,
+        mask,
+        constant,
+        comparison,
+    })
+}
+
+fn query(words: &Words<'_>, tokens: &[Token]) -> Result<Obligation, String> {
+    let Predicate {
+        word,
+        mask,
+        constant,
+        comparison,
+    } = predicate(words, tokens)?;
     let bits = word.bits;
-    let writes = word.writes.iter().cloned().collect::<Vec<_>>().join(" ");
+    let literal = |value: u64| format!("(_ bv{value} {bits})");
+    let a = mask.map_or_else(|| "x".to_owned(), |mask| format!("(bvand x {})", literal(mask)));
+    let b = literal(constant);
+    let compare = match (comparison, word.prim.starts_with('i')) {
+        (Comparison::Eq, _) => "=",
+        (Comparison::Ne, _) => "distinct",
+        (Comparison::Lt, true) => "bvslt",
+        (Comparison::Lt, false) => "bvult",
+        (Comparison::Le, true) => "bvsle",
+        (Comparison::Le, false) => "bvule",
+        (Comparison::Gt, true) => "bvsgt",
+        (Comparison::Gt, false) => "bvugt",
+        (Comparison::Ge, true) => "bvsge",
+        (Comparison::Ge, false) => "bvuge",
+    };
+    let mut writes = BTreeSet::new();
+    for &update in &word.writes {
+        let term = match update {
+            Update::Set(value) => literal(value),
+            Update::Fetch(kind, value) => {
+                let f = match kind {
+                    FetchOp::Add => "bvadd",
+                    FetchOp::Sub => "bvsub",
+                    FetchOp::And => "bvand",
+                    FetchOp::Or => "bvor",
+                    FetchOp::Xor => "bvxor",
+                };
+                format!("({f} x {})", literal(value))
+            }
+            Update::Cas(old, new) => format!("(ite (= x {}) {} x)", literal(old), literal(new)),
+        };
+        writes.insert(format!("(= y {term})"));
+    }
+    let writes = writes.into_iter().collect::<Vec<_>>().join(" ");
     Ok(Obligation {
         declarations: format!(
             "(define-fun inv ((x (_ BitVec {bits}))) Bool ({compare} {a} {b}))\n\
              (declare-const x (_ BitVec {bits}))\n\
              (declare-const y (_ BitVec {bits}))"
         ),
-        initial: format!("(= x {})", word.init),
+        initial: format!("(= x {})", literal(word.init)),
         transition: format!("(or (= y x) {writes})"),
     })
 }
@@ -332,7 +396,8 @@ mod tests {
             "shared x: u8 = 0; proc p { let v = load x; store x = v; } invariant bad: x >= 0;",
             "shared x: u8 = 0; proc p { loop { f(); } } invariant bad: x >= 0;",
         ] {
-            let findings = analyze_with_smt("test", &parse(src), true);
+            let program = parse(src);
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
             assert!(!findings.is_empty());
             for finding in findings {
                 assert_eq!(finding.severity, Severity::Error, "{src}");
@@ -399,7 +464,8 @@ mod tests {
             ("u16", "2", "fetch x |= 4; fetch x &= 0xff; fetch x ^= 6;", "x & 1 == 0", "proved inductive"),
         ] {
             let src = format!("shared x: {ty} = {init}; proc p[i in 0..2] {{ {body} }} invariant test: {predicate};");
-            let findings = analyze_with_smt("test", &parse(&src), true);
+            let program = parse(&src);
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
             assert_eq!(findings.len(), 1);
             let severity = if expected == "proved inductive" { Severity::Pass } else { Severity::Error };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
