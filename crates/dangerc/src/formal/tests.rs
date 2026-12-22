@@ -176,7 +176,7 @@ fn checks_csl_dpor_and_secret_branching() {
 }
 
 #[test]
-fn checks_mpst_orphan_and_cycle_detection() {
+fn compares_both_endpoints_and_flags_the_extra_send() {
     let src = r#"
         enum Msg { Ping(u64), Pong(u64), Orphan(u64) }
         proc a {
@@ -196,7 +196,7 @@ fn checks_mpst_orphan_and_cycle_detection() {
     let prog = parse_dg(src);
     let report = analyze_program("mpst", Path::new("mpst.dg"), &prog, MemoryModel::Rc11, false);
     assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.message.contains("Orphan")));
-    assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.severity == Severity::Error));
+    assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.severity == Severity::Warning));
 }
 
 #[test]
@@ -299,4 +299,15 @@ fn timing_reports_neither_invented_probabilities_nor_leaks_from_constant_compari
         assert_eq!(findings.iter().any(|f| f.analysis == "const-time"), sensitive);
         assert!(findings.iter().all(|f| f.analysis != "spectre-v1" && f.severity != Severity::Pass));
     }
+}
+
+#[test]
+fn session_labels_require_a_matching_real_receive_in_the_same_position() {
+    let source = "enum Msg { Ping, Pong }
+        proc a { send to b: Msg::Ping; receive { Msg::Pong => {} } }
+        proc b { receive { Msg::Ping => {} } send to a: Msg::Pong; }";
+    let checked = |text: &str| super::session::analyze("pair", &parse_dg(text))[0].severity;
+    assert_eq!(checked(source), Severity::Pass);
+    assert_eq!(checked(&source.replace("Msg::Pong =>", "Msg::Ping =>")), Severity::Warning);
+    assert_eq!(checked(&source.replace("Msg::Pong =>", "_ =>")), Severity::Info);
 }

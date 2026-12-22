@@ -1,130 +1,100 @@
-//! Multiparty Session Types (MPST) verification wired directly to
-//! `danger_rt::engines::mpst_engine::{GlobalType, are_dual, project}`.
-
-use std::collections::{HashMap, HashSet};
-
-use danger_rt::engines::mpst_engine::{are_dual, project, GlobalType};
-
-use crate::ast::{Program, Stmt, StmtKind};
+//! Compare the actual two endpoint traces. Projecting both from a sequence
+//! inferred solely from sends would manufacture the expected receives.
+use crate::ast::{Proc, Program, Stmt, StmtKind};
 use crate::formal::Finding;
-use crate::lexer::render;
+use crate::lexer::{render, Token};
+use danger_rt::engines::mpst_engine::{are_dual, LocalType};
+
+fn network(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| {
+        matches!(stmt.kind, StmtKind::Send { .. } | StmtKind::Receive { .. })
+            || stmt.children().iter().any(|child| network(child))
+    })
+}
+
+fn label(tokens: &[Token]) -> Option<String> {
+    let head = tokens
+        .iter()
+        .position(|t| t.is("(") || t.is("{"))
+        .unwrap_or(tokens.len());
+    let path = &tokens[..head];
+    if path.len() < 3
+        || !path[1].is("::")
+        || path.iter().enumerate().any(|(i, t)| {
+            if i % 2 == 0 {
+                !t.is_ident()
+            } else {
+                !t.is("::")
+            }
+        })
+    {
+        return None;
+    }
+    Some(render(path).replace(' ', ""))
+}
+
+// Compare each pair separately to avoid building arbitrarily deep recursive
+// types. This check concerns the labels and directions only.
+fn endpoint(proc: &Proc, peer: &str) -> Option<Vec<(String, LocalType)>> {
+    if proc.index.is_some()
+        || proc.dormant
+        || proc.only.is_some()
+        || proc
+            .mailbox
+            .as_ref()
+            .is_some_and(|m| m.lossy || m.duplicating || m.unordered)
+    {
+        return None;
+    }
+    proc.body.iter().map(|stmt| {
+        let (label, send) = match &stmt.kind {
+            StmtKind::Send { target, message } if matches!(target.as_slice(), [name] if name.is(peer)) =>
+                (label(message)?, true),
+            StmtKind::Receive { arms, defers, timeout: None, .. } if defers.is_empty() => {
+                let [arm] = arms.as_slice() else { return None };
+                if !arm.body.is_empty() || arm.guard.is_some() { return None; }
+                (label(&arm.pattern)?, false)
+            }
+            _ => return None,
+        };
+        let cont = Box::new(LocalType::End);
+        let action = if send {
+            LocalType::Send { to: peer.to_owned(), label: label.clone(), payload: String::new(), cont }
+        } else {
+            LocalType::Recv { from: peer.to_owned(), label: label.clone(), payload: String::new(), cont }
+        };
+        Some((label, action))
+    }).collect()
+}
 
 pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let mut exchanges: Vec<(String, String, String)> = Vec::new(); // (from, to, label)
-    let mut sent: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut recv: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut has_msgs = false;
-
-    for proc in &program.procs {
-        collect_msgs(&proc.name, &proc.body, &mut exchanges, &mut sent, &mut recv, &mut has_msgs);
+    if !program.procs.iter().any(|p| network(&p.body)) {
+        return Vec::new();
     }
-
-    if !has_msgs {
-        return findings;
-    }
-
-    // Build real GlobalType chain and run end-point projection + duality check.
-    let mut global = GlobalType::End;
-    for (from, to, label) in exchanges.iter().rev() {
-        global = GlobalType::Send {
-            from: from.clone(),
-            to: to.clone(),
-            label: label.clone(),
-            payload: "any".to_owned(),
-            cont: Box::new(global),
+    let unsupported = || {
+        vec![Finding::info(module, "mpst", None,
+        "no binary label check: expected two straight-line endpoints with direct messages and single receive arms")]
+    };
+    let [a, b] = program.procs.as_slice() else {
+        return unsupported();
+    };
+    let (Some(left), Some(right)) = (endpoint(a, &b.name), endpoint(b, &a.name)) else {
+        return unsupported();
+    };
+    for i in 0..left.len().max(right.len()) {
+        if let (Some((_, x)), Some((_, y))) = (left.get(i), right.get(i)) {
+            if are_dual(x, y) {
+                continue;
+            }
+        }
+        let at = |seq: &[(String, LocalType)]| {
+            seq.get(i)
+                .map_or_else(|| "end".to_owned(), |(label, _)| label.clone())
         };
+        return vec![Finding::warn(module, "mpst", None, format!(
+            "endpoint labels or directions differ at exchange {}: {} and {}. The explorer checks asynchronous behavior",
+            i+1, at(&left), at(&right)))];
     }
-
-    let mut proj_err = false;
-    let mut locals = HashMap::new();
-    for proc in &program.procs {
-        match project(&global, &proc.name) {
-            Ok(lt) => {
-                locals.insert(proc.name.clone(), lt);
-            }
-            Err(err) => {
-                proj_err = true;
-                findings.push(Finding::error(module, "mpst", None, format!("MPST projection error: {err}")));
-            }
-        }
-    }
-
-    // Check pairwise duality when exactly two roles exchange messages.
-    if !proj_err && locals.len() == 2 {
-        let mut iter = locals.iter();
-        if let (Some((r1, t1)), Some((r2, t2))) = (iter.next(), iter.next()) {
-            if !are_dual(t1, t2) {
-                findings.push(Finding::warn(
-                    module,
-                    "mpst",
-                    None,
-                    format!("MPST roles `{r1}` and `{r2}` are not exact binary duals"),
-                ));
-            }
-        }
-    }
-
-    let mut orphans = 0usize;
-    for (msg, senders) in &sent {
-        if !recv.contains_key(msg) {
-            orphans += 1;
-            let from: Vec<&str> = senders.iter().map(String::as_str).collect();
-            findings.push(Finding::error(
-                module,
-                "mpst",
-                None,
-                format!("orphan message `{msg}` sent by [{}] has no matching `receive` arm", from.join(", ")),
-            ));
-        }
-    }
-
-    if !proj_err && orphans == 0 {
-        findings.push(Finding::pass(
-            module,
-            "mpst",
-            None,
-            format!("MPST projection verified: {} exchange(s), {} role(s)", exchanges.len(), locals.len()),
-        ));
-    }
-
-    findings
-}
-
-fn collect_msgs(
-    proc_name: &str,
-    stmts: &[Stmt],
-    exchanges: &mut Vec<(String, String, String)>,
-    sent: &mut HashMap<String, HashSet<String>>,
-    recv: &mut HashMap<String, HashSet<String>>,
-    has_msgs: &mut bool,
-) {
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::Send { target, message } => {
-                *has_msgs = true;
-                let label = extract_msg_name(&render(message));
-                let tgt = render(target).trim().to_owned();
-                exchanges.push((proc_name.to_owned(), tgt, label.clone()));
-                sent.entry(label).or_default().insert(proc_name.to_owned());
-            }
-            StmtKind::Receive { arms, .. } => {
-                *has_msgs = true;
-                for arm in arms {
-                    let label = extract_msg_name(&render(&arm.pattern));
-                    recv.entry(label).or_default().insert(proc_name.to_owned());
-                }
-            }
-            _ => {}
-        }
-        for child in stmt.children() {
-            collect_msgs(proc_name, child, exchanges, sent, recv, has_msgs);
-        }
-    }
-}
-
-fn extract_msg_name(rendered: &str) -> String {
-    let head = rendered.split('(').next().unwrap_or(rendered);
-    let head = head.split('{').next().unwrap_or(head);
-    head.trim().replace(' ', "")
+    vec![Finding::pass(module, "mpst", None, format!(
+        "{} pairs of send/receive labels and directions match. Payloads and progress are outside this check", left.len()))]
 }
