@@ -11,13 +11,18 @@ import tempfile
 import time
 
 
-def model(rounds, workers):
+def model(rounds, workers, liveness=False):
     if workers == 1:
         worker = "worker"
         invariant = "count <= ROUNDS"
     else:
         worker = "worker[i in 0..2]"
         invariant = "!(worker[0].done() && worker[1].done()) || count == 2 * ROUNDS"
+    properties = ""
+    if liveness:
+        properties = f"""property finishes: eventually count == {workers} * ROUNDS;
+property stable: eventually always count == {workers} * ROUNDS;
+"""
     return f"""param ROUNDS: u64 = {rounds:_};
 shared count: u64 = 0;
 proc {worker} {{
@@ -28,11 +33,11 @@ proc {worker} {{
     }}
 }}
 invariant count_ok: {invariant};
-expect [] => pass;
+{properties}expect [] => pass;
 """
 
 
-def run(cli, source, scratch, fine, total, transitions, limit=None, memory=None, no_disk=False):
+def run(cli, source, scratch, fine, total, transitions, liveness, limit=None, memory=None, no_disk=False):
     env = os.environ.copy()
     # Resolve against the caller before changing to the generated model's directory.
     if env.get("DANGER_HOME"):
@@ -88,6 +93,12 @@ def run(cli, source, scratch, fine, total, transitions, limit=None, memory=None,
     spilled = f"storing older states in a temporary file in {scratch}" in data["stderr"]
     if memory is not None and spilled != (not no_disk):
         raise RuntimeError(f"{command} unexpected spill behavior: {data}")
+    if liveness and passed:
+        for name in ("finishes", "stable"):
+            if f"liveness `{name}` holds" not in data["stdout"]:
+                raise RuntimeError(f"{name} missing from successful check: {data}")
+        if source.stem == "square" and memory and "storing liveness edges" not in data["stderr"]:
+            raise RuntimeError("the grid did not exercise the graph file")
     return elapsed, data["states"], data["outcome"], spilled
 
 
@@ -99,12 +110,12 @@ def measure(args, cli, folder):
         probes.append(("long", 50_000_001, 1))
     for name, rounds, workers in probes:
         source = folder / f"{name}.dg"
-        source.write_text(model(rounds, workers), encoding="utf-8")
+        source.write_text(model(rounds, workers, args.liveness), encoding="utf-8")
         # Each worker has its initial position, one per increment, and done.
         width = rounds + 2
         total = width ** workers
         transitions = workers * (width - 1) * width ** (workers - 1)
-        common = (cli, source, scratch, args.fine, total, transitions)
+        common = (cli, source, scratch, args.fine, total, transitions, args.liveness)
         # Compile this model outside the timed runs. Verify the cutoff too.
         run(*common, limit=1)
         cases = [("default", {})]
@@ -121,6 +132,7 @@ def measure(args, cli, folder):
                 samples.append(elapsed)
             median = statistics.median(samples)
             yield {
+                "liveness": args.liveness,
                 "model": name, "case": case, "fine": args.fine, "outcome": outcome,
                 "states": states, "transitions": transitions if outcome == "pass" else None,
                 "max_states": options.get("limit"), "spilled": spilled, "seconds": samples,
@@ -134,6 +146,7 @@ def main():
     parser.add_argument("--cli", default="danger", help="Danger executable (default: danger on PATH)")
     parser.add_argument("--work-dir", type=Path, help="parent for the private build and scratch directories")
     parser.add_argument("--large", action="store_true", help="include a 50,000,003-state chain")
+    parser.add_argument("--liveness", action="store_true", help="check eventual completion and persistence")
     parser.add_argument("--fine", action="store_true", help="check with fine atomicity")
     parser.add_argument("--repeat", type=int, default=1, help="timed runs per case (default: 1)")
     parser.add_argument("--json", action="store_true", help="emit all verified samples as JSON")

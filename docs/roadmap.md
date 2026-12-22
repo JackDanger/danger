@@ -177,8 +177,8 @@ Rewrite the explorer in Danger and add what the prototype lacks:
   - symmetry reduction over `proc` index sets;
   - partial-order reduction, using the mover classes DIR already computes.
 - **Disk-backed state storage.** The [local checker](explorer.md#local-state-storage)
-  already pages discovery records to disk. Extend paging to the liveness graph
-  and MIR component table.
+  already pages discovery records and liveness edges to disk. Extend paging to
+  the MIR component table and cycle-search stack.
 
 The checker's parallel exploration is itself concurrent code with shared state. Model its core in
 Danger and check it with the previous checker before trusting it.

@@ -162,6 +162,34 @@ rows imply equal lists while dictionary bindings remain stable
 faithful storage and a correct equality test. They do not verify the
 operating system or the model's Rust implementations.
 
+## Liveness storage
+
+For `leads_to` and `eventually always`, the local checker records one bit per
+predicate per state and stores transitions in discovery order. A transition
+retains its target, process, mailbox sender and spurious flag. Consecutive
+states with identical lists share one row. An otherwise unused target code
+means the next discovery number. A chain can therefore share one row for
+every 2,048 states. State numbers and edge counts still use the host width.
+
+The checker writes batches of complete pages to a private file once their
+size reaches half the snapshot allowance. In this case the graph file and
+the discovery log share the same free-space reserve and disk limit. An
+error writing or reading a required page stops verification. The page
+index, current page, eight cached pages and cycle search still use RAM.
+Very large branching factors or strongly connected graphs can exhaust it.
+
+If every non-spurious transition increases the state number, no such
+transition can lie on a cycle. The checker also tests the goal wherever
+the program could stop or stutter forever under the selected fairness
+conditions. If every such state satisfies the goal, the property holds
+without a cycle search. Otherwise it uses the ordinary property checks.
+The [liveness proofs](../proofs/src/LivePages.antt) cover the next-state
+marker, repeated row lookup and this sufficient pass condition
+(`no_bad_lasso`). They assume the finite lasso characterization, faithful
+storage and correct classification of fair stopping points. The graph
+tests compare cyclic components against transitive closure on all
+three-state graphs and subsets.
+
 ## MIR component storage
 
 Two machines can reach the same normalized state with different allocation

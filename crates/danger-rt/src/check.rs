@@ -5,7 +5,9 @@ use std::io;
 use std::mem::size_of;
 use std::rc::Rc;
 
+mod graph;
 mod history;
+use graph::{Flags, Graph};
 #[doc(hidden)]
 pub mod packed;
 #[cfg(test)]
@@ -256,7 +258,7 @@ fn fingerprint<S: Hash>(s: &S) -> u64 {
 
 /// A transition in the explored graph. `sender` is set when the step received a message from a
 /// pairwise-FIFO mailbox: receiving from a given sender is an action under strong fairness.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Edge {
     to: usize,
     pid: u16,
@@ -273,12 +275,19 @@ const STRONG_PROCESS: u16 = u16::MAX - 1;
 const ROOT: usize = usize::MAX;
 
 struct Liveness {
-    edges: Vec<Vec<Edge>>,
-    enabled: Vec<u64>,
-    p: Vec<Vec<bool>>,
-    q: Vec<Vec<bool>>,
-    persistent: Vec<Vec<bool>>,
+    edges: Graph,
+    p: Vec<Flags>,
+    q: Vec<Flags>,
+    persistent: Vec<Flags>,
+    // A finite forward graph can only have fair infinite stuttering
+    // at states with no fairness obligation. Record the goal there
+    // even if all of the corresponding edge pages are later spilled.
+    goals_at_rest: Vec<bool>,
+    persistent_at_rest: Vec<bool>,
+    fair: u64,
 }
+
+type Component = (Vec<usize>, HashSet<usize>);
 
 static PANIC_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -456,11 +465,13 @@ impl<M: Model> Explorer<M> {
         let checks_liveness = !properties.is_empty() || !persistence.is_empty();
         SPLITS_LOCKS.store(checks_liveness, std::sync::atomic::Ordering::Relaxed);
         let liveness = checks_liveness.then(|| Liveness {
-            edges: Vec::new(),
-            enabled: Vec::new(),
-            p: vec![Vec::new(); properties.len()],
-            q: vec![Vec::new(); properties.len()],
-            persistent: vec![Vec::new(); persistence.len()],
+            edges: Graph::default(),
+            p: vec![Flags::default(); properties.len()],
+            q: vec![Flags::default(); properties.len()],
+            persistent: vec![Flags::default(); persistence.len()],
+            goals_at_rest: vec![true; properties.len()],
+            persistent_at_rest: vec![true; persistence.len()],
+            fair: (0..processes).filter(|&p| M::is_fair(p)).fold(0, |mask, p| mask | 1 << p),
         });
         Explorer {
             name: name.to_string(),
@@ -485,8 +496,6 @@ impl<M: Model> Explorer<M> {
     fn admit(&mut self, state: &M::State, hash: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
         let id = self.history.push(hash, parent, pid, choice)?;
         if let Some(live) = &mut self.liveness {
-            live.edges.push(Vec::new());
-            live.enabled.push(0);
             for (k, property) in self.properties.iter().enumerate() {
                 live.p[k].push((property.p)(state));
                 live.q[k].push((property.q)(state));
@@ -617,7 +626,10 @@ impl<M: Model> Explorer<M> {
             cursor += 1;
             let state = self.state(current)?;
             if current != 0 && !self.constraints.iter().all(|c| (c.holds)(&state)) {
-                if self.liveness.is_some() { self.outside.insert(current); }
+                if let Some(live) = &mut self.liveness {
+                    self.outside.insert(current);
+                    live.edges.finish(current, &mut self.history)?;
+                }
                 continue;
             }
             let mut enabled = 0u64;
@@ -709,12 +721,20 @@ impl<M: Model> Explorer<M> {
                         self.remember(next, cursor)?;
                     }
                     if let Some(live) = &mut self.liveness {
-                        live.edges[current].push(Edge { to: target, pid: pid as u16, sender, spurious });
+                        live.edges.push(Edge { to: target, pid: pid as u16, sender, spurious })?;
                     }
                 }
             }
             if let Some(live) = &mut self.liveness {
-                live.enabled[current] = enabled;
+                if enabled & live.fair == 0 && live.edges.no_strong_action() {
+                    for (goal, all) in live.q.iter().zip(&mut live.goals_at_rest) {
+                        *all &= goal.get(current);
+                    }
+                    for (goal, all) in live.persistent.iter().zip(&mut live.persistent_at_rest) {
+                        *all &= goal.get(current);
+                    }
+                }
+                live.edges.finish(current, &mut self.history)?;
             }
             if enabled == 0 {
                 let unfinished: Vec<usize> =
@@ -752,6 +772,9 @@ impl<M: Model> Explorer<M> {
         if M::weak_orderings() && self.liveness.is_some() {
             println!("robust: every race in every explored execution is between two seqcst accesses");
             println!("assuming every write eventually becomes visible to every thread (needed for liveness under weak orderings)");
+        }
+        if let Some(live) = &mut self.liveness {
+            live.edges.seal();
         }
         let mut verdict = Verdict::Pass;
         for k in 0..self.properties.len() {
@@ -844,20 +867,25 @@ impl<M: Model> Explorer<M> {
         let name = &self.properties[k].name;
         let (p, q) = (&live.p[k], &live.q[k]);
         let count = self.history.len();
+        if live.edges.all_forward() && live.goals_at_rest[k] {
+            let triggers = (0..count).filter(|&id| p.get(id) && !q.get(id)).count();
+            println!("liveness `{name}` holds (triggered in {triggers} states)");
+            return Ok(true);
+        }
         let mut reached_from = vec![ROOT; count];
         let mut pending = vec![false; count];
         let mut queue = VecDeque::new();
-        for id in 0..count {
-            if p[id] && !q[id] {
-                pending[id] = true;
+        for (id, waiting) in pending.iter_mut().enumerate() {
+            if p.get(id) && !q.get(id) {
+                *waiting = true;
                 queue.push_back(id);
             }
         }
         let triggers = queue.len();
         while let Some(at) = queue.pop_front() {
-            for edge in &live.edges[at] {
+            for edge in live.edges.row(at)?.iter() {
                 let to = edge.to;
-                if !q[to] && !pending[to] {
+                if !q.get(to) && !pending[to] {
                     pending[to] = true;
                     reached_from[to] = at;
                     queue.push_back(edge.to);
@@ -869,7 +897,7 @@ impl<M: Model> Explorer<M> {
             let mut at = entry;
             while reached_from[at] != ROOT {
                 let before = reached_from[at];
-                let pid = live.edges[before].iter().find(|e| e.to == at).map_or(0, |e| e.pid as usize);
+                let pid = live.edges.row(before)?.iter().find(|e| e.to == at).map_or(0, |e| e.pid as usize);
                 tail.push((pid, at));
                 at = before;
             }
@@ -879,14 +907,13 @@ impl<M: Model> Explorer<M> {
             Ok(steps)
         };
 
-        let fair: u64 = (0..self.processes).filter(|&pid| M::is_fair(pid)).fold(0, |mask, pid| mask | 1 << pid);
         for (id, &is_pending) in pending.iter().enumerate() {
-            if self.outside.contains(&id) {
+            if !is_pending || self.outside.contains(&id) {
                 continue;
             }
-            let stuck = live.enabled[id] == 0;
-            let may_stutter = live.enabled[id] & fair == 0 && live.edges[id].iter().all(|e| e.sender == NO_SENDER);
-            if is_pending && (stuck || may_stutter) {
+            let row = live.edges.row(id)?;
+            if row.permits_stutter(live.fair) {
+                let stuck = row.get(0).is_none();
                 println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
                 println!("  The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
                 self.print_behavior(&prefix_to(id)?, None)?;
@@ -898,13 +925,13 @@ impl<M: Model> Explorer<M> {
                 return Ok(false);
             }
         }
-        if let Some((component, members)) = self.fair_component(&pending, None) {
+        if let Some((component, members)) = self.fair_component(&pending, None)? {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
             println!("  Every fair process keeps moving in the cycle, so fairness does not rule it out: the program itself never reaches the goal.");
             let entry = component[0];
             let mut steps = prefix_to(entry)?;
             let loop_from = steps.len();
-            for (to, pid) in fair_cycle(&live.edges, entry, &members) {
+            for (to, pid) in fair_cycle(&live.edges, entry, &members, live.fair)? {
                 steps.push((pid as usize, to));
             }
             self.print_behavior(&steps, Some(loop_from))?;
@@ -921,15 +948,16 @@ impl<M: Model> Explorer<M> {
     fn check_eventually_always(&self, k: usize) -> io::Result<bool> {
         let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
         let name = &self.persistence[k].name;
-        let outside_p: Vec<bool> = live.persistent[k].iter().map(|holds| !holds).collect();
-        let fair: u64 = (0..self.processes).filter(|&pid| M::is_fair(pid)).fold(0, |mask, pid| mask | 1 << pid);
+        if live.edges.all_forward() && live.persistent_at_rest[k] {
+            println!("liveness `{name}` holds");
+            return Ok(true);
+        }
+        let outside_p: Vec<bool> = (0..live.edges.len()).map(|id| !live.persistent[k].get(id)).collect();
         for (id, &bad) in outside_p.iter().enumerate() {
             if !bad || self.outside.contains(&id) {
                 continue;
             }
-            let stuck = live.enabled[id] == 0;
-            let may_stutter = live.enabled[id] & fair == 0 && live.edges[id].iter().all(|e| e.sender == NO_SENDER);
-            if stuck || may_stutter {
+            if live.edges.row(id)?.permits_stutter(live.fair) {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
                 println!("  The trace ends in a state where it is false and no fair process can move again.");
                 self.print_behavior(&self.path_from_root(id)?, None)?;
@@ -937,13 +965,13 @@ impl<M: Model> Explorer<M> {
             }
         }
         let everywhere = vec![true; outside_p.len()];
-        if let Some((component, members)) = self.fair_component(&everywhere, Some(&outside_p)) {
+        if let Some((component, members)) = self.fair_component(&everywhere, Some(&outside_p))? {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
             println!("  Every fair process keeps moving in the cycle, and the cycle passes through states where it is false.");
             let entry = *component.iter().find(|&&s| outside_p[s]).unwrap_or(&component[0]);
             let mut steps = self.path_from_root(entry)?;
             let loop_from = steps.len();
-            for (to, pid) in fair_cycle(&live.edges, entry, &members) {
+            for (to, pid) in fair_cycle(&live.edges, entry, &members, live.fair)? {
                 steps.push((pid as usize, to));
             }
             self.print_behavior(&steps, Some(loop_from))?;
@@ -957,17 +985,22 @@ impl<M: Model> Explorer<M> {
     /// weak fairness for each fair process, and strong fairness for receiving from each sender.
     /// Streett-style: a component that starves some receive action loses the states where that
     /// action is enabled, and what remains is searched again.
-    fn fair_component(&self, inside: &[bool], required: Option<&[bool]>) -> Option<(Vec<usize>, HashSet<usize>)> {
-        let live = self.liveness.as_ref()?;
-        for component in strongly_connected(&live.edges, inside) {
+    fn fair_component(&self, inside: &[bool], required: Option<&[bool]>) -> io::Result<Option<Component>> {
+        let live = self.liveness.as_ref().expect("fairness requires the liveness graph");
+        if live.edges.all_forward() {
+            return Ok(None);
+        }
+        let mut components = graph::Components::new(&live.edges, inside);
+        while let Some(component) = components.next_cycle()? {
             let members: HashSet<usize> = component.iter().copied().collect();
             let mut stepped = 0u64;
             let mut sometimes_disabled = 0u64;
             let mut taken: HashSet<(u16, u16)> = HashSet::new();
             let mut offered: HashSet<(u16, u16)> = HashSet::new();
             for &s in &component {
-                sometimes_disabled |= !live.enabled[s];
-                for edge in &live.edges[s] {
+                let row = live.edges.row(s)?;
+                sometimes_disabled |= !row.enabled();
+                for edge in row.iter() {
                     if edge.spurious {
                         continue;
                     }
@@ -993,32 +1026,32 @@ impl<M: Model> Explorer<M> {
             let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
             if starved.is_empty() {
                 if required.is_none_or(|r| component.iter().any(|&s| r[s])) {
-                    return Some((component, members));
+                    return Ok(Some((component, members)));
                 }
                 continue;
             }
             let mut rest = vec![false; inside.len()];
             for &s in &component {
-                let offers_starved = live.edges[s]
+                let offers_starved = live.edges.row(s)?
                     .iter()
                     .any(|e| e.sender != NO_SENDER && starved.contains(&(e.pid, e.sender)));
                 rest[s] = !offers_starved;
             }
-            if let Some(found) = self.fair_component(&rest, required) {
-                return Some(found);
+            if let Some(found) = self.fair_component(&rest, required)? {
+                return Ok(Some(found));
             }
         }
-        None
+        Ok(None)
     }
 }
 
-fn fair_cycle(edges: &[Vec<Edge>], entry: usize, members: &HashSet<usize>) -> Vec<(usize, u16)> {
-    let shortest = |from: usize, goal: &dyn Fn(Edge) -> bool| -> Vec<(usize, u16)> {
+fn fair_cycle(edges: &Graph, entry: usize, members: &HashSet<usize>, fair: u64) -> io::Result<Vec<(usize, u16)>> {
+    let shortest = |from: usize, goal: &dyn Fn(Edge) -> bool| -> io::Result<Vec<(usize, u16)>> {
         let mut parent: HashMap<usize, (usize, u16)> = HashMap::new();
         let mut queue = VecDeque::from([from]);
         let mut seen = HashSet::from([from]);
         while let Some(at) = queue.pop_front() {
-            for &edge in &edges[at] {
+            for edge in edges.row(at)?.iter() {
                 if !members.contains(&edge.to) || edge.spurious {
                     continue;
                 }
@@ -1031,7 +1064,7 @@ fn fair_cycle(edges: &[Vec<Edge>], entry: usize, members: &HashSet<usize>) -> Ve
                         cursor = before;
                     }
                     path.reverse();
-                    return path;
+                    return Ok(path);
                 }
                 if seen.insert(edge.to) {
                     parent.insert(edge.to, (at, edge.pid));
@@ -1039,85 +1072,50 @@ fn fair_cycle(edges: &[Vec<Edge>], entry: usize, members: &HashSet<usize>) -> Ve
                 }
             }
         }
-        Vec::new()
+        Err(io::Error::other("no path between states of a liveness cycle"))
     };
-    let mut labels: Vec<(u16, u16)> = members
-        .iter()
-        .flat_map(|&s| edges[s].iter().filter(|e| members.contains(&e.to) && !e.spurious).map(|e| (e.pid, e.sender)))
-        .collect();
-    labels.sort();
-    labels.dedup();
+    let mut labels = HashSet::new();
+    let mut missing = fair;
+    for &s in members {
+        for e in edges.row(s)?.iter() {
+            if members.contains(&e.to) && !e.spurious {
+                labels.insert((e.pid, e.sender));
+                missing &= !(1 << e.pid);
+            }
+        }
+    }
+    let mut labels: Vec<_> = labels.into_iter().collect();
+    labels.sort_unstable();
     let mut cycle = Vec::new();
     let mut at = entry;
     for (pid, sender) in labels {
-        let leg = shortest(at, &|e: Edge| e.pid == pid && e.sender == sender);
+        let leg = shortest(at, &|e: Edge| e.pid == pid && e.sender == sender)?;
         if let Some(&(end, _)) = leg.last() {
             at = end;
         }
         cycle.extend(leg);
     }
-    if at != entry {
-        cycle.extend(shortest(at, &|e: Edge| e.to == entry));
-    }
-    cycle
-}
-
-fn strongly_connected(edges: &[Vec<Edge>], inside: &[bool]) -> Vec<Vec<usize>> {
-    let count = edges.len();
-    let mut index = vec![usize::MAX; count];
-    let mut low = vec![0usize; count];
-    let mut on_stack = vec![false; count];
-    let mut stack = Vec::new();
-    let mut components = Vec::new();
-    let mut counter = 0usize;
-    for root in 0..count {
-        if !inside[root] || index[root] != usize::MAX {
-            continue;
+    // Weak fairness also admits an unstepped process if it is disabled
+    // somewhere on the loop. Visit a witness for each such process.
+    missing &= edges.row(entry)?.enabled();
+    for &s in members {
+        if missing == 0 {
+            break;
         }
-        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
-        index[root] = counter;
-        low[root] = counter;
-        counter += 1;
-        stack.push(root);
-        on_stack[root] = true;
-        while let Some(&mut (v, ref mut next_edge)) = work.last_mut() {
-            let out = &edges[v];
-            if *next_edge < out.len() {
-                let edge = out[*next_edge];
-                let w = edge.to;
-                *next_edge += 1;
-                if !inside[w] || edge.spurious {
-                    continue;
-                }
-                if index[w] == usize::MAX {
-                    index[w] = counter;
-                    low[w] = counter;
-                    counter += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    work.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-            } else {
-                work.pop();
-                if let Some(&(parent, _)) = work.last() {
-                    low[parent] = low[parent].min(low[v]);
-                }
-                if low[v] == index[v] {
-                    let mut component = Vec::new();
-                    loop {
-                        let w = stack.pop().unwrap();
-                        on_stack[w] = false;
-                        component.push(w);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    components.push(component);
-                }
+        let enabled = edges.row(s)?.enabled();
+        if missing & !enabled != 0 {
+            if at != s {
+                cycle.extend(shortest(at, &|e: Edge| e.to == s)?);
+                at = s;
             }
+            missing &= enabled;
         }
     }
-    components
+    if missing != 0 {
+        return Err(io::Error::other("missing fairness witness for a liveness cycle"));
+    }
+    if at != entry {
+        cycle.extend(shortest(at, &|e: Edge| e.to == entry)?);
+    }
+    Ok(cycle)
 }

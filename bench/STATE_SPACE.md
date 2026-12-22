@@ -6,6 +6,7 @@ From a checkout with a release CLI, Python 3 and Cargo, run
 python3 bench/state_space.py --cli target/release/danger
 python3 bench/state_space.py --cli target/release/danger --fine --repeat 3 --json
 python3 bench/state_space.py --cli target/release/danger --large
+python3 bench/state_space.py --cli target/release/danger --large --liveness
 ```
 
 The script generates models with `expect [] => pass` and runs
@@ -26,6 +27,11 @@ more runs use a 32 MiB state memory budget. With disk spill, an exact
 that limit. A zero disk budget must report `incomplete` due to storage
 with no verdict or state count. See the [state budget proof](../proofs/src/StateBudget.antt)
 and [local state storage](../docs/explorer.md#local-state-storage).
+
+With `--liveness` the model also checks eventual completion and that the
+count stays at the final value. The benchmark requires both verdicts on
+successful runs. It also checks that the 32 MiB grid run pages liveness
+edges to disk. See [liveness storage](../docs/explorer.md#liveness-storage).
 
 An untimed one-state check builds each checker. Timed runs include CLI
 startup and reuse the build. `--repeat` reports median wall time and states
