@@ -168,11 +168,19 @@ This assumes a dictionary that
 compares rows by equality. It covers the representation of normalized
 components. Correct normalization of machine states is a separate obligation.
 
+Memory and history use sequences of interned 64-word segments. The last
+segment keeps its actual length (`segments_restore`). Transient encoding
+space is recycled after each candidate. Only the final key words enter the
+visited table. Pass `-- --count-statements` to see retained key and component
+word counts alongside the function profile. These counts exclude map and
+allocator overhead.
+
 The dictionary, full keys, traversal records and liveness graph stay in RAM.
 Only the caches indexed by allocation addresses and type handles can be
 discarded. `--waiting` controls queued machine snapshots. `--by-replay`
 reconstructs machines without snapshots, leaving the same state keys in use.
 `scripts/verify-mir-keys.sh` compares the two paths and checks explicit limits.
+Add `--full-replay` for the full counter instead of just the small liveness model.
 
 ## Proof obligations
 
