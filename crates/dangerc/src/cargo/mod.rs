@@ -5,6 +5,7 @@
 pub mod cfg;
 mod direct;
 pub(crate) use direct::direct_files;
+mod forms;
 mod host;
 mod json;
 mod metadata;
@@ -480,7 +481,7 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
-const UNIT_CACHE_VERSION: &str = "v2";
+const UNIT_CACHE_VERSION: &str = "v3";
 static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct UnitHasher(u128);

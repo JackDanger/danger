@@ -689,7 +689,8 @@ impl Rewriter<'_> {
     pub fn file(&mut self, text: &str, folder: &Path) -> Result<String, String> {
         let tokens = Tokens::lex(text)?;
         let imports = Imports::of(&tokens);
-        self.text(text, &imports, folder, 0)
+        let rewritten = self.text(text, &imports, folder, 0)?;
+        super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 
     fn text(&mut self, text: &str, imports: &Imports, folder: &Path, depth: usize) -> Result<String, String> {
