@@ -146,6 +146,9 @@ Model options
   --edition YEAR    Rust edition of a standalone .rs file (default 2021)
   --variant NAME    Enable a declared variant (repeatable)
   --model NAME      Choose a named set of .dg model parameters
+  --arch MODEL      Execution-graph model for MP/SB checks (rc11, x86_64 or aarch64)
+  --optimize        Show orderings preserving the checked graph property
+  --strict          Fail the check on formal analysis warnings
   --prove           Require Z3 induction for each selected .dg invariant
                     before exploration. Unsupported cases fail the check.
   --spec NAME       Check a .dg specification on its own

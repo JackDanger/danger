@@ -1,4 +1,4 @@
-//! Sound Lipton mover-type reduction (Civl / Armada style) with cross-process conflict checking.
+//! Static mover candidates from the syntactic cross-process conflict map.
 //!
 //! Builds a per-location read/write conflict map across all `proc`s. A load is promoted to
 //! `BothMover` only when no other process writes that location (or when it is strictly local);

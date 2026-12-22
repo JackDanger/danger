@@ -51,3 +51,29 @@ preserving a word or overwriting it with a constant, and shows that applying
 the same repair twice has the same result. The Rust lowering and the choice
 of storage model remain assumptions. Run `proofs/check.sh` to check the
 theorems.
+
+## Interpreting the rest of the report
+
+The CLI analyzes the model files selected by the same package and module
+options as the explorer. In JSON, `formal` contains ordinary analysis
+findings and `proof` contains the explicit induction report. A formal
+failure has no schedule verdict. In a batch, an unaffected module still
+gets its own explorer result. The `--strict` flag promotes warnings to
+failures.
+
+* The permission check tracks full ownership of named mutexes in lexical
+  lock scopes. It does not track Rust's reference lifetimes.
+* The binary protocol check compares the order, direction and variant
+  labels of two direct endpoint traces. Payload semantics, progress and
+  asynchronous execution remain outside this structural check.
+* The control-flow report counts unit-cost statements along alternative
+  acyclic paths. The model supplies neither timing costs nor a probability
+  distribution for retries.
+* Names such as `secret` suggest inputs for a branch sensitivity warning.
+  Its witness evaluates the declared comparison on two in-range inputs.
+  The warning makes no claim that either value reaches the branch.
+* Binding and contract diagnostics report matching declarations. A
+  file-wide list of atomic orderings cannot establish correct lowering.
+  An explicit `guarantees tv_NAME: x OP N == x OP N;` asks Z3 for a
+  wrapping 64-bit identity under `--prove`. Both terms must use a supported
+  operation and an in-range constant. Shifts must be less than 64.

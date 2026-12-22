@@ -1,8 +1,8 @@
 //! Unified formal analysis pipeline for Danger models (`.dg`).
 //!
 //! Layers complementary analyses onto the same parsed AST. Explicit induction uses Z3:
-//! 1. Weak-memory axiomatic checking (`x86_64` TSO, `aarch64` ARMv8, `rc11`) + weakest-sound
-//!    ordering synthesis (`weak_mem`).
+//! 1. MP and SB graph checks (`x86_64` TSO, `aarch64` ARMv8, `rc11`) and
+//!    ordering suggestions for the tested property (`weak_mem`).
 //! 2. Crash-consistency and durability checking for `#[durable]`, `persist`/`fsync`, and
 //!    `recovery { .. }` blocks (`durability`).
 //! 3. Rely-guarantee contract composition (`requires` / `guarantees`) and `local` vs `assumed`
@@ -156,7 +156,7 @@ impl VerifyReport {
     }
 
     pub fn to_text(&self, synthesize: bool) -> String {
-        let mut out = format!("Danger formal verification  [memory model: {}]\n", self.model.name());
+        let mut out = format!("Danger formal analysis  [memory model: {}]\n", self.model.name());
         for module in &self.modules {
             out.push_str(&format!("\nmodule {} ({})\n", module.name, module.path.display()));
             for f in &module.findings {
