@@ -6,6 +6,7 @@
 use super::ROOT;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
 const MIB: usize = 1 << 20;
@@ -73,6 +74,8 @@ pub(super) struct History {
     previous: Vec<Record>,
     current: Vec<Record>,
     block: usize,
+    buckets: usize,
+    snapshot_bytes: usize,
     disk: Option<File>,
     directory: PathBuf,
     limit: u64,
@@ -93,25 +96,32 @@ impl History {
         let bytes = mib("DANGER_STATE_MEMORY_MB", 256 * MIB as u64)?;
         let bytes = usize::try_from(bytes).ok().filter(|n| *n >= MIB)
             .ok_or_else(|| io::Error::other("DANGER_STATE_MEMORY_MB must fit in memory and be at least 1"))?;
-        // Two 40-byte record blocks, up to 8 16-byte buckets per record
-        // in one block, and a share for recently expanded states.
-        let block = 1usize << (bytes / 256).ilog2();
+        // Half the budget goes to buckets. Small budgets need a larger
+        // share of snapshots to keep an entire breadth-first layer hot.
+        // Once the cache has 32 MiB, prefer longer in-memory log blocks.
+        let buckets = 1usize << (bytes / 32).ilog2();
+        let cache = (bytes / 3).min(32 * MIB);
+        let room = bytes - cache - buckets * size_of::<Bucket>();
+        let block = (1usize << (room / (2 * size_of::<Record>())).ilog2()).min(buckets / 2);
         let directory = std::env::var_os("DANGER_STATE_DIR").map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let limit = mib("DANGER_STATE_DISK_MB", u64::MAX)?;
-        Ok(Self::with_settings(block, directory, limit))
+        let mut history = Self::with_settings(block, directory, limit);
+        history.buckets = buckets;
+        history.snapshot_bytes = (bytes - buckets * size_of::<Bucket>() - block * (2 * size_of::<Record>())).min(32 * MIB);
+        Ok(history)
     }
 
     pub(super) fn with_settings(block: usize, directory: PathBuf, limit: u64) -> Self {
         Self {
             heads: vec![Bucket::EMPTY; block.min(1024)],
-            previous: Vec::new(), current: Vec::new(), spilled: 0, block,
+            previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32,
             disk: None, directory, limit, reserve: 4096 * MIB as u64,
         }
     }
 
     pub fn snapshot_bytes(&self) -> usize {
-        self.block * 32
+        self.snapshot_bytes
     }
 
     pub fn len(&self) -> usize {
@@ -215,7 +225,7 @@ impl History {
         check_space(&self.directory, bytes, self.reserve)?;
         if self.disk.is_none() {
             // One last rehash before the links in old records become immutable.
-            self.rehash(self.block * 8)?;
+            self.rehash(self.buckets)?;
             self.disk = Some(scratch(&self.directory)?);
             eprintln!("danger: storing older states in a temporary file in {}", self.directory.display());
         }
