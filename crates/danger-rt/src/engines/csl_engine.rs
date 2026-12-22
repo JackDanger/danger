@@ -22,6 +22,7 @@ impl Frac {
         self.num > 0 && self.den > 0
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, other: Self) -> Self {
         let g = gcd(self.den, other.den);
         let den = (self.den / g) * other.den;

@@ -147,7 +147,7 @@ pub(crate) fn run_z3_query(smt: &str) -> Option<SmtVerdict> {
     }
     if results.iter().all(|r| *r == "unsat") {
         Some(SmtVerdict::Proved)
-    } else if results.iter().any(|r| *r == "sat") {
+    } else if results.contains(&"sat") {
         Some(SmtVerdict::Counterexample(results.join(", ")))
     } else {
         None

@@ -38,6 +38,7 @@ impl Interval {
         Self { lo, hi }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, other: Self) -> Self {
         Self {
             lo: self.lo.saturating_add(other.lo),
