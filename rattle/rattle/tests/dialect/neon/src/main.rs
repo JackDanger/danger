@@ -123,8 +123,45 @@ fn masks_and_pairs() {
     }
 }
 
+fn wide_masks_and_costs() {
+    unsafe {
+        let words = black_box([0u16, 65535, 32768, 127, 5, 6, 7, 8]);
+        let lanes = vld1q_u16(words.as_ptr());
+        let mut gt = [0u16; 8];
+        vst1q_u16(gt.as_mut_ptr(), vcgtq_u16(lanes, vdupq_n_u16(32768)));
+        assert_eq!(gt, [0, 65535, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(vmaxvq_u16(lanes), 65535);
+
+        // Exactly two f32 lanes, including an offset load and store.
+        let old = black_box([7.0f32, 3.75, -1.25, 8.0]);
+        let mut costs = [9.0f32; 4];
+        let prev = vcvt_f64_f32(vld1_f32(old.as_ptr().add(1)));
+        let terms = vld1q_f64(black_box(&[1.0f64, -2.0]).as_ptr());
+        let sum = vaddq_f64(terms, vdupq_n_f64(black_box(0.875)));
+        let mut mask = [0u64; 2];
+        vst1q_u64(mask.as_mut_ptr(), vcltq_f64(sum, prev));
+        assert_eq!(mask, [u64::MAX, 0]);
+        vst1_f32(costs.as_mut_ptr().add(1), vcvt_f32_f64(vminq_f64(sum, prev)));
+        assert_eq!(costs, [9.0, 1.875, -1.25, 9.0]);
+
+        let mut values = [0.0f64; 2];
+        let a = vld1q_f64(black_box(&[-0.0f64, 0.0]).as_ptr());
+        let b = vld1q_f64(black_box(&[0.0f64, -0.0]).as_ptr());
+        vst1q_f64(values.as_mut_ptr(), vminq_f64(a, b));
+        assert_eq!(values[0].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(values[1].to_bits(), (-0.0f64).to_bits());
+        let c = vld1q_f64(black_box(&[f64::NAN, 1.0]).as_ptr());
+        let d = vld1q_f64(black_box(&[2.0f64, f64::NAN]).as_ptr());
+        vst1q_f64(values.as_mut_ptr(), vminq_f64(c, d));
+        assert!(values[0].is_nan() && values[1].is_nan());
+        vst1q_u64(mask.as_mut_ptr(), vcltq_f64(c, d));
+        assert_eq!(mask, [0, 0]);
+    }
+}
+
 fn main() {
     masks_and_pairs();
+    wide_masks_and_costs();
     let data: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8 | 0x80).collect();
     let neon = std::arch::is_aarch64_feature_detected!("neon");
     let mut checked = 0u32;

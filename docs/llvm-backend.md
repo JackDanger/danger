@@ -101,10 +101,13 @@ The [NEON table](../rattle/rattle/library/core/src/arch/README.md#aarch64)
 lists the AArch64 intrinsics the compiler lowers directly. The portable
 bodies and LLVM lowering of `vbslq_u32` select each bit independently.
 `vaddlv_u8` widens before it sums. In [NeonMasks.antt](../proofs/src/NeonMasks.antt),
-`select_bit` checks the mask identity and `sum_fits` bounds the widened sum.
+`select_bit` checks the mask identity, `sum_fits` bounds the widened sum and
+`minimum_zero_sign` checks the sign of a minimum of two zeros.
 The [differential program](../rattle/rattle/tests/dialect/neon/src/main.rs)
 checks mixed masks, unsigned comparisons across the sign bit, lane order
-and both directions of the 32-bit and 64-bit reinterpretation.
+and both directions of the 32-bit and 64-bit reinterpretation. It also
+checks the floating-point operations with mixed signs, NaNs and a store
+that must leave its neighboring lanes alone.
 
 ## Fixed-size array loops
 

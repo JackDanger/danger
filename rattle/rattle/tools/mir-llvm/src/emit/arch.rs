@@ -168,6 +168,16 @@ static ROWS: &[Row] = &[
     arm("vst1q_u16", "pv", &[]),
     arm("vst1q_u32", "pv", &[]),
     arm("vst1q_u64", "pv", &[]),
+    arm("vld1_f32", "p", &[]),
+    arm("vst1_f32", "pv", &[]),
+    arm("vld1q_f64", "p", &[]),
+    arm("vst1q_f64", "pv", &[]),
+    arm("vdupq_n_f64", "d", &[]),
+    arm("vcvt_f64_f32", "v", &[]),
+    arm("vcvt_f32_f64", "v", &[]),
+    arm("vaddq_f64", "vv", &[]),
+    arm("vcltq_f64", "vv", &[]),
+    arm("vminq_f64", "vv", &[]),
     arm("vdupq_n_u8", "b", &[]),
     arm("vdupq_n_u16", "h", &[]),
     arm("vdupq_n_u32", "w", &[]),
@@ -175,6 +185,7 @@ static ROWS: &[Row] = &[
     arm("vceqq_u8", "vv", &[]),
     arm("vceqzq_u8", "v", &[]),
     arm("vcgtq_u8", "vv", &[]),
+    arm("vcgtq_u16", "vv", &[]),
     arm("vcgtq_u64", "vv", &[]),
     arm("vcltq_u8", "vv", &[]),
     arm("vandq_u8", "vv", &[]),
@@ -191,6 +202,7 @@ static ROWS: &[Row] = &[
     arm("vaddq_u64", "vv", &[]),
     arm("vaddlv_u8", "v", &[]),
     arm("vmaxvq_u8", "v", &[]),
+    arm("vmaxvq_u16", "v", &[]),
     arm("vminvq_u8", "v", &[]),
     arm("vpmaxq_u8", "vv", &["neon"]),
     arm("vqtbl1q_u8", "vv", &["neon"]),
@@ -766,7 +778,33 @@ fn x86_body(name: &str, c: &mut Code) -> Result<Out> {
 }
 
 fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
+    const F32X2: &str = "<2 x float>";
+    const F64X2: &str = "<2 x double>";
     Ok(match name {
+        "vld1_f32" => Out::Vector(F32X2.into(), c.load(0, F32X2)),
+        "vld1q_f64" => Out::Vector(F64X2.into(), c.load(0, F64X2)),
+        "vst1_f32" | "vst1q_f64" => {
+            let ty = if name == "vst1_f32" { F32X2 } else { F64X2 };
+            let a = c.load(1, ty);
+            c.store(0, ty, &a, 1);
+            Out::Nothing
+        }
+        "vdupq_n_f64" => c.splat(F64X2, &c.args[0].clone()),
+        "vcvt_f64_f32" => {
+            let a = c.load(0, F32X2);
+            Out::Vector(F64X2.into(), c.op(format!("fpext {F32X2} {a} to {F64X2}")))
+        }
+        "vcvt_f32_f64" => {
+            let a = c.load(0, F64X2);
+            Out::Vector(F32X2.into(), c.op(format!("fptrunc {F64X2} {a} to {F32X2}")))
+        }
+        "vaddq_f64" => c.binary("fadd", F64X2),
+        "vcltq_f64" => {
+            let (a, b) = (c.load(0, F64X2), c.load(1, F64X2));
+            let lt = c.op(format!("fcmp olt {F64X2} {a}, {b}"));
+            Out::Vector(Q2.into(), c.op(format!("sext <2 x i1> {lt} to {Q2}")))
+        }
+        "vminq_f64" => c.intrinsic("llvm.minimum.v2f64", F64X2, F64X2, 2),
         "vld1q_u8" | "vld1q_u16" | "vld1q_u32" | "vld1q_u64" => Out::Vector(V16.into(), c.load(0, V16)),
         "vst1q_u8" | "vst1q_u16" | "vst1q_u32" | "vst1q_u64" => {
             let a = c.load(1, V16);
@@ -784,6 +822,7 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             Out::Vector(V16.into(), c.op(format!("sext <16 x i1> {eq} to {V16}")))
         }
         "vcgtq_u8" => c.compare("ugt", V16),
+        "vcgtq_u16" => c.compare("ugt", W8),
         "vcgtq_u64" => c.compare("ugt", Q2),
         "vcltq_u8" => c.compare("ult", V16),
         "vandq_u8" => c.binary("and", V16),
@@ -816,6 +855,10 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             let a = c.load(0, V16);
             let function = if name == "vmaxvq_u8" { "llvm.vector.reduce.umax.v16i8" } else { "llvm.vector.reduce.umin.v16i8" };
             Out::Scalar(Ty::Int(IntTy::U8), c.call("i8", function, &[(V16, &a)]))
+        }
+        "vmaxvq_u16" => {
+            let a = c.load(0, W8);
+            Out::Scalar(Ty::Int(IntTy::U16), c.call("i16", "llvm.vector.reduce.umax.v8i16", &[(W8, &a)]))
         }
         "vpmaxq_u8" => c.intrinsic("llvm.aarch64.neon.umaxp.v16i8", V16, V16, 2),
         "vqtbl1q_u8" => c.intrinsic("llvm.aarch64.neon.tbl1.v16i8", V16, V16, 2),
