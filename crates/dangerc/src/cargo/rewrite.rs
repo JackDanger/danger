@@ -995,6 +995,11 @@ impl Rewriter<'_> {
         for attribute in &attributes {
             if let Some((open, close)) = attribute.arguments.filter(|_| is_named(&attribute.path, "cfg")) {
                 if !cfg.holds(&run_tokens, open + 1, close)? {
+                    if tokens.is_ident(after_run, "mod")
+                        && tokens.kind(last) == Some(Kind::Close(b'}'))
+                    {
+                        return Ok(Step::Replace { first: index, last, text: String::new() });
+                    }
                     return Ok(Step::Continue(last + 1));
                 }
             }
