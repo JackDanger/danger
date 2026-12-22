@@ -18,7 +18,10 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program) -> Vec<Finding> 
                 module,
                 "binds",
                 Some(binding.line),
-                format!("invalid binding `{}`; expected `path/to/file.rs::Symbol`", binding.target),
+                format!(
+                    "invalid binding `{}`; expected `path/to/file.rs::Symbol`",
+                    binding.target
+                ),
             ));
             continue;
         };
@@ -38,48 +41,33 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program) -> Vec<Finding> 
                 module,
                 "binds",
                 Some(binding.line),
-                format!("drift detected: `{leaf}` not found in `{rel_file}` (bound by `{}`)", binding.target),
+                format!(
+                    "drift detected: `{leaf}` not found in `{rel_file}` (bound by `{}`)",
+                    binding.target
+                ),
             ));
             continue;
         }
-        findings.push(Finding::pass(
+        findings.push(Finding::info(
             module,
             "binds",
             Some(binding.line),
-            format!("bound Rust symbol `{}` verified in `{rel_file}`", binding.target),
+            format!("found a declaration named `{leaf}` in `{rel_file}`. The item path and semantics remain unchecked"),
         ));
     }
 
     findings
 }
 
-/// Checks for `fn <name>`, `struct <name>`, or `enum <name>` with identifier boundaries so
-/// `fn foo_bar` does not falsely match a binding to `foo`.
+/// Look for declaration tokens, excluding comments and string literals.
 pub(crate) fn contains_item_decl(src: &str, name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    ["fn", "struct", "enum"].iter().any(|kw| {
-        let prefix = format!("{kw} ");
-        let mut rest = src;
-        while let Some(idx) = rest.find(&prefix) {
-            let before = rest[..idx].chars().next_back();
-            let after_kw = &rest[idx + prefix.len()..];
-            let valid_before = before.is_none_or(|c| !is_ident_char(c));
-            if valid_before && after_kw.starts_with(name) {
-                let after = after_kw[name.len()..].chars().next();
-                if after.is_none_or(|c| !is_ident_char(c)) {
-                    return true;
-                }
-            }
-            rest = after_kw;
-        }
-        false
+    crate::lexer::lex(src).is_ok_and(|tokens| {
+        tokens.windows(2).any(|pair| {
+            (pair[0].is("fn") || pair[0].is("struct") || pair[0].is("enum"))
+                && pair[1].is_ident()
+                && pair[1].is(name)
+        })
     })
-}
-
-fn is_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
 }
 
 pub(crate) fn find_package_root(dg_path: &Path) -> PathBuf {

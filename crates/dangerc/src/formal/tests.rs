@@ -90,7 +90,7 @@ fn checks_stratified_invariants_and_rely_guarantee_composition() {
     assert!(rep_a.findings.iter().any(|f| f.analysis == "stratify" && f.message.contains("1 local")));
     assert!(rep_b.findings.iter().any(|f| f.analysis == "stratify" && f.message.contains("1 assumed")));
     let comp = contracts::analyze_composition(&[("a".into(), a), ("b".into(), b)]);
-    assert!(comp.iter().any(|f| f.severity == Severity::Pass && f.message.contains("1 cross-module")));
+    assert!(comp.iter().any(|f| f.severity == Severity::Info && f.message.contains("1 cross-module")));
     assert!(comp.iter().any(|f| f.severity == Severity::Warning && f.message.contains("missing_obl")));
 }
 
@@ -131,6 +131,9 @@ fn binding_check_respects_identifier_boundaries() {
     assert!(!super::bind::contains_item_decl("pub fn commit_inner() {}", "commit"));
     assert!(!super::bind::contains_item_decl("fn not_commit() {}", "commit"));
     assert!(super::bind::contains_item_decl("struct Foo {\n}", "Foo"));
+    assert!(!super::bind::contains_item_decl("// fn commented()", "commented"));
+    assert!(!super::bind::contains_item_decl(r#"const S: &str = "fn quoted()";"#, "quoted"));
+    assert!(super::bind::contains_item_decl("pub fn\n   multiline() {}", "multiline"));
 }
 
 #[test]
@@ -310,4 +313,13 @@ fn session_labels_require_a_matching_real_receive_in_the_same_position() {
     assert_eq!(checked(source), Severity::Pass);
     assert_eq!(checked(&source.replace("Msg::Pong =>", "Msg::Ping =>")), Severity::Warning);
     assert_eq!(checked(&source.replace("Msg::Pong =>", "_ =>")), Severity::Info);
+}
+
+#[test]
+fn names_alone_and_self_guarantees_cannot_discharge_a_contract() {
+    let client = parse_dg("requires ready: true; guarantees ready: true;");
+    let provider = parse_dg("guarantees ready: false;");
+    let findings = contracts::analyze_composition(&[("a".into(), client), ("b".into(), provider)]);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].severity, Severity::Warning);
 }
