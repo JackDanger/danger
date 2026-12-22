@@ -135,7 +135,6 @@ pub enum ContractKind {
 pub struct Contract {
     pub kind: ContractKind,
     pub name: String,
-    #[allow(dead_code)]
     pub expr: Tokens,
     pub line: u32,
 }
