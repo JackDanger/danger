@@ -3,10 +3,41 @@
 For real application timings, see [gzippy at one, four and eight workers](gzippy-2026-12-21/README.md).
 That experiment measures the scheduler changes and compares all three backends.
 
+## Check a gzippy build for regressions
+
+Build the same [gzippy port](../docs/gzippy-port.md#run-the-current-port)
+with Cargo, stock Danger and the two alternate backends. Supply the four
+executables and an uncompressed input to [gzippy.py](gzippy.py).
+
+```sh
+python3 bench/gzippy.py --source silesia.tar --csv results.csv \
+  --binary cargo=./gzippy-cargo --binary danger=./gzippy-danger \
+  --binary rattle=./gzippy-rattle-o3 --binary llvm=./gzippy-llvm \
+  --workers 1,4,8 --levels 1,6,d --rounds 12
+```
+
+Each row compares one input, operation and worker count. The command exits
+with a failure if stock Danger's median exceeds either Cargo's or Rattle
+O3's in any case. Use `--candidate llvm` to test LLVM against both.
+Identical executable hashes share one measurement and count as a tie.
+Choose a fresh output path for each run.
+
+Levels 0 through 12 select compression. `d` decodes a reference made with
+`gzip -6 -n`. For each case the script checks the first compression by
+decompressing it with Python. It checks every subsequent output byte for
+byte by SHA-256, including the warmup for each distinct executable. A
+different stream fails the comparison even if it would also be valid gzip.
+Each measured process writes to a temporary file. The timer includes
+process start and those writes and stops before validation. Allow space
+for a compressed copy and the largest output. Run order rotates through
+all positions, then reshuffles. An incomplete run produces no CSV.
+
+## Compare the modeled workloads
+
 For the headline comparison, run all four binaries on one x86-64 Linux host.
 The Apple Silicon results in [native](native/README.md) and [agent](agent/)
-are separate experiments. Rattle O3 emits x86-64, so emulation on a Mac
-would confound compiler and CPU differences.
+are separate experiments. Upstream Rattle O3 emits x86-64. The ARM64 port
+uses a different backend.
 
 | Column | Source | Build |
 |---|---|---|
