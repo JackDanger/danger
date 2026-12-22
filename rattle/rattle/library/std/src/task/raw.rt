@@ -168,3 +168,66 @@ pub fn __intern_vtable(vtable: RawWakerVTable) -> &'static RawWakerVTable {
         }
     }
 }
+
+#[derive(Drop)]
+struct InternedStatic {
+    data: usize,
+    size: usize,
+    align: usize,
+    next: usize,
+}
+
+static INTERNED_STATICS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+unsafe fn same_bytes(a: *const u8, b: *const u8, len: usize) -> bool {
+    let mut i: usize = 0;
+    while i < len {
+        if unsafe { *a.add(i) != *b.add(i) } {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Interns a generic-monomorphized constant value into a process-lifetime `&'static T`.
+#[partial]
+pub fn __intern_static<T: Drop>(value: T) -> &'static T {
+    let size = core::mem::size_of::<T>();
+    let align = core::mem::align_of::<T>();
+    let val_bytes = &value as *const T as *const u8;
+    let mut head = INTERNED_STATICS.load(Ordering::Acquire);
+    let mut cur = head;
+    while cur != 0 {
+        let ptr: *const InternedStatic = unsafe { intrinsics::retype(cur) };
+        let node: &'static InternedStatic = unsafe { &*ptr };
+        if node.size == size && node.align == align {
+            let data: *const u8 = unsafe { intrinsics::retype(node.data) };
+            if unsafe { same_bytes(data, val_bytes, size) } {
+                let found: *const T = unsafe { intrinsics::retype(node.data) };
+                core::mem::forget(value);
+                return unsafe { &*found };
+            }
+        }
+        cur = node.next;
+    }
+    let val_ptr = Box::into_raw(Box::new(value));
+    let data: usize = unsafe { intrinsics::retype(val_ptr) };
+    let node_ptr = Box::into_raw(Box::new(InternedStatic {
+        data,
+        size,
+        align,
+        next: head,
+    }));
+    let raw: usize = unsafe { intrinsics::retype(node_ptr) };
+    loop {
+        match INTERNED_STATICS.compare_exchange(head, raw, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return unsafe { &*val_ptr },
+            Err(observed) => {
+                head = observed;
+                unsafe { (*node_ptr).next = head };
+            }
+        }
+    }
+}
