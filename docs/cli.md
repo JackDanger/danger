@@ -77,6 +77,16 @@ danger check counter.dg --variant racy
 - Both explorers run without a state count limit by default. Use `--max-states N` to give each search a budget of N distinct states. Revisits cost no slots. Discovering another state after the budget runs out gives `INCOMPLETE`. Older MIR toolchains may impose their own default. A large search can exhaust memory, and an infinite search may never finish.
 - `--no-liveness` omits liveness checks. Only use it when that narrower question is intentional.
 
+For large local searches, Danger keeps recent states in RAM and writes
+older discovery records to a private temporary file. To use a specific
+volume, set `DANGER_STATE_DIR` to an existing directory on that volume.
+`DANGER_STATE_MEMORY_MB` sets the approximate budget for the visited index
+and snapshot cache in MiB (default 256). Liveness graphs, the model,
+replay paths and compiler memory are additional. `DANGER_STATE_DISK_MB`
+optionally caps the temporary file in MiB. Set it to 0 to forbid spilling.
+The checker checks for 4 GiB of free space before each batch. If storage
+is unavailable it returns `INCOMPLETE`. See [state storage](explorer.md#local-state-storage).
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.

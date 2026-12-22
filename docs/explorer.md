@@ -84,7 +84,7 @@ replays every state from the start on a fresh machine, which checks the cache.
 
 | | `check.rs` | the explorer |
 |---|---|---|
-| Search | breadth first, 64-bit fingerprints | the same |
+| Search | breadth first, equality after hashing | breadth first or depth first, 64-bit fingerprints |
 | Counterexamples | replay of the parent chain's choices | the same |
 | Steps | `(R\|N) L*`: sends and unlocks fold into the step before them | `N* V`: plain work folds into the step that ends at a visible operation |
 | `--fine` | sends and unlocks get their own transitions | plain accesses get their own transitions |
@@ -99,6 +99,33 @@ release store is not one under the interpreter's memory model, so the explorer c
 forward as the prototype folds sends and unlocks. Its steps instead end at the operations that
 another thread can see, which is the reduction of CHESS and of dynamic partial-order reduction's
 visible operations.
+
+## Local state storage
+
+The local checker appends one record per first discovery. Its position is
+both the state number and the position in breadth-first order. The search
+consumes these positions in sequence and generates one successor at a time.
+Constraints suppress expansion without deleting a position. Each record
+identifies the parent, process and ordinal of the nondeterministic choice
+path. The checker reconstructs evicted states from those steps. As with
+trace replay, a step must depend only on its state and oracle choices.
+
+A hash selects a bucket. For every matching fingerprint, the checker
+compares the full state with `Eq`, reconstructing it if necessary. A
+collision costs another comparison. Models must obey Rust's `Hash` and
+`Eq` contract. The memory index grows until the first spill. Then bucket
+links become immutable and the oldest blocks go to a temporary file.
+Each file record uses 33 bytes. Only the two most recent blocks stay
+in RAM alongside the bucket heads and a cache of recent states.
+Liveness still requires space for the graph. Wide queues and distant
+back edges may make replay expensive.
+
+[StateHistory.antt](../proofs/src/StateHistory.antt) checks that a
+prefix split preserves lookup (`split_lookup`), that deterministic
+replay composes (`resume`), and that bucket lookup skips unequal
+states (`collision_skipped`, `hit_is_equal`). These statements assume
+faithful storage and a correct equality test. They do not verify the
+operating system or the model's Rust implementations.
 
 ## Proof obligations
 
@@ -116,7 +143,7 @@ Except where a proof is named, none of these is proved yet. Each is stated so th
 - **Names are injective.** No two live blocks share a name: slots are taken lowest-free per
   thread and freed with their block, and fixed names hash disjoint tags. With that, equal hashes
   mean the two states are equal up to renaming blocks, except for collisions.
-- **Collisions.** Fingerprints are 64 bits and states are never compared, as in the prototype.
+- **MIR collisions.** MIR fingerprints are 64 bits and states are never compared.
   Over n states the chance of any collision is at most n²/2⁶⁵: about 3 in 10⁸ at a million states
   and 3 in 10⁴ at 10⁸. A collision can only drop a state, so it can turn a `FAIL` into a `PASS`.
 - **Addresses a compare-exchange sees.** Addresses are not hashed, yet a compare-exchange compares

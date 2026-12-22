@@ -1,6 +1,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::{Hash, Hasher};
+use std::io;
+use std::mem::size_of;
+use std::rc::Rc;
+
+mod history;
+#[cfg(test)]
+mod tests;
+use history::History;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -190,31 +198,7 @@ impl Options {
     }
 }
 
-#[derive(Default)]
-struct FoldHasher(u64);
-
-impl Hasher for FoldHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.0 = (self.0 ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value;
-    }
-}
-
-type Fingerprints = HashMap<u64, usize, BuildHasherDefault<FoldHasher>>;
-
-/// A 64-bit fingerprint, as in TLC: with n distinct states the chance that two collide (and one
-/// is wrongly treated as already explored) is about n²/2⁶⁵, around 1e-4 at fifty million states.
+/// A bucket selector. Equality is always checked on the actual model state.
 fn fingerprint<S: Hash>(s: &S) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut hasher);
@@ -238,13 +222,6 @@ const NO_SENDER: u16 = u16::MAX;
 const STRONG_PROCESS: u16 = u16::MAX - 1;
 
 const ROOT: usize = usize::MAX;
-
-/// What the explorer remembers about each distinct state besides its fingerprint: how it was first
-/// reached. Counterexample states are rebuilt by replaying the steps from the initial state.
-struct Node {
-    parent: usize,
-    pid: u16,
-}
 
 struct Liveness {
     edges: Vec<Vec<Edge>>,
@@ -277,6 +254,7 @@ enum Verdict {
     Pass,
     Fail,
     Incomplete,
+    Storage,
     NotRobust,
 }
 
@@ -291,7 +269,12 @@ struct Successor<S> {
 pub fn check<M: Model>(name: &str, options: Options) {
     silence_panics();
     let started = Instant::now();
-    let verdict = Explorer::<M>::new(name, &options).run(&options);
+    let verdict = History::new()
+        .and_then(|history| Explorer::<M>::new(name, &options, history).run(&options))
+        .unwrap_or_else(|error| {
+            println!("State storage unavailable: {error}");
+            Verdict::Storage
+        });
     let seconds = started.elapsed().as_secs_f64();
     let (word, code, next) = match verdict {
         Verdict::Pass => ("PASS", 0, "Every reachable state within the model’s bounds passed."),
@@ -304,6 +287,11 @@ pub fn check<M: Model>(name: &str, options: Options) {
             "INCOMPLETE, the state bound was reached",
             2,
             "Nothing failed in the states explored, but not every state was. Raise the bound with `--max-states N`, or shrink the values in the file's `model { .. }` block.",
+        ),
+        Verdict::Storage => (
+            "INCOMPLETE, state storage unavailable",
+            2,
+            "No verdict. Check free space or set DANGER_STATE_DIR to a larger scratch volume. DANGER_STATE_MEMORY_MB controls the in-memory index.",
         ),
         Verdict::NotRobust => (
             "REFUSED, the program may have behaviors that are not sequentially consistent",
@@ -330,34 +318,55 @@ struct StepPanic {
     choices: Vec<usize>,
 }
 
-/// Every way process `pid` can step from `state`, in choice order. The
-/// caller drains the buffer after each call, retaining its allocation.
-fn successors<M: Model>(state: &M::State, pid: usize, found: &mut Vec<Successor<M::State>>) -> Result<Status, StepPanic> {
-    debug_assert!(found.is_empty());
-    let mut prefix = Vec::new();
-    loop {
+enum Step<S> {
+    Ran(Successor<S>),
+    Stopped(Status),
+}
+
+/// Produce a single successor at a time. Even the first step of a model
+/// may branch more ways than can be kept in memory at once.
+fn successors<M: Model>(
+    state: &M::State, pid: usize,
+) -> impl Iterator<Item = Result<Step<M::State>, StepPanic>> + '_ {
+    let mut prefix = Some(Vec::new());
+    std::iter::from_fn(move || {
+        let mut oracle = Oracle::new(prefix.take()?);
         let mut successor = state.clone();
-        let mut oracle = Oracle::new(prefix);
-        match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
+        Some(match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
             Err(_) => {
                 let message = PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default();
-                return Err(StepPanic { message, choices: oracle.choices_made().to_vec() });
+                Err(StepPanic { message, choices: oracle.choices_made().to_vec() })
             }
             Ok(Status::Ran) => {
-                let action = match oracle.received_from {
+                let sender = match oracle.received_from {
                     Some(sender) => sender as u16,
                     None if M::is_strong(pid) => STRONG_PROCESS,
                     None => NO_SENDER,
                 };
-                found.push(Successor { state: successor, sender: action, spurious: oracle.spurious })
+                prefix = oracle.next_prefix();
+                Ok(Step::Ran(Successor { state: successor, sender, spurious: oracle.spurious }))
             }
-            Ok(other) => return Ok(other),
-        }
-        match oracle.next_prefix() {
-            Some(next) => prefix = next,
-            None => return Ok(Status::Ran),
-        }
-    }
+            Ok(other) => Ok(Step::Stopped(other)),
+        })
+    })
+}
+
+// Approximate the space for a full snapshot, including heap-backed data.
+// This controls eviction only. It never participates in state equality.
+#[derive(Default)]
+struct StateSize(usize);
+
+impl Hasher for StateSize {
+    fn finish(&self) -> u64 { self.0 as u64 }
+    fn write(&mut self, bytes: &[u8]) { self.0 = self.0.saturating_add(bytes.len()); }
+}
+
+fn replay_choice<M: Model>(state: &M::State, pid: usize, choice: usize) -> M::State {
+    let step = successors::<M>(state, pid).nth(choice);
+    // Replay must not report a race on the next real edge.
+    crate::hb::take();
+    let Some(Ok(Step::Ran(next))) = step else { replay_diverged() };
+    next.state
 }
 
 struct Explorer<M: Model> {
@@ -368,8 +377,12 @@ struct Explorer<M: Model> {
     refinements: Vec<Box<dyn Refinement<M::State>>>,
     persistence: Vec<Invariant<M::State>>,
     constraints: Vec<Invariant<M::State>>,
-    nodes: Vec<Node>,
-    seen: Fingerprints,
+    history: History,
+    /// Consecutive snapshots ending at history.len(). The log, rather
+    /// than the cache, determines which states must still be expanded.
+    recent: VecDeque<Rc<M::State>>,
+    cached_end: usize,
+    keep: usize,
     liveness: Option<Liveness>,
     /// States that break a constraint: kept, never expanded, and never a stopping point.
     outside: HashSet<usize>,
@@ -378,7 +391,7 @@ struct Explorer<M: Model> {
 }
 
 impl<M: Model> Explorer<M> {
-    fn new(name: &str, options: &Options) -> Self {
+    fn new(name: &str, options: &Options, history: History) -> Self {
         let processes = M::processes(&M::init());
         assert!(processes <= 64, "the prototype checker supports at most 64 processes");
         let properties = if options.check_liveness { M::properties() } else { Vec::new() };
@@ -400,18 +413,18 @@ impl<M: Model> Explorer<M> {
             refinements: M::refinements(),
             persistence,
             constraints: M::constraints(),
-            nodes: Vec::new(),
-            seen: Fingerprints::default(),
+            history,
+            recent: VecDeque::new(),
+            cached_end: 0,
+            keep: 65_536,
             liveness,
             outside: HashSet::new(),
             race: None,
         }
     }
 
-    fn admit(&mut self, state: &M::State, fingerprint: u64, parent: usize, pid: usize) -> usize {
-        let id = self.nodes.len();
-        self.seen.insert(fingerprint, id);
-        self.nodes.push(Node { parent, pid: pid as u16 });
+    fn admit(&mut self, state: &M::State, hash: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
+        let id = self.history.push(hash, parent, pid, choice)?;
         if let Some(live) = &mut self.liveness {
             live.edges.push(Vec::new());
             live.enabled.push(0);
@@ -423,10 +436,52 @@ impl<M: Model> Explorer<M> {
                 live.persistent[k].push((property.holds)(state));
             }
         }
-        id
+        Ok(id)
     }
 
-    fn run(mut self, options: &Options) -> Verdict {
+    fn remember(&mut self, state: M::State) -> io::Result<()> {
+        // Sample as queues and model-owned vectors grow. At least the
+        // previous successor remains available for a linear chain.
+        if self.recent.is_empty() || self.history.len().is_multiple_of(1024) {
+            let mut size = StateSize::default();
+            state.hash(&mut size);
+            let estimate = size.0.saturating_mul(2).saturating_add(size_of::<M::State>() + 64);
+            self.keep = self.keep.min((self.history.snapshot_bytes() / estimate).max(1));
+        }
+        while self.recent.len() >= self.keep {
+            self.recent.pop_front();
+        }
+        self.recent.try_reserve(1).map_err(io::Error::other)?;
+        self.recent.push_back(Rc::new(state));
+        self.cached_end = self.history.len();
+        Ok(())
+    }
+
+    fn state(&self, id: usize) -> io::Result<Rc<M::State>> {
+        let first = self.cached_end - self.recent.len();
+        if (first..self.cached_end).contains(&id) {
+            return Ok(Rc::clone(&self.recent[id - first]));
+        }
+        // A hash hit on an evicted state is *not* evidence of equality.
+        // Reconstruct the state without consulting the visited table, so
+        // this still works when every single hash is identical.
+        let mut path = Vec::new();
+        let mut at = id;
+        while at != 0 {
+            let record = self.history.record(at)?;
+            path.try_reserve(1).map_err(io::Error::other)?;
+            path.push((record.pid, record.choice));
+            at = record.parent;
+        }
+        let mut state = M::init();
+        for (pid, choice) in path.into_iter().rev() {
+            state = replay_choice::<M>(&state, pid as usize, choice);
+        }
+        if fingerprint(&state) != self.history.record(id)?.hash { replay_diverged() }
+        Ok(Rc::new(state))
+    }
+
+    fn run(mut self, options: &Options) -> io::Result<Verdict> {
         let fair: Vec<String> = (0..self.processes).filter(|&p| M::is_fair(p)).map(M::process_name).collect();
         let count = |n, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let mut summary = vec![count(self.processes, "process", "processes")];
@@ -449,91 +504,91 @@ impl<M: Model> Explorer<M> {
         }
         let init = M::init();
         let init_fp = fingerprint(&init);
-        self.admit(&init, init_fp, ROOT, 0);
+        self.admit(&init, init_fp, ROOT, 0, 0)?;
         if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&init)) {
             println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
             println!("  It is false before any process moves: check the initial values of the shared and aux state it reads.");
-            self.print_trace(0, None);
-            return Verdict::Fail;
+            self.print_trace(0, None)?;
+            return Ok(Verdict::Fail);
         }
         for refinement in &self.refinements {
             if let Err(why) = refinement.check_init(&init) {
                 println!("\n{} VIOLATED: `{}`: {why}", refinement.kind(), refinement.name());
                 println!("  The mapping fails before any process moves.");
-                self.print_trace(0, None);
-                return Verdict::Fail;
+                self.print_trace(0, None)?;
+                return Ok(Verdict::Fail);
             }
         }
 
-        let mut frontier: VecDeque<(usize, M::State)> = VecDeque::from([(0, init)]);
+        self.remember(init)?;
+        let mut cursor = 0;
         let mut transitions: u64 = 0;
-        let mut nexts = Vec::new();
         let show_progress = std::env::var_os("DANGER_CHECK_PROGRESS").is_some();
-        while let Some((current, state)) = frontier.pop_front() {
+        while cursor < self.history.len() {
+            let current = cursor;
+            cursor += 1;
+            let state = self.state(current)?;
+            if current != 0 && !self.constraints.iter().all(|c| (c.holds)(&state)) {
+                if self.liveness.is_some() { self.outside.insert(current); }
+                continue;
+            }
             let mut enabled = 0u64;
             let mut waiting_on_lock = Vec::new();
             for pid in 0..self.processes {
-                let stepped = successors::<M>(&state, pid, &mut nexts);
-                if let Some(race) = crate::hb::take() {
-                    self.race.get_or_insert((race, current, pid));
-                }
-                let status = match stepped {
-                    Ok(found) => found,
-                    Err(StepPanic { message, choices }) => {
-                        let overflow = is_overflow(&message);
-                        let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
-                        println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
-                        if overflow {
-                            println!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
-                        } else {
-                            println!("  A step panicked: for example a failed assert!, an unwrap of None, an index out of range, a message no arm handles, or a broken contract.");
-                        }
-                        if !choices.is_empty() {
-                            println!("  (nondeterministic choices in the failing step: {choices:?})");
-                        }
-                        self.print_trace(current, None);
-                        println!("  then {} panics in its next step, from {}", M::process_name(pid), M::location(&state, pid));
-                        return Verdict::Fail;
+                for (choice, stepped) in successors::<M>(&state, pid).enumerate() {
+                    if let Some(race) = crate::hb::take() {
+                        self.race.get_or_insert((race, current, pid));
                     }
-                };
-                if status == Status::BlockedOnLock {
-                    waiting_on_lock.push(pid);
-                }
-                if !nexts.is_empty() {
+                    let Successor { state: next, sender, spurious } = match stepped {
+                        Ok(Step::Ran(next)) => next,
+                        Ok(Step::Stopped(status)) => {
+                            if status == Status::BlockedOnLock { waiting_on_lock.push(pid); }
+                            break;
+                        }
+                        Err(StepPanic { message, choices }) => {
+                            let overflow = is_overflow(&message);
+                            let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
+                            println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
+                            if overflow {
+                                println!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
+                            } else {
+                                println!("  A step panicked: for example a failed assert!, an unwrap of None, an index out of range, a message no arm handles, or a broken contract.");
+                            }
+                            if !choices.is_empty() {
+                                println!("  (nondeterministic choices in the failing step: {choices:?})");
+                            }
+                            self.print_trace(current, None)?;
+                            println!("  then {} panics in its next step, from {}", M::process_name(pid), M::location(&state, pid));
+                            return Ok(Verdict::Fail);
+                        }
+                    };
                     enabled |= 1 << pid;
-                }
-                for Successor { state: next, sender, spurious } in nexts.drain(..) {
                     transitions += 1;
                     let fp = fingerprint(&next);
-                    let mut enqueue = false;
-                    let target = match self.seen.get(&fp) {
-                        Some(&id) => id,
+                    let known = self.history.find(fp, |id| Ok(*self.state(id)? == next))?;
+                    let target = match known {
+                        Some(id) => id,
                         None => {
                             // Re-visiting the last admitted state is still allowed at the limit.
-                            if self.nodes.len() >= options.max_states {
-                                println!("stopped after {} states, the bound that --max-states sets", self.nodes.len());
-                                return Verdict::Incomplete;
+                            if self.history.len() >= options.max_states {
+                                println!("stopped after {} states, the bound that --max-states sets", self.history.len());
+                                return Ok(Verdict::Incomplete);
                             }
-                            let id = self.admit(&next, fp, current, pid);
+                            let id = self.admit(&next, fp, current, pid, choice)?;
                             if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&next)) {
                                 println!("\nINVARIANT VIOLATED: `{}`", broken.name);
                                 println!("  It holds in every state before the last one of this trace, and is false in that one.");
-                                println!("explored {} states and {transitions} transitions before the violation", self.nodes.len());
-                                self.print_trace(id, None);
+                                println!("explored {} states and {transitions} transitions before the violation", self.history.len());
+                                self.print_trace(id, None)?;
                                 println!("  `{}` is false here.", broken.name);
-                                return Verdict::Fail;
+                                return Ok(Verdict::Fail);
                             }
-                            if self.nodes.len().is_multiple_of(1_000_000) {
+                            if self.history.len().is_multiple_of(1_000_000) {
                                 if show_progress {
-                                    eprint!("\r\x1b[2K  Checking {}  •  {} states", self.name, self.nodes.len());
+                                    eprint!("\r\x1b[2K  Checking {}  •  {} states", self.name, self.history.len());
                                 } else {
-                                    println!("  {} states, {} in the frontier", self.nodes.len(), frontier.len());
+                                    println!("  {} states, {} in the frontier", self.history.len(), self.history.len() - cursor);
                                 }
-                            }
-                            if self.constraints.iter().all(|c| (c.holds)(&next)) {
-                                enqueue = true;
-                            } else {
-                                self.outside.insert(id);
                             }
                             id
                         }
@@ -547,15 +602,13 @@ impl<M: Model> Explorer<M> {
                                 M::process_name(pid),
                                 M::location(&state, pid)
                             );
-                            self.print_trace(current, Some((pid, target)));
+                            self.print_trace(current, Some((pid, target)))?;
                             println!("  The last step is the one `{}` rejects.", refinement.name());
-                            return Verdict::Fail;
+                            return Ok(Verdict::Fail);
                         }
                     }
-                    // Refinements borrow the successor. Once checked, move
-                    // that same state into the FIFO instead of cloning it.
-                    if enqueue {
-                        frontier.push_back((target, next));
+                    if known.is_none() {
+                        self.remember(next)?;
                     }
                     if let Some(live) = &mut self.liveness {
                         live.edges[current].push(Edge { to: target, pid: pid as u16, sender, spurious });
@@ -575,28 +628,28 @@ impl<M: Model> Explorer<M> {
                     }
                     println!("  Each one waits on a lock, a `receive` or a `load .. until` that no process left can satisfy.");
                     println!("  A process that should be allowed to wait forever, such as a server, is declared `daemon`.");
-                    self.print_trace(current, None);
-                    return Verdict::Fail;
+                    self.print_trace(current, None)?;
+                    return Ok(Verdict::Fail);
                 }
                 if let Some(why) = M::leaked(&state) {
                     println!("\nLEAK: {why}");
                     println!("  Every process has stopped, and a linear message was never received: a message must be consumed exactly once.");
-                    self.print_trace(current, None);
-                    return Verdict::Fail;
+                    self.print_trace(current, None)?;
+                    return Ok(Verdict::Fail);
                 }
             }
         }
         println!(
             "explored {} distinct states, {transitions} transitions: no invariant, assertion, deadlock or refinement violation",
-            self.nodes.len()
+            self.history.len()
         );
         if let Some((race, at, pid)) = self.race.take() {
             println!("\nNOT ROBUST: {race}");
             println!("  No violation is reachable under sequential consistency, but a pass needs every race to be between two seqcst accesses.");
             println!("  Use a stronger ordering on one of the two accesses, or mark the location #[model(havoc)].");
-            self.print_trace(at, None);
+            self.print_trace(at, None)?;
             println!("  then {} makes the racing access in its next step", M::process_name(pid));
-            return Verdict::NotRobust;
+            return Ok(Verdict::NotRobust);
         }
         if M::weak_orderings() && self.liveness.is_some() {
             println!("robust: every race in every explored execution is between two seqcst accesses");
@@ -604,45 +657,55 @@ impl<M: Model> Explorer<M> {
         }
         let mut verdict = Verdict::Pass;
         for k in 0..self.properties.len() {
-            if !self.check_leads_to(k) {
+            if !self.check_leads_to(k)? {
                 verdict = Verdict::Fail;
             }
         }
         for k in 0..self.persistence.len() {
-            if !self.check_eventually_always(k) {
+            if !self.check_eventually_always(k)? {
                 verdict = Verdict::Fail;
             }
         }
-        verdict
+        Ok(verdict)
     }
 
-    fn step_to(&self, state: &M::State, pid: usize, target: usize) -> M::State {
-        let mut nexts = Vec::new();
-        if successors::<M>(state, pid, &mut nexts).is_err() { replay_diverged() }
-        let Some(next) = nexts.into_iter().map(|successor| successor.state).find(|s| self.seen.get(&fingerprint(s)) == Some(&target)) else {
-            replay_diverged()
-        };
-        next
+    fn step_to(&self, state: &M::State, from: usize, pid: usize, target: usize) -> io::Result<M::State> {
+        let node = self.history.record(target)?;
+        if node.parent == from && node.pid as usize == pid {
+            return Ok(replay_choice::<M>(state, pid, node.choice));
+        }
+        // A liveness loop or a rejected refinement may take a non-tree
+        // edge. Select by exact state, including under hash collisions.
+        let wanted = self.state(target)?;
+        for successor in successors::<M>(state, pid) {
+            crate::hb::take();
+            if let Ok(Step::Ran(next)) = successor {
+                if next.state == *wanted { return Ok(next.state); }
+            }
+        }
+        replay_diverged()
     }
 
-    fn path_from_root(&self, mut at: usize) -> Vec<(usize, usize)> {
+    fn path_from_root(&self, mut at: usize) -> io::Result<Vec<(usize, usize)>> {
         let mut steps = Vec::new();
-        while self.nodes[at].parent != ROOT {
-            let node = &self.nodes[at];
+        while at != 0 {
+            let node = self.history.record(at)?;
+            steps.try_reserve(1).map_err(io::Error::other)?;
             steps.push((node.pid as usize, at));
             at = node.parent;
         }
         steps.reverse();
-        steps
+        Ok(steps)
     }
 
-    fn print_trace(&self, at: usize, extra: Option<(usize, usize)>) {
-        let mut steps = self.path_from_root(at);
+    fn print_trace(&self, at: usize, extra: Option<(usize, usize)>) -> io::Result<()> {
+        let mut steps = self.path_from_root(at)?;
         steps.extend(extra);
-        self.print_behavior(&steps, None);
+        self.print_behavior(&steps, None)
     }
 
-    fn print_behavior(&self, steps: &[(usize, usize)], loop_from: Option<usize>) {
+    fn print_behavior(&self, steps: &[(usize, usize)], loop_from: Option<usize>) -> io::Result<()> {
+        let mut from = 0;
         let mut state = M::init();
         let mut previous = M::describe(&state);
         let plural = if steps.len() == 1 { "" } else { "s" };
@@ -656,7 +719,8 @@ impl<M: Model> Explorer<M> {
             if loop_from == Some(number) {
                 println!("  ---- from here the behavior repeats forever: steps {} to {} form a cycle ----", number + 1, steps.len());
             }
-            let next = self.step_to(&state, pid, target);
+            let next = self.step_to(&state, from, pid, target)?;
+            from = target;
             println!(
                 "  {:>3}. {:<14} {}\n         {:<14} -> {}",
                 number + 1,
@@ -674,13 +738,14 @@ impl<M: Model> Explorer<M> {
             previous = current;
             state = next;
         }
+        Ok(())
     }
 
-    fn check_leads_to(&self, k: usize) -> bool {
+    fn check_leads_to(&self, k: usize) -> io::Result<bool> {
         let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
         let name = &self.properties[k].name;
         let (p, q) = (&live.p[k], &live.q[k]);
-        let count = self.nodes.len();
+        let count = self.history.len();
         let mut reached_from = vec![ROOT; count];
         let mut pending = vec![false; count];
         let mut queue = VecDeque::new();
@@ -701,7 +766,7 @@ impl<M: Model> Explorer<M> {
                 }
             }
         }
-        let prefix_to = |entry: usize| -> Vec<(usize, usize)> {
+        let prefix_to = |entry: usize| -> io::Result<Vec<(usize, usize)>> {
             let mut tail = Vec::new();
             let mut at = entry;
             while reached_from[at] != ROOT {
@@ -711,9 +776,9 @@ impl<M: Model> Explorer<M> {
                 at = before;
             }
             tail.reverse();
-            let mut steps = self.path_from_root(at);
+            let mut steps = self.path_from_root(at)?;
             steps.extend(tail);
-            steps
+            Ok(steps)
         };
 
         let fair: u64 = (0..self.processes).filter(|&pid| M::is_fair(pid)).fold(0, |mask, pid| mask | 1 << pid);
@@ -726,13 +791,13 @@ impl<M: Model> Explorer<M> {
             if is_pending && (stuck || may_stutter) {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
                 println!("  The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
-                self.print_behavior(&prefix_to(id), None);
+                self.print_behavior(&prefix_to(id)?, None)?;
                 if stuck {
                     println!("  (no process can move again)");
                 } else {
                     println!("  (only processes without fairness can move, and they may never do so)");
                 }
-                return false;
+                return Ok(false);
             }
         }
         if let Some((component, members)) = self.fair_component(&pending, None) {
@@ -744,18 +809,18 @@ impl<M: Model> Explorer<M> {
             for (to, pid) in fair_cycle(&live.edges, entry, &members) {
                 steps.push((pid as usize, to));
             }
-            self.print_behavior(&steps, Some(loop_from));
-            return false;
+            self.print_behavior(&steps, Some(loop_from))?;
+            return Ok(false);
         }
         println!("liveness `{name}` holds (triggered in {triggers} states)");
-        true
+        Ok(true)
     }
 }
 
 impl<M: Model> Explorer<M> {
     /// `eventually always P` fails when some fair behavior leaves `P` infinitely often, or stops in
     /// a state outside `P`.
-    fn check_eventually_always(&self, k: usize) -> bool {
+    fn check_eventually_always(&self, k: usize) -> io::Result<bool> {
         let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
         let name = &self.persistence[k].name;
         let outside_p: Vec<bool> = live.persistent[k].iter().map(|holds| !holds).collect();
@@ -769,8 +834,8 @@ impl<M: Model> Explorer<M> {
             if stuck || may_stutter {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
                 println!("  The trace ends in a state where it is false and no fair process can move again.");
-                self.print_behavior(&self.path_from_root(id), None);
-                return false;
+                self.print_behavior(&self.path_from_root(id)?, None)?;
+                return Ok(false);
             }
         }
         let everywhere = vec![true; outside_p.len()];
@@ -778,16 +843,16 @@ impl<M: Model> Explorer<M> {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
             println!("  Every fair process keeps moving in the cycle, and the cycle passes through states where it is false.");
             let entry = *component.iter().find(|&&s| outside_p[s]).unwrap_or(&component[0]);
-            let mut steps = self.path_from_root(entry);
+            let mut steps = self.path_from_root(entry)?;
             let loop_from = steps.len();
             for (to, pid) in fair_cycle(&live.edges, entry, &members) {
                 steps.push((pid as usize, to));
             }
-            self.print_behavior(&steps, Some(loop_from));
-            return false;
+            self.print_behavior(&steps, Some(loop_from))?;
+            return Ok(false);
         }
         println!("liveness `{name}` holds");
-        true
+        Ok(true)
     }
 
     /// Finds a strongly connected set of `inside` states that a fair behavior can stay in forever:
