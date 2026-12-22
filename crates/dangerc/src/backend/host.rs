@@ -14,6 +14,13 @@ pub(crate) struct BuildHost {
     locations: Option<Locations>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LocalToolchain {
+    pub(crate) rattle: PathBuf,
+    pub(crate) sources: PathBuf,
+    pub(crate) mir_cache: PathBuf,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Capture {
     /// Collect an artifact or final checker report and stream diagnostics.
@@ -49,6 +56,33 @@ pub(crate) fn executable(file: &Path) -> bool {
 impl BuildHost {
     pub(crate) fn is_local() -> bool {
         env::var("DANGER_BUILD_HOST").map_or(true, |shell| shell.trim().is_empty())
+    }
+
+    pub(crate) fn local_toolchain(&self) -> Option<LocalToolchain> {
+        if !Self::is_local() {
+            return None;
+        }
+        let lookup = |key: &str| {
+            self.environment
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, path)| path.clone())
+                .or_else(|| configured(key))
+        };
+        let rattle = lookup("RATTLE")?;
+        let sources = lookup("RATTLE_SOURCES")?;
+        if !executable(&rattle) || !sources.join("library/core/src/lib.rt").is_file() {
+            return None;
+        }
+        let mir_cache = configured("MIR_CACHE")
+            .or_else(|| lookup("MIR_CACHE"))
+            .or_else(|| configured("DANGER_FORK_ROOT").map(|p| p.join("mir")))
+            .or_else(|| crate::home::Home::find().ok().map(|h| h.work.join("mir")))?;
+        Some(LocalToolchain {
+            rattle,
+            sources,
+            mir_cache,
+        })
     }
 
     pub(crate) fn description(&self, backend: Option<super::Backend>) -> Result<String, String> {

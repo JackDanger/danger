@@ -4,7 +4,7 @@
 
 use super::{check, direct, on_build_host, rattle_graph, Prepared, Request};
 use crate::{backend, cli, DirectSource, Home, Invocation};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -125,6 +125,7 @@ fn prepare(
             program,
             expansions: 0,
             transformed: false,
+            direct_units: HashSet::new(),
         },
         scratch,
     ))
@@ -170,6 +171,104 @@ pub(crate) fn build(
         return Err("Multi-crate Rattle proofs require the project's Bazel rules. Use Bazel for a verdict or explicitly choose --unproved to compile without proofs.".into());
     }
     let started = Instant::now();
+    if !library
+        && !inv.on_host
+        && !inv.json
+        && matches!(build.backend, backend::Backend::Rattle | backend::Backend::RattleO3)
+    {
+        let project = build.project_root.ok_or(
+            "--rattle-deps needs src/main.rt or src/lib.rt in a Rattle project. Omit it for a standalone file.",
+        )?;
+        let units = rattle_graph::discover(project, build.source)?.ok_or_else(|| {
+            format!(
+                "no BUILD.bazel in {}. Omit --rattle-deps for a standalone crate.",
+                project.display()
+            )
+        })?;
+        let host = backend::BuildHost::choose()?;
+        if let Some(tc) = host.local_toolchain() {
+            let program = units.last().ok_or("no Rattle crate declared")?.name.clone();
+            let (stdlib_key, stdlib_specs) =
+                crate::daemon::ensure_stdlib_built(&tc, build.target, build.release)?;
+            let mut user_specs = Vec::with_capacity(units.len());
+            let mut extra_options = Vec::new();
+            for unit in &units {
+                let file = if unit.root == project && build.source.ends_with("src/main.rt") {
+                    "src/main.rt"
+                } else {
+                    "src/lib.rt"
+                };
+                let entry = unit.root.join(file);
+                let mut deps = String::from("core,std");
+                for dep in &unit.deps {
+                    deps.push(',');
+                    deps.push_str(dep);
+                }
+                user_specs.push(format!("{}={},{}", unit.name, entry.display(), deps));
+                if inv.release {
+                    extra_options.push("--no-debug-assertions".to_string());
+                    extra_options.push(unit.name.clone());
+                }
+            }
+            if inv.command != "check" {
+                for feature in &inv.variants {
+                    extra_options.push("--feature".to_string());
+                    extra_options.push(format!("{program}/{feature}"));
+                }
+            }
+            let canonical = build
+                .source
+                .canonicalize()
+                .unwrap_or_else(|_| build.source.to_path_buf());
+            let mut key_mat = format!(
+                "rattle-proj-v1\n{}\n{}\n{}\n{}\n",
+                canonical.display(),
+                build.target.name(),
+                build.release,
+                build.output.display(),
+            );
+            for v in &inv.variants {
+                key_mat.push_str(v);
+                key_mat.push('\n');
+            }
+            let daemon_key =
+                crate::cli::toolchain::sha256_bytes(key_mat.as_bytes())[..24].to_string();
+            let use_daemon =
+                build.backend == backend::Backend::Rattle && crate::daemon::enabled();
+            let spec = crate::daemon::DirectRattleSpec {
+                rattle: tc.rattle.clone(),
+                backend: build.backend,
+                target: build.target,
+                crate_name: program.clone(),
+                output: build.output.to_path_buf(),
+                stdlib_specs,
+                user_specs,
+                extra_options,
+                work_dir: None,
+            };
+            if use_daemon {
+                let label = format!("rattle:{program} ({})", canonical.display());
+                crate::daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, None)?;
+            } else {
+                crate::daemon::run_direct_once(&spec, None)?;
+            }
+            if inv.verbose {
+                let secs = started.elapsed().as_secs_f64();
+                if secs < 1.0 {
+                    eprintln!("danger: {} Rattle crates in {:.1} ms", units.len(), secs * 1000.0);
+                } else {
+                    eprintln!("danger: {} Rattle crates in {:.2} s", units.len(), secs);
+                }
+            }
+            eprintln!("danger: {} (unproved)", build.backend.name());
+            return if inv.command == "build" {
+                println!("{}", build.output.display());
+                Ok(ExitCode::SUCCESS)
+            } else {
+                backend::run_program(build.output, build.backend, build.target, &inv.passthrough)
+            };
+        }
+    }
     let (prepared, _scratch) = prepare(inv, build.project_root, build.source)?;
     let host = backend::BuildHost::choose()?;
     let request = Request {

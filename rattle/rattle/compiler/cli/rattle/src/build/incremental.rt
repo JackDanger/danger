@@ -12,6 +12,7 @@ use super::executable::Executable;
 use super::kept::Kept;
 use super::round::{self, Bases};
 use super::specialized::Export;
+use super::stamp::Stamp;
 use base::{ItemId, Name};
 use cli::arguments::{Arguments, Target};
 use cli::{disk, messages};
@@ -70,6 +71,7 @@ struct Arm64State {
     crate_name_ids: Vec<Vec<ItemId>>,
     crate_func_ids: Vec<Vec<ItemId>>,
     ids_dirty: bool,
+    last_output: Option<(Vec<Arc<Unit>>, Stamp)>,
 }
 
 impl Arm64State {
@@ -85,6 +87,7 @@ impl Arm64State {
             crate_name_ids: Vec::new(),
             crate_func_ids: Vec::new(),
             ids_dirty: true,
+            last_output: None,
         }
     }
 
@@ -383,18 +386,37 @@ impl Build {
         listed: &[Crate<'_>],
         pool: &Pool,
     ) -> Result<(), String> {
-        // Remove any previous executable first so a failed round never leaves a stale binary.
-        disk::remove_old(arguments.output)?;
-
-        let (units, foreign_by_crate) = round::run_arm64(
+        let (units, foreign_by_crate) = match round::run_arm64(
             listed,
             &mut self.crates,
             &mut self.bases,
             pool,
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(state) = &mut self.arm64 {
+                    state.last_output = None;
+                }
+                let _ = disk::remove_old(arguments.output);
+                return Err(err);
+            }
+        };
         let Some(state) = &mut self.arm64 else {
             return Err(String::from("error: internal missing arm64 incremental state"));
         };
+        if let Some((prev_units, prev_stamp)) = &state.last_output
+            && prev_units.len() == units.len()
+            && prev_units
+                .iter()
+                .zip(units.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+            && Stamp::of(std::fs::symlink_metadata(arguments.output)) == Some(*prev_stamp)
+        {
+            return super::note_unproved();
+        }
+        state.last_output = None;
+        // Remove any previous executable first so a failed round never leaves a stale binary.
+        disk::remove_old(arguments.output)?;
         state.check_all_ids(&units, &foreign_by_crate, arguments.crate_name)?;
         let image = state
             .backend
@@ -405,6 +427,9 @@ impl Build {
                 arguments.dynamic_linker,
             )?;
         disk::write_executable_bytes(arguments.output, &image)?;
+        if let Some(stamp) = Stamp::of(std::fs::symlink_metadata(arguments.output)) {
+            state.last_output = Some((units, stamp));
+        }
         super::note_unproved()
     }
 

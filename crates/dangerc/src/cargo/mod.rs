@@ -5,6 +5,7 @@
 pub mod cfg;
 mod direct;
 pub(crate) use direct::direct_files;
+mod fast;
 mod forms;
 mod host;
 pub(crate) mod json;
@@ -969,6 +970,9 @@ struct Prepared {
     // Cargo may rewrite a source file. Rattle stages exact copies, whose
     // scratch directory is removed after the command.
     transformed: bool,
+    /// Local crates with no proc-macros, no OUT_DIR, and no source rewrites
+    /// that can be read directly from their workspace directory by Rattle.
+    direct_units: HashSet<String>,
 }
 
 struct PrepareOptions<'a> {
@@ -1165,6 +1169,7 @@ fn prepare_units(
     let mut expanders = HashMap::new();
     let mut expander_hashes = HashMap::new();
     let mut origins = HashMap::new();
+    let mut direct_units = HashSet::new();
     let mut expansions = 0;
     let mut stats = PrepareStats::default();
     let last_index = units.len().saturating_sub(1);
@@ -1212,6 +1217,7 @@ fn prepare_units(
 
         let unit_model_check = (unit_index == last_index).then_some(prep.model_check).flatten();
         let immutable = is_immutable_package(&package.id);
+        let mut unit_rewrote_any = false;
         if !immutable || !cache_enabled {
             stage::package(&package.dir, &copy, &unit.target.root, work)?;
         }
@@ -1241,6 +1247,9 @@ fn prepare_units(
             }
             link_or_copy_dir(&cache_entry.as_ref().unwrap().join("unit"), &copy)?;
             expansions += cached_expansions;
+            if cached_expansions > 0 {
+                unit_rewrote_any = true;
+            }
             stats.cached += 1;
         } else {
             if immutable && cache_enabled {
@@ -1264,7 +1273,10 @@ fn prepare_units(
                 let Ok(text) = std::fs::read_to_string(&file) else { continue };
                 let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
                 match rewriter.file(&text, &folder) {
-                    Ok(rewritten) if rewritten != text => std::fs::write(&file, rewritten).map_err(|e| format!("cannot write {}: {e}", file.display()))?,
+                    Ok(rewritten) if rewritten != text => {
+                        unit_rewrote_any = true;
+                        std::fs::write(&file, rewritten).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+                    }
                     Ok(_) => {}
                     Err(message) if message.starts_with("the expander") || message.starts_with("cannot start the expander") => return Err(message),
                     Err(message) => {
@@ -1277,6 +1289,7 @@ fn prepare_units(
             expansions += unit_expansions;
 
             if let Some(module) = unit_model_check {
+                unit_rewrote_any = true;
                 let copy_root = copy.join(&relative);
                 let current = std::fs::read_to_string(&copy_root).map_err(|e| format!("cannot read {}: {e}", copy_root.display()))?;
                 let rewritten = rewrite_main_for_model(&current, module);
@@ -1289,6 +1302,15 @@ fn prepare_units(
                     save_unit_cache(&cache_root, entry, &copy, unit_expansions)?;
                 }
             }
+        }
+
+        if !immutable
+            && scope.definitions.is_empty()
+            && output.is_none_or(|o| o.out_dir.is_none())
+            && !unit_rewrote_any
+            && unit_model_check.is_none()
+        {
+            direct_units.insert(unit.name.clone());
         }
 
         let name = &unit.name;
@@ -1351,7 +1373,7 @@ fn prepare_units(
     std::fs::write(dir.join("crates.tsv"), crates).map_err(|e| format!("cannot write crates.tsv: {e}"))?;
     std::fs::write(dir.join("options.txt"), options.join("\n") + "\n").map_err(|e| format!("cannot write options.txt: {e}"))?;
     let program = units.last().map(|unit| unit.name.clone()).ok_or("the package has no crate to build")?;
-    Ok((Prepared { dir, origins, program, expansions, transformed: true }, stats))
+    Ok((Prepared { dir, origins, program, expansions, transformed: true, direct_units }, stats))
 }
 
 /// Pack the staged sources once. Keeping the compressed stream in memory
@@ -1494,6 +1516,11 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
     let platform = TargetPlatform::for_build(request.target, native_local);
     let started = Instant::now();
     let (work, _lock) = crate::home::project_cache(&request.manifest)?;
+    if run_on_host.is_none() {
+        if let Some(product) = fast::try_local_rattle(request, &host, &work, verbose)? {
+            return Ok(product);
+        }
+    }
     let graph = Graph::load(&request.manifest, &work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();

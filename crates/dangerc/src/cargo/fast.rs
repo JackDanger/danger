@@ -1,0 +1,660 @@
+//! Zero-overhead local incremental build path for Cargo packages using
+//! `--backend rattle` (persistent `rattle build --incremental` daemon) and
+//! `--backend rattle-o3` (direct local `rattle build -O3` with prebuilt stdlib).
+
+use super::{
+    dg_modules, host, is_immutable_package, metadata, prepare_units, scripts, units,
+    PrepareOptions, Request,
+};
+use crate::backend::{self, Backend};
+use crate::cli::toolchain::sha256_bytes;
+use crate::daemon::{self, DirectRattleSpec, FileStamp};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const PLAN_VERSION: &str = "fast-plan-v1";
+
+struct FastPlan {
+    program: String,
+    daemon_output: PathBuf,
+    stage_dir: PathBuf,
+    rattle_path: PathBuf,
+    rattle_stamp: FileStamp,
+    stdlib_key: String,
+    /// Manifests, Cargo.lock, build.rs: `None` means the file was absent when planned.
+    watched_manifests: Vec<(PathBuf, Option<FileStamp>)>,
+    /// Local crates that use staging (proc-macros / OUT_DIR): watch all `.rs`/`.rt`/`.dg` files.
+    staged_dirs: Vec<PathBuf>,
+    staged_files: Vec<(PathBuf, FileStamp)>,
+    /// Map staged crate name -> original package directory (for clean diagnostic paths).
+    origins: HashMap<String, PathBuf>,
+    user_specs: Vec<String>,
+    extra_options: Vec<String>,
+}
+
+/// Attempts a fast local Rattle build for a Cargo package (both executables and `--lib`).
+/// Returns `Ok(Some(Product))` when handled, or `Ok(None)` to fall back
+/// to the standard remote/script pipeline.
+pub(super) fn try_local_rattle(
+    request: &Request,
+    host_cfg: &backend::BuildHost,
+    work: &Path,
+    verbose: bool,
+) -> Result<Option<super::Product>, String> {
+    if !matches!(request.backend, Backend::Rattle | Backend::RattleO3)
+        || request.verdict
+    {
+        return Ok(None);
+    }
+    let Some(tc) = host_cfg.local_toolchain() else {
+        return Ok(None);
+    };
+
+    let started = Instant::now();
+    let canonical_manifest = request
+        .manifest
+        .canonicalize()
+        .unwrap_or_else(|_| request.manifest.clone());
+
+    let plan_key = compute_key(
+        &canonical_manifest,
+        request.bin.as_deref(),
+        request.lib,
+        request.backend.name(),
+        request.target.name(),
+        request.release,
+        &request.selection.arguments(),
+    );
+    let daemon_key = compute_key(
+        &canonical_manifest,
+        request.bin.as_deref(),
+        request.lib,
+        "rattle",
+        request.target.name(),
+        request.release,
+        &request.selection.arguments(),
+    );
+
+    let (stdlib_key, stdlib_specs) =
+        daemon::ensure_stdlib_built(&tc, request.target, request.release)?;
+
+    let plan_path = work.join(format!("fast-plan-{plan_key}.txt"));
+    let plan = match load_plan(&plan_path)
+        .filter(|p| is_plan_fresh(p, &tc.rattle, &stdlib_key))
+    {
+        Some(cached) => {
+            if verbose {
+                eprintln!(
+                    "danger: fast plan hit ({:.1} ms)",
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            cached
+        }
+        None => {
+            let built = build_plan(
+                request,
+                &tc.rattle,
+                &stdlib_key,
+                &plan_key,
+                work,
+                verbose,
+            )?;
+            save_plan(&plan_path, &built)?;
+            built
+        }
+    };
+
+    let stage_units = plan.stage_dir.join("units");
+    let origins = plan.origins.clone();
+    let rewrite = move |buf: &mut Vec<u8>| {
+        rewrite_staged_paths(buf, &stage_units, &origins);
+    };
+
+    let spec = DirectRattleSpec {
+        rattle: tc.rattle.clone(),
+        backend: request.backend,
+        target: request.target,
+        crate_name: if request.lib {
+            "__dg_lib_check".to_string()
+        } else {
+            plan.program.clone()
+        },
+        output: plan.daemon_output.clone(),
+        stdlib_specs,
+        user_specs: plan.user_specs.clone(),
+        extra_options: plan.extra_options.clone(),
+        work_dir: Some(plan.stage_dir.clone()),
+    };
+
+    let build_started = Instant::now();
+    if request.backend == Backend::Rattle && daemon::enabled() {
+        let kind = if request.lib { "cargo-lib" } else { "cargo" };
+        let label = format!("{kind}:{} ({})", plan.program, canonical_manifest.display());
+        daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, Some(&rewrite))?;
+    } else {
+        daemon::run_direct_once(&spec, Some(&rewrite))?;
+    }
+
+    let elapsed = build_started.elapsed().as_secs_f64();
+    if elapsed < 1.0 {
+        eprintln!(
+            "danger: {} (unproved) back end {:.1} ms",
+            request.backend.name(),
+            elapsed * 1000.0
+        );
+    } else {
+        eprintln!(
+            "danger: {} (unproved) back end {:.1} s",
+            request.backend.name(),
+            elapsed
+        );
+    }
+
+    if request.lib {
+        return Ok(Some(super::Product::Library));
+    }
+
+    let final_output = match &request.output {
+        Some(dest) => {
+            daemon::copy_or_link_executable(&plan.daemon_output, dest)?;
+            dest.clone()
+        }
+        None => plan.daemon_output.clone(),
+    };
+
+    Ok(Some(super::Product::Executable(final_output)))
+}
+
+fn compute_key(
+    manifest: &Path,
+    bin: Option<&str>,
+    lib: bool,
+    backend: &str,
+    target: &str,
+    release: bool,
+    selection_args: &[String],
+) -> String {
+    let mut s = format!(
+        "cargo-fast-v1\n{}\n{}\n{lib}\n{backend}\n{target}\n{release}\n",
+        manifest.display(),
+        bin.unwrap_or(""),
+    );
+    for a in selection_args {
+        s.push_str(a);
+        s.push('\n');
+    }
+    sha256_bytes(s.as_bytes())[..24].to_string()
+}
+
+fn build_plan(
+    request: &Request,
+    rattle_path: &Path,
+    stdlib_key: &str,
+    plan_key: &str,
+    work: &Path,
+    verbose: bool,
+) -> Result<FastPlan, String> {
+    let platform = metadata::TargetPlatform::for_build(request.target, true);
+    let started = Instant::now();
+    let graph = metadata::Graph::load(&request.manifest, work, &request.selection, platform)?;
+    let root_pkg = graph.package(&graph.root)?;
+    let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
+    if verbose {
+        eprintln!(
+            "danger: cargo metadata {:.2} s, {} packages",
+            started.elapsed().as_secs_f64(),
+            graph.packages.len()
+        );
+    }
+    let (units_list, macros) = units(&graph, request)?;
+    let started = Instant::now();
+    let bin_name = if request.lib {
+        None
+    } else {
+        units_list.last().map(|u| u.target.name.clone())
+    };
+    let outputs = scripts::run(
+        &graph,
+        work,
+        &request.selection,
+        bin_name.as_deref(),
+        request.release,
+        has_dg,
+    )?;
+    if verbose {
+        eprintln!(
+            "danger: build scripts {:.1} s, {} ran",
+            started.elapsed().as_secs_f64(),
+            outputs.len()
+        );
+    }
+    let started = Instant::now();
+    let crates = host::build(&graph, &outputs, work, &macros)?;
+    let prep = PrepareOptions {
+        release: request.release,
+        model_check: None,
+        allow_native_links: false,
+        is_local_host: true,
+    };
+    let (prepared, stats) = prepare_units(&graph, work, &units_list, &outputs, &crates, &prep)?;
+    if verbose {
+        eprintln!(
+            "danger: {} procedural macro crates, {} expansions, {} crates prepared ({} cached) {:.1} s",
+            crates.len(),
+            prepared.expansions,
+            units_list.len(),
+            stats.cached,
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    let stage_dir = work.join("inc-stage").join(plan_key);
+    let stage_units_dir = stage_dir.join("units");
+    fs::create_dir_all(&stage_units_dir)
+        .map_err(|e| format!("cannot create {}: {e}", stage_units_dir.display()))?;
+
+    // Sync only non-direct crates into persistent `inc-stage/<plan_key>/units/<name>`
+    // preserving mtimes of unchanged files so Rattle's incremental session stays warm!
+    let mut active_staged_names = HashSet::new();
+    let mut user_specs = Vec::with_capacity(units_list.len());
+    let mut staged_dirs = Vec::new();
+    let mut direct_manifest_dirs: HashMap<String, PathBuf> = HashMap::new();
+
+    for unit in &units_list {
+        let pkg = graph.package(&unit.package)?;
+        let is_direct = prepared.direct_units.contains(&unit.name);
+        let root_path = if is_direct {
+            direct_manifest_dirs.insert(unit.name.clone(), pkg.dir.clone());
+            unit.target.root.clone()
+        } else {
+            active_staged_names.insert(unit.name.clone());
+            let src_unit = prepared.dir.join("units").join(&unit.name);
+            let dst_unit = stage_units_dir.join(&unit.name);
+            sync_dir_if_changed(&src_unit, &dst_unit)?;
+            if !is_immutable_package(&pkg.id) {
+                staged_dirs.push(pkg.dir.clone());
+            }
+            let relative = unit
+                .target
+                .root
+                .strip_prefix(&pkg.dir)
+                .map_err(|_| format!("{}'s root is outside its folder", pkg.name))?;
+            dst_unit.join(relative)
+        };
+        let mut deps = String::from("core,std");
+        for (_, dep) in &unit.deps {
+            deps.push(',');
+            deps.push_str(dep);
+        }
+        user_specs.push(format!("{}={},{}", unit.name, root_path.display(), deps));
+    }
+
+    if request.lib {
+        let lib_check_rs = stage_dir.join("__dg_lib_check.rs");
+        let stub = "fn main() {}\n";
+        if fs::read_to_string(&lib_check_rs).ok().as_deref() != Some(stub) {
+            fs::write(&lib_check_rs, stub)
+                .map_err(|e| format!("cannot write {}: {e}", lib_check_rs.display()))?;
+        }
+        user_specs.push(format!(
+            "__dg_lib_check={},core,std,{}",
+            lib_check_rs.display(),
+            prepared.program
+        ));
+    }
+
+    // Remove any obsolete crate directories from previous plans.
+    if let Ok(entries) = fs::read_dir(&stage_units_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !active_staged_names.contains(&name) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    // Load options written by prepare_units, expanding `@DIR@` to `stage_dir`
+    // and pointing direct crates' `CARGO_MANIFEST_DIR` at their real package dir.
+    let options_text = fs::read_to_string(prepared.dir.join("options.txt"))
+        .map_err(|e| format!("cannot read options.txt: {e}"))?;
+    let stage_str = stage_dir.to_string_lossy();
+    let raw_opts: Vec<String> = options_text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.replace("@DIR@", &stage_str))
+        .collect();
+    let mut extra_options = Vec::with_capacity(raw_opts.len());
+    let mut idx = 0;
+    while idx < raw_opts.len() {
+        if raw_opts[idx] == "--env" && idx + 1 < raw_opts.len() {
+            let val = &raw_opts[idx + 1];
+            if let Some((crate_name, rest)) = val.split_once('/') {
+                if rest.starts_with("CARGO_MANIFEST_DIR=") {
+                    if let Some(real_dir) = direct_manifest_dirs.get(crate_name) {
+                        extra_options.push("--env".to_string());
+                        extra_options.push(format!(
+                            "{crate_name}/CARGO_MANIFEST_DIR={}",
+                            real_dir.display()
+                        ));
+                        idx += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        extra_options.push(raw_opts[idx].clone());
+        idx += 1;
+    }
+
+    // Collect watched manifests: workspace Cargo.toml, root Cargo.toml, Cargo.lock,
+    // all local path-dep Cargo.toml & build.rs files.
+    let mut watch_set: BTreeMap<PathBuf, Option<FileStamp>> = BTreeMap::new();
+    let mut add_watch = |path: PathBuf| {
+        let stamp = FileStamp::of(&path);
+        watch_set.insert(path, stamp);
+    };
+    add_watch(request.manifest.clone());
+    if let Some(ws_dir) = request.manifest.parent() {
+        add_watch(ws_dir.join("Cargo.lock"));
+        for anc in ws_dir.ancestors() {
+            let toml = anc.join("Cargo.toml");
+            if toml.is_file() {
+                add_watch(toml);
+                add_watch(anc.join("Cargo.lock"));
+            }
+        }
+    }
+    for pkg in graph.packages.values() {
+        if !is_immutable_package(&pkg.id) {
+            add_watch(pkg.dir.join("Cargo.toml"));
+            add_watch(pkg.dir.join("build.rs"));
+        }
+    }
+
+    staged_dirs.sort();
+    staged_dirs.dedup();
+    let mut staged_files = Vec::new();
+    for dir in &staged_dirs {
+        collect_local_code_files(dir, work, &mut staged_files)?;
+    }
+    staged_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let rattle_stamp = FileStamp::of(rattle_path)
+        .ok_or_else(|| format!("cannot stat Rattle compiler {}", rattle_path.display()))?;
+
+    let release = if request.release { "-release" } else { "" };
+    let daemon_output = if request.lib {
+        stage_dir.join("__dg_lib_check.bin")
+    } else {
+        work.join(format!(
+            "{}-{}{release}",
+            prepared.program,
+            request.backend.name()
+        ))
+    };
+
+    Ok(FastPlan {
+        program: prepared.program,
+        daemon_output,
+        stage_dir,
+        rattle_path: rattle_path.to_path_buf(),
+        rattle_stamp,
+        stdlib_key: stdlib_key.to_string(),
+        watched_manifests: watch_set.into_iter().collect(),
+        staged_dirs,
+        staged_files,
+        origins: prepared.origins,
+        user_specs,
+        extra_options,
+    })
+}
+
+fn is_plan_fresh(plan: &FastPlan, rattle_path: &Path, stdlib_key: &str) -> bool {
+    if plan.rattle_path != rattle_path || plan.stdlib_key != stdlib_key {
+        return false;
+    }
+    if FileStamp::of(rattle_path) != Some(plan.rattle_stamp) {
+        return false;
+    }
+    for (path, expected) in &plan.watched_manifests {
+        if FileStamp::of(path) != *expected {
+            return false;
+        }
+    }
+    if !plan.staged_dirs.is_empty() {
+        let mut current = Vec::new();
+        for dir in &plan.staged_dirs {
+            if collect_local_code_files(dir, &plan.stage_dir, &mut current).is_err() {
+                return false;
+            }
+        }
+        current.sort_by(|a, b| a.0.cmp(&b.0));
+        if current != plan.staged_files {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_local_code_files(
+    dir: &Path,
+    skip_work: &Path,
+    out: &mut Vec<(PathBuf, FileStamp)>,
+) -> Result<(), String> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        skip_work: &Path,
+        out: &mut Vec<(PathBuf, FileStamp)>,
+    ) -> Result<(), String> {
+        if dir == skip_work {
+            return Ok(());
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => return Ok(()),
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
+                continue;
+            }
+            if ft.is_dir() {
+                if dir == root && matches!(name.as_ref(), "tests" | "examples" | "benches" | "fuzz")
+                {
+                    continue;
+                }
+                walk(root, &path, skip_work, out)?;
+            } else if ft.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("rs" | "rt" | "dg")
+                )
+            {
+                if let Some(st) = FileStamp::of(&path) {
+                    out.push((path, st));
+                }
+            }
+        }
+        Ok(())
+    }
+    walk(dir, dir, skip_work, out)
+}
+
+/// Syncs `src` into `dst`, writing files ONLY when their contents differ so
+/// unchanged files preserve their mtimes for `rattle build --incremental`.
+fn sync_dir_if_changed(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+    let mut expected_entries = HashSet::new();
+    for entry in fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        let name = entry.file_name();
+        expected_entries.insert(name.clone());
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
+            sync_dir_if_changed(&src_path, &dst_path)?;
+        } else if ft.is_file() {
+            let new_bytes = fs::read(&src_path)
+                .map_err(|e| format!("cannot read {}: {e}", src_path.display()))?;
+            let same = fs::read(&dst_path)
+                .map(|old| old == new_bytes)
+                .unwrap_or(false);
+            if !same {
+                fs::write(&dst_path, &new_bytes)
+                    .map_err(|e| format!("cannot write {}: {e}", dst_path.display()))?;
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dst) {
+        for entry in entries.flatten() {
+            if !expected_entries.contains(&entry.file_name()) {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(p);
+                } else {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_staged_paths(buf: &mut Vec<u8>, stage_units: &Path, origins: &HashMap<String, PathBuf>) {
+    let Ok(text) = std::str::from_utf8(buf) else {
+        return;
+    };
+    let prefix = format!("{}/", stage_units.display());
+    if !text.contains(&prefix) {
+        return;
+    }
+    let mut replaced = text.to_string();
+    for (crate_name, origin) in origins {
+        let from = format!("{prefix}{crate_name}/");
+        let to = format!("{}/", origin.display());
+        if replaced.contains(&from) {
+            replaced = replaced.replace(&from, &to);
+        }
+    }
+    *buf = replaced.into_bytes();
+}
+
+fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
+    let mut out = String::new();
+    out.push_str(&format!("v={PLAN_VERSION}\n"));
+    out.push_str(&format!("program={}\n", plan.program));
+    out.push_str(&format!("daemon_output={}\n", plan.daemon_output.display()));
+    out.push_str(&format!("stage_dir={}\n", plan.stage_dir.display()));
+    out.push_str(&format!(
+        "rattle={}|{}\n",
+        plan.rattle_path.display(),
+        plan.rattle_stamp.encode()
+    ));
+    out.push_str(&format!("stdlib={}\n", plan.stdlib_key));
+    for (p, st) in &plan.watched_manifests {
+        let st_s = st.map(FileStamp::encode).unwrap_or_else(|| "absent".into());
+        out.push_str(&format!("watch={}|{st_s}\n", p.display()));
+    }
+    for d in &plan.staged_dirs {
+        out.push_str(&format!("staged_dir={}\n", d.display()));
+    }
+    for (p, st) in &plan.staged_files {
+        out.push_str(&format!("staged_file={}|{}\n", p.display(), st.encode()));
+    }
+    for (k, v) in &plan.origins {
+        out.push_str(&format!("origin={k}|{}\n", v.display()));
+    }
+    for s in &plan.user_specs {
+        out.push_str(&format!("spec={s}\n"));
+    }
+    for o in &plan.extra_options {
+        out.push_str(&format!("opt={o}\n"));
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, out).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn load_plan(path: &Path) -> Option<FastPlan> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut version_ok = false;
+    let mut program = None;
+    let mut daemon_output = None;
+    let mut stage_dir = None;
+    let mut rattle = None;
+    let mut stdlib_key = None;
+    let mut watched_manifests = Vec::new();
+    let mut staged_dirs = Vec::new();
+    let mut staged_files = Vec::new();
+    let mut origins = HashMap::new();
+    let mut user_specs = Vec::new();
+    let mut extra_options = Vec::new();
+
+    for line in text.lines() {
+        let (key, val) = line.split_once('=')?;
+        match key {
+            "v" => version_ok = val == PLAN_VERSION,
+            "program" => program = Some(val.to_string()),
+            "daemon_output" => daemon_output = Some(PathBuf::from(val)),
+            "stage_dir" => stage_dir = Some(PathBuf::from(val)),
+            "rattle" => {
+                let (p, st) = val.rsplit_once('|')?;
+                rattle = Some((PathBuf::from(p), FileStamp::decode(st)?));
+            }
+            "stdlib" => stdlib_key = Some(val.to_string()),
+            "watch" => {
+                let (p, st) = val.rsplit_once('|')?;
+                let stamp = if st == "absent" {
+                    None
+                } else {
+                    Some(FileStamp::decode(st)?)
+                };
+                watched_manifests.push((PathBuf::from(p), stamp));
+            }
+            "staged_dir" => staged_dirs.push(PathBuf::from(val)),
+            "staged_file" => {
+                let (p, st) = val.rsplit_once('|')?;
+                staged_files.push((PathBuf::from(p), FileStamp::decode(st)?));
+            }
+            "origin" => {
+                let (k, v) = val.split_once('|')?;
+                origins.insert(k.to_string(), PathBuf::from(v));
+            }
+            "spec" => user_specs.push(val.to_string()),
+            "opt" => extra_options.push(val.to_string()),
+            _ => {}
+        }
+    }
+    if !version_ok {
+        return None;
+    }
+    let (rattle_path, rattle_stamp) = rattle?;
+    Some(FastPlan {
+        program: program?,
+        daemon_output: daemon_output?,
+        stage_dir: stage_dir?,
+        rattle_path,
+        rattle_stamp,
+        stdlib_key: stdlib_key?,
+        watched_manifests,
+        staged_dirs,
+        staged_files,
+        origins,
+        user_specs,
+        extra_options,
+    })
+}

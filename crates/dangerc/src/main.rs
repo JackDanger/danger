@@ -3,6 +3,7 @@ mod backend;
 mod cargo;
 mod checker_cache;
 mod cli;
+mod daemon;
 mod diag;
 mod demo;
 mod formal;
@@ -725,6 +726,9 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
 
 fn drive() -> Result<ExitCode, String> {
     let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let Some(result) = daemon::dispatch(&raw)? {
+        return Ok(result);
+    }
     cargo::protect_program_args(&mut raw)?;
     // Project aliases and explicit Cargo commands can exec before dispatch.
     // Only a program's own argv (after --) may contain an unrelated --prove.
