@@ -326,7 +326,7 @@ fn build_plan(
 ) -> Result<Option<FastPlan>, String> {
     let platform = metadata::TargetPlatform::for_build(request.target, true);
     let started = Instant::now();
-    let graph = metadata::Graph::load(&request.manifest, work, &request.selection, platform)?;
+    let mut graph = metadata::Graph::load(&request.manifest, work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     if verbose {
@@ -336,14 +336,14 @@ fn build_plan(
             graph.packages.len()
         );
     }
-    let (units_list, macros) = units(&graph, request)?;
+    let (units_initial, _) = units(&graph, request)?;
     let started = Instant::now();
     let bin_name = if request.lib {
         None
     } else {
-        units_list.last().map(|u| u.target.name.clone())
+        units_initial.last().map(|u| u.target.name.clone())
     };
-    let outputs = scripts::run(
+    let report = scripts::run(
         &graph,
         work,
         &request.selection,
@@ -351,6 +351,9 @@ fn build_plan(
         request.release,
         has_dg,
     )?;
+    graph.narrow_to_artifacts(&report.artifacts);
+    let outputs = report.outputs;
+    let (units_list, macros) = units(&graph, request)?;
     if verbose {
         eprintln!(
             "danger: build scripts {:.1} s, {} ran",

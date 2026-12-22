@@ -178,8 +178,9 @@ pub(crate) fn prepare_check(
     })?;
     let (work, _lock) = crate::home::project_cache(manifest)?;
     let platform = super::metadata::TargetPlatform::X86_64_LINUX;
-    let graph = Graph::load(manifest, &work, &request.selection, platform)?;
+    let mut graph = Graph::load(manifest, &work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
+    let root_name = root_pkg.name.clone();
     // Pick which target owns the module: explicit --lib/--bin, or prefer the target whose root
     // mentions the top-level module segment, falling back to lib if present else the sole bin.
     let top_segment = chosen_module.split("::").next().unwrap_or("");
@@ -228,13 +229,13 @@ pub(crate) fn prepare_check(
         output: None,
         selection: request.selection.clone(),
     };
-    let (units, macros) = units(&graph, &dummy_build)?;
+    let (units_initial, _) = units(&graph, &dummy_build)?;
     let bin_name = if use_lib {
         None
     } else {
-        units.last().map(|unit| unit.target.name.clone())
+        units_initial.last().map(|unit| unit.target.name.clone())
     };
-    let outputs = scripts::run(
+    let report = scripts::run(
         &graph,
         &work,
         &request.selection,
@@ -242,11 +243,14 @@ pub(crate) fn prepare_check(
         false,
         !rust,
     )?;
+    graph.narrow_to_artifacts(&report.artifacts);
+    let outputs = report.outputs;
+    let (units, macros) = units(&graph, &dummy_build)?;
     let crates = host::build(&graph, &outputs, &work, &macros)?;
     let prepared = prepare(&graph, false, &work, &units, &outputs, &crates, module)?;
     if stream || request.verbose {
         let label = if chosen_module.is_empty() {
-            root_pkg.name.as_str()
+            root_name.as_str()
         } else {
             chosen_module
         };

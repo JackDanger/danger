@@ -1621,14 +1621,17 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
             return Ok(product);
         }
     }
-    let graph = Graph::load(&request.manifest, &work, &request.selection, platform)?;
+    let mut graph = Graph::load(&request.manifest, &work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     if verbose { eprintln!("danger: cargo metadata {:.2} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len()); }
-    let (units, macros) = units(&graph, request)?;
+    let (units_initial, _) = units(&graph, request)?;
     let started = Instant::now();
-    let bin_name = if request.lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
-    let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
+    let bin_name = if request.lib { None } else { units_initial.last().map(|unit| unit.target.name.clone()) };
+    let report = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
+    graph.narrow_to_artifacts(&report.artifacts);
+    let outputs = report.outputs;
+    let (units, macros) = units(&graph, request)?;
     if verbose { eprintln!("danger: build scripts {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len()); }
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, &work, &macros)?;

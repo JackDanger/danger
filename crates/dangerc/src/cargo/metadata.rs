@@ -345,6 +345,23 @@ impl Graph {
         self.nodes.get(id).cloned().unwrap_or_default()
     }
 
+    /// Narrows per-package features and normal dependencies to what `cargo check` actually
+    /// compiled for the selected package, pruning workspace-wide feature unification leaks.
+    pub fn narrow_to_artifacts(&mut self, artifacts: &HashMap<String, Vec<String>>) {
+        if artifacts.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        for (id, node) in &mut self.nodes {
+            if let Some(features) = artifacts.get(id) {
+                node.features = features.clone();
+            }
+            node.deps.retain(|dep| {
+                !dep.is_normal || dep.package == root || artifacts.contains_key(&dep.package)
+            });
+        }
+    }
+
     /// The normal dependencies that have a library, in the order Cargo lists them.
     pub fn normal_deps(&self, id: &str) -> Vec<Dep> {
         self.node(id)

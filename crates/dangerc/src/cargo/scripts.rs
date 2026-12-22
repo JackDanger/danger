@@ -57,10 +57,19 @@ pub struct Output {
     pub linked_paths: Vec<String>,
 }
 
+/// Results of `cargo check`: build-script outputs and per-package compiled artifact features.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub outputs: HashMap<String, Output>,
+    pub artifacts: HashMap<String, Vec<String>>,
+}
+
 /// Runs `cargo check` on the graph's root package, which runs every build script, and returns
-/// what each printed, by package. `bin` limits the check to one binary. When `allow_root_error`
-/// is set (for a root package containing `.dg` modules that rustc does not read), a compile error
-/// confined to the root crate is ignored once every build script and dependency succeeded.
+/// what each printed, by package, along with the features Cargo actually enabled per package
+/// (avoiding workspace-wide feature unification leaks from `cargo metadata`). `bin` limits the
+/// check to one binary. When `allow_root_error` is set (for a root package containing `.dg`
+/// modules that rustc does not read), a compile error confined to the root crate is ignored once
+/// every build script and dependency succeeded.
 pub fn run(
     graph: &Graph,
     work: &Path,
@@ -68,12 +77,12 @@ pub fn run(
     bin: Option<&str>,
     release: bool,
     allow_root_error: bool,
-) -> Result<HashMap<String, Output>, String> {
+) -> Result<Report, String> {
     // Keep Cargo's dependency diagnostics, including for mixed .dg roots.
     // A standalone crate without a build script has no inputs to prepare.
     let has_scripts = graph.packages.values().any(|package| package.has_build_script);
     if graph.packages.len() == 1 && !has_scripts {
-        return Ok(HashMap::new());
+        return Ok(Report::default());
     }
     let mut command = Command::new("cargo");
     let locked = selection.locked || has_lockfile(&graph.manifest);
@@ -115,6 +124,7 @@ pub fn run(
         text
     });
     let mut outputs = HashMap::new();
+    let mut artifacts: HashMap<String, Vec<String>> = HashMap::new();
     // json-render-diagnostics removes compiler-message records from stdout.
     // Keep the actual package IDs so that only expected mixed-root failures
     // are eligible for the fallback to Rattle.
@@ -127,6 +137,20 @@ pub fn run(
         match message.get("reason").str() {
             Some("build-script-executed") => {
                 outputs.entry(message.get("package_id").text().to_string()).or_insert_with(|| read_output(&message));
+            }
+            Some("compiler-artifact") => {
+                let is_runtime = message.get("target").get("kind").array().iter().any(|kind| {
+                    matches!(kind.str(), Some("bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"))
+                });
+                if is_runtime {
+                    let pkg_id = message.get("package_id").text().to_string();
+                    let entry = artifacts.entry(pkg_id).or_default();
+                    for feat in message.get("features").strings() {
+                        if !entry.contains(&feat) {
+                            entry.push(feat);
+                        }
+                    }
+                }
             }
             Some("compiler-message") => {
                 let diagnostic = message.get("message");
@@ -167,7 +191,7 @@ pub fn run(
             "Cargo could not prepare this package for Rattle.\n{hint}{rendered}{errors}"
         ));
     }
-    Ok(outputs)
+    Ok(Report { outputs, artifacts })
 }
 
 fn read_output(message: &Json) -> Output {
