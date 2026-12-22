@@ -62,7 +62,10 @@ panic_options=()
 source "$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh"
 
 options=(${target_flags[@]+"${target_flags[@]}"})
-while IFS= read -r word; do [ -z "$word" ] || options+=("${word//@DIR@/$dir}"); done < "$dir/options.txt"
+raw_options=()
+while IFS= read -r word; do
+  [ -z "$word" ] || { raw_options+=("$word"); options+=("${word//@DIR@/$dir}"); }
+done < "$dir/options.txt"
 names=() roots=() below=()
 while IFS=$'\t' read -r name root deps; do
   names+=("$name"); roots+=("$dir/$root"); below+=("$deps")
@@ -101,9 +104,164 @@ for crate in core std; do
   library_interfaces+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")
 done
 for crate in "${crates[@]}"; do library_mir+=("$library/$crate/$crate.rtm"); done
+cargo_cache=1
+[ "${DANGER_CARGO_CACHE:-on}" = off ] && cargo_cache=
+unit_cache_root=${MIR_CACHE:-$fork_root/mir}/cargo-units
+rattle_hash= library_hash= cache_mode=mir
+[ -n "$check" ] && cache_mode=check
+if [ -n "$cargo_cache" ]; then
+  rattle_hash=$("${hash256_cmd[@]}" < "$rattle" | cut -c1-64)
+  library_hash=$(
+    {
+      printf '%s\n' "$library"
+      for crate in core std; do
+        [ -f "$library/$crate/$crate.rti" ] && "${hash256_cmd[@]}" < "$library/$crate/$crate.rti"
+        [ -f "$library/$crate/$crate.rtc" ] && "${hash256_cmd[@]}" < "$library/$crate/$crate.rtc"
+      done
+    } | "${hash256_cmd[@]}" | cut -c1-64
+  )
+fi
+unit_keys=()
+unit_key_of() {
+  local want=$1 idx
+  for idx in "${!names[@]}"; do
+    if [ "${names[$idx]}" = "$want" ]; then
+      printf '%s' "${unit_keys[$idx]}"
+      return 0
+    fi
+  done
+  return 1
+}
+unit_options_for() {
+  local want=$1 idx=0 count=${#raw_options[@]} flag val
+  while [ "$idx" -lt "$count" ]; do
+    flag=${raw_options[$idx]}
+    case $flag in
+      --edition|--feature|--cfg|--extern|--env)
+        if [ $((idx + 1)) -lt "$count" ]; then
+          val=${raw_options[$((idx + 1))]}
+          case $val in
+            "$want"/*) printf '%s\n%s\n' "$flag" "$val" ;;
+          esac
+          idx=$((idx + 2))
+        else
+          idx=$((idx + 1))
+        fi
+        ;;
+      --no-debug-assertions)
+        if [ $((idx + 1)) -lt "$count" ]; then
+          val=${raw_options[$((idx + 1))]}
+          [ "$val" = "$want" ] && printf '%s\n%s\n' "$flag" "$val"
+          idx=$((idx + 2))
+        else
+          idx=$((idx + 1))
+        fi
+        ;;
+      *)
+        printf '%s\n' "$flag"
+        idx=$((idx + 1))
+        ;;
+    esac
+  done
+}
+unit_cache_key() {
+  local idx=$1 uname=$2 uroot=$3 udeps=$4 dep
+  {
+    printf 'cargo-unit-cache-v1\n'
+    printf 'compiler:%s\nlibrary:%s\nmode:%s:%s:%s\n' "$rattle_hash" "$library_hash" "$cache_mode" "$build_mode" "$crate_list"
+    printf 'target:%s\n' "${target_flags[*]-}"
+    printf 'unit:%s:%s\n' "$uname" "$uroot"
+    printf -- '---options---\n'
+    unit_options_for "$uname"
+    printf -- '---deps---\n'
+    if [ "$udeps" != - ]; then
+      IFS=, read -r -a dep_list <<< "$udeps"
+      for dep in "${dep_list[@]}"; do
+        printf 'dep:%s:%s\n' "$dep" "$(unit_key_of "$dep")"
+      done
+    fi
+    printf -- '---files---\n'
+    if [ -d "$dir/units/$uname" ]; then
+      (
+        cd -- "$dir/units/$uname"
+        if [ -n "$(find . -type f | head -n 1)" ]; then
+          LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 "${hash256_cmd[@]}"
+        fi
+      )
+    fi
+  } | "${hash256_cmd[@]}" | cut -c1-32
+}
+restore_cached_file() {
+  ln "$1" "$2" 2>/dev/null || cp "$1" "$2"
+}
+cache_hit_unit() {
+  local cdir=$1 uname=$2
+  [ -f "$cdir/.complete" ] && [ -f "$cdir/$uname.rti" ] && [ -f "$cdir/$uname.rtc" ] || return 1
+  if [ -n "$check" ]; then
+    [ -f "$cdir/$uname.bodies" ] && [ -f "$cdir/$uname.rtg" ]
+  else
+    [ -f "$cdir/$uname.rtm" ]
+  fi
+}
+save_cached_unit() (
+  local cdir=$1 uname=$2 tmp lock extra
+  mkdir -p "$unit_cache_root" || exit 1
+  tmp=$(mktemp -d "$unit_cache_root/.tmp-${uname}.XXXXXX") || exit 1
+  trap 'if [ -d "$tmp" ]; then find "$tmp" -depth -delete 2>/dev/null || rm -rf "$tmp"; fi' EXIT
+  cp "$out/$uname.rti" "$out/$uname.rtc" "$tmp/" || exit 1
+  if [ -n "$check" ]; then
+    cp "$out/$uname.bodies" "$out/$uname.rtg" "$tmp/" || exit 1
+  else
+    cp "$out/$uname.rtm" "$tmp/" || exit 1
+    for extra in "$out/$uname.rtm."*; do
+      [ -f "$extra" ] || continue
+      cp "$extra" "$tmp/" || exit 1
+    done
+  fi
+  : > "$tmp/.complete" || exit 1
+  if mv -T "$tmp" "$cdir" 2>/dev/null; then
+    :
+  else
+    lock="$cdir.lock"
+    while ! mkdir "$lock" 2>/dev/null; do
+      [ -d "$cdir" ] && break
+      sleep 0.05
+    done
+    if [ ! -d "$cdir" ]; then
+      mv "$tmp" "$cdir" 2>/dev/null || true
+    fi
+    rmdir "$lock" 2>/dev/null || true
+  fi
+)
+
 mirs=()
 for i in "${!names[@]}"; do
   name=${names[$i]} root=${roots[$i]#"$dir"/}
+  cache_dir=
+  if [ -n "$cargo_cache" ]; then
+    key=$(unit_cache_key "$i" "$name" "$root" "${below[$i]}")
+    unit_keys[$i]=$key
+    cache_dir="$unit_cache_root/${name}-${key}"
+    if cache_hit_unit "$cache_dir" "$name"; then
+      restore_cached_file "$cache_dir/$name.rti" "$out/$name.rti"
+      restore_cached_file "$cache_dir/$name.rtc" "$out/$name.rtc"
+      if [ -n "$check" ]; then
+        restore_cached_file "$cache_dir/$name.bodies" "$out/$name.bodies"
+        restore_cached_file "$cache_dir/$name.rtg" "$out/$name.rtg"
+      else
+        restore_cached_file "$cache_dir/$name.rtm" "$out/$name.rtm"
+        for extra in "$cache_dir/$name.rtm."*; do
+          [ -f "$extra" ] || continue
+          restore_cached_file "$extra" "$out/$(basename -- "$extra")"
+        done
+        mirs+=("$out/$name.rtm")
+      fi
+      if [ "${DANGER_CARGO_CACHE:-}" = verbose ]; then
+        echo "danger: cached crate $name" >&2
+      fi
+      continue
+    fi
+  fi
   interfaces=("${library_interfaces[@]}")
   if [ "${below[$i]}" != - ]; then
     IFS=, read -r -a deps <<< "${below[$i]}"
@@ -117,9 +275,27 @@ for i in "${!names[@]}"; do
     compile_unit mir "${common[@]}" --output "$out/$name.rtm" "$root"
     mirs+=("$out/$name.rtm")
   fi
+  if [ -n "$cache_dir" ]; then
+    save_cached_unit "$cache_dir" "$name" 2>/dev/null || :
+  fi
 done
 if [ -n "$check" ]; then
   echo compiled > "$output"
+  exit 0
+fi
+if [ -s "$dir/native-links.txt" ]; then
+  case $target in
+    x86_64) triple=x86_64-unknown-linux-gnu ;;
+    aarch64) triple=aarch64-unknown-linux-gnu ;;
+    *) echo "no target $target" >&2; exit 2 ;;
+  esac
+  native_args=()
+  while IFS= read -r word; do
+    [ -z "$word" ] || native_args+=("${word//@DIR@/$dir}")
+  done < "$dir/native-links.txt"
+  MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --hosted --crate "$program" --target "$target" \
+    --output "$out/$program.hosted.o" "${library_mir[@]}" "${mirs[@]}"
+  "$clang" --target="$triple" -O3 "$out/$program.hosted.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group -lpthread -ldl -lm -o "$output"
   exit 0
 fi
 # Cargo needs only the executable from this unproved, disposable build.

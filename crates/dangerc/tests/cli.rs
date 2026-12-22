@@ -42,7 +42,21 @@ impl Project {
     fn cmd(&self) -> Command {
         let mut c = cli();
         #[cfg(unix)]
-        c.env("DANGER_HOME", self.0.with_extension("runtime"));
+        {
+            c.env("DANGER_HOME", self.0.with_extension("runtime"));
+            // Isolate HOME so tests expecting no Rattle toolchain do not pick up
+            // a user-installed ~/.danger/toolchain, while keeping Cargo/Rustup working.
+            if let Some(real_home) = std::env::var_os("HOME") {
+                let real = PathBuf::from(real_home);
+                if std::env::var_os("CARGO_HOME").is_none() {
+                    c.env("CARGO_HOME", real.join(".cargo"));
+                }
+                if std::env::var_os("RUSTUP_HOME").is_none() {
+                    c.env("RUSTUP_HOME", real.join(".rustup"));
+                }
+            }
+            c.env("HOME", &self.0);
+        }
         c.current_dir(&self.0)
             .env("CARGO_TARGET_DIR", self.0.join("target"))
             .env("DANGER_TARGET_DIR", self.0.join("cache"))

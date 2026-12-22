@@ -115,16 +115,18 @@ The first command lists cases without running them. Each case includes a `replay
 
 ## Already using Rattle?
 
-Danger can find [Rattle](https://github.com/anthropics/rattle) on Linux when `rattle` on your `PATH` points into a built checkout. You can also point Danger at the checkout directly.
+Install the prebuilt Rattle + LLVM toolchain on Apple Silicon macOS or x86-64 Linux with one command:
 
 ```sh
-export RATTLE_SOURCES="$HOME/rattle/rattle"
-danger doctor --backend rattle --probe
+danger toolchain install
+danger doctor --backend rattle-o3 --probe
 danger new --rattle my-worker
 cd my-worker
 danger run
 danger check
 ```
+
+Danger also finds a built [Rattle](https://github.com/anthropics/rattle) checkout automatically on `PATH` or inside this repository's [`rattle/`](rattle/) directory, or via `RATTLE_SOURCES` / `RATTLE`.
 
 Danger discovers Rattle projects with `src/main.rt` or `src/lib.rt`. Try `danger new --rattle --lib math` to start a library. In a project with both files, `danger check` explores the program and `danger check --lib` type-checks the library.
 
