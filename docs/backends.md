@@ -13,6 +13,12 @@ For a standalone `.dg`, the CLI generates one native Rust file with its runtime 
 
 ### ARM64 data prefetch
 
+The macOS ARM64 Rattle compiler bundled with toolchain 0.1.24 can trap
+on a prefetch in a large input even when a small input works. Use the
+default Cargo build on that release. When packaging on Apple silicon,
+`scripts/package-rattle-toolchain.sh` builds and runs a release program
+with the staged compiler and library to test prefetch and file cloning.
+
 The ARM64 Rattle back end accepts a single `prfm` data hint such as
 `asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack))`.
 It evaluates the address once and issues the requested load or store hint

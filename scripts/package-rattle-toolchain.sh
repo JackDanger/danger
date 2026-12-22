@@ -193,6 +193,34 @@ for crate in "${optional_crates[@]}"; do
     cp -RL "$library_root/$crate/src" "$stage/rattle/library/$crate/src"
   fi
 done
+
+# A newer library can be packaged beside an older prebuilt compiler. That
+# combination used to compile gzip programs which trapped on the first
+# prefetch or failed to clone a file. Exercise the staged pair before shipping.
+if [[ $target == aarch64-apple-darwin && $(uname -s) == Darwin && $(uname -m) == arm64 ]]; then
+  cat > "$work/apple_smoke.rs" <<'RS'
+fn main() {
+    let bytes = [1u8; 64];
+    let mut calls = 0;
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{src}]",
+            src = in(reg) { calls += 1; bytes.as_ptr() },
+            options(nostack, preserves_flags, readonly));
+    }
+    assert_eq!(calls, 1);
+    let file = std::fs::File::open("/dev/null").unwrap();
+    drop(file.try_clone().unwrap());
+    println!("ok");
+}
+RS
+  RATTLE="$stage/bin/rattle" RATTLE_SOURCES="$stage/rattle" RATTLE_LIBRARY= \
+    bash "$script_dir/rattle-build.sh" --release --backend rattle-o3 --target aarch64 \
+    "$work/apple_smoke.rs" "$work/apple_smoke" || fail "cannot compile the Apple silicon smoke test"
+  chmod +x "$work/apple_smoke"
+  result=$(ulimit -c 0; "$work/apple_smoke") || fail "Apple silicon prefetch or file cloning failed. Rebuild the compiler before packaging."
+  [[ $result == ok ]] || fail "the Apple silicon smoke test produced unexpected output"
+fi
+
 # Preserve third-party library license/notice files under share/doc/danger-rattle/library/third_party/.
 if [ -d "$library_root/third_party" ]; then
   (
