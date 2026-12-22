@@ -1,5 +1,36 @@
 # An AArch64-hosted toolchain
 
+## Built: the native route
+
+`rattle/rattle/dev/aarch64-native.sh` builds a native AArch64 Linux `rattle` on an AArch64 Linux
+machine, without an x86-64 host. It takes the fork's own ARM64 back end, not mir-llvm:
+
+1. A trusted compiler writes every compiler crate's interfaces and MIR with
+   `--target aarch64-linux`. The first one can be a released x86-64 toolchain's `bin/rattle` under
+   `qemu-x86_64`. With `--library`, the script first builds the checkout's compiler over that
+   toolchain's older library, as `dev/seed.sh` does.
+2. Cargo builds antt, its facade and `antt.shims` natively as `libantt_facade.so`: the bootstrap's
+   image as a shared library, with glibc's `memcpy` in place of the x86-64 `memory.rs`.
+3. `rattle arm64-link --target aarch64-linux --image libantt_facade.so` links the compiler as a
+   dynamic-PIE ELF. It binds each `rattle_shim_*` through the GOT, and finds the library through
+   `DT_RUNPATH $ORIGIN`.
+
+Measured on 8 Neoverse-V2 cores with 30 GiB, from the 0.1.24 x86-64 archive (2026-12-22):
+
+| Stage | Compiler | MIR | Facade | Link | Total |
+|---|---|---|---|---|---|
+| 1, over 0.1.24's library | 0.1.24 under qemu | 366 s | 768 s | 64 s | 20 min |
+| 2, this checkout | stage 1, native | 230 s | 775 s | 969 s | 33 min |
+
+Once the compiler exists, `danger fast` (Rattle's ARM64 back end) and `danger build` (`rattle mir`,
+mir-llvm, `clang-19 -O3` and lld) find it in `build/aarch64/` with no settings, and both build for
+the host by default. The compiler is a dev build that no theorem covers. Proofs still need x86-64.
+
+The rest of this page is the earlier mir-llvm route for the compiler itself, which an x86-64 host
+drives.
+
+## The mir-llvm route
+
 The fork's compiler, `rattle`, is built by Rattle's own back end, which emits x86-64 Linux only.
 So the AArch64 archive has had no `rattle`, no standard library MIR and no `danger-fork`: on an
 AArch64 machine `danger` checks programs and builds them with rustc, and nothing more.
