@@ -397,17 +397,13 @@ compares exit status and observable output.
 **Build it from `compiler/interpreter`,** which already steps threads over MIR one statement at a
 time, with atomics, futexes and deadlock detection. It needs four changes:
 1. **Enumerated choices.** `Choices` (`src/choices.rt`) becomes an oracle that replays a recorded
-   choice vector and enumerates the next choice. A state is kept as its fingerprint, its parent
-   and its step's picks, and is rebuilt by replay from the nearest ancestor in a small cache of
-   snapshots; counterexamples are replayed from the start. Snapshots share unwritten blocks and
-   one table of types, so a state's memory is its node, not a machine.
-2. **Canonical state hashing.**
-   - Addresses and function pointers are deliberately random, so states must be canonicalized
-     before hashing. Each block is named when it is made, by what it is (a static, a thread's
-     copy of a thread local) or by the lowest free slot of the thread that made it, and a pointer
-     hashes as its block's name and offset.
-   - Memory hashes as a sum of per-block hashes, each cached while its block is unwritten, so a
-     step rehashes only what it wrote.
+   choice vector and enumerates the next choice. The explorer keeps a canonical key,
+   parent and step choices per state. It restores a cached ancestor and replays
+   from there. Counterexamples replay from the start.
+2. **Canonical state equality.** The explorer compares complete keys after hashing.
+   An ID denotes one immutable sequence of words. Blocks have structural names and
+   memory retains the sorted block IDs, including their multiplicity. See the
+   [component storage and proof obligations](explorer.md#mir-component-storage).
 3. **Coarse interleaving.**
    - A step runs one thread to its next visible operation: an atomic access, a fence, a futex
      wait or wake, or a spawn, `N* V`. Native MIR has no proven left movers (a futex wake and a

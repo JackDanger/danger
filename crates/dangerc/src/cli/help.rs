@@ -157,9 +157,15 @@ Model options
   --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
   --fine            Explore smaller steps
   --max-states N    Optional state limit. By default explore until the search finishes.
+                    A cutoff returns INCOMPLETE with no verdict.
   --no-liveness     Skip liveness checks for a model
   --json            Emit one result for a model, Cargo or standalone type check
   -v, --verbose     Show compiler timings
+
+For large local models, older state records spill to temporary storage.
+DANGER_STATE_DIR chooses the directory. DANGER_STATE_MEMORY_MB sets an
+approximate index and snapshot budget (256 MiB by default).
+DANGER_STATE_DISK_MB limits scratch space. Use 0 to keep the search in RAM.
 
 Examples
   danger check --workspace --all-targets --json

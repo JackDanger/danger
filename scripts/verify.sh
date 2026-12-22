@@ -27,7 +27,7 @@ check_example() {
             "$root/danger" test "$example" "$@" --explorer mir --fine
         return
     fi
-    "$root/danger" test "$example" "$@" -- --max-states 200000000 \
+    "$root/danger" test "$example" "$@" \
         2> >(grep -v '^danger: ' >&2)
 }
 

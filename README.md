@@ -86,6 +86,13 @@ Run `danger` in a checkout to see what it found. Then run `danger check`.
 - **Rust package** — Danger runs Cargo and tells you what was type-checked. Try `danger demo` to see a model without adding files to the package.
 - **Package with concurrency models** — Danger discovers the models under `src/` and checks each default case. A standard install runs self-contained models locally. Use `danger test` for all expected results, including deliberately broken variants, or `danger check --cargo` for Rust alone.
 
+A search has no default state-count limit. The [local checker](docs/explorer.md#local-state-storage)
+can spill older records to disk. A [50,000,003-state run](bench/STATE_SPACE.md) took about 21 seconds
+on one AMD core. Larger models can still exhaust time, memory or disk. For a
+quick first pass, use `danger check --max-states 200000`. If the search stops
+at that limit, `INCOMPLETE` means there is no verdict. Run again without the flag
+to explore the rest of the model.
+
 For a Cargo workspace you can use the commands you already know.
 
 ```sh
