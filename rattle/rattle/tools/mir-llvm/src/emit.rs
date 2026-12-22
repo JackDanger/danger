@@ -1466,9 +1466,18 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
     /// Tells LLVM that a pointer reread as a reference is not null: the semantics decode a `non_null`
     /// below 1 as a fault (`Layout/Scalars.antt`), so a run with no fault never holds one, which is
     /// the same fact a reference parameter's `nonnull` states and, unlike that attribute, outlives inlining.
-    fn assume_nonnull(&mut self, pointer: &str) {
+    fn assume_nonnull(&mut self, pointer: &str, reborrow: bool) {
         self.module.declare("declare void @llvm.assume(i1 noundef)");
-        self.line(&format!("call void @llvm.assume(i1 true) [ \"nonnull\"(ptr {pointer}) ]"));
+        if reborrow {
+            // LLVM 19 keeps even redundant nonnull bundles on reborrowed references
+            // after inlining. They can prevent it inferring nocapture and readonly
+            // for the owner. A comparison folds away when the fact is already known.
+            let condition = self.fresh();
+            self.line(&format!("{condition} = icmp ne ptr {pointer}, null"));
+            self.line(&format!("call void @llvm.assume(i1 {condition})"));
+        } else {
+            self.line(&format!("call void @llvm.assume(i1 true) [ \"nonnull\"(ptr {pointer}) ]"));
+        }
     }
 
     fn value_at(&mut self, ty: Concrete, pointer: &str, align: Option<u64>) -> Result<Value> {
@@ -1729,7 +1738,11 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 if let Value::Scalar(Ty::RawPointer, pointer) = &value
                     && self.concrete_scalar(target_ty) == Some(Ty::NonNull)
                 {
-                    self.assume_nonnull(pointer);
+                    let reborrow = matches!(rvalue,
+                        Rvalue::AddressOf(Place { pointer: Operand::Copy(src), projections, .. })
+                        if self.concrete_scalar(self.locals[*src as usize].ty) == Some(Ty::NonNull)
+                            && projections.iter().all(|p| matches!(p, Projection::Field(..))));
+                    self.assume_nonnull(pointer, reborrow);
                 }
                 self.write_local(*target, value)
             }
@@ -3179,7 +3192,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 }
                 let result = self.value_at(to, &memory, Some(1))?;
                 if let Value::Scalar(Ty::NonNull, pointer) = &result {
-                    self.assume_nonnull(pointer);
+                    self.assume_nonnull(pointer, false);
                 }
                 Ok(result)
             }
@@ -3886,6 +3899,52 @@ mod tests {
         assert!(!is_bare_step(&step(vec![Operand::Copy(1), Operand::Copy(0)], 2)));
         assert!(!is_bare_step(&step(vec![Operand::Copy(0), Operand::Copy(1)], 0)));
         assert!(!is_bare_step(&step(vec![Operand::Copy(0), Operand::Constant(Ty::Usize, 8)], 2)));
+    }
+
+    #[test]
+    fn reborrows_compare_the_projected_pointer_and_preserve_the_assumption() {
+        fn ir(base: Ty, projections: Vec<Projection>) -> String {
+            let pair = TypeDefinition {
+                generics: Generics::default(),
+                variants: vec![vec![Ty::Usize, Ty::Usize]],
+                repr: Repr {
+                    orders: vec![vec![0, 1]], discriminants: vec![0], tag: None,
+                    align: 1, valid: None, pack: None, form: Form::Rust,
+                },
+                hides_niche: false,
+            };
+            // Reborrowing a local copy must work just like reborrowing the parameter.
+            let place = Place { pointer: Operand::Copy(1), ty: Ty::Term(0), projections };
+            let get = Function {
+                generics: Generics { parameter_count: 0, terms: vec![Term::Named(2, vec![])] },
+                parameters: vec![base],
+                result: Ty::NonNull,
+                variables: vec![base, Ty::NonNull],
+                entry: Entry::Start,
+                body: vec![
+                    Statement::Assign(1, Rvalue::Operand(Operand::Copy(0))),
+                    Statement::Assign(2, Rvalue::AddressOf(place)),
+                    Statement::Return(Operand::Copy(2)),
+                ],
+            };
+            let mut program = Program::load(&[]).unwrap();
+            program.types.insert(2, ("Pair".into(), pair));
+            program.functions.insert(1, ("get".into(), get));
+            let mut module = Module::new(&program, Target::X86_64);
+            let instance = module.instance(1, vec![]);
+            module.instance_text(instance, 1, &[], "@get").unwrap()
+        }
+        let text = ir(Ty::NonNull, vec![Projection::Field(0, 1)]);
+        let result_of = |op: &str| {
+            text.lines().find(|line| line.contains(op)).unwrap().split_whitespace().next().unwrap()
+        };
+        let field = result_of("getelementptr i8");
+        let test = result_of(&format!("icmp ne ptr {field}, null"));
+        assert!(text.contains(&format!("call void @llvm.assume(i1 {test})")));
+        assert!(ir(Ty::NonNull, vec![]).contains("icmp ne ptr"));
+        let bundle = "call void @llvm.assume(i1 true) [ \"nonnull\"";
+        assert!(ir(Ty::RawPointer, vec![Projection::Field(0, 1)]).contains(bundle));
+        assert!(ir(Ty::NonNull, vec![Projection::Further(Operand::Constant(Ty::Usize, 1))]).contains(bundle));
     }
 
     #[test]
