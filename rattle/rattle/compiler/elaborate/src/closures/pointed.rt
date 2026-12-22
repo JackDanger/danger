@@ -24,7 +24,7 @@ use walk::Preorder;
 pub(crate) enum PointedKind {
     Pointed,
     Upcast,
-    Variadic(Name, u32),
+    Variadic(Name, u32, bool),
 }
 
 /// The function for one call.
@@ -81,7 +81,7 @@ pub(crate) fn declare_variadic(
     result_ty: Ty,
     arg_tys: &[Ty],
     calls: &mut Vec<PointedCall>,
-) -> (ItemId, usize)
+) -> (ItemId, usize, bool)
     ensures typed { Extends cx.old.types cx.new.types }
 {
     cx.memory.writer.need_shapes();
@@ -98,7 +98,28 @@ pub(crate) fn declare_variadic(
         is_unsafe: false,
     };
     let shape = cx.memory.writer.make_shape(head, &[], &parts);
-    add_call(cx, span, shape, end, PointedKind::Variadic(symbol, fixed), calls)
+    let is_concrete = !shape_has_parameters(&mut cx.memory.writer, shape);
+    let (id, lifetime_count) = add_call(
+        cx,
+        span,
+        shape,
+        end,
+        PointedKind::Variadic(symbol, fixed, is_concrete),
+        calls,
+    );
+    (id, lifetime_count, is_concrete)
+}
+
+fn shape_has_parameters(writer: &mut Writer, shape: Ty) -> bool {
+    let mut walk = Preorder::new(shape);
+    while let Some(part) = walk.next() {
+        let root = writer.shape_root(part);
+        if matches!(root.head, Head::Parameter(_)) {
+            return true;
+        }
+        walk.enter(root.parts.as_slice());
+    }
+    false
 }
 
 /// With the number of lifetimes, which includes the caller's.
@@ -234,7 +255,12 @@ fn item_of(cx: &mut Context<'_>, index: usize, call: &PointedCall) -> Option<Ite
 {
     let (parent, own_path) = (cx.header(), path(cx, index));
     let writer = &mut cx.memory.writer;
-    writer.start(parent.generics().parameters().len());
+    let is_concrete_variadic = matches!(call.kind, PointedKind::Variadic(_, _, true));
+    writer.start(if is_concrete_variadic {
+        0
+    } else {
+        parent.generics().parameters().len()
+    });
     let (generics, mut signature) = match &call.kind {
         PointedKind::Upcast => {
             let generics = writer.generics_of_upcast(parent, call.lifetime_count);
@@ -260,8 +286,16 @@ fn item_of(cx: &mut Context<'_>, index: usize, call: &PointedCall) -> Option<Ite
             );
             (generics, signature)
         }
-        PointedKind::Variadic(symbol, fixed) => {
-            let generics = writer.generics(parent, call.lifetime_count, Vec::new());
+        PointedKind::Variadic(symbol, fixed, is_concrete) => {
+            let generics = if *is_concrete {
+                let mut lifetimes = Vec::with_capacity(call.lifetime_count);
+                for _ in 0..call.lifetime_count {
+                    lifetimes.push(Name::new(""));
+                }
+                types::Generics::new(lifetimes, Vec::new(), Vec::new(), Vec::new(), 0)
+            } else {
+                writer.generics(parent, call.lifetime_count, Vec::new())
+            };
             let mut signature = Signature::new(
                 Owner::Module,
                 None,
