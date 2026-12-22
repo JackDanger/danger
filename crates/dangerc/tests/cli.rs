@@ -489,6 +489,53 @@ fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
 }
 
 #[test]
+fn local_oracle_finds_a_counterexample_in_a_wide_range() {
+    let p = Project::new("wide-choice");
+    p.file(
+        "wide.dg",
+        r#"shared chosen: bool = false;
+proc worker {
+    store chosen = choose(0u128..18_446_744_073_709_551_617u128) != 0;
+}
+invariant all_zero: !chosen;
+expect [] => violates all_zero;
+"#,
+    );
+    let data = stdout(p.run(&["test", "wide.dg", "--explorer=local", "--max-states=4", "--json"]));
+    assert_eq!(data.matches("\"matched\":true").count(), 2, "{data}");
+    assert_eq!(data.matches("\"verdict\":\"violates all_zero\"").count(), 2, "{data}");
+}
+
+#[test]
+fn local_oracle_exhaustion_never_confirms_an_expected_assertion() {
+    let p = Project::new("step-limit");
+    p.file(
+        "finite.dg",
+        r#"shared ready: bool = false;
+proc worker {
+    let mut n: u64 = 0;
+    while n < 1_000_001 { n += 1; }
+    store ready = true;
+}
+expect [] => assertion;
+"#,
+    );
+    let check = p.run(&["check", "finite.dg", "--explorer=local"]);
+    assert_eq!(check.status.code(), Some(2));
+    let text = String::from_utf8(check.stdout).unwrap();
+    assert!(text.contains("INCOMPLETE, local step limit reached"), "{text}");
+    assert!(!text.contains("ASSERTION FAILED"), "{text}");
+    assert!(!String::from_utf8_lossy(&check.stderr).contains("--max-states"));
+    let test = p.run(&["test", "finite.dg", "--explorer=local", "--json"]);
+    assert_eq!(test.status.code(), Some(1));
+    let data = String::from_utf8(test.stdout).unwrap();
+    assert!(data.contains("\"complete\":false"), "{data}");
+    assert_eq!(data.matches("\"matched\":false").count(), 2, "{data}");
+    assert_eq!(data.matches("\"outcome\":\"incomplete\",\"verdict\":null").count(), 2, "{data}");
+    assert_eq!(data.matches("local step limit reached").count(), 2, "{data}");
+}
+
+#[test]
 fn weak_atomic_checks_describe_the_schedules_they_explore() {
     let p = Project::new("weak");
     p.file(
