@@ -59,6 +59,59 @@ impl Flags {
     }
 }
 
+/// Progress certificates for all leads-to goals. Rows arrive in increasing
+/// state order, so the largest target of earlier non-spurious steps tells
+/// us whether any step can cross a state without visiting it.
+pub(super) struct GoalCuts {
+    furthest: usize,
+    goals: Vec<Cut>,
+}
+
+#[derive(Clone, Default)]
+struct Cut {
+    // Zero is harmless before the first cut, since no target is below it.
+    latest: usize,
+    missed: bool,
+}
+
+impl GoalCuts {
+    pub fn new(count: usize) -> Self {
+        Self { furthest: 0, goals: vec![Cut::default(); count] }
+    }
+
+    pub fn begin_row(&mut self, id: usize, goals: &[Flags]) {
+        if self.furthest <= id {
+            for (cut, q) in self.goals.iter_mut().zip(goals) {
+                if q.get(id) {
+                    cut.latest = id;
+                }
+            }
+        }
+    }
+
+    pub fn observe(&mut self, from: usize, edge: Edge, goals: &[Flags]) {
+        if edge.spurious {
+            return;
+        }
+        if edge.to > from {
+            self.furthest = self.furthest.max(edge.to);
+            return;
+        }
+        for (cut, q) in self.goals.iter_mut().zip(goals) {
+            // A cycle using this return must get back to its source.
+            // From strictly below a cut, reaching or passing the cut
+            // requires a visit to the goal. Either endpoint also suffices.
+            if edge.to >= cut.latest && !q.get(from) && !q.get(edge.to) {
+                cut.missed = true;
+            }
+        }
+    }
+
+    pub fn covers_returns(&self, property: usize) -> bool {
+        !self.goals[property].missed
+    }
+}
+
 #[derive(Default)]
 struct Page {
     // First state (relative to page start), first edge.
@@ -527,8 +580,53 @@ mod tests {
         assert!(error.to_string().contains("DANGER_STATE_DISK_MB"));
     }
 
+    fn goal_cuts(rows: &[Vec<Edge>], goals: &[Flags]) -> GoalCuts {
+        let mut cuts = GoalCuts::new(goals.len());
+        for (from, row) in rows.iter().enumerate() {
+            cuts.begin_row(from, goals);
+            for &edge in row {
+                cuts.observe(from, edge, goals);
+            }
+        }
+        cuts
+    }
+
     #[test]
-    fn tarjan_matches_all_three_vertex_graphs_and_subsets() {
+    fn middle_goal_blocks_a_return_unless_a_fresh_edge_can_skip_it() {
+        let mut goals = [Flags::default(), Flags::default(), Flags::default()];
+        let mut rows = Vec::new();
+        for i in 0..7 {
+            goals[0].push(i == 3);
+            goals[1].push(i == 1);
+            goals[2].push(i == 0);
+            rows.push(vec![edge(if i == 6 { 1 } else { i + 1 }, 0)]);
+        }
+        rows[1].push(Edge { spurious: true, ..edge(4, 0) });
+        let cuts = goal_cuts(&rows, &goals);
+        assert!(cuts.covers_returns(0));
+        assert!(cuts.covers_returns(1));
+        assert!(!cuts.covers_returns(2));
+
+        rows[1][1].spurious = false;
+        let cuts = goal_cuts(&rows, &goals);
+        assert!(!cuts.covers_returns(0));
+        assert!(cuts.covers_returns(1));
+        let graph = graph_of(&rows);
+        let (_, members) = graph.fair_component(1, &|id| id != 3, None).unwrap().unwrap();
+        assert_eq!(members, [1, 4, 5, 6].into_iter().collect());
+        let steps = super::super::fair_cycle(&graph, 1, &members, 1).unwrap();
+        assert_eq!(steps, [(4, 0), (5, 0), (6, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn goal_cuts_and_tarjan_on_all_three_vertex_graphs_and_subsets() {
+        let goals: Vec<_> = (0..8).map(|subset| {
+            let mut goal = Flags::default();
+            for i in 0..3 {
+                goal.push(subset & (1 << i) == 0);
+            }
+            goal
+        }).collect();
         for bits in 0..512 {
             let mut rows = vec![Vec::new(); 3];
             for (i, row) in rows.iter_mut().enumerate() {
@@ -540,6 +638,7 @@ mod tests {
                 row.push(Edge { spurious: true, ..edge(i, 1) });
             }
             let graph = graph_of(&rows);
+            let cuts = goal_cuts(&rows, &goals);
             for subset in 0..8 {
                 let inside: Vec<_> = (0..3).map(|i| subset & (1 << i) != 0).collect();
                 let mut reachable = [[false; 3]; 3];
@@ -564,6 +663,9 @@ mod tests {
                     }
                 }
                 for i in 0..3 {
+                    if cuts.covers_returns(subset) {
+                        assert!(!reachable[i][i], "missed loop at {i} in {bits} {subset}");
+                    }
                     for j in 0..3 {
                         assert_eq!(labels[i].is_some() && labels[i] == labels[j],
                                    reachable[i][j] && reachable[j][i], "{bits} {subset} {i} {j}");
