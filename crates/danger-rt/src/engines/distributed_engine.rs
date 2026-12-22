@@ -6,22 +6,21 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::hash::Hash;
 
+use super::{admit, SearchError};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaultConfig {
     pub allow_drop: bool,
     pub allow_duplicate: bool,
     pub allow_reorder: bool,
+    /// Counts distinct network states, including the initial state.
+    /// Defaults to `usize::MAX`. Set a finite limit for unbounded protocols.
     pub max_states: usize,
 }
 
 impl Default for FaultConfig {
     fn default() -> Self {
-        Self {
-            allow_drop: true,
-            allow_duplicate: true,
-            allow_reorder: true,
-            max_states: 10_000,
-        }
+        Self { allow_drop: true, allow_duplicate: true, allow_reorder: true, max_states: usize::MAX }
     }
 }
 
@@ -31,13 +30,16 @@ pub struct NetState<N, M: Ord> {
     pub in_flight: BTreeSet<(usize, M)>, // (recipient, message)
 }
 
-/// Explores reachable network states under `FaultConfig`, checking `invariant` on every state.
+/// Checks `invariant` on every distinct state reachable under `cfg`.
+///
+/// Returns the state count once the queue drains. Any delivery or drop that
+/// requires a fresh state beyond the limit returns [`SearchError::StateLimit`].
 pub fn explore_network<N, M, Step, Inv>(
     init: NetState<N, M>,
     cfg: FaultConfig,
     mut deliver: Step,
     mut invariant: Inv,
-) -> Result<usize, String>
+) -> Result<usize, SearchError<String>>
 where
     N: Clone + Eq + Hash + std::fmt::Debug,
     M: Clone + Ord + Hash + std::fmt::Debug,
@@ -45,12 +47,11 @@ where
     Inv: FnMut(&NetState<N, M>) -> bool,
 {
     let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
+    admit(&mut visited, &init, cfg.max_states)?;
     if !invariant(&init) {
-        return Err(format!("initial network state violates invariant: {init:?}"));
+        return Err(SearchError::Violation(format!("initial network state violates invariant: {init:?}")));
     }
-    visited.insert(init.clone());
-    queue.push_back(init);
+    let mut queue = VecDeque::from([init]);
 
     while let Some(state) = queue.pop_front() {
         let msgs: Vec<(usize, M)> = state.in_flight.iter().cloned().collect();
@@ -69,12 +70,12 @@ where
                 for out in outgoing {
                     next.in_flight.insert(out);
                 }
-                if !invariant(&next) {
-                    return Err(format!(
-                        "distributed invariant violated after delivering {msg:?} to node {to} (dup={keep_dup}): {next:?}"
-                    ));
-                }
-                if visited.len() < cfg.max_states && visited.insert(next.clone()) {
+                if admit(&mut visited, &next, cfg.max_states)? {
+                    if !invariant(&next) {
+                        return Err(SearchError::Violation(format!(
+                            "distributed invariant violated after delivering {msg:?} to node {to} (dup={keep_dup}): {next:?}"
+                        )));
+                    }
                     queue.push_back(next);
                 }
             }
@@ -82,10 +83,12 @@ where
             if cfg.allow_drop {
                 let mut dropped = state.clone();
                 dropped.in_flight.remove(item);
-                if !invariant(&dropped) {
-                    return Err(format!("distributed invariant violated after dropping {msg:?}: {dropped:?}"));
-                }
-                if visited.len() < cfg.max_states && visited.insert(dropped.clone()) {
+                if admit(&mut visited, &dropped, cfg.max_states)? {
+                    if !invariant(&dropped) {
+                        return Err(SearchError::Violation(format!(
+                            "distributed invariant violated after dropping {msg:?}: {dropped:?}"
+                        )));
+                    }
                     queue.push_back(dropped);
                 }
             }
@@ -100,10 +103,7 @@ mod tests {
 
     #[test]
     fn duplicate_delivery_breaks_non_idempotent_receiver_but_passes_idempotent() {
-        let init = NetState {
-            nodes: vec![0u64],
-            in_flight: BTreeSet::from([(0usize, 1u64)]),
-        };
+        let init = NetState { nodes: vec![0u64], in_flight: BTreeSet::from([(0usize, 1u64)]) };
         // Non-idempotent: += breaks under duplicate delivery.
         let bad = explore_network(
             init.clone(),
@@ -114,7 +114,7 @@ mod tests {
             },
             |s| s.nodes[0] <= 1,
         );
-        assert!(bad.is_err());
+        assert!(matches!(bad, Err(SearchError::Violation(_))));
 
         // Idempotent: max() holds under drop + duplicate.
         let ok = explore_network(
@@ -127,5 +127,56 @@ mod tests {
             |s| s.nodes[0] <= 1,
         );
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn counts_delivery_drop_and_duplicate_at_the_boundary() {
+        let run = |max_states, resend| {
+            explore_network(
+                NetState { nodes: vec![()], in_flight: BTreeSet::from([(0, ())]) },
+                FaultConfig { max_states, ..FaultConfig::default() },
+                |_, _| if resend { vec![(0, ())] } else { vec![] },
+                |_| true,
+            )
+        };
+        // With a resend only the drop discovers a new state. Otherwise
+        // delivery discovers it first and dropping revisits it at capacity.
+        for resend in [false, true] {
+            assert_eq!(run(0, resend), Err(SearchError::StateLimit { visited: 0 }));
+            assert_eq!(run(1, resend), Err(SearchError::StateLimit { visited: 1 }));
+            assert_eq!(run(2, resend), Ok(2));
+        }
+    }
+
+    #[test]
+    fn finite_protocol_can_outgrow_the_old_default() {
+        let result = explore_network(
+            NetState { nodes: vec![0usize], in_flight: BTreeSet::from([(0, ())]) },
+            FaultConfig { allow_duplicate: false, allow_drop: false, ..FaultConfig::default() },
+            |n, _| {
+                *n += 1;
+                if *n < 10_000 {
+                    vec![(0, ())]
+                } else {
+                    vec![]
+                }
+            },
+            |_| true,
+        );
+        assert_eq!(result, Ok(10_001));
+    }
+
+    #[test]
+    fn explicit_limit_stops_unbounded_duplicate_delivery() {
+        let result = explore_network(
+            NetState { nodes: vec![0usize], in_flight: BTreeSet::from([(0, ())]) },
+            FaultConfig { max_states: 8, ..FaultConfig::default() },
+            |n, _| {
+                *n += 1;
+                vec![]
+            },
+            |_| true,
+        );
+        assert_eq!(result, Err(SearchError::StateLimit { visited: 8 }));
     }
 }

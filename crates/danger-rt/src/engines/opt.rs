@@ -7,7 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+
+use super::{admit, SearchError};
 
 /// 1. Symmetry reduction: canonicalizes a slice of identical worker states by sorting them so
 ///    permutations map to the exact same visited key.
@@ -43,69 +45,64 @@ impl<A: Eq + Hash + Clone> SleepSet<A> {
     }
 }
 
-/// 3. Parallel multi-core BFS state-space explorer using `std::thread::scope`.
+/// Explores breadth-first, checking the invariant once per distinct state.
+///
+/// `max_states` includes the initial state. Pass `usize::MAX` for no preset
+/// cutoff. A fresh state beyond the limit returns [`SearchError::StateLimit`].
+/// Only a completely explored graph yields `Ok(distinct_states)`.
 pub fn parallel_bfs<S, Step, Inv>(
     init: S,
     num_threads: usize,
     max_states: usize,
     step: Step,
     invariant: Inv,
-) -> Result<usize, S>
+) -> Result<usize, SearchError<S>>
 where
     S: Clone + Eq + Hash + Send + Sync,
     Step: Fn(&S) -> Vec<S> + Send + Sync,
     Inv: Fn(&S) -> bool + Send + Sync,
 {
+    let mut visited = HashSet::new();
+    admit(&mut visited, &init, max_states)?;
     if !invariant(&init) {
-        return Err(init);
+        return Err(SearchError::Violation(init));
     }
-    let visited = Arc::new(Mutex::new(HashSet::from([init.clone()])));
+    let visited = Mutex::new(visited);
     let mut frontier = vec![init];
-    let failure: Arc<Mutex<Option<S>>> = Arc::new(Mutex::new(None));
     let workers = num_threads.max(1);
 
-    while !frontier.is_empty() && failure.lock().unwrap().is_none() {
-        let chunk_size = frontier.len().div_ceil(workers);
-        let next_frontier: Arc<Mutex<Vec<S>>> = Arc::new(Mutex::new(Vec::new()));
-        std::thread::scope(|scope| {
-            for chunk in frontier.chunks(chunk_size) {
-                let visited = Arc::clone(&visited);
-                let next_frontier = Arc::clone(&next_frontier);
-                let failure = Arc::clone(&failure);
-                let step = &step;
-                let invariant = &invariant;
-                scope.spawn(move || {
-                    for s in chunk {
-                        if failure.lock().unwrap().is_some() {
-                            return;
-                        }
-                        for ns in step(s) {
-                            if !invariant(&ns) {
-                                let mut f = failure.lock().unwrap();
-                                if f.is_none() {
-                                    *f = Some(ns);
-                                }
-                                return;
-                            }
-                            let mut vis = visited.lock().unwrap();
-                            if vis.len() < max_states && vis.insert(ns.clone()) {
-                                drop(vis);
-                                next_frontier.lock().unwrap().push(ns);
-                            }
-                        }
+    let expand = |chunk: &[S]| -> Result<Vec<S>, SearchError<S>> {
+        let mut next = Vec::new();
+        for state in chunk {
+            for successor in step(state) {
+                let fresh = admit(&mut visited.lock().unwrap(), &successor, max_states)?;
+                if fresh {
+                    if !invariant(&successor) {
+                        return Err(SearchError::Violation(successor));
                     }
-                });
+                    next.push(successor);
+                }
             }
-        });
-        frontier = std::mem::take(&mut *next_frontier.lock().unwrap());
-    }
+        }
+        Ok(next)
+    };
 
-    let bad = failure.lock().unwrap().take();
-    if let Some(bad) = bad {
-        Err(bad)
-    } else {
-        Ok(visited.lock().unwrap().len())
+    while !frontier.is_empty() {
+        if workers == 1 || frontier.len() == 1 {
+            frontier = expand(&frontier)?;
+            continue;
+        }
+        let chunk_size = frontier.len().div_ceil(workers);
+        frontier = std::thread::scope(|scope| {
+            let tasks: Vec<_> = frontier.chunks(chunk_size).map(|chunk| scope.spawn(|| expand(chunk))).collect();
+            let mut next = Vec::new();
+            for task in tasks {
+                next.extend(task.join().unwrap()?);
+            }
+            Ok(next)
+        })?;
     }
+    Ok(visited.into_inner().unwrap().len())
 }
 
 /// 4. FNV-1a content-addressed incremental result cache for SMT/formal queries.
@@ -186,7 +183,7 @@ mod tests {
         assert_eq!(count, 11);
 
         let bad = parallel_bfs(0u64, 4, 100, |&n| if n < 10 { vec![n + 1] } else { vec![] }, |&n| n < 5);
-        assert_eq!(bad, Err(5));
+        assert_eq!(bad, Err(SearchError::Violation(5)));
     }
 
     #[test]
@@ -199,5 +196,45 @@ mod tests {
         let trace = vec![0, 1, 2, 7, 3, 4, 9, 5];
         let min = minimize_trace(&trace, |t| t.contains(&7) && t.contains(&9));
         assert_eq!(min, vec![7, 9]);
+    }
+
+    #[test]
+    fn parallel_workers_share_one_limit_and_can_revisit_at_capacity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Two workers contend for the same destination and then for two
+        // different ones. At capacity the graph closes with only revisits.
+        for workers in [1, 2, 8] {
+            for limit in 0..=6 {
+                let checked = AtomicUsize::new(0);
+                let result = parallel_bfs(
+                    0,
+                    workers,
+                    limit,
+                    |&n| match n {
+                        0 => vec![1, 2],
+                        1 | 2 => vec![3, n + 3],
+                        _ => vec![0, n],
+                    },
+                    |_| {
+                        checked.fetch_add(1, Ordering::Relaxed);
+                        true
+                    },
+                );
+                if limit < 6 {
+                    assert_eq!(result, Err(SearchError::StateLimit { visited: limit }));
+                } else {
+                    assert_eq!(result, Ok(6));
+                }
+                assert_eq!(checked.load(Ordering::Relaxed), limit);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cutoff_cannot_certify_a_graph_with_a_deeper_failure() {
+        let run = |limit| parallel_bfs(0, 4, limit, |&n| vec![n + 1], |&n| n < 3);
+        assert_eq!(run(2), Err(SearchError::StateLimit { visited: 2 }));
+        assert_eq!(run(usize::MAX), Err(SearchError::Violation(3)));
     }
 }
