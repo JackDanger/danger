@@ -214,10 +214,27 @@ fn lower_statements(stmts: &[Stmt], words: &mut Words<'_>, locals: &BTreeSet<Str
 }
 
 fn unparen(tokens: &[Token]) -> &[Token] {
-    match tokens {
-        [open, body @ .., close] if open.is("(") && close.is(")") => body,
-        _ => tokens,
+    // Only remove parentheses around the entire expression. In (x) == (0)
+    // the first closing parenthesis belongs to the left operand.
+    if let [open, body @ .., close] = tokens {
+        if open.is("(") && close.is(")") {
+            let mut depth = 0;
+            for token in body {
+                if token.is("(") {
+                    depth += 1;
+                } else if token.is(")") {
+                    if depth == 0 {
+                        return tokens;
+                    }
+                    depth -= 1;
+                }
+            }
+            if depth == 0 {
+                return body;
+            }
+        }
     }
+    tokens
 }
 
 // Match the whole predicate. No source identifier or unchecked token is copied
@@ -242,38 +259,17 @@ fn query(words: &Words<'_>, predicate: &[Token]) -> Result<String, String> {
     };
     let constant = word.literal(constant)?;
     let (a, b) = if reversed { (constant, term) } else { (term, constant) };
-    let signed = word.prim.starts_with('i');
-    let compare = match tokens[i].text.as_str() {
-        "==" => "=",
-        "!=" => "distinct",
-        "<" => {
-            if signed {
-                "bvslt"
-            } else {
-                "bvult"
-            }
-        }
-        "<=" => {
-            if signed {
-                "bvsle"
-            } else {
-                "bvule"
-            }
-        }
-        ">" => {
-            if signed {
-                "bvsgt"
-            } else {
-                "bvugt"
-            }
-        }
-        ">=" => {
-            if signed {
-                "bvsge"
-            } else {
-                "bvuge"
-            }
-        }
+    let compare = match (tokens[i].text.as_str(), word.prim.starts_with('i')) {
+        ("==", _) => "=",
+        ("!=", _) => "distinct",
+        ("<", true) => "bvslt",
+        ("<", false) => "bvult",
+        ("<=", true) => "bvsle",
+        ("<=", false) => "bvule",
+        (">", true) => "bvsgt",
+        (">", false) => "bvugt",
+        (">=", true) => "bvsge",
+        (">=", false) => "bvuge",
         _ => return Err(unsupported.into()),
     };
     let bits = word.bits;
@@ -438,6 +434,7 @@ mod tests {
         for (ty, init, body, predicate, expected) in [
             ("u8", "0", "fetch x += 1;", "x > 7", "initial state"),
             ("u8", "0", "fetch x += 1;", "x == 0", "induction step"),
+            ("u8", "0", "fetch x += 1;", "(x) <= (1)", "induction step"),
             ("i8", "127", "fetch x += 1;", "x >= 0", "induction step"),
             ("u8", "255", "fetch x += 1;", "x != 0", "induction step"),
             ("u8", "0", "fetch x -= 1;", "x <= 1", "induction step"),
