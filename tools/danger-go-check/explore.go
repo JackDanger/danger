@@ -416,7 +416,6 @@ func ensureChan(s *execState, name string) *chanState {
 
 type explorer struct {
 	prog      *ProgramModel
-	maxStates int
 	lockGraph map[string]map[string]Loc // lockA -> lockB -> acquisition Loc
 }
 
@@ -428,12 +427,17 @@ func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
 			Outcome: "error",
 		}
 	}
+	incomplete := func(states int) EntryReport {
+		return EntryReport{
+			Entry: entry, File: fm.Loc.File, Line: fm.Loc.Line,
+			Outcome: "incomplete", States: states,
+		}
+	}
 	if maxStates <= 0 {
-		maxStates = 100000
+		return incomplete(0)
 	}
 	ex := &explorer{
 		prog:      prog,
-		maxStates: maxStates,
 		lockGraph: make(map[string]map[string]Loc),
 	}
 
@@ -483,20 +487,11 @@ func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
 	visited := map[uint64]bool{initState.canonicalHash(): true}
 	var lockInvFinding *Finding
 
-	head := 0
-	for head < len(nodes) {
-		if len(nodes) > maxStates {
-			return EntryReport{
-				Entry:   entry,
-				File:    fm.Loc.File,
-				Line:    fm.Loc.Line,
-				Outcome: "incomplete",
-				States:  len(nodes),
-			}
-		}
-		curIdx := head
-		head++
+	for curIdx := 0; curIdx < len(nodes); curIdx++ {
 		cur := nodes[curIdx].state
+		// Only queued states need execution snapshots. Counterexamples
+		// follow parent indices and recorded steps, even after expansion.
+		nodes[curIdx].state = nil
 
 		// 1. Check global //danger:invariant predicates.
 		for _, inv := range prog.Invariants {
@@ -629,6 +624,9 @@ func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
 		for _, tr := range transitions {
 			h := tr.next.canonicalHash()
 			if !visited[h] {
+				if len(nodes) >= maxStates {
+					return incomplete(len(nodes))
+				}
 				visited[h] = true
 				nodes = append(nodes, bfsNode{
 					state:     tr.next,
