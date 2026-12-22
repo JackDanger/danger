@@ -215,3 +215,16 @@ fn induction_is_opt_in_and_must_prove_the_requested_predicate() {
         assert!(found.message.contains("stays_zero"));
     }
 }
+
+#[test]
+fn network_analysis_reports_the_mailbox_instead_of_simulating_a_sample_node() {
+    for name in ["value", "dedup_seen"] {
+        let program = parse_dg(&format!("enum Msg {{ Ping }}
+            proc a {{ let {name}: u64 = 0; send to b: Msg::Ping; }}
+            proc b mailbox<Msg>(lossy, duplicating) {{ receive {{ Msg::Ping => {{}} }} }}"));
+        let findings = super::distributed::analyze("mail", &program);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(findings[0].message.contains("0..=2 copies"));
+    }
+}
