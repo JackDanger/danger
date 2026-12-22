@@ -81,41 +81,63 @@ fn snapshot(id: usize) -> TestState {
 
 #[test]
 fn compact_rows_compare_all_values_even_when_their_hashes_collide() {
+    let history = History::with_settings(16, std::path::PathBuf::new(), 0);
     let mut rows = packed::Cache::new(Box::new(TestSnapshots::default()), 16_384, 47);
     for id in 47..4047 {
         rows.push(id, &snapshot(id)).unwrap();
     }
-    assert!(rows.get(47).is_none());
-    assert!(rows.get(4047).is_none());
+    assert!(rows.get(47, &history).is_none());
+    assert!(rows.get(4047, &history).is_none());
     for id in 3500..4047 {
         let state = snapshot(id);
-        assert_eq!(rows.get(id), Some(state.clone()));
-        assert_eq!(rows.matches(id, &state), Some(true));
+        assert_eq!(rows.get(id, &history), Some(state.clone()));
+        assert_eq!(rows.matches(id, &state, &history), Some(true));
         let mut different = state.clone();
         different.g.0 += 1;
-        assert_eq!(rows.matches(id, &different), Some(false));
+        assert_eq!(rows.matches(id, &different, &history), Some(false));
         let mut different = state.clone();
         different.workers.swap(0, 1);
-        assert_eq!(rows.matches(id, &different), Some(different == state));
+        assert_eq!(rows.matches(id, &different, &history), Some(different == state));
         let mut different = state.clone();
         different.net.boxes[0][0].0 += 1;
-        assert_eq!(rows.matches(id, &different), Some(false));
+        assert_eq!(rows.matches(id, &different, &history), Some(false));
         let mut different = state.clone();
         different.net.boxes[0][0].1.0 += 1;
-        assert_eq!(rows.matches(id, &different), Some(false));
+        assert_eq!(rows.matches(id, &different, &history), Some(false));
     }
 }
 
 #[test]
 fn a_failed_snapshot_never_replaces_a_valid_row() {
+    let history = History::with_settings(16, std::path::PathBuf::new(), 0);
     let mut rows = packed::Cache::new(Box::new(TestSnapshots::default()), 16_384, 0);
     let mut state = snapshot(0);
     rows.push(0, &state).unwrap();
     state.workers.clear();
     assert!(rows.push(1, &state).is_none());
-    assert!(rows.get(1).is_none());
-    assert_eq!(rows.get(0), Some(snapshot(0)));
+    assert!(rows.get(1, &history).is_none());
+    assert_eq!(rows.get(0, &history), Some(snapshot(0)));
     let mut small = packed::Cache::new(Box::new(TestSnapshots::default()), 16, 0);
     assert!(small.push(0, &state).is_none());
-    assert!(small.get(0).is_none());
+    assert!(small.get(0, &history).is_none());
+}
+
+#[test]
+fn a_wide_frontier_compares_exact_rows_across_multiple_wraps() {
+    let mut history = History::with_test_disk(16, 1 << 20);
+    let mut rows = packed::Cache::new(Box::new(TestSnapshots::default()), 16_384, 47);
+    for id in 47..5037 {
+        rows.save_pending(47, &mut history);
+        rows.push(id, &snapshot(id)).unwrap();
+    }
+    assert!(history.archived_row(47).is_some());
+    for id in (47..5037).rev() {
+        let state = snapshot(id);
+        assert_eq!(rows.get(id, &history), Some(state.clone()));
+        assert_eq!(rows.matches(id, &state, &history), Some(true));
+        assert_eq!(rows.matches(id, &snapshot(id + 1), &history), Some(false));
+    }
+    history.discard_rows();
+    assert_eq!(rows.get(47, &history), None);
+    assert_eq!(rows.get(5036, &history), Some(snapshot(5036)));
 }
