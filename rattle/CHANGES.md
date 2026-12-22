@@ -11,7 +11,7 @@ demo directory (362 MiB) is omitted from this monorepo copy.
 Per Section 4(b) of the [Apache License, Version 2.0](LICENSE), all modified source, proof,
 script, build, and documentation files carry prominent modification notices (`Modified by Jack
 Danger for Danger, 2026`), and this document provides an overview and complete inventory of
-all **1155 modified files**. The initial import also included 419 new files.
+all **1156 modified files**. The initial import also included 419 new files.
 
 ## Summary of Fork Modifications and Extensions
 
@@ -50,7 +50,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/tests/errors/tests/conditions.stderr` — Golden compiler stderr test fixture
 - `rattle/tests/errors/tests/in_macro.stderr` — Golden compiler stderr test fixture
 
-## Complete List of Modified Files (1155)
+## Complete List of Modified Files (1156)
 
 ### Root (2)
 
@@ -66,7 +66,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `x86-model/x86-user/antt/X86User/Exec/PlainHost.antt`
 - `x86-model/x86-user/lean/X86User/Exec/PlainHost.lean`
 
-### rattle/ (1150)
+### rattle/ (1151)
 
 - `rattle/bazel/BUILD.bazel`
 - `rattle/bazel/limits.bzl`
@@ -829,6 +829,7 @@ notice (modified by Jack Danger for Danger, 2026):
 - `rattle/library/std/src/fs/logged/stream.rt`
 - `rattle/library/std/src/lang/rust/by_name.rt`
 - `rattle/library/std/src/lang/rust/sync.rt`
+- `rattle/library/std/src/lang/rust/sync/mpsc/signal.rt`
 - `rattle/library/std/src/lang/rust/thread.rt`
 - `rattle/library/std/src/lib.rt`
 - `rattle/library/std/src/object/unproved.rt`

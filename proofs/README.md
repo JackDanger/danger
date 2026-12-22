@@ -109,6 +109,14 @@ bound and the LLVM non-null assumption accept the same traces of defined
 addresses. See [reference lowering](../docs/llvm-backend.md#reference-conversions)
 for the target assumptions and the separate mutable-static test.
 
+## MPSC wakeups
+
+[ArmedWait.antt](src/ArmedWait.antt) checks that an already registered
+waiter can reuse its registration. The proof covers one sender exchange
+and one futex comparison, including a wrapping counter. The
+[runtime design](../docs/llvm-backend.md#waiting-on-an-armed-channel)
+describes the single-waiter assumption and the delivery test.
+
 ## Pointer updates
 
 [PointerDelta.antt](src/PointerDelta.antt) proves that walking by signed
