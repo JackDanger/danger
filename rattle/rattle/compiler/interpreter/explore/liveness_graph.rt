@@ -1,0 +1,164 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+mod liveness;
+use liveness::{action, Graph, NO_ACTION};
+
+// Thread 0 can spin at the entry. Threads 1 and 2 only have edges out
+// of the component. The loop must visit both disabling states.
+fn weak_witness() {
+    let mut graph = Graph::new(0, 1);
+    for state in 0..4usize {
+        graph.add_state(&[], &[state != 0]);
+    }
+    for state in 0..3usize {
+        graph.enable(state, 0);
+        for thread in 1..3u32 {
+            if state != thread as usize {
+                graph.enable(state, thread);
+                graph.add_edge(state, 3, thread, vec![90], false, NO_ACTION);
+            }
+        }
+    }
+    graph.add_edge(0, 0, 0, vec![10], false, NO_ACTION);
+    graph.add_edge(0, 1, 0, vec![11], false, NO_ACTION);
+    graph.add_edge(1, 2, 0, vec![12], false, NO_ACTION);
+    graph.add_edge(2, 0, 0, vec![13], false, NO_ACTION);
+    let failure = graph.check_persistent(0, 7).unwrap();
+    assert!(failure.trigger == 0);
+    assert!(failure.looped == Some(failure.picks.len()));
+    for pick in 11..14u32 {
+        assert!(failure.picks.contains(&pick));
+    }
+    graph.enable(2, 2);
+    graph.add_edge(2, 3, 2, vec![91], false, NO_ACTION);
+    assert!(graph.check_persistent(0, 7).is_none());
+}
+
+// Action A forces a fair run to leave state 0. Its stale edge from 1
+// does not offer A for fairness, so the fresh loop 1 -> 2 -> 1 survives.
+fn stale_offer() {
+    let mut graph = Graph::new(1, 1);
+    for state in 0..4usize {
+        graph.add_state(&[(state == 0, state == 3)], &[state != 1]);
+    }
+    for state in 0..3usize {
+        graph.enable(state, 0);
+    }
+    graph.enable(0, 1);
+    graph.enable(1, 1);
+    graph.add_edge(0, 1, 0, vec![10], false, NO_ACTION);
+    graph.add_edge(1, 2, 0, vec![11], false, NO_ACTION);
+    graph.add_edge(2, 0, 0, vec![12], false, NO_ACTION);
+    graph.add_edge(2, 1, 0, vec![13], false, NO_ACTION);
+    let a = action(1, 0);
+    graph.add_edge(0, 3, 1, vec![20], false, a);
+    graph.add_edge(1, 3, 1, vec![21], true, a);
+    let failure = graph.check(0, 3).unwrap();
+    assert!(failure.trigger == 0);
+    assert!(failure.picks.contains(&10));
+    assert!(!failure.picks.contains(&12));
+    assert!(!failure.picks.contains(&21));
+    let looped = graph.check_persistent(0, 3).unwrap();
+    assert!(looped.trigger == 1);
+    assert!(looped.picks.contains(&11) && looped.picks.contains(&13));
+    graph.add_edge(1, 3, 1, vec![22], false, a);
+    assert!(graph.check(0, 3).is_none());
+    assert!(graph.check_persistent(0, 3).is_none());
+}
+
+// Compare the search with transitive closure on every three-state
+// graph and every subset of states where the goal is false.
+fn small_graphs() {
+    for edges in 0..512usize {
+        for inside in 0..8usize {
+            let mut graph = Graph::new(1, 0);
+            let mut reachable = [[false; 3]; 3];
+            for i in 0..3usize {
+                graph.add_state(&[(true, inside & (1 << i) == 0)], &[]);
+                graph.enable(i, 0);
+                graph.add_edge(i, i, 0, vec![90], true, NO_ACTION);
+                for j in 0..3usize {
+                    if edges & (1 << (3 * i + j)) != 0 {
+                        graph.add_edge(i, j, 0, vec![1], false, NO_ACTION);
+                        reachable[i][j] = inside & (1 << i) != 0 && inside & (1 << j) != 0;
+                    }
+                }
+            }
+            for k in 0..3usize {
+                for i in 0..3usize {
+                    for j in 0..3usize {
+                        let via = reachable[i][k] && reachable[k][j];
+                        reachable[i][j] |= via;
+                    }
+                }
+            }
+            let cycle = (0..3usize).any(|i| reachable[i][i]);
+            let result = graph.check(0, 1);
+            assert!(result.is_some() == cycle);
+            if let Some(failure) = result {
+                assert!(failure.looped.is_some() && !failure.picks.contains(&90));
+            }
+        }
+    }
+}
+
+// In every group the first state offers A to the goal state. Removing
+// that state makes B at the second state point outside the remaining
+// pair. Only the last group has a self-loop surviving both cuts.
+fn pruned_groups() {
+    let limit = 3 * 1_024usize;
+    let mut graph = Graph::new(1, 0);
+    for state in 0..limit {
+        graph.add_state(&[(true, false)], &[]);
+        graph.enable(state, 0);
+    }
+    graph.add_state(&[(false, true)], &[]);
+    for group in 0..1_024usize {
+        let first = 3 * group;
+        graph.add_edge(first, first + 1, 0, vec![1], false, NO_ACTION);
+        graph.add_edge(first, limit, 0, vec![2], false, action(0, 1));
+        graph.add_edge(first + 1, first, 0, vec![3], false, action(0, 2));
+        graph.add_edge(first + 1, first + 2, 0, vec![4], false, NO_ACTION);
+        graph.add_edge(first + 2, first + 1, 0, vec![5], false, NO_ACTION);
+    }
+    assert!(graph.check(0, 1).is_none());
+    graph.add_edge(limit - 1, limit - 1, 0, vec![6], false, NO_ACTION);
+    graph.add_edge(limit - 1, limit - 1, 0, vec![7], false, action(0, 3));
+    let failure = graph.check(0, 1).unwrap();
+    assert!(failure.trigger == limit - 1);
+    assert!(failure.picks.contains(&7));
+}
+
+// A deep DAG, then an edge to an earlier numbered vertex without a cycle.
+fn acyclic() {
+    let count = 1_000_003usize;
+    let mut graph = Graph::new(1, 1);
+    for state in 0..count {
+        graph.add_state(&[(state == 0, false)], &[state != 0]);
+        if state != 0 {
+            graph.enable(state - 1, 0);
+            graph.add_edge(state - 1, state, 0, Vec::new(), false, NO_ACTION);
+        }
+    }
+    assert!(graph.check(0, 1).is_none());
+    graph.add_state(&[(true, false)], &[false]);
+    graph.enable(count, 0);
+    graph.add_edge(count, 0, 0, Vec::new(), false, NO_ACTION);
+    assert!(graph.check_persistent(0, 1).is_none());
+    graph.add_edge(count - 1, 0, 0, vec![8], true, NO_ACTION);
+    assert!(graph.check(0, 1).is_none());
+}
+
+#[unconfined]
+fn main() {
+    acyclic();
+    println!("acyclic graph passed");
+    small_graphs();
+    println!("4096 graphs and subsets passed");
+    weak_witness();
+    println!("weak fairness passed");
+    stale_offer();
+    pruned_groups();
+    println!("strong fairness passed");
+}
