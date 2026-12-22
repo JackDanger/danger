@@ -295,9 +295,18 @@ fn mixed_cargo(args: &[OsString], model: &Path) -> Result<ExitCode, String> {
 
 /// Return early via exec on Unix, or with Cargo's status on Windows.
 /// For Danger inputs the caller continues with the normalized arguments.
-pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
+pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCode>, String> {
     let command = args[0].clone();
     let cmd = command.to_str().ok_or("expected a UTF-8 command name")?;
+    // Reserve --prove before a Cargo option can swallow it as a value or
+    // force a native check. danger_options validates the entire command.
+    if proving {
+        if args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--cargo") {
+            return Err("--cargo cannot be combined with --prove".into());
+        }
+        danger_options(args, crate::cli::project()?, None)?;
+        return Ok(None);
+    }
     let checking = matches!(cmd, "check" | "test");
     let mut danger = cmd == "emit";
     let mut force_cargo = false;

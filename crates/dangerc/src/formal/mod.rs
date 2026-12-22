@@ -1,13 +1,13 @@
 //! Unified formal analysis pipeline for Danger models (`.dg`).
 //!
-//! Layers six complementary analyses onto the same parsed AST with zero external solvers:
+//! Layers complementary analyses onto the same parsed AST. Explicit induction uses Z3:
 //! 1. Weak-memory axiomatic checking (`x86_64` TSO, `aarch64` ARMv8, `rc11`) + weakest-sound
 //!    ordering synthesis (`weak_mem`).
 //! 2. Crash-consistency and durability checking for `#[durable]`, `persist`/`fsync`, and
 //!    `recovery { .. }` blocks (`durability`).
 //! 3. Rely-guarantee contract composition (`requires` / `guarantees`) and `local` vs `assumed`
 //!    invariant stratification (`contracts`).
-//! 4. Parameterized / unbounded inductive invariant checking over monotonic state (`unbounded`).
+//! 4. Inductive invariant checking over supported atomic updates (`unbounded`).
 //! 5. Drift-resistant model-to-Rust bindings (`binds "path::item";`) (`bind`).
 //! 6. Lock-to-atomic single-word state-packing analysis (`pack`).
 
@@ -247,6 +247,79 @@ impl VerifyReport {
             findings,
             orderings
         )
+    }
+}
+
+/// An explicit proof covers the very models selected for exploration. Keep
+/// their bytes until the end, since MIR and package builds reopen these paths.
+pub(crate) struct Proof {
+    pub report: VerifyReport,
+    inputs: Vec<(PathBuf, String)>,
+}
+
+impl Proof {
+    pub(crate) fn check<'a>(
+        inv: &crate::Invocation,
+        sources: impl IntoIterator<Item = (&'a str, &'a crate::Source)>,
+    ) -> Result<Option<Self>, String> {
+        if !inv.prove {
+            return Ok(None);
+        }
+        let model = inv.arch.unwrap_or(MemoryModel::Rc11);
+        let mut inputs = Vec::new();
+        let mut parsed = Vec::new();
+        for (name, source) in sources {
+            source.validate_case(&inv.variants, inv.model.as_deref(), inv.spec.as_deref())?;
+            let locate = |err| crate::located(&source.display, &source.text, err);
+            let mut program = source.program.for_build(crate::ast::Only::Model);
+            program.apply_model(inv.model.as_deref()).map_err(locate)?;
+            crate::sema::analyze(&program).map_err(locate)?;
+            inputs.push((source.file.clone(), source.text.clone()));
+            parsed.push((name.to_owned(), program));
+        }
+        if parsed.is_empty() {
+            return Err("--prove requires at least one .dg model".into());
+        }
+
+        let mut modules = Vec::new();
+        for ((name, program), (path, _)) in parsed.iter().zip(&inputs) {
+            let module = analyze_program_with_options(
+                name, path, program, model, inv.optimize || inv.verbose, true,
+            );
+            let proved = module.findings.iter()
+                .filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass)
+                .count();
+            if (proved == 0 || proved != program.invariants.len())
+                && !module.findings.iter().any(|f| f.severity == Severity::Error)
+            {
+                return Err(format!("--prove: {name} lacks an inductive proof for every invariant"));
+            }
+            modules.push(module);
+        }
+        let report = VerifyReport {
+            model,
+            modules,
+            cross_module_findings: contracts::analyze_composition(&parsed),
+        };
+        let errors: Vec<_> = report.all_findings()
+            .filter(|f| f.severity == Severity::Error || (inv.strict && f.severity == Severity::Warning))
+            .map(|f| format!("{} [{}] {}", f.module, f.analysis, f.message))
+            .collect();
+        if !errors.is_empty() {
+            return Err(format!("--prove: {}", errors.join("\n")));
+        }
+        let proof = Self { report, inputs };
+        proof.ensure_current()?;
+        Ok(Some(proof))
+    }
+
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
+        for (path, text) in &self.inputs {
+            if !std::fs::read_to_string(path).is_ok_and(|current| &current == text) {
+                return Err(format!("--prove: {} changed during checking. Rerun the check.", path.display()));
+            }
+        }
+        Ok(())
     }
 }
 

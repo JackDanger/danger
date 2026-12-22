@@ -189,6 +189,23 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         invocation.fine = true;
         invocation.passthrough.retain(|flag| flag != "--fine");
     }
+    if invocation.prove {
+        if invocation.command != "check" || !(is_dg || is_cargo) {
+            return Err("--prove requires `danger check` on a .dg file or a Cargo package with .dg models".into());
+        }
+        if !invocation.variants.is_empty() || invocation.spec.is_some() {
+            return Err("--prove does not yet support --variant or --spec".into());
+        }
+        // A forwarded option must not select another program or bypass checking.
+        let mut flags = invocation.passthrough.iter();
+        while let Some(flag) = flags.next() {
+            match flag.as_str() {
+                "--no-liveness" => {}
+                "--max-states" | "--preemptions" if flags.next().is_some_and(|n| n.parse::<usize>().is_ok()) => {}
+                _ => return Err(format!("unsupported explorer argument `{flag}` with --prove")),
+            }
+        }
+    }
     cli::options(&invocation, is_cargo, rust)?;
     Ok(invocation)
 }
@@ -704,16 +721,36 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
 fn drive() -> Result<ExitCode, String> {
     let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
     cargo::protect_program_args(&mut raw)?;
+    // Project aliases and explicit Cargo commands can exec before dispatch.
+    // Only a program's own argv (after --) may contain an unrelated --prove.
+    let mut args = raw.iter().skip_while(|arg| arg.as_encoded_bytes().starts_with(b"+"));
+    let checking = matches!(args.next().and_then(|arg| arg.to_str()), Some("check" | "c"));
+    let mut proving = false;
+    let mut forwarded = false;
+    for arg in args {
+        forwarded |= arg == "--";
+        if arg == "--prove" || arg.as_encoded_bytes().starts_with(b"--prove=") {
+            if checking && forwarded {
+                return Err("place --prove before the explorer argument separator `--`".into());
+            }
+            if !checking && !forwarded {
+                return Err("--prove requires `danger check` on a .dg model".into());
+            }
+            proving = !forwarded;
+        }
+    }
     if let Some(result) = cli::projects::route(&mut raw)? {
         return Ok(result);
     }
     if let Some(result) = cli::early(&raw)? {
         return Ok(result);
     }
-    if let Some(result) = go::dispatch(&raw)? {
-        return Ok(result);
+    if !proving {
+        if let Some(result) = go::dispatch(&raw)? {
+            return Ok(result);
+        }
     }
-    if let Some(result) = cargo::dispatch(&mut raw)? {
+    if let Some(result) = cargo::dispatch(&mut raw, proving)? {
         return Ok(result);
     }
     let args = raw.into_iter()
@@ -746,12 +783,13 @@ fn drive() -> Result<ExitCode, String> {
 }
 
 fn run_formal_on_check(invocation: &Invocation, path: &Path) -> Result<bool, String> {
-    if invocation.command != "check" {
+    // Explicit proofs use only the selected, validated models below.
+    if invocation.command != "check" || invocation.prove {
         return Ok(false);
     }
     let model = invocation.arch.unwrap_or(formal::MemoryModel::Rc11);
     let synthesize = invocation.optimize || invocation.verbose;
-    let Ok(report) = formal::analyze_path_with_options(path, model, synthesize, invocation.prove) else {
+    let Ok(report) = formal::analyze_path_with_options(path, model, synthesize, false) else {
         return Ok(false);
     };
     if !invocation.json {
@@ -761,10 +799,12 @@ fn run_formal_on_check(invocation: &Invocation, path: &Path) -> Result<bool, Str
 }
 
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
-    drive_loaded_model(invocation, file, Source::load(file)?)
+    let source = Source::load(file)?;
+    let proof = formal::Proof::check(invocation, [(source.stem.as_str(), &source)])?;
+    drive_loaded_model(invocation, file, source, proof.as_ref())
 }
 
-fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) -> Result<ExitCode, String> {
+fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, proof: Option<&formal::Proof>) -> Result<ExitCode, String> {
     source.show_timings = invocation.verbose;
     source.validate_case(&invocation.variants, invocation.model.as_deref(), invocation.spec.as_deref())?;
     let _lock = if invocation.list || invocation.explorer == Some(Explorer::Mir) { None } else { Some(home::lock(&source.crate_dir)?) };
@@ -790,7 +830,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) 
         }
         .run()?;
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
-        return Ok(cli::report::check(invocation, "mir", output));
+        return Ok(cli::report::checked_model(invocation, "mir", output, proof));
     }
     if invocation.command == "check" && source.program.unwinds {
         return Err(cli::report::unwind_notice(invocation));
@@ -819,9 +859,12 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) 
     } else {
         run.env_remove("DANGER_SPEC");
     }
-    if invocation.json {
+    if invocation.json || invocation.prove {
         let output = run.output().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
-        let code = cli::report::check(invocation, "local", output.into());
+        if !invocation.json {
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let code = cli::report::checked_model(invocation, "local", output.into(), proof);
         return Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code });
     }
     let status = run.status().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;

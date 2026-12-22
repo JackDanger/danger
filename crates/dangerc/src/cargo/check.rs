@@ -21,7 +21,8 @@ pub(crate) fn check(
 ) -> Result<std::process::ExitCode, String> {
     let modules = model_modules(manifest.parent().unwrap_or(Path::new(".")))?;
     if modules.is_empty() {
-        if request.module.is_some()
+        if request.prove
+            || request.module.is_some()
             || request.model.is_some()
             || request.spec.is_some()
             || !request.variants.is_empty()
@@ -42,6 +43,22 @@ pub(crate) fn check(
     }
 
     let modules = models::select(request, modules)?;
+    // Parse the selected modules once. A single malformed input must fail
+    // the proof request before any explorer can report a passing model.
+    let mut loaded = std::collections::BTreeMap::new();
+    if request.prove {
+        for (name, path) in &modules {
+            let label = models::label(name);
+            if loaded.insert(label, crate::Source::load(path)?).is_some() {
+                return Err(format!("ambiguous --prove module `{label}`"));
+            }
+        }
+    }
+    let proof = crate::formal::Proof::check(request, loaded.iter().map(|(&name, source)| (name, source)))?;
+    let mut load = |name: &str, path: &Path| match loaded.remove(models::label(name)) {
+        Some(source) => Ok(source),
+        None => crate::Source::load(path),
+    };
     let explorer = models::explorer(request);
     let local = explorer == Explorer::Prototype;
     if let [(name, path)] = modules.as_slice() {
@@ -49,14 +66,14 @@ pub(crate) fn check(
         selected.module = Some(models::label(name).into());
         selected.explorer = Some(explorer);
         if local {
-            let source = crate::Source::load(path)?;
+            let source = load(name, path)?;
             if let Some(reason) = models::reason(&source.program) {
                 return Err(models::need_mir(name, &reason));
             }
-            return crate::drive_loaded_model(&selected, path, source);
+            return crate::drive_loaded_model(&selected, path, source, proof.as_ref());
         }
         if !request.variants.is_empty() || request.model.is_some() || request.spec.is_some() {
-            crate::Source::load(path)?.validate_case(
+            load(name, path)?.validate_case(
                 &request.variants,
                 request.model.as_deref(),
                 request.spec.as_deref(),
@@ -67,7 +84,7 @@ pub(crate) fn check(
             request.model.as_deref(),
             request.spec.as_deref(),
         )?;
-        return Ok(crate::cli::report::check(&selected, "mir", output));
+        return Ok(crate::cli::report::checked_model(&selected, "mir", output, proof.as_ref()));
     }
 
     if !local {
@@ -79,7 +96,7 @@ pub(crate) fn check(
     let report = crate::cli::report::Report::start(request, engine);
     report.begin_defaults(modules.len());
     if !local {
-        return Ok(report.defaults(&modules, |name, _| {
+        return Ok(report.defaults(&modules, proof.as_ref(), |name, _| {
             prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)
         }));
     }
@@ -89,7 +106,7 @@ pub(crate) fn check(
     for (name, path) in &modules {
         // A bad model must not suppress results for independent modules.
         let plan = (|| {
-            let mut source = crate::Source::load(path)?;
+            let mut source = load(name, path)?;
             source.show_timings = request.verbose;
             if let Some(reason) = models::reason(&source.program) {
                 return Err(models::need_mir(name, &reason));
@@ -100,7 +117,7 @@ pub(crate) fn check(
         plans.insert(name.as_str(), plan);
     }
     batch.build(request)?;
-    Ok(report.defaults(&modules, |name, _| {
+    Ok(report.defaults(&modules, proof.as_ref(), |name, _| {
         let (source, id) = plans[name].as_ref().map_err(Clone::clone)?;
         let (binary, _) = batch.binary(id, source)?;
         crate::suite::local_check(binary, source, request, request.fine, None, false)

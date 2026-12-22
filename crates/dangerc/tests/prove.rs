@@ -1,0 +1,259 @@
+//! Exercise routing through the real CLI. A scripted solver makes these
+//! independent of a local Z3 installation. The live solver tests are in formal.
+#![cfg(unix)]
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const EVEN: &str = "shared seq: u8 = 0;
+proc worker[i in 0..2] { fetch seq += 2; }
+invariant even: (seq & 1) == 0;
+expect [] => pass;";
+const SOLVED: &str = "cat >/dev/null; printf 'unsat\\nunsat\\ndone\\n'";
+const MIR_PASS: &str = "cat > host-input; echo 'RESULT: PASS, 10 states'";
+
+struct Project(PathBuf);
+impl Project {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("danger-prove-{label}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let p = Self(path);
+        p.write(
+            "Cargo.toml",
+            "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        p.write("src/main.rs", "fn main() {}");
+        p.write("even.dg", EVEN);
+        p.script("z3", SOLVED);
+        p
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = self.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn script(&self, name: &str, body: &str) {
+        let file = format!("bin/{name}");
+        self.write(&file, &format!("#!/bin/sh\n{body}\n"));
+        fs::set_permissions(self.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(self.0.join("bin")).chain(std::env::split_paths(&path));
+        c.current_dir(&self.0)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env(
+                "DANGER_HOME",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            )
+            .env("DANGER_TARGET_DIR", self.0.join("cache"))
+            .env("CARGO_TARGET_DIR", self.0.join("target"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("DANGER_BUILD_HOST", MIR_PASS);
+        c
+    }
+
+    fn json(&self, args: &[&str], success: bool) -> String {
+        let output = self.cmd().args(args).arg("--json").output().unwrap();
+        result(output, success)
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn result(output: Output, success: bool) -> String {
+    let text = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(if success { 0 } else { 2 }),
+        "{text}\n{stderr}"
+    );
+    assert_eq!(text.lines().count(), 1, "{text}\n{stderr}");
+    if success {
+        assert!(text.contains(r#""outcome":"pass""#), "{text}");
+        assert!(text.contains(r#""proof":{"#), "{text}");
+        assert!(
+            text.contains(r#""analysis":"unbounded","severity":"pass""#),
+            "{text}"
+        );
+    } else {
+        assert!(
+            text.contains(r#""outcome":"error","verdict":null"#),
+            "{text}"
+        );
+        assert!(!text.contains("RESULT: PASS"), "{text}");
+    }
+    text
+}
+
+#[test]
+fn prove_never_becomes_a_native_tool_flag_or_a_type_check() {
+    let p = Project::new("route");
+    p.script("cargo", "echo called > forwarded");
+    p.script("go", "echo called > forwarded");
+    p.write("app.go", "package main\nfunc main() {}");
+    p.write("app.rt", "fn main() {}");
+    for args in [
+        vec!["check", "--prove"],
+        vec!["check", ".", "--explorer", "mir", "--prove"],
+        vec!["check", "--cargo", "--prove"],
+        vec!["check", "--prove", "--cargo"],
+        vec!["check", "--features", "--prove"],
+        vec!["check", "--prove=true"],
+        vec!["check", "app.rt", "--prove"],
+        vec!["check", "src/main.rs", "--prove"],
+        vec!["check", "app.go", "--prove"],
+        vec!["check", "--prove", "missing.dg"],
+        vec!["check", "--prove", "--module", "missing"],
+    ] {
+        p.json(&args, false);
+    }
+    for command in [
+        "build", "run", "test", "emit", "cargo", "clippy", "doctor", "demo",
+    ] {
+        let output = p.cmd().args([command, "--prove"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{command}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--prove"));
+    }
+    assert!(!p.0.join("forwarded").exists());
+    assert!(!p.0.join("host-input").exists());
+    let run = p.cmd().args(["run", "--", "--prove"]).output().unwrap();
+    assert!(run.status.success() && p.0.join("forwarded").exists());
+}
+
+#[test]
+fn proof_rejects_unsupported_cases_and_wrongly_forwarded_options() {
+    let p = Project::new("cases");
+    p.write("broken.dg", "proc worker { invalid syntax }");
+    p.write(
+        "empty.dg",
+        "shared seq: u8 = 0; proc w { fetch seq += 1; } expect [] => pass;",
+    );
+    p.write("variant.dg", &format!("variant changed;\n{EVEN}"));
+    for args in [
+        vec!["check", "broken.dg", "--prove"],
+        vec!["check", "empty.dg", "--prove"],
+        vec!["check", "variant.dg", "--prove"],
+        vec!["check", "even.dg", "--prove", "--variant", "changed"],
+        vec!["check", "even.dg", "--prove", "--spec", "incorrect"],
+        vec!["check", "even.dg", "--prove", "--model", "missing"],
+    ] {
+        p.json(&args, false);
+    }
+    for tail in [
+        vec!["--", "--prove"],
+        vec!["--prove", "--", "--spec", "other"],
+    ] {
+        let output = p
+            .cmd()
+            .args(["check", "--json", "even.dg"])
+            .args(tail)
+            .output()
+            .unwrap();
+        result(output, false);
+    }
+    assert!(!p.0.join("host-input").exists());
+}
+
+#[test]
+fn require_induction_before_either_explorer() {
+    let p = Project::new("solver");
+    p.script("z3", "cat >/dev/null; printf 'unsat\\nsat\\ndone\\n'");
+    for engine in ["local", "mir"] {
+        let out = p.json(
+            &["check", "even.dg", "--prove", "--explorer", engine],
+            false,
+        );
+        assert!(out.contains("unbounded"), "{out}");
+        let output = p
+            .cmd()
+            .env("PATH", "")
+            .args([
+                "check",
+                "--prove",
+                "even.dg",
+                "--json",
+                "--explorer",
+                engine,
+            ])
+            .output()
+            .unwrap();
+        let error = result(output, false);
+        assert!(error.to_lowercase().contains("z3"), "{error}");
+    }
+    assert!(!p.0.join("host-input").exists());
+}
+
+#[test]
+fn mir_proof_is_visible_and_cannot_outlive_the_input() {
+    let p = Project::new("mir");
+    let args = ["check", "--prove", "even.dg", "--explorer=mir"];
+    let ok = p.json(&args, true);
+    assert!(ok.contains(r#""explorer":"mir""#));
+    assert!(p.0.join("host-input").exists());
+    let out = p
+        .cmd()
+        .env(
+            "DANGER_BUILD_HOST",
+            format!("echo '// edit' >> even.dg; {MIR_PASS}"),
+        )
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let error = result(out, false);
+    assert!(error.contains("changed"), "{error}");
+}
+
+#[test]
+fn a_solver_pass_cannot_replace_an_explorer_verdict() {
+    let p = Project::new("incomplete");
+    for json in [true, false] {
+        let mut cmd = p.cmd();
+        cmd.env("DANGER_BUILD_HOST", "cat >/dev/null; echo 'host banner'")
+            .args(["check", "--prove", "even.dg", "--explorer=mir"]);
+        if json {
+            result(cmd.arg("--json").output().unwrap(), false);
+        } else {
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(2));
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("proved inductive"));
+        }
+    }
+}
+
+#[test]
+fn cargo_proves_exactly_the_modules_it_explores() {
+    let p = Project::new("selection");
+    p.write("src/nested/even.dg", EVEN);
+    p.write("src/helper.dg", "pub fn helper() {}");
+    p.write("src/other.dg", "proc broken { invalid syntax }");
+    let selected = p.json(&["c", "--prove", "--module=even", "--explorer=local"], true);
+    assert!(selected.contains(r#""module":"nested::even""#));
+    assert!(!selected.contains("other"));
+    let error = p.json(&["check", "--prove", "--explorer=local"], false);
+    assert!(error.contains("other.dg"), "{error}");
+    p.write("src/other.dg", EVEN);
+    let all = p.json(&["check", "--explorer=local", "--prove"], true);
+    assert!(
+        all.contains(r#""modules":2"#) && all.contains(r#""passed":2"#),
+        "{all}"
+    );
+    assert_eq!(
+        all.matches(r#""analysis":"unbounded","severity":"pass""#)
+            .count(),
+        2
+    );
+    assert!(!all.contains("helper"));
+}

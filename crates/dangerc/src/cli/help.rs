@@ -146,6 +146,8 @@ Model options
   --edition YEAR    Rust edition of a standalone .rs file (default 2021)
   --variant NAME    Enable a declared variant (repeatable)
   --model NAME      Choose a named set of .dg model parameters
+  --prove           Require Z3 induction for each selected .dg invariant
+                    before exploration. Unsupported cases fail the check.
   --spec NAME       Check a .dg specification on its own
   --module PATH     Select one model by path or unique short name
   --rattle-deps     Include local libraries listed in BUILD.bazel
