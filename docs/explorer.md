@@ -115,6 +115,9 @@ compares the full state with `Eq`, reconstructing it if necessary. A
 collision costs another comparison. Models must obey Rust's `Hash` and
 `Eq` contract. The memory index grows until the first spill. Then bucket
 links become immutable and the oldest blocks go to a temporary file.
+Each bucket keeps three bits per hash in a shared 64-bit mask. A
+missing bit rules out a match before any disk read. Set bits alone
+never qualify a state as visited.
 Each file record uses 33 bytes. Only the two most recent blocks stay
 in RAM alongside the bucket heads and a cache of recent states.
 Liveness still requires space for the graph. Wide queues and distant
@@ -123,7 +126,8 @@ back edges may make replay expensive.
 [StateHistory.antt](../proofs/src/StateHistory.antt) checks that a
 prefix split preserves lookup (`split_lookup`), that deterministic
 replay composes (`resume`), and that bucket lookup skips unequal
-states (`collision_skipped`, `hit_is_equal`). These statements assume
+states (`collision_skipped`, `hit_is_equal`). The bit filter preserves every inserted bit
+(`inserted_bit_stays`). These statements assume
 faithful storage and a correct equality test. They do not verify the
 operating system or the model's Rust implementations.
 
