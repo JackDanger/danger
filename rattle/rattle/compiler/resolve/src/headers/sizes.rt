@@ -178,6 +178,9 @@ pub(super) fn unsized_deref<'a>(
         if has_impl(scope.definitions(), types, LangItem::DerefSlice, self_ty) {
             return Ok(Some(lang_bound(scope, types, span, LangItem::DerefSliceMut, self_ty)?));
         }
+        if let Some(mut_bound) = deref_unsized_mut_to(scope, types, span, self_ty)? {
+            return Ok(Some(mut_bound));
+        }
         // Its `Deref` may be yet to come.
         if !scope.definitions().is_last_resort()
             && !has_impl(scope.definitions(), types, LangItem::Deref, self_ty)
@@ -211,6 +214,96 @@ pub(super) fn unsized_deref<'a>(
         }
     }
     Ok(None)
+}
+
+fn deref_unsized_mut_to<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    span: Span,
+    self_ty: Ty,
+) -> Outcome<Option<TraitBound>>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. IfSome it (IsBound (items_of scope.old) types.new.table)) }
+{
+    let items = scope.items();
+    let Some(deref_id) = items.lang(LangItem::DerefUnsized) else {
+        return Ok(None);
+    };
+    let mut matched = None;
+    for &id in scope.definitions().impls(Some(deref_id), types.head(self_ty)).as_slice() {
+        if may_match(
+            items.present(id).own_table(),
+            items.present_impl(id).self_ty(),
+            types,
+            self_ty,
+        ) {
+            matched = Some(id);
+            break;
+        }
+    }
+    let Some(impl_id) = matched else {
+        return Ok(None);
+    };
+    let impl_item = items.present(impl_id);
+    let Some(header) = items.present_impl(impl_id).implements() else {
+        return Ok(None);
+    };
+    let table = impl_item.own_table();
+    let mut ref_ty = None;
+    for &child in table.children_at(header) {
+        if matches!(table.head_at(child), Head::Binding(_))
+            && let Some(&rhs) = table.children_at(child).first()
+        {
+            ref_ty = Some(rhs);
+            break;
+        }
+    }
+    let Some(ref_ty) = ref_ty else {
+        return Ok(None);
+    };
+    let lifetime = scope.add_lifetime("__deref");
+    let mut_ty = match table.head_at(ref_ty) {
+        Head::Named(id) if items.find(id).and_then(|it| it.lang()) == Some(LangItem::RefDyn) => {
+            let Some(&obj) = table.children_at(ref_ty).first() else {
+                return Ok(None);
+            };
+            let Some(mut_dyn) = items.known_lang(LangItem::MutDyn) else {
+                return Err((span, Error::MissingLangItem(LangItem::MutDyn)));
+            };
+            let copied_obj = crate::terms::Arguments::new().apply(types, table, obj);
+            types.make(Head::Named(mut_dyn), &[lifetime], &[copied_obj])
+        }
+        Head::Named(id) if id == ItemId::root("core").child("slice").child("CustomDstRef") => {
+            let children = table.children_at(ref_ty);
+            if children.len() != 2 {
+                return Ok(None);
+            }
+            let mut_id = ItemId::root("core").child("slice").child("CustomDstMut");
+            if items.find_known(mut_id).is_none() {
+                return Ok(None);
+            }
+            let dst = crate::terms::Arguments::new().apply(types, table, children[0]);
+            let elem = crate::terms::Arguments::new().apply(types, table, children[1]);
+            types.make(Head::Named(mut_id), &[lifetime], &[dst, elem])
+        }
+        _ => return Ok(None),
+    };
+    let Some(trait_id) = scope.lang_trait(LangItem::DerefUnsizedMut) else {
+        return Err((span, Error::MissingLangItem(LangItem::DerefUnsizedMut)));
+    };
+    let head = Head::Bound {
+        trait_id,
+        binds: 0,
+        has_self: true,
+    };
+    let ty = types.make(scope.items().counted(types, head, 1), &[lifetime], &[self_ty]);
+    let bound = TraitBound { trait_id, ty };
+    let Some(part) = scope.definitions().part_named(bound.trait_id, "Mut") else {
+        return Err((span, Error::UnknownMember));
+    };
+    Ok(Some(bound.like(with_binding(types, bound.ty, part, mut_ty))))
 }
 
 fn deref_unsized_to<'a>(

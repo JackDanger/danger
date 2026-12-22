@@ -56,6 +56,7 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
         scan_deref_impls(&tokens, 0, tokens.len(), &rewritten_names, &mut edits);
         scan_wrapper_helpers(&tokens, 0, tokens.len(), &rewritten_names, &mut edits);
     }
+    scan_nonnull_dyn_wrappers(&tokens, 0, tokens.len(), &mut edits);
     scan_borrow_queries(&tokens, 0, tokens.len(), &mut edits);
     if edits.is_empty() {
         return Ok(text.to_string());
@@ -891,6 +892,436 @@ fn try_rewrite_transparent_str_dst(
     Some((attr_start, tokens.list[item_end_tok].end, replacement, item_end_tok + 1))
 }
 
+/// Recognizes `#[repr(transparent)]` structs wrapping `NonNull<T>` + `PhantomData<&'a [mut] T>`
+/// where `T: ?Sized` (such as `anyhow::ptr::Ref<'a, T>` and `Mut<'a, T>`) and generates a
+/// companion `#[dyn_form(__DgDyn_<Name>)]` struct + cloned `Copy`/`Clone`/inherent impls so
+/// `Ref<dyn StdError + Send + Sync + 'static>` works without altering sized instantiations.
+fn scan_nonnull_dyn_wrappers(
+    tokens: &Tokens,
+    from: usize,
+    to: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut found: HashSet<String> = HashSet::new();
+    let mut index = from;
+    while index < to {
+        if tokens.is_ident(index, "macro_rules") && tokens.is_punct(index + 1, b'!') {
+            let mut at = index + 2;
+            if tokens.kind(at) == Some(Kind::Ident) {
+                at += 1;
+            }
+            if matches!(tokens.kind(at), Some(Kind::Open(_))) {
+                index = tokens.partner[at] + 1;
+                continue;
+            }
+        }
+        if tokens.is_ident(index, "mod")
+            && tokens.kind(index + 1) == Some(Kind::Ident)
+            && tokens.kind(index + 2) == Some(Kind::Open(b'{'))
+        {
+            let close = tokens.partner[index + 2];
+            scan_nonnull_dyn_wrappers(tokens, index + 3, close, edits);
+            index = close + 1;
+            continue;
+        }
+        if tokens.is_punct(index, b'#') && tokens.kind(index + 1) == Some(Kind::Open(b'[')) {
+            if let Some((name, insert_attr, insert_def, attr_text, def_text, next)) =
+                try_parse_nonnull_wrapper(tokens, index, to)
+            {
+                found.insert(name);
+                edits.push((insert_attr, insert_attr, attr_text));
+                edits.push((insert_def, insert_def, def_text));
+                index = next;
+                continue;
+            }
+            index = tokens.partner[index + 1] + 1;
+            continue;
+        }
+        if matches!(tokens.kind(index), Some(Kind::Open(_))) {
+            index = tokens.partner[index] + 1;
+            continue;
+        }
+        index += 1;
+    }
+    if found.is_empty() {
+        return;
+    }
+    // Clone `impl<'a, T: ?Sized>` blocks for the discovered wrappers onto their `__DgDyn_*` forms.
+    let mut idx = from;
+    while idx < to {
+        if matches!(tokens.kind(idx), Some(Kind::Open(_))) {
+            idx = tokens.partner[idx] + 1;
+            continue;
+        }
+        if tokens.is_ident(idx, "impl") {
+            if let Some((insert_at, cloned, next)) =
+                try_clone_nonnull_dyn_impl(tokens, idx, to, &found)
+            {
+                edits.push((insert_at, insert_at, cloned));
+                idx = next;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn try_parse_nonnull_wrapper(
+    tokens: &Tokens,
+    first_attr: usize,
+    limit: usize,
+) -> Option<(String, usize, usize, String, String, usize)> {
+    let mut at = first_attr;
+    let mut is_transparent = false;
+    while at < limit {
+        if tokens.kind(at) == Some(Kind::OuterDoc) {
+            at += 1;
+        } else if tokens.is_punct(at, b'#') && tokens.kind(at + 1) == Some(Kind::Open(b'[')) {
+            let close = tokens.partner[at + 1];
+            if tokens.is_ident(at + 2, "repr")
+                && tokens.kind(at + 3) == Some(Kind::Open(b'('))
+                && tokens.is_ident(at + 4, "transparent")
+                && tokens.partner[at + 3] == at + 5
+            {
+                is_transparent = true;
+            }
+            at = close + 1;
+        } else {
+            break;
+        }
+    }
+    if !is_transparent {
+        return None;
+    }
+    let (visibility, kw) = parse_visibility(tokens, at);
+    if !tokens.is_ident(kw, "struct") || tokens.kind(kw + 1) != Some(Kind::Ident) {
+        return None;
+    }
+    let name = tokens.spelling(kw + 1).to_string();
+    let gen_open = kw + 2;
+    if gen_open >= limit || !tokens.is_punct(gen_open, b'<') {
+        return None;
+    }
+    let gen_close = find_angle_close(tokens, gen_open, limit)?;
+    let mut parsed = parse_generics(tokens, gen_open + 1, gen_close)?;
+    if parsed.lifetimes.len() != 1 {
+        return None;
+    }
+    let lt = &parsed.lifetime_names[0];
+    let mut scan = gen_close + 1;
+    let mut other_where = Vec::new();
+    if tokens.is_ident(scan, "where") {
+        let brace = find_brace_open(tokens, scan + 1, limit)?;
+        parse_where_clause(
+            tokens,
+            scan + 1,
+            brace,
+            &parsed.type_param,
+            &mut parsed.type_lt_bounds,
+            &mut parsed.has_maybe_sized,
+            &mut other_where,
+        )?;
+        scan = brace;
+    }
+    if !parsed.has_maybe_sized || tokens.kind(scan) != Some(Kind::Open(b'{')) {
+        return None;
+    }
+    let body_close = tokens.partner[scan];
+    let fields = split_top_level(tokens, scan + 1, body_close, b',');
+    let mut ptr_field: Option<(String, String)> = None;
+    let mut phantom_field: Option<(String, String)> = None;
+    for (fs, fe) in fields {
+        let fa = skip_attrs(tokens, fs, fe);
+        if fa >= fe {
+            continue;
+        }
+        let (fvis, fname_tok) = parse_visibility(tokens, fa);
+        if tokens.kind(fname_tok) != Some(Kind::Ident) || !tokens.is_punct(fname_tok + 1, b':') {
+            return None;
+        }
+        let fname = tokens.spelling(fname_tok).to_string();
+        let ty_s = fname_tok + 2;
+        let (segs, after_ty) = tokens.path(ty_s)?;
+        match segs.last().copied() {
+            Some("NonNull")
+                if tokens.is_punct(after_ty, b'<')
+                    && after_ty + 3 == fe
+                    && tokens.kind(after_ty + 1) == Some(Kind::Ident)
+                    && tokens.spelling(after_ty + 1) == parsed.type_param
+                    && tokens.is_punct(after_ty + 2, b'>') =>
+            {
+                if ptr_field.is_some() {
+                    return None;
+                }
+                ptr_field = Some((fvis, fname));
+            }
+            Some("PhantomData") if tokens.is_punct(after_ty, b'<') => {
+                let close = find_angle_close(tokens, after_ty, fe)?;
+                if close + 1 != fe {
+                    return None;
+                }
+                if phantom_field.is_some() {
+                    return None;
+                }
+                phantom_field = Some((fvis, fname));
+            }
+            _ => return None,
+        }
+    }
+    let (ptr_vis, ptr_name) = ptr_field?;
+    let (ph_vis, ph_name) = phantom_field?;
+    let dyn_name = format!("__DgDyn_{name}");
+    let attr_text = format!("#[dyn_form({dyn_name})]\n");
+    let def_text = format!(
+        "\n#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
+         {visibility}struct {dyn_name}<{lt}, __DgD> {{\n\
+             {ptr_vis}{ptr_name}: core::ptr::NonNullDyn<__DgD>,\n\
+             {ph_vis}{ph_name}: core::marker::PhantomData<&{lt} ()>,\n\
+         }}"
+    );
+    Some((
+        name,
+        tokens.list[first_attr].start,
+        tokens.list[body_close].end,
+        attr_text,
+        def_text,
+        body_close + 1,
+    ))
+}
+
+fn try_clone_nonnull_dyn_impl(
+    tokens: &Tokens,
+    impl_kw: usize,
+    limit: usize,
+    wrappers: &HashSet<String>,
+) -> Option<(usize, String, usize)> {
+    let gen_open = impl_kw + 1;
+    if !tokens.is_punct(gen_open, b'<') {
+        return None;
+    }
+    let gen_close = find_angle_close(tokens, gen_open, limit)?;
+    let mut parsed = parse_generics(tokens, gen_open + 1, gen_close)?;
+    if parsed.lifetimes.len() != 1 {
+        return None;
+    }
+    let lt = &parsed.lifetime_names[0];
+    let t_name = &parsed.type_param;
+
+    // Locate `for Wrapper<...>` (trait impl) or `Wrapper<...>` (inherent impl).
+    let after_gen = gen_close + 1;
+    let body_open = find_brace_open(tokens, after_gen, limit)?;
+    let body_close = tokens.partner[body_open];
+    let where_kw = find_where_before_brace(tokens, after_gen, body_open);
+    let header_end = where_kw.unwrap_or(body_open);
+    let mut other_where = Vec::new();
+    if let Some(wk) = where_kw {
+        parse_where_clause(
+            tokens,
+            wk + 1,
+            body_open,
+            t_name,
+            &mut parsed.type_lt_bounds,
+            &mut parsed.has_maybe_sized,
+            &mut other_where,
+        )?;
+    }
+    if !parsed.has_maybe_sized {
+        return None;
+    }
+
+    // Check which wrapper this impl is for.
+    let self_start = {
+        let mut found_for = None;
+        for idx in after_gen..header_end {
+            if tokens.is_ident(idx, "for") {
+                found_for = Some(idx + 1);
+                break;
+            }
+        }
+        found_for.unwrap_or(after_gen)
+    };
+    if tokens.kind(self_start) != Some(Kind::Ident)
+        || !wrappers.contains(tokens.spelling(self_start))
+        || !tokens.is_punct(self_start + 1, b'<')
+    {
+        return None;
+    }
+
+    // Build cloned impl for `__DgDyn_*`, rewriting wrapper names, `NonNull<T>`, `*const T`, `*mut T`,
+    // `&'lt T`, `&'lt mut T`, and `T` -> `__DgD`.
+    let impl_start = tokens.list[impl_kw].start;
+    let impl_end = tokens.list[body_close].end;
+    let mut sub_edits: Vec<(usize, usize, String)> = Vec::new();
+
+    // Replace `<'a, T>` -> `<'a, __DgD>`.
+    sub_edits.push((
+        tokens.list[gen_open].start,
+        tokens.list[gen_close].end,
+        format!("<{lt}, __DgD>"),
+    ));
+    // Drop `where T: ?Sized` clause.
+    if let Some(wk) = where_kw {
+        sub_edits.push((tokens.list[wk].start, tokens.list[body_open].start, String::new()));
+    }
+
+    let mut idx = after_gen;
+    while idx < body_close {
+        if let Some(wk) = where_kw {
+            if idx >= wk && idx < body_open {
+                idx += 1;
+                continue;
+            }
+        }
+        // WrapperName<..., T> or WrapperName { ... }
+        if tokens.kind(idx) == Some(Kind::Ident) && wrappers.contains(tokens.spelling(idx)) {
+            let wname = tokens.spelling(idx);
+            if tokens.is_punct(idx + 1, b'<') {
+                if let Some(wc) = find_angle_close(tokens, idx + 1, body_close) {
+                    let args = split_top_level(tokens, idx + 2, wc, b',');
+                    if let Some(&(ls, le)) = args.last() {
+                        if le == ls + 1 && tokens.kind(ls) == Some(Kind::Ident) && tokens.spelling(ls) == t_name {
+                            let prefix = if args.len() > 1 {
+                                format!("{}, ", tokens.slice(idx + 2, args[args.len() - 2].1 - 1))
+                            } else {
+                                String::new()
+                            };
+                            sub_edits.push((
+                                tokens.list[idx].start,
+                                tokens.list[wc].end,
+                                format!("__DgDyn_{wname}<{prefix}__DgD>"),
+                            ));
+                            idx = wc + 1;
+                            continue;
+                        }
+                    }
+                }
+            } else if tokens.kind(idx + 1) == Some(Kind::Open(b'{')) {
+                // Struct literal `Ref { ptr: ..., lifetime: PhantomData }` — only rewrite if the
+                // enclosing fn returns `Self` or `__DgDyn_*` (not `cast::<U>()` which returns sized `Ref<U::Target>`).
+                let mut is_cast_fn = false;
+                let mut back = idx;
+                while back > body_open {
+                    if tokens.is_ident(back, "fn") {
+                        is_cast_fn = tokens.is_ident(back + 1, "cast");
+                        break;
+                    }
+                    back -= 1;
+                }
+                if !is_cast_fn {
+                    sub_edits.push((
+                        tokens.list[idx].start,
+                        tokens.list[idx].end,
+                        format!("__DgDyn_{wname}"),
+                    ));
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
+        // `NonNull<T>` -> `core::ptr::NonNullDyn<__DgD>`
+        if tokens.is_ident(idx, "NonNull")
+            && tokens.is_punct(idx + 1, b'<')
+            && tokens.kind(idx + 2) == Some(Kind::Ident)
+            && tokens.spelling(idx + 2) == t_name
+            && tokens.is_punct(idx + 3, b'>')
+        {
+            sub_edits.push((
+                tokens.list[idx].start,
+                tokens.list[idx + 3].end,
+                "core::ptr::NonNullDyn<__DgD>".to_string(),
+            ));
+            idx += 4;
+            continue;
+        }
+        // `*const T` -> `core::ptr::ConstDynPtr<__DgD>`, `*mut T` -> `core::ptr::MutDynPtr<__DgD>`
+        if tokens.is_punct(idx, b'*')
+            && tokens.is_ident(idx + 1, "const")
+            && tokens.kind(idx + 2) == Some(Kind::Ident)
+            && tokens.spelling(idx + 2) == t_name
+        {
+            sub_edits.push((
+                tokens.list[idx].start,
+                tokens.list[idx + 2].end,
+                "core::ptr::ConstDynPtr<__DgD>".to_string(),
+            ));
+            idx += 3;
+            continue;
+        }
+        if tokens.is_punct(idx, b'*')
+            && tokens.is_ident(idx + 1, "mut")
+            && tokens.kind(idx + 2) == Some(Kind::Ident)
+            && tokens.spelling(idx + 2) == t_name
+        {
+            sub_edits.push((
+                tokens.list[idx].start,
+                tokens.list[idx + 2].end,
+                "core::ptr::MutDynPtr<__DgD>".to_string(),
+            ));
+            idx += 3;
+            continue;
+        }
+        // `&'a mut T` -> `core::object::MutDyn<'a, __DgD>`
+        if tokens.is_punct(idx, b'&')
+            && tokens.kind(idx + 1) == Some(Kind::Lifetime)
+            && tokens.is_ident(idx + 2, "mut")
+            && tokens.kind(idx + 3) == Some(Kind::Ident)
+            && tokens.spelling(idx + 3) == t_name
+        {
+            let rlt = tokens.spelling(idx + 1);
+            sub_edits.push((
+                tokens.list[idx].start,
+                tokens.list[idx + 3].end,
+                format!("core::object::MutDyn<{rlt}, __DgD>"),
+            ));
+            idx += 4;
+            continue;
+        }
+        // `&'a T` -> `core::object::RefDyn<'a, __DgD>`
+        if tokens.is_punct(idx, b'&')
+            && tokens.kind(idx + 1) == Some(Kind::Lifetime)
+            && tokens.kind(idx + 2) == Some(Kind::Ident)
+            && tokens.spelling(idx + 2) == t_name
+        {
+            let rlt = tokens.spelling(idx + 1);
+            sub_edits.push((
+                tokens.list[idx].start,
+                tokens.list[idx + 2].end,
+                format!("core::object::RefDyn<{rlt}, __DgD>"),
+            ));
+            idx += 3;
+            continue;
+        }
+        // `NonNull::from(ptr)` inside `new` -> `core::ptr::NonNullDyn::from(ptr)`
+        if tokens.is_ident(idx, "NonNull")
+            && tokens.is_path_separator(idx + 1)
+            && tokens.is_ident(idx + 3, "from")
+        {
+            sub_edits.push((
+                tokens.list[idx].start,
+                tokens.list[idx].end,
+                "core::ptr::NonNullDyn".to_string(),
+            ));
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+    }
+
+    sub_edits.sort_by_key(|(s, _, _)| *s);
+    let mut cloned = String::from("\n");
+    let mut cur = impl_start;
+    for (s, e, rep) in sub_edits {
+        if s < cur {
+            continue;
+        }
+        cloned.push_str(&tokens.text[cur..s]);
+        cloned.push_str(&rep);
+        cur = e;
+    }
+    cloned.push_str(&tokens.text[cur..impl_end]);
+    Some((impl_end, cloned, body_close + 1))
+}
+
 /// Rewrites map-lookup forwarding methods and `Index`/`IndexMut` impls of the form
 /// `fn get<Q>(&self, key: &Q) -> ... where Key: Borrow<Q>, Q: ?Sized + Ord ... { self.map.get(key) }`
 /// to use Rattle's `std::lang::rust::collections::LooseComparable<Key>` query trait so callers can
@@ -1650,5 +2081,40 @@ impl<'a> SliceRead<'a> {
         assert!(out.contains("fn parse_str_bytes__slice<'s, __DgE, F>"), "{out}");
         assert!(out.contains("self.parse_str_bytes__str(scratch, as_str)"), "{out}");
         assert!(out.contains("self.parse_str_bytes__slice(scratch, |_, b| Ok(b))"), "{out}");
+    }
+
+    #[test]
+    fn rewrites_nonnull_dyn_wrappers_like_anyhow_ref_and_mut() {
+        let input = r#"
+#[repr(transparent)]
+pub struct Ref<'a, T>
+where
+    T: ?Sized,
+{
+    pub ptr: NonNull<T>,
+    lifetime: PhantomData<&'a T>,
+}
+
+impl<'a, T> Copy for Ref<'a, T> where T: ?Sized {}
+
+impl<'a, T> Ref<'a, T>
+where
+    T: ?Sized,
+{
+    pub fn from_raw(ptr: NonNull<T>) -> Self {
+        Ref { ptr, lifetime: PhantomData }
+    }
+    pub unsafe fn deref(self) -> &'a T {
+        unsafe { &*self.ptr.as_ptr() }
+    }
+}
+"#;
+        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        assert!(out.contains("#[dyn_form(__DgDyn_Ref)]"), "{out}");
+        assert!(out.contains("pub struct __DgDyn_Ref<'a, __DgD>"), "{out}");
+        assert!(out.contains("pub ptr: core::ptr::NonNullDyn<__DgD>"), "{out}");
+        assert!(out.contains("impl<'a, __DgD> Copy for __DgDyn_Ref<'a, __DgD>"), "{out}");
+        assert!(out.contains("pub fn from_raw(ptr: core::ptr::NonNullDyn<__DgD>) -> Self"), "{out}");
+        assert!(out.contains("pub unsafe fn deref(self) -> core::object::RefDyn<'a, __DgD>"), "{out}");
     }
 }
