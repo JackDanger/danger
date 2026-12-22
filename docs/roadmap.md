@@ -172,12 +172,13 @@ binary itself.
 
 Rewrite the explorer in Danger and add what the prototype lacks:
 
-- **Parallel BFS.** Use a lock-free fingerprint set, with the frontier sharded across threads.
+- **Parallel BFS.** Shard the frontier and compare complete state keys across workers.
 - **State-space reductions:**
   - symmetry reduction over `proc` index sets;
   - partial-order reduction, using the mover classes DIR already computes.
-- **Disk-backed state storage.** Spill the frontier and the fingerprint set to disk, so Paxos-sized
-  models stop being limited by RAM.
+- **Disk-backed state storage.** The [local checker](explorer.md#local-state-storage)
+  already pages discovery records to disk. Extend paging to the liveness graph
+  and MIR component table.
 
 The checker's parallel exploration is itself concurrent code with shared state. Model its core in
 Danger and check it with the previous checker before trusting it.
