@@ -60,6 +60,10 @@ struct Invocation {
     lib: bool,
     selection: cargo::Selection,
     passthrough: Vec<String>,
+    arch: Option<formal::MemoryModel>,
+    optimize: bool,
+    prove: bool,
+    strict: bool,
 }
 
 fn version() -> String {
@@ -113,6 +117,10 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         lib: false,
         selection: cargo::Selection::default(),
         passthrough: Vec::new(),
+        arch: None,
+        optimize: false,
+        prove: false,
+        strict: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -154,6 +162,16 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
                 invocation.selection.locked = true;
                 invocation.selection.offline = true;
             }
+            "--arch" | "--memory-model" => {
+                let value = args.next().ok_or("--arch takes x86_64, aarch64, or rc11")?;
+                invocation.arch = Some(
+                    formal::MemoryModel::parse(&value)
+                        .ok_or_else(|| format!("unknown memory model `{value}` (expected x86_64, aarch64, or rc11)"))?,
+                );
+            }
+            "--optimize" | "--synthesize-orderings" => invocation.optimize = true,
+            "--prove" => invocation.prove = true,
+            "--strict" => invocation.strict = true,
             "--" => invocation.passthrough.extend(args.by_ref()),
             other => {
                 return Err(format!("unknown option `{other}`. See `danger {} --help`.",invocation.command))
@@ -683,9 +701,6 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
 
 fn drive() -> Result<ExitCode, String> {
     let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if raw.first().and_then(|s| s.to_str()).is_some_and(|c| matches!(c, "verify" | "formal")) {
-        return drive_verify(&raw[1..]);
-    }
     cargo::protect_program_args(&mut raw)?;
     if let Some(result) = cli::projects::route(&mut raw)? {
         return Ok(result);
@@ -715,7 +730,9 @@ fn drive() -> Result<ExitCode, String> {
         }
     }
     if let Some(manifest) = cargo::manifest_of(&invocation.file) {
-        return drive_cargo(&invocation, manifest);
+        let formal_failed = run_formal_on_check(&invocation, &manifest)?;
+        let code = drive_cargo(&invocation, manifest)?;
+        return Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code });
     }
     if let Some(direct) = direct_source_of(&invocation.file) {
         return drive_direct_source(&invocation, direct);
@@ -723,59 +740,19 @@ fn drive() -> Result<ExitCode, String> {
     drive_model(&invocation, &invocation.file)
 }
 
-fn drive_verify(raw: &[std::ffi::OsString]) -> Result<ExitCode, String> {
-    let mut path: Option<PathBuf> = None;
-    let mut model = formal::MemoryModel::Rc11;
-    let mut synthesize = false;
-    let mut json = false;
-    let mut strict = false;
-    let mut iter = raw.iter();
-    while let Some(arg) = iter.next() {
-        let s = arg.to_str().ok_or("arguments to `danger verify` must be UTF-8")?;
-        match s {
-            "--arch" | "--memory-model" => {
-                let value = iter
-                    .next()
-                    .and_then(|v| v.to_str())
-                    .ok_or("--arch takes x86_64, aarch64, or rc11")?;
-                model = formal::MemoryModel::parse(value)
-                    .ok_or_else(|| format!("unknown memory model `{value}` (expected x86_64, aarch64, or rc11)"))?;
-            }
-            "--synthesize-orderings" | "--synthesize" => synthesize = true,
-            "--json" => json = true,
-            "--strict" => strict = true,
-            "-h" | "--help" => {
-                println!(
-                    "Run unified formal verification on .dg models.\n\n\
-                     Usage: danger verify [PATH] [OPTIONS]\n\n\
-                     Options\n\
-                       --arch MODEL              x86_64, aarch64, or rc11 (default: rc11)\n\
-                       --synthesize-orderings    Compute weakest sound memory ordering per atomic op\n\
-                       --json                    Emit structured JSON output\n\
-                       --strict                  Exit non-zero on warnings as well as errors"
-                );
-                return Ok(ExitCode::SUCCESS);
-            }
-            flag if flag.starts_with('-') => {
-                return Err(format!("unknown flag `{flag}` for `danger verify`"));
-            }
-            other => {
-                if path.is_some() {
-                    return Err("`danger verify` takes at most one PATH".into());
-                }
-                path = Some(PathBuf::from(other));
-            }
-        }
+fn run_formal_on_check(invocation: &Invocation, path: &Path) -> Result<bool, String> {
+    if invocation.command != "check" {
+        return Ok(false);
     }
-    let target = path.unwrap_or_else(|| PathBuf::from("."));
-    let report = formal::analyze_path(&target, model, synthesize)?;
-    if json {
-        println!("{}", report.to_json());
-    } else {
+    let model = invocation.arch.unwrap_or(formal::MemoryModel::Rc11);
+    let synthesize = invocation.optimize || invocation.verbose;
+    let Ok(report) = formal::analyze_path(path, model, synthesize) else {
+        return Ok(false);
+    };
+    if !invocation.json {
         print!("{}", report.to_text(synthesize));
     }
-    let failed = report.error_count() > 0 || (strict && report.warning_count() > 0);
-    Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
+    Ok(report.error_count() > 0 || (invocation.strict && report.warning_count() > 0))
 }
 
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
@@ -826,6 +803,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) 
         return source.drive_native(invocation);
     }
     cli::report::local_intro(invocation, &source);
+    let formal_failed = run_formal_on_check(invocation, file)?;
     let mut run = Command::new(source.build_checker(&invocation.variants)?);
     run.args(&invocation.passthrough);
     if invocation.fine {
@@ -838,10 +816,12 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) 
     }
     if invocation.json {
         let output = run.output().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
-        return Ok(cli::report::check(invocation, "local", output.into()));
+        let code = cli::report::check(invocation, "local", output.into());
+        return Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code });
     }
     let status = run.status().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
-    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+    let code = ExitCode::from(status.code().unwrap_or(1) as u8);
+    Ok(if formal_failed && code == ExitCode::SUCCESS { ExitCode::from(1) } else { code })
 }
 
 fn verdict_of(output: &str) -> Option<Verdict> {

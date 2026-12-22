@@ -82,7 +82,7 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-fn find_package_root(dg_path: &Path) -> PathBuf {
+pub(crate) fn find_package_root(dg_path: &Path) -> PathBuf {
     let start = dg_path.parent().unwrap_or_else(|| Path::new("."));
     for dir in start.ancestors() {
         if dir.join("Cargo.toml").is_file() {

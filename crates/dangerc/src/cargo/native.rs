@@ -159,7 +159,8 @@ fn danger_options(
         match flag {
             "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
             | "--target-cpu" | "--output" | "--features" | "--variant" | "--model" | "--module"
-            | "--spec" | "--explorer" | "--max-states" | "--edition" => {
+            | "--spec" | "--explorer" | "--max-states" | "--edition" | "--arch"
+            | "--memory-model" => {
                 let value = inline
                     .map(OsString::from)
                     .or_else(|| iter.next())
@@ -207,6 +208,10 @@ fn danger_options(
             | "--verbose"
             | "--json"
             | "--fine"
+            | "--optimize"
+            | "--synthesize-orderings"
+            | "--prove"
+            | "--strict"
                 if inline.is_none() =>
             {
                 options.push(flag.into())

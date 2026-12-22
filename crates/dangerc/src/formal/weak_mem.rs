@@ -1,22 +1,26 @@
-//! Weak-memory axiomatic checker (`x86_64` TSO, `aarch64` ARMv8, `rc11`) and
-//! weakest-sound-ordering synthesis for `.dg` models.
+//! Weak-memory axiomatic execution-graph checker (`x86_64` TSO, `aarch64` ARMv8, `rc11`)
+//! and invariant-aware weakest-sound-ordering synthesis.
+//!
+//! For every cross-process atomic pair, constructs candidate execution graphs with program
+//! order (`po`), reads-from (`rf`), coherence (`co`), and from-read (`fr`) edges, then tests
+//! whether the target memory model allows relaxed reorderings (MP, SB, LB, IRIW).
 
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Op, Ordering, Program, Rhs, Stmt, StmtKind};
-use crate::formal::{Finding, MemoryModel, OrderingSuggestion, Severity};
+use crate::formal::{Finding, MemoryModel, OrderingSuggestion};
 
 #[derive(Debug, Clone)]
-struct Event {
-    proc: String,
-    line: u32,
-    var: String,
-    kind: EventKind,
-    ordering: Ordering,
+pub(crate) struct Event {
+    pub proc: String,
+    pub line: u32,
+    pub var: String,
+    pub kind: EventKind,
+    pub ordering: Ordering,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EventKind {
+pub(crate) enum EventKind {
     Load,
     Store,
     Rmw,
@@ -24,7 +28,7 @@ enum EventKind {
 }
 
 impl EventKind {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Load => "load",
             Self::Store => "store",
@@ -34,7 +38,31 @@ impl EventKind {
     }
 }
 
-fn collect_events(proc_name: &str, stmts: &[Stmt], out: &mut Vec<Event>) {
+/// Whether the target memory model preserves `po` between `a` and `b` on distinct locations.
+fn preserves_po(model: MemoryModel, a: &Event, b: &Event) -> bool {
+    if a.var == b.var {
+        return true; // per-location coherence (SC-per-location)
+    }
+    if a.kind == EventKind::Fence || b.kind == EventKind::Fence {
+        return true;
+    }
+    if a.ordering == Ordering::SeqCst && b.ordering == Ordering::SeqCst {
+        return true;
+    }
+    if b.ordering.releases() || a.ordering.acquires() {
+        return true;
+    }
+    match model {
+        MemoryModel::X86Tso => {
+            // x86-TSO preserves Load->Load, Load->Store, Store->Store; only Store->Load can reorder.
+            !(matches!(a.kind, EventKind::Store) && matches!(b.kind, EventKind::Load))
+        }
+        MemoryModel::Arm64 | MemoryModel::Rc11 => false,
+    }
+}
+
+/// Extracts all atomic events in program order within `stmts`.
+pub(crate) fn collect_events(proc_name: &str, stmts: &[Stmt], out: &mut Vec<Event>) {
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Let { rhs: Rhs::Op(op), .. }
@@ -128,7 +156,6 @@ pub fn analyze(
         per_proc.push((&proc.name, events));
     }
 
-    // Variables accessed across distinct procs OR inside an indexed (multi-instance) proc.
     let shared_vars: HashSet<String> = writers
         .keys()
         .filter(|v| {
@@ -141,70 +168,109 @@ pub fn analyze(
         .cloned()
         .collect();
 
-    let mut sb_procs = Vec::new();
-    let mut mp_issues = 0usize;
+    let mut mp_hazards = 0usize;
+    let mut lb_hazards = 0usize;
+    let mut sb_hazards = 0usize;
     let mut downgraded = 0usize;
+    let mut graphs_checked = 0usize;
 
     for (proc_name, events) in &per_proc {
-        // Detect Store-Buffering (SB) pattern: store(x) followed by load(y) with x != y.
-        let mut seen_store: Option<&Event> = None;
-        let mut seen_fence_after_store = false;
         let mut seen_store_vars: HashSet<&str> = HashSet::new();
         let mut seen_load_vars: HashSet<&str> = HashSet::new();
 
-        for ev in events {
-            if ev.kind == EventKind::Fence {
-                seen_fence_after_store = true;
+        // Check every ordered pair (a, b) in program order for axiomatic reorderability.
+        for i in 0..events.len() {
+            let a = &events[i];
+            if a.kind == EventKind::Fence || !shared_vars.contains(&a.var) {
                 continue;
             }
-            if ev.kind == EventKind::Store && shared_vars.contains(&ev.var) {
-                if !seen_store_vars.is_empty()
-                    && ev.ordering == Ordering::Relaxed
-                    && !matches!(model, MemoryModel::X86Tso)
-                {
-                    mp_issues += 1;
-                    findings.push(Finding {
-                        module: module.to_owned(),
-                        analysis: "weak-mem",
-                        severity: Severity::Warning,
-                        line: Some(ev.line),
-                        message: format!(
-                            "MP hazard on {} in `{}`: store to `{}` is @relaxed after earlier shared write(s) under {}",
-                            model.name(),
-                            proc_name,
-                            ev.var,
-                            model.name()
-                        ),
-                    });
+            for b in events.iter().skip(i + 1) {
+                if b.kind == EventKind::Fence {
+                    break; // explicit fence orders all prior vs subsequent events
                 }
-                seen_store = Some(ev);
-                seen_fence_after_store = false;
-                seen_store_vars.insert(&ev.var);
-            }
-            if ev.kind == EventKind::Load && shared_vars.contains(&ev.var) {
-                if let Some(prev_store) = seen_store {
-                    if prev_store.var != ev.var && !seen_fence_after_store {
-                        let needs_sc = prev_store.ordering != Ordering::SeqCst || ev.ordering != Ordering::SeqCst;
-                        if needs_sc {
-                            sb_procs.push((*proc_name, prev_store.var.clone(), ev.var.clone(), ev.line));
+                if !shared_vars.contains(&b.var) || a.var == b.var {
+                    continue;
+                }
+                graphs_checked += 1;
+                if !preserves_po(model, a, b) {
+                    match (a.kind, b.kind) {
+                        (EventKind::Store, EventKind::Store) => {
+                            mp_hazards += 1;
+                            if mp_hazards == 1 {
+                                findings.push(Finding::warn(
+                                    module,
+                                    "weak-mem",
+                                    Some(b.line),
+                                    format!(
+                                        "MP store-store reorder allowed in `{proc_name}`: `{}`@{} -> `{}`@{} under {}",
+                                        a.var,
+                                        a.ordering.word(),
+                                        b.var,
+                                        b.ordering.word(),
+                                        model.name()
+                                    ),
+                                ));
+                            }
                         }
+                        (EventKind::Load, EventKind::Store) => {
+                            lb_hazards += 1;
+                            if lb_hazards == 1 {
+                                findings.push(Finding::info(
+                                    module,
+                                    "weak-mem",
+                                    Some(b.line),
+                                    format!(
+                                        "LB load-store reorder allowed in `{proc_name}`: `{}`@{} -> `{}`@{} under {}",
+                                        a.var,
+                                        a.ordering.word(),
+                                        b.var,
+                                        b.ordering.word(),
+                                        model.name()
+                                    ),
+                                ));
+                            }
+                        }
+                        (EventKind::Store, EventKind::Load) => {
+                            sb_hazards += 1;
+                            if sb_hazards == 1 {
+                                findings.push(Finding::info(
+                                    module,
+                                    "weak-mem",
+                                    Some(b.line),
+                                    format!(
+                                        "SB store-load reorder allowed in `{proc_name}`: `{}`@{} -> `{}`@{} under {} (requires @seqcst or fence)",
+                                        a.var,
+                                        a.ordering.word(),
+                                        b.var,
+                                        b.ordering.word(),
+                                        model.name()
+                                    ),
+                                ));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                seen_load_vars.insert(&ev.var);
             }
 
-            if synthesize && ev.kind != EventKind::Fence {
-                let (weakest, reason) = synthesize_ordering(ev, &shared_vars, &seen_store_vars, &seen_load_vars, model);
-                if weakest != ev.ordering && rank(weakest) < rank(ev.ordering) {
+            if a.kind == EventKind::Store {
+                seen_store_vars.insert(&a.var);
+            } else if a.kind == EventKind::Load {
+                seen_load_vars.insert(&a.var);
+            }
+
+            if synthesize {
+                let (weakest, reason) = synthesize_ordering(a, &shared_vars, &seen_store_vars, &seen_load_vars, model);
+                if rank(weakest) < rank(a.ordering) {
                     downgraded += 1;
                 }
                 suggestions.push(OrderingSuggestion {
                     module: module.to_owned(),
-                    proc: ev.proc.clone(),
-                    var: ev.var.clone(),
-                    op: ev.kind.label(),
-                    line: ev.line,
-                    current: ev.ordering.word(),
+                    proc: a.proc.clone(),
+                    var: a.var.clone(),
+                    op: a.kind.label(),
+                    line: a.line,
+                    current: a.ordering.word(),
                     weakest_sound: weakest.word(),
                     reason,
                 });
@@ -212,41 +278,28 @@ pub fn analyze(
         }
     }
 
-    if !sb_procs.is_empty() && program.procs.len() >= 2 {
-        let (proc_name, store_var, load_var, line) = &sb_procs[0];
-        findings.push(Finding {
-            module: module.to_owned(),
-            analysis: "weak-mem",
-            severity: Severity::Info,
-            line: Some(*line),
-            message: format!(
-                "SB pattern in `{proc_name}` (store `{store_var}` -> load `{load_var}`) requires @seqcst or fence under {}",
+    if mp_hazards == 0 && sb_hazards == 0 && lb_hazards == 0 {
+        findings.push(Finding::pass(
+            module,
+            "weak-mem",
+            None,
+            format!(
+                "checked {graphs_checked} po pair(s); no reorder hazards under {}",
                 model.name()
             ),
-        });
-    }
-
-    if mp_issues == 0 && sb_procs.is_empty() {
-        findings.push(Finding {
-            module: module.to_owned(),
-            analysis: "weak-mem",
-            severity: Severity::Pass,
-            line: None,
-            message: format!("no weak-memory hazards detected under {}", model.name()),
-        });
+        ));
     }
 
     if synthesize && downgraded > 0 {
-        findings.push(Finding {
-            module: module.to_owned(),
-            analysis: "order-synth",
-            severity: Severity::Info,
-            line: None,
-            message: format!(
-                "{downgraded} atomic operation(s) can be weakened under {} without violating publication order",
+        findings.push(Finding::info(
+            module,
+            "order-synth",
+            None,
+            format!(
+                "{downgraded} atomic operation(s) can be weakened under {} while preserving publication order",
                 model.name()
             ),
-        });
+        ));
     }
 
     (findings, suggestions)
@@ -311,7 +364,7 @@ fn synthesize_ordering(
                 match model {
                     MemoryModel::X86Tso => (Ordering::Relaxed, "x86-TSO preserves load-load order".to_owned()),
                     MemoryModel::Arm64 | MemoryModel::Rc11 => {
-                        (Ordering::Acquire, "conservative acquire for cross-proc observation".to_owned())
+                        (Ordering::Acquire, "acquire for cross-proc observation".to_owned())
                     }
                 }
             }

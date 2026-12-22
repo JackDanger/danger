@@ -66,7 +66,7 @@ fn checks_durability_and_recovery_coverage() {
     let prog = parse_dg(src);
     let report = analyze_program("hdr", Path::new("hdr.dg"), &prog, MemoryModel::Rc11, false);
     assert!(report.findings.iter().any(|f| f.analysis == "durability" && f.message.contains("flip-before-flush")));
-    assert!(report.findings.iter().any(|f| f.analysis == "durability" && f.message.contains("1/2 durable state variable")));
+    assert!(report.findings.iter().any(|f| f.analysis == "durability" && f.message.contains("1/2 durable var(s)")));
 }
 
 #[test]
@@ -149,4 +149,49 @@ fn x86_tso_allows_relaxed_store_store_where_arm64_needs_release() {
     let arm = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::Arm64, true);
     assert!(tso.orderings.iter().any(|s| s.var == "ready" && s.weakest_sound == "relaxed"));
     assert!(arm.orderings.iter().any(|s| s.var == "ready" && s.weakest_sound == "release"));
+}
+
+#[test]
+fn checks_csl_dpor_and_secret_branching() {
+    let src = r#"
+        shared secret_key: u64 = 0;
+        shared m: Mutex<u64> = 0;
+        proc worker[i in 0..2] {
+            let k: u64 = load secret_key;
+            if secret_key > 0 {
+                lock g = m {
+                    *g += 1;
+                }
+            }
+        }
+    "#;
+    let prog = parse_dg(src);
+    let report = analyze_program("sec", Path::new("sec.dg"), &prog, MemoryModel::Arm64, false);
+    assert!(report.findings.iter().any(|f| f.analysis == "csl" && f.severity == Severity::Pass));
+    assert!(report.findings.iter().any(|f| f.analysis == "dpor-mover" && f.severity == Severity::Pass));
+    assert!(report.findings.iter().any(|f| f.analysis == "const-time" && f.severity == Severity::Warning));
+}
+
+#[test]
+fn checks_mpst_orphan_and_cycle_detection() {
+    let src = r#"
+        enum Msg { Ping(u64), Pong(u64), Orphan(u64) }
+        proc a {
+            send to b: Msg::Ping(1);
+            receive {
+                Msg::Pong(x) => {}
+            }
+        }
+        proc b {
+            receive {
+                Msg::Ping(x) => {}
+            }
+            send to a: Msg::Pong(2);
+            send to a: Msg::Orphan(3);
+        }
+    "#;
+    let prog = parse_dg(src);
+    let report = analyze_program("mpst", Path::new("mpst.dg"), &prog, MemoryModel::Rc11, false);
+    assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.message.contains("Orphan")));
+    assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.message.contains("cyclic")));
 }

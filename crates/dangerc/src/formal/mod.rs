@@ -13,8 +13,13 @@
 
 pub mod bind;
 pub mod contracts;
+pub mod csl;
+pub mod dpor;
 pub mod durability;
 pub mod pack;
+pub mod prob_timing;
+pub mod session;
+pub mod translation_val;
 pub mod unbounded;
 pub mod weak_mem;
 #[cfg(test)]
@@ -50,6 +55,7 @@ impl MemoryModel {
         }
     }
 
+    #[allow(dead_code)]
     pub fn slug(self) -> &'static str {
         match self {
             Self::X86Tso => "x86_64",
@@ -78,6 +84,7 @@ impl Severity {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub module: String,
@@ -106,6 +113,7 @@ impl Finding {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OrderingSuggestion {
     pub module: String,
@@ -185,6 +193,7 @@ impl VerifyReport {
         out
     }
 
+    #[allow(dead_code)]
     pub fn to_json(&self) -> String {
         let esc = json_escape;
         let mut findings = String::from("[");
@@ -251,10 +260,15 @@ pub fn analyze_program(
     let mut findings = Vec::new();
     let (wm_findings, orderings) = weak_mem::analyze(name, program, model, synthesize);
     findings.extend(wm_findings);
+    findings.extend(csl::analyze(name, program));
+    findings.extend(dpor::analyze(name, program));
     findings.extend(durability::analyze(name, program));
+    findings.extend(session::analyze(name, program));
     findings.extend(contracts::analyze_module(name, program));
     findings.extend(unbounded::analyze(name, program));
     findings.extend(bind::analyze(name, path, program));
+    findings.extend(translation_val::analyze(name, path, program));
+    findings.extend(prob_timing::analyze(name, program));
     findings.extend(pack::analyze(name, program));
     ModuleReport {
         name: name.to_owned(),
@@ -292,6 +306,7 @@ pub fn analyze_path(path: &Path, model: MemoryModel, synthesize: bool) -> Result
     })
 }
 
+#[allow(dead_code)]
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
