@@ -199,8 +199,8 @@ impl ExecutionGraph {
             if ea.loc == eb.loc
                 || ea.kind == EventKind::Fence
                 || eb.kind == EventKind::Fence
-                || ea.order.acquires()
-                || eb.order.releases()
+                || (ea.is_read() && ea.order.acquires())
+                || (eb.is_write() && eb.order.releases())
                 || (ea.order == MemOrder::SeqCst && eb.order == MemOrder::SeqCst)
             {
                 edges.push((a, b));
