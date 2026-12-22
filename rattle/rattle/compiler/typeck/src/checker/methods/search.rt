@@ -191,12 +191,71 @@ impl<'src> Checker<'src> {
             Some(pick) => Ok(Some(pick)),
             None => match self.search_lent(place, name, in_scope)? {
                 Some(pick) => Ok(Some(pick)),
-                None => match self.search_custom_dst(place, name, in_scope)? {
+                None => match self.search_pin_box_dyn(place, name, in_scope)? {
                     Some(pick) => Ok(Some(pick)),
-                    None => self.search_const_pointer(place, name, in_scope),
+                    None => match self.search_custom_dst(place, name, in_scope)? {
+                        Some(pick) => Ok(Some(pick)),
+                        None => self.search_const_pointer(place, name, in_scope),
+                    },
                 },
             },
         }
+    }
+
+    /// A `Pin<Box<dyn Trait>>` (`PinBoxDyn`) can call `&self` methods on `dyn Trait` via `RefDyn`.
+    fn search_pin_box_dyn(
+        &mut self,
+        place: Expr,
+        name: &str,
+        in_scope: &[Method<'src>],
+    ) -> Search<'src>
+        requires { HasExpr self.old.cx place × All (HasMethod self.old.cx) in_scope.now }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfOk result (λ found. IfSome found (HasPick self.new.cx))
+        }
+    {
+        let ty = self.cx.ty(place);
+        if self.lang_of(ty) != Some(LangItem::PinBoxDyn) {
+            return Ok(None);
+        }
+        let Some(&object) = self.cx.children(ty).first() else {
+            return Ok(None);
+        };
+        let Some(ref_dyn) = self.wide_type(LangItem::RefDyn, object) else {
+            return Ok(None);
+        };
+        let inherent = self.cx.inherent_methods(name, object);
+        let found = match self.probe(
+            object,
+            Receiver::Reference(Access::Shared),
+            inherent.as_slice(),
+            in_scope,
+        )? {
+            Some(it) => it,
+            None => match self.probe_pointer(ref_dyn, name, in_scope)? {
+                Some(it) => it,
+                None => return Ok(None),
+            },
+        };
+        let (method, self_ty) = found;
+        let helper = base::ItemId::root("alloc")
+            .child("pin")
+            .child("object")
+            .child("pin_box_dyn_as_ref");
+        if self.cx.items().find_known(helper).is_none() {
+            return Ok(None);
+        }
+        let span = self.cx.span(place);
+        let borrowed = self.borrow(Access::Shared, place);
+        let callee = crate::Callee::Item(helper, self.cx.add_types(&[object]));
+        let operands = self.cx.add_exprs(&[borrowed]);
+        let receiver = self.cx.add(ExprKind::Call(callee, operands), ref_dyn, span);
+        Ok(Some(Pick {
+            method,
+            self_ty,
+            receiver,
+        }))
     }
 
     /// A `CustomDstMut` receiver looks up `&mut self` and `&self` methods lowered onto `CustomDstRef`.
