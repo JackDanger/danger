@@ -280,13 +280,13 @@ fn real_kernel_checks_wide_constant_store_closure() {
     p.write(
         "model.dg",
         "shared x: u64 = 2;
-proc worker { store x = 4; swap x = 8; }
+proc worker { store x = 4; swap x = 8; cas x: 4 => 10; cas x: 3 => 5; }
 invariant even: (x & 1) == 0;
 expect [] => pass;",
     );
     let text = p.prove(true);
     assert!(
-        text.contains("AnTT verified 1 initial predicate(s) and 2 "),
+        text.contains("AnTT verified 1 initial predicate(s) and 4 "),
         "{text}"
     );
     assert!(!text.contains("AnTT step unsupported"), "{text}");
@@ -294,7 +294,7 @@ expect [] => pass;",
     p.write(
         "model.dg",
         "shared x: u64 = 2;
-proc worker { store x = 3; }
+proc worker { cas x: 2 => 3; }
 invariant even: (x & 1) == 0;
 expect [] => pass;",
     );
