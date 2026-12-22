@@ -1,6 +1,7 @@
 use super::{FunctionEmitter, Module, Result, Value, value_type};
 use crate::mir::*;
 use crate::program::item_id;
+use crate::target::Target;
 use crate::terms::{Concrete, Node};
 
 const FIELD: char = '\u{1f}';
@@ -254,11 +255,11 @@ impl Module<'_> {
             let description = Description::parse(&self.description_of(list)?)?;
             let template = llvm_template(&description.template, &[], &[], &[])?.replace("$$", "$");
             let mut lines: Vec<String> = Vec::new();
-            if !description.has("att_syntax") {
+            if self.target == Target::X86_64 && !description.has("att_syntax") {
                 lines.push(".intel_syntax".into());
             }
             lines.extend(template.lines().map(String::from));
-            if !description.has("att_syntax") {
+            if self.target == Target::X86_64 && !description.has("att_syntax") {
                 lines.push(".att_syntax".into());
             }
             for line in lines {
@@ -430,6 +431,9 @@ impl FunctionEmitter<'_, '_> {
             call_arguments.push(argument);
         }
         if description.has("clobber_abi") {
+            if self.module.target != Target::X86_64 {
+                return Err("clobber_abi is only supported for x86-64 assembly".into());
+            }
             let named: Vec<String> = description
                 .operands
                 .iter()
@@ -444,7 +448,10 @@ impl FunctionEmitter<'_, '_> {
             }
         }
         if !description.has("preserves_flags") {
-            clobbers.extend(["~{dirflag}".to_string(), "~{fpsr}".to_string(), "~{flags}".to_string()]);
+            match self.module.target {
+                Target::X86_64 => clobbers.extend(["~{dirflag}".to_string(), "~{fpsr}".to_string(), "~{flags}".to_string()]),
+                Target::Aarch64 => clobbers.push("~{cc}".to_string()),
+            }
         }
         if !description.has("nomem") {
             clobbers.push("~{memory}".into());
@@ -468,7 +475,7 @@ impl FunctionEmitter<'_, '_> {
         if !description.has("nostack") {
             flags.push_str("alignstack ");
         }
-        if !description.has("att_syntax") {
+        if self.module.target == Target::X86_64 && !description.has("att_syntax") {
             flags.push_str("inteldialect ");
         }
         let mut attributes = vec!["nounwind"];

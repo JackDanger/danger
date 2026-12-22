@@ -159,7 +159,24 @@ fn wide_masks_and_costs() {
     }
 }
 
+fn prefetch_hints() {
+    let mut count = 0usize;
+    let mut data = [1u8, 2, 3];
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{src}]",
+            src = in(reg) { count += 1; data.as_ptr() },
+            options(nostack, preserves_flags, readonly),
+        );
+        core::arch::asm!("prfm pstl1keep, [{}]", in(reg) data.as_mut_ptr(), options(nostack));
+        core::arch::asm!("prfm pldl3strm, [{0}]", in(reg) data.as_ptr());
+    }
+    assert_eq!(count, 1);
+    assert_eq!(data, [1, 2, 3]);
+}
+
 fn main() {
+    prefetch_hints();
     masks_and_pairs();
     wide_masks_and_costs();
     let data: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8 | 0x80).collect();

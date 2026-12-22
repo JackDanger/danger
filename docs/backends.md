@@ -11,6 +11,18 @@ Run `danger help backends` for setup and `danger build --help` for compiler flag
 
 For a standalone `.dg`, the CLI generates one native Rust file with its runtime embedded. Both local rustc and Rattle compile that file. A mixed Cargo package with `.dg` modules uses the fork's own lowering with a Rattle backend. A `.rt` file or project chooses `rattle` by default, `rattle-o3` for `--release` or `llvm` for `--target aarch64`. Choose `--explorer` separately when checking a model.
 
+### ARM64 data prefetch
+
+The ARM64 Rattle back end accepts a single `prfm` data hint such as
+`asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack))`.
+It evaluates the address once and issues the requested load or store hint
+for L1, L2 or L3. The template must use one register with no displacement
+or outputs. Use the LLVM back end for general inline assembly.
+
+[ArmPrefetch.antt](../proofs/src/ArmPrefetch.antt) proves that the instruction
+word preserves the address and opcode fields and encodes all three hint
+choices. This says nothing about whether a processor will act on the hint.
+
 ## Install the prebuilt Rattle + LLVM toolchain
 
 On Apple Silicon macOS (`aarch64-apple-darwin`) and Linux x86-64 (`x86_64-unknown-linux-gnu`), you do not need to bootstrap Rattle from source:

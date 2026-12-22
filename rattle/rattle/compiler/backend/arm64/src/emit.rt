@@ -18,6 +18,36 @@ use mir::{
 };
 use std::collections::HashSet;
 
+// Match the entire numbered description produced by syntax/expand. A
+// second instruction, offset, clobber or output must still reach the usual
+// unsupported-assembly diagnostic. In particular, never drop an operand.
+#[partial]
+fn prefetch_description(text: &str) -> Option<u32> {
+    let mut fields = text.split('\u{1f}');
+    let template = fields.next()?;
+    let options = fields.next()?;
+    if fields.next()? != "in reg" || fields.next().is_some() {
+        return None;
+    }
+    if !options.is_empty() {
+        for option in options.split(',') {
+            if !matches!(option, "nostack" | "preserves_flags" | "nomem" | "readonly") {
+                return None;
+            }
+        }
+    }
+    let hint = template.strip_prefix("prfm ")?.strip_suffix(", [{0}]")?;
+    let store = hint.starts_with("pst");
+    let mode = if store { hint.strip_prefix("pst")? } else { hint.strip_prefix("pld")? };
+    let level = match mode {
+        "l1keep" | "l1strm" => 0,
+        "l2keep" | "l2strm" => 1,
+        "l3keep" | "l3strm" => 2,
+        _ => return None,
+    };
+    Some(prefetch_x0(store, level, mode.ends_with("strm")))
+}
+
 /// Stack slot info for a local variable or parameter.
 #[derive(Clone, Copy)]
 struct Home {
@@ -444,6 +474,49 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         self.b.bind(done);
         Ok(())
+    }
+
+    // Only core's inline_asm::block with a single word of inputs and
+    // no outputs. The frontend has already evaluated the input exactly
+    // once and passed it in a one-field tuple. Text is zero-padded LE.
+    #[partial]
+    fn prefetch(&mut self, fref: &FunctionRef<'_>, operands: &[Operand]) -> Option<u32> {
+        let FunctionRef::Function(id, generic) = fref else { return None };
+        // Witnesses for trait bounds (Inputs: Copy) follow the type arguments.
+        if operands.len() != 2 || generic.len() < 3 {
+            return None;
+        }
+        let module = ItemId::root("core").child("inline_asm");
+        if *id != module.child("block") {
+            return None;
+        }
+        let mut args = generic.clone();
+        let GenericArg::Known(desc) = args.next()? else { return None };
+        let GenericArg::Known(input) = args.next()? else { return None };
+        let GenericArg::Known(output) = args.next()? else { return None };
+        let text = self.env.lookup(desc).ok()?;
+        let src = self.env.lookup(input).ok()?;
+        let dst = self.env.lookup(output).ok()?;
+        if !matches!(self.types.view(text), View::Instance(t) if t == module.child("Text"))
+            || self.types.layout(src).ok()?.size() != 8
+            || self.types.layout(dst).ok()?.size() != 0
+        {
+            return None;
+        }
+        let parts = self.types.arguments_of(text);
+        let (next, words) = parts.split_first()?;
+        if words.len() != 8
+            || !matches!(self.types.view(*next), View::Instance(t) if t == module.child("End"))
+        {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for &part in words {
+            let View::Const(word) = self.types.view(part) else { return None };
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let text = std::str::from_utf8(&bytes).ok()?;
+        prefetch_description(text.trim_end_matches('\0'))
     }
 
     /// Resolve a `FunctionRef` into either a direct `ItemKey` or code address loaded into `X16`.
@@ -1413,7 +1486,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 self.b.emit(YIELD);
             }
             Intrinsic::Prefetch => {
-                self.b.emit(NOP);
+                if let Some(&ptr) = ops.get(0) {
+                    self.load_word(ptr, X0);
+                    self.b.emit(prefetch_x0(false, 0, false));
+                }
             }
             Intrinsic::Fence => {
                 self.b.emit(DMB_ISH);
@@ -2315,6 +2391,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let mut arg_ops: Vec<Operand> = Vec::new();
                     for a in args.clone() {
                         arg_ops.push(a);
+                    }
+                    if let Some(instruction) = self.prefetch(&fref, &arg_ops) {
+                        if let Some(&address) = arg_ops.first() {
+                            self.load_word(address, X0);
+                            self.b.emit(instruction);
+                            continue;
+                        }
                     }
                     // Pre-materialize any non-word constant args into stack slots
                     let mut const_depths: Vec<Option<u64>> = Vec::with_capacity(arg_ops.len());
