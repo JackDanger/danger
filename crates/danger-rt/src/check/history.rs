@@ -66,6 +66,47 @@ impl Bucket {
     }
 }
 
+// A disposable copy of packed rows that no longer fit in the FIFO. Each
+// row holds exactly the same immutable component IDs as its in-memory copy.
+// A short read or lack of space turns a lookup into a replay, never a hit.
+struct SnapshotFile {
+    file: File,
+    start: usize,
+    end: usize,
+    width: usize,
+    bytes: u64,
+}
+
+impl SnapshotFile {
+    fn read(&self, id: usize) -> Option<Vec<u16>> {
+        if !(self.start..self.end).contains(&id) {
+            return None;
+        }
+        let width = self.width.checked_mul(size_of::<u16>())?;
+        let offset = ((id - self.start) as u64).checked_mul(width as u64)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(width).ok()?;
+        bytes.resize(width, 0);
+        read_at(&self.file, &mut bytes, offset).ok()?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(self.width).ok()?;
+        words.extend(bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes));
+        Some(words)
+    }
+}
+
+fn read_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset)?;
+    #[cfg(not(unix))]
+    {
+        let mut reader = file;
+        reader.seek(SeekFrom::Start(offset))?;
+        std::io::Read::read_exact(&mut reader, bytes)?;
+    }
+    Ok(())
+}
+
 pub(super) struct History {
     heads: Vec<Bucket>,
     // [0, spilled) on disk, then two adjacent blocks. Only the last
@@ -77,6 +118,8 @@ pub(super) struct History {
     buckets: usize,
     snapshot_bytes: usize,
     disk: Option<File>,
+    rows: Option<SnapshotFile>,
+    rows_disabled: bool,
     directory: PathBuf,
     limit: u64,
     reserve: u64,
@@ -108,7 +151,9 @@ impl History {
         let limit = mib("DANGER_STATE_DISK_MB", u64::MAX)?;
         let mut history = Self::with_settings(block, directory, limit);
         history.buckets = buckets;
-        history.snapshot_bytes = (bytes - buckets * size_of::<Bucket>() - block * (2 * size_of::<Record>())).min(32 * MIB);
+        // Rounding the log block size down to a power of two leaves space
+        // for more snapshots. Larger budgets can grow the cache as well.
+        history.snapshot_bytes = bytes - buckets * size_of::<Bucket>() - block * (2 * size_of::<Record>());
         Ok(history)
     }
 
@@ -116,8 +161,15 @@ impl History {
         Self {
             heads: vec![Bucket::EMPTY; block.min(1024)],
             previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32,
-            disk: None, directory, limit, reserve: 4096 * MIB as u64,
+            disk: None, rows: None, rows_disabled: limit == 0, directory, limit, reserve: 4096 * MIB as u64,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_test_disk(block: usize, limit: u64) -> Self {
+        let mut history = Self::with_settings(block, std::env::temp_dir(), limit);
+        history.reserve = MIB as u64;
+        history
     }
 
     pub fn snapshot_bytes(&self) -> usize {
@@ -145,14 +197,7 @@ impl History {
         let file = self.disk.as_ref().expect("spilled states have a backing file");
         let mut bytes = [0u8; RECORD_BYTES];
         let offset = id as u64 * RECORD_BYTES as u64;
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(file, &mut bytes, offset)?;
-        #[cfg(not(unix))]
-        {
-            let mut reader = file;
-            reader.seek(SeekFrom::Start(offset))?;
-            std::io::Read::read_exact(&mut reader, &mut bytes)?;
-        }
+        read_at(file, &mut bytes, offset)?;
         let record = Record::decode(&bytes);
         if (record.link != ROOT && record.link >= id)
             || (id == 0 && record.parent != ROOT)
@@ -215,14 +260,83 @@ impl History {
         Ok(id)
     }
 
+    /// Save consecutive rows before their ring slots are overwritten. Wait
+    /// for an unexpanded eviction, then keep a consecutive file so IDs
+    /// directly index it. Writes stop at the wrap point of the ring.
+    pub fn save_rows(&mut self, start: usize, cursor: usize, width: usize, tail: &[u16]) {
+        if self.rows_disabled || width == 0 || tail.is_empty() {
+            return;
+        }
+        match &self.rows {
+            None if start < cursor => return,
+            Some(rows) if start < rows.end => return, // already written in a batch
+            _ => {}
+        }
+        if self.write_rows(start, width, tail).is_none() {
+            self.discard_rows();
+        }
+    }
+
+    fn write_rows(&mut self, start: usize, width: usize, tail: &[u16]) -> Option<()> {
+        let count = (tail.len() / width).min((2 * MIB / width).max(1));
+        let end = start.checked_add(count)?;
+        let bytes = count.checked_mul(width)?.checked_mul(size_of::<u16>())?;
+        let prior = self.rows.as_ref().map_or(0, |r| r.bytes);
+        let through = prior.checked_add(bytes as u64)?;
+        let log_bytes = (self.spilled as u64).checked_mul(RECORD_BYTES as u64)?;
+        if count == 0 || through.checked_add(log_bytes)? > self.limit {
+            return None;
+        }
+        check_space(&self.directory, bytes as u64, self.reserve).ok()?;
+        if self.rows.is_none() {
+            self.rows = Some(SnapshotFile {
+                file: scratch(&self.directory).ok()?, start, end: start, width, bytes: 0,
+            });
+        }
+        let rows = self.rows.as_mut()?;
+        if start != rows.end || width != rows.width {
+            return None;
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(bytes).ok()?;
+        for word in &tail[..count * width] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        // On non-Unix hosts reads move the shared file position.
+        rows.file.seek(SeekFrom::End(0)).ok()?;
+        rows.file.write_all(&data).ok()?;
+        rows.end = end;
+        rows.bytes = through;
+        Some(())
+    }
+
+    pub fn discard_rows(&mut self) {
+        self.rows = None;
+        self.rows_disabled = true;
+    }
+
+    pub fn archived_row(&self, id: usize) -> Option<Vec<u16>> {
+        self.rows.as_ref()?.read(id)
+    }
+
     fn spill(&mut self) -> io::Result<()> {
         let bytes = (self.previous.len() as u64).checked_mul(RECORD_BYTES as u64)
             .ok_or_else(|| io::Error::other("state file block too large"))?;
-        let through = ((self.spilled + self.previous.len()) as u64).checked_mul(RECORD_BYTES as u64);
-        if through.is_none_or(|n| n > self.limit) {
-            return Err(io::Error::other("the state index reached DANGER_STATE_DISK_MB"));
+        let through = ((self.spilled + self.previous.len()) as u64)
+            .checked_mul(RECORD_BYTES as u64)
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| io::Error::other("the state index reached DANGER_STATE_DISK_MB"))?;
+        // The mandatory discovery log always gets first claim on space.
+        if self.rows.as_ref().is_some_and(|r| through > self.limit.saturating_sub(r.bytes)) {
+            self.discard_rows();
         }
-        check_space(&self.directory, bytes, self.reserve)?;
+        if let Err(err) = check_space(&self.directory, bytes, self.reserve) {
+            if self.rows.is_none() {
+                return Err(err);
+            }
+            self.discard_rows();
+            check_space(&self.directory, bytes, self.reserve)?;
+        }
         if self.disk.is_none() {
             // One last rehash before the links in old records become immutable.
             self.rehash(self.buckets)?;
@@ -362,8 +476,7 @@ mod tests {
 
     #[test]
     fn links_reach_every_state_across_spills() -> io::Result<()> {
-        let mut log = History::with_settings(16, std::env::temp_dir(), u64::MAX);
-        log.reserve = MIB as u64;
+        let mut log = History::with_test_disk(16, u64::MAX);
         for id in 0usize..135 {
             let key = (id % 9) as u64;
             log.push(key, id.wrapping_sub(1), id % 64, id)?;
@@ -376,6 +489,51 @@ mod tests {
         }
         log.disk.as_mut().unwrap().set_len(0)?;
         assert!(log.find(0, |id| Ok(id == 0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archived_rows_have_exact_bounds_and_survive_out_of_order_reads() -> io::Result<()> {
+        let mut log = History::with_test_disk(4, 64);
+        log.save_rows(4, 5, 2, &[0, 0]);
+        assert!(log.rows.is_none(), "expanded rows alone need no file");
+        log.save_rows(5, 5, 2, &[0, 1, 2, 3, 4, 5]);
+        log.save_rows(6, 6, 2, &[2, 3, 4, 5]);
+        assert_eq!(log.archived_row(4), None);
+        assert_eq!(log.archived_row(8), None);
+        assert_eq!(log.archived_row(7), Some(vec![4, 5]));
+        assert_eq!(log.archived_row(5), Some(vec![0, 1]));
+        log.save_rows(8, 7, 2, &[u16::MAX, 17]);
+        assert_eq!(log.archived_row(6), Some(vec![2, 3]));
+        assert_eq!(log.archived_row(8), Some(vec![u16::MAX, 17]));
+        log.rows.as_ref().unwrap().file.set_len(15)?;
+        assert_eq!(log.archived_row(8), None, "a short read must fall back to replay");
+        Ok(())
+    }
+
+    #[test]
+    fn log_has_priority_under_a_shared_disk_budget() -> io::Result<()> {
+        let mut log = History::with_test_disk(4, 4 * RECORD_BYTES as u64);
+        log.save_rows(0, 0, 1, &[5, 4, 3, 2]);
+        assert_eq!(log.archived_row(0), Some(vec![5]));
+        for i in 0usize..9 {
+            log.push(0, i.wrapping_sub(1), 0, 0)?;
+        }
+        assert_eq!(log.archived_row(0), None);
+        assert_eq!(log.record(3)?.parent, 2);
+        assert_eq!(log.spilled, 4);
+        log.save_rows(4, 0, 1, &[1]);
+        assert_eq!(log.archived_row(4), None);
+        Ok(())
+    }
+
+    #[test]
+    fn optional_cache_failures_keep_the_log_available() -> io::Result<()> {
+        let mut log = History::with_test_disk(4, 7);
+        log.save_rows(10, 0, 2, &[1, 0, 1, 0]);
+        assert!(log.rows_disabled);
+        assert_eq!(log.archived_row(10), None);
+        assert_eq!(log.push(4, ROOT, 0, 0)?, 0);
         Ok(())
     }
 }

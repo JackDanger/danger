@@ -3,7 +3,7 @@
 //! is ever reused in a dictionary. Losing this entire cache is harmless:
 //! the discovery log and the oracle still suffice for exact replay.
 
-use super::{StateHash, StateSize};
+use super::{History, StateHash, StateSize};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash};
 use std::mem::size_of;
@@ -176,6 +176,15 @@ impl<S> Cache<S> {
         Some(())
     }
 
+    /// Preserve unexpanded rows immediately before the oldest slots in
+    /// this ring are reused. History accounts for both scratch files.
+    pub fn save_pending(&self, cursor: usize, history: &mut History) {
+        if self.width != 0 && self.end - self.first == self.capacity {
+            let offset = ((self.first - self.origin) % self.capacity) * self.width;
+            history.save_rows(self.first, cursor, self.width, &self.words[offset..]);
+        }
+    }
+
     fn reader(&self, id: usize) -> Option<Reader<'_>> {
         if !(self.first..self.end).contains(&id) {
             return None;
@@ -184,15 +193,25 @@ impl<S> Cache<S> {
         Some(Reader(&self.words[offset..offset + self.width]))
     }
 
-    pub fn get(&self, id: usize) -> Option<S> {
-        let mut row = self.reader(id)?;
-        let s = self.codec.unpack(&mut row)?;
-        row.0.is_empty().then_some(s)
+    fn read<T>(&self, id: usize, history: &History, run: impl FnOnce(Reader<'_>) -> Option<T>) -> Option<T> {
+        if let Some(row) = self.reader(id) {
+            return run(row);
+        }
+        let archive = history.archived_row(id)?;
+        run(Reader(&archive))
     }
 
-    pub fn matches(&self, id: usize, s: &S) -> Option<bool> {
-        let mut row = self.reader(id)?;
-        let same = self.codec.matches(&mut row, s)?;
-        (!same || row.0.is_empty()).then_some(same)
+    pub fn get(&self, id: usize, history: &History) -> Option<S> {
+        self.read(id, history, |mut row| {
+            let state = self.codec.unpack(&mut row)?;
+            row.0.is_empty().then_some(state)
+        })
+    }
+
+    pub fn matches(&self, id: usize, s: &S, history: &History) -> Option<bool> {
+        self.read(id, history, |mut row| {
+            let same = self.codec.matches(&mut row, s)?;
+            (!same || row.0.is_empty()).then_some(same)
+        })
     }
 }

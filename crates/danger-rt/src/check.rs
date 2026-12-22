@@ -509,14 +509,16 @@ impl<M: Model> Explorer<M> {
             if !self.tried_packing && id >= cursor {
                 self.tried_packing = true;
                 self.packed = M::snapshots().map(|codec| {
-                    packed::Cache::new(codec, self.history.snapshot_bytes() * 7 / 8, id)
+                    packed::Cache::new(codec, self.history.snapshot_bytes() / 8 * 7, id)
                 });
             }
             if let Some(cache) = &mut self.packed {
+                cache.save_pending(cursor, &mut self.history);
                 if cache.push(id, &evicted).is_none() {
                     // Too many distinct values or a change in shape.
                     // The complete discovery log remains authoritative.
                     self.packed = None;
+                    self.history.discard_rows();
                 }
             }
         }
@@ -531,7 +533,7 @@ impl<M: Model> Explorer<M> {
         if (first..self.cached_end).contains(&id) {
             return Ok(Rc::clone(&self.recent[id - first]));
         }
-        if let Some(snapshot) = self.packed.as_ref().and_then(|cache| cache.get(id)) {
+        if let Some(snapshot) = self.packed.as_ref().and_then(|cache| cache.get(id, &self.history)) {
             return Ok(Rc::new(snapshot));
         }
         // A hash hit on an evicted state is *not* evidence of equality.
@@ -646,7 +648,7 @@ impl<M: Model> Explorer<M> {
                     transitions += 1;
                     let fp = fingerprint(&next);
                     let known = self.history.find(fp, |id| {
-                        if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next)) {
+                        if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next, &self.history)) {
                             return Ok(same);
                         }
                         Ok(*self.state(id)? == next)

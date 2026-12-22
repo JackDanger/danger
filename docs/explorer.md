@@ -128,11 +128,19 @@ ordered mailboxes. Dictionary lookups use full equality. A search can
 compare a candidate directly with those values. The 16-bit indexes
 are private to the cache. If a dictionary fills, the checker drops
 the cache and falls back to replay. State numbers remain host-sized.
-Wide queues and distant back edges can still make replay expensive.
-Liveness requires additional memory for the graph.
+If the breadth-first queue outgrows the packed ring, the checker saves
+batches of rows before overwriting them. An evicted row can be read
+directly by state number. Rows refer to the same immutable dictionaries.
+This second temporary file counts toward `DANGER_STATE_DISK_MB` and
+the free-space reserve. The checker can discard it to make room for
+the discovery log. A missing, short or unreadable row costs a replay.
+Failure to read the discovery log stops the search without a verdict.
+Distant back edges can still make replay expensive. Liveness requires
+additional memory for the graph.
 
 [StateHistory.antt](../proofs/src/StateHistory.antt) checks that a
-prefix split preserves lookup (`split_lookup`), that deterministic
+prefix split preserves lookup (`split_lookup`), that moving a batch from the ring to the archive
+preserves every lookup (`archive_lookup`), that deterministic
 replay composes (`resume`), and that bucket lookup skips unequal
 states (`collision_skipped`, `hit_is_equal`). The bit filter preserves every inserted bit
 (`inserted_bit_stays`). Component lists round-trip in order and equal
