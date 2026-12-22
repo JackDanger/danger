@@ -1518,6 +1518,23 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
     if request.backend == Backend::Rustc {
         return Ok(with_cargo(request)?.map_or(Product::Library, Product::Executable));
     }
+    build_native(request, run_on_host, verbose).map_err(|err| {
+        if request.backend == Backend::Llvm {
+            let mut cmd = vec!["danger".to_owned(), "build".to_owned(), "--backend".to_owned(), "rustc".to_owned()];
+            if request.release {
+                cmd.push("--release".to_owned());
+            }
+            if request.lib {
+                cmd.push("--lib".to_owned());
+            }
+            format!("{err}\n\nTo fall back to rustc, run:\n  {}", cmd.join(" "))
+        } else {
+            err
+        }
+    })
+}
+
+fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -> Result<Product, String> {
     let host = backend::BuildHost::choose()?;
     // mir-llvm emits Linux ELF even when clang is running on a Mac.
     let native_local = request.backend != Backend::Llvm && backend::BuildHost::is_local();
