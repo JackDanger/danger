@@ -141,3 +141,22 @@ fn a_wide_frontier_compares_exact_rows_across_multiple_wraps() {
     assert_eq!(rows.get(47, &history), None);
     assert_eq!(rows.get(5036, &history), Some(snapshot(5036)));
 }
+
+#[test]
+fn a_distant_back_edge_starts_archiving_without_a_full_frontier() {
+    let mut history = History::with_test_disk(16, 1 << 20);
+    let mut rows = packed::Cache::new(Box::new(TestSnapshots::default()), 16_384, 47);
+    for id in 47..2047 {
+        rows.save_pending(id, &mut history);
+        rows.push(id, &snapshot(id)).unwrap();
+    }
+    assert!(history.archived_row(47).is_none());
+    assert_eq!(rows.get(47, &history), None);
+    for id in 2047..5047 {
+        rows.save_pending(id, &mut history);
+        rows.push(id, &snapshot(id)).unwrap();
+    }
+    assert_eq!(rows.get(47, &history), None);
+    assert_eq!(rows.get(2047, &history), Some(snapshot(2047)));
+    assert_eq!(rows.matches(2047, &snapshot(2048), &history), Some(false));
+}

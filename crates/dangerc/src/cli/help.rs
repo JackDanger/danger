@@ -165,7 +165,7 @@ Model options
 For large local models, older state records spill to temporary storage.
 DANGER_STATE_DIR chooses the directory. DANGER_STATE_MEMORY_MB sets an
 approximate index and snapshot budget (256 MiB by default).
-DANGER_STATE_DISK_MB limits scratch space. Use 0 to keep the search in RAM.
+DANGER_STATE_DISK_MB limits scratch space. Use 0 to stop before spilling.
 
 Examples
   danger check --workspace --all-targets --json

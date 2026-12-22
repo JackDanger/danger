@@ -260,17 +260,15 @@ impl History {
         Ok(id)
     }
 
-    /// Save consecutive rows before their ring slots are overwritten. Wait
-    /// for an unexpanded eviction, then keep a consecutive file so IDs
-    /// directly index it. Writes stop at the wrap point of the ring.
-    pub fn save_rows(&mut self, start: usize, cursor: usize, width: usize, tail: &[u16]) {
+    /// Save consecutive rows before their ring slots are overwritten.
+    /// Keep a consecutive file so IDs directly index it. Writes stop at
+    /// the wrap point of the ring.
+    pub fn save_rows(&mut self, start: usize, width: usize, tail: &[u16]) {
         if self.rows_disabled || width == 0 || tail.is_empty() {
             return;
         }
-        match &self.rows {
-            None if start < cursor => return,
-            Some(rows) if start < rows.end => return, // already written in a batch
-            _ => {}
+        if self.rows.as_ref().is_some_and(|rows| start < rows.end) {
+            return; // already written in a batch
         }
         if self.write_rows(start, width, tail).is_none() {
             self.discard_rows();
@@ -495,15 +493,13 @@ mod tests {
     #[test]
     fn archived_rows_have_exact_bounds_and_survive_out_of_order_reads() -> io::Result<()> {
         let mut log = History::with_test_disk(4, 64);
-        log.save_rows(4, 5, 2, &[0, 0]);
-        assert!(log.rows.is_none(), "expanded rows alone need no file");
-        log.save_rows(5, 5, 2, &[0, 1, 2, 3, 4, 5]);
-        log.save_rows(6, 6, 2, &[2, 3, 4, 5]);
+        log.save_rows(5, 2, &[0, 1, 2, 3, 4, 5]);
+        log.save_rows(6, 2, &[2, 3, 4, 5]);
         assert_eq!(log.archived_row(4), None);
         assert_eq!(log.archived_row(8), None);
         assert_eq!(log.archived_row(7), Some(vec![4, 5]));
         assert_eq!(log.archived_row(5), Some(vec![0, 1]));
-        log.save_rows(8, 7, 2, &[u16::MAX, 17]);
+        log.save_rows(8, 2, &[u16::MAX, 17]);
         assert_eq!(log.archived_row(6), Some(vec![2, 3]));
         assert_eq!(log.archived_row(8), Some(vec![u16::MAX, 17]));
         log.rows.as_ref().unwrap().file.set_len(15)?;
@@ -514,7 +510,7 @@ mod tests {
     #[test]
     fn log_has_priority_under_a_shared_disk_budget() -> io::Result<()> {
         let mut log = History::with_test_disk(4, 4 * RECORD_BYTES as u64);
-        log.save_rows(0, 0, 1, &[5, 4, 3, 2]);
+        log.save_rows(0, 1, &[5, 4, 3, 2]);
         assert_eq!(log.archived_row(0), Some(vec![5]));
         for i in 0usize..9 {
             log.push(0, i.wrapping_sub(1), 0, 0)?;
@@ -522,7 +518,7 @@ mod tests {
         assert_eq!(log.archived_row(0), None);
         assert_eq!(log.record(3)?.parent, 2);
         assert_eq!(log.spilled, 4);
-        log.save_rows(4, 0, 1, &[1]);
+        log.save_rows(4, 1, &[1]);
         assert_eq!(log.archived_row(4), None);
         Ok(())
     }
@@ -530,7 +526,7 @@ mod tests {
     #[test]
     fn optional_cache_failures_keep_the_log_available() -> io::Result<()> {
         let mut log = History::with_test_disk(4, 7);
-        log.save_rows(10, 0, 2, &[1, 0, 1, 0]);
+        log.save_rows(10, 2, &[1, 0, 1, 0]);
         assert!(log.rows_disabled);
         assert_eq!(log.archived_row(10), None);
         assert_eq!(log.push(4, ROOT, 0, 0)?, 0);
