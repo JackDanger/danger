@@ -137,7 +137,7 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     if inv.verdict == Some(false)
         && (inv.backend == Some(Backend::Rustc)
             || (inv.backend.is_none()
-                && (rust || cargo || inv.file.extension().is_some_and(|e| e == "dg"))))
+                && (rust || inv.file.extension().is_some_and(|e| e == "dg"))))
     {
         return Err(
             "rustc builds do not request proofs. Omit --unproved or choose a Rattle backend."
