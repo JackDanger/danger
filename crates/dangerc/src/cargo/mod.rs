@@ -7,7 +7,7 @@ mod direct;
 pub(crate) use direct::direct_files;
 mod forms;
 mod host;
-mod json;
+pub(crate) mod json;
 mod metadata;
 pub(crate) use metadata::target_directory;
 mod native;
