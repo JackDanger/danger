@@ -147,6 +147,22 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
+    fn for_run(inv: &Invocation, explorer: &str, output: &mut ExploreOutput) -> Self {
+        let mut outcome = Self::read(output);
+        // Older MIR tools printed PASS after just the requested picks. Change
+        // only the final summary, leaving program output inside the trace intact.
+        if explorer == "mir" && outcome.status == "pass"
+            && (inv.scripted_replay()
+                || (outcome.states == Some(0) && output.stdout.lines().any(|s| s == "Replay:")))
+        {
+            let start = output.stdout.rfind("\nRESULT: ").map_or(0, |i| i + 1);
+            output.stdout.replace_range(start..start + "RESULT: PASS".len(), "RESULT: REPLAYED");
+            outcome.status = "replayed";
+            outcome.verdict = None;
+        }
+        outcome
+    }
+
     pub(crate) fn read(output: &ExploreOutput) -> Self {
         // Never count a compiler panic, a truncated pipe, or an incomplete
         // exploration as an expected failure. Require the final status too.
@@ -159,11 +175,12 @@ impl Outcome {
         let word = summary.split([',', ' ']).next().unwrap_or("");
         let (status, verdict) = match (output.exit_code, word) {
             (0, "PASS") => ("pass", Some(Verdict::Pass)),
+            (0, "REPLAYED") => ("replayed", None),
             (1, "FAIL")
                 if output
                     .stdout
                     .lines()
-                    .any(|s| s.starts_with("the run faulted: ")) =>
+                    .any(|s| s.starts_with("the run faulted: ") || s.starts_with("  the run faulted: ")) =>
             {
                 // A fault in the interpreter can include a recorded panic
                 // in the trace. It cannot confirm an expected assertion.
@@ -439,11 +456,12 @@ fn analysis_result(inv: &Invocation, analysis: Option<&crate::formal::Analysis>)
 pub(crate) fn checked_model(
     inv: &Invocation,
     explorer: &str,
-    output: ExploreOutput,
+    mut output: ExploreOutput,
     analysis: Option<&crate::formal::Analysis>,
 ) -> ExitCode {
+    let result = Outcome::for_run(inv, explorer, &mut output);
     // Induction cannot stand in for an explorer that returned no verdict.
-    if inv.prove && output.exit_code == 0 && Outcome::read(&output).status != "pass" {
+    if inv.prove && output.exit_code == 0 && result.status != "pass" {
         error("--prove: the explorer exited successfully without a passing verdict");
         return ExitCode::from(2);
     }
@@ -455,10 +473,9 @@ pub(crate) fn checked_model(
         }
     };
     if inv.json {
-        let result = Outcome::read(&output);
         println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"fine\":{},\"options\":[{}],{}{details} }}",
             quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true));
-        if output.exit_code == 0 && result.status != "pass" {
+        if output.exit_code == 0 && !matches!(result.status, "pass" | "replayed") {
             return ExitCode::from(2);
         }
     } else {
@@ -467,7 +484,7 @@ pub(crate) fn checked_model(
         print!("{}", output.stdout);
         if let Some(reason) = interrupted(output.exit_code) {
             eprintln!("danger: {reason}");
-        } else if let Some(limit) = Outcome::read(&output).retry_limit {
+        } else if let Some(limit) = result.retry_limit {
             eprintln!("danger: No verdict. Retry with a higher state limit, for example --max-states {limit}.");
         }
     }
@@ -627,27 +644,27 @@ impl<'a> Report<'a> {
                 Some(failure) => Err(failure),
                 None => run(module, path),
             };
-            let output = run_result.unwrap_or_else(|message| ExploreOutput {
+            let mut output = run_result.unwrap_or_else(|message| ExploreOutput {
                 exit_code: 2,
                 stdout: String::new(),
                 stderr: message,
             });
             let elapsed = started.elapsed();
             drop(progress);
-            let outcome = Outcome::read(&output);
+            let outcome = Outcome::for_run(inv, self.explorer, &mut output);
             let ok = outcome.verdict == Some(Verdict::Pass);
             passed += usize::from(ok);
             complete &= outcome.verdict.is_some();
             let (rank, code) = match outcome.status {
                 "pass" => (0, 0),
                 "fail" => (1, 1),
-                "incomplete" => (2, 2),
+                "incomplete" | "replayed" => (2, 2),
                 "refused" => (3, 3),
                 _ => (4, 2),
             };
             if rank > priority {
                 priority = rank;
-                status = outcome.status;
+                status = if outcome.status == "replayed" { "incomplete" } else { outcome.status };
                 exit = code;
             }
             let mut replay = self.replay(Some(name), &case);
@@ -667,6 +684,7 @@ impl<'a> Report<'a> {
                 "fail" => "FAIL",
                 "refused" => "REFUSED",
                 "incomplete" => "INCOMPLETE",
+                "replayed" => "REPLAYED",
                 _ => "ERROR",
             };
             let states = outcome
@@ -798,10 +816,10 @@ impl<'a> Report<'a> {
         &mut self,
         module: Option<&str>,
         case: &Case,
-        output: ExploreOutput,
+        mut output: ExploreOutput,
         elapsed: Duration,
     ) {
-        let outcome = Outcome::read(&output);
+        let outcome = Outcome::for_run(self.inv, self.explorer, &mut output);
         let ok = outcome.verdict.as_ref() == Some(&case.expected);
         self.total += 1;
         if !ok {
@@ -1003,6 +1021,7 @@ mod tests {
         for (code, text) in [
             (1, "thread 'main' panicked at compiler.rs"),
             (1, "RESULT: PASS, 10 states"),
+            (1, "Replay:\nRESULT: REPLAYED, 0 states"),
             (1, "BARRIER ABORT: linear value\nRESULT: INCOMPLETE"),
             (0, "INVARIANT VIOLATED: `foo`\nRESULT: FAIL"),
             (2, "ASSERTION FAILED\nRESULT: INCOMPLETE, 23 states"),

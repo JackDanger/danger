@@ -769,6 +769,99 @@ fn json_errors_remain_machine_readable_before_the_checker_starts() {
 
 #[cfg(unix)]
 #[test]
+fn mir_script_success_is_a_replay_even_with_an_older_toolchain() {
+    let p = Project::new("script-replay");
+    p.file("model.dg", "proc worker {} expect [] => pass;");
+    let run = |text: &str, code: i32, args: &[&str]| {
+        p.file("response", text);
+        let output = p.cmd()
+            .env("DANGER_BUILD_HOST", "cat > request; cat response; exit \"$code\"")
+            .env("code", code.to_string())
+            .args(["check", "model.dg", "--explorer", "mir"])
+            .args(args)
+            .output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+        text
+    };
+    for word in ["REPLAYED", "PASS"] {
+        let response = format!("Replay:\n  stopped after the script's 1 picks\nRESULT: {word}, 0 states, 0 transitions\n");
+        let json = run(&response, 0, &["--json", "--", "--replay", "0"]);
+        assert!(json.contains(r#""outcome":"replayed","verdict":null,"states":0,"exit_code":0"#), "{json}");
+        assert!(!json.contains("RESULT: PASS"), "{json}");
+        let human = run(&response, 0, &["--", "--replay", "0"]);
+        assert!(human.contains("RESULT: REPLAYED, 0 states") && !human.contains("RESULT: PASS"), "{human}");
+    }
+    let full = run("Replay:\nRESULT: PASS, 7 states", 0, &["--json", "--", "--by-replay"]);
+    assert!(full.contains(r#""outcome":"pass","verdict":"pass","states":7"#), "{full}");
+    let fail = run("Replay:\n  INVARIANT VIOLATED: `safe`\nRESULT: FAIL, 0 states", 1,
+        &["--json", "--", "--replay", "0"]);
+    assert!(fail.contains(r#""outcome":"fail","verdict":"violates safe""#), "{fail}");
+    let bad = run("Replay:\n  REPLAY DIVERGED\nRESULT: INCOMPLETE, 0 states", 1,
+        &["--json", "--", "--replay", "99"]);
+    assert!(bad.contains(r#""outcome":"incomplete","verdict":null"#), "{bad}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mir_script_cannot_satisfy_an_expected_pass_or_prove_a_model() {
+    let p = Project::new("script-expect");
+    p.file("model.dg", "proc worker {} expect [] => pass;");
+    p.file("response", "Replay:\nRESULT: PASS, 0 states, 0 transitions\n");
+    let output = p.cmd().env("DANGER_BUILD_HOST", r#"cat >/dev/null
+printf 'danger-mir-v1 0 0 1 %s 0\n' "$(wc -c <response)"
+cat response"#)
+        .args(["test", "model.dg", "--explorer", "mir", "--json", "--", "--replay", "0"])
+        .output().unwrap();
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{json}\n{}", String::from_utf8_lossy(&output.stderr));
+    assert!(json.contains(r#""passed":0,"failed":1"#) && json.contains(r#""complete":false"#)
+        && json.contains(r#""matched":false"#) && json.contains(r#""outcome":"replayed","verdict":null"#)
+        && !json.contains("RESULT: PASS"), "{json}");
+
+    let proof = p.cmd().env("DANGER_BUILD_HOST", "cat > unexpected")
+        .args(["check", "model.dg", "--explorer", "mir", "--prove", "--json", "--", "--replay", "0"])
+        .output().unwrap();
+    assert_eq!(proof.status.code(), Some(2));
+    assert!(String::from_utf8(proof.stdout).unwrap().contains(r#""outcome":"error","verdict":null"#));
+    assert!(!p.0.join("unexpected").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn mir_script_selects_one_module_and_never_certifies_a_package() {
+    let p = Project::new("script-package");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", "mod one; mod two; fn main() {}");
+    for module in ["one", "two"] {
+        p.file(&format!("src/{module}.dg"), "proc worker {} expect [] => pass;");
+    }
+    let run = |extra: &[&str]| p.cmd()
+        .env("DANGER_BUILD_HOST", "cat > request; echo 'Replay:'; echo 'RESULT: PASS, 0 states, 0 transitions'")
+        .args(["check", "--explorer", "mir", "--json"]).args(extra).output().unwrap();
+    let ambiguous = run(&["--", "--replay", "0"]);
+    assert_eq!(ambiguous.status.code(), Some(2));
+    assert!(String::from_utf8(ambiguous.stdout).unwrap().contains("--module"));
+    assert!(!p.0.join("request").exists());
+
+    p.file("schedule picks.txt", "do-not-upload-this-text");
+    let chosen = stdout(run(&["--module", "two", "--", "--replay", "@schedule picks.txt"]));
+    assert!(chosen.contains(r#""module":"two""#)
+        && chosen.contains(r#""outcome":"replayed","verdict":null"#), "{chosen}");
+    let request = fs::read_to_string(p.0.join("request")).unwrap();
+    assert!(request.contains("'@schedule picks.txt'") && !request.contains("do-not-upload-this-text"));
+
+    // Even if the host unexpectedly replays a script, a batch needs search verdicts.
+    let batch = run(&[]);
+    let json = String::from_utf8(batch.stdout).unwrap();
+    assert_eq!(batch.status.code(), Some(2), "{json}");
+    assert!(json.contains(r#""outcome":"incomplete","verdict":null"#)
+        && json.contains(r#""passed":0,"failed":2,"complete":false"#)
+        && !json.contains("RESULT: PASS"), "{json}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_mixed_suite_prepares_each_module_once_and_isolates_variants() {
     use std::os::unix::fs::PermissionsExt;
     let p = Project::new("batch");

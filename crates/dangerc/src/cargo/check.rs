@@ -43,6 +43,9 @@ pub(crate) fn check(
     }
 
     let modules = models::select(request, modules)?;
+    if modules.len() > 1 && request.scripted_replay() && models::explorer(request) == Explorer::Mir {
+        return Err("a replay script describes one schedule. Select its model with --module NAME.".into());
+    }
     // Parse the selected modules once. A single malformed input must fail
     // the proof request before any explorer can report a passing model.
     let mut loaded = std::collections::BTreeMap::new();
