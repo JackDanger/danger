@@ -1098,7 +1098,8 @@ pub struct FunctionEmitter<'m, 'p> {
     resume_labels: Vec<Option<String>>,
     /// How many enclosing `WithWitness` bodies are emitted once for each of several tables.
     witness_choices: u32,
-    storage_depth: u32,
+    /// The local bound to the stack slot in each enclosing `WithStorage`.
+    storage: Vec<Local>,
     instance: usize,
     steps_in_bounds: bool,
     relaxed: bool,
@@ -1140,7 +1141,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             lane: None,
             resume_labels: Vec::new(),
             witness_choices: 0,
-            storage_depth: 0,
+            storage: Vec::new(),
             instance: 0,
             steps_in_bounds: false,
             relaxed: false,
@@ -1738,9 +1739,13 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 if let Value::Scalar(Ty::RawPointer, pointer) = &value
                     && self.concrete_scalar(target_ty) == Some(Ty::NonNull)
                 {
+                    // An enclosing stack slot already has its own allocation.
+                    // Keep its bundle. Folding those comparisons too caused
+                    // spills in an LLVM 19 decode loop (docs/llvm-backend.md).
                     let reborrow = matches!(rvalue,
                         Rvalue::AddressOf(Place { pointer: Operand::Copy(src), projections, .. })
                         if self.concrete_scalar(self.locals[*src as usize].ty) == Some(Ty::NonNull)
+                            && !self.storage.contains(src)
                             && projections.iter().all(|p| matches!(p, Projection::Field(..))));
                     self.assume_nonnull(pointer, reborrow);
                 }
@@ -1765,9 +1770,9 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 let layout = self.module.layout(concrete)?;
                 let memory = self.alloca(layout.size, layout.align);
                 self.write_local(*local, Value::Scalar(Ty::RawPointer, memory))?;
-                self.storage_depth += 1;
+                self.storage.push(*local);
                 let result = self.body(body);
-                self.storage_depth -= 1;
+                self.storage.pop();
                 result
             }
             Statement::WithWitness(table, trait_id, terms, variables, body) => self.open_witness(table, *trait_id, terms, variables, body),
@@ -1867,7 +1872,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             }
             Statement::Label(label) => {
                 let index = *label as usize;
-                if self.storage_depth > 0 || index >= self.resume_labels.len() {
+                if !self.storage.is_empty() || index >= self.resume_labels.len() {
                     return Ok(());
                 }
                 if self.witness_choices > 0 {
@@ -3945,6 +3950,34 @@ mod tests {
         let bundle = "call void @llvm.assume(i1 true) [ \"nonnull\"";
         assert!(ir(Ty::RawPointer, vec![Projection::Field(0, 1)]).contains(bundle));
         assert!(ir(Ty::NonNull, vec![Projection::Further(Operand::Constant(Ty::Usize, 1))]).contains(bundle));
+    }
+
+    #[test]
+    fn keep_bundles_on_enclosing_stack_slots() {
+        let borrow = |src| Statement::Assign(2, Rvalue::AddressOf(Place {
+            pointer: Operand::Copy(src), ty: Ty::Usize, projections: vec![],
+        }));
+        let main = Function {
+            generics: Generics::default(),
+            parameters: vec![],
+            result: Ty::Unit,
+            variables: vec![Ty::NonNull; 3],
+            entry: Entry::Start,
+            body: vec![
+                Statement::WithStorage(0, Ty::Usize, vec![
+                    Statement::WithStorage(1, Ty::Usize, vec![borrow(0), borrow(1)]),
+                    borrow(0),
+                ]),
+                Statement::Return(Operand::Constant(Ty::Unit, 0)),
+            ],
+        };
+        let mut program = Program::load(&[]).unwrap();
+        program.functions.insert(1, ("main".into(), main));
+        let mut module = Module::new(&program, Target::X86_64);
+        let text = module.emit_program(1).unwrap();
+        assert!(module.failures.is_empty(), "{:?}", module.failures);
+        assert_eq!(text.matches("call void @llvm.assume(i1 true) [ \"nonnull\"").count(), 3);
+        assert!(!text.contains("icmp ne ptr"));
     }
 
     #[test]

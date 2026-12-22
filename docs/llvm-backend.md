@@ -204,8 +204,9 @@ stored at an address or which threads may change it.
 For a reborrow of a `NonNull` local or its fields, the emitter compares
 the resulting pointer to null with `icmp ne ptr` and passes the result to
 `llvm.assume`. The comparison folds away when LLVM already knows the
-address is nonzero. Other conversions keep the `nonnull` operand bundle,
-including raw pointers, pointer arithmetic and transmutes. Both forms
+address is nonzero. A local bound by an enclosing `WithStorage` already
+names a distinct stack slot and keeps the `nonnull` operand bundle. Raw
+pointer conversions, indexing and transmutes also keep it. Both forms
 state the condition in `NonNull.same_traces` at exactly the conversion.
 [The differential test](../rattle/rattle/tools/mir-llvm/tests/programs/static_reference.rs)
 reads two internal atomics through the same helper. One stays at −1. The
@@ -214,12 +215,16 @@ other must yield 42 after joining its writer.
 LLVM 19 retained redundant bundles on the owner of a boxed table through
 inlining. Using the comparison on reborrows let it infer `nocapture readonly`
 on that parameter in gzippy's lazy parser, reducing 19 loads of the table
-pointer to one. The inserts still write through that pointer. On x86-64
-the median of four single-worker Silesia runs at level 6 fell from 12.32
-to 11.67 billion user cycles with byte-identical output. An earlier trial
-that switched every conversion to a comparison increased Parquet decode
-instructions from 37.96 to 40.08 billion. The reborrow change kept the
-instruction count within 0.02% on three Parquet gzip inputs.
+pointer to one. The inserts still write through that pointer. On x86-64,
+single-worker Silesia compression at level 6 went from 22.27 to 21.58
+billion retired user instructions with byte-identical output.
+
+The stack exception matters on a different path. At eight workers,
+decoding a 514 MB Parquet gzip file ran 40.54 billion user instructions
+when stack reborrows also used comparisons, up from 37.95 billion. The
+single-worker run did not show the increase. Preserving the stack bundles
+restored the previous instructions in the hot decoder after accounting for
+relocations, and the eight-worker run retired 37.96 billion instructions.
 
 **`noalias`, following Rust's rules.** Reference parameters get the attributes rustc gives them:
 
