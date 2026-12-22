@@ -1,0 +1,533 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR reads and writes the arguments' bytes, while the processor stands still.
+
+from Prim use cc, grind_qf, omega, rw
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Running use Goal, World, state_of, the_processor
+from Rattle.x64_refinement.specs.Host use Host, runner_of
+from Rattle.x64_routines.specs.Lemmas.Arguments use ArePublic
+from Rattle.x64_routines.specs.Lemmas.Numbers use Same
+from RattleDenotation.Operations use on_memory
+use RattleFunction.Agreement
+from RattleFunction.Agreement use
+    Agree, Encodes, IsPublic, IsWellFormed, has_byte, is_own, is_real, own_part
+from RattleFunction.Frames use frames_after
+from RattleFunction.Function use CallSite
+from RattleFunction.Operations use HasFaulted, IsLocal, perform_local, resumed, touched_after
+from RattleFunction.Processor use Cpu, Setting
+use RattleFunction.Proofs.Blocks
+from RattleFunction.Proofs.Blocks use
+    any_at, by_equality, by_test, load_is_possible, set_changes, store_is_possible, store_writes,
+    unknown_block
+from RattleFunction.Proofs.Frame use
+    Grows, change_grows, grows_reflexive, grows_transitive, own_view, stays_encoded, stays_public
+from RattleFunction.Proofs.Moves use
+    has_reached_bytes, loaded_from, mapped_done, may_follow_shared, public_is_shared,
+    store_keeps_bytes
+use RattleFunction.Simulation as Simulations
+from RattleFunction.Simulation use Reaches, State, assumes, by_memory, by_step, faults
+from RattleInstances.Thread use chooses
+from RattleLanguage.Bytes use Bytes, in_range, overwrite, range
+use RattleLanguage.MemoryOp as Mir
+from RattleLanguage.Options use any, only_if
+from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, uninit
+from RattleLemmas.Proofs.Tests use or_of_right
+use RattleMachine.History
+from RattleMachine.Thread use Computation, at_node
+from RattleMachine.World use access_at, plain_access
+from RattleMemory.Memory use Block, Memory, MemoryChoice, block_id, load_bytes, store_bytes
+from RattleMemory.Result use done, impossible
+use RattleRoutines.Tree as Routines
+from RattleRoutines.Tree use Place, agrees, extent, or_overflow, reading, writing
+from RattleTrees.Node use choose, fault, op, ω
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node
+from native.Bool use all_below, all_below_of_forall
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub spans : (address : ℕ) → Place → Bool
+spans address it = in_range (range it.start.address (extent it)) address
+
+abbrev pub IsRead : List Place → (address : ℕ) → Type 0
+IsRead places address = any (spans address) places ≡ true
+
+abbrev pub IsWritten : List Place → (address : ℕ) → Type 0
+IsWritten places address = any (λ (it : Place). spans address it && it.is_writable) places ≡ true
+
+abbrev pub HasRead : List History.Access → (address : ℕ) → Type 0
+HasRead touched address =
+    any (λ (it : History.Access). in_range it.location.addresses address) touched ≡ true
+
+abbrev pub HasWritten : List History.Access → (address : ℕ) → Type 0
+HasWritten touched address =
+    any (λ (it : History.Access). it.writes && in_range it.location.addresses address) touched
+    ≡ true
+
+abbrev pub AreMore : (old new : List History.Access) → Type 0
+AreMore old new = (test : History.Access → Bool) → any test old ≡ true → any test new ≡ true
+
+pub either : {A : Type 0} (a b : Bool) → a || b ≡ true → (a ≡ true → A) → (b ≡ true → A) → A
+either true _ _ first _ = first refl
+either false _ holds _ second = second holds
+
+pub each_holds : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+each_holds true _ holds = (refl, holds)
+each_holds false _ never = absurd (cc only never)
+
+one_more : (new : Option History.Access) (touched : List History.Access)
+    → AreMore touched (touched_after new touched)
+one_more none _ _ holds = holds
+one_more (some it) touched test holds = or_of_right (test it) (any test touched) holds
+
+is_noted :
+    (p : Pointer) (size : ℕ) (writes : Bool) (id : BlockId) (touched : List History.Access)
+    (test : History.Access → Bool)
+    → block_id p ≡ some id
+    → test (record {
+      location = record { block = id; addresses = range p.address size };
+      writes = writes;
+      is_atomic = false;
+    })
+      ≡ true
+    → any test (touched_after (access_at p size writes false) touched) ≡ true
+is_noted _ _ _ _ touched test has_id holds =
+    rw has_id (ap (λ first. first || any test touched) holds)
+
+byte_agrees : (Describes : Provenance → Type 0) (memory : Memory) (it : Byte) (actual n : ℕ)
+    → Encodes Describes memory it actual
+    → n ≡ actual
+    → agrees it n ≡ true
+byte_agrees _ _ uninit _ _ _ _ = refl
+byte_agrees _ _ (byte _ _) _ _ encodes same = grind_qf only (encodes.0, same)
+
+-- Only the contents of real blocks differ.
+pub record IsAlike (setting : Setting) (old new : Memory) : Type 0 where
+  pub same_bytes : (address : ℕ) → any (has_byte address) new ≡ any (has_byte address) old
+  pub grows : Grows setting old new
+  pub same_parts : (id : BlockId) → own_part setting new id ≡ own_part setting old id
+
+pub is_itself : (setting : Setting) (memory : Memory) → IsAlike setting memory memory
+is_itself _ _ = record { same_bytes = λ _. refl; grows = grows_reflexive; same_parts = λ _. refl }
+
+-- The two memories agree, but for bytes that MIR has yet to write.
+abbrev pub IsBehind :
+    (Describes : Provenance → Type 0) (Later : ℕ → Type 0) → Memory → (bytes : ℕ → ℕ) → Type 0
+IsBehind Describes Later memory bytes =
+    (id : BlockId) (block : Block) (address : ℕ)
+    → get_elem? memory id ≡ some block
+    → has_byte address block ≡ true
+    → Encodes Describes memory (block.contents address) (bytes address) ⊎ Later address
+
+same_view : (setting : Setting) (block : Block) (contents : ℕ → Byte)
+    → is_real block ≡ true
+    → own_view setting (some (record block { contents = contents })) ≡ own_view setting (some block)
+same_view setting block contents real =
+    let seen = λ (other : Block) (b : Bool).
+      only_if (block.live && is_own setting block)
+        (cond b (record block { contents = λ _. uninit; exposed = false }) other) in
+    ap (seen (record block { contents = contents })) real ∙ sym (ap (seen block) real)
+
+mod _ (setting : Setting) (Describes : Provenance → Type 0) (memory after : Memory) (bytes : ℕ → ℕ)
+    (well_formed : IsWellFormed setting memory bytes) (p : Pointer) (size : ℕ) (m : ℕ → ℕ)
+    (Later : ℕ → Type 0) where
+  after_store :
+      IsPublic Describes memory p.provenance
+      → Same m bytes
+      → store_bytes memory p size 1 (Routines.bytes_from m p.address) ≡ done after
+      → IsBehind Describes
+          (λ address. (in_range (range p.address size) address ≡ true) ⊎ Later address)
+          memory bytes
+      → IsAlike setting memory after
+        × IsBehind Describes Later after bytes
+        × ((address : ℕ)
+            → in_range (range p.address size) address ≡ true
+            → (id : BlockId) × (block_id p ≡ some id))
+  after_store is_public same went behind =
+      by_equality size 0
+        (λ is_empty.
+          let unchanged : memory ≡ after = grind_qf only (
+            ap (λ n. store_bytes memory p n 1 (Routines.bytes_from m p.address)) (sym is_empty)
+            ∙ went) in
+          (subst (IsAlike setting memory) unchanged (is_itself setting memory),
+            subst (λ it. IsBehind Describes Later it bytes) unchanged
+              λ id block address found has. elim (behind id block address found has) [
+                | inl encodes ↦ inl encodes
+                | inr (inl inside) ↦ absurd (grind_qf only (inside, is_empty))
+                | inr (inr later) ↦ inr later
+              ],
+            λ _ inside. absurd (grind_qf only (inside, is_empty))))
+        λ has_size.
+          let new = Routines.bytes_from m p.address in
+          let (id, old, points, is_after) =
+            store_writes memory p size 1 new after (omega only has_size) went in
+          let (real, has_bytes) =
+            has_reached_bytes memory p size id old (public_is_shared Describes memory p is_public)
+              points in
+          let contents = overwrite (range p.address size) new old.contents in
+          let block = record old { contents = contents } in
+          let changes =
+            subst (Blocks.Changes memory id block) is_after
+              (set_changes memory id old block points.1) in
+          let grows : Grows setting memory after = change_grows changes λ own found.
+            let is_old = some-injective old own (sym points.1 ∙ found) in
+            (λ i. (is_old i).kind, λ i. (is_old i).addresses) in
+          let outside =
+            λ (other : BlockId) (own : Block) (address : ℕ)
+                (found : get_elem? memory other ≡ some own) (has : has_byte address own ≡ true)
+                (is_apart : ¬ (in_range (range p.address size) address ≡ true)).
+              elim (behind other own address found has)
+                as (λ _.
+                  Encodes Describes after (own.contents address) (bytes address) ⊎ Later address) [
+                    | inl encodes ↦ inl (
+                        stays_encoded Describes grows (own.contents address) (bytes address)
+                          encodes)
+                    | inr (inl inside) ↦ absurd (is_apart inside)
+                    | inr (inr later) ↦ inr later
+                  ] in
+          let in_block : (address : ℕ)
+              → has_byte address old ≡ true
+              → Encodes Describes after (contents address) (bytes address) ⊎ Later address =
+            λ address has.
+              by_test (in_range (range p.address size) address)
+                (λ inside.
+                  let is_at : p.address + (address - p.address) ≡ address = grind_qf only inside in
+                  let is_mapped = well_formed.is_mapped address (
+                    ap
+                      (λ b.
+                        b
+                        || in_range setting.stack address
+                        || Agreement.is_outside_mir setting address)
+                      (any_at (has_byte address) memory id old points.1 has)) in
+                  let is_new : contents address ≡ new (address - p.address) = rw inside refl in
+                  inl (
+                    subst⁻¹ (λ it. Encodes Describes after it (bytes address)) is_new
+                      (omega only (ap m is_at ∙ same address (omega only is_mapped),
+                          well_formed.has_bytes address),
+                        tt)))
+                λ is_apart.
+                  let is_old : contents address ≡ old.contents address = rw is_apart refl in
+                  subst⁻¹ (λ it. Encodes Describes after it (bytes address) ⊎ Later address) is_old
+                    (outside id old address points.1 has λ inside. cc only (inside, is_apart)) in
+          (record {
+            same_bytes = store_keeps_bytes memory p size 1 new after (omega only has_size) went;
+            grows = grows;
+            same_parts = λ other.
+                by_equality other id
+                  (λ is_it.
+                    subst⁻¹ (λ it. own_part setting after it ≡ own_part setting memory it) is_it
+                      (ap (own_view setting) changes.here
+                        ∙ same_view setting old contents real
+                        ∙ ap (own_view setting) (sym points.1)))
+                  λ differs. elim (changes.elsewhere other differs) [
+                    | inl kept ↦ ap (own_view setting) kept
+                    | inr (was, is) ↦ ap (own_view setting) is ∙ ap (own_view setting) (sym was)
+                  ];
+          },
+            λ other own address found has.
+              by_equality other id
+                (λ is_it.
+                  subst
+                    (λ (it : Block).
+                      has_byte address it ≡ true
+                      → Encodes Describes after (it.contents address) (bytes address)
+                        ⊎ Later address)
+                    (some-injective block own
+                      (sym changes.here ∙ ap (get_elem? after) (sym is_it) ∙ found))
+                    (in_block address) has)
+                λ differs. elim (changes.elsewhere other differs) [
+                  | inl kept ↦ outside other own address (sym kept ∙ found) has λ inside. differs (
+                      well_formed.are_disjoint other id address
+                        (rw (sym kept ∙ found, points.1) λ i. has i && has_bytes address inside i))
+                  | inr (_, is) ↦ absurd (
+                      cc only (
+                        ap (has_byte address) (some-injective unknown_block own (sym is ∙ found))
+                        ∙ has))
+                ],
+            λ _ _. (id, points.0))
+
+mod _ {linked : Linked} (host : Host linked) (site : CallSite)
+    (start : State (the_processor (runner_of host))) where
+  abbrev pub DescribedAt : Provenance → Type 0
+  DescribedAt =
+      (Simulations.the_cache (the_processor (runner_of host)) host.setting).Describes start.tables
+
+  abbrev pub world : Computation → Memory → List History.Access → World (runner_of host)
+  world tree memory touched = record {
+    thread = resumed tree site.callers;
+    memory = memory;
+    frames = start.frames;
+    touched = touched;
+    tables = start.tables;
+  }
+
+  -- Unlike `From`, this knows all of the processor's registers.
+  pub record Goes (goal : Goal (runner_of host)) (cpu : Cpu host.chip.Registers)
+      (tree : Computation) (memory : Memory) (touched : List History.Access) : Type 0 where
+    pub reaches : (steps instructions : ℕ)
+        → (goal.steps ≤ steps) × (goal.instructions ≤ instructions)
+        → Reaches
+            (the_processor (runner_of host))
+            host.setting goal.Holds
+            (state_of (world tree memory touched) cpu.registers cpu.bytes steps instructions)
+
+mod _ {linked : Linked} (host : Host linked) (site : CallSite)
+    (start : State (the_processor (runner_of host))) (goal : Goal (runner_of host))
+    (cpu : Cpu host.chip.Registers) where
+  abbrev GoesOn : Computation → Memory → List History.Access → Type 0
+  GoesOn = Goes host site start goal cpu
+
+  pub when_well_formed : (tree : Computation) (memory : Memory) (touched : List History.Access)
+      → (IsWellFormed host.setting memory cpu.bytes → GoesOn tree memory touched)
+      → GoesOn tree memory touched
+  when_well_formed _ _ _ rest = record {
+    reaches = λ steps instructions counts.
+        assumes λ valid. (rest valid.0).reaches steps instructions counts;
+  }
+
+  pub goes_wrong :
+      (memory : Memory) (touched : List History.Access) → GoesOn (node fault) memory touched
+  goes_wrong _ _ = record {
+    reaches =
+        λ _ _ _. faults (subst⁻¹ (λ it. HasFaulted (at_node it site.callers)) (root-node fault) tt);
+  }
+
+  pub choosing : (next : ℕ → Computation) (n : ℕ) (memory : Memory) (touched : List History.Access)
+      → GoesOn (next n) memory touched
+      → GoesOn (node (choose ω next)) memory touched
+  choosing next n memory touched rest = record {
+    reaches = λ steps instructions counts.
+        subst⁻¹
+          (λ it. Reaches (the_processor (runner_of host)) host.setting goal.Holds (
+            state_of
+              (record (world host site start (next n) memory touched) {
+                thread = at_node it site.callers;
+              })
+              cpu.registers cpu.bytes steps instructions))
+          (root-node (choose ω next))
+          (by_step (chooses ω next site.callers n)
+            (rest.reaches (suc steps) instructions (omega only counts)));
+  }
+
+  accessing :
+      (o : Mir.MemoryOp) (next : Mir.MemoryAnswer o → Computation) (memory : Memory)
+      (touched : List History.Access) (choice : MemoryChoice o)
+      → frames_after (at_node (op (inl (on_memory o)) next) site.callers) start.frames
+        ≡ start.frames
+      → IsLocal host.setting memory o choice
+      → ((skipped : ℕ) → ¬ (perform_local memory o choice skipped ≡ impossible))
+      → ((skipped : ℕ) (answer : Mir.MemoryAnswer o) (after : Memory)
+          → perform_local memory o choice skipped ≡ done (answer, after)
+          → GoesOn (next answer) after (touched_after (plain_access o answer) touched))
+      → GoesOn (node (op (inl (on_memory o)) next)) memory touched
+  accessing o next memory touched choice same_frames is_local is_possible rest = record {
+    reaches = λ steps instructions counts.
+        let At = λ (w : World (runner_of host)) (n : ℕ).
+          Reaches (the_processor (runner_of host)) host.setting goal.Holds
+            (state_of w cpu.registers cpu.bytes n instructions) in
+        subst⁻¹
+          (λ it.
+            At
+              (record (world host site start (node fault) memory touched) {
+                thread = at_node it site.callers;
+              })
+              steps)
+          (root-node (op (inl (on_memory o)) next))
+          (by_memory {o = o} {next = next} refl choice is_local is_possible
+            λ skipped answer after gives.
+              subst⁻¹
+                (λ frames.
+                  At
+                    (record (world host site start (next answer) after
+                      (touched_after (plain_access o answer) touched)) { frames = frames })
+                    (suc steps))
+                same_frames
+                ((rest skipped answer after gives).reaches (suc steps) instructions
+                  (omega only counts)));
+  }
+
+  pub run_reading :
+      (m : ℕ → ℕ) (next : Computation) (memory : Memory) (places : List Place)
+      (touched : List History.Access)
+      → Same m cpu.bytes
+      → Agree (DescribedAt host site start) memory cpu.bytes
+      → ArePublic (DescribedAt host site start) memory places
+      → ((more : List History.Access)
+          → AreMore touched more
+          → ((address : ℕ)
+              → IsRead places address
+              → (any (has_byte address) memory ≡ true) × HasRead more address)
+          → GoesOn next memory more)
+      → GoesOn (reading m places next) memory touched
+  run_reading _ _ _ [] touched _ _ _ rest =
+      rest touched (λ _ holds. holds) λ _ never. absurd (cc only never)
+  run_reading m next memory (it ∷ others) touched same agree are_public rest =
+      when_well_formed _ memory touched λ well_formed.
+        let is_shared =
+          public_is_shared (DescribedAt host site start) memory it.start are_public.0 in
+        let noted = access_at it.start (extent it) false false in
+        let tests = λ (found : Bytes) (k : ℕ). agrees (found k) (m (it.start.address + k)) in
+        let checking = λ (found : Bytes).
+          or_overflow (all_below (extent it) (tests found)) (reading m others next) in
+        accessing (Mir.load it.start (extent it) 1) checking memory touched tt refl
+          (may_follow_shared host.setting memory it.start is_shared)
+          (λ _. load_is_possible memory it.start (extent it) 1)
+          λ _ answer after gives.
+            let (loaded, went, is_answer) =
+              mapped_done (load_bytes memory it.start (extent it) 1) (λ bytes. (bytes, memory))
+                (answer, after) gives in
+            let byte_at = loaded_from memory it.start (extent it) 1 loaded is_shared went in
+            let is_mirs = λ (k : ℕ) (inside : k < extent it).
+              let own = byte_at k inside in
+              any_at (has_byte (it.start.address + k)) memory own.0 own.1 own.3 own.4 in
+            let all_agree = all_below_of_forall (extent it) (tests loaded) λ k inside.
+              let own = byte_at k inside in
+              let address = it.start.address + k in
+              let is_mapped = well_formed.is_mapped address (
+                ap
+                  (λ b.
+                    b
+                    || in_range host.setting.stack address
+                    || Agreement.is_outside_mir host.setting address)
+                  (is_mirs k inside)) in
+              byte_agrees (DescribedAt host site start) memory (loaded k) (cpu.bytes address)
+                (m address)
+                (subst (λ b. Encodes (DescribedAt host site start) memory b (cpu.bytes address))
+                  own.5 (agree own.0 own.1 address own.3 own.4))
+                (same address (omega only is_mapped)) in
+            subst
+              (λ (pair : Bytes × Memory).
+                GoesOn (checking pair.0) pair.1 (touched_after noted touched))
+              is_answer
+              (subst⁻¹
+                (λ b.
+                  GoesOn (or_overflow b (reading m others next)) memory
+                    (touched_after noted touched))
+                all_agree
+                (run_reading m next memory others (touched_after noted touched) same agree
+                  are_public.1
+                  λ more are_more has_read.
+                    rest more (λ test holds. are_more test (one_more noted touched test holds))
+                      λ address is_read.
+                        either (spans address it) (any (spans address) others) is_read
+                          (λ inside.
+                            let is_at : it.start.address + (address - it.start.address) ≡ address =
+                              grind_qf only inside in
+                            let is_near : address - it.start.address < extent it =
+                              grind_qf only inside in
+                            let own = byte_at _ is_near in
+                            (subst (λ a. any (has_byte a) memory ≡ true) is_at (is_mirs _ is_near),
+                              are_more _ (
+                                is_noted it.start (extent it) false own.0 touched
+                                  (λ access. in_range access.location.addresses address) own.2
+                                  inside)))
+                          (has_read address)))
+
+  pub run_writing :
+      (m : ℕ → ℕ) (next : Computation) (places : List Place) (memory : Memory)
+      (touched : List History.Access)
+      → Same m cpu.bytes
+      → IsAlike host.setting start.memory memory
+      → ArePublic (DescribedAt host site start) start.memory places
+      → IsBehind (DescribedAt host site start) (IsWritten places) memory cpu.bytes
+      → ((after : Memory) (more : List History.Access)
+          → IsAlike host.setting start.memory after
+          → Agree (DescribedAt host site start) after cpu.bytes
+          → AreMore touched more
+          → ((address : ℕ) → IsWritten places address → HasWritten more address)
+          → GoesOn next after more)
+      → GoesOn (writing m places next) memory touched
+  run_writing _ _ [] memory touched _ alike _ behind rest =
+      rest memory touched alike
+        (λ id block address found has. elim (behind id block address found has) [
+          | inl encodes ↦ encodes
+          | inr never ↦ absurd (cc only never)
+        ])
+        (λ _ holds. holds) λ _ never. absurd (cc only never)
+  run_writing m next (it ∷ others) memory touched same alike are_public behind rest =
+      when_well_formed _ memory touched λ well_formed.
+        let o = Mir.store it.start (extent it) 1 (Routines.bytes_from m it.start.address) in
+        let later = writing m others next in
+        let Given = λ (b : Bool).
+          GoesOn (cond b (node (op (inl (on_memory o)) λ _. later)) later) memory touched in
+        let splits : (address : ℕ)
+            → IsWritten (it ∷ others) address
+            → ((spans address it ≡ true) × (it.is_writable ≡ true)) ⊎ IsWritten others address =
+          λ address is_written.
+            either (spans address it && it.is_writable) _ is_written
+              (λ both. inl (each_holds (spans address it) it.is_writable both))
+              λ holds. inr holds in
+        by_test it.is_writable
+          (λ may.
+            subst⁻¹ Given may
+              let is_public =
+                  stays_public (DescribedAt host site start) alike.grows it.start.provenance
+                    are_public.0 in
+                let noted = access_at it.start (extent it) true false in
+                accessing o (λ _. later) memory touched tt refl
+                  (may_follow_shared host.setting memory it.start
+                    (public_is_shared (DescribedAt host site start) memory it.start is_public))
+                  (λ _.
+                    store_is_possible memory it.start (extent it) 1
+                      (Routines.bytes_from m it.start.address))
+                  λ _ answer after gives.
+                    let (changed, went, is_answer) =
+                      mapped_done
+                        (store_bytes memory it.start (extent it) 1
+                          (Routines.bytes_from m it.start.address))
+                        (λ own. (tt, own)) (answer, after) gives in
+                    let (step, still_behind, has_block) =
+                      after_store host.setting (DescribedAt host site start) memory after cpu.bytes
+                        well_formed it.start (extent it) m (IsWritten others) is_public same
+                        (went ∙ λ i. done (is_answer i).1)
+                        λ id block address found has. elim (behind id block address found has) [
+                          | inl encodes ↦ inl encodes
+                          | inr is_written ↦ inr (elim (splits address is_written) [
+                            | inl own ↦ inl own.0
+                            | inr holds ↦ inr holds
+                          ])
+                        ] in
+                    run_writing m next others after (touched_after noted touched) same
+                      (record {
+                        same_bytes = λ address. step.same_bytes address ∙ alike.same_bytes address;
+                        grows = grows_transitive alike.grows step.grows;
+                        same_parts = λ id. step.same_parts id ∙ alike.same_parts id;
+                      })
+                      are_public.1 still_behind
+                      λ last more still agree are_more has_written.
+                        rest last more still agree
+                          (λ test holds. are_more test (one_more noted touched test holds))
+                          λ address is_written. elim (splits address is_written) [
+                            | inl own ↦
+                                let found = has_block address own.0 in
+                                are_more _ (
+                                  is_noted it.start (extent it) true found.0 touched
+                                    (λ access.
+                                      access.writes && in_range access.location.addresses address)
+                                    found.1 own.0)
+                            | inr holds ↦ has_written address holds
+                          ])
+          λ may_not.
+            subst⁻¹ Given may_not
+              let is_later : (address : ℕ)
+                    → IsWritten (it ∷ others) address
+                    → IsWritten others address =
+                  λ address is_written. elim (splits address is_written) [
+                    | inl own ↦ absurd (cc only (own.1, may_not))
+                    | inr holds ↦ holds
+                  ] in
+                run_writing m next others memory touched same alike are_public.1
+                  (λ id block address found has. elim (behind id block address found has) [
+                    | inl encodes ↦ inl encodes
+                    | inr is_written ↦ inr (is_later address is_written)
+                  ])
+                  λ last more still agree are_more has_written.
+                    rest last more still agree are_more
+                      λ address is_written. has_written address (is_later address is_written)

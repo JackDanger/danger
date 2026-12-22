@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operand has an image, and a home spells it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use image_of_encoded
+from Rattle.o3_rules.specs.Lemmas.Values.Constants use IsConstant, is_constant
+from Rattle.o3_tracking.specs.Homes use
+    AreClean, Home, IsAtHome, IsImage, IsSpelled, Piece, idle, in_pieces, nowhere, piece_byte,
+    pointed, shared, unread
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, size_in, types
+from Rattle.o3_tracking.specs.Operands use
+    constant_image, home_byte, image_of, is_covered, operand_type
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use the_value
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Expressions use read, scalar_value
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Operand, Ty, constant, copy
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, byte, no_provenance, uninit
+from native.List use get_elem?, get_or
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Images
+
+pub typed_size : (context : Context) (ty : Ty) (value : Value)
+    → has_type context value ty ≡ true
+    → value_size context.declarations value ≡ size_in context (some ty)
+typed_size context ty value is_typed =
+    let (_, encoded) =
+      the_value (bind (type_layout context ty) λ layout. layout.encode 0 value) is_typed in
+    let (layout, has_layout, encodes) = bind_found (type_layout context ty) _ encoded in
+    let (own, _, is_laid_out) =
+      bind_found (concrete context ty) (layout_of context.declarations) has_layout in
+    (image_of_encoded context.declarations own layout is_laid_out value 0 _ encodes).1
+    ∙ rw has_layout refl
+
+mod _ (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64) (ty : Ty) (bits : ℕ)
+    (value : Value) (found : scalar_value context ty bits ≡ some value) where
+  pub constant_is_typed : has_type context value ty ≡ true
+  constant_is_typed =
+      let (own, _, checked) = bind_found _ (λ it. only_if (has_type context it ty) it) found in
+      let (is_typed, same) = only_if_found (has_type context own ty) own checked in
+      subst (λ it. has_type context it ty ≡ true) same is_typed
+
+  abbrev own : IsConstant context ty bits value
+  own = is_constant context ty bits value is_for_x86 found
+
+  is_laid_out : type_layout context ty ≡ some own.layout
+  is_laid_out = ap (λ it. bind it (layout_of context.declarations)) own.has_type ∙ own.has_layout
+
+  is_image : constant_image context ty bits ≡ own.image
+  is_image = rw (found, is_laid_out, own.encodes) refl
+
+  pub constant_has_image : IsImage context.declarations value (constant_image context ty bits)
+  constant_has_image =
+      subst⁻¹ (IsImage context.declarations value) is_image
+        (image_of_encoded context.declarations own.type own.layout own.has_layout value bits
+          own.image own.encodes).0
+
+  -- A scalar has the constant's bits, and anything else is uninitialized.
+  pub constant_bytes :
+      ((own : Ty) × (concrete context ty ≡ some (scalar own))
+        × ((i : ℕ)
+            → i < size_in context (some ty)
+            → constant_image context ty bits i ≡ byte (word_bytes bits i) no_provenance))
+      ⊎ (((own : Ty) → ¬ (concrete context ty ≡ some (scalar own)))
+          × ((i : ℕ) → constant_image context ty bits i ≡ uninit))
+  constant_bytes =
+      rw (is_image, is_laid_out)
+        (elim own.bytes [
+          | inl (known, same, each) ↦ inl (known, own.has_type ∙ ap some same, each)
+          | inr (differs, each) ↦
+              inr (λ known same. differs known (some-injective _ _ (sym own.has_type ∙ same)), each)
+        ])
+
+pub record IsRead (it : Run) (known : Known) (source : Operand) (value : Value) : Type 0 where
+  pub is_typed : has_type it.context value (operand_type (types it) source) ≡ true
+  pub is_image : IsImage it.context.declarations value (image_of it.context known source)
+
+pub found_or : (list : List Ty) (index : ℕ) (ty : Ty)
+    → get_elem? list index ≡ some ty
+    → get_or list index Ty.bool ≡ ty
+found_or [] _ _ never = absurd (cc only never)
+found_or (first ∷ _) zero ty found = some-injective first ty found
+found_or (_ ∷ rest) (suc index) ty found = found_or rest index ty found
+
+pub is_read :
+    {it : Run} {scope : Scope} {known : Known} {now : MirState} (source : Operand) (value : Value)
+    → it.context.declarations.target ≡ x86_64
+    → IsSettled it scope known now
+    → read it.context known.locals source ≡ some value
+    → IsRead it known source value
+is_read {it} (copy local) value _ settled found =
+    let own = settled.values local value found in
+    record {
+      is_typed =
+          subst⁻¹ (λ ty. has_type it.context value ty ≡ true)
+            (found_or (types it) local own.ty own.exists) own.is_typed;
+      is_image = own.has_image;
+    }
+is_read {it} (constant ty bits) value is_for_x86 _ found = record {
+  is_typed = constant_is_typed it.context is_for_x86 ty bits value found;
+  is_image = constant_has_image it.context is_for_x86 ty bits value found;
+}
+
+-- ## Homes
+
+pub uncovered : (pieces : List Piece) (regs : Regs) (i : ℕ)
+    → piece_byte pieces regs i ≡ none
+    → is_covered pieces i ≡ false
+uncovered [] _ _ _ = refl
+uncovered (first ∷ rest) regs i missing =
+    by_test (in_range (range first.offset first.size) i)
+      (λ inside. absurd (cc only (rw inside at missing)))
+      λ outside. rw outside (uncovered rest regs i (rw outside at missing))
+
+abbrev pub IsClean : Home → Regs → Type 0
+IsClean (in_pieces pieces) regs = AreClean pieces regs
+IsClean _ _ = Unit
+
+mod _ (Stands : Encoding) (base : ℕ) (pin : ℕ → ℕ) (regs : Regs) (bytes : Bytes) where
+  pub spelled_at_home : (home : Home) (size : ℕ) (image : Mir.Bytes)
+      → IsClean home regs
+      → ((pieces : List Piece) (i : ℕ)
+          → home ≡ in_pieces pieces
+          → i < size
+          → is_covered pieces i ≡ false
+          → image i ≡ uninit)
+      → ((i found : ℕ)
+          → i < size
+          → home_byte base pin regs bytes home i ≡ some found
+          → Stands (image i) found)
+      → IsAtHome Stands base pin regs bytes home size image
+  spelled_at_home (in_pieces pieces) size image clean covered each = (clean,
+      λ i inside.
+        (elim (piece_byte pieces regs i)
+            as (λ it. piece_byte pieces regs i ≡ it → IsSpelled Stands (image i) it) [
+              | some found ↦ each i found inside
+              | none ↦ λ missing. covered pieces i refl inside (uncovered pieces regs i missing)
+            ])
+          refl)
+  spelled_at_home nowhere _ _ _ _ _ = tt
+  spelled_at_home unread _ _ _ _ _ = tt
+  spelled_at_home (pointed _ _) _ _ _ _ _ = tt
+  spelled_at_home (shared _) _ _ _ _ _ = tt
+  spelled_at_home (idle _) _ _ _ _ _ = tt
+  spelled_at_home _ _ _ _ _ each = λ i inside. each i _ inside refl

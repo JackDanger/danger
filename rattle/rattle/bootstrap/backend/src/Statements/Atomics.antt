@@ -1,0 +1,65 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Atomics. The address is in `rcx`, and the old value comes back in `rax`.
+
+from Prim.Native.Nat use ◌/◌
+from Rattle.assembler.specs.Instructions use
+    Alu, Bits8, Load, Locked, LockedOp, MovAbs, Rax, Rcx, Rdx, Reg, Rsp, Sub, Width
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use BinaryOp, Operand, Ty, add, sub, wrapping
+from RattleLanguage.Value use width
+from RattleMini.Code use Code, above as over, below as under, emit, ◌++◌
+from RattleMini.Frames use Home, Plan
+from RattleMini.Objects use as_integer, width_for
+from RattleMini.Statements.Calls use as_word, keep_result, put
+from std.Option use Option, none, some
+
+-- A locked update of a byte that nothing uses.
+unfoldable pub fence_code : Code
+fence_code = emit (MovAbs Rax 0) ++ emit (Locked LockedOp.Add Bits8 (under Rsp 8) Rax)
+
+mod _ (context : Context) (plan : Plan) (ty : Ty) (result : Home) where
+  unfoldable pub atomic_width : Option Width
+  atomic_width = bind (concrete context ty >>= as_integer) λ own. width_for (width own / 8)
+
+  unfoldable pub at_pointer : (pointer : Operand) → (Width → Option Code) → Option Code
+  at_pointer pointer next = do
+    address ← as_word context plan pointer
+    code ← atomic_width >>= next
+    some (put Rcx address ++ code)
+
+  unfoldable pub load_code : (pointer : Operand) → Option Code
+  load_code pointer =
+      at_pointer pointer λ w. some (emit (Load Rax w (over Rcx 0)) ++ keep_result result)
+
+  -- A store is a swap whose result has no bytes.
+  unfoldable pub update_code : LockedOp → (pointer new : Operand) → Option Code
+  update_code op pointer new = at_pointer pointer λ w.
+      bind (as_word context plan new)
+        λ it. some (put Rax it ++ emit (Locked op w (over Rcx 0) Rax) ++ keep_result result)
+
+  unfoldable pub subtract_code : (pointer amount : Operand) → Option Code
+  subtract_code pointer amount = at_pointer pointer λ w. bind (as_word context plan amount) λ it.
+      some (
+        put Rdx it
+        ++ emit (MovAbs Rax 0)
+        ++ emit (Alu Sub Rax (Reg Rdx))
+        ++ emit (Locked LockedOp.Add w (over Rcx 0) Rax)
+        ++ keep_result result)
+
+  unfoldable pub exchange_code : (pointer expected new : Operand) → Option Code
+  exchange_code pointer expected new = at_pointer pointer λ w. do
+    old ← as_word context plan expected
+    it ← as_word context plan new
+    some (
+        put Rax old
+        ++ put Rdx it
+        ++ emit (Locked LockedOp.CompareSwap w (over Rcx 0) Rdx)
+        ++ keep_result result)
+
+  abbrev pub fetch_code : BinaryOp → (pointer operand : Operand) → Option Code
+  fetch_code (add wrapping) pointer operand = update_code LockedOp.Add pointer operand
+  fetch_code (sub wrapping) pointer operand = subtract_code pointer operand
+  fetch_code _ _ _ = none

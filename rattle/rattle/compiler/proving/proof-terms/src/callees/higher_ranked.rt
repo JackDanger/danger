@@ -1,0 +1,605 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A bound that is more or less general in its lifetimes than what meets it.
+//!
+//! `&mut F` meets `FnMut(&T)` at each lifetime in turn, and for that it uses `F`'s bound at just that one.
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::callees::bounds::implied::Pairs;
+use crate::callees::bounds::kept::Kept;
+use crate::callees::bounds::sharing::is_identical;
+use crate::callees::bounds::{Called, Need};
+use crate::callees::by_lifetimes::ForAll;
+use crate::callees::generic::GivenTo;
+use crate::callees::objects::Listed;
+use crate::callees::pointer_methods::as_closure;
+use crate::callees::relaxed::{Span, list_regions};
+use crate::callees::showing::{Goal, Next, Showing, Then};
+use crate::items::Member;
+use crate::terms::expr::{Expr, count};
+use crate::terms::instances::Type;
+use crate::walks::Pending;
+use statements::{Arguments, Constraint, Region, Shape, Terms, Value, late_lifetimes};
+use types::HeadRef;
+
+/// A method that a bound needs, where the two differ in which lifetimes a call picks.
+#[derive(Clone, Drop)]
+pub(crate) struct Ranked<'a> {
+    /// At the lifetimes that the bound is for all of.
+    witness: Type<'a>,
+    member: Member<'a>,
+    /// How many of those there are.
+    taken: u32,
+    /// What the bound has for each lifetime that the witness is for all of.
+    fixed: Vec<Expr<'a>>,
+    /// Whether it is for a generic member, which asks for no promises.
+    given_to: Option<GivenTo>,
+    /// The rule that gives it the bound's MIR types, if it needs one.
+    erasing: Option<Expr<'a>>,
+    /// Its impl's bounds, if the call has shown them already.
+    pub(crate) kept: Option<Kept<'a>>,
+}
+
+impl<'a> Ranked<'a> {
+    pub(crate) fn for_dyn(
+        witness: Type<'a>,
+        member: Member<'a>,
+        taken: u32,
+        fixed: Vec<Expr<'a>>,
+    ) -> Self {
+        Ranked {
+            witness,
+            member,
+            taken,
+            fixed,
+            given_to: None,
+            erasing: None,
+            kept: None,
+        }
+    }
+
+    pub(crate) fn as_given(&self, to: GivenTo) -> Self {
+        let mut given = self.clone();
+        given.given_to = Some(to);
+        given
+    }
+
+    /// Whether an impl meets it at each lifetime in turn, just as that impl is written.
+    pub(crate) fn is_met_by_an_impl(&self) -> bool {
+        matches!(self.witness.named, HeadRef::Impl(_))
+            && self.taken > 0
+            && self.fixed.is_empty()
+            && self.erasing.is_none()
+    }
+}
+
+/// For two needs that are otherwise identical.
+pub(crate) fn are_ranked_alike<'a>(one: &Option<Ranked<'a>>, other: &Option<Ranked<'a>>) -> bool {
+    match (one, other) {
+        (Some(a), Some(b)) => {
+            a.taken == b.taken && a.fixed == b.fixed && is_identical(&a.witness, &b.witness)
+        }
+        _ => one.is_none() && other.is_none(),
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// One for each of a callee's needs.
+    pub(crate) fn ranked_needs(
+        &mut self,
+        called: &Called<'a>,
+    ) -> Result<Vec<Option<Ranked<'a>>>, Unsupported> {
+        let ((mut terms, constraints), mut all) = (
+            self.constrained_scope_of(called.function)?,
+            Vec::new(),
+        );
+        for constraint in constraints.iter() {
+            all.push(match constraint {
+                Constraint::Method(bound, index, method)
+                    if terms.lifetimes_taken(constraint) == 0 => self.ranked_need(
+                    &mut terms,
+                    bound,
+                    Member::new(*index, *method),
+                    called,
+                )?,
+                Constraint::GenericMethod(bound, ..) if terms.lifetimes_taken(constraint) == 0 => {
+                    self.check_generic_rank(&mut terms, bound, called)?;
+                    None
+                }
+                _ => None,
+            });
+        }
+        Ok(all)
+    }
+
+    /// An impl's lifetimes are picked once for a generic method, and not at each call.
+    fn check_generic_rank(
+        &mut self,
+        terms: &mut Terms<'a>,
+        bound: &Value<'a>,
+        called: &Called<'a>,
+    ) -> Result<(), Unsupported> {
+        let (_, mut at) = self.stated(terms.scope.bound_of(bound))?;
+        at.values.pop();
+        if at.regions.is_empty() && at.values.len() < 2 && picked_by(&at) == 0 {
+            return Ok(());
+        }
+
+        let passed = self.at_arguments(terms, bound, called);
+        if self.is_assumed(&passed) {
+            let (mut own_terms, value, _) = self.in_own_scope(&passed)?;
+            let (_, mut own) = self.stated(own_terms.scope.bound_of(&value))?;
+            own.values.pop();
+            let is_called = matches!(&called.bound, Some(it) if is_identical(&it.0, &passed));
+            if !is_called && picked_by(&own) > picked_by(&at) {
+                return self.unsupported(
+                    "passing on a `for<'a>` bound at a fixed lifetime, if the trait has a generic method",
+                );
+            }
+        } else if picked_by(&at) > 0 && !self.lifetimes_in(&passed).is_empty() {
+            return self.unsupported(
+                "meeting a `for<'a>` bound by an impl that has a lifetime, if the trait has a generic method such as `hash`",
+            );
+        }
+        Ok(())
+    }
+
+    fn ranked_need(
+        &mut self,
+        terms: &mut Terms<'a>,
+        bound: &Value<'a>,
+        member: Member<'a>,
+        called: &Called<'a>,
+    ) -> Result<Option<Ranked<'a>>, Unsupported> {
+        let member = self.as_bounded(terms, bound, member, called)?;
+        let (_, mut at) = self.stated(terms.scope.bound_of(bound))?;
+        at.values.pop();
+        let (taken, passed) = (picked_by(&at), self.at_arguments(terms, bound, called));
+        // Only a closure's impl can be more general, and its trait has arguments.
+        if taken == 0 && at.values.len() < 2 && !self.is_assumed(&passed) {
+            return Ok(None);
+        }
+        // A pointer's method has whatever lifetimes its bound does.
+        if as_closure(&passed).is_some() {
+            return Ok(None);
+        }
+        let picked = self.next_arguments(taken);
+
+        let (mut lifetimes, mut wanted) = (Vec::new(), Vec::new());
+        for region in &at.regions {
+            lifetimes.push(match *region {
+                Region::Bound { index, .. } => self.lifetime_at(&picked, index as usize),
+                other => self.translate_region(terms, other, called, &[]),
+            });
+        }
+        for argument in &at.values {
+            wanted.push(self.at_picked(terms, argument, called, &picked));
+        }
+        let witness = self.fitted_at(&passed, &lifetimes, &wanted);
+
+        let fixed = self.lifetimes_fixed(&witness, member, &lifetimes, &wanted)?;
+        if fixed == picked {
+            return Ok(None);
+        }
+
+        let mut in_mir = Vec::new();
+        for lifetime in &fixed {
+            in_mir.push(if picked.contains(lifetime) {
+                self.exprs.list(&[])
+            } else {
+                *lifetime
+            });
+        }
+        let outside = self.without_lifetimes(&witness, &picked);
+        Ok(Some(Ranked {
+            erasing: self.erasing_method(&witness, member, &outside, &in_mir),
+            witness,
+            member,
+            taken,
+            fixed,
+            given_to: None,
+            kept: None,
+        }))
+    }
+
+    /// The impl's method, with `'static` for each lifetime that a call picks.
+    pub(crate) fn ranked_at_static(&self, it: &Ranked<'a>) -> Option<Need<'a>> {
+        if !it.is_met_by_an_impl() {
+            return None;
+        }
+        let witness = self.without_lifetimes(&it.witness, &self.next_arguments(it.taken));
+        Some(Need::Method(witness, it.member))
+    }
+
+    /// One of a bound's types, with these for the first lifetimes that it binds.
+    fn at_picked(
+        &mut self,
+        terms: &mut Terms<'a>,
+        ty: &Value<'a>,
+        called: &Called<'a>,
+        picked: &[Expr<'a>],
+    ) -> Type<'a> {
+        let outer = std::mem::replace(&mut self.function_depth, 1);
+        let general = self.translate(terms, ty, called, &[]);
+        self.function_depth = outer;
+
+        let mut chosen = picked.to_vec();
+        while count(chosen.len()) < bound_lifetimes(ty) {
+            chosen.push(self.exprs.list(&[]));
+        }
+        let opened = self.opened(&general, 0, &chosen);
+        self.normalized(&opened)
+    }
+
+    /// What these arguments of its trait have for each lifetime that a call of a witness's method picks.
+    pub(crate) fn lifetimes_fixed(
+        &self,
+        witness: &Type<'a>,
+        member: Member<'a>,
+        lifetimes: &[Expr<'a>],
+        wanted: &[Type<'a>],
+    ) -> Result<Vec<Expr<'a>>, Unsupported> {
+        let mut fixed = Vec::new();
+        if let HeadRef::Impl(owner) = witness.named
+            && let Some(method) = member.given_by(owner)
+        {
+            // Only a closure's impl has a late lifetime.
+            for index in late_lifetimes(method.item()) {
+                if let Some(lifetime) = witness.lifetimes.get(index) {
+                    fixed.push(*lifetime);
+                }
+            }
+        }
+        if !self.is_assumed(witness) {
+            return Ok(fixed);
+        }
+
+        let (mut terms, value, mut variables) = self.in_own_scope(witness)?;
+        let (_, mut own) = self.stated(terms.scope.bound_of(&value))?;
+        own.values.pop();
+        let actual = self.evaluate_all(&mut terms, lifetimes, &[], wanted, &mut variables)?;
+
+        let (mut written, mut given) = (own.regions.clone(), actual.regions.clone());
+        for (one, other) in own.values.iter().zip(actual.values.iter()) {
+            list_regions(one, &mut written);
+            list_regions(other, &mut given);
+        }
+        fixed = vec![self.exprs.list(&[]); picked_by(&own) as usize];
+        for (one, other) in written.iter().zip(given.iter()) {
+            if let (Region::Bound { index, .. }, Region::Local(level)) = (*one, *other)
+                && let (Some(slot), Some(it)) = (
+                    fixed.get_mut(index as usize),
+                    variables.get(level),
+                )
+            {
+                *slot = *it;
+            }
+        }
+        Ok(fixed)
+    }
+
+    pub(crate) fn next_arguments(&self, taken: u32) -> Vec<Expr<'a>> {
+        let mut lifetimes = Vec::new();
+        for index in 0..taken {
+            lifetimes.push(self.argument_lifetime(index));
+        }
+        lifetimes
+    }
+
+    /// The witness's `Callable`, with the lifetimes that a call through a `dyn` picks.
+    pub(crate) fn ranked_callable(&mut self, it: &Ranked<'a>) -> Result<Expr<'a>, Unsupported> {
+        let (x, mut callable) = (self.exprs, self.callable_of(&it.witness, it.member)?);
+        let own = x.number(count(it.member.late_count()));
+        if !it.fixed.is_empty() {
+            let fix = self.fixing(it.member, &it.fixed);
+            callable = x.call("with_fewer_lifetimes", &[callable, own, fix]);
+        }
+        if it.taken == 0 {
+            return Ok(callable);
+        }
+
+        let code = self.with_more_lifetimes(it.taken, self.as_code(&it.witness, callable));
+        let each = x.function(&["more"], code);
+        Ok(x.call("picking_more", &[own, x.number(it.taken), each]))
+    }
+
+    pub(crate) fn show_ranked(&mut self, it: &Ranked<'a>, span: Span<'a>) -> Showing<'a> {
+        if let (0, Some(rule)) = (it.taken, it.erasing) {
+            let mut erased = it.clone();
+            erased.erasing = None;
+            return Ok(Next::After(vec![Goal::Ranked(erased, span)], Then::Apply(rule)));
+        }
+        if it.taken == 0
+            && let Some(kept) = &it.kept
+            && let Some(method) = self.method_of(&it.witness, it.member)
+        {
+            self.check_is_promised(&it.witness, it.member)?;
+            return Ok(Next::After(
+                vec![Goal::AllBeside(method, span, kept.clone())],
+                Then::MethodBy(it.witness.clone(), it.member, span),
+            ));
+        }
+        if it.taken == 0 {
+            let Some(to) = it.given_to else {
+                return self.show_fixed(&it.witness, it.member, &it.fixed, span);
+            };
+            let Some((rule, member)) = self.implied_at_fixed(&it.witness, it.member, &it.fixed)?
+            else {
+                return self.show_weakened(&it.witness, it.member, &it.fixed, span, to, false);
+            };
+            let mut inner = it.clone();
+            inner.member = member;
+            return Ok(Next::After(vec![Goal::Ranked(inner, span)], Then::Apply(rule)));
+        }
+
+        // It is shown at each lifetime in turn, supposing what the bound says of those. Those pairs go first.
+        let given = self.assumed_by_bound(&it.witness, it.member)?;
+        let ranked = self.ranked_lifetimes(it.member, it.taken as usize);
+        let (mut sorted, mut others) = (given.clone(), given.clone());
+        sorted.retain(|pair| ranked.contains(&pair.0));
+        others.retain(|pair| !ranked.contains(&pair.0));
+        let picked = self.next_arguments(it.taken);
+        let supposed = at_lifetimes(&sorted, &ranked, &picked);
+        sorted.append(&mut others);
+
+        let mut inner = it.clone();
+        if let Some(rule) = self.by_implied(it.member, &given, &sorted)? {
+            inner.member = self.assuming(it.member, &sorted);
+            return Ok(Next::After(vec![Goal::Ranked(inner, span)], Then::Apply(rule)));
+        }
+
+        inner.taken = 0;
+        if !supposed.is_empty() {
+            inner.member = self.assuming(it.member, &at_lifetimes(&sorted, &ranked, &picked));
+        }
+        let span = self.cut_short(span, it.taken);
+        let all = self.begin_for_all(it.taken, None);
+        self.suppose_related(all, supposed);
+        Ok(Next::After(
+            vec![Goal::Ranked(inner, span)],
+            Then::EachCall(all, it.member),
+        ))
+    }
+
+    /// It ends with each of the lifetimes that are taken next.
+    pub(crate) fn cut_short(&self, mut span: Span<'a>, taken: u32) -> Span<'a> {
+        for index in (0..taken).rev() {
+            if let Span::Throughout(whole) = span {
+                let both = [self.argument_lifetime(index), whole];
+                span = Span::Throughout(self.exprs.call("cut_short_by", &both));
+            }
+        }
+        span
+    }
+
+    /// Before any lifetime that a call picks cut it short.
+    pub(crate) fn whole_span(&self, mut span: Expr<'a>) -> Expr<'a> {
+        while let Some((_, rest)) = self.exprs.split(span, "cut_short_by") {
+            span = rest;
+        }
+        span
+    }
+
+    /// That a lifetime outlives a span, which those that a call picks may have cut short.
+    pub(crate) fn span_bound(
+        &mut self,
+        span: Expr<'a>,
+        longer: Expr<'a>,
+    ) -> Result<Expr<'a>, Unsupported> {
+        if span == longer {
+            return Ok(self.exprs.call("within_itself", &[span]));
+        }
+
+        let (parts, mut proofs) = (self.parts_in(longer), Vec::new());
+        for part in &parts {
+            proofs.push(self.span_ends_with(span, part.term)?);
+        }
+        Ok(self.by_parts(&parts, proofs, "within_both", &[]).1)
+    }
+
+    fn span_ends_with(
+        &mut self,
+        mut span: Expr<'a>,
+        longer: Expr<'a>,
+    ) -> Result<Expr<'a>, Unsupported> {
+        let (x, mut outer) = (self.exprs, Vec::new());
+        let mut proof = loop {
+            match x.split(span, "cut_short_by") {
+                None => break self.show_outlived(span, longer)?,
+                Some((picked, rest)) if picked == longer => {
+                    break x.call("ends_with_picked", &[picked, rest]);
+                }
+                Some((picked, rest)) => {
+                    outer.push((picked, rest));
+                    span = rest;
+                }
+            }
+        };
+        while let Some((picked, rest)) = outer.pop() {
+            proof = x.call("ends_with_span", &[picked, rest, proof]);
+        }
+        Ok(proof)
+    }
+
+    pub(crate) fn shown_for_each_call(
+        &mut self,
+        all: ForAll,
+        member: Member<'a>,
+        shown: &[Expr<'a>],
+    ) -> Result<Expr<'a>, Unsupported> {
+        let (x, each) = (self.exprs, self.method_shown_for_all(all, member, shown)?);
+        let (own, taken) = (x.number(count(member.late_count())), x.number(all.taken));
+        Ok(x.call(
+            "picked_by_each_call",
+            &[
+                own,
+                taken,
+                x.call("ranked_lifetimes", &[own]),
+                x.call("with_first_ranked", &[own, taken]),
+                x.refl(),
+                x.unit(),
+                x.refl(),
+                each,
+            ],
+        ))
+    }
+
+    /// If the method assumes other pairs at these lifetimes than the bound has, the rule and the method with its own.
+    fn implied_at_fixed(
+        &mut self,
+        witness: &Type<'a>,
+        member: Member<'a>,
+        fixed: &[Expr<'a>],
+    ) -> Result<Option<(Expr<'a>, Member<'a>)>, Unsupported> {
+        let ranked = self.ranked_lifetimes(member, fixed.len());
+        let own = at_lifetimes(&self.assumed_by_code(witness, member)?, &ranked, fixed);
+        let given = self.assumed_by_bound(witness, member)?;
+        Ok(match self.by_implied(member, &given, &own)? {
+            Some(rule) => Some((rule, self.assuming(member, &own))),
+            None => None,
+        })
+    }
+
+    pub(crate) fn show_fixed(
+        &mut self,
+        witness: &Type<'a>,
+        member: Member<'a>,
+        fixed: &[Expr<'a>],
+        span: Span<'a>,
+    ) -> Showing<'a> {
+        if fixed.is_empty() {
+            return self.show_method(witness, member, span);
+        }
+        if let Some((rule, at_fixed)) = self.implied_at_fixed(witness, member, fixed)? {
+            let goal = Goal::Fixed(witness.clone(), at_fixed, fixed.to_vec(), span);
+            return Ok(Next::After(vec![goal], Then::Apply(rule)));
+        }
+
+        let own = self.assumed_by_code(witness, member)?;
+        let (strong, mut positions) = (self.callable_of(witness, member)?, Vec::new());
+        for position in 0..member.late_count().saturating_add(fixed.len()) {
+            positions.push(self.exprs.number(count(position)));
+        }
+        Ok(self.at_fixed_lifetimes(
+            (
+                strong,
+                Goal::Method(witness.clone(), self.assuming(member, &own), span),
+            ),
+            (positions.as_slice(), fixed),
+            self.fixing(member, fixed),
+            span,
+        ))
+    }
+
+    /// The general method's lifetimes are at these positions, among the call's and then the fixed ones.
+    pub(crate) fn at_fixed_lifetimes(
+        &self,
+        (strong, general): (Expr<'a>, Goal<'a>),
+        (positions, fixed): (&[Expr<'a>], &[Expr<'a>]),
+        pick: Expr<'a>,
+        span: Span<'a>,
+    ) -> Next<'a> {
+        let x = self.exprs;
+        let rule = x.call(
+            "at_fixed_lifetimes",
+            &[
+                strong,
+                x.list(positions),
+                x.list(fixed),
+                pick,
+                x.refl(),
+                x.unit(),
+                x.refl(),
+            ],
+        );
+
+        let mut goals = vec![general];
+        for lifetime in fixed {
+            goals.push(Goal::Relaxed(Need::Lasts(*lifetime), span));
+        }
+        Next::After(goals, Then::Each(rule))
+    }
+
+    /// What a call through a `dyn` has to show, if it picks these for its bound's lifetimes.
+    pub(crate) fn related_at(
+        &self,
+        listed: &Listed<'a>,
+        picked: &[Expr<'a>],
+    ) -> Result<Pairs<'a>, Unsupported> {
+        let ranked = self.ranked_lifetimes(listed.member(), picked.len());
+        Ok(at_lifetimes(&self.related_in_dyn(listed)?, &ranked, picked))
+    }
+
+    /// Those that a call of the method picks after its own.
+    fn ranked_lifetimes(&self, member: Member<'a>, length: usize) -> Vec<Expr<'a>> {
+        let mut lifetimes = Vec::new();
+        for index in 0..length {
+            lifetimes.push(self.lifetime_of_call(count(member.late_count().saturating_add(index))));
+        }
+        lifetimes
+    }
+
+    /// From what a call of the method picks at these lifetimes, to what it picks in general.
+    pub(crate) fn fixing(&self, member: Member<'a>, fixed: &[Expr<'a>]) -> Expr<'a> {
+        let x = self.exprs;
+        x.call(
+            "with_ranked",
+            &[x.number(count(member.late_count())), x.list(fixed)],
+        )
+    }
+}
+
+/// The pairs, with each of `fixed` in place of the one that a call picks.
+fn at_lifetimes<'a>(
+    pairs: &[(Expr<'a>, Expr<'a>)],
+    ranked: &[Expr<'a>],
+    fixed: &[Expr<'a>],
+) -> Pairs<'a> {
+    let side = |lifetime: Expr<'a>| match ranked.iter().position(|it| *it == lifetime) {
+        Some(position) => fixed.get(position).copied().unwrap_or(lifetime),
+        None => lifetime,
+    };
+    let mut all = Vec::new();
+    for (shorter, longer) in pairs {
+        all.push((side(*shorter), side(*longer)));
+    }
+    all
+}
+
+/// How many of a bound's lifetimes each call picks, given its trait's arguments.
+fn picked_by(arguments: &Arguments<'_>) -> u32 {
+    let mut picked = 0u32;
+    for region in &arguments.regions {
+        if let Region::Bound { index, .. } = *region {
+            picked = picked.max(index.saturating_add(1));
+        }
+    }
+    for argument in &arguments.values {
+        picked = picked.max(bound_lifetimes(argument));
+    }
+    picked
+}
+
+/// How many of its bound's lifetimes a type needs. A function type or a `dyn` binds its own too.
+fn bound_lifetimes(ty: &Value<'_>) -> u32 {
+    let (mut pending, mut needed) = (Pending::of((ty.clone(), 0u32)), 0u32);
+    while let Some((value, outer)) = pending.next() {
+        if matches!(value.shape(), Shape::Assumed(_)) {
+            continue;
+        }
+        let (inner, arguments) = (value.binders_inside(outer), value.arguments());
+        for region in &arguments.regions {
+            if let Region::Bound { depth, index } = *region
+                && depth >= inner
+            {
+                needed = needed.max(index.saturating_add(1));
+            }
+        }
+        for part in &arguments.values {
+            pending.enter_one((part.clone(), inner));
+        }
+    }
+    needed
+}

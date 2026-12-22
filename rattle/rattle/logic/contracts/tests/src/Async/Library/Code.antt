@@ -1,0 +1,535 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The library, lowered to MIR by hand.
+mod Code {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Async.Futures.Code use
+    first_few, frame_definition, future_trait, poll_type, polled_terms, returns_nothing
+from RattleContractsTests.Async.Futures.Lowering {𝓁} use
+    AsyncCode, async_drop, async_poll, await, by_state, complete, frame_code, state_arms
+from RattleContractsTests.Queue.Mir.Core use is_overaligned, no_room_if
+from RattleContractsTests.Queue.Mir.Ids use allocate_id, free_id
+from RattleLanguageTests.Layouts use enum
+from RattleMachineTests.Build use at, fn, generic_fn, over, word, ◌≔◌
+from RattleCoroutines.Frames {𝓁} use
+    FrameCode, Kept, copied, point_at, pointing, restore_all, set_state, whole_frame
+from RattleCoroutines.Steps {𝓁} use yield
+from RattleDenotation.Coroutine use resumed
+from RattleLanguage.Syntax use
+    Body, Function, Generics, Local, Rvalue, Statement, Ty, TypeDefinition, abort, add, addr,
+    align_of, arm, binary, block, bool, call, constant, construct, copy, exit, extract, field_of,
+    function, generic, int, intrinsic, known, label, load, loop, lt, maybe_uninit, method, named,
+    named_term, non_null, operand, otherwise, raw_pointer, return, size_of, skip, store, strict,
+    switch, type_term, u32, u8, unit, user_abort, usize, variant_of, with_addr, ◌⨾◌
+from native.List use length
+from std.Bool use Bool, cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+-- The ids of types and functions. An impl has its function's.
+abbrev pub yield_now_type : ℕ
+yield_now_type = 1101
+
+abbrev pub bump_type : ℕ
+bump_type = 1102
+
+abbrev pub select_type : ℕ
+select_type = 1103
+
+abbrev pub items_type : ℕ
+items_type = 1104
+
+abbrev pub step_type : ℕ
+step_type = 1105
+
+abbrev pub slice_type : ℕ
+slice_type = 1106
+
+abbrev pub double_type : ℕ
+double_type = 1109
+
+abbrev pub close_type : ℕ
+close_type = 1118
+
+abbrev pub then_type : ℕ
+then_type = 1180
+
+abbrev pub do_nothing_id : ℕ
+do_nothing_id = 1100
+
+abbrev pub yield_now_id : ℕ
+yield_now_id = 1101
+
+abbrev pub yield_now_poll_id : ℕ
+yield_now_poll_id = 1102
+
+abbrev pub bump_id : ℕ
+bump_id = 1103
+
+abbrev pub bump_poll_id : ℕ
+bump_poll_id = 1104
+
+abbrev pub bump_drop_id : ℕ
+bump_drop_id = 1105
+
+abbrev pub double_id : ℕ
+double_id = 1106
+
+abbrev pub double_poll_id : ℕ
+double_poll_id = 1107
+
+abbrev pub double_drop_id : ℕ
+double_drop_id = 1108
+
+abbrev pub select_id : ℕ
+select_id = 1109
+
+abbrev pub select_poll_id : ℕ
+select_poll_id = 1110
+
+abbrev pub select_drop_id : ℕ
+select_drop_id = 1111
+
+abbrev pub items_id : ℕ
+items_id = 1112
+
+abbrev pub items_resume_id : ℕ
+items_resume_id = 1113
+
+abbrev pub items_drop_id : ℕ
+items_drop_id = 1114
+
+abbrev pub close_id : ℕ
+close_id = 1115
+
+abbrev pub close_poll_id : ℕ
+close_poll_id = 1116
+
+abbrev pub close_finish_id : ℕ
+close_finish_id = 1117
+
+abbrev pub boxed_id : ℕ
+boxed_id = 1180
+
+abbrev pub unboxed_id : ℕ
+unboxed_id = 1181
+
+abbrev pub discard_id : ℕ
+discard_id = 1182
+
+abbrev pub then_id : ℕ
+then_id = 1183
+
+abbrev pub then_poll_id : ℕ
+then_poll_id = 1184
+
+abbrev pub then_drop_id : ℕ
+then_drop_id = 1185
+
+abbrev pub byte : Ty
+byte = int u8
+
+abbrev pub do_nothing : Function
+do_nothing = fn [ non_null ] unit [] λ _. returns_nothing
+
+abbrev pub first_frame : (frame : Ty) (parameters : List Local) (others : List Ty) → Rvalue
+first_frame frame parameters others =
+    construct frame 0 (
+      constant (int u32) 0 ∷ map copy parameters ++ map (λ ty. constant (maybe_uninit ty) 0) others)
+
+-- A function that only makes a frame.
+abbrev pub creating : (parameters : List Ty) (frame : Ty) (others : List Ty) → Function
+creating parameters frame others =
+    let count = length parameters in
+    record {
+      generics = over 0 [];
+      parameters = parameters;
+      result = frame;
+      variables = [ frame ];
+      body = count ≔ first_frame frame (first_few count) others ⨾ return (copy count) ⨾ skip;
+    }
+
+-- ---- A future written by hand. It is just a flag, and is ready the second time. It wakes nobody.
+
+abbrev pub yield_now : Function
+yield_now = fn [] bool [] (return (constant bool 0) ⨾ skip)
+
+abbrev pub yield_now_poll : Function
+yield_now_poll =
+    generic_fn (over 0 polled_terms) [ non_null, non_null ] (generic 1) [ bool, generic 1 ]
+      λ self cx flag result.
+        flag ≔ load (at self bool)
+        ⨾ Statement.cond (copy flag) (result ≔ construct (generic 1) 1 [ constant unit 0 ] ⨾ skip)
+            (store (at self bool) (constant bool 1) ⨾ result ≔ construct (generic 1) 0 [] ⨾ skip)
+        ⨾ return (copy result)
+        ⨾ skip
+
+-- ---- A future that borrows its own local across an await.
+--
+--     async fn bump(out: &mut u8) { let mut x = 1; let r = &mut x; yield_now().await; *r += 1; *out = x }
+
+-- Its slots are out, x, r and the awaited future.
+abbrev pub bump_definition : TypeDefinition
+bump_definition =
+    frame_definition 0 [ non_null, maybe_uninit byte, maybe_uninit non_null, maybe_uninit bool ]
+
+abbrev pub bump : Function
+bump = creating [ non_null ] (named bump_type) [ byte, non_null, bool ]
+
+abbrev pub bump_code : AsyncCode
+bump_code = record {
+  generics = over 0 polled_terms;
+  frame = named bump_type;
+  poll = generic 1;
+  state_count = 2;
+  variables = [ non_null, non_null, non_null, non_null, bool, generic 1, unit, byte ];
+}
+
+abbrev pub bump_parameters : List Kept
+bump_parameters = [ copied 5 0 non_null ]
+
+abbrev pub bump_kept : List Kept
+bump_kept = [ copied 5 0 non_null, pointing 6 1, copied 7 2 non_null, pointing 8 3 ]
+
+abbrev pub bump_poll : Function
+bump_poll = async_poll bump_code bump_parameters λ out x r future made polled nothing n.
+    point_at (frame_code bump_code) x 1
+    ⨾ store (at x byte) (constant byte 1)
+    ⨾ r ≔ operand (copy x)
+    ⨾ call made (function yield_now_id []) []
+    ⨾ point_at (frame_code bump_code) future 3
+    ⨾ store (at future bool) (copy made)
+    ⨾ await bump_code 1 bump_kept (function yield_now_poll_id []) future polled nothing (
+        call nothing (function do_nothing_id []) [ copy future ]
+        ⨾ n ≔ load (at r byte)
+        ⨾ n ≔ binary (add strict) byte (copy n) (constant byte 1)
+        ⨾ store (at r byte) (copy n)
+        ⨾ n ≔ load (at x byte)
+        ⨾ store (at out byte) (copy n)
+        ⨾ complete bump_code (constant unit 0))
+
+abbrev pub bump_drop : Function
+bump_drop = async_drop bump_code λ out x r future made polled nothing n.
+    by_state bump_code [ restore_all (frame_code bump_code) bump_parameters returns_nothing,
+      restore_all (frame_code bump_code) bump_kept
+        (call nothing (function do_nothing_id []) [ copy future ] ⨾ returns_nothing) ]
+
+-- ---- An await inside a branch, inside a loop. The awaited future lies in the frame, and borrows from it.
+--
+--     async fn double(n: u8, slowly: bool) -> u8 {
+--         let (mut i, mut sum) = (0, 0);
+--         while i < n {
+--             let mut x = 0;
+--             if slowly { bump(&mut x).await } else { x = 2 }
+--             sum += x;
+--             i += 1;
+--         }
+--         sum
+--     }
+
+-- Its slots are n, slowly, i, sum, x and the awaited future.
+abbrev pub double_definition : TypeDefinition
+double_definition = frame_definition 0 [ byte, bool, maybe_uninit byte, maybe_uninit byte,
+    maybe_uninit byte, maybe_uninit (named bump_type) ]
+
+abbrev pub double : Function
+double = creating [ byte, bool ] (named double_type) [ byte, byte, byte, named bump_type ]
+
+abbrev pub double_code : AsyncCode
+double_code = record {
+  generics = over 0 (polled_terms ++ [ type_term byte, named_term poll_type [ 2 ] ]);
+  frame = named double_type;
+  poll = generic 3;
+  state_count = 2;
+  variables =
+      [ byte, bool, byte, byte, non_null, non_null, named bump_type, generic 1, unit, bool, byte ];
+}
+
+abbrev pub double_parameters : List Kept
+double_parameters = [ copied 5 0 byte, copied 6 1 bool ]
+
+abbrev pub double_kept : List Kept
+double_kept = double_parameters ++ [ copied 7 2 byte, copied 8 3 byte, pointing 9 4, pointing 10 5 ]
+
+abbrev pub double_poll : Function
+double_poll =
+    async_poll double_code double_parameters
+      λ n slowly i sum x future made polled nothing more step.
+        i ≔ operand (constant byte 0)
+        ⨾ sum ≔ operand (constant byte 0)
+        ⨾ block (
+            loop (
+              more ≔ binary lt byte (copy i) (copy n)
+              ⨾ Statement.cond (copy more) skip (exit 1 ⨾ skip)
+              ⨾ point_at (frame_code double_code) x 4
+              ⨾ store (at x byte) (constant byte 0)
+              ⨾ Statement.cond (copy slowly)
+                  (call made (function bump_id []) [ copy x ]
+                    ⨾ point_at (frame_code double_code) future 5
+                    ⨾ store (at future (named bump_type)) (copy made)
+                    ⨾ await double_code 1 double_kept (function bump_poll_id []) future polled
+                        nothing (call nothing (function bump_drop_id []) [ copy future ] ⨾ skip))
+                  (store (at x byte) (constant byte 2) ⨾ skip)
+              ⨾ step ≔ load (at x byte)
+              ⨾ sum ≔ binary (add strict) byte (copy sum) (copy step)
+              ⨾ i ≔ binary (add strict) byte (copy i) (constant byte 1)
+              ⨾ skip)
+            ⨾ skip)
+        ⨾ complete double_code (copy sum)
+
+abbrev pub double_drop : Function
+double_drop = async_drop double_code λ n slowly i sum x future made polled nothing more step.
+    by_state double_code [ restore_all (frame_code double_code) double_parameters returns_nothing,
+      restore_all (frame_code double_code) double_kept
+        (call nothing (function bump_drop_id []) [ copy future ] ⨾ returns_nothing) ]
+
+-- ---- A future written by hand. select(a, b) gives the first result, and drops both sides at once.
+
+-- It is laid out as a frame, whose state says whether it has finished.
+abbrev pub select_definition : TypeDefinition
+select_definition = frame_definition 2 [ generic 0, generic 1 ]
+
+-- 0 = A, 1 = B, 2 = Select<A, B>
+abbrev pub select : Function
+select =
+    generic_fn (over 2 [ named_term select_type [ 0, 1 ] ]) [ generic 0, generic 1 ] (generic 2)
+      [ generic 2 ]
+      λ a b result.
+        result ≔ construct (generic 2) 0 [ constant (int u32) 0, copy a, copy b ]
+        ⨾ return (copy result)
+        ⨾ skip
+
+-- 0 = A, 1 = A: Future, 2 = A: Drop, 3 = B, 4 = B: Future, 5 = B: Drop, 6 = T, 7 = Select<A, B>, 8 = Poll<T>
+abbrev pub select_generics : Generics
+select_generics = over 7 [ named_term select_type [ 0, 3 ], named_term poll_type [ 6 ] ]
+
+abbrev pub select_code : FrameCode
+select_code = record { ty = generic 7; cursor = 0 }
+
+abbrev pub drop_sides : (a b nothing : Local) (rest : Body) → Body
+drop_sides a b nothing rest =
+    call nothing (method (known 2) 0 0 []) [ copy a ]
+    ⨾ call nothing (method (known 5) 0 0 []) [ copy b ]
+    ⨾ rest
+
+abbrev pub select_poll : Function
+select_poll =
+    generic_fn select_generics [ non_null, non_null ] (generic 8)
+      [ non_null, non_null, generic 8, int u32, unit ]
+      λ self cx a b polled which nothing.
+        let try_side = λ (witness side : ℕ) (rest : Body).
+          call polled (method (known witness) future_trait 0 []) [ copy side, copy cx ]
+          ⨾ which ≔ variant_of (copy polled)
+          ⨾ switch (copy which) (
+              arm [ 1 ]
+                (drop_sides a b nothing (set_state select_code 1 ⨾ return (copy polled) ⨾ skip))
+                (otherwise skip))
+          ⨾ rest in
+        point_at select_code a 0
+        ⨾ point_at select_code b 1
+        ⨾ try_side 1 a (try_side 4 b (return (copy polled) ⨾ skip))
+
+abbrev pub select_drop : Function
+select_drop =
+    generic_fn select_generics [ non_null ] unit [ non_null, non_null, int u32, unit ]
+      λ self a b state nothing.
+        state ≔ load (field_of (whole_frame select_code) 0 0)
+        ⨾ switch (copy state) (
+            arm [ 0 ]
+              (point_at select_code a 0 ⨾ point_at select_code b 1 ⨾ drop_sides a b nothing skip)
+              (otherwise skip))
+        ⨾ returns_nothing
+
+-- ---- A generic async function, whose variables lie on the heap.
+--
+--     async fn then<F: Future<Output = ()> + Drop, T: Drop>(future: F, value: T) -> T { future.await; value }
+
+-- Lowering would write these three in place. The first moves a value to the heap, the second moves it
+-- back, and the third drops it there.
+abbrev pub boxed : Function
+boxed =
+    generic_fn (over 1 []) [ generic 0 ] non_null [ usize, raw_pointer, bool ]
+      λ value size place test.
+        size ≔ align_of (generic 0)
+        ⨾ test ≔ is_overaligned size
+        ⨾ no_room_if test
+        ⨾ size ≔ size_of (generic 0)
+        ⨾ call place (function allocate_id []) [ copy size ]
+        ⨾ store (at place (generic 0)) (copy value)
+        ⨾ return (copy place)
+        ⨾ skip
+
+abbrev pub unboxed : Function
+unboxed =
+    generic_fn (over 1 []) [ non_null ] (generic 0) [ generic 0, usize, unit ]
+      λ place value size nothing.
+        value ≔ load (at place (generic 0))
+        ⨾ size ≔ size_of (generic 0)
+        ⨾ call nothing (function free_id []) [ copy place, copy size ]
+        ⨾ return (copy value)
+        ⨾ skip
+
+abbrev pub discard : (frees_first : Bool) → Function
+discard frees_first = generic_fn (over 2 []) [ non_null ] unit [ usize, unit ] λ place size nothing.
+    let dropping : Statement = call nothing (method (known 1) 0 0 []) [ copy place ] in
+    let freeing : Statement = call nothing (function free_id []) [ copy place, copy size ] in
+    size ≔ size_of (generic 0)
+    ⨾ cond frees_first freeing dropping
+    ⨾ cond frees_first dropping freeing
+    ⨾ returns_nothing
+
+-- Its slots point to the two parameters, then to `value` and the pinned future.
+abbrev pub then_definition : TypeDefinition
+then_definition =
+    frame_definition 0 [ non_null, non_null, maybe_uninit non_null, maybe_uninit non_null ]
+
+-- 0 = F, 1 = T
+abbrev pub then_create : Function
+then_create =
+    generic_fn (over 2 []) [ generic 0, generic 1 ] (named then_type)
+      [ non_null, non_null, named then_type ]
+      λ future value a b frame.
+        call a (function boxed_id [ known 0 ]) [ copy future ]
+        ⨾ call b (function boxed_id [ known 1 ]) [ copy value ]
+        ⨾ frame ≔ first_frame (named then_type) [ a, b ] [ non_null, non_null ]
+        ⨾ return (copy frame)
+        ⨾ skip
+
+-- 0 = F, 1 = F: Future, 2 = F: Drop, 3 = T, 4 = T: Drop, 6 = Poll<()>, 7 = Poll<T>
+abbrev pub then_code : AsyncCode
+then_code = record {
+  generics = over 5 [ type_term unit, named_term poll_type [ 5 ], named_term poll_type [ 3 ] ];
+  frame = named then_type;
+  poll = generic 7;
+  state_count = 2;
+  variables = [ non_null, non_null, generic 0, generic 3, generic 6, unit ];
+}
+
+abbrev pub then_parameters : List Kept
+then_parameters = [ copied 5 0 non_null, copied 6 1 non_null ]
+
+abbrev pub then_kept : List Kept
+then_kept = [ copied 6 2 non_null, copied 5 3 non_null ]
+
+abbrev pub then_poll : Function
+then_poll =
+    async_poll then_code then_parameters λ future_place value_place future value polled nothing.
+      call future (function unboxed_id [ known 0 ]) [ copy future_place ]
+      ⨾ call value (function unboxed_id [ known 3 ]) [ copy value_place ]
+      ⨾ call value_place (function boxed_id [ known 3 ]) [ copy value ]
+      ⨾ call future_place (function boxed_id [ known 0 ]) [ copy future ]
+      ⨾ await then_code 1 then_kept (method (known 1) future_trait 0 []) future_place polled nothing
+          (call nothing (function discard_id [ known 0, known 2 ]) [ copy future_place ]
+            ⨾ call value (function unboxed_id [ known 3 ]) [ copy value_place ]
+            ⨾ complete then_code (copy value))
+
+abbrev pub then_drop : Function
+then_drop = async_drop then_code λ future_place value_place future value polled nothing.
+    let on_cancel =
+      call nothing (function discard_id [ known 0, known 2 ]) [ copy future_place ]
+      ⨾ call nothing (function discard_id [ known 3, known 4 ]) [ copy value_place ]
+      ⨾ returns_nothing in
+    by_state then_code [ restore_all (frame_code then_code) then_parameters on_cancel,
+      restore_all (frame_code then_code) then_kept on_cancel ]
+
+-- ---- A linear future. It can't drop what it awaits, so it has a `finish` and no drop.
+--
+--     async fn close() { linear_yield_now().await }
+
+abbrev pub close_definition : TypeDefinition
+close_definition = frame_definition 0 [ maybe_uninit bool ]
+
+abbrev pub close : Function
+close = creating [] (named close_type) [ bool ]
+
+abbrev pub close_code : AsyncCode
+close_code = record {
+  generics = over 0 polled_terms;
+  frame = named close_type;
+  poll = generic 1;
+  state_count = 2;
+  variables = [ non_null, bool, generic 1, unit ];
+}
+
+abbrev pub close_poll : Function
+close_poll = async_poll close_code [] λ future made polled nothing.
+    call made (function yield_now_id []) []
+    ⨾ point_at (frame_code close_code) future 0
+    ⨾ store (at future bool) (copy made)
+    ⨾ await close_code 1 [ pointing future 0 ] (function yield_now_poll_id []) future polled nothing
+        (call nothing (function do_nothing_id []) [ copy future ]
+          ⨾ complete close_code (constant unit 0))
+
+abbrev pub close_finish : Function
+close_finish = async_drop close_code λ future made polled nothing.
+    by_state close_code [ abort user_abort ⨾ skip,
+      restore_all (frame_code close_code) [ pointing future 0 ] (abort user_abort ⨾ skip) ]
+
+-- ---- A generator.
+--
+--     gen fn items(all: &[u8]) -> u8 { for x in all { yield *x } }
+
+--     enum Step { Yielded(u8), Complete }
+abbrev pub step_definition : TypeDefinition
+step_definition = enum [ [ byte ], [] ]
+
+-- A `&[u8]` is a pointer and a length.
+abbrev pub slice_definition : TypeDefinition
+slice_definition = enum [ [ non_null, usize ] ]
+
+-- Its slots are all and the index.
+abbrev pub items_definition : TypeDefinition
+items_definition = frame_definition 0 [ named slice_type, maybe_uninit usize ]
+
+abbrev pub items : Function
+items = creating [ named slice_type ] (named items_type) [ usize ]
+
+abbrev pub items_code : FrameCode
+items_code = record { ty = named items_type; cursor = 2 }
+
+abbrev pub items_parameters : List Kept
+items_parameters = [ copied 3 0 (named slice_type) ]
+
+abbrev pub items_kept : List Kept
+items_kept = items_parameters ++ [ copied 4 1 usize ]
+
+abbrev pub items_resume : Function
+items_resume = resumed (record {
+  function =
+      fn [ non_null ] (named step_type) [ int u32, non_null, named slice_type, usize, usize, bool,
+          non_null, raw_pointer, byte, named step_type ]
+        λ self tag cursor all i n more start element x result.
+          label 0
+          ⨾ restore_all items_code items_parameters (
+              i ≔ operand (word 0)
+              ⨾ block (
+                  loop (
+                    n ≔ extract (copy all) 0 1
+                    ⨾ more ≔ binary lt usize (copy i) (copy n)
+                    ⨾ Statement.cond (copy more) skip (exit 1 ⨾ skip)
+                    ⨾ start ≔ extract (copy all) 0 0
+                    ⨾ n ≔ intrinsic addr [ copy start ]
+                    ⨾ n ≔ binary (add strict) usize (copy n) (copy i)
+                    ⨾ element ≔ intrinsic with_addr [ copy start, copy n ]
+                    ⨾ x ≔ load (at element byte)
+                    ⨾ i ≔ binary (add strict) usize (copy i) (word 1)
+                    ⨾ result ≔ construct (named step_type) 0 [ copy x ]
+                    ⨾ yield items_code 1 items_kept (copy result) skip)
+                  ⨾ skip)
+              ⨾ set_state items_code 2
+              ⨾ result ≔ construct (named step_type) 1 []
+              ⨾ return (copy result)
+              ⨾ skip);
+  tag = field_of (whole_frame items_code) 0 0;
+  tag_local = 1;
+  label_count = 2;
+})
+
+abbrev pub items_drop : Function
+items_drop =
+    fn [ non_null ] unit [ int u32, non_null, named slice_type, usize ] λ self tag cursor all i.
+      tag ≔ load (field_of (whole_frame items_code) 0 0)
+      ⨾ switch (copy tag) (
+          state_arms 0 [ restore_all items_code items_parameters returns_nothing,
+            restore_all items_code items_kept returns_nothing ])
+      ⨾ skip

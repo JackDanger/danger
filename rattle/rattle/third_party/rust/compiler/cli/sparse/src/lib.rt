@@ -1,0 +1,134 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Writing a rope to a new file.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.sparse_file.specs.Internal.Sparse use Gathers, Puts, place };
+ghost { from Rattle.sparse_file.specs.Writing use MayWrite, Writes };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from native.List use replicate };
+
+use object::Rope;
+use std::fs::File;
+use std::fs::logged::Logged;
+use std::io::{self, ErrorKind};
+
+const BUFFER_BYTES: usize = 64 << 10;
+
+/// A file system stores whole blocks, so skipping less than one saves nothing.
+const BLOCK_BYTES: usize = 4096;
+
+/// `EINTR`
+const INTERRUPTED: i32 = 4;
+
+/// Skips long runs of zeros. A new file reads as zeros there, and most file systems don't store them.
+pub fn write_rope(file: &mut File, rope: &Rope) -> io::Result<()>
+    requires { MayWrite File-ghosts.allows file.old }
+    ensures { IfOk result λ _. Writes file.old [] file.new rope.now }
+{
+    // The last byte fixes the file's size.
+    if let Some(last) = rope.len().checked_sub(1) {
+        write_all_at(file, &[0], last)?;
+    }
+
+    let mut out = Buffered {
+        offset: 0,
+        bytes: Vec::new(),
+    };
+    for run in rope.runs() {
+        let (bytes, zeros) = run.parts();
+        out.write(file, bytes)?;
+        out.write_zeros(file, zeros)?;
+    }
+    out.flush(file)
+}
+
+/// Gathers short writes, which are to go at `offset`.
+#[derive(Drop)]
+struct Buffered {
+    offset: usize,
+    bytes: Vec<u8>,
+}
+
+impl Buffered {
+    fn write(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()>
+        requires allowed { MayWrite File-ghosts.allows file.old }
+        requires fits { self.old.offset + length self.old.bytes + length bytes.now < 2 ^ 64 }
+        ensures allowed { IfOk result λ _. MayWrite File-ghosts.allows file.new }
+        ensures gathers {
+            IfOk result λ _.
+              Gathers (place file.old self.old.offset self.old.bytes) bytes.now
+                (place file.new self.new.offset self.new.bytes)
+        }
+    {
+        if self.bytes.len() + bytes.len() > BUFFER_BYTES {
+            self.flush(file)?;
+        }
+        if bytes.len() < BUFFER_BYTES {
+            self.bytes.extend_from_slice(bytes);
+            return Ok(());
+        }
+
+        write_all_at(file, bytes, self.offset)?;
+        self.offset += bytes.len();
+        Ok(())
+    }
+
+    fn write_zeros(&mut self, file: &mut File, count: usize) -> io::Result<()>
+        requires allowed { MayWrite File-ghosts.allows file.old }
+        requires fits { self.old.offset + length self.old.bytes + count < 2 ^ 64 }
+        ensures allowed { IfOk result λ _. MayWrite File-ghosts.allows file.new }
+        ensures gathers {
+            IfOk result λ _.
+              Gathers (place file.old self.old.offset self.old.bytes) (replicate count 0)
+                (place file.new self.new.offset self.new.bytes)
+        }
+    {
+        if count < BLOCK_BYTES {
+            self.bytes.resize(self.bytes.len() + count, 0);
+            return Ok(());
+        }
+
+        self.flush(file)?;
+        self.offset += count;
+        Ok(())
+    }
+
+    fn flush(&mut self, file: &mut File) -> io::Result<()>
+        requires allowed { MayWrite File-ghosts.allows file.old }
+        requires fits { self.old.offset + length self.old.bytes < 2 ^ 64 }
+        ensures allowed { IfOk result λ _. MayWrite File-ghosts.allows file.new }
+        ensures gathers {
+            IfOk result λ _.
+              Gathers (place file.old self.old.offset self.old.bytes) []
+                (place file.new self.new.offset self.new.bytes)
+        }
+        ensures empty { IfOk result λ _. self.new.bytes ≡ [] }
+    {
+        write_all_at(file, &self.bytes, self.offset)?;
+        self.offset += self.bytes.len();
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
+fn write_all_at(file: &mut File, bytes: &[u8], offset: usize) -> io::Result<()>
+    requires allowed { MayWrite File-ghosts.allows file.old }
+    requires fits { offset + length bytes.now < 2 ^ 64 }
+    ensures allowed { IfOk result λ _. MayWrite File-ghosts.allows file.new }
+    ensures puts { IfOk result λ _. Puts file.old offset bytes.now file.new }
+{
+    let mut done = 0;
+    while done < bytes.len() {
+        match file.write_at(bytes.split_at(done).1, offset + done) {
+            Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
+            Ok(count) => done += count,
+            Err(error) if error.raw_os_error() == Some(INTERRUPTED) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}

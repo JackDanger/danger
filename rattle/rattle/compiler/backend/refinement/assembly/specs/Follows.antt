@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for x86-64 to run assembled code as the small machine does.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembly_theory.specs.Features use FEATURES
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers as Real, Step
+from RattleAssembly.Encoding use assemble, size_of
+from RattleAssembly.Machine use
+    Instruction, Memory, Rights, Takes, after_label, jump, jump_if, label, perform
+from RattleAssembly.Operations use Condition, Operation, step_of, test
+from RattleAssembly.State use Register, Registers, number
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Init use if◌then◌else◌
+from X86.State.Regs use Gpr-ofNumber
+from X86User.Machine.UserConfig use Supports
+from native.List use get_or, length
+from std.Bool use Bool, beq, cond, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## States
+
+abbrev pub IfKnown : Option Bool → Bool → Type 0
+IfKnown none _ = Unit
+IfKnown (some ours) real = real ≡ ours
+
+-- The bits of a vector that Linux has turned on.
+abbrev pub enabled : Host → ℕ → ℕ
+enabled host n = n % 2 ^ (if host.config.xcr0.zmmHi256 then 512 else 256)
+
+pub record Shows (host : Host) (s : Registers) (pc : ℕ) (real : Real) : Type 0 where
+  pub is_at : toNat real.rip ≡ pc
+  pub general : (r : Register) → toNat (Table.get real.gpr (Gpr-ofNumber (number r))) ≡ s.general r
+  pub vector : (n : ℕ)
+      → n < 32
+      → (enabled host (toNat (Table.get real.vec (ofNat 5 n))) ≡ enabled host (s.vector n))
+        × s.vector n < 2 ^ 512
+  pub mask :
+      (n : ℕ) → n < 8 → toNat (Table.get real.mask (record { number = ofNat 3 n })) ≡ s.mask n
+  pub carry : IfKnown s.flags.carry real.flags.cf
+  pub zero : IfKnown s.flags.zero real.flags.zf
+  pub sign : IfKnown s.flags.sign real.flags.sf
+  pub less : IfKnown s.flags.less (not (beq real.flags.sf real.flags.of))
+
+-- ## Code
+
+pub record IsVersion3 (host : Host) : Type 0 where
+  pub has_features : Supports host.config FEATURES
+  pub enables_avx : host.config.osxsave && host.config.xcr0.sse && host.config.xcr0.avx ≡ true
+
+pub record HasBytes (image : Image) (start : ℕ) (bytes : List ℕ) : Type 0 where
+  pub each : (j : ℕ)
+      → j < length bytes
+      → (image.bytes (start + j) ≡ some (get_or bytes j 0))
+        × (in_range image.code (start + j) ≡ true)
+        × get_or bytes j 0 < 256
+  pub is_low : start + length bytes < 2 ^ 47
+
+pub record HasCode (host : Host) (image : Image) (start : ℕ) (code : List Instruction)
+    : Type 0 where
+  pub bytes : List ℕ
+  pub assembles : assemble host.uses_avx512 code ≡ some bytes
+  pub has_bytes : HasBytes image start bytes
+
+abbrev pub total_size : List Instruction → ℕ
+total_size [] = 0
+total_size (it ∷ rest) = size_of it + total_size rest
+
+-- The part of the code that is left begins at `pc`.
+pub record IsAt (start : ℕ) (code rest : List Instruction) (pc : ℕ) : Type 0 where
+  pub before : List Instruction
+  pub splits : code ≡ before ++ rest
+  pub is_after : pc ≡ start + total_size before
+
+-- ## Steps
+
+pub record Within (rights : Rights) (readable writable : ℕ → Bool) : Type 0 where
+  pub reads : (address : ℕ) → rights.Reads address → (readable address ≡ true) × address < 2 ^ 63
+  pub writes : (address : ℕ) → rights.Writes address → (writable address ≡ true) × address < 2 ^ 63
+
+mod _ (host : Host) (image : Image) (start : ℕ) (code : List Instruction) where
+  abbrev pub Before : List Instruction → Registers → Real → Type 0
+  Before rest s real = (pc : ℕ) × IsAt start code rest pc × Shows host s pc real
+
+  -- The next instruction keeps to its rights, and leaves the processor before `rest`.
+  abbrev pub Leads :
+      (readable writable : ℕ → Bool) → Cpu Real → List Instruction → Registers → Memory → Type 0
+  Leads readable writable cpu rest s m =
+      MayRun host image (plain readable writable) cpu
+      × ((after : Cpu Real)
+          → Step host image (plain readable writable) cpu after
+          → Before rest s after.registers × (after.bytes ≡ m))
+
+  pub record Follows (readable writable : ℕ → Bool) (cpu : Cpu Real) (rest : List Instruction)
+      (s : Registers) : Type 1 where
+    pub passes : (n : ℕ) → Before (label n ∷ rest) s cpu.registers → Before rest s cpu.registers
+    pub jumps : (n : ℕ)
+        → Before (jump n ∷ rest) s cpu.registers
+        → Leads readable writable cpu (after_label n code) s cpu.bytes
+    pub branches : (c : Condition) (n : ℕ) (is_taken : Bool)
+        → Before (jump_if c n ∷ rest) s cpu.registers
+        → test c s.flags ≡ some is_taken
+        → Leads readable writable cpu (cond is_taken (after_label n code) rest) s cpu.bytes
+    pub performs : (it : Operation) (rights : Rights) (s' : Registers) (m' : Memory)
+        → Before (perform it ∷ rest) s cpu.registers
+        → ((address : ℕ) → cpu.bytes address < 256)
+        → Within rights readable writable
+        → Takes rights (step_of it s) cpu.bytes s' m'
+        → Leads readable writable cpu rest s' m'

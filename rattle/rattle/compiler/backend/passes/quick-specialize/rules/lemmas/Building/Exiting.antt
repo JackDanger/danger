@@ -1,0 +1,544 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An exit takes back the blocks that have just ended.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_rules.specs.Building use
+    AreLinked, IsBuilt, IsExit, IsOpenAt, IsRow, IsTrailing, IsWritten, KeepsOpen, KeepsTypes,
+    Lasts, RowsLast, State, is_lasting, is_target, no_index
+from Rattle.specializer_rules.specs.Lemmas.Building.Extending use still_open
+from Rattle.specializer_rules.specs.Lemmas.Building.Lasting use
+    begins_itself, lasts_itself, lasts_then, same_chain, types_then
+from Rattle.specializer_rules.specs.Lemmas.Building.Linking use Relinked, is_loop, relinked
+from Rattle.specializer_rules.specs.Lemmas.Building.Listing use
+    exit_is_inside, is_last_or_earlier, op_is_inside, row_beyond, row_end, row_found, row_front,
+    row_is
+from Rattle.specializer_rules.specs.Lemmas.Open.Opening use opens
+from Rattle.specializer_rules.specs.Moves use Retargets, linked, marker, renaming
+from Rattle.specializer_rules.specs.Open use AreLike, IsLike, IsTargeted, row
+from RattleLanguage.Syntax use block, exit, store
+use RattleLanguage.Value
+from RattleLists.Cases use same_or_not
+from RattleLists.Elements use at_front, is_below
+from RattleLists.Ends use length_next
+from RattleSpecializer.Code use Instruction, Listing, Op
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use at
+from RattleTables.Table use IsIn
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What no scene is needed for
+
+-- Only rows of blocks, loops and exits have changed.
+pub record Rewrites (old new : State) (below : ℕ) (Gains : ℕ → Type 0) : Type 0 where
+  pub is : new ≡ record old { out = new.out; is_reachable = new.is_reachable }
+  pub lasts : Lasts old new
+  pub types : KeepsTypes old new
+  pub opens : KeepsOpen old.out new.out below
+  pub gains : (other : ℕ) → IsTargeted new.out other → IsTargeted old.out other ⊎ Gains other
+
+pub rewrites_itself :
+    (state : State) (below : ℕ) (Gains : ℕ → Type 0) → Rewrites state state below Gains
+rewrites_itself state _ _ = record {
+  is = refl;
+  lasts = lasts_itself state;
+  types = λ _ _ _. refl;
+  opens = λ _ _ p. p;
+  gains = λ _ p. inl p;
+}
+
+pub rewrites_then : {a b c : State} {below : ℕ} {Gains : ℕ → Type 0}
+    → Rewrites a b below Gains
+    → Rewrites b c below Gains
+    → Rewrites a c below Gains
+rewrites_then {c = c} one two = record {
+  is =
+      two.is ∙ ap (λ (it : State). record it { out = c.out; is_reachable = c.is_reachable }) one.is;
+  lasts =
+      lasts_then (inl (omega only (ap (λ (it : State). length it.trail) one.is))) one.lasts
+        two.lasts;
+  types = types_then one.lasts two.lasts one.types two.types;
+  opens = λ other p q. two.opens other p (one.opens other p q);
+  gains = λ other p. elim (two.gains other p) [ inl q ↦ one.gains other q | inr q ↦ inr q ];
+}
+
+pub record IsLeaving (old now : State) (target : ℕ) : Type 0 where
+  pub rewrites : Rewrites old now (2 ^ 32) λ other. other ≡ target
+  pub built : IsBuilt now
+  pub is_open : IsOpenAt now.out target
+
+pub leaving_starts :
+    (old : State) (target : ℕ) → IsBuilt old → IsOpenAt old.out target → IsLeaving old old target
+leaving_starts old target built is_open = record {
+  rewrites = rewrites_itself old _ _;
+  built = built;
+  is_open = is_open;
+}
+
+pub same_out : (state : State) (out : Listing) (is_reachable : Bool)
+    → RowsLast state.out out
+    → ((position : ℕ)
+        → (row state.out position).op ≡ Op.block
+        → (position < length out)
+          × ((((row out position).op ≡ Op.block)
+                × ((row out position).a ≡ (row state.out position).a))
+              ⊎ ((row out position).op ≡ Op.nothing)))
+    → Lasts state (record state { out = out; is_reachable = is_reachable })
+same_out state _ _ rows blocks = record {
+  rows = rows;
+  blocks = blocks;
+  variables = λ _ entry found. (entry, found, refl);
+  store = begins_itself state.store;
+  untouched = λ _ _ _ _ it. it;
+}
+
+mod _ (front : Listing) (end : Instruction) (is_end : end.op ≡ Op.end_block) (target : ℕ) where
+  abbrev pub whole : Listing
+  whole = front ++ [ end ]
+
+  pub kept : (position : ℕ)
+      → ¬ ((row whole position).op ≡ Op.end_block) ⊎ (position < length front)
+      → row whole position ≡ row front position
+  kept position (inr inside) = row_front front end position inside
+  kept position (inl other) = elim (is_last_or_earlier front end position) [
+    | inl same ↦ same
+    | inr last ↦ absurd (other (rw (last, row_end front end) is_end))
+  ]
+
+  in_whole : (position to : ℕ) → IsExit front position to → IsExit whole position to
+  in_whole position _ p = rw (kept position (inr (exit_is_inside front position p.0))) p
+
+  at_front_too : (position to : ℕ) → IsExit whole position to → IsExit front position to
+  at_front_too position _ p = rw (kept position (inl λ q. cc only (q, p.0))) at p
+
+  pub record CanRetarget : Type 0 where
+    pub links : AreLinked front
+    pub is_block : (row front end.c).op ≡ Op.block
+    pub is_one : is_target (row front target).op ≡ true
+    pub is_outside : target < end.c
+    pub is_inside : end.c < length front
+    pub is_used : IsTargeted front end.c
+
+  pub can_retarget : AreLinked whole → IsOpenAt whole target → CanRetarget
+  can_retarget links is_open =
+      let ((at, p, q), is_block, below) =
+        rw (row_end front end) at (links.needed (length front) (rw (row_end front end) is_end)) in
+      let is_one : is_target (row front target).op ≡ true =
+        rw (kept target (inl λ r. false≢true (rw r at is_open.is_one))) at is_open.is_one in
+      record {
+        links = record {
+          linked = λ other is.
+              let same = kept other (inr (op_is_inside front other λ r. false≢true (rw r at is))) in
+              let it = links.linked other (rw same is) in
+              record {
+                exits = it.exits;
+                chain = rw (← same) (
+                    same_chain whole front it.exits _
+                      (λ position r.
+                        ap (λ (own : Instruction). own.b)
+                          (sym (kept position (inl λ s. cc only (s, (it.are_exits position r).0)))))
+                      it.chain);
+                are_exits = λ position r. at_front_too position other (it.are_exits position r);
+                has_all = λ position r. it.has_all position (in_whole position other r);
+              };
+          targets = λ position to r.
+              let (earlier, is) = links.targets position to (in_whole position to r) in
+              (earlier, rw (kept to (inl λ s. false≢true (rw s at is))) at is);
+          plain = λ position r.
+              let same = kept position (inr (exit_is_inside front position r)) in
+              rw (← same) (links.plain position (rw same r));
+          needed = λ other is.
+              let same = kept other (inr (op_is_inside front other λ r. cc only (r, is))) in
+              let ((position, r, s), block_there, earlier) =
+                rw same at (links.needed other (rw same is)) in
+              ((position, (at_front_too position _ (r, s)).0, (at_front_too position _ (r, s)).1),
+                rw (kept _ (inl λ t. cc only (t, block_there))) at block_there, earlier);
+          ends_once = λ a b (r, s) same.
+              let first = kept a (inr (op_is_inside front a λ t. cc only (t, r))) in
+              let second = kept b (inr (op_is_inside front b λ t. cc only (t, s))) in
+              links.ends_once a b (rw first r, rw second s) (rw (first, second) same);
+        };
+        is_block = rw (kept end.c (inr below)) at is_block;
+        is_one = is_one;
+        is_outside = rw (row_end front end) at (
+            is_open.not_ended (length front) (rw (row_end front end) is_end)
+              (op_is_inside front target λ r. false≢true (rw r at is_one)));
+        is_inside = below;
+        is_used = (at, (at_front_too at _ (p, q)).0, (at_front_too at _ (p, q)).1);
+      }
+
+  mod _ (links : AreLinked whole) (is_open : IsOpenAt whole target) (new : Listing)
+      (it : Retargets front new end.c target []) where
+    abbrev gone : ℕ
+    gone = end.c
+
+    pub like : (position : ℕ)
+        → ¬ (position ≡ gone)
+        → IsLike (renaming gone target) (row front position) (row new position)
+    like position p = it.like position p λ never. never
+
+    not_gone : (position : ℕ) → ¬ ((row new position).op ≡ Op.nothing) → ¬ (position ≡ gone)
+    not_gone position other same = other (rw (same, it.dropped) refl)
+
+    pub still_leaves :
+        (position to : ℕ) → ¬ (to ≡ gone) → IsExit whole position to → IsExit new position to
+    still_leaves position to other p =
+        let (is, goes) = at_front_too position to p in
+        let same = like position λ q. cc only (q, is, (can_retarget links is_open).is_block) in
+        (same.op ∙ is, same.target is ∙ grind_qf only (goes, other))
+
+    pub now_leaves : (position : ℕ) → IsExit front position gone → IsExit new position target
+    now_leaves position (is, goes) =
+        let same = like position λ q. cc only (q, is, (can_retarget links is_open).is_block) in
+        (same.op ∙ is, same.target is ∙ grind_qf only goes)
+
+    pub left_before : (position to : ℕ)
+        → IsExit new position to
+        → IsExit whole position to ⊎ ((to ≡ target) × IsExit whole position gone)
+    left_before position to (is, goes) =
+        let same = like position (not_gone position λ q. cc only (q, is)) in
+        let was = sym same.op ∙ is in
+        elim (same_or_not (row front position).c gone) [
+          | inl p ↦ inr (grind_qf only (goes, same.target was, p), in_whole position gone (was, p))
+          | inr p ↦ inl (in_whole position to (was, grind_qf only (goes, same.target was, p)))
+        ]
+
+    pub was_op : (position : ℕ) (op : Op)
+        → ¬ (op ≡ Op.nothing)
+        → (row new position).op ≡ op
+        → ((row whole position).op ≡ op) × (position < length front) × ¬ (position ≡ gone)
+    was_op position _ other is =
+        let differs = not_gone position λ p. other (sym is ∙ p) in
+        let inside : position < length front =
+          rw (← it.same_length) (op_is_inside new position λ p. other (sym is ∙ p)) in
+        (rw (kept position (inr inside)) (sym (like position differs).op ∙ is), inside, differs)
+
+    pub trailed : (position : ℕ) → IsTrailing new position → IsTrailing whole position
+    trailed _ trailing later p q =
+        let which : (later ≡ length front) ⊎ (later < length front) =
+          omega only (q, length_next front end) in
+        elim which [
+          | inl last ↦ rw (last, row_end front end) is_end
+          | inr inside ↦
+              (was_op later _ (λ r. cc only r) (trailing later p (rw it.same_length inside))).0
+        ]
+
+    pub like_below : AreLike (λ other. other) whole new 0 gone
+    like_below position _ below =
+        let inside : position < length front =
+          omega only (below, (can_retarget links is_open).is_inside) in
+        let same = like position λ p. omega only (p, below) in
+        (rw (kept position (inr inside)) (record {
+          op = same.op;
+          folds = same.folds;
+          target = λ is.
+              let earlier = (links.targets position _ (in_whole position _ (is, refl))).0 in
+              let other : ¬ ((row front position).c ≡ gone) = λ p. omega only (p, earlier, below) in
+              same.target is ∙ grind_qf only other;
+          start = same.start;
+        }),
+          refl)
+
+    ended_before : (position : ℕ)
+        → (row new position).op ≡ Op.end_block
+        → ((row whole position).op ≡ Op.end_block)
+          × ((row new position).c ≡ (row whole position).c)
+          × ((row new position).a ≡ (row whole position).a)
+          × (position < length front)
+    ended_before position is =
+        let (was, inside, differs) = was_op position _ (λ p. cc only p) is in
+        let same = kept position (inr inside) in
+        let (p, q) = (like position differs).start (rw same at was) in
+        (was, rw same p, rw same q, inside)
+
+    stays_open : (other : ℕ) → IsOpenAt whole other → IsOpenAt new other
+    stays_open other was =
+        let inside = op_is_inside whole other λ p. false≢true (rw p at was.is_one) in
+        let same = kept other (inl λ p. false≢true (rw p at was.is_one)) in
+        let below : other < gone = rw (row_end front end) at (
+          was.not_ended (length front) (rw (row_end front end) is_end)
+            (op_is_inside front other λ p. false≢true (rw (same, p) at was.is_one))) in
+        record {
+          is_one = rw (like_below other (omega only) below).0.op was.is_one;
+          not_ended = λ position is p.
+              let (ended, same_start, _, _) = ended_before position is in
+              rw same_start (was.not_ended position ended p);
+        }
+
+    ends_once :
+        (position : ℕ) → (row front position).op ≡ Op.end_block → ¬ ((row front position).c ≡ gone)
+    ends_once position is same =
+        let inside = op_is_inside front position λ p. cc only (p, is) in
+        omega only (inside,
+          links.ends_once position (length front)
+            (rw (kept position (inr inside)) is, rw (row_end front end) is_end)
+            (rw (kept position (inr inside), row_end front end) same))
+
+    new_links : AreLinked new
+    new_links = record {
+      ends_once = λ a b (p, q) same.
+          let (first, first_start, _, _) = ended_before a p in
+          let (second, second_start, _, _) = ended_before b q in
+          links.ends_once a b (first, second) (sym first_start ∙ same ∙ second_start);
+      linked = it.chains;
+      targets = λ position to p. elim (left_before position to p) [
+        | inl q ↦
+            let (earlier, is) = links.targets position to q in
+            let other : ¬ (to ≡ gone) = λ r.
+              let leaves_it = now_leaves position (at_front_too position gone (q.0, q.1 ∙ r)) in
+              omega only (leaves_it.1, p.1, r, (can_retarget links is_open).is_outside) in
+            (earlier, rw ((like to other).op, ← kept to (inl λ s. false≢true (rw s at is))) is)
+        | inr (q, r) ↦
+            (omega only
+                (q, (links.targets position gone r).0, (can_retarget links is_open).is_outside),
+              rw q (stays_open target is_open).is_one)
+      ];
+      plain = λ position is.
+          let (was, inside, differs) = was_op position _ (λ p. cc only p) is in
+          (like position differs).folds
+          ∙ rw (← kept position (inr inside)) (links.plain position was);
+      needed = λ position is.
+          let (ended, same_start, _, inside) = ended_before position is in
+          let ((at, p, q), is_block, earlier) = links.needed position ended in
+          let same = kept position (inr inside) in
+          let other : ¬ ((row whole position).c ≡ gone) =
+            rw same (ends_once position (rw same at ended)) in
+          let leaves_it = still_leaves at _ other (p, q) in
+          rw same_start ((at, leaves_it.0, leaves_it.1),
+            (like _ other).op ∙ rw (← kept _ (inl λ s. cc only (s, is_block))) is_block, earlier);
+    }
+
+    mod _ (now : State) (is_whole : now.out ≡ whole) (is_reachable : Bool)
+        (falls : end.a ≡ 0 → is_reachable ≡ false) where
+      still_written : IsWritten whole now.is_reachable → IsWritten new is_reachable
+      still_written written = record {
+        links = λ _. new_links;
+        after_exit = λ position is.
+            let (was, inside, _) = was_op position _ (λ p. cc only p) is in
+            let (no_exit, no_fall, _) = written.after_exit position was in
+            (λ p. no_exit (was_op _ _ (λ q. cc only q) p).0,
+              λ p. let (ended, _, same, _) = ended_before _ p in same ∙ no_fall ended,
+              λ p.
+                let last : suc position ≡ length front = p ∙ it.same_length in
+                falls (
+                  rw (last, row_end front end) at (no_fall (rw (last, row_end front end) is_end))));
+      }
+
+      in_front_too : (position : ℕ)
+          → ¬ ((row whole position).op ≡ Op.end_block)
+          → position < length whole
+          → position < length front
+      in_front_too position other inside =
+          let which : (position ≡ length front) ⊎ (position < length front) =
+            omega only (inside, length_next front end) in
+          elim which [ inl last ↦ absurd (other (rw (last, row_end front end) is_end)) | inr p ↦ p ]
+
+      pub one_less : {old : State}
+          → IsLeaving old now target
+          → IsLeaving old (record now { out = new; is_reachable = is_reachable }) target
+      one_less leaving = record {
+        rewrites = rewrites_then leaving.rewrites (record {
+          is = refl;
+          lasts =
+              same_out now new is_reachable
+                (rw is_whole λ position own found lasts.
+                  let is = row_is whole position own found in
+                  let other : ¬ ((row whole position).op ≡ Op.end_block) =
+                    λ p. false≢true (rw (← is, p) at lasts) in
+                  let inside = in_front_too position other (is_below whole position found) in
+                  it.rows position own (sym (at_front front [ end ] position inside) ∙ found) lasts)
+                (rw is_whole λ position is.
+                  let other : ¬ ((row whole position).op ≡ Op.end_block) = λ p. cc only (p, is) in
+                  let same = kept position (inl other) in
+                  (rw it.same_length (
+                      in_front_too position other
+                        (op_is_inside whole position λ p. cc only (p, is))),
+                    elim (same_or_not position gone) [
+                      | inl p ↦ inr (rw (p, it.dropped) refl)
+                      | inr p ↦
+                          rw (it.blocks position p (rw same at is), same)
+                            (inl (rw same at is, refl))
+                    ]));
+          types = rw is_whole λ position is still.
+              let same = kept position (inl λ p. cc only (p, is)) in
+              rw (it.blocks position (not_gone position λ p. cc only (p, still)) (rw same at is),
+                  same)
+                refl;
+          opens = rw is_whole λ other _. stays_open other;
+          gains = rw is_whole λ other (position, p, q). elim (left_before position other (p, q)) [
+            | inl (r, s) ↦ inl (position, r, s)
+            | inr (r, _) ↦ inr r
+          ];
+        });
+        built = still_written (rw is_whole at leaving.built);
+        is_open = stays_open target is_open;
+      }
+
+-- ## The exit's own row
+
+mod _ (out : Listing) (target : ℕ) (links : AreLinked out) (is_open : IsOpenAt out target) where
+  abbrev longer : Listing
+  longer = out ++ [ marker Op.exit target ]
+
+  abbrev pub with_exit : Listing
+  with_exit = linked longer (length out) target
+
+  earlier : (position : ℕ) → ¬ (position ≡ length out) → row longer position ≡ row out position
+  earlier position other = elim (is_last_or_earlier out _ position) [
+    | inl same ↦ same
+    | inr last ↦ absurd (other last)
+  ]
+
+  target_inside : target < length out
+  target_inside = op_is_inside out target λ p. false≢true (rw p at is_open.is_one)
+
+  step : Relinked longer with_exit (length out) target
+  step =
+      relinked longer (length out) target (rw (row_end out _) refl)
+        (rw (earlier target λ p. omega only (p, target_inside)) is_open.is_one)
+        λ other is.
+          let same = earlier other λ p. false≢true (rw (p, row_end out _) at is) in
+          let it = links.linked other (rw same at is) in
+          let old_one : (at : ℕ) → IsIn at it.exits → ¬ (at ≡ length out) =
+            λ at p q. omega only (q, exit_is_inside out at (it.are_exits at p).0) in
+          record {
+            exits = it.exits;
+            chain = rw same (
+                same_chain out longer it.exits _
+                  (λ at p. ap (λ (own : Instruction). own.b) (earlier at (old_one at p))) it.chain);
+            are_exits = λ at p. (rw (earlier at (old_one at p)) (it.are_exits at p), old_one at p);
+            has_all = λ at p q. it.has_all at (rw (earlier at q) at p);
+          }
+
+  pub exit_length : length with_exit ≡ suc (length out)
+  exit_length = step.same_length ∙ length_next out _
+
+  pub exit_is_last :
+      IsExit with_exit (length out) target × ((row with_exit (length out)).folds ≡ false)
+  exit_is_last = rw step.leaves ((refl, refl), refl)
+
+  all_but_link : (position : ℕ)
+      → ¬ (position ≡ length out)
+      → (row with_exit position ≡ record (row out position) { b = (row with_exit position).b })
+        × (is_lasting (row out position).op ≡ true
+            → IsRow (row out position) (row with_exit position))
+  all_but_link position other = rw (← earlier position other) (elim (step.others position other) [
+    | inl same ↦ (rw same refl, λ _. inl same)
+    | inr (same, holds) ↦ (rw same refl,
+        λ lasts. elim holds [
+          | inl p ↦
+              inr (is_loop _ lasts (rw (earlier position other, p) is_open.is_one), rw same refl)
+          | inr p ↦ absurd (false≢true (rw p.0 at lasts))
+        ])
+  ])
+
+  pub like_before_exit : AreLike (λ other. other) out with_exit 0 (length out)
+  like_before_exit position _ inside =
+      (rw (all_but_link position λ p. omega only (p, inside)).0
+          (record { op = refl; folds = refl; target = λ _. refl; start = λ _. (refl, refl) }),
+        refl)
+
+  not_last : (position : ℕ) → ¬ ((row with_exit position).op ≡ Op.exit) → ¬ (position ≡ length out)
+  not_last _ other same = other (rw same exit_is_last.0.0)
+
+  was_exit : (position to : ℕ)
+      → IsExit with_exit position to
+      → IsExit out position to ⊎ ((position ≡ length out) × (to ≡ target))
+  was_exit position _ p = elim (same_or_not position (length out)) [
+    | inl last ↦ inr (last, sym (rw last at p.1) ∙ exit_is_last.0.1)
+    | inr other ↦ inl (rw (all_but_link position other).0 at p)
+  ]
+
+  was_end : (position : ℕ)
+      → (row with_exit position).op ≡ Op.end_block
+      → row with_exit position ≡ record (row out position) { b = (row with_exit position).b }
+  was_end position is = (all_but_link position (not_last position λ p. cc only (p, is))).0
+
+  same_at : (position : ℕ)
+      → ¬ ((row out position).op ≡ Op.nothing)
+      → row with_exit position ≡ record (row out position) { b = (row with_exit position).b }
+  same_at position other =
+      (all_but_link position λ p. omega only (p, op_is_inside out position other)).0
+
+  exit_links : length with_exit ≤ no_index → AreLinked with_exit
+  exit_links small = record {
+    linked = step.chains (omega only (small, exit_length));
+    targets = λ position to p. elim (was_exit position to p) [
+      | inl q ↦
+          let (below, is) = links.targets position to q in
+          (below, rw (same_at to λ r. false≢true (rw r at is)) is)
+      | inr (q, r) ↦
+          rw (q, r) (target_inside,
+              rw (same_at target λ s. false≢true (rw s at is_open.is_one)) is_open.is_one)
+    ];
+    plain = λ position is. elim (was_exit position _ (is, refl)) [
+      | inl q ↦ rw (same_at position λ r. cc only (r, q.0)) (links.plain position q.0)
+      | inr (q, _) ↦ rw q exit_is_last.1
+    ];
+    needed = λ position is.
+        let ((at, p, q), is_block, below) =
+          links.needed position (rw (was_end position is) at is) in
+        rw (was_end position is) ((at, rw (same_at at λ r. cc only (r, p)) p,
+            rw (same_at at λ r. cc only (r, p)) q),
+          rw (same_at _ λ r. cc only (r, is_block)) is_block, below);
+    ends_once = λ a b (p, q) same.
+        links.ends_once a b (rw (was_end a p) at p, rw (was_end b q) at q)
+          (rw (was_end a p, was_end b q) at same);
+  }
+
+  pub leaving_ends : {old now : State}
+      → (now.out ≡ out) × (now.is_reachable ≡ true)
+      → IsLeaving old now target
+      → IsLeaving old (record now { out = with_exit; is_reachable = false }) target
+  leaving_ends {now = now} (is_out, alive) leaving =
+      let written : IsWritten out true = rw (is_out, alive) at leaving.built in
+      record {
+        rewrites = rewrites_then leaving.rewrites (record {
+          is = refl;
+          lasts =
+              same_out now with_exit false
+                (rw is_out λ position own found lasts.
+                  let inside = is_below out position found in
+                  (_, row_found with_exit position (omega only (inside, exit_length)),
+                    rw (← row_is out position own found) (
+                      (all_but_link position λ p. omega only (p, inside)).1
+                        (rw (row_is out position own found) lasts))))
+                (rw is_out λ position is.
+                  (omega only (exit_length, op_is_inside out position λ p. cc only (p, is)),
+                    rw (same_at position λ p. cc only (p, is)) (inl (is, refl))));
+          types = rw is_out λ position is _. rw (same_at position λ p. cc only (p, is)) refl;
+          opens = rw is_out λ other _. still_open other;
+          gains = rw is_out λ other (position, p, q). elim (was_exit position other (p, q)) [
+            | inl (r, s) ↦ inl (position, r, s)
+            | inr (_, r) ↦ inr r
+          ];
+        });
+        built = record {
+          links = exit_links;
+          after_exit = λ position is. elim (was_exit position _ (is, refl)) [
+            | inr (last, _) ↦
+                rw (row_beyond with_exit (suc position) (omega only (last, exit_length)))
+                  (λ p. cc only p, λ p. cc only p, λ _. refl)
+            | inl (was, _) ↦
+                let (no_exit, no_fall, is_over) = written.after_exit position was in
+                (λ p. elim (was_exit (suc position) _ (p, refl)) [
+                  | inl q ↦ no_exit q.0
+                  | inr (q, _) ↦ false≢true (sym (is_over q))
+                ],
+                  λ p. rw (was_end _ p) (no_fall (rw (was_end _ p) at p)), λ _. refl)
+          ];
+        };
+        is_open = still_open target is_open;
+      }
+    where
+      still_open : (other : ℕ) → IsOpenAt out other → IsOpenAt with_exit other
+      still_open other was = record {
+        is_one = rw (same_at other λ p. false≢true (rw p at was.is_one)) was.is_one;
+        not_ended = λ position is p.
+            rw (was_end position is) (was.not_ended position (rw (was_end position is) at is) p);
+      }

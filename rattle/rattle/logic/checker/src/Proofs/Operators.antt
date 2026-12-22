@@ -1,0 +1,508 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Symbolic evaluation of a literal or an operator, at any type.
+mod Operators {𝓁} where
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleChecker.Operators {𝓁} use
+    are_keys_of, cast_code, has_arithmetic, has_cast, has_comparison, has_shift, has_unary,
+    is_a_char, is_literal, is_portable, is_wide_word, model_of_bits, same_mir, same_scalar
+from RattleChecker.Proofs.Tests {𝓁} use by_truth, is_less, never_both, same_number
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use unary_value
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits_iff
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use PointerSize, bits32, bits64, signed_word, unsigned_word
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value, eqb_Format, from_bits, is_signed, width
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, IsChar
+from RattleOwnership.Model use Model, number, number_of
+from RattleOwnership.References use scalar_model
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use or_nan, plain
+from RattleSep.Statements.Floats {𝓁} use Result, operation, scalar_result
+from RattleSep.Statements.Operands {𝓁} use same_bits
+from RattleSep.Statements.Symbolic use
+    Assigned, Frame, Typed, constant_in, int_constant_in, local_type, operand_in, operands_of,
+    types_of
+from RattleTyping.Proofs.Loans {𝓁} use each_of
+from RattleTyping.Proofs.Scalars {𝓁} use binary_in, cast_operand, convert_value, showing
+from RattleTyping.Rules.Operators {𝓁} use Operates, sort_for
+from RattleTyping.Scalars {𝓁} use
+    Conversion, Sort, are_keys, booleans, decode_scalar, exactly, floats, int_sort, integers,
+    literal_value, naturals, no_operators, sort_of, sort_ty
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_format : (a b : Format) → eqb_Format a b ≡ true → a ≡ b
+same_format binary32 binary32 _ = refl
+same_format binary64 binary64 _ = refl
+same_format _ _ e = never_both refl e
+
+pub scalar_is : (a b : Mir.Ty) → same_scalar a b ≡ true → a ≡ b
+scalar_is Mir.Ty.unit Mir.Ty.unit _ = refl
+scalar_is Mir.Ty.bool Mir.Ty.bool _ = refl
+scalar_is Mir.usize Mir.usize _ = refl
+scalar_is Mir.isize Mir.isize _ = refl
+scalar_is (Mir.Ty.int a) (Mir.Ty.int b) e = ap Mir.Ty.int (eq_of_eqb_IntTy a b e)
+scalar_is (Mir.Ty.float a) (Mir.Ty.float b) e = ap Mir.Ty.float (same_format a b e)
+scalar_is (Mir.Ty.maybe_nan a) (Mir.Ty.maybe_nan b) e = ap Mir.Ty.maybe_nan (same_format a b e)
+scalar_is _ _ e = never_both refl e
+
+pub mir_type_is : (a b : Mir.Ty) → same_mir a b ≡ true → a ≡ b
+mir_type_is Mir.raw_pointer Mir.raw_pointer _ = refl
+mir_type_is Mir.non_null Mir.non_null _ = refl
+mir_type_is (Mir.Ty.array a m) (Mir.Ty.array b n) e =
+    let (first, second) = each_of (same_mir a b) _ e in
+    λ i. Mir.Ty.array (mir_type_is a b first i) (same_number m n second i)
+mir_type_is (Mir.Ty.simd a m) (Mir.Ty.simd b n) e =
+    let (first, second) = each_of (same_mir a b) _ e in
+    λ i. Mir.Ty.simd (mir_type_is a b first i) (same_number m n second i)
+mir_type_is (Mir.Ty.named a) (Mir.Ty.named b) e = ap Mir.Ty.named (same_number a b e)
+mir_type_is (Mir.Ty.maybe_uninit a) (Mir.Ty.maybe_uninit b) e =
+    ap Mir.Ty.maybe_uninit (mir_type_is a b e)
+mir_type_is (Mir.Ty.generic a) (Mir.Ty.generic b) e = ap Mir.Ty.generic (same_number a b e)
+mir_type_is a b e = scalar_is a b e
+
+abbrev pub IsScalarTy : Mir.Ty → Type 0
+IsScalarTy ty = same_scalar ty ty ≡ true
+
+pub is_scalar_ty : (a b : Mir.Ty) → same_scalar a b ≡ true → IsScalarTy b
+is_scalar_ty a b e = subst (λ ty. same_scalar ty b ≡ true) (scalar_is a b e) e
+
+int_sort_ty : (t : Mir.IntTy) → Mir.Ty.int t ≡ sort_ty (int_sort t)
+int_sort_ty t =
+    by_truth (is_signed t)
+      (λ b. Mir.Ty.int t ≡ sort_ty (cond b (integers t) (naturals t (2 ^ width t)))) (λ _. refl)
+      λ _. refl
+
+-- ---- Two functions of a sort are equal if `refl` says so of their tables.
+
+record BySort (A : Type 0) : Type 0 where
+  on_natural : Mir.IntTy → ℕ → A
+  on_integer : Mir.IntTy → A
+  on_float : (A × A) × (A × A)
+  on_others : A × A
+
+abbrev tabulated : {A : Type 0} → (Sort → A) → BySort A
+tabulated f = record {
+  on_natural = λ t limit. f (naturals t limit);
+  on_integer = λ t. f (integers t);
+  on_float = ((f (floats (plain binary32)), f (floats (or_nan binary32))),
+      (f (floats (plain binary64)), f (floats (or_nan binary64))));
+  on_others = (f booleans, f no_operators);
+}
+
+by_sort : {A : Type 0} (f g : Sort → A) → tabulated f ≡ tabulated g → (s : Sort) → f s ≡ g s
+by_sort _ _ e (naturals t limit) = λ i. (e i).on_natural t limit
+by_sort _ _ e (integers t) = λ i. (e i).on_integer t
+by_sort f g e (floats ty) = each ty.format ty.is_maybe_nan
+  where
+    each : (format : Format) (b : Bool)
+        → let s = floats (record { format = format; is_maybe_nan = b }) in f s ≡ g s
+    each binary32 false = λ i. (e i).on_float.0.0
+    each binary32 true = λ i. (e i).on_float.0.1
+    each binary64 false = λ i. (e i).on_float.1.0
+    each binary64 true = λ i. (e i).on_float.1.1
+by_sort _ _ e booleans = λ i. (e i).on_others.0
+by_sort _ _ e no_operators = λ i. (e i).on_others.1
+
+-- If the operator is well typed at two sorts, evaluation gives what its rule expects.
+record Claim : Type 0 where
+  is_typed : Bool
+  actual : Option Result
+  expected : Option Result
+
+abbrev table_of : (Claim → Option Result) → (Sort → Sort → Claim) → Sort → BySort (Option Result)
+table_of side claim s = tabulated λ t. cond (claim s t).is_typed (side (claim s t)) none
+
+abbrev AlwaysHolds : (Sort → Sort → Claim) → Type 0
+AlwaysHolds claim =
+    tabulated (table_of (λ it. it.actual) claim) ≡ tabulated (table_of (λ it. it.expected) claim)
+
+at_sorts : (claim : Sort → Sort → Claim)
+    → AlwaysHolds claim
+    → (s t : Sort) → (claim s t).is_typed ≡ true
+    → (claim s t).actual ≡ (claim s t).expected
+at_sorts claim holds s t is_typed =
+    let it = claim s t in
+    let guarded = λ (side : Claim → Option Result) (u : Sort).
+      cond (claim s u).is_typed (side (claim s u)) none in
+    subst (λ b. cond b it.actual none ≡ cond b it.expected none) is_typed
+      (by_sort (guarded λ c. c.actual) (guarded λ c. c.expected)
+        (by_sort (table_of (λ c. c.actual) claim) (table_of (λ c. c.expected) claim) holds s) t)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
+  abbrev pub scalar_concrete : Mir.Ty → Concrete
+  scalar_concrete ty = scalar (sort_ty (sort_for ty))
+
+  pub record IsLiteral (ty : Mir.Ty) (bits : ℕ) : Type 0 where
+    pub value : Value
+    pub found : constant_in ty bits ≡ some (scalar_concrete ty, value)
+    pub model : scalar_model value ≡ model_of_bits ty bits
+
+  portable_is : (ty : Mir.Ty) (bits : ℕ) → is_portable ty bits ≡ true → IsLiteral ty bits
+  portable_is Mir.Ty.unit bits e = record {
+    value = Value.unit;
+    found = ap (constant_in Mir.Ty.unit) (sym (same_number 0 bits e));
+    model = refl;
+  }
+  portable_is (Mir.Ty.int t) bits e =
+      let r = Value.int t (from_bits t bits) in
+      record {
+        value = r;
+        found = λ i. only_if {A = Typed} (e i) (scalar (int_sort_ty t i), r);
+        model = refl;
+      }
+  portable_is Mir.usize bits e =
+      let r = literal_value S.declarations.target Mir.usize bits in
+      let other = int_constant_in (unsigned_word S.declarations.target) bits in
+      record {
+        value = r;
+        found = λ i. cond (e i) (some (scalar_concrete Mir.usize, r)) other;
+        model = refl;
+      }
+  portable_is Mir.isize bits e =
+      let r = literal_value S.declarations.target Mir.isize bits in
+      let other = int_constant_in (signed_word S.declarations.target) bits in
+      record {
+        value = r;
+        found = λ i. cond (e i) (some (scalar_concrete Mir.isize, r)) other;
+        model = λ i.
+            cond (sym e i) (number bits)
+              (scalar_model (Value.int Mir.i64 (from_bits Mir.i64 bits)));
+      }
+  portable_is Mir.raw_pointer _ e = never_both refl e
+  portable_is Mir.non_null _ e = never_both refl e
+  portable_is (Mir.array _ _) _ e = never_both refl e
+  portable_is (Mir.simd _ _) _ e = never_both refl e
+  portable_is (Mir.named _) _ e = never_both refl e
+  portable_is (Mir.maybe_uninit _) _ e = never_both refl e
+  portable_is (Mir.generic _) _ e = never_both refl e
+  portable_is ty bits e =
+      let r = literal_value S.declarations.target ty bits in
+      record {
+        value = r;
+        found = λ i. only_if {A = Typed} (e i) (scalar_concrete ty, r);
+        model = refl;
+      }
+
+  mod _ (is_wide : S.declarations.target.pointer_size ≡ bits64) where
+    abbrev words_at : PointerSize → Mir.IntTy × Mir.IntTy
+    words_at size =
+        let it = record S.declarations.target { pointer_size = size } in
+        (unsigned_word it, signed_word it)
+
+    abbrev pub wide_sort : sort_for Mir.isize ≡ int_sort Mir.i64
+    wide_sort i = integers (words_at (is_wide i)).1
+
+    pub as_wide :
+        (m : Model) → decode_scalar (sort_for Mir.isize) m ≡ decode_scalar (int_sort Mir.i64) m
+    as_wide m i = decode_scalar (wide_sort i) m
+
+    wide_is : (ty : Mir.Ty) (bits : ℕ)
+        → is_portable ty bits ≡ false
+        → is_wide_word ty bits ≡ true
+        → IsLiteral ty bits
+    wide_is Mir.usize bits large fitting =
+        let t = unsigned_word S.declarations.target in
+        let r = Value.int t (from_bits t bits) in
+        let in_range = ap (λ size. ltb bits (2 ^ width (words_at size).0)) is_wide ∙ fitting in
+        let bound = is_less bits (2 ^ 64) fitting in
+        record {
+          value = r;
+          found = λ i.
+              cond (large i) (some (scalar_concrete Mir.usize, Value.int t (pos bits)))
+                (only_if {A = Typed} (in_range i) (scalar_concrete Mir.usize, r));
+          model =
+              ap
+                (λ size. let u = (words_at size).0 in scalar_model (Value.int u (from_bits u bits)))
+                is_wide
+              ∙ ap (λ n. scalar_model (Value.int Mir.u64 n))
+                  (same_bits Mir.u64 bits ((fits_iff Mir.u64 (pos bits)).1 (omega, omega)));
+        }
+    wide_is Mir.isize bits large fitting =
+        let t = signed_word S.declarations.target in
+        let r = Value.int t (from_bits t bits) in
+        let in_range = ap (λ size. ltb bits (2 ^ width (words_at size).1)) is_wide ∙ fitting in
+        record {
+          value = r;
+          found = λ i.
+              cond (large i) (some (scalar_concrete Mir.isize, Value.int t (pos bits)))
+                (only_if {A = Typed} (in_range i) (scalar_concrete Mir.isize, r));
+          model = λ i.
+              let u = (words_at (is_wide i)).1 in
+              cond (sym large i) (number bits) (scalar_model (Value.int u (from_bits u bits)));
+        }
+    wide_is _ _ _ e = never_both refl e
+
+  pub literal_is : {has_wide_words : Bool}
+      → (has_wide_words ≡ true → S.declarations.target.pointer_size ≡ bits64)
+      → (ty : Mir.Ty) (bits : ℕ) → is_literal has_wide_words ty bits ≡ true
+      → IsLiteral ty bits
+  literal_is {has_wide_words} is_wide ty bits =
+      by_truth (is_portable ty bits)
+        (λ b. cond b true (has_wide_words && is_wide_word ty bits) ≡ true → IsLiteral ty bits)
+        (λ e _. portable_is ty bits e)
+        λ large e.
+          let both = each_of has_wide_words (is_wide_word ty bits) e in
+          wide_is (is_wide both.0) ty bits large both.1
+
+  pub keys_fit_sort : (has_wide_words : Bool)
+      → (has_wide_words ≡ true → S.declarations.target.pointer_size ≡ bits64)
+      → (ty : Mir.Ty) (keys : List ℕ) → are_keys_of has_wide_words ty keys ≡ true
+      → are_keys (sort_for ty) keys ≡ true
+  keys_fit_sort _ _ (Mir.Ty.int _) _ e = e
+  keys_fit_sort _ _ Mir.usize _ _ = refl
+  keys_fit_sort true is_wide Mir.isize keys e =
+      ap (λ sort. are_keys sort keys) (wide_sort (is_wide refl)) ∙ e
+  keys_fit_sort false _ Mir.isize keys e =
+      let target = S.declarations.target in
+      let (narrow, wide) =
+        each_of (are_keys (integers Mir.i32) keys) (are_keys (integers Mir.i64) keys) e in
+      elim target.pointer_size
+        as (λ size.
+          are_keys (sort_of (record target { pointer_size = size }) Mir.isize) keys ≡ true) [
+            | bits32 ↦ narrow
+            | bits64 ↦ wide
+          ]
+  keys_fit_sort _ _ _ _ e = never_both refl e
+
+  -- Evaluation sees only the type that a word stands for.
+  resolving : (f : Mir.Ty → Option Result) (ty : Mir.Ty)
+      → IsScalarTy ty
+      → ◌≡◌ {A = Option Result × Option Result}
+          (f Mir.usize, f Mir.isize)
+          (f (sort_ty (sort_for Mir.usize)), f (sort_ty (sort_for Mir.isize)))
+      → f ty ≡ f (sort_ty (sort_for ty))
+  resolving _ Mir.usize _ e = λ i. (e i).0
+  resolving _ Mir.isize _ e = λ i. (e i).1
+  resolving f (Mir.Ty.int t) _ _ = ap f (int_sort_ty t)
+  resolving _ Mir.Ty.unit _ _ = refl
+  resolving _ Mir.Ty.bool _ _ = refl
+  resolving _ (Mir.Ty.float _) _ _ = refl
+  resolving _ (Mir.Ty.maybe_nan _) _ _ = refl
+  resolving _ _ e _ = never_both refl e
+
+  abbrev pub typed_at : Sort → Value → Typed
+  typed_at s r = (scalar (sort_ty s), r)
+
+  abbrev pub giving_at : Mir.Mode → List Typed → Sort → Option Value → Option Result
+  giving_at mode operands s outcome =
+      some (mode, ((types_of operands, scalar (sort_ty s)), outcome))
+
+  operation_is :
+      (F : Frame) (A : Assigned) (x : ℕ) (expression : Mir.Rvalue) (operands : List Typed)
+      (c : Concrete) (result : Result)
+      → local_type F x ≡ some c
+      → traverse (operand_in A) (operands_of expression) ≡ some operands
+      → scalar_result F expression operands ≡ some result
+      → operation F A x expression ≡ some ((types_of operands, c), result)
+  operation_is F A x expression operands c result typed found evaluates =
+      let with_types = λ (d : Concrete) (all : List Typed) (it : Option Result).
+        bind {B = (List Concrete × Concrete) × Result} it λ r. some ((types_of all, d), r) in
+      (λ i.
+        bind (typed i) λ d. bind (found i) λ all. with_types d all (scalar_result F expression all))
+      ∙ ap (with_types c operands) evaluates
+
+  mod _ (F : Frame) (source : Mir.Operand) (a : Value) where
+    abbrev a_claim : Bool → Mir.Rvalue → List Typed → Sort → Option Value → Claim
+    a_claim is_typed expression operands s outcome = record {
+      is_typed = is_typed;
+      actual = scalar_result F expression operands;
+      expected = giving_at Mir.strict operands s outcome;
+    }
+
+    abbrev of_unary : Mir.UnaryOp → Sort → Sort → Claim
+    of_unary op s _ =
+        a_claim (has_unary op s) (Mir.unary op (sort_ty s) source) [ typed_at s a ] s
+          (unary_value op (showing s a))
+
+    -- Here and below, the first clauses only make antt split the last one.
+    unary_holds : (op : Mir.UnaryOp) → AlwaysHolds (of_unary op)
+    unary_holds (Mir.sqrt Mir.strict) = refl
+    unary_holds (Mir.to_whole Mir.strict _) = refl
+    unary_holds _ = refl
+
+    pub unary_evaluates : (op : Mir.UnaryOp) (ty : Mir.Ty)
+        → let s = sort_for ty in
+          IsScalarTy ty
+          → has_unary op s ≡ true
+          → scalar_result F (Mir.unary op ty source) [ typed_at s a ]
+            ≡ giving_at Mir.strict [ typed_at s a ] s (unary_value op (showing s a))
+    unary_evaluates op ty h is_typed =
+        let s = sort_for ty in
+        resolving (λ t. scalar_result F (Mir.unary op t source) [ typed_at s a ]) ty h refl
+        ∙ at_sorts (of_unary op) (unary_holds op) s s is_typed
+
+    abbrev of_cast : Conversion → Sort → Sort → Claim
+    of_cast how from to =
+        a_claim (has_cast how from to) (cast_code how (sort_ty from) (sort_ty to) source)
+          [ typed_at from a ] to (convert_value how (sort_ty to) (cast_operand how from to a))
+
+    cast_holds : (how : Conversion) → AlwaysHolds (of_cast how)
+    cast_holds exactly = refl
+    cast_holds _ = refl
+
+    cast_resolves : (how : Conversion) (from to : Mir.Ty) (it : Typed)
+        → let f = λ (t u : Mir.Ty). scalar_result F (cast_code how t u source) [ it ] in
+          IsScalarTy from
+          → IsScalarTy to
+          → f from to ≡ f (sort_ty (sort_for from)) (sort_ty (sort_for to))
+    cast_resolves how from to it p q =
+        let f = λ (t u : Mir.Ty). scalar_result F (cast_code how t u source) [ it ] in
+        resolving (λ t. f t to) from p (at_words how to).0
+        ∙ resolving (f (sort_ty (sort_for from))) to q (at_words how (sort_ty (sort_for from))).1
+      where
+        at_words : (way : Conversion) (other : Mir.Ty)
+            → let g = λ (t u : Mir.Ty). scalar_result F (cast_code way t u source) [ it ] in
+              let Same = λ (h : Mir.Ty → Option Result).
+                ◌≡◌ {A = Option Result × Option Result}
+                  (h Mir.usize, h Mir.isize)
+                  (h (sort_ty (sort_for Mir.usize)), h (sort_ty (sort_for Mir.isize))) in
+              Same (λ t. g t other) × Same (g other)
+        at_words exactly _ = (refl, refl)
+        at_words _ _ = (refl, refl)
+
+    pub cast_evaluates : (how : Conversion) (from to : Mir.Ty)
+        → let s = sort_for from in
+          let t = sort_for to in
+          IsScalarTy from
+          → IsScalarTy to
+          → has_cast how s t ≡ true
+          → scalar_result F (cast_code how from to source) [ typed_at s a ]
+            ≡ giving_at Mir.strict
+                [ typed_at s a ]
+                t
+                (convert_value how (sort_ty t) (cast_operand how s t a))
+    cast_evaluates how from to p q is_typed =
+        cast_resolves how from to (typed_at (sort_for from) a) p q
+        ∙ at_sorts (of_cast how) (cast_holds how) (sort_for from) (sort_for to) is_typed
+
+    pub operates_on_one :
+        (A : Assigned) (x : ℕ) (expression : Mir.Rvalue) (mode : Mir.Mode) (from to : Sort)
+        (outcome : Option Value)
+        → operands_of expression ≡ [ source ]
+        → operand_in A source ≡ some (typed_at from a)
+        → local_type F x ≡ some (scalar (sort_ty to))
+        → scalar_result F expression [ typed_at from a ]
+          ≡ giving_at mode [ typed_at from a ] to outcome
+        → Operates F A x expression mode [ source ] [ (from, a) ] to outcome
+    operates_on_one A x expression mode from to outcome sources found typed evaluates =
+        let is_operation =
+          operation_is F A x expression [ typed_at from a ] _ _ typed
+            (ap (traverse (operand_in A)) sources ∙ λ i.
+              bind {B = List Typed} (found i) λ it. some [ it ])
+            evaluates in
+        λ i. (sources i, [ found i ], is_operation i)
+
+    mod _ (other : Mir.Operand) (b : Value) where
+      abbrev of_binary :
+          (Sort → Sort → Bool) → (result : Sort → Sort) → Mir.BinaryOp → Sort → Sort → Claim
+      of_binary is_typed result op s t =
+          a_claim (is_typed s t) (Mir.binary op (sort_ty s) source other)
+            [ typed_at s a, typed_at t b ] (result s) (binary_in op s a b)
+
+      abbrev of_arithmetic : Mir.BinaryOp → Sort → Sort → Claim
+      of_arithmetic op s _ = of_binary (λ t _. has_arithmetic op t) (λ t. t) op s s
+
+      abbrev of_comparison : Mir.BinaryOp → Sort → Sort → Claim
+      of_comparison op s _ = of_binary (λ t _. has_comparison op t) (λ _. booleans) op s s
+
+      abbrev of_shift : Mir.BinaryOp → Sort → Sort → Claim
+      of_shift op = of_binary (has_shift op) (λ t. t) op
+
+      arithmetic_holds : (op : Mir.BinaryOp) → AlwaysHolds (of_arithmetic op)
+      arithmetic_holds (Mir.add Mir.strict) = refl
+      arithmetic_holds (Mir.sub Mir.strict) = refl
+      arithmetic_holds (Mir.mul Mir.strict) = refl
+      arithmetic_holds (Mir.div Mir.strict) = refl
+      arithmetic_holds (Mir.rem Mir.strict) = refl
+      arithmetic_holds (Mir.min Mir.strict) = refl
+      arithmetic_holds (Mir.max Mir.strict) = refl
+      arithmetic_holds _ = refl
+
+      others_hold : (op : Mir.BinaryOp) → AlwaysHolds (of_comparison op) × AlwaysHolds (of_shift op)
+      others_hold Mir.eq = (refl, refl)
+      others_hold _ = (refl, refl)
+
+      abbrev pub BinaryEvaluates : Mir.BinaryOp → Mir.Ty → (second result : Sort) → Type 0
+      BinaryEvaluates op ty t result =
+          let operands : List Typed = [ typed_at (sort_for ty) a, typed_at t b ] in
+          scalar_result F (Mir.binary op ty source other) operands
+          ≡ giving_at Mir.strict operands result (binary_in op (sort_for ty) a b)
+
+      binary_resolves : (op : Mir.BinaryOp) (ty : Mir.Ty) (t : Sort)
+          → let f = λ (own : Mir.Ty).
+            scalar_result F
+              (Mir.binary op own source other)
+              [ typed_at (sort_for ty) a, typed_at t b ] in
+            IsScalarTy ty → f ty ≡ f (sort_ty (sort_for ty))
+      binary_resolves op ty t h =
+          resolving
+            (λ own.
+              scalar_result F (Mir.binary op own source other)
+                [ typed_at (sort_for ty) a, typed_at t b ])
+            ty h refl
+
+      pub arithmetic_evaluates : (op : Mir.BinaryOp) (ty : Mir.Ty)
+          → let s = sort_for ty in
+            IsScalarTy ty → has_arithmetic op s ≡ true → BinaryEvaluates op ty s s
+      arithmetic_evaluates op ty h is_typed =
+          let s = sort_for ty in
+          binary_resolves op ty s h ∙ at_sorts (of_arithmetic op) (arithmetic_holds op) s s is_typed
+
+      pub comparison_evaluates : (op : Mir.BinaryOp) (ty : Mir.Ty)
+          → let s = sort_for ty in
+            IsScalarTy ty → has_comparison op s ≡ true → BinaryEvaluates op ty s booleans
+      comparison_evaluates op ty h is_typed =
+          let s = sort_for ty in
+          binary_resolves op ty s h ∙ at_sorts (of_comparison op) (others_hold op).0 s s is_typed
+
+      pub shift_evaluates : (op : Mir.BinaryOp) (ty : Mir.Ty) (amount : Sort)
+          → let s = sort_for ty in
+            IsScalarTy ty → has_shift op s amount ≡ true → BinaryEvaluates op ty amount s
+      shift_evaluates op ty amount h is_typed =
+          binary_resolves op ty amount h
+          ∙ at_sorts (of_shift op) (others_hold op).1 (sort_for ty) amount is_typed
+
+      pub operates_on_two : (A : Assigned) (x : ℕ) (op : Mir.BinaryOp) (ty : Mir.Ty) (t to : Sort)
+          → let s = sort_for ty in
+            operand_in A source ≡ some (typed_at s a)
+            → operand_in A other ≡ some (typed_at t b)
+            → local_type F x ≡ some (scalar (sort_ty to))
+            → BinaryEvaluates op ty t to
+            → Operates F A x
+                (Mir.binary op ty source other)
+                Mir.strict
+                [ source, other ]
+                [ (s, a), (t, b) ]
+                to
+                (binary_in op s a b)
+      operates_on_two A x op ty t to first second typed evaluates =
+          let is_operation =
+            operation_is F A x (Mir.binary op ty source other)
+              [ typed_at (sort_for ty) a, typed_at t b ] _ _ typed
+              (λ i. bind {B = List Typed} (first i) λ one.
+                bind (bind {B = List Typed} (second i) λ two. some [ two ])
+                  λ rest. some (one ∷ rest))
+              evaluates in
+          λ i. ([ source, other ], [ first i, second i ], is_operation i)
+
+-- ---- Characters
+
+pub tested_char : (m : Model) → is_a_char m ≡ true → IsChar (number_of m)
+tested_char m e = tested (number_of m) e
+  where
+    tested : (n : ℕ) → ltb n 0xd800 || (ltb 0xdfff n && ltb n 0x110000) ≡ true → IsChar n
+    tested n e = (grind, λ h. grind)
+
+pub byte_is_char : (n : ℕ) → n < 256 → IsChar n
+byte_is_char n small = (omega, λ h. omega)

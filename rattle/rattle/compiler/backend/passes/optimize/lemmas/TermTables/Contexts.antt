@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every table of terms has a context, which is that of a function with those terms.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir_optimizer.specs.Lemmas.Lists use AtEach, all-++
+from Rattle.mir_optimizer.specs.Lemmas.TermTables.Terms use
+    first_is, fits_word, same_scalar, scalar_has_layout, scalar_head
+from Rattle.mir_optimizer.specs.Terms use
+    HasContext, IsHead, IsInOrder, Known, Means, first_value, made, parts_within, value_of
+from Rattle.mir_optimizer.types use terms-node-Head as Head, terms-node-Node as Node
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use all, bind, is_some, traverse
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Term, Ty, array, const_term, generic, impl_term, maybe_uninit, named_term, simd, type_term
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, a_const, add_terms, array_of, concrete_term, concrete_type,
+    instance_of, lookup, maybe_uninit_of, simd_of, to_args, witness_of
+from native.List use length, length-append
+from std.Bool use false, false≢true, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+earlier_value : (values : Environment)
+    → all is_some values ≡ true
+    → (term : ℕ) → term < length values
+    → (value : Concrete) × ((more : Environment) → lookup (values ++ more) term ≡ some value)
+earlier_value [] _ _ below = absurd omega
+earlier_value (none ∷ _) p _ _ = absurd (false≢true p)
+earlier_value (some value ∷ _) _ zero _ = (value, λ _. refl)
+earlier_value (some _ ∷ rest) p (suc term) below = earlier_value rest p term omega
+
+earlier_values : (values : Environment)
+    → all is_some values ≡ true
+    → (terms : List ℕ) → All (λ term. term < length values) terms
+    → (found : List Concrete) × ((more : Environment)
+        → traverse (lookup (values ++ more)) terms ≡ some found)
+earlier_values _ _ [] _ = ([], λ _. refl)
+earlier_values values p (term ∷ rest) below =
+    let (value, first) = earlier_value values p term below.0 in
+    let (found, others) = earlier_values values p rest below.1 in
+    (value ∷ found,
+      λ more i. bind (first more i) λ it. bind (others more i) λ later. some (it ∷ later))
+
+next_value : (values : Environment) (value : Concrete) (more : Environment)
+    → lookup (values ++ (some value ∷ more)) (length values) ≡ some value
+next_value [] _ _ = refl
+next_value (_ ∷ rest) value more = next_value rest value more
+
+first_type : (c : Context) (terms : List ℕ) (found : List Concrete)
+    → traverse (value_of c) terms ≡ some found
+    → (ty : Ty) × (concrete c ty ≡ some (first_value found))
+first_type _ [] found p =
+    (Ty.unit, ap (λ it. some (first_value it)) (some-injective {A = List Concrete} [] found p))
+first_type c (term ∷ rest) _ p = (generic term, first_is c (term ∷ rest) p refl)
+
+as_term : (c : Context)
+    → c.declarations.target ≡ x86_64
+    → (terms : List ℕ) (found : List Concrete) → traverse (value_of c) terms ≡ some found
+    → (head : Head) → IsHead head
+    → (value : Concrete) × (term : Term) × (concrete_term c.declarations.target
+          (parts_within c c.declarations.limits.max_type_depth)
+          c.environment term
+        ≡ some value)
+      × ((values : Environment) → made (record c { environment = values }) head found ≡ some value)
+as_term c _ _ _ _ (Head.Scalar ty) is_head =
+    by_value (concrete c (ty_of ty)) refl (scalar_has_layout c ty (scalar_head ty is_head))
+  where
+    by_value : (it : Option Concrete)
+        → concrete c (ty_of ty) ≡ it
+        → is_some (bind it (RattleLanguage.Layout.layout_of c.declarations)) ≡ true
+        → (value : Concrete) × (term : Term) × (concrete_term c.declarations.target
+              (parts_within c c.declarations.limits.max_type_depth)
+              c.environment term
+            ≡ some value)
+          × ((values : Environment)
+              → concrete_type c.declarations.target values (ty_of ty) ≡ some value)
+    by_value (some value) p _ = (value, type_term (ty_of ty), p,
+        λ values.
+          same_scalar c.declarations.target values c.environment ty (scalar_head ty is_head) ∙ p)
+    by_value none _ p = absurd (false≢true p)
+as_term c _ terms found p Head.MaybeUninit _ =
+    let (ty, q) = first_type c terms found p in
+    (maybe_uninit_of (first_value found), type_term (maybe_uninit ty),
+      λ i. bind (q i) λ it. some (maybe_uninit_of it), λ _. refl)
+as_term c _ terms found p (Head.Array count) _ =
+    let (ty, q) = first_type c terms found p in
+    (array_of (first_value found) count, type_term (array ty count),
+      λ i. bind (q i) λ it. some (array_of it count), λ _. refl)
+as_term c _ terms found p (Head.Simd count) _ =
+    let (ty, q) = first_type c terms found p in
+    (simd_of (first_value found) count, type_term (simd ty count),
+      λ i. bind (q i) λ it. some (simd_of it count), λ _. refl)
+as_term c target _ _ _ (Head.Const n) small =
+    (a_const n, const_term n, fits_word c.declarations.target target n small, λ _. refl)
+as_term _ _ terms found p (Head.Named id) _ = (instance_of id (to_args found), named_term id terms,
+    λ i. bind (p i) λ it. some (instance_of id (to_args it)), λ _. refl)
+as_term _ _ terms found p (Head.Applied id) _ = (witness_of id (to_args found), impl_term id terms,
+    λ i. bind (p i) λ it. some (witness_of id (to_args it)), λ _. refl)
+
+mod _ (declarations : Declarations) (target : declarations.target ≡ x86_64) where
+  abbrev with_values : Environment → Context
+  with_values values = record { declarations = declarations; environment = values }
+
+  abbrev adding : List Term → Environment → Environment
+  adding =
+      add_terms declarations.target
+        (parts_within (with_values []) declarations.limits.max_type_depth)
+
+  -- The nodes are those after the ones that have these values.
+  explain : (nodes : List Node) (values : Environment)
+      → all is_some values ≡ true
+      → AtEach nodes
+          (λ i it. IsHead it.head × All (λ argument. argument < length values + i) it.arguments)
+      → (terms : List Term) × (more : Environment) × (adding terms values ≡ values ++ more)
+        × (all is_some more ≡ true)
+        × AtEach nodes
+            λ i it. Means (with_values (values ++ more)) (length values + i) it.head it.arguments
+  explain [] values _ _ = ([], [], sym (append-nil values), refl, λ _ _ p. cc only p)
+  explain (first ∷ nodes) values exist in_order =
+      let (is_head, below) = in_order 0 first refl in
+      let (found, are_found) = earlier_values values exist first.arguments (
+        subst (λ n. All (λ argument. argument < n) first.arguments) {x = length values + 0}
+          {y = length values} omega below) in
+      let (value, term, evaluates, is_made) =
+        as_term (with_values values) target first.arguments found
+          ((λ i. traverse (lookup (sym (append-nil values) i)) first.arguments) ∙ are_found [])
+          first.head is_head in
+      let longer = values ++ [ some value ] in
+      let shift : (i : ℕ) → length longer + i ≡ length values + suc i =
+        λ i. omega (length-append values [ some value ]) in
+      let (terms, more, added, all_exist, means) =
+        explain nodes longer (all-++ is_some values [ some value ] ∙ λ i. exist i && true) λ i it p.
+          subst (λ n. IsHead it.head × All (λ argument. argument < n) it.arguments) (sym (shift i))
+            (in_order (suc i) it p) in
+      let whole = values ++ (some value ∷ more) in
+      let is_next : lookup whole (length values + 0) ≡ some value =
+        ap (lookup whole) omega ∙ next_value values value more in
+      (term ∷ terms, some value ∷ more,
+        (λ i. adding terms (values ++ [ evaluates i ]))
+          ∙ added
+          ∙ append_assoc values [ some value ] more,
+        all_exist,
+        elim [
+          | zero ↦ λ it p.
+              subst
+                (λ (own : Node).
+                  Means (with_values whole) (length values + 0) own.head own.arguments)
+                {x = first} {y = it} (cc only p)
+                (record {
+                  values = found;
+                  has_values = are_found (some value ∷ more);
+                  is_made = is_next ∙ sym (is_made whole);
+                  exists = ap is_some is_next;
+                })
+          | suc i ↦ λ it p.
+              std.Path.subst₂ (λ every n. Means (with_values every) n it.head it.arguments)
+                (append_assoc values [ some value ] more) (shift i) (means i it p)
+        ])
+
+pub has_context : (terms : Known) → IsInOrder terms.1 → terms.2 ≡ false → HasContext terms
+has_context terms in_order accepts declarations target items =
+    let (written, values, evaluate, exist, means) =
+      explain declarations target terms.1 [] refl λ i it p.
+        subst (λ n. IsHead it.head × All (λ argument. argument < n) it.arguments) {x = i}
+          {y = 0 + i} omega let (head, arguments, _) = in_order i it p in (head, arguments) in
+    let c : Context = record { declarations = declarations; environment = values } in
+    (values,
+      (record {
+        target = target;
+        items = items;
+        nodes = λ i it p.
+            subst (λ n. Means c n it.head it.arguments) {x = 0 + i} {y = i} omega (means i it p);
+        accepts = accepts;
+      },
+      (record { parameter_count = 0; terms = written }, ap some evaluate, exist)))

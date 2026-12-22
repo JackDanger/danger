@@ -1,0 +1,480 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Buffered stores reach memory in the same way on both sides.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.x86_processor.specs.Lemmas.User.Matches use
+    AreValid, BufferMatches, IsCurrent, IsStoreFor, MemoryMatches, Pages, both_empty, leftover,
+    place_of, same_store
+from Rattle.x86_processor.specs.Lemmas.User.Memory use
+    agent_is_seated, append_matches, assigned_other, assigned_own, buffer_matches, buffered_address,
+    copies_match, ram_matches, store_of_entry, view_matches
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use any, is_some
+from RattleLemmas.Proofs.Tests use by_equality, eqb_self
+from RattleLists.Cases use both_true, both_true as and_right, by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Buffered, IsWithin, Patch, Store, assigned, no_patch, patched, seen_by
+from RattleThreads.Machine use
+    Host, Label, Process, ProcessStep, flushes, flushes_early, landing, other_step
+from RattleThreads.Proofs.Solo.Systems use by_option
+from RattleThreads.Runs use ProcessSteps, is_buffered, is_landing_of, stays, then_steps
+from RattleX86Process.Proofs.Memory use
+    AllPrefetched-land, Internal_adds_nothing, Internal_keeps_others, Internal_keeps_view,
+    buffer-setBuffer, get-view, get-write_unwritten, not-drained_of_Internal, passes_apart
+from RattleX86Words.Proofs.Equality use beq_of_eq
+from RattleX86Words.Proofs.Lists use filter_keeps_all, not-mem-nil
+from X86.Base.Address use Bytes-loc, PAddr, byteAfter
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use Nat, eqBits, eqNat, ◌++◌, ◌==◌, ◌∈◌
+from X86.Machine.Fair use Memory-ordered
+from X86.Machine.Memory use
+    Agent, Agent-isProcessor, BufferEntry, BufferEntry-bytes, BufferEntry-isWrite,
+    BufferEntry-passes, BufferEntry-unordered, Internal, Memory, StoreKind, eqAgent, land,
+    overwrite, setBuffer, view
+from X86.Proofs.Basics use get_set_same
+from X86.Proofs.Bytes use Unqueued, empty_drained, land_buffer
+use X86.Std.BitVec
+use X86.Std.List as L
+use X86.Std.Nat
+from X86User.Proofs.Basics use mem_right
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev head_or : {A : Type 0} → A → List A → A
+head_or default [] = default
+head_or _ (first ∷ _) = first
+
+entries_discrete : Discrete (List BufferEntry)
+entries_discrete = hlevel (BitVec.discreteBits, Nat.discreteNat)
+
+-- If removing a later element leaves what removing the first does, the two are equal.
+same_removal : {A : Type 0} (first : A) (between : List A) (it : A) (newer : List A)
+    → first ∷ between ++ newer ≡ between ++ it ∷ newer
+    → first ≡ it
+same_removal first [] _ _ same = ap (head_or first) same
+same_removal first (second ∷ between) it newer same =
+    ap (head_or first) same ∙ same_removal second between it newer (ap (L.drop 1) same)
+
+-- Only a string instruction's store can pass another.
+passing_is_string : (profile : Profile) (young old : BufferEntry)
+    → BufferEntry-unordered profile young old ≡ true
+    → BufferEntry-isWrite StoreKind.nonTemporal young ≡ false
+    → BufferEntry-isWrite StoreKind.nonTemporal old ≡ false
+    → BufferEntry-isWrite StoreKind.string young ≡ true
+unfolding BufferEntry-unordered BufferEntry-isWrite
+passing_is_string _ (BufferEntry.write StoreKind.string _) _ _ _ _ = refl
+passing_is_string _ (BufferEntry.write StoreKind.nonTemporal _) _ _ never _ = sym never
+passing_is_string _ _ (BufferEntry.write StoreKind.nonTemporal _) _ _ never =
+    absurd (false≢true (sym never))
+passing_is_string _ young old unordered _ _ = grind_qf
+
+no_shorter_tail :
+    {A : Type 0} (items : List A) → L.length items ≤ L.length (L.drop 1 items) → items ≡ []
+no_shorter_tail [] _ = refl
+no_shorter_tail (_ ∷ _) never = absurd omega
+
+is_no_tail : {A : Type 0} (older : List A) (it : A) (newer : List A)
+    → older ++ it ∷ newer ≢ L.drop 1 (older ++ it ∷ newer)
+is_no_tail older it newer same = not-mem-nil (
+    subst (it ∈◌) (no_shorter_tail (older ++ it ∷ newer) (omega (ap L.length same)))
+      (mem_right older ◌∈◌.head))
+
+same_buffer : (real : Memory ℕ) (agent : Agent ℕ) (entries : List BufferEntry)
+    → Table.get real.buffer agent ≡ entries
+    → setBuffer real agent entries ≡ real
+unfolding setBuffer
+same_buffer real agent entries held =
+    ap (λ table. record real { buffer = table })
+      (Table.ext (Table.set real.buffer agent entries) real.buffer λ other.
+        by_test (other == agent)
+          (λ own.
+            rw (eqAgent.eq_of_beq other agent own)
+              (get_set_same real.buffer agent entries ∙ sym held))
+          λ differs. rw (Table.get_set real.buffer agent other entries, differs))
+
+has_no_element : {A : Type 0} (items : List A) → ((it : A) → ¬ (it ∈ items)) → items ≡ []
+has_no_element [] _ = refl
+has_no_element (first ∷ _) never = absurd (never first ◌∈◌.head)
+
+internal_keeps : {profile : Profile} {real : Memory ℕ} {agent : Agent ℕ} {after : Memory ℕ}
+    → Internal profile real agent after
+    → (it : PAddr) → Unqueued real agent it
+    → Table.get after.contents it ≡ Table.get real.contents it
+unfolding setBuffer land overwrite
+internal_keeps (Internal.propagate older entry _ held _) it unqueued =
+    get-write_unwritten _ _ it (unqueued entry (subst⁻¹ (entry ∈◌) held (mem_right older ◌∈◌.head)))
+internal_keeps (Internal.repeatStore older entry _ held _ _ _) it unqueued =
+    get-write_unwritten _ _ it (unqueued entry (subst⁻¹ (entry ∈◌) held (mem_right older ◌∈◌.head)))
+
+mod _ {pages : Pages} (valid : AreValid pages) where
+  split_matches : {entries : List BufferEntry} {queue : List Store}
+      → BufferMatches pages entries queue
+      → (older : List BufferEntry) (entry : BufferEntry) (newer : List BufferEntry)
+      → entries ≡ older ++ entry ∷ newer
+      → (before : List Store) × (it : Store) × (after : List Store) × (queue ≡ before ++ it ∷ after)
+        × BufferMatches pages older before
+        × IsStoreFor pages entry it
+        × BufferMatches pages newer after
+  split_matches both_empty older entry _ same =
+      absurd (not-mem-nil (subst⁻¹ (entry ∈◌) same (mem_right older ◌∈◌.head)))
+  split_matches (same_store {it} {rest = after} first rest) [] entry _ same = ([], it, after, refl,
+      both_empty, subst (λ own. IsStoreFor pages own it) (ap (head_or entry) same) first,
+      subst (λ own. BufferMatches pages own after) (ap (L.drop 1) same) rest)
+  split_matches (same_store {it} first rest) (oldest ∷ older) entry newer same =
+      let parts = split_matches rest older entry newer (ap (L.drop 1) same) in
+      (it ∷ parts.0, parts.1, parts.2, ap (it ∷◌) parts.3,
+        same_store (subst (λ own. IsStoreFor pages own it) (ap (head_or entry) same) first) parts.4,
+        parts.5, parts.6)
+  split_matches (leftover rest) older entry newer same =
+      let parts = split_matches rest older entry newer same in
+      let hole : Store = record { patch = no_patch; is_unordered = true } in
+      (hole ∷ parts.0, parts.1, parts.2, ap (hole ∷◌) parts.3, leftover parts.4, parts.5, parts.6)
+
+  passed_stores_avoid : (profile : Profile) (entry : BufferEntry) (address : ℕ)
+      → place_of pages address ∈ Bytes-loc (BufferEntry-bytes entry)
+      → {older : List BufferEntry} {before : List Store} → BufferMatches pages older before
+      → L.all older (BufferEntry-passes profile entry) ≡ true
+      → any (λ (it : Store). is_some (it.patch address)) before ≡ false
+  passed_stores_avoid _ _ _ _ both_empty _ = refl
+  passed_stores_avoid profile entry address inside (same_store {entry = old} {it} first rest)
+        passed =
+      let later =
+        passed_stores_avoid profile entry address inside rest ((and_right _ _ passed).1) in
+      by_option (it.patch address) (λ missing. rw missing later)
+        λ byte written. absurd (
+          passes_apart profile entry old ((both_true _ _ passed).0) _ inside
+            (first.patch.has_only address byte written).0)
+  passed_stores_avoid profile entry address inside (leftover rest) passed =
+      passed_stores_avoid profile entry address inside rest passed
+
+  mod _ {processor : Processor} (host : Host processor) (seat : ℕ → Option ThreadId)
+      (now : Process processor) (id : ThreadId) where
+    -- From `from`, the machine can get to a memory that matches `real`.
+    abbrev pub CatchesUp : (from : Process processor) (real : Memory ℕ) (MustLand : Type 0) → Type 0
+    CatchesUp from real MustLand =
+        (labels : List Label) × (after : Buffered) × ProcessSteps host from labels
+          (record now { memory = after })
+        × MemoryMatches pages seat real after
+        × (MustLand → any (is_landing_of id) labels ≡ true)
+
+  mod _ {processor : Processor} (host : Host processor) {seat : ℕ → Option ThreadId}
+      {real : Memory ℕ} (now : Process processor) (goes_on : now.ended ≡ none)
+      (matches : MemoryMatches pages seat real now.memory) (slot : ℕ) (id : ThreadId)
+      (seated : seat slot ≡ some id) where
+    abbrev with_queue : (ram : ℕ → ℕ) → List Store → Process processor
+    with_queue ram queue = record now {
+      memory = record { ram = ram; buffers = assigned now.memory.buffers id queue };
+    }
+
+    reassigned : (first second : List Store)
+        → assigned (assigned now.memory.buffers id first) id second
+          ≡ assigned now.memory.buffers id second
+    reassigned first second =
+        fun_ext λ other. by_test (eqb other id) (λ own. rw own) λ differs. rw differs
+
+    from_now : {after : Memory ℕ} {MustLand : Type 0}
+        → CatchesUp host seat now id
+            (with_queue now.memory.ram (now.memory.buffers id))
+            after MustLand
+        → CatchesUp host seat now id now after MustLand
+    from_now {after} {MustLand} =
+        let unchanged : assigned now.memory.buffers id (now.memory.buffers id)
+            ≡ now.memory.buffers =
+          fun_ext λ other.
+            by_equality other id (λ own. rw (own, eqb_self id))
+              (assigned_other now.memory.buffers id _ other) in
+        subst
+          (λ table.
+            CatchesUp host seat now id
+              (record now { memory = record { ram = now.memory.ram; buffers = table } }) after
+              MustLand)
+          unchanged
+
+    by_landing :
+        {after : Memory ℕ} {First Second : Type 0} (ram : ℕ → ℕ) (oldest : Store)
+        (rest : List Store)
+        → CatchesUp host seat now id (with_queue (patched oldest.patch ram) rest) after First
+        → CatchesUp host seat now id (with_queue ram (oldest ∷ rest)) after Second
+    by_landing ram oldest rest later =
+        let step : ProcessStep host (with_queue ram (oldest ∷ rest)) id (landing id)
+            (with_queue (patched oldest.patch ram) rest) =
+          subst
+            (λ table.
+              ProcessStep host (with_queue ram (oldest ∷ rest)) id (landing id) (record now {
+                memory = record { ram = patched oldest.patch ram; buffers = table };
+              }))
+            (reassigned (oldest ∷ rest) rest)
+            (flushes oldest rest (assigned_own now.memory.buffers id _)) in
+        (landing id ∷ later.0, later.1, then_steps id goes_on step later.2, later.3,
+          λ _. rw (eqb_self id))
+
+    by_leaking :
+        {after : Memory ℕ} {MustLand : Type 0} (before : List Store) (patch : Patch)
+        (newer : List Store) (remains : Bool)
+        → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) before))
+        → CatchesUp host seat now id
+            (with_queue (patched patch now.memory.ram) (
+              before
+              ++ record { patch = cond remains patch no_patch; is_unordered = true } ∷ newer))
+            after MustLand
+        → CatchesUp host seat now id
+            (with_queue now.memory.ram
+              (before ++ record { patch = patch; is_unordered = true } ∷ newer))
+            after MustLand
+    by_leaking before patch newer remains apart later =
+        let queue : List Store = before ++ record { patch = patch; is_unordered = true } ∷ newer in
+        let step =
+          subst
+            (λ table. ProcessStep host (with_queue now.memory.ram queue) id other_step (record now {
+              memory = record { ram = patched patch now.memory.ram; buffers = table };
+            }))
+            (reassigned queue (
+              before
+              ++ record { patch = cond remains patch no_patch; is_unordered = true } ∷ newer))
+            (flushes_early before patch newer remains (assigned_own now.memory.buffers id queue)
+              apart) in
+        (other_step ∷ later.0, later.1, then_steps id goes_on step later.2, later.3, later.4)
+
+    abbrev landed : BufferEntry → (left : List BufferEntry) → Memory ℕ
+    landed entry left =
+        setBuffer (land real (Agent-isProcessor (Agent.processor slot)) (BufferEntry-bytes entry))
+          (Agent.processor slot) left
+
+    -- The entry has been written. What remains is to drop the leftovers at the head of the queue.
+    finish : (entry : BufferEntry) (it : Store)
+        → IsStoreFor pages entry it
+        → {left : List BufferEntry} {queue : List Store} → BufferMatches pages left queue
+        → CatchesUp host seat now id
+            (with_queue (patched it.patch now.memory.ram) queue)
+            (landed entry left)
+            ⊥
+    unfolding setBuffer land overwrite
+    finish entry it right = go
+      where
+        done : (left : List BufferEntry) (queue : List Store)
+            → BufferMatches pages left queue
+            → (left ≡ [] → queue ≡ [])
+            → CatchesUp host seat now id
+                (with_queue (patched it.patch now.memory.ram) queue)
+                (landed entry left)
+                ⊥
+        done left queue same if_empty = ([], _, stays,
+            buffer_matches valid
+              (copies_match valid (ram_matches valid matches _ _ right.patch right.is_writable) _ (
+                AllPrefetched-land (IsCurrent pages) real matches.copies
+                  (Agent-isProcessor (Agent.processor slot)) (BufferEntry-bytes entry)))
+              slot id seated left queue same if_empty,
+            λ never. absurd never)
+
+        go : {left : List BufferEntry} {queue : List Store}
+            → BufferMatches pages left queue
+            → CatchesUp host seat now id
+                (with_queue (patched it.patch now.memory.ram) queue)
+                (landed entry left)
+                ⊥
+        go both_empty = done _ _ both_empty λ _. refl
+        go (same_store first rest) = done _ _ (same_store first rest) λ never. absurd (cc never)
+        go (leftover rest) = by_landing _ _ _ (go rest)
+
+    land_first : {entries : List BufferEntry} {queue : List Store}
+        → BufferMatches pages entries queue
+        → (entry : BufferEntry) (newer : List BufferEntry) → entries ≡ entry ∷ newer
+        → (MustLand : Type 0)
+        → CatchesUp host seat now id (with_queue now.memory.ram queue) (landed entry newer) MustLand
+    land_first both_empty _ _ never _ = absurd (cc never)
+    land_first (same_store {it} {rest = after} first rest) entry _ same _ = by_landing _ _ _ (
+        finish entry it (subst (λ own. IsStoreFor pages own it) (ap (head_or entry) same) first)
+          (subst (λ own. BufferMatches pages own after) (ap (L.drop 1) same) rest))
+    land_first (leftover rest) entry newer same MustLand =
+        by_landing _ _ _ (land_first rest entry newer same MustLand)
+
+    land_early :
+        (profile : Profile) (older : List BufferEntry) (entry : BufferEntry)
+        (newer : List BufferEntry)
+        → Table.get real.buffer (Agent.processor slot) ≡ older ++ entry ∷ newer
+        → L.all older (BufferEntry-passes profile entry) ≡ true
+        → BufferEntry-isWrite StoreKind.string entry ≡ true
+        → (remains : Bool)
+        → CatchesUp host seat now id now
+            (landed entry (older ++ cond remains (entry ∷ newer) newer))
+            ⊥
+    land_early profile older entry newer held passed is_string remains =
+        let (before, it, after, is_split, olders, right, newers) =
+          split_matches (matches.buffers slot id seated) older entry newer held in
+        let left : (kept : Bool)
+            → BufferMatches pages (cond kept (entry ∷ newer) newer)
+                (record { patch = cond kept it.patch no_patch; is_unordered = true } ∷ after) =
+          elim [
+            | true ↦
+                same_store
+                  (record {
+                    patch = right.patch;
+                    is_writable = right.is_writable;
+                    is_ordered = right.is_ordered;
+                    is_unordered = λ _. refl;
+                  })
+                  newers
+            | false ↦ leftover newers
+          ] in
+        from_now (
+          subst⁻¹
+            (λ queue.
+              CatchesUp host seat now id (with_queue now.memory.ram queue)
+                (landed entry (older ++ cond remains (entry ∷ newer) newer)) ⊥)
+            (is_split
+              ∙ ap (λ loose. before ++ record it { is_unordered = loose } ∷ after)
+                  (right.is_unordered is_string))
+            (by_leaking before it.patch after remains
+              (λ address written.
+                by_option (it.patch address)
+                  (λ missing. absurd (false≢true (sym (ap is_some missing) ∙ written)))
+                  λ byte found. ap not (
+                    passed_stores_avoid profile entry address
+                      (right.patch.has_only address byte found).0 olders passed))
+              (finish entry it right (append_matches valid olders (left remains)))))
+
+    abbrev pub LosesHead : (after : Memory ℕ) → Type 0
+    LosesHead after =
+        Table.get after.buffer (Agent.processor slot)
+        ≡ L.drop 1 (Table.get real.buffer (Agent.processor slot))
+
+    need_not_land : {after : Memory ℕ} {MustLand : Type 0}
+        → ¬ MustLand
+        → CatchesUp host seat now id now after ⊥
+        → CatchesUp host seat now id now after MustLand
+    need_not_land never it = (it.0, it.1, it.2, it.3, λ must. absurd (never must))
+
+    pub internal_matches : {profile : Profile} {after : Memory ℕ}
+        → Internal profile real (Agent.processor slot) after
+        → CatchesUp host seat now id now after (LosesHead after)
+    internal_matches (Internal.propagate [] entry newer held _) =
+        from_now (land_first (matches.buffers slot id seated) entry newer held _)
+    internal_matches {profile} (Internal.propagate (oldest ∷ older) entry newer held passed) =
+        elim (entries_discrete (oldest ∷ older ++ newer) (older ++ entry ∷ newer)) [
+          | yes same ↦ from_now (
+              land_first (matches.buffers slot id seated) entry _
+                (held ∙ λ i. same_removal oldest older entry newer same i ∷ sym same i) _)
+          | no differs ↦
+              let is_ordered = λ (it : BufferEntry) (listed : it ∈ oldest ∷ older ++ entry ∷ newer).
+                (store_of_entry valid (matches.buffers slot id seated) it
+                  (subst⁻¹ (it ∈◌) held listed)).1.is_ordered in
+              need_not_land
+                (λ lost.
+                  differs
+                    (sym (buffer-setBuffer _ (Agent.processor slot) _) ∙ lost ∙ ap (L.drop 1) held))
+                (land_early profile (oldest ∷ older) entry newer held passed
+                  (passing_is_string profile entry oldest
+                    (unfold BufferEntry-passes in (both_true _ _ ((both_true _ _ passed).0)).0)
+                    (is_ordered entry (◌∈◌.tail (mem_right older ◌∈◌.head)))
+                    (is_ordered oldest ◌∈◌.head))
+                  false)
+        ]
+    internal_matches {profile} (Internal.repeatStore older entry newer held passed _ is_string) =
+        let after =
+          land real (Agent-isProcessor (Agent.processor slot)) (BufferEntry-bytes entry) in
+        let still_held : Table.get after.buffer (Agent.processor slot) ≡ older ++ entry ∷ newer =
+          ap (λ table. Table.get table (Agent.processor slot)) (land_buffer real _ _) ∙ held in
+        need_not_land
+          (λ lost. is_no_tail older entry newer (sym still_held ∙ lost ∙ ap (L.drop 1) held))
+          (subst (λ it. CatchesUp host seat now id now it ⊥)
+            (same_buffer after (Agent.processor slot) _ still_held)
+            (land_early profile older entry newer held passed is_string true))
+
+  -- ## What each thread still knows
+
+  nothing_matches : {entries : List BufferEntry} → BufferMatches pages entries [] → entries ≡ []
+  nothing_matches both_empty = refl
+
+  mod _ {seat : ℕ → Option ThreadId} {real after : Memory ℕ} {middle new : Buffered}
+      {profile : Profile} (matches : MemoryMatches pages seat real middle)
+      (still : MemoryMatches pages seat after new) (slot : ℕ)
+      (step : Internal profile real (Agent.processor slot) after) (own_slot : ℕ) (own : ThreadId)
+      (seated : seat own_slot ≡ some own) where
+    pub stays_drained : middle.buffers own ≡ [] → new.buffers own ≡ []
+    stays_drained empty =
+        let was =
+          nothing_matches
+            (subst (BufferMatches pages _) empty (matches.buffers own_slot own seated)) in
+        still.drained own_slot own seated (
+          has_no_element _ λ entry listed. not-mem-nil (
+            subst (entry ∈◌) was
+              (Internal_adds_nothing step (Agent.processor own_slot) entry listed)))
+
+    -- A thread sees no change in a byte that no other has buffered.
+    pub sees_the_same : (address : ℕ)
+        → pages.is_present address ≡ true
+        → ((id : ThreadId) → is_buffered middle id address ≡ true → own ≡ id)
+        → seen_by new own address ≡ seen_by middle own address
+    sees_the_same address present alone =
+        let agent : Agent ℕ = Agent.processor own_slot in
+        let it = place_of pages address in
+        let same : Table.get (view after agent) it ≡ Table.get (view real agent) it =
+          by_test (agent == Agent.processor slot)
+            (λ is_own.
+              rw (eqAgent.eq_of_beq agent (Agent.processor slot) is_own)
+                (ap (λ contents. Table.get contents it) (Internal_keeps_view step)))
+            λ differs.
+              let elsewhere : agent ≢ Agent.processor slot =
+                λ is_own. false≢true (sym differs ∙ beq_of_eq ⦃i = eqAgent⦄ _ _ is_own) in
+              let kept = internal_keeps step it λ entry listed inside.
+                let (found, here, writable, its_slot, id, is_slot, its_seat, buffered) =
+                  buffered_address valid matches _ entry listed it inside in
+                let is_it =
+                  valid.has_no_aliases address found present
+                    (valid.writable_is_present found writable) (sym here) in
+                let is_own = alone id (ap (is_buffered middle id) is_it ∙ buffered) in
+                elsewhere (
+                  ap (λ (j : ℕ). let it : Agent ℕ = Agent.processor j in it)
+                    (matches.one_seat own_slot its_slot id (seated ∙ ap some is_own) its_seat)
+                  ∙ sym is_slot) in
+              get-view after agent it
+              ∙ (λ i.
+                  L.foldl (byteAfter it) (kept i)
+                    (L.map BufferEntry-bytes (Internal_keeps_others step agent elsewhere i)))
+              ∙ sym (get-view real agent it) in
+        sym (view_matches valid still own_slot own seated address present)
+        ∙ ap toNat same
+        ∙ view_matches valid matches own_slot own seated address present
+
+  -- Only a seated thread's stores can land.
+  pub lander_is_seated :
+      {seat : ℕ → Option ThreadId} {real after : Memory ℕ} {middle : Buffered} {profile : Profile}
+      {agent : Agent ℕ}
+      → MemoryMatches pages seat real middle
+      → Internal profile real agent after
+      → (slot : ℕ) × (id : ThreadId) × (agent ≡ Agent.processor slot) × (seat slot ≡ some id)
+  lander_is_seated {real} {agent} matches step = elim (agent_is_seated valid matches agent) [
+    | inl empty ↦ absurd (false≢true
+          (sym (not-drained_of_Internal real agent step) ∙ empty_drained real agent empty))
+    | inr found ↦ found
+  ]
+
+  -- ## Fairness
+
+  mod _ {seat : ℕ → Option ThreadId} {real : Memory ℕ} {middle : Buffered}
+      (matches : MemoryMatches pages seat real middle) (slot : ℕ) (id : ThreadId)
+      (seated : seat slot ≡ some id) where
+    pub all_are_ordered :
+        Memory-ordered real (Agent.processor slot) ≡ Table.get real.buffer (Agent.processor slot)
+    unfolding Memory-ordered
+    all_are_ordered = filter_keeps_all _ _ λ entry listed.
+        ap not (store_of_entry valid (matches.buffers slot id seated) entry listed).1.is_ordered
+
+    -- If a step that removes nothing leaves the buffer without its head, it had none.
+    pub was_empty : (after : List BufferEntry)
+        → L.length (Table.get real.buffer (Agent.processor slot)) ≤ L.length after
+        → after ≡ L.drop 1 (Table.get real.buffer (Agent.processor slot))
+        → middle.buffers id ≡ []
+    was_empty after no_shorter lost = matches.drained slot id seated (
+        no_shorter_tail _ (
+          subst (λ it. L.length (Table.get real.buffer (Agent.processor slot)) ≤ L.length it) lost
+            no_shorter))

@@ -1,0 +1,785 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for a statement does what the statement says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleTableAssembly.Assembly use
+    Code, Label, add, arithmetic, emit, handler, immediate, jump, jump_to_abort, jump_unless, label,
+    memory_at, move, nothing, out_of_room, rax, rcx, rdi, rsi, rsp, store, ◌▸◌
+from RattleTableAssembly.Compile use
+    by_slots, by_words, compile, compute, frame_bytes, home, is_skip, label_count, max_variables,
+    pass, simple, test, unwind, with_source
+from RattleTableAssembly.Machine use
+    Activation, Executes, IsWellFormed, Performs, Predicate, Registers, Rules, Spans, Stack, bottom,
+    changed, scratch_at, top
+from RattleTableAssembly.Proofs.Expressions use computes, locates, second_operand
+from RattleTableAssembly.Proofs.Frames use
+    ComesBack, HasScratch, InFrame, all_scoped, below_frame, is_skip_found, is_well_scoped,
+    setting_below, setting_scratch, setting_variable, spares_frame, value_of-with_value,
+    with_value-twice
+from RattleTableAssembly.Proofs.Registers use
+    Has, above_zero, both_true, changed-other, changed-same, clearing, fitting, is_scoped, keeping,
+    lowering, popping, pushing, replacing, still_points
+from RattleTableAssembly.Proofs.Values use computes_more, gives_some
+from RattleTableRuntime.Language use
+    Comparison, Direction, Expression, Name, Statement, assign, atomic_exchange, atomic_read,
+    attempt, below, compare, count_to, equal, if_else, invoke, no_room, no_value, return, scratch,
+    set_scratch, skip, slots, variable, words, ◌⨾◌
+from RattleTableRuntime.Meaning use
+    Assertion, Attempts, CanWrite, Exchanges, Fails, GiveAll, Gives, Holds, Memory, Postcondition,
+    Reads, Repeats, Runs, Variables, value_of, with_scratch, with_value
+from RattleTableRuntime.Protocol use word_of
+from RattleTables.Stored use Tables
+from RattleTables.Table use word_at
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- It is safe to enter a procedure with its frame here, wherever `Call` says that it may be called.
+abbrev pub IsCallable :
+    Activation → (frame : ℕ) (Call : Name → List ℕ → Memory → Postcondition → Type 0) → Type 1
+IsCallable it frame Call =
+    (name : Name) (arguments : List ℕ) (memory : Memory) (Return : Postcondition) (now : Registers)
+    (stack : Stack)
+    → Call name arguments memory Return
+    → Has it frame now []
+    → ((number address : ℕ)
+        → number < length arguments
+        → address + 8 * (number + 1) ≡ frame
+        → stack address ≡ value_of number arguments)
+    → HasScratch it frame stack memory.scratch_word stack
+    → ComesBack it frame stack Return
+    → it.IsSafe (it.address_of name) now stack memory.tables
+
+-- Likewise for an `attempt`, whose handler is that frame.
+abbrev pub CanAttempt :
+    Activation → (frame : ℕ) (Try : Bool → Name → List ℕ → Memory → Postcondition → Type 0) → Type 1
+CanAttempt it frame Try = IsCallable (record it { handler = frame }) frame (Attempts it.caller Try)
+
+pub performs :
+    (it : Activation) (rules : Rules it) (labels : Label → ℕ) (code : Code) (from to : ℕ)
+    (Next : Predicate)
+    → Spans (rules.IsAt labels) code from to
+    → ((now : Registers) (stack : Stack) (tables : Tables)
+        → Next now stack tables
+        → it.IsSafe to now stack tables)
+    → (now : Registers) (stack : Stack) (tables : Tables)
+    → Performs it labels code Next now stack tables
+    → it.IsSafe from now stack tables
+performs it rules labels nothing from to Next same rest_is_safe now stack tables holds =
+    subst⁻¹ (λ at. it.IsSafe at now stack tables) same (rest_is_safe now stack tables holds)
+performs it rules labels (emit line) from to Next is_at rest_is_safe now stack tables holds =
+    rules.executes labels line from to Next is_at rest_is_safe now stack tables holds
+performs it rules labels (first ▸ second) from to Next spans rest_is_safe now stack tables holds =
+    performs it rules labels first from spans.0 _ spans.1
+      (performs it rules labels second spans.0 to Next spans.2 rest_is_safe) now stack tables holds
+
+mod _ (it : Activation) (rules : Rules it) (labels : Label → ℕ) (frame count : ℕ) (base : Stack)
+    (Call : Name → List ℕ → Memory → Postcondition → Type 0)
+    (Try : Bool → Name → List ℕ → Memory → Postcondition → Type 0) (Return : Postcondition)
+    (has_room : bottom it + 2 * frame_bytes ≤ frame)
+    (is_callable : IsCallable it (frame - frame_bytes) Call)
+    (can_attempt : CanAttempt it (frame - frame_bytes) Try) (handler_fits : it.handler ≤ top it)
+    (comes_back : ComesBack it frame base Return) where
+  abbrev pub IsSafeIf : (address : ℕ) → Assertion → Type 0
+  IsSafeIf address Given =
+      (variables : Variables) (memory : Memory) (now : Registers) (stack : Stack)
+      → Given variables memory
+      → Has it frame now []
+      → InFrame it frame base count variables memory.scratch_word stack
+      → it.IsSafe address now stack memory.tables
+
+  abbrev pub Implements : Code → Statement → Type 1
+  Implements code statement =
+      (from to : ℕ) (Next : Assertion)
+      → Spans (rules.IsAt labels) code from to
+      → IsSafeIf to Next
+      → IsSafeIf from (Runs it.caller Call Try Return statement Next)
+
+  runs : (code : Code) (from to : ℕ)
+      → Spans (rules.IsAt labels) code from to
+      → (now : Registers) (stack : Stack) (tables : Tables)
+      → (IsWellFormed it stack tables → Performs it labels code (it.IsSafe to) now stack tables)
+      → it.IsSafe from now stack tables
+  runs code from to spans now stack tables holds = rules.assumes from now stack tables λ sound.
+      performs it rules labels code from to (it.IsSafe to) spans (λ _ _ _ safe. safe) now stack
+        tables (holds sound)
+
+  stores :
+      {now : Registers} {values : List ℕ} {variables : Variables} {stack : Stack} (to : ℕ)
+      (Next : Assertion)
+      → IsSafeIf to Next
+      → (number from n : ℕ) (memory : Memory) → number < count × n < 2 ^ 64 × (now from ≡ n)
+      → Has it frame now values
+      → InFrame it frame base count variables memory.scratch_word stack
+      → Next (with_value number n variables) memory
+      → Executes it labels (store rsp (home number) from) (it.IsSafe to) now stack memory.tables
+  stores {now} to Next rest_is_safe number from n memory facts has framed holds =
+      let fits = framed.has_frame.fits in
+      (frame - 8 * (number + 1), omega only (fits, facts, (clearing has).each.0),
+        rest_is_safe _ memory now _ holds (clearing has)
+          (setting_variable framed number _ _ n facts.0 (omega only (fits, facts.0)) facts.2))
+
+  assigns : (to next : ℕ) (value : Expression)
+      → to < count
+      → is_scoped count value ≡ true
+      → Implements (compile (assign to value) next) (assign to value)
+  assigns number next value inside scoped from to Next spans rest_is_safe variables memory now stack
+        holds has framed =
+      runs (compile (assign number value) next) from to spans now stack memory.tables λ sound.
+        computes it labels frame count variables memory stack framed.has_frame sound value scoped []
+          _ holds _ now has
+          λ n later given small more.
+            let (fits, goes_on) =
+              fitting value (λ m. Next (with_value number m variables) memory) n given small in
+            stores to Next rest_is_safe number rcx n memory (inside, fits, more.each.0) more framed
+              goes_on
+
+  sets_scratch : (next : ℕ) (index value : Expression)
+      → is_scoped count index ≡ true
+      → is_scoped count value ≡ true
+      → Implements (compile (set_scratch index value) next) (set_scratch index value)
+  sets_scratch next index value first second from to Next spans rest_is_safe variables memory now
+        stack holds has framed =
+      runs (compile (set_scratch index value) next) from to spans now stack memory.tables λ sound.
+        let Stored : ℕ → ℕ → Type 0 =
+          λ i n. CanWrite it.caller i × Next variables (with_scratch it.caller i n memory) in
+        let At : ℕ → Type 0 = λ i. Gives it.caller variables memory value (Stored i) in
+        let same : (i : ℕ) → i ≡ (word_at (scratch_at it) i - scratch_at it) / 8 = λ i. omega in
+        locates it labels frame count variables memory stack framed.has_frame sound by_words scratch
+          index
+          (computes it labels frame count variables memory stack framed.has_frame sound scratch
+            refl)
+          (computes it labels frame count variables memory stack framed.has_frame sound index first)
+          []
+          (λ address.
+            At ((address - scratch_at it) / 8)
+            × (address ≡ word_at (scratch_at it) ((address - scratch_at it) / 8)))
+          (λ _ _. tt)
+          (computes_more it.caller variables memory index At _
+            (λ i at. (subst At (same i) at, ap (word_at (scratch_at it)) (same i))) holds)
+          _ now has
+          λ a later (address, points, found) _ more.
+            computes it labels frame count variables memory stack framed.has_frame sound value
+              second [ a ] _ found.0 _ later more
+              λ n last given small both.
+                let (fits, stored) =
+                  fitting value (Stored ((address - scratch_at it) / 8)) n given small in
+                (address, (still_points _ address both.each.1.0 points,
+                    let not_trying = spares_frame rules _ stored.0 in
+                      omega only (not_trying, stored.0.is_below, found.1, framed.has_frame.fits),
+                    omega only (fits, both.each.0)),
+                  rest_is_safe variables _ last _ stored.1 (clearing both)
+                    (setting_scratch framed _ address _ n stored.0.is_below found.1 both.each.0))
+
+  reads : (to next : ℕ) (direction : Direction) (first index : Expression)
+      → to < count
+      → is_scoped count first ≡ true
+      → is_scoped count index ≡ true
+      → Implements
+          (compile (atomic_read to direction first index) next)
+          (atomic_read to direction first index)
+  reads number next words first index inside base_scoped index_scoped from to Next spans
+        rest_is_safe variables memory now stack holds has framed =
+      runs (compile (atomic_read number words first index) next) from to spans now stack
+        memory.tables
+        λ sound.
+          locates it labels frame count variables memory stack framed.has_frame sound by_words first
+            index
+            (computes it labels frame count variables memory stack framed.has_frame sound first
+              base_scoped)
+            (computes it labels frame count variables memory stack framed.has_frame sound index
+              index_scoped)
+            [] (λ address. Reads it.caller memory address λ n. Next (with_value number n variables))
+            (λ address read. above_zero by_words address (
+              omega only (read.is_inside, it.caller.is_linked.is_placed.words_fit,
+                it.caller.is_linked.is_placed.cache_fits)))
+            holds _ now has
+            λ _ later (address, points, read) _ more. (address,
+              still_points _ address more.each.0 points,
+              record {
+                is_inside = read.is_inside;
+                goes_on = λ tables others.
+                    let (after, update, same, goes_on) = read.goes_on tables others in
+                    let loaded =
+                      replacing {n = word_of it.caller.executable tables address} more refl in
+                    (after, update, same,
+                      λ fits.
+                        stores to Next rest_is_safe number rcx _ (record memory { tables = after })
+                          (inside, fits, loaded.each.0) loaded framed goes_on);
+              })
+  reads number next slots first index inside base_scoped index_scoped from to Next spans
+        rest_is_safe variables memory now stack holds has framed =
+      runs (compile (atomic_read number slots first index) next) from to spans now stack
+        memory.tables
+        λ sound.
+          locates it labels frame count variables memory stack framed.has_frame sound by_slots first
+            index
+            (computes it labels frame count variables memory stack framed.has_frame sound first
+              base_scoped)
+            (computes it labels frame count variables memory stack framed.has_frame sound index
+              index_scoped)
+            [] (λ address. Reads it.caller memory address λ n. Next (with_value number n variables))
+            (λ address read. above_zero by_slots address (
+              omega only (read.is_inside, it.caller.is_linked.is_placed.words_fit,
+                it.caller.is_linked.is_placed.cache_fits)))
+            holds _ now has
+            λ _ later (address, points, read) _ more. (address,
+              still_points _ address more.each.0 points,
+              record {
+                is_inside = read.is_inside;
+                goes_on = λ tables others.
+                    let (after, update, same, goes_on) = read.goes_on tables others in
+                    let loaded =
+                      replacing {n = word_of it.caller.executable tables address} more refl in
+                    (after, update, same,
+                      λ fits.
+                        stores to Next rest_is_safe number rcx _ (record memory { tables = after })
+                          (inside, fits, loaded.each.0) loaded framed goes_on);
+              })
+
+  exchanges : (to next : ℕ) (direction : Direction) (first index expected new : Expression)
+      → to < count
+      → (is_scoped count first ≡ true) × (is_scoped count index ≡ true)
+      → (is_scoped count expected ≡ true) × (is_scoped count new ≡ true)
+      → Implements
+          (compile (atomic_exchange to direction first index expected new) next)
+          (atomic_exchange to direction first index expected new)
+  exchanges number next words first index expected new inside place operands from to Next spans
+        rest_is_safe variables memory now stack holds has framed =
+      runs (compile (atomic_exchange number words first index expected new) next) from to spans now
+        stack memory.tables
+        λ sound.
+          let Swaps : (address old value : ℕ) → Type 0 = λ address old value.
+            Exchanges it.caller memory address old value
+              λ n. Next (with_value number n variables) in
+          let WithOld : (address old : ℕ) → Type 0 =
+            λ address old. Gives it.caller variables memory new (Swaps address old) in
+          locates it labels frame count variables memory stack framed.has_frame sound by_words first
+            index
+            (computes it labels frame count variables memory stack framed.has_frame sound first
+              place.0)
+            (computes it labels frame count variables memory stack framed.has_frame sound index
+              place.1)
+            [] (λ address. Gives it.caller variables memory expected (WithOld address))
+            (λ address given.
+              let (old, rest) =
+                gives_some it.caller variables memory expected (WithOld address) given in
+              above_zero by_words address (
+                omega only
+                  ((gives_some it.caller variables memory new (Swaps address old) rest).1.is_inside,
+                    it.caller.is_linked.is_placed.words_fit,
+                    it.caller.is_linked.is_placed.cache_fits)))
+            holds _ now has
+            λ a one (address, points, rest) _ has_one.
+              computes it labels frame count variables memory stack framed.has_frame sound expected
+                operands.0 [ a ] _ rest _ one has_one
+                λ old two given_old small_old has_two.
+                  let (old_fits, with_old) =
+                    fitting expected (WithOld address) old given_old small_old in
+                  computes it labels frame count variables memory stack framed.has_frame sound new
+                    operands.1 [ old, a ] _ with_old _ two has_two
+                    λ value three given small has_three.
+                      let (value_fits, found) = fitting new (Swaps address old) value given small in
+                      let last = changed three rax (three rsi) in
+                      let kept : Has it frame last [ value, old, a ] =
+                        keeping has_three rax _ (inl refl) in
+                      let is_old : last rax ≡ old =
+                        changed-same _ _ _ _ refl ∙ has_three.each.1.0 in
+                      let swaps : Swaps address (last rax) (last rdi) =
+                        subst⁻¹ (λ n. Swaps address n (last rdi)) is_old
+                          (subst⁻¹ (Swaps address old) kept.each.0 found) in
+                      let finish : (n : ℕ) (tables : Tables)
+                          → Next (with_value number n variables) (record memory { tables = tables })
+                          → n < 2 ^ 64
+                          → Executes it labels (store rsp (home number) rax) (it.IsSafe to)
+                              (changed last rax n) stack tables =
+                        λ n tables goes_on fits.
+                          stores to Next rest_is_safe number rax n
+                            (record memory { tables = tables })
+                            (inside, fits, changed-same last rax n rax refl)
+                            (keeping kept rax n (inl refl)) framed goes_on in
+                      (address, still_points _ address kept.each.1.1.0 points,
+                        omega only (is_old, kept.each.0, old_fits, value_fits),
+                        record {
+                          is_inside = swaps.is_inside;
+                          fails = λ tables others differs.
+                              finish _ tables (swaps.fails tables others differs);
+                          succeeds = λ tables others same fits.
+                              let (after, update, written, goes_on) =
+                                swaps.succeeds tables others same fits in
+                              (after, update, written, finish _ after goes_on);
+                        })
+  exchanges number next slots first index expected new inside place operands from to Next spans
+        rest_is_safe variables memory now stack holds has framed =
+      runs (compile (atomic_exchange number slots first index expected new) next) from to spans now
+        stack memory.tables
+        λ sound.
+          let Swaps : (address old value : ℕ) → Type 0 = λ address old value.
+            Exchanges it.caller memory address old value
+              λ n. Next (with_value number n variables) in
+          let WithOld : (address old : ℕ) → Type 0 =
+            λ address old. Gives it.caller variables memory new (Swaps address old) in
+          locates it labels frame count variables memory stack framed.has_frame sound by_slots first
+            index
+            (computes it labels frame count variables memory stack framed.has_frame sound first
+              place.0)
+            (computes it labels frame count variables memory stack framed.has_frame sound index
+              place.1)
+            [] (λ address. Gives it.caller variables memory expected (WithOld address))
+            (λ address given.
+              let (old, rest) =
+                gives_some it.caller variables memory expected (WithOld address) given in
+              above_zero by_slots address (
+                omega only
+                  ((gives_some it.caller variables memory new (Swaps address old) rest).1.is_inside,
+                    it.caller.is_linked.is_placed.words_fit,
+                    it.caller.is_linked.is_placed.cache_fits)))
+            holds _ now has
+            λ a one (address, points, rest) _ has_one.
+              computes it labels frame count variables memory stack framed.has_frame sound expected
+                operands.0 [ a ] _ rest _ one has_one
+                λ old two given_old small_old has_two.
+                  let (old_fits, with_old) =
+                    fitting expected (WithOld address) old given_old small_old in
+                  computes it labels frame count variables memory stack framed.has_frame sound new
+                    operands.1 [ old, a ] _ with_old _ two has_two
+                    λ value three given small has_three.
+                      let (value_fits, found) = fitting new (Swaps address old) value given small in
+                      let last = changed three rax (three rsi) in
+                      let kept : Has it frame last [ value, old, a ] =
+                        keeping has_three rax _ (inl refl) in
+                      let is_old : last rax ≡ old =
+                        changed-same _ _ _ _ refl ∙ has_three.each.1.0 in
+                      let swaps : Swaps address (last rax) (last rdi) =
+                        subst⁻¹ (λ n. Swaps address n (last rdi)) is_old
+                          (subst⁻¹ (Swaps address old) kept.each.0 found) in
+                      let finish : (n : ℕ) (tables : Tables)
+                          → Next (with_value number n variables) (record memory { tables = tables })
+                          → n < 2 ^ 64
+                          → Executes it labels (store rsp (home number) rax) (it.IsSafe to)
+                              (changed last rax n) stack tables =
+                        λ n tables goes_on fits.
+                          stores to Next rest_is_safe number rax n
+                            (record memory { tables = tables })
+                            (inside, fits, changed-same last rax n rax refl)
+                            (keeping kept rax n (inl refl)) framed goes_on in
+                      (address, still_points _ address kept.each.1.1.0 points,
+                        omega only (is_old, kept.each.0, old_fits, value_fits),
+                        record {
+                          is_inside = swaps.is_inside;
+                          fails = λ tables others differs.
+                              finish _ tables (swaps.fails tables others differs);
+                          succeeds = λ tables others same fits.
+                              let (after, update, written, goes_on) =
+                                swaps.succeeds tables others same fits in
+                              (after, update, written, finish _ after goes_on);
+                        })
+
+  returns : (next : ℕ) (value : Expression)
+      → is_scoped count value ≡ true
+      → Implements (compile (return value) next) (return value)
+  returns next value scoped from to Next spans rest_is_safe variables memory now stack holds has
+        framed =
+      runs (compile (return value) next) from to spans now stack memory.tables λ sound.
+        computes it labels frame count variables memory stack framed.has_frame sound value scoped []
+          _ holds _ now has
+          λ n later given small more.
+            let (fits, returned) = fitting value (λ m. Return m memory) n given small in
+            let moved = changed later rax (later rcx) in
+            let kept = (clearing (keeping more rax (later rcx) (inl refl))).each in
+            let last = changed moved rsp (moved rsp + 8) in
+            let is_n : last rax ≡ n =
+              changed-other _ _ _ _ omega ∙ changed-same _ _ _ _ refl ∙ more.each.0 in
+            (omega only (kept.0, framed.has_frame.fits),
+              subst⁻¹ (λ at. it.IsSafe at last stack memory.tables)
+                (ap stack kept.0 ∙ framed.keeps_callers frame (omega only framed.has_frame.fits))
+                (comes_back memory last stack (subst⁻¹ (λ m. Return m memory) is_n returned)
+                  (omega only (is_n, fits), changed-same _ _ _ _ refl ∙ ap (◌+ 8) kept.0,
+                    changed-other _ _ _ _ omega ∙ kept.1, changed-other _ _ _ _ omega ∙ kept.2)
+                  framed.has_frame.has_scratch framed.keeps_callers))
+
+  passes : (variables : Variables) (memory : Memory) (stack : Stack)
+      → InFrame it frame base count variables memory.scratch_word stack
+      → IsWellFormed it stack memory.tables
+      → (arguments : List Expression) (Next : Predicate) (earlier : List ℕ) (Then : List ℕ → Type 0)
+        (now : Registers)
+      → all_scoped count arguments ≡ true
+      → length earlier + length arguments ≤ max_variables
+      → GiveAll it.caller variables memory arguments Then
+      → Has it frame now earlier
+      → ((values : List ℕ) (later : Registers) (after : Stack)
+          → Then values
+          → Has it (frame - (frame_bytes - 8)) later earlier
+          → InFrame it frame base count variables memory.scratch_word after
+          → ((number address : ℕ)
+              → number < length values
+              → address + frame_bytes + 8 * (length earlier + number + 1) ≡ frame
+              → after address ≡ value_of number values)
+          → Next later after memory.tables)
+      → Performs it labels (pass arguments (length earlier)) Next now stack memory.tables
+  passes _ _ stack framed _ [] _ earlier _ now _ _ given has done =
+      (omega only ((clearing has).each.0, has_room),
+        done [] _ stack given
+          (record { each = lowering it frame now earlier (frame_bytes - 8) has.each }) framed
+          λ _ _ inside _. absurd (omega only inside))
+  passes variables memory stack framed sound (argument ∷ rest) Next earlier Then now scoped few
+        holds has done =
+      let (own, others) = both_true _ _ scoped in
+      computes it labels frame count variables memory stack framed.has_frame sound argument own
+        earlier _ holds _ now has
+        λ n later given small more.
+          let (fits, goes_on) =
+            fitting argument
+              (λ m. GiveAll it.caller variables memory rest λ values. Then (m ∷ values)) n given
+              small in
+          let address = frame - frame_bytes - 8 * (length earlier + 1) in
+          passes variables memory stack framed sound rest _ (n ∷ earlier)
+            (λ values. Then (n ∷ values)) later others (omega only few) goes_on more
+            λ values last after all_given has_last framed_last stored. (address,
+              omega only (framed.has_frame.fits, has_room, few, fits, has_last.each.0,
+                (clearing has_last).each.0),
+              done (n ∷ values) last _ all_given (popping has_last)
+                (setting_below framed_last address _ (omega only (has_room, few)))
+                (elim [
+                  | zero ↦ λ _ _ at. changed-same _ _ _ _ (omega only at) ∙ has_last.each.0
+                  | suc number ↦ λ other inside at.
+                      changed-other _ _ _ _ (omega only at)
+                      ∙ stored number other (omega only inside) (omega only at)
+                ]))
+
+  invokes : (to next : ℕ) (name : Name) (arguments : List Expression)
+      → to < count × length arguments ≤ max_variables
+      → all_scoped count arguments ≡ true
+      → Implements (compile (invoke to name arguments) next) (invoke to name arguments)
+  unfolding changed
+  invokes number next name arguments limits scoped from to Next spans rest_is_safe variables memory
+        now stack holds has framed =
+      runs (compile (invoke number name arguments) next) from to spans now stack memory.tables
+        λ sound.
+          passes variables memory stack framed sound arguments _ [] _ now scoped (omega only limits)
+            holds has
+            λ values later after called has_later framed_later stored.
+              let known = has_later.each in
+              let inner = frame - frame_bytes in
+              (inner, omega only (known.0, has_room, framed.has_frame.fits),
+                λ back _ returning.
+                  let pushed = setting_below framed_later inner back (omega only has_room) in
+                  is_callable name values memory _ _ _ called
+                    (record { each = (refl, known.1, known.2) })
+                    (λ index address inside at.
+                      changed-other after inner back address (omega only at)
+                      ∙ stored index address inside (omega only (at, has_room)))
+                    pushed.has_frame.has_scratch
+                    λ last registers final goes_on facts has_scratch kept.
+                      subst⁻¹ (λ at. it.IsSafe at registers final last.tables)
+                        (changed-same after inner back inner refl)
+                        (returning registers final last.tables (
+                          stores {values = []} to Next rest_is_safe number rax (registers rax) last
+                            (limits.0, facts.0, refl)
+                            (record { each = (omega only (facts.1, has_room), facts.2, facts.3) })
+                            (below_frame pushed final last.scratch_word has_scratch
+                              λ address above. kept address (omega only (above, has_room)))
+                            goes_on)))
+
+  attempts : (to next : ℕ) (name : Name) (arguments : List Expression)
+      → to < count × length arguments ≤ max_variables
+      → all_scoped count arguments ≡ true
+      → Implements (compile (attempt to name arguments) next) (attempt to name arguments)
+  unfolding changed
+  attempts number next name arguments limits scoped from to Next spans rest_is_safe variables memory
+        now stack holds has framed =
+      runs (compile (attempt number name arguments) next) from to spans now stack memory.tables
+        λ sound.
+          passes variables memory stack framed sound arguments _ [] _ now scoped (omega only limits)
+            holds has
+            λ values later after called has_later framed_later stored.
+              let known = has_later.each in
+              let fits = framed.has_frame.fits in
+              let inner = frame - frame_bytes in
+              let place = frame - 8 * (number + 1) in
+              let is_place : place + 8 * (number + 1) ≡ frame = omega only (fits, limits) in
+              let saved = changed after place (later handler) in
+              (place, omega only (known, fits, limits, handler_fits, sound.top_fits),
+                (omega only (known.0, has_room), (inner, omega only (known.0, has_room, fits),
+                λ back _ returning.
+                  let pushed =
+                    setting_below
+                      (setting_variable framed_later number place (later handler) it.handler
+                        limits.0 is_place known.2)
+                      inner back (omega only has_room) in
+                  can_attempt name values memory _ _ _ called
+                    (record { each = (refl, known.1, omega only (known.0, has_room)) })
+                    (λ index address inside at.
+                      changed-other saved inner back address (omega only at)
+                      ∙ changed-other after place (later handler) address
+                          (omega only (at, is_place, fits, limits))
+                      ∙ stored index address inside (omega only (at, has_room)))
+                    pushed.has_frame.has_scratch
+                    λ last registers final goes_on facts has_scratch kept.
+                      let back_in =
+                        below_frame pushed final last.scratch_word has_scratch
+                          λ address above. kept address (omega only (above, has_room)) in
+                      let restores : final place ≡ it.handler =
+                        grind_qf only
+                          (back_in.has_frame.has_variable number place limits.0 is_place,
+                            value_of-with_value number it.handler number variables) in
+                      subst⁻¹ (λ at. it.IsSafe at registers final last.tables)
+                        (changed-same saved inner back inner refl)
+                        (returning registers final last.tables (place, it.handler,
+                          omega only (facts.1, is_place, has_room),
+                          inl (omega only (is_place, fits, limits), restores),
+                          stores {values = []} to Next rest_is_safe number rax (registers rax) last
+                            (limits.0, facts.0, refl)
+                            (record { each = (omega only (facts.1, has_room), facts.2, refl) })
+                            back_in
+                            (subst⁻¹ (λ own. Next own last)
+                              (with_value-twice number it.handler (registers rax) variables)
+                              goes_on))))))
+
+  gives_up : (next : ℕ) → Implements (compile no_value next) no_value
+  unfolding changed
+  gives_up next from to Next spans _ variables memory now stack allowed has framed =
+      let known = has.each in
+      runs (emit (jump_unless equal handler (immediate 0) next) ▸ emit jump_to_abort) from spans.2.0
+        (spans.0, spans.1, spans.2.1) now stack memory.tables
+        λ sound. (omega only (known.2, handler_fits, sound.top_fits),
+          λ is_zero. (sym known.2 ∙ is_zero, allowed),
+          λ is_set.
+            let (facts, is_safe) = rules.recovers (λ is_zero. is_set (known.2 ∙ is_zero)) allowed in
+            let last =
+              changed (changed (changed now rsp (now handler)) rax 0) rsp (now handler + 8) in
+            subst⁻¹ (λ at. it.IsSafe at now stack memory.tables)
+              (rules.binds labels next _ _ spans.2.2.1)
+              (runs unwind _ to spans.2.2.2 now stack memory.tables λ _.
+                (omega only (facts, known.2, framed.has_frame.fits),
+                  subst⁻¹ (λ at. it.IsSafe (stack at) last stack memory.tables) (known.2 ∙ facts.0)
+                    (is_safe last stack memory.tables
+                      (refl, omega only (facts, known.2), known.1, known.2 ∙ facts.0)))))
+
+  at_label : (name from to : ℕ) (Given : Assertion)
+      → rules.IsAt labels (label name) from to
+      → IsSafeIf to Given
+      → IsSafeIf (labels name) Given
+  at_label name from to Given is_at =
+      subst⁻¹ (λ at. IsSafeIf at Given) (rules.binds labels name from to is_at)
+
+  past_label : (name from to : ℕ) (Given : Assertion)
+      → rules.IsAt labels (label name) from to
+      → IsSafeIf to Given
+      → IsSafeIf from Given
+  past_label name from to Given is_at rest_is_safe variables memory now stack given has framed =
+      runs (emit (label name)) from to is_at now stack memory.tables
+        λ _. rest_is_safe variables memory now stack given has framed
+
+  branches :
+      (next : ℕ) (comparison : Comparison) (left right : Expression) (on_true on_false : Statement)
+      → (is_scoped count left ≡ true) × (is_scoped count right ≡ true)
+      → Implements (compile on_true (next + 2)) on_true
+      → Implements (compile on_false (next + 2 + label_count on_true)) on_false
+      → Implements
+          (compile (if_else (compare comparison left right) on_true on_false) next)
+          (if_else (compare comparison left right) on_true on_false)
+  branches next comparison left right on_true on_false scoped first second from to Next spans
+        rest_is_safe variables memory now stack holds has framed =
+      let (joins, otherwise) = tail (is_skip on_false) refl spans.2.2 in
+      runs (test (compare comparison left right) next) from spans.0 spans.1 now stack memory.tables
+        λ sound.
+          computes it labels frame count variables memory stack framed.has_frame sound left scoped.0
+            [] _ holds _ now has
+            λ a later given small more.
+              let (a_fits, rest) =
+                fitting left (λ n. Gives it.caller variables memory right (Chooses n)) a given
+                  small in
+              second_operand it labels frame count variables memory stack framed.has_frame sound
+                right scoped.1
+                (computes it labels frame count variables memory stack framed.has_frame sound right
+                  scoped.1)
+                [ a ] _ rest (λ source. jump_unless comparison rcx source next) _ later more
+                λ b last source fitted b_small still supplies.
+                  let (b_fits, found) = fitting right (Chooses a) b fitted b_small in
+                  let chooses = subst⁻¹ (λ n. Chooses n b) still.each.0 found in
+                  supplies _ (omega only (a_fits, b_fits, still.each.0),
+                    λ is_true.
+                      first spans.0 spans.2.0 Next spans.2.1 joins variables memory last stack
+                        (chooses.0 is_true) (clearing still) framed,
+                    λ is_false.
+                      otherwise variables memory last stack (chooses.1 is_false) (clearing still)
+                        framed)
+    where
+      Chooses : ℕ → ℕ → Type 0
+      Chooses a b =
+          (Holds comparison a b → Runs it.caller Call Try Return on_true Next variables memory)
+          × (Fails comparison a b → Runs it.caller Call Try Return on_false Next variables memory)
+
+      tail : (is_empty : Bool)
+          → is_skip on_false ≡ is_empty
+          → Spans
+              (rules.IsAt labels)
+              (cond is_empty (emit (label next)) (
+                emit (jump (next + 1))
+                ▸ emit (label next)
+                ▸ compile on_false (next + 2 + label_count on_true)
+                ▸ emit (label (next + 1))))
+              spans.2.0 to
+          → IsSafeIf spans.2.0 Next
+            × IsSafeIf (labels next) (Runs it.caller Call Try Return on_false Next)
+      tail true is_empty rest = (past_label next _ to Next rest rest_is_safe,
+          subst⁻¹ (λ s. IsSafeIf (labels next) (Runs it.caller Call Try Return s Next))
+            (is_skip_found on_false is_empty) (at_label next _ to Next rest rest_is_safe))
+      tail false _ rest =
+          let last = rest.2.2.2 in
+          (λ v m r s given has_none in_frame.
+              runs (emit (jump (next + 1))) _ rest.0 rest.1 r s m.tables λ _.
+                at_label (next + 1) _ to Next last rest_is_safe v m r s given has_none in_frame,
+            at_label next _ rest.2.0 _ rest.2.1 (
+              second rest.2.0 rest.2.2.0 Next rest.2.2.1
+                (past_label (next + 1) _ to Next last rest_is_safe)))
+
+  loops : (next counter : ℕ) (limit : Expression) (body : Statement)
+      → counter < count
+      → is_scoped count limit ≡ true
+      → Implements (compile body (next + 2)) body
+      → Implements (compile (count_to counter limit body) next) (count_to counter limit body)
+  loops next counter limit body inside scoped runs_body from to Next spans rest_is_safe variables
+        memory now stack holds has framed =
+      runs (emit (move rcx (immediate 0)) ▸ emit (label next)) from head
+        (spans.0, spans.1, spans.2.1) now stack memory.tables
+        λ _. round holds.count 0 omega variables memory _ stack holds.repeats (pushing has 0) framed
+    where
+      head : ℕ
+      head = spans.2.0
+
+      Again : (left done : ℕ) → Assertion
+      Again =
+          Repeats counter (λ Then v m. Gives it.caller v m limit Then)
+            (Runs it.caller Call Try Return body) Next
+
+      AtHead : (done : ℕ) → Assertion → Type 0
+      AtHead done Given =
+          (v : Variables) (m : Memory) (r : Registers) (s : Stack)
+          → Given v m
+          → Has it frame r [ done ]
+          → InFrame it frame base count v m.scratch_word s
+          → it.IsSafe head r s m.tables
+
+      tests : (done : ℕ) (Then : ℕ → Assertion)
+          → done < 2 ^ 64
+          → ((n : ℕ) → done < n × n < 2 ^ 64 → IsSafeIf spans.2.2.2.0 (Then n))
+          → ((n : ℕ) → n ≤ done → IsSafeIf (labels (next + 1)) (Then n))
+          → AtHead done λ v m.
+            Gives it.caller
+              (with_value counter done v)
+              m limit
+              λ n. Then n (with_value counter done v) m
+      tests done Then fits enters leaves v m r s given has_done in_frame =
+          let bounds = in_frame.has_frame.fits in
+          let address = frame - 8 * (counter + 1) in
+          let after = changed s address (r rcx) in
+          let counted = with_value counter done v in
+          let stored : InFrame it frame base count counted m.scratch_word after =
+            setting_variable in_frame counter address _ done inside (omega only (bounds, inside))
+              has_done.each.0 in
+          runs (emit (store rsp (home counter) rcx)) head _ spans.2.2.1 r s m.tables λ _. (address,
+            omega only (bounds, inside, fits, has_done.each.0, has_done.each.1.0),
+            runs
+              (with_source (simple limit) 1 (compute limit 1)
+                λ source. jump_unless below rcx source (next + 1))
+              _ _ spans.2.2.2.1 r after m.tables
+              λ sound.
+                second_operand it labels frame count counted m after stored.has_frame sound limit
+                  scoped
+                  (computes it labels frame count counted m after stored.has_frame sound limit
+                    scoped)
+                  [ done ] _ given (λ source. jump_unless below rcx source (next + 1)) _ r has_done
+                  λ n last source fitted small still supplies.
+                    let (n_fits, found) = fitting limit (λ k. Then k counted m) n fitted small in
+                    let is_done = still.each.0 in
+                    supplies _ (omega only (fits, n_fits, is_done),
+                      λ less.
+                        enters n (omega only (less, n_fits, is_done)) counted m last after found
+                          (clearing still) stored,
+                      λ reached.
+                        leaves n (omega only (reached, is_done)) counted m last after found
+                          (clearing still) stored))
+
+      goes_round : (done : ℕ) (Given : Assertion)
+          → AtHead (suc done) Given
+          → IsSafeIf spans.2.2.2.2.0 λ v m. (value_of counter v ≡ done) × Given v m
+      goes_round done Given again v m r s given has_none in_frame =
+          let rest = spans.2.2.2.2.2 in
+          runs
+            (emit (move rcx (memory_at rsp (home counter)))
+              ▸ emit (arithmetic add rcx (immediate 1))
+              ▸ emit (jump next))
+            _ rest.2.2.0 (rest.0, rest.1, (rest.2.0, rest.2.1, rest.2.2.1)) r s m.tables
+            λ sound.
+              computes it labels frame count v m s in_frame.has_frame sound (variable counter)
+                (grind_qf only inside) [] (λ n. n ≡ done) given.0
+                (λ later after tables.
+                  it.IsSafe (labels next) (changed later rcx (later rcx + 1)) after tables)
+                r has_none
+                λ n later is_done _ more.
+                  subst⁻¹ (λ at. it.IsSafe at (changed later rcx (later rcx + 1)) s m.tables)
+                    (rules.binds labels next _ head spans.2.1)
+                    (again v m _ s given.1 (replacing more (omega only (more.each.0, is_done)))
+                      in_frame)
+
+      round : (left done : ℕ) → done < 2 ^ 64 → AtHead done (Again left done)
+      round zero done fits =
+          tests done (λ n v m. (n ≡ done) × Next v m) fits
+            (λ n less _ _ _ _ given. absurd (omega only (less, given.0)))
+            λ _ _ v m r s given.
+              at_label (next + 1) _ to Next spans.2.2.2.2.2.2.2.2 rest_is_safe v m r s given.1
+      round (suc left) done fits =
+          let After : Assertion = λ v m. (value_of counter v ≡ done) × Again left (suc done) v m in
+          tests done (λ n v m. done < n × Runs it.caller Call Try Return body After v m) fits
+            (λ n less v m r s given.
+              runs_body _ _ After spans.2.2.2.2.1
+                (goes_round done (Again left (suc done)) (round left (suc done) (omega only less)))
+                v m r s given.1)
+            λ n reached _ _ _ _ given. absurd (omega only (reached, given.0))
+
+  pub compiles : (statement : Statement) (next : Label)
+      → is_well_scoped count statement ≡ true
+      → Implements (compile statement next) statement
+  compiles skip _ _ = λ from to Next same. subst⁻¹ (λ at. IsSafeIf at Next) same
+  compiles (first ⨾ rest) next scoped =
+      let (a, b) = both_true _ _ scoped in
+      λ from to Next spans rest_is_safe.
+        compiles first next a from spans.0 _ spans.1
+          (compiles rest (next + label_count first) b spans.0 to Next spans.2 rest_is_safe)
+  compiles (assign to value) next scoped =
+      let (a, b) = both_true _ _ scoped in assigns to next value (grind_qf only scoped) b
+  compiles (set_scratch index value) next scoped =
+      let (a, b) = both_true _ _ scoped in sets_scratch next index value a b
+  compiles (atomic_read to direction first index) next scoped =
+      let (a, rest) = both_true _ _ scoped in
+      let (b, c) = both_true _ _ rest in
+      reads to next direction first index (grind_qf only scoped) b c
+  compiles (atomic_exchange to direction first index expected new) next scoped =
+      let (a, rest) = both_true _ _ scoped in
+      let (b, c) = both_true _ _ rest in
+      exchanges to next direction first index expected new (grind_qf only scoped) (both_true _ _ b)
+        (both_true _ _ c)
+  compiles (if_else (compare comparison left right) on_true on_false) next scoped =
+      let (a, rest) = both_true _ _ scoped in
+      let (b, c) = both_true _ _ rest in
+      branches next comparison left right on_true on_false (both_true _ _ a)
+        (compiles on_true (next + 2) b) (compiles on_false (next + 2 + label_count on_true) c)
+  compiles (count_to counter limit body) next scoped =
+      let (a, rest) = both_true _ _ scoped in
+      let (b, c) = both_true _ _ rest in
+      loops next counter limit body (grind_qf only scoped) b (compiles body (next + 2) c)
+  compiles (invoke to name arguments) next scoped =
+      let (a, b) = both_true _ _ scoped in invokes to next name arguments (grind_qf only scoped) b
+  compiles (return value) next scoped = returns next value scoped
+  compiles (attempt to name arguments) next scoped =
+      let (a, b) = both_true _ _ scoped in attempts to next name arguments (grind_qf only scoped) b
+  compiles no_value next _ = gives_up next
+  compiles no_room next _ =
+      λ from to Next spans rest_is_safe variables memory now stack holds has framed.
+        runs (emit out_of_room) from to spans now stack memory.tables λ _. holds

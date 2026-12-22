@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a machine's steps have to do, for each task to meet its contract.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.stack.types use step-Step as Step
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.Logic use Lift
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+pub record Contract {ℓ} (State Task Frame Value : Type 0) : Type (ℓ + 1) where
+  pub Pre : State → Task → Type ℓ
+  pub Post : (old : State) → Task → (new : State) → Value → Type ℓ
+  -- What holds when `task`, which started at `old`, calls `inner` at `middle`.
+  pub Awaits : Frame → (old : State) (task : Task) (middle : State) (inner : Task) → Type ℓ
+
+abbrev pub no_contract : {State Task Frame Value : Type 0} → Contract {1} State Task Frame Value
+no_contract = record {
+  Pre = λ _ _. Unit {1};
+  Post = λ _ _ _ _. Unit {1};
+  Awaits = λ _ _ _ _ _. Unit {1};
+}
+
+-- Lifts a contract's facts from `Type 0` to the level that a machine takes.
+abbrev pub lifted : {State Task Frame Value : Type 0}
+    → Contract {0} State Task Frame Value
+    → Contract {1} State Task Frame Value
+lifted it = record {
+  Pre = λ old task. Lift {0, 1} (it.Pre old task);
+  Post = λ old task new value. Lift {0, 1} (it.Post old task new value);
+  Awaits = λ frame old task middle inner. Lift {0, 1} (it.Awaits frame old task middle inner);
+}
+
+-- A contract on the values behind a machine's references, whose last values stay the same.
+abbrev pub borrowed :
+    {State Plain Names Task Frame Value : Type 0} (view : State → Plain) (names : State → Names)
+    → Contract {1} Plain Task Frame Value
+    → Contract {1} State Task Frame Value
+borrowed view names it = record {
+  Pre = λ old task. it.Pre (view old) task;
+  Post = λ old task new value. (names new ≡ names old) × it.Post (view old) task (view new) value;
+  Awaits = λ frame old task middle inner.
+      (names middle ≡ names old) × it.Awaits frame (view old) task (view middle) inner;
+}
+
+-- However `next` ends from `now`, that meets the postcondition of `task`.
+abbrev pub Finishes {ℓ} : {State Task Frame Value : Type 0}
+    → Contract {ℓ} State Task Frame Value
+    → (old : State) (task : Task) (now : State) (next : Task) → Type ℓ
+Finishes {State} {Value} it old task now next =
+    (new : State) (value : Value) → it.Post now next new value → it.Post old task new value
+
+-- The task that started at `old` may take this step at `now`.
+abbrev pub Goes {ℓ} : {State Task Frame Value : Type 0}
+    → Contract {ℓ} State Task Frame Value
+    → (old : State) (task : Task) (now : State) → Step Task Frame Value
+    → Type ℓ
+Goes it old task now (Step.Done value) = it.Post old task now value
+Goes it old task now (Step.Tail next) = it.Pre now next × Finishes it old task now next
+Goes it old task now (Step.Call inner frame) = it.Pre now inner × it.Awaits frame old task now inner
+
+-- How a frame came to be resumed at `now`.
+pub record CanResume {ℓ} {State Task Frame Value : Type 0}
+    (it : Contract {ℓ} State Task Frame Value) (frame : Frame) (now : State) (value : Value)
+    : Type ℓ where
+  pub old : State
+  pub task : Task
+  pub middle : State
+  pub inner : Task
+  pub awaits : it.Awaits frame old task middle inner
+  pub returned : it.Post middle inner now value
+
+abbrev pub GoesOn {ℓ} : {State Task Frame Value : Type 0}
+    → Contract {ℓ} State Task Frame Value
+    → Frame
+    → (now : State) → Value
+    → (new : State) → Step Task Frame Value
+    → Type ℓ
+GoesOn it frame now value new step =
+    (how : CanResume it frame now value) → Goes it how.old how.task new step
+
+-- If `IsKept`, each step shrinks the sum over the state, the next task and the frames.
+pub record Measure (State Task Frame : Type 0) : Type 1 where
+  pub IsKept : Type 0
+  pub state : State → ℕ
+  pub task : Task → ℕ
+  pub frame : Frame → ℕ
+
+abbrev pub no_measure : {State Task Frame : Type 0} → Measure State Task Frame
+no_measure = record { IsKept = ⊥; state = λ _. 0; task = λ _. 0; frame = λ _. 0 }
+
+abbrev pub weight :
+    {State Task Frame Value : Type 0} → Measure State Task Frame → Step Task Frame Value → ℕ
+weight _ (Step.Done _) = 0
+weight it (Step.Tail next) = it.task next
+weight it (Step.Call inner frame) = it.task inner + it.frame frame
+
+abbrev pub Shrinks : {State Task Frame Value : Type 0}
+    → Measure State Task Frame
+    → (old : State) (before : ℕ) (new : State) → Step Task Frame Value
+    → Type 0
+Shrinks it old before new step = it.IsKept → it.state new + weight it step < it.state old + before
+
+abbrev pub or_error : {Task Frame Value Error : Type 0}
+    → Result (Step Task Frame (Result Value Error)) Error
+    → Step Task Frame (Result Value Error)
+or_error (Ok step) = step
+or_error (Err error) = Step.Done (Err error)
+
+abbrev pub or_none : {Task Frame Value : Type 0}
+    → Option (Step Task Frame (Option Value))
+    → Step Task Frame (Option Value)
+or_none (Some step) = step
+or_none None = Step.Done None

@@ -1,0 +1,648 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A shared function's wrapper opens its body, and closes it at each return.
+
+pub mod Needs
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasFragment, Is, Placement
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, from_state, state_of, world_of
+from Rattle.assembler.specs.Machine use Core, load, unknown_flags
+from Rattle.o3_interface.specs.Boundary use AtReturn, HasOpened, IsAtEntry, entry_words
+from Rattle.o3_interface.specs.Frame use CpuOf, Scene, core, frame_at, processor_of, top
+from Rattle.o3_interface.specs.Lowered use IsFrom, MayOpen, MirState, Soon, beside, mir_of
+from Rattle.o3_interface.specs.Names use
+    AreOrderly, Place, can_return, is_register, on_stack, word_at
+from Rattle.o3_rules.specs.Lemmas.Calls use are_words
+from Rattle.o3_rules.specs.Lemmas.Function.Entry use has_ended
+from Rattle.o3_rules.specs.Lemmas.Machine.Entering use after_prologue, has_faulted, past_prologue
+from Rattle.o3_rules.specs.Lemmas.Machine.Passing use in_frame
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Buffers use listed_starts, starts_length
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Framing use bottom, heap, word_of-arguments
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Opening use
+    IsEntered, Serves, run_close_frame, run_wrapper
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Starting use
+    MayStart, context_for, may_start_or_faults, typed_once_started
+pub from Rattle.o3_rules.specs.Lemmas.Wrapper.Theorem.Needs use
+    BeginsWrapped, SuitsWrapper, wrapped_call
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Words use
+    all_return, is_counted, is_not_list, still_returns
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, IsLaidOut
+from Rattle.o3_tracking.specs.Shared.Wrapper use
+    CloseFrame, HasWrapped, IsPassedOn, Wrapper, WrapperCode, buffer_depth, can_save, kept_of,
+    list_size, result_address, signature
+from Rattle.o3_tracking.specs.Tracks use Halts, Tracked, Tracks, no_points
+from Rattle.o3_tracking.specs.Words use Every, IsResult, Sent
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes, Fun
+from Rattle.x64_refinement.specs.Convention use Signature, after_arguments, callee_saved, none_taken
+from Rattle.x64_refinement.specs.Instructions use R10, Register, Ret, Rsp
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, other_kind
+use Rattle.x64_refinement.specs.Lemmas.Activation as Machine
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Aim, At, EndsCall, Heap, IsWholeOf, StartsCall, assuming, entry_core, frame_base,
+    frame_overflows, go, no_reserves, runner_of, whole_is_part, world_at
+from Rattle.x64_refinement.specs.Lemmas.Calls.Uncallable use counts_agree
+from Rattle.x64_refinement.specs.Lemmas.Invariant use arguments_top, bounds
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Locals use same_word_at
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use is_free, read_private
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Start use none_are_sound, without_shapes
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use can_start, prologue
+from RattleDenotation.Operations use Builtin
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_private
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use IsOverflowing, resumed
+use RattleFunction.Processor as Processors
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use grows_reflexive, is_spill as is_below_top, no_slots
+from RattleFunction.Simulation use IsValid, Reaches, State
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use Function, type_overflow
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation, Thread, at_node
+from RattleTables.Proofs.Lists use holds_at, index_of, is_inside
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn, function_item
+use RattleTrees.Node
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length
+from native.Nat use sub-zero, zero-add
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (scene : Scene) (f : Function) (mid : Fun) (site : CallSite)
+    (start : State (processor_of scene)) (starts : StartsCall scene.host site start)
+    (it : Wrapper) where
+  abbrev Done : State (processor_of scene) → Type 0
+  Done = EndsCall scene.host f site start
+
+  abbrev tree : Computation
+  tree = after_prologue scene.host.setting.program.declarations f site
+
+  abbrev plan : Plan
+  plan = without_shapes (record {
+    f = f;
+    coroutine = none;
+    spare = [];
+    is_elided = λ _. false;
+    shapes = record {
+      terms_have_values = false;
+      shape = λ _. none;
+      size = λ _. 0;
+      align = λ _. 0;
+      kind = λ _. other_kind;
+      is_vector = λ _. false;
+      offset = λ _ _ _. none;
+      field = λ _ _ _. none;
+      element = λ _. none;
+      variant_count = λ _. 0;
+      tag = λ _. range 0 0;
+      tag_of_variant = λ _ _. none;
+      variant_of_tag = λ _ _. none;
+      untagged = λ _. none;
+    };
+    signatures = λ _. none;
+    system_call_id = scene.host.linking.system_call_id;
+    room = 0;
+    greatest_depth = 0;
+    instantiates = true;
+    needs = record {
+      generics = f.generics;
+      within = none;
+      asked = [];
+      required = [];
+      first_checked = 0;
+      slot_count = 0;
+    };
+    is_plain = false;
+    nest = record { item = function_item site.callee.id; scopes = λ _. none };
+  })
+
+  mod _ (has_function : scene.host.setting.program.functions site.callee.id ≡ some f)
+      (is_direct : site.way ≡ 0) (are_orderly : AreOrderly scene.names)
+      (suits : SuitsWrapper scene f mid site start starts it)
+      (code : HasFragment scene.linked
+        (scene.linked.address (Symbol.Function site.callee.id))
+        (WrapperCode it))
+      (has_entry : code.to ≡ scene.entry) where
+    abbrev at : Placement
+    at = record {
+      image = scene.linked;
+      base = scene.linked.address (Symbol.Function site.callee.id);
+      offset = code.offset;
+      has_label = code.has_label;
+    }
+
+    record Known : Type 0 where
+      is_valid : IsWellFormed scene.host.setting start.memory start.cpu.bytes
+      may_start : MayStart scene.host.setting.program.declarations f site
+
+    whole : (known : Known) → IsWholeOf scene.host site.callee f known.may_start.environment
+    whole known = record { has_function = has_function; has_context = known.may_start.has_context }
+
+    abbrev this : Known → Machine.Activation scene.linked
+    this known = record {
+      host = scene.host;
+      plan = plan;
+      site = site;
+      start = start;
+      environment = known.may_start.environment;
+      Describes = λ _ _. ⊥;
+      is_entry = starts;
+      is_valid = known.is_valid;
+      is_part = whole_is_part (whole known);
+      has_shapes = none_are_sound plan _;
+      has_scopes = record {
+        are_linked = λ _ needs never. absurd (none-ne-some needs never);
+        if_plain = λ never. absurd (cc only never.0);
+      };
+      has_system_calls = refl;
+      has_signatures = λ _ signature never. absurd (none-ne-some signature never);
+      lends = false;
+    }
+
+    abbrev context : Known → Context
+    context known = context_for scene.host.setting.program.declarations known.may_start.environment
+
+    serves : (known : Known) → Serves (this known) it
+    serves known =
+        let right_count =
+          counts_agree scene.host.setting.program site.callee f has_function
+            known.may_start.has_context f has_function in
+        let own = suits.suits (context known) known.may_start.has_context in
+        let is_generic : eqb (length site.callee.generic_args) 0 ≡ false =
+          grind_qf only (right_count, suits.is_generic) in
+        let declared : signature_in scene.host.linking scene.host.setting (routine_of site)
+              site.arguments
+            ≡ scene.host.linking.declared site.callee.id =
+          rw (is_direct, is_generic) refl in
+        record {
+          has_id = suits.has_id;
+          whole = whole known;
+          suits = own;
+          has_slots = suits.has_slots own.needs own.has_needs;
+          is_generic = suits.is_generic;
+          has_recipe = suits.has_recipe;
+          can_save = suits.can_save;
+          has_top = omega only (bounds (this known), suits.has_stack_words.1,
+              ap (λ (own : Signature). (after_arguments own.parameters none_taken).stack) declared);
+          are_locals = suits.are_locals;
+          are_in_scope = suits.are_in_scope;
+          asks_buffers = suits.asks_buffers;
+          asks_chains = suits.asks_chains;
+        }
+
+    abbrev state_at :
+        Known → Tables → CpuOf scene → (steps instructions : ℕ) → State (processor_of scene)
+    state_at known tables cpu =
+        state_of (world_at (this known) start.frames tree (heap (this known) it tables))
+          cpu.registers cpu.bytes
+
+    record Opened (now : State (processor_of scene)) : Type 0 where
+      known : Known
+      tables : Tables
+      is_state : now ≡ state_at known tables now.cpu now.steps now.instructions
+      is_at : scene.host.chip.program_counter now.cpu.registers ≡ scene.entry
+      back : ℕ
+      middle : ℕ
+      end : ℕ
+      closes : CloseFrame at back middle × Is Ret at middle end
+      is_entered : IsEntered (this known) it back tables (core scene now.cpu)
+
+    mod _ (known : Known) (tables : Tables) (cpu : CpuOf scene) {back middle end : ℕ}
+        (closes : CloseFrame at back middle × Is Ret at middle end)
+        (entered : IsEntered (this known) it back tables (core scene cpu)) where
+      abbrev Limits : Type 0
+      Limits =
+          let body_top = top (frame_at scene cpu 0) in
+          (body_top ≡ (core scene cpu).register Rsp + 8 + 8 * it.stack_words)
+          × (body_top + list_size it ≤ frame_base (this known))
+          × (frame_base (this known) + 16 ≤ arguments_top (this known))
+          × (arguments_top (this known) ≤ end_of scene.host.setting.stack)
+
+      limits : Limits
+      limits = omega only (entered.rsp, bounds (this known), suits.has_stack_words.0)
+
+      at_entry : (area : ℕ)
+          → scene.host.chip.program_counter cpu.registers ≡ scene.entry
+          → IsAtEntry (frame_at scene cpu area)
+      at_entry _ is_at =
+          let passes = starts.is_call.passes in
+          let r15 = ap (λ all. get_or all 4 0) entered.framed.others in
+          record {
+            is_at = is_at;
+            is_called = record {
+              can_return = omega only (entered.returns_to, closes.0.first.has_text.in_user_space);
+              is_aligned = omega only entered.rsp;
+              has_thread_pointer =
+                  ap (λ all. get_or all 3 0) entered.framed.others ∙ passes.has_thread_pointer;
+              has_limit = omega only (r15, passes.has_limit);
+              is_above_limit = omega only (r15, entered.rsp);
+            };
+            is_on_stack = omega only limits;
+          }
+
+      may_open : (steps count : ℕ)
+          → scene.host.chip.program_counter cpu.registers ≡ scene.entry
+          → MayOpen scene Done (state_at known tables cpu steps count)
+      may_open steps _ is_at = record {
+        is_at_entry = at_entry 0 is_at;
+        is_free = λ address inside. is_free (this known) address (grind_qf only (inside, limits));
+        may_overflow = λ last count overflows.
+            let goal : Goal (runner_of scene.host) = record {
+              Holds = Done;
+              steps = 0;
+              instructions = 0;
+            } in
+            from_state goal (state_at known tables last steps count) (omega only)
+              ((frame_overflows {this = this known}
+                  {aim = record { goal = goal; frames = start.frames }} {tree = tree}
+                  {h = heap (this known) it tables} refl).stops
+                _ _
+                (scene.host.is_linked.entry Processors.overflow
+                  ∙ ap some (sym overflows.is_at))).from;
+      }
+
+      mod _ (area : ℕ) (is_at : scene.host.chip.program_counter cpu.registers ≡ scene.entry)
+          (first : CpuOf scene) (opened : HasOpened (frame_at scene cpu area) first) where
+        abbrev call : Activation
+        call =
+            wrapped_call scene f mid site start starts it cpu area (at_entry area is_at)
+              opened.is_placed (omega only limits)
+
+        same_above : (address : ℕ)
+            → top (frame_at scene cpu 0) ≤ address
+            → first.bytes address ≡ cpu.bytes address
+        same_above address above = opened.keeps_bytes address (grind_qf only above)
+
+        same_word : (depth : ℕ)
+            → depth ≤ list_size it
+            → load 8 (frame_base (this known) - depth) first.bytes
+              ≡ load 8 (frame_base (this known) - depth) cpu.bytes
+        same_word _ inside =
+            same_word_at (this known) _ cpu.bytes first.bytes
+              λ a within. same_above a (omega only (within, inside, limits))
+
+        mod _ (later : MirState) (last : Bytes) (words : List ℕ) (result : Value)
+            (laid_out : IsLaidOut call no_slots later) (agrees : Agrees call later last)
+            (keeps : (address n : ℕ)
+              → kept_of call it (context known) first.bytes address ≡ some n
+              → last address ≡ n) where
+          closes_frame : (final : CpuOf scene) (count : ℕ)
+              → later.thread ≡ at_node (Node.ret result) site.callers
+              → later.frames ≡ start.frames
+              → IsResult call later last
+                  (Sent scene.names.results words)
+                  Every
+                  (signature call it (context known)).result
+                  (result_address call it (context known))
+                  result
+              → has_type (context known) result f.result ≡ true
+              → AtReturn call.frame words last final
+              → Soon scene Done (beside scene later final count)
+          closes_frame final count is_returning same_frames given_back is_typed at_return =
+              let goal : Goal (runner_of scene.host) = record {
+                Holds = Done;
+                steps = later.steps;
+                instructions = 0;
+              } in
+              let aim : Aim (this known) = record { goal = goal; frames = later.frames } in
+              let h : Heap = record {
+                shared = record { memory = later.memory; tables = later.tables };
+                touched = later.touched;
+                reserves = no_reserves;
+              } in
+              let s = core scene final in
+              let base = frame_base (this known) in
+              let entry = entry_core (this known) in
+              let saved = at_return.is_back.keeps_registers in
+              let unchanged : (a : ℕ) → (base ≤ a) × (a < base + 16) → final.bytes a ≡ cpu.bytes a =
+                λ a inside.
+                  let is_kept : in_range (range (bottom (this known) it) (list_size it + 16)) a
+                      ≡ true =
+                    grind_qf only (inside, limits) in
+                  at_return.shows a (grind_qf only (inside, limits))
+                  ∙ keeps a _ (rw is_kept refl)
+                  ∙ same_above a (omega only (inside, limits)) in
+              let returns_home : load 8 (entry.register Rsp) final.bytes
+                  ≡ load 8 (entry.register Rsp) start.cpu.bytes =
+                same_word_at (this known) _ start.cpu.bytes final.bytes λ a inside.
+                  let facts = inside & limits & bounds (this known) in
+                  unchanged a (omega only facts)
+                  ∙ entered.framed.keeps_above a (omega only facts) in
+              let runs : At aim (pure result) h back s = assuming {h = h} {s = s} λ valid _.
+                let is_hidden : (a : ℕ)
+                    → (base ≤ a) × (a < base + 16)
+                    → is_private scene.host.setting later.memory a ≡ true =
+                  λ a inside.
+                    is_below_top (in_frame call laid_out agrees) valid a
+                      (omega only (inside, limits))
+                      (grind_qf only (inside, limits, bounds (this known), entered.framed.has_list))
+                      λ _ part never. absurd (none-ne-some part never) in
+                run_close_frame at _ _ s closes.0 (λ a inside. is_hidden a (omega only inside))
+                  (ap (λ all. get_or all 1 0) saved ∙ entered.framed.rbp)
+                  (ap
+                      (λ all. [ get_or all 0 0, get_or all 2 0, get_or all 3 0, get_or all 4 0,
+                        get_or all 5 0 ])
+                      saved
+                    ∙ entered.framed.others)
+                  (same_word_at (this known) _ cpu.bytes final.bytes
+                      (λ a inside. unchanged a (omega only inside))
+                    ∙ entered.framed.saves_rbp)
+                  λ rsp rbp registers.
+                    let is_rsp : rsp ≡ entry.register Rsp = ap (λ all. get_or all 0 0) registers in
+                    let home = ap (λ a. load 8 a final.bytes) is_rsp ∙ returns_home in
+                    go closes.1 (subst⁻¹ (◌< 2 ^ 47) home starts.is_call.passes.can_return)
+                      (read_private (this known) h _ 8
+                        λ a inside. is_hidden a (omega only (inside, is_rsp, bounds (this known))))
+                      refl
+                      (record {
+                        from = record {
+                          reaches = λ given steps instructions shows _.
+                              let seen = λ (r : Register).
+                                ap (λ (all : Register → ℕ). all r) shows.register in
+                              let back_in_caller : CpuOf scene = record {
+                                registers = given;
+                                bytes = final.bytes;
+                              } in
+                              Reaches.arrives (
+                                has_ended call
+                                  {now = record later {
+                                    thread = resumed (pure result) site.callers;
+                                    steps = steps;
+                                  }}
+                                  result back_in_caller instructions
+                                  (ap (λ n. at_node n site.callers) (root-node (Node.ret result)))
+                                  same_frames
+                                  (record {
+                                    grows = laid_out.grows;
+                                    blocks = laid_out.blocks;
+                                    are_new = laid_out.are_new;
+                                    tables = laid_out.tables;
+                                    spills_are_private = laid_out.spills_are_private;
+                                  })
+                                  (record {
+                                    agree = agrees.agree;
+                                    keeps_callers = agrees.keeps_callers;
+                                    are_bytes = agrees.are_bytes;
+                                    has_image = agrees.has_image;
+                                    has_tables = agrees.has_tables;
+                                  })
+                                  given_back
+                                  (λ other has_context.
+                                    subst (λ own. has_type own result f.result ≡ true)
+                                      (some-injective _ other
+                                        (sym known.may_start.has_context ∙ has_context))
+                                      is_typed)
+                                  at_return.shows
+                                  (all_return scene.names.results s (core scene back_in_caller)
+                                      are_orderly.own.can_return
+                                      (λ place can.
+                                        (λ i.
+                                          word_at
+                                            (record s {
+                                              register = shows.register i;
+                                              xmm = shows.xmm i;
+                                              wide = shows.wide i;
+                                            })
+                                            place)
+                                        ∙ still_returns place rsp rbp (rsp + 8) s can)
+                                    ∙ at_return.has_results)
+                                  (record {
+                                    is_at = shows.is_at ∙ home;
+                                    has_popped = omega only (seen Rsp, is_rsp);
+                                    keeps_registers =
+                                        ap (λ (all : Register → ℕ). map all callee_saved)
+                                          shows.register
+                                        ∙ ap (drop 1) registers;
+                                  }));
+                        };
+                      }) in
+              from_state goal (beside scene later final count) (omega only) (
+                subst⁻¹
+                  (λ (both : Thread × ℕ).
+                    From goal
+                      (record (world_of (runner_of scene.host) (beside scene later final count)) {
+                        thread = both.0;
+                      })
+                      both.1 s)
+                  (λ i.
+                    ((is_returning
+                          ∙ ap (λ n. at_node n site.callers) (sym (root-node (Node.ret result))))
+                        i,
+                      (at_return.is_back.is_at ∙ entered.returns_to) i))
+                  runs.from)
+
+        same_words : (place : Place)
+            → IsIn place scene.names.parameters
+            → IsPassedOn it.saved place
+            → word_at (core scene cpu) place
+              ≡ cond
+                  (is_register R10 place)
+                  (frame_base (this known))
+                  (word_at (entry_core (this known)) place)
+        same_words (on_stack index) listed _ =
+            let inside = is_counted scene.names.parameters index listed in
+            let same : frame_base (this known) + 16 + 8 * index
+                ≡ (entry_core (this known)).register Rsp + 8 + 8 * index =
+              omega only (bounds (this known)) in
+            entered.are_forwarded index (omega only (inside, suits.has_stack_words.0))
+            ∙ ap (λ a. load 8 a start.cpu.bytes) same
+        same_words _ _ (inl is_list) =
+            subst⁻¹
+              (λ place.
+                word_at (core scene cpu) place
+                ≡ cond (is_register R10 place) (frame_base (this known))
+                    (word_at (entry_core (this known)) place))
+              is_list entered.has_list
+        same_words place _ (inr saved) =
+            let (index, found) = index_of it.saved place saved in
+            let can = holds_at can_save it.saved suits.can_save index found in
+            sym (word_of-arguments (core scene cpu) place can)
+            ∙ entered.arrived place saved
+            ∙ ap (λ b. cond b (frame_base (this known)) (word_at (entry_core (this known)) place))
+                (sym (is_not_list place can))
+
+        has_wrapped : (steps : ℕ)
+            → let now = mir_of scene (state_at known tables cpu steps 0) in
+              IsValid (processor_of scene) scene.host.setting (beside scene now first 0)
+              → HasWrapped call it (context known) now first.bytes
+        has_wrapped _ valid =
+            let framed = entered.framed in
+            let set_aside = entered.set_aside in
+            record {
+              same_memory = refl;
+              same_frames = refl;
+              can_start = set_aside.starts;
+              is_laid_out = record {
+                grows = grows_reflexive;
+                blocks = λ _. refl;
+                are_new = λ _ block never. absurd (none-ne-some block never);
+                tables = framed.updates;
+                spills_are_private = λ address spilled.
+                    is_free (this known) address (grind_qf only (spilled, limits));
+              };
+              agrees = record {
+                agree = λ id block address found has.
+                    let is_low =
+                      in_range scene.host.setting.stack address && ltb address (top call.frame) in
+                    rw
+                      (opened.keeps_bytes address (
+                        by_test is_low
+                          (λ inside.
+                            grind_qf only
+                              (is_free (this known) address (grind_qf only (inside, limits)),
+                                any_at (has_byte address) start.memory id block found has))
+                          λ outside. outside))
+                      (framed.in_frame.agree id block address found has);
+                keeps_callers = λ address above is_callers.
+                    same_above address (omega only (above, limits))
+                    ∙ framed.in_frame.keeps_callers address above is_callers;
+                are_bytes = valid.0.has_bytes;
+                has_image = valid.0.has_image;
+                has_tables = λ address inside _. valid.2 address inside;
+              };
+              same_words =
+                  λ place listed. same_words place listed (suits.are_passed_on place listed);
+              keeps_above = λ address above.
+                  same_above address (omega only (above, limits))
+                  ∙ framed.keeps_above address (omega only (above, limits));
+              are_words = are_words call cpu scene.names.parameters;
+              is_instance = rw (same_word 8 (omega only), set_aside.has_table) set_aside.is_own;
+              has_buffers = λ position address found.
+                  let inside = is_inside _ position found in
+                  same_word (buffer_depth position)
+                    (omega only (inside, starts_length (context known) it.buffers _))
+                  ∙ ap (λ n. load 8 (frame_base (this known) - buffer_depth n) cpu.bytes)
+                      (sym (zero-add position))
+                  ∙ listed_starts (this known) it cpu.bytes it.buffers 0 0 position address
+                      (omega only entered.rsp) set_aside.are_listed (rw sub-zero found);
+              has_storage_top = λ has. same_word 16 (omega only) ∙ set_aside.has_top has;
+              has_room = omega only (entered.rsp, limits);
+              has_chains = λ chain listed. omega only (set_aside.has_chains chain listed, limits);
+              returns =
+                  λ _ _ later last words result is_returning same_frames laid_out agrees keeps
+                      counted given_back is_typed.
+                    Halts.returns counted λ final count.
+                      closes_frame later last words result laid_out agrees keeps final count
+                        is_returning same_frames given_back is_typed;
+            }
+
+    abbrev Opens : State (processor_of scene) → Type 0
+    Opens now = Opened now × MayOpen scene Done now
+
+    -- The core that these registers show.
+    shown : {registers : scene.host.chip.Registers} {pc : ℕ} {s : Core} (Holds : Core → Type 0)
+        → Shows scene.host.chip registers pc s
+        → Holds (record s { flags = unknown_flags })
+        → Holds (core scene (record { registers = registers; bytes = s.bytes }))
+    shown {s} Holds shows = subst⁻¹ Holds λ i. record {
+      register = shows.register i;
+      xmm = shows.xmm i;
+      wide = shows.wide i;
+      flags = unknown_flags;
+      bytes = s.bytes;
+    }
+
+    wraps : (known : Known) → Reaches (processor_of scene) scene.host.setting Opens start
+    wraps known =
+        let goal : Goal (runner_of scene.host) = record {
+          Holds = Opens;
+          steps = 0;
+          instructions = 0;
+        } in
+        let has_symbol : scene.host.setting.image.entry (routine_of site) ≡ some at.base =
+          rw is_direct (scene.host.is_linked.entry (routine_of (record site { way = 0 }))) in
+        let is_at : scene.host.chip.program_counter start.cpu.registers ≡ at.base =
+          cc only (has_symbol, starts.is_call.is_at) in
+        let entered : start.thread ≡ (state_at known start.tables start.cpu 0 0).thread =
+          starts.has_entered ∙ rw has_function refl in
+        from_state goal start (omega only) (
+          subst⁻¹
+            (λ (both : Thread × ℕ).
+              From goal (record (world_of (runner_of scene.host) start) { thread = both.0 }) both.1
+                (core scene start.cpu))
+            (λ i. (entered i, is_at i))
+            (run_wrapper at {this = this known}
+              {aim = record { goal = goal; frames = start.frames }} {tree = tree} (serves known)
+              refl _ _ code.meets
+              (λ back _ _ tables s closes is_entered. record {
+                from = record {
+                  reaches = λ registers steps count shows _.
+                      let cpu : CpuOf scene = record { registers = registers; bytes = s.bytes } in
+                      let now = shown (IsEntered (this known) it back tables) shows (record {
+                        framed = is_entered.framed;
+                        arrived = is_entered.arrived;
+                        has_list = is_entered.has_list;
+                        set_aside = is_entered.set_aside;
+                        rsp = is_entered.rsp;
+                        returns_to = is_entered.returns_to;
+                        are_forwarded = is_entered.are_forwarded;
+                      }) in
+                      Reaches.arrives (
+                        (record {
+                          known = known;
+                          tables = tables;
+                          is_state = refl;
+                          is_at = shows.is_at ∙ has_entry;
+                          back = back;
+                          middle = _;
+                          end = _;
+                          closes = closes;
+                          is_entered = now;
+                        },
+                          may_open known tables cpu closes now steps count
+                            (shows.is_at ∙ has_entry)));
+                };
+              })
+              λ cannot.
+                subst⁻¹ IsOverflowing
+                  (ap (λ next. resumed next site.callers) (known.may_start.if_unable cannot)
+                    ∙ ap (λ n. at_node n site.callers)
+                        (root-node (Node.op (inl (Builtin.abort type_overflow)) absurd)))
+                  tt).from)
+
+    pub wrapped_is_tracked :
+        BeginsWrapped scene f mid site start starts it → Tracked scene mid start Done
+    wrapped_is_tracked begins =
+        let declarations = scene.host.setting.program.declarations in
+        record {
+          are_orderly = are_orderly;
+          Opens = Opened;
+          opens = Reaches.assumes λ valid. elim (may_start_or_faults declarations f site) [
+            | inl may_start ↦ wraps (record { is_valid = valid.0; may_start = may_start })
+            | inr faults ↦
+                past_prologue start f (node fault) site.callers
+                  (starts.has_entered
+                    ∙ rw has_function refl
+                    ∙ ap (λ next. resumed (prologue f next) site.callers) faults)
+                  λ _ _. has_faulted site.callers refl
+          ];
+          begins = λ now area first opening opened.
+              let typed =
+                typed_once_started declarations f site opening.known.may_start
+                  opening.is_entered.set_aside.starts in
+              subst⁻¹
+                (λ (mir : MirState).
+                  IsValid (processor_of scene) scene.host.setting (beside scene mir first 0)
+                  → Tracks (frame_at scene now.cpu area) mid Done (no_points mid) false false mir (
+                      IsFrom (mid.enter area (entry_words (frame_at scene now.cpu area)))
+                        first.bytes))
+                (ap (mir_of scene) opening.is_state)
+                λ valid.
+                  begins now.cpu area _ opened.is_placed _ typed _ first.bytes
+                    (has_wrapped opening.known opening.tables now.cpu opening.closes
+                      opening.is_entered area opening.is_at first opened now.steps valid)
+                    (ap (λ next. resumed (prologue f next) site.callers) typed.runs);
+        }

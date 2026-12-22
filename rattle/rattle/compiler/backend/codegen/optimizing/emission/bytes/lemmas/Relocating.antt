@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each byte of relocated code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Detours use width-through
+from Rattle.assembler.specs.Loaded use Detours, Linked, routed
+from Rattle.o3_bytes.specs.Lines use byte_of
+from Rattle.object.specs.Code use
+    distance, fill, is_close, little_endian, overwrite, relocate, width
+from Rattle.object.specs.Lemmas.Relocate use
+    length-fill, length-little_endian, length-overwrite, patch
+from Rattle.object.types use
+    Address, AddressOrStub, relocation-Field as Field, relocation-Relocation as Relocation,
+    symbol-Symbol as Symbol
+from native.List use elements, get_elem?, get_or, length, lengths
+from std.Bool use cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+little_endian_byte : (word k : ℕ) → k < 4 → get_or (little_endian 4 word) k 0 ≡ byte_of word k
+unfolding little_endian
+little_endian_byte word zero _ = omega
+little_endian_byte word (suc zero) _ = omega
+little_endian_byte word (suc (suc zero)) _ = omega
+little_endian_byte word (suc (suc (suc zero))) _ = omega
+little_endian_byte word (suc (suc (suc (suc k)))) small = absurd omega
+
+mod _ (offset word : ℕ) (bytes : List ℕ) (fits : offset + 4 ≤ length bytes) where
+  unfolding overwrite
+
+  pub overwrite_inside :
+      (k : ℕ) → k < 4 → get_or (overwrite offset word bytes) (offset + k) 0 ≡ byte_of word k
+  overwrite_inside k small =
+      let four = length-little_endian 4 word in
+      let is_there : get_or (overwrite offset word bytes) (offset + k) 0
+          ≡ get_or (little_endian 4 word) k 0 =
+        grind (lengths, elements) in
+      is_there ∙ little_endian_byte word k small
+
+  pub overwrite_outside : (i : ℕ)
+      → (i < offset) ⊎ (offset + 4 ≤ i)
+      → get_or (overwrite offset word bytes) i 0 ≡ get_or bytes i 0
+  overwrite_outside i outside = let four = length-little_endian 4 word in grind (lengths, elements)
+
+mod _ (i : ℕ) (Holds : ℕ → Type 0) where
+  overwrite_keeps : (offset word : ℕ) (bytes : List ℕ)
+      → offset + 4 ≤ length bytes
+      → ((offset ≤ i) × (i < offset + 4) → Holds (byte_of word (i - offset)))
+      → Holds (get_or bytes i 0)
+      → Holds (get_or (overwrite offset word bytes) i 0)
+  overwrite_keeps offset word bytes fits holds held =
+      let cases : ((i < offset) ⊎ (offset + 4 ≤ i)) ⊎ ((offset ≤ i) × (i < offset + 4)) =
+        grind_qf only in
+      elim cases [
+        | inl outside ↦ subst⁻¹ Holds (overwrite_outside offset word bytes fits i outside) held
+        | inr inside ↦
+            let is_at : offset + (i - offset) ≡ i = omega only inside in
+            subst⁻¹ Holds
+              (rw is_at at
+                (overwrite_inside offset word bytes fits (i - offset) (omega only inside)))
+              (holds inside)
+      ]
+
+  -- A byte only changes inside the field.
+  pub fill_keeps : (field : Field) (offset place target : ℕ) (bytes : List ℕ)
+      → offset + width field ≤ length bytes
+      → ((offset ≤ i) × (i < offset + width field) → (word k : ℕ) → Holds (byte_of word k))
+      → Holds (get_or bytes i 0)
+      → Holds (get_or (fill field offset place target bytes) i 0)
+  fill_keeps (Address _) offset _ _ bytes fits holds =
+      overwrite_keeps (offset + 3) _ bytes (omega only fits) λ inside. holds (omega only inside) _ _
+  fill_keeps (AddressOrStub gap) offset place target bytes fits holds = λ held.
+      let opened = overwrite offset 0xE9 bytes in
+      let direct = overwrite (offset + 3) (distance (place + 7) target) bytes in
+      elim (is_close (place + 7) target)
+        as (λ close. Holds (get_or (cond close direct (overwrite (offset + 1) gap opened)) i 0)) [
+          | true ↦
+              overwrite_keeps (offset + 3) _ bytes (omega only fits)
+                (λ inside. holds (omega only inside) _ _) held
+          | false ↦
+              overwrite_keeps (offset + 1) gap opened
+                (omega only (fits, length-overwrite offset 0xE9 bytes (omega only fits)))
+                (λ inside. holds (omega only inside) _ _)
+                (overwrite_keeps offset 0xE9 bytes (omega only fits)
+                  (λ inside. holds (omega only inside) _ _) held)
+        ]
+  fill_keeps _ offset _ _ bytes fits holds =
+      overwrite_keeps offset _ bytes fits λ inside. holds inside _ _
+
+abbrev pub Each : (Relocation Symbol → Type 0) → List (Relocation Symbol) → Type 0
+Each Holds relocations =
+    (j : ℕ) (it : Relocation Symbol) → get_elem? relocations j ≡ some it → Holds it
+
+mod _ (linked : Linked) (detours : Detours) (base : ℕ) where
+  abbrev pub patched : Relocation Symbol → List ℕ → List ℕ
+  patched it = patch linked.address base (routed detours base it)
+
+  abbrev all_patched : List (Relocation Symbol) → List ℕ → List ℕ
+  all_patched relocations = relocate linked.address base (map (routed detours base) relocations)
+
+  -- What holds of byte `i` after relocating, whatever the order and however often it is written.
+  mod _ (size i : ℕ) (Holds : ℕ → Type 0) where
+    abbrev pub Sets : Relocation Symbol → Type 0
+    Sets it = (bytes : List ℕ) → length bytes ≡ size → Holds (get_or (patched it bytes) i 0)
+
+    abbrev pub Keeps : Relocation Symbol → Type 0
+    Keeps it =
+        (bytes : List ℕ)
+        → length bytes ≡ size
+        → Holds (get_or bytes i 0)
+        → Holds (get_or (patched it bytes) i 0)
+
+    abbrev pub Respects : Relocation Symbol → Type 0
+    Respects it = (it.offset + width it.field ≤ size) × Keeps it
+
+    keeps_size : (it : Relocation Symbol) (bytes : List ℕ)
+        → Respects it
+        → length bytes ≡ size
+        → length (patched it bytes) ≡ size
+    keeps_size it bytes respects sized =
+        length-fill it.offset _ _ bytes _
+          (omega only (respects.0, sized, width-through (detours (base + it.offset)) it.field))
+        ∙ sized
+
+    pub relocate_keeps : (relocations : List (Relocation Symbol)) (bytes : List ℕ)
+        → Each Respects relocations
+        → length bytes ≡ size
+        → Holds (get_or bytes i 0)
+        → Holds (get_or (all_patched relocations bytes) i 0)
+    relocate_keeps [] _ _ _ held = held
+    relocate_keeps (first ∷ rest) bytes each sized held =
+        relocate_keeps rest (patched first bytes) (λ j. each (suc j))
+          (keeps_size first bytes (each 0 first refl) sized)
+          ((each 0 first refl).1 bytes sized held)
+
+    pub relocate_sets :
+        (relocations : List (Relocation Symbol)) (bytes : List ℕ) (j : ℕ) (it : Relocation Symbol)
+        → Each Respects relocations
+        → length bytes ≡ size
+        → get_elem? relocations j ≡ some it
+        → Sets it
+        → Holds (get_or (all_patched relocations bytes) i 0)
+    relocate_sets [] _ _ it _ _ found _ = absurd (none-ne-some it found)
+    relocate_sets (first ∷ rest) bytes zero it each sized found sets =
+        relocate_keeps rest (patched first bytes) (λ j. each (suc j))
+          (keeps_size first bytes (each 0 first refl) sized)
+          (subst⁻¹ Sets (some-injective first it found) sets bytes sized)
+    relocate_sets (first ∷ rest) bytes (suc j) it each sized found sets =
+        relocate_sets rest (patched first bytes) j it (λ k. each (suc k))
+          (keeps_size first bytes (each 0 first refl) sized) found sets

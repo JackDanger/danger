@@ -1,0 +1,229 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A recipe's steps, and what they come to for some generic arguments. Nothing here has an address.
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    FunctionId, Ty, TypeId, i128, i16, i32, i64, i8, non_null, raw_pointer, u128, u16, u32, u64, u8
+from RattleLanguage.Types use
+    Concrete, Declarations, a_const, apply_witness, array_of, as_const, from_args, instance_of,
+    maybe_uninit_of, no_args, part_of, scalar, simd_of, to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleTables.Requests use FieldPath
+from RattleTables.Table use
+    Item, Table, descriptor, function_item, globals, impl_item, scope_item, scope_table,
+    startup_item, type_item, value_table, vtable
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Source : Type 0 where
+  from_argument from_slot from_register : (index : ℕ) → Source
+  a_scalar : (index : ℕ) → Source
+  a_plain_type : TypeId → Source
+
+pub data Action : Type 0 where
+  applying : Item → List Source → Action
+  applying_witness : Source → List Source → Action
+  making_array making_simd : (element count : Source) → Action
+  making_maybe_uninit : Source → Action
+  making_const : ℕ → Action
+  taking_part taking_argument taking_constant : Source → (index : ℕ) → Action
+  taking_method : Source → (index : ℕ) (more : List Source) → Action
+  making_vtable : Source → Action
+  finding_offset finding_field : Source → FieldPath → Action
+  applying_with_code : (id copy : FunctionId) → List Source → Action
+
+pub data Step : Type 0 where
+  assigns : (destination : Source) → Action → Step
+  lays_out : List Source → Step
+
+-- A step's value. The last five say only what was asked, since they never fail.
+pub data Found : Type 0 where
+  a_table : Table → Found
+  a_method : (witness : Concrete) (index : ℕ) (more : List Concrete) → Found
+  a_constant : (witness : Concrete) (index : ℕ) → Found
+  a_dyn : (witness : Concrete) → Found
+  an_offset a_field : Concrete → FieldPath → Found
+
+abbrev pub a_value : Concrete → Found
+a_value value = a_table (value_table value)
+
+abbrev pub as_value : Found → Option Concrete
+as_value (a_table (value_table value)) = some value
+as_value _ = none
+
+abbrev pub scalars : List Ty
+scalars = [ Ty.unit, Ty.bool, raw_pointer, non_null, Ty.int u8, Ty.int u16, Ty.int u32, Ty.int u64,
+    Ty.int i8, Ty.int i16, Ty.int i32, Ty.int i64, Ty.float binary32, Ty.float binary64,
+    Ty.maybe_nan binary32, Ty.maybe_nan binary64, Ty.int u128, Ty.int i128 ]
+
+-- What the words of a table's key stand for.
+abbrev pub arguments_of : Table → List Table
+arguments_of (value_table (instance_of _ arguments)) = map value_table (from_args arguments)
+arguments_of (value_table (witness_of _ arguments)) = map value_table (from_args arguments)
+arguments_of (value_table (array_of element count)) =
+    [ value_table element, value_table (a_const count) ]
+arguments_of (value_table (simd_of lane count)) = [ value_table lane, value_table (a_const count) ]
+arguments_of (value_table (maybe_uninit_of inner)) = [ value_table inner ]
+arguments_of (vtable witness) = [ value_table witness ]
+arguments_of (descriptor callee) = map value_table callee.generic_args
+arguments_of (scope_table _ witness (globals _)) = [ value_table witness ]
+arguments_of (scope_table _ witness enclosing) = [ value_table witness, enclosing ]
+arguments_of _ = []
+
+pub record Progress : Type 0 where
+  pub slot : ℕ → Option Found
+  pub register : ℕ → Option Found
+  pub laid_out : List Concrete
+  pub copies : List (Callee × FunctionId)
+
+abbrev pub no_progress : Progress
+no_progress = record { slot = λ _. none; register = λ _. none; laid_out = []; copies = [] }
+
+abbrev pub assigned : Source → Found → Progress → Progress
+assigned (from_slot index) found now = record now {
+  slot = λ i. cond (eqb i index) (some found) (now.slot i);
+}
+assigned (from_register index) found now = record now {
+  register = λ i. cond (eqb i index) (some found) (now.register i);
+}
+assigned _ _ now = now
+
+-- Parts are followed up to `depth`.
+mod _ (declarations : Declarations) (depth : ℕ) (owner : Table) where
+  mod _ (now : Progress) where
+    abbrev pub found_at : Source → Option Found
+    found_at (from_argument index) =
+        bind (get_elem? (arguments_of owner) index) λ it. some (a_table it)
+    found_at (from_slot index) = now.slot index
+    found_at (from_register index) = now.register index
+    found_at (a_scalar index) = bind (get_elem? scalars index) λ ty. some (a_value (scalar ty))
+    found_at (a_plain_type id) = some (a_value (instance_of id no_args))
+
+    abbrev pub value_at : Source → Option Concrete
+    value_at source = bind (found_at source) as_value
+
+    abbrev pub applied : Item → List Concrete → Option Found
+    applied (type_item id) values = some (a_value (instance_of id (to_args values)))
+    applied (impl_item id) values = some (a_value (witness_of id (to_args values)))
+    applied (function_item id) values =
+        some (a_table (descriptor (record { id = id; generic_args = values })))
+    applied _ _ = none
+
+    abbrev pub result_of : Action → Option Found
+    result_of (applying item sources) = bind (traverse value_at sources) (applied item)
+    result_of (applying_with_code id _ sources) =
+        bind (traverse value_at sources) (applied (function_item id))
+    result_of (applying_witness source sources) =
+        bind (traverse value_at sources)
+          λ more. bind (bind (value_at source) (apply_witness more)) λ it. some (a_value it)
+    result_of (making_array element count) =
+        bind (value_at element)
+          λ ty. bind (bind (value_at count) as_const) λ n. some (a_value (array_of ty n))
+    result_of (making_simd lane count) =
+        bind (value_at lane)
+          λ ty. bind (bind (value_at count) as_const) λ n. some (a_value (simd_of ty n))
+    result_of (making_maybe_uninit inner) =
+        bind (value_at inner) λ ty. some (a_value (maybe_uninit_of ty))
+    result_of (making_const n) = some (a_value (a_const n))
+    result_of (taking_part source index) =
+        bind (value_at source)
+          λ witness. bind (part_of declarations depth witness index) λ it. some (a_value it)
+    result_of (taking_argument source index) = bind (found_at source) (elim [
+      | a_table table ↦ bind (get_elem? (arguments_of table) index) λ it. some (a_table it)
+      | _ ↦ none
+    ])
+    result_of (taking_constant source index) =
+        bind (value_at source) λ witness. some (a_constant witness index)
+    result_of (taking_method source index sources) =
+        bind (value_at source)
+          λ witness. bind (traverse value_at sources) λ more. some (a_method witness index more)
+    result_of (making_vtable source) = bind (value_at source) λ witness. some (a_dyn witness)
+    result_of (finding_offset source path) = bind (value_at source) λ ty. some (an_offset ty path)
+    result_of (finding_field source path) = bind (value_at source) λ ty. some (a_field ty path)
+
+    abbrev pub copies_by : Action → Found → List (Callee × FunctionId)
+    copies_by (applying_with_code _ copy _) (a_table (descriptor callee)) = [ (callee, copy) ]
+    copies_by _ _ = []
+
+    abbrev pub after_step : Step → Option Progress
+    after_step (assigns destination action) = bind (result_of action) λ found.
+        some (
+          assigned destination found (record now { copies = copies_by action found ++ now.copies }))
+    after_step (lays_out sources) = bind (traverse value_at sources) λ types.
+        only_if (all (λ ty. is_some (layout_of declarations ty)) types)
+          (record now { laid_out = types ++ now.laid_out })
+
+  abbrev pub after_steps : List Step → Progress → Option Progress
+  after_steps [] now = some now
+  after_steps (first ∷ rest) now = bind (after_step now first) λ next. after_steps rest next
+
+  -- The values of some sources, after these steps.
+  abbrev pub values_after : List Step → List Source → Option (List Concrete)
+  values_after steps sources =
+      bind (after_steps steps no_progress) λ last. traverse (value_at last) sources
+
+-- ## Which steps make sense
+
+abbrev pub sources_of : Step → List Source
+sources_of (lays_out sources) = sources
+sources_of (assigns _ (applying _ sources)) = sources
+sources_of (assigns _ (applying_with_code _ _ sources)) = sources
+sources_of (assigns _ (applying_witness first rest)) = first ∷ rest
+sources_of (assigns _ (taking_method first _ rest)) = first ∷ rest
+sources_of (assigns _ (making_array element count)) = [ element, count ]
+sources_of (assigns _ (making_simd lane count)) = [ lane, count ]
+sources_of (assigns _ (making_const _)) = []
+sources_of (assigns _ (making_maybe_uninit one)) = [ one ]
+sources_of (assigns _ (taking_part one _)) = [ one ]
+sources_of (assigns _ (taking_argument one _)) = [ one ]
+sources_of (assigns _ (taking_constant one _)) = [ one ]
+sources_of (assigns _ (making_vtable one)) = [ one ]
+sources_of (assigns _ (finding_offset one _)) = [ one ]
+sources_of (assigns _ (finding_field one _)) = [ one ]
+
+abbrev pub destinations : List Step → List Source
+destinations [] = []
+destinations (assigns destination _ ∷ rest) = destination ∷ destinations rest
+destinations (_ ∷ rest) = destinations rest
+
+-- A type or an impl has only these.
+abbrev pub is_term : Step → Bool
+is_term (assigns _ (applying (type_item _) _)) = true
+is_term (assigns _ (applying (impl_item _) _)) = true
+is_term (assigns _ (applying_witness _ _)) = true
+is_term (assigns _ (making_array _ _)) = true
+is_term (assigns _ (making_simd _ _)) = true
+is_term (assigns _ (making_maybe_uninit _)) = true
+is_term (assigns _ (making_const _)) = true
+is_term (assigns _ (taking_part _ _)) = true
+is_term _ = false
+
+-- The runtime doesn't test that a source has a value, or the right kind of one. So a step may fail only
+-- for what its sources hold.
+mod _ (declarations : Declarations) (depth : ℕ) (owner : Table) where
+  abbrev pub HaveValues : Progress → List Source → Type 0
+  HaveValues now sources = is_some (traverse (value_at declarations depth owner now) sources) ≡ true
+
+  abbrev pub CanTake : Progress → Step → Type 0
+  CanTake now (assigns _ (taking_argument source index)) =
+      is_some (result_of declarations depth owner now (taking_argument source index)) ≡ true
+  CanTake _ (assigns _ (applying (scope_item _) _)) = ⊥
+  CanTake _ (assigns _ (applying (startup_item _) _)) = ⊥
+  CanTake now step = HaveValues now (sources_of step)
+
+  abbrev pub CanFollow : List Step → Progress → (Then : Progress → Type 0) → Type 0
+  CanFollow [] now Then = Then now
+  CanFollow (first ∷ rest) now Then =
+      CanTake now first
+      × ((next : Progress)
+          → after_step declarations depth owner now first ≡ some next
+          → CanFollow rest next Then)

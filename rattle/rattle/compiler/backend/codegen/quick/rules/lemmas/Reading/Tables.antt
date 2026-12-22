@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations that read tables.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use Core
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use is_as, number, settle_all, word
+from Rattle.flat_ir.specs.Program use
+    atomic_call, jump, kind_at, parameter_keys, place_of, result_keys
+from Rattle.flat_ir.specs.Words use digit, low_part, number_in, plain, settled, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Accesses use digit-load_le
+from Rattle.flat_rules.specs.Lemmas.Bytes use in_low_part
+from Rattle.flat_rules.specs.Lemmas.Exit use settled_number
+from Rattle.flat_rules.specs.Lemmas.Pointing use number_is_short
+from Rattle.flat_rules.specs.Lemmas.Reading.Calls.Calling use line_is_call
+from Rattle.flat_rules.specs.Lemmas.Reading.Calls.Lines use atomic_is_line, line_less
+from Rattle.flat_rules.specs.Lemmas.Words use number_in-pointing, number_spelled, plain_byte
+from Rattle.flat_rules.specs.Reading.Data use IsUnder, Regs
+from Rattle.flat_rules.specs.Reading.Known use Run, operand, reader_of, this
+from Rattle.flat_rules.specs.Reading.Lines use IsLine, or_unknown, words_of
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use atomic, atomic_load, in_register, to_symbol, word_at
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Cache use
+    filled_is_cached, word_is_fixed, word_is_low
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Serving use calls_routine
+from Rattle.o3_rules.specs.Lemmas.Reading.Calling use call_less
+from Rattle.o3_tracking.specs.Activation use Agrees, Sees
+from Rattle.o3_tracking.specs.Builtins.Waiting use IsSentToTable
+from Rattle.o3_tracking.specs.Reading.Builtins.Finding use CallsRoutine
+from Rattle.o3_tracking.specs.Reading.Calling use
+    AreWhole, AreWholeOrNone, GetsLow, IsCall, IsNumber, SendsEach, SendsFirst, callee_at
+from Rattle.o3_tracking.specs.Reading.Reader use Taken
+from Rattle.o3_tracking.specs.Words use Sent
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Instructions use Rax, Rcx, Rdi, Rdx, Rsi
+from Rattle.x64_refinement.specs.Internal.Generic use TableRoutine, routine_number
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use byte, no_provenance
+from RattleLists.Cases use by_test
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub spelling : (n : ℕ) → Mir.Bytes
+spelling n i = byte (digit n i) no_provenance
+
+mod _ (it : Run) where
+  -- ## Operands
+
+  mod _ (regs : Regs) (index n : ℕ) where
+    pub is_operand :
+        number it.program it.placement regs.state 8 index ≡ some n
+        → (operand it regs index ≡ n) × n < 2 ^ 64
+    is_operand found =
+        let (own, _, reads) =
+          bind_found (word it.program it.placement regs.state index) (number_in 8) found in
+        (rw found, number_is_short 8 n own reads)
+
+    pub is_number :
+        (operand it regs index ≡ n) × n < 2 ^ 64
+        → number it.program it.placement regs.state 8 index ≡ some n
+    is_number (same, small) = by_number (number it.program it.placement regs.state 8 index) refl
+      where
+        by_number : (found : Option ℕ)
+            → number it.program it.placement regs.state 8 index ≡ found
+            → found ≡ some n
+        by_number none missing = absurd (omega only (rw missing at same, small))
+        by_number (some _) found = ap some (rw found at same)
+
+  pub is_not_any :
+      (regs : Regs) (index n : ℕ) → (operand it regs index ≡ n) × n < 2 ^ 64 → eqb index 0 ≡ false
+  is_not_any regs index _ (same, small) =
+      by_test (eqb index 0)
+        (λ any.
+          let first : index ≡ 0 = grind_qf only any in
+          absurd (omega only (rw first at same, small)))
+        λ other. other
+
+  pub constant_is_number : (index n : ℕ) (op : Op)
+      → (get_elem? it.program.ops index ≡ some op) × ¬ (index ≡ 0)
+      → (op.kind ≡ Kind.Constant) × (n ≡ op.c + 2 ^ 32 * op.d) × n < 2 ^ 64
+      → is_as it.program it.placement false index ≡ true
+      → IsNumber (reader_of it) index n
+  constant_is_number index n op (found, is_later) (kind, same, small) side regs =
+      let other : eqb index 0 ≡ false = grind_qf only is_later in
+      is_operand regs index n (
+        rw (side, other, op_found it.program index op found, kind, ← same)
+          (number_in-pointing 8 n none ∙ ap some (omega only small)))
+
+  -- ## Loads
+
+  pub filled_is_under : (now : MirState) (regs : Regs) (bytes : Bytes) (at n : ℕ)
+      → Sees (this it) now
+      → Agrees (this it) now bytes
+      → now.tables.view.word at ≡ some n
+      → n < 2 ^ 64 × IsUnder (this it) it.program it.placement now regs bytes none at 8 (spelling n)
+  filled_is_under _ _ bytes at n sees agrees found =
+      let is_low = word_is_low at n sees found in
+      let same = filled_is_cached (this it) at n sees agrees found in
+      let valid = sees.well_formed in
+      (is_low.2,
+        inl
+          (λ i small. elim (word_is_fixed (this it) at n sees found i small) [
+            | inl cached ↦
+                (grind_qf only
+                    (cached, is_low.1, small, valid.image_is_apart (at + i) (grind_qf only cached)),
+                  (valid.is_mapped (at + i) (grind_qf only cached)).1)
+            | inr constant ↦
+                (grind_qf only (constant, is_low.1, small,
+                    valid.image_is_apart (at + i) (grind_qf only constant)),
+                  (valid.is_mapped (at + i) (grind_qf only constant)).1)
+          ],
+            record {
+              is_real = λ _. omega only (
+                  (valid.is_mapped (at + 7)
+                    (grind_qf only (word_is_fixed (this it) at n sees found 7 (omega only)))).1);
+              spells = λ i small.
+                  (rw (← same) (sym (digit-load_le 8 at i bytes agrees.are_bytes small)), tt);
+            }))
+
+  mod _ (taken : Taken) (from : ℕ) (op : Op) (found : get_elem? it.program.ops from ≡ some op)
+      (is_load : (op.kind ≡ Kind.Atomic) × (op.x ≡ 0) × (op.width ≡ 8) × (op.class ≡ 8))
+      (alone : (op.b ≡ 0) × (op.c ≡ 0)) where
+    pub load_action :
+        (callee_at (reader_of it) (atomic_call op.x op.width)).action ≡ atomic atomic_load 8
+    load_action = rw (it.is_running.has_names, is_load.1, is_load.2)
+
+    pub load_is_call :
+        taken.registers ≤ from
+        → IsCall
+            (reader_of it)
+            taken
+            (some from)
+            (some (suc from))
+            (atomic_call op.x op.width)
+            (AreWhole (reader_of it) [ op.a ])
+            (SendsFirst (reader_of it) [ op.a ])
+            (GetsLow (reader_of it) 8 from)
+    load_is_call early =
+        let (kind, which, width, class) = is_load in
+        let same = op_found it.program from op found in
+        call_less _ _ _ (λ _ whole. whole) (λ _ _ sends. sends)
+          (λ _ results new _ (_, got).
+            let first = get_or results 0 0 in
+            let side : is_as it.program it.placement false from ≡ true =
+              rw (same, class) (grind_qf only) in
+            let (is_it, small) = is_operand new from (first % 256 ^ 8) (
+              rw (side, got, which, width)
+                (number_spelled 8 first (low_part 8 (plain first) unknown) λ i inside.
+                  rw (in_low_part 8 i (plain first) unknown inside) (plain_byte first i none))) in
+            rw is_it (omega only, small))
+          (line_is_call it taken
+            (line_less it (AreWhole (reader_of it) [ op.a ]) (SendsFirst (reader_of it) [ op.a ]) _
+              (λ regs (whole, _).
+                let has = is_number regs op.a _ (refl, whole) in
+                let (_, is_word, _) =
+                  bind_found (word it.program it.placement regs.state op.a) (number_in 8) has in
+                rw (alone.0, alone.1) (ap is_some is_word, (refl, (refl, tt))))
+              (λ regs _ (whole, _) (_, junk, are).
+                let has = is_number regs op.a _ (refl, whole) in
+                let (own, is_word, reads) =
+                  bind_found (word it.program it.placement regs.state op.a) (number_in 8) has in
+                let first : settled 8 (or_unknown (word it.program it.placement regs.state op.a))
+                      (junk 1)
+                    ≡ operand it regs op.a =
+                  ap (λ found. settled 8 (or_unknown found) (junk 1)) is_word
+                  ∙ settled_number 8 _ (junk 1) own reads in
+                let rest = settle_all (words_of it regs [ op.b, op.c ]) λ index. junk (suc index) in
+                (rest, are ∙ ap (◌∷ rest) first))
+              (λ _ _ _ got. got)
+              (atomic_is_line it from op (found, kind) (rw (which, width, class))))
+            (early, λ loop. cc only (rw same at loop, kind)))
+
+  -- ## Routines
+
+  pub is_sent : (routine : TableRoutine) (numbers rest : List ℕ)
+      → (length numbers ≤ 4) × (length (numbers ++ rest) ≡ 16)
+      → IsSentToTable
+          (jump (to_symbol (Symbol.Runtime (Runtime.Table (routine_number routine)))) 0)
+          routine
+          (numbers ++ rest)
+          (take (length numbers) [ Rdi, Rsi, Rdx, Rcx ])
+          numbers
+  is_sent _ numbers rest (few, count) = record {
+    action = refl;
+    has_no_stack = refl;
+    count = count;
+    has_words = λ entry. in_order entry numbers few;
+  }
+    where
+      in_order : (entry : Core) (first : List ℕ)
+          → length first ≤ 4
+          → map (word_at entry) (map place_of (parameter_keys 0)) ≡ first ++ rest
+          → map entry.register (take (length first) [ Rdi, Rsi, Rdx, Rcx ]) ≡ first
+      in_order _ [] _ _ = refl
+      in_order _ (_ ∷ []) _ are = cc only are
+      in_order _ (_ ∷ _ ∷ []) _ are = cc only are
+      in_order _ (_ ∷ _ ∷ _ ∷ []) _ are = cc only are
+      in_order _ (_ ∷ _ ∷ _ ∷ _ ∷ []) _ are = cc only are
+      in_order _ (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) never _ = absurd (omega only never)
+
+  pub comes_first : (result : ℕ) (results : List ℕ) (regs : Regs)
+      → length results ≡ 8
+      → number it.program it.placement regs.state 8 result ≡ some (get_or results 0 0)
+      → Sent
+          (map place_of result_keys)
+          results
+          (in_register Rax)
+          λ word. operand it regs result ≡ word
+  comes_first _ [] _ never _ = absurd (omega only never)
+  comes_first result (first ∷ _) regs _ got = (first, refl, (is_operand regs result first got).0)
+
+  pub line_calls_routine :
+      (taken : Taken) (from to called result : ℕ) (routine : TableRoutine) (words : List (Option ℕ))
+      → (taken.registers ≤ from) × ¬ (kind_at it.program from ≡ Kind.Loop)
+      → it.call.scene.names.callee called
+        ≡ jump (to_symbol (Symbol.Runtime (Runtime.Table (routine_number routine)))) 0
+      → IsLine it from to called
+          (λ regs sent.
+            (numbers : List ℕ) × SendsEach (reader_of it) words regs numbers
+            × (rest : List ℕ) × (sent ≡ numbers ++ rest)
+            × (length sent ≡ 16))
+          (λ results now. number it.program it.placement now 8 result ≡ some (get_or results 0 0))
+          (AreWholeOrNone (reader_of it) words)
+      → CallsRoutine (reader_of it) taken (some from) (some to) routine words result
+  line_calls_routine taken _ _ called result routine words early row line =
+      calls_routine routine called words result (
+        call_less _ _ _ (λ _ whole. whole)
+          (λ _ _ (numbers, each, rest, same, count). (numbers, each,
+            λ few. rw (row, same) (is_sent routine numbers rest (few, rw same at count))))
+          (λ _ results new reply (_, got).
+            let count : length results ≡ 8 = reply.1 (rw row) ∙ rw row refl in
+            rw row (comes_first result results new count got))
+          (line_is_call it taken line early))

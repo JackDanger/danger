@@ -1,0 +1,236 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the search for jump threading leaves. It tries each edge and takes back what it tried, so
+-- that only its list of copies changes.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use Label, Run
+from Rattle.mid.specs.Edges use edge_at, edge_count
+from Rattle.mid.specs.Graph use line_of
+from Rattle.mid.specs.Grown use block_row
+from Rattle.mid.specs.Shape use Below, line_reads, line_writes
+from Rattle.mid.specs.TheConstants use REGS
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg, Term
+from Rattle.simplify.specs.TheConstants use ssa-roles-PHIS as PHIS
+from Rattle.simplify.specs.Walk.Between use Left, Ready, Setting, order_in
+from Rattle.simplify.specs.Walk.Told use Live, out_of, roles_of, table_of, tables_of, values_of
+pub from Rattle.simplify.specs.Walk.Told use TermRead
+from Rattle.simplify.specs.Walk.Values use History, known_at, log_at, name_at
+from Rattle.simplify.types use
+    ssa-roles-Role as Role, values-known-Known as Known, walk-state-Walk as Walk
+from Rattle.walk_theory.specs.Defined use has
+from native.List use get_or, length, set
+from std.Bool use true
+from std.Logic use ◌⊎◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- all but the values and the list of copies stand
+pub record Around (w w' : Walk) : Type 0 where
+  pub source : w'.f.now ≡ w.f.now
+  pub analyses : w'.analyses.now ≡ w.analyses.now
+  pub block : w'.block ≡ w.block
+  pub version : w'.version ≡ w.version
+  pub versions : w'.versions ≡ w.versions
+  pub out : out_of w' ≡ out_of w
+  pub roles : roles_of w' ≡ roles_of w
+  pub table : table_of w' ≡ table_of w
+  pub edges : (tables_of w').edges ≡ (tables_of w).edges
+  pub inputs : (tables_of w').phis.inputs ≡ (tables_of w).phis.inputs
+
+-- every view of the walk that Left reads stands as it was
+pub record Tried (w w' : Walk) : Type 0 where
+  pub around : Around w w'
+  pub nlog : (values_of w').nlog ≡ (values_of w).nlog
+  pub log : (i : ℕ) → i < (values_of w).nlog → log_at (values_of w') i ≡ log_at (values_of w) i
+  pub writer : (values_of w').writer ≡ (values_of w).writer
+  pub home : (values_of w').home ≡ (values_of w).home
+  pub depths : (values_of w').log_at_depth ≡ (values_of w).log_at_depth
+  pub known : (r : ℕ) → known_at (values_of w') r ≡ known_at (values_of w) r
+  pub names : (r : ℕ) → name_at (values_of w') r ≡ name_at (values_of w) r
+
+-- no register is renamed and no phi input saved now
+abbrev pub Clean : Walk → Type 0
+Clean w =
+    ((tables_of w).threading.nrenamed ≡ 0)
+    × ((tables_of w).threading.nsaved ≡ 0)
+    × (length (tables_of w).threading.renamed ≡ 64)
+    × (length (tables_of w).threading.saved ≡ 64)
+
+abbrev pub renamed_at : Walk → ℕ → Reg
+renamed_at w k = get_or (tables_of w).threading.renamed k (record { id = 0 })
+
+abbrev pub saved_was : Walk → ℕ → Operand
+saved_was w k =
+    (get_or (tables_of w).threading.saved k
+      (record { nth = 0; was = Operand.Reg record { id = 0 } })).was
+
+-- the phi number of the kth input saved
+abbrev pub saved_nth : Walk → ℕ → ℕ
+saved_nth w k =
+    (get_or (tables_of w).threading.saved k
+      (record { nth = 0; was = Operand.Reg record { id = 0 } })).nth
+
+-- what a try has written can be read back
+pub record TrialOk (w : Walk) : Type 0 where
+  pub few_renamed : (tables_of w).threading.nrenamed ≤ 64
+  pub few_saved : (tables_of w).threading.nsaved ≤ 64
+  pub renamed_rows : length (tables_of w).threading.renamed ≡ 64
+  pub saved_rows : length (tables_of w).threading.saved ≡ 64
+  pub renamed_low : (k : ℕ) → k < (tables_of w).threading.nrenamed → (renamed_at w k).id < REGS
+  pub saved_low : (k : ℕ) → k < (tables_of w).threading.nsaved → saved_nth w k < PHIS
+  pub saved_live : (k : ℕ) → k < (tables_of w).threading.nsaved → Live (out_of w) (saved_was w k)
+
+-- the registers of a line lie below the function's
+abbrev pub InstIn : Func → Inst → Type 0
+InstIn f x = Below f.nregs (line_reads (line_of f x)) × Below f.nregs (line_writes (line_of f x))
+
+-- the register, if there is one, is in range if the line's registers are
+abbrev pub WrittenBy : Func → Inst → Option Reg → Type 0
+WrittenBy f x Option.none = Unit {0}
+WrittenBy f x (Option.some d) = InstIn f x → d.id < f.nregs
+
+-- the operand, if there is one, is a register that the function has or a number
+abbrev pub LiveIfSome : Func → Option Operand → Type 0
+LiveIfSome f Option.none = Unit {0}
+LiveIfSome f (Option.some a) = Live f a
+
+-- Where an edge is tried, from w₀: what is known grows and is logged, and some registers that had
+-- their own names have others.
+pub record Trying (w₀ w : Walk) : Type 0 where
+  pub around : Around w₀ w
+  pub writer : (values_of w).writer ≡ (values_of w₀).writer
+  pub home : (values_of w).home ≡ (values_of w₀).home
+  pub depths : (values_of w).log_at_depth ≡ (values_of w₀).log_at_depth
+  pub more : (values_of w₀).nlog ≤ (values_of w).nlog
+  pub log : (i : ℕ) → i < (values_of w₀).nlog → log_at (values_of w) i ≡ log_at (values_of w₀) i
+  pub history : (h : ℕ → ℕ → Known)
+      → History (values_of w₀) h
+      → (h' : ℕ → ℕ → Known) × History (values_of w) h'
+        × ((i r : ℕ) → i ≤ (values_of w₀).nlog → r < REGS → h' i r ≡ h i r)
+  pub names : (r : ℕ)
+      → (name_at (values_of w) r ≡ name_at (values_of w₀) r)
+        ⊎ ((k : ℕ) × (k < (tables_of w).threading.nrenamed) × ((renamed_at w k).id ≡ r))
+  pub own : (k : ℕ)
+      → k < (tables_of w).threading.nrenamed
+      → name_at (values_of w₀) (renamed_at w k).id ≡ renamed_at w k
+
+-- what evaluate_move does to a register: the rest is as it was
+pub record Renamed (w w' : Walk) (dst from : Reg) : Type 0 where
+  pub around : Around w w'
+  pub same_writer : (values_of w').writer ≡ (values_of w).writer
+  pub same_home : (values_of w').home ≡ (values_of w).home
+  pub same_depths : (values_of w').log_at_depth ≡ (values_of w).log_at_depth
+  pub same_nlog : (values_of w').nlog ≡ (values_of w).nlog
+  pub same_log : (i : ℕ) → i < (values_of w).nlog → log_at (values_of w') i ≡ log_at (values_of w) i
+  pub same_known : (r : ℕ) → known_at (values_of w') r ≡ known_at (values_of w) r
+  pub names : (values_of w').names ≡ set (values_of w).names dst.id from
+  pub rows :
+      (tables_of w').threading.renamed
+      ≡ set (tables_of w).threading.renamed (tables_of w).threading.nrenamed dst
+  pub count : (tables_of w').threading.nrenamed ≡ (tables_of w).threading.nrenamed + 1
+  pub room : (tables_of w).threading.nrenamed < length (tables_of w).threading.renamed
+
+-- what is known is back, and names are still to come back
+pub record Taken (w₀ w : Walk) : Type 0 where
+  pub around : Around w₀ w
+  pub nlog : (values_of w).nlog ≡ (values_of w₀).nlog
+  pub log : (i : ℕ) → i < (values_of w₀).nlog → log_at (values_of w) i ≡ log_at (values_of w₀) i
+  pub writer : (values_of w).writer ≡ (values_of w₀).writer
+  pub home : (values_of w).home ≡ (values_of w₀).home
+  pub depths : (values_of w).log_at_depth ≡ (values_of w₀).log_at_depth
+  pub known : (r : ℕ) → known_at (values_of w) r ≡ known_at (values_of w₀) r
+  pub names : (r : ℕ)
+      → (name_at (values_of w) r ≡ name_at (values_of w₀) r)
+        ⊎ ((k : ℕ) × (k < (tables_of w).threading.nrenamed) × ((renamed_at w k).id ≡ r))
+  pub own : (k : ℕ)
+      → k < (tables_of w).threading.nrenamed
+      → name_at (values_of w₀) (renamed_at w k).id ≡ renamed_at w k
+
+-- one turn of restore: the last name comes back
+pub record Restored (w w' : Walk) : Type 0 where
+  pub around : Around w w'
+  pub same_nlog : (values_of w').nlog ≡ (values_of w).nlog
+  pub same_log : (i : ℕ) → i < (values_of w).nlog → log_at (values_of w') i ≡ log_at (values_of w) i
+  pub same_writer : (values_of w').writer ≡ (values_of w).writer
+  pub same_home : (values_of w').home ≡ (values_of w).home
+  pub same_depths : (values_of w').log_at_depth ≡ (values_of w).log_at_depth
+  pub same_known : (r : ℕ) → known_at (values_of w') r ≡ known_at (values_of w) r
+  pub rows : (tables_of w').threading.renamed ≡ (tables_of w).threading.renamed
+  pub count : (tables_of w').threading.nrenamed + 1 ≡ (tables_of w).threading.nrenamed
+  pub names :
+      (values_of w').names
+      ≡ set
+          (values_of w).names
+          (renamed_at w' (tables_of w').threading.nrenamed).id
+          (renamed_at w' (tables_of w').threading.nrenamed)
+  pub room : (renamed_at w' (tables_of w').threading.nrenamed).id < length (values_of w).names
+
+-- the register that evaluate_move would rename has its own name, where it is no phi
+abbrev pub OwnNamed : Walk → Walk → Reg → Type 0
+OwnNamed w₀ w dst =
+    ((b : Label) (h : Reg) (n : ℕ) → get_or (roles_of w).of dst.id Role.Value ≡ Role.Phi b h n → ⊥)
+    → name_at (values_of w₀) dst.id ≡ dst
+
+-- a move that the search would follow writes a register with its own name
+abbrev pub OwnInst : Walk → Walk → Inst → Type 0
+OwnInst w₀ w x = (d : Reg) (s : Operand) → x ≡ Inst.Move d s → OwnNamed w₀ w d
+
+-- so do the rows of a block
+abbrev pub OwnRun : Walk → Walk → Run → Type 0
+OwnRun w₀ w run =
+    (k : ℕ) → k < run.len → OwnInst w₀ w (get_or w.f.now.insts (run.first + k) Inst.Nop)
+
+abbrev pub OwnBlock : Walk → Walk → Label → Type 0
+OwnBlock w₀ w b = OwnRun w₀ w (block_row w.f.now b.id).insts
+
+-- what evaluate_move, evaluate_inst and evaluate keep, for the try that began at any w₀
+abbrev pub KeepsTry : Walk → Walk → (Walk → Type 0) → Type 0
+KeepsTry w w' own = (w₀ : Walk) → Trying w₀ w → own w₀ → Trying w₀ w'
+
+-- the try keeps what the search reads, from a point where Left holds
+abbrev pub SearchKeeps : Walk → Walk → Label → Type 0
+SearchKeeps w w' first =
+    (w₀ : Walk) (S : Setting) (i : ℕ)
+    → Ready S
+    → Left S i w₀
+    → has (order_in S) first.id ≡ true
+    → Trying w₀ w
+    → Trying w₀ w'
+
+-- undo and restore bring back what a try changed
+abbrev pub TakesBack : Walk → Walk → Type 0
+TakesBack w w' = (w₀ : Walk) → Taken w₀ w → Tried w₀ w'
+
+-- try_edges: from any point where Left holds of the first walk
+abbrev pub TriedFrom : Walk → Walk → Term → Type 0
+TriedFrom w w' term =
+    (S : Setting) (i : ℕ)
+    → Ready S
+    → ((k : ℕ) → k < edge_count term → has (order_in S) (edge_at (out_of w) term k) ≡ true)
+    → Left S i w
+    → Tried w w'
+
+-- the copies, the output, the roles, the block, the edges and the count of memory's names are as
+-- they were, and the log has not shrunk
+abbrev pub SameCount : Walk → Walk → Type 0
+SameCount w w' =
+    ((tables_of w').threading.count ≡ (tables_of w).threading.count)
+    × ((values_of w).nlog ≤ (values_of w').nlog)
+    × (out_of w' ≡ out_of w)
+    × (roles_of w' ≡ roles_of w)
+    × (w'.f.now ≡ w.f.now)
+    × ((tables_of w').threading.list ≡ (tables_of w).threading.list)
+    × (w'.block ≡ w.block)
+    × ((tables_of w').edges ≡ (tables_of w).edges)
+    × (w'.versions ≡ w.versions)
+
+-- the block's edges index the source's blocks
+abbrev pub EdgesBelow : Func → Func → Term → Type 0
+EdgesBelow f o term = (k : ℕ) → k < edge_count term → edge_at o term k < f.nblocks
+
+-- the rows of the block lie in the table of rows
+abbrev pub RunIn : Walk → Label → Type 0
+RunIn w b =
+    (b.id < w.f.now.nblocks)
+    × ((block_row w.f.now b.id).insts.first + (block_row w.f.now b.id).insts.len ≤ w.f.now.ninsts)

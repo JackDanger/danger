@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The parts, put together.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Vectors use build
+from RattleFunction.Processor use Processor
+from RattleFunction.Simulation use State
+from RattleInstances.Behavior use IsSafe, Source, as_loaded
+from RattleInstances.Program use initial_memory
+from RattleLanguage.Bytes use in_range
+from RattleMachine.Machine use start
+from RattleMachine.Statics use Placement
+from RattleMachine.Thread use new_thread
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use done
+from RattleThreads.Build use Build, Region, source_in
+from RattleThreads.Machine use Process, ready
+use RattleThreads.Proofs.Endless.Explain
+from RattleThreads.Proofs.Forward use Forward
+from RattleThreads.Proofs.Rehost use ViewOf, converted, is_executing, rehosted, viewed
+from RattleThreads.Proofs.Sharing.Invariant use Shared
+from RattleThreads.Proofs.Sharing.Laws use sharing_laws
+from RattleThreads.Proofs.Sharing.Space use pages_hold_region
+from RattleThreads.Proofs.Sharing.Start use main_owns_nothing, shared_at_start
+from RattleThreads.Proofs.Solo.Beginning use follows_from_start
+from RattleThreads.Proofs.Solo.Obeys use has_protocol
+from RattleThreads.Proofs.Steps.Forward use IsFirst, forward_from
+from RattleThreads.Proofs.Steps.Invariant use IsSetUp, Premises
+from RattleThreads.Start use IsNew, IsPrepared
+from RattleThreads.Theorem use IsLinked, ThreadsAreCorrect
+from std.Bool use false, false≢true
+from std.List use []
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+abbrev MayBegin : {processor : Processor} → Source → Memory → Process processor → Type 0
+MayBegin source statics now =
+    (placement : Placement source.program.declarations.target) × (initial_memory
+        (as_loaded source.config source.program) placement
+      ≡ done statics)
+    × IsSafe source
+    × IsNew now
+
+once_prepared :
+    {processor : Processor} (build : Build processor) (main_region : Region) (statics : Memory)
+    (now : Process processor) (registers : processor.Registers)
+    → IsLinked build
+    → MayBegin (source_in build) statics now
+    → ((address : ℕ) → now.mapped address ≡ false)
+    → now.memory.buffers 0 ≡ []
+    → IsSetUp now
+    → now.tasks 0 ≡ ready registers
+    → IsPrepared build main_region statics
+        (record { registers = registers; bytes = now.memory.ram })
+    → Forward build.host (source_in build) now
+once_prepared {processor} build main_region statics now registers linked
+      (placement, is_initial, safe, is_new) nothing_mapped no_stores is_set_up is_ready
+      (tables, were_built, loaded, begins) =
+    let (protocol, main_obeys) = has_protocol (record {
+      implements = linked.implements;
+      stubs = linked.stubs;
+      may_reserve = linked.region_fits;
+      holds_region = λ part it. ((pages_hold_region build part linked.is_laid_out it).0 0).0;
+    }) in
+    let given : Premises processor = record {
+      build = build;
+      protocol = protocol;
+      Shared = Shared build;
+      laws = sharing_laws build;
+      is_x86 = linked.is_x86;
+      same_calls = linked.same_calls;
+      ignores_refusals = linked.ignores_refusals;
+    } in
+    let drained : (id : ThreadId) → now.memory.buffers id ≡ [] = elim [
+      | zero ↦ no_stores
+      | suc n ↦ is_new.no_other_stores n
+    ] in
+    let main : State processor = record {
+      thread = new_thread build.source.main;
+      memory = statics;
+      frames = [];
+      touched = [];
+      steps = 0;
+      cpu = record { registers = registers; bytes = now.memory.ram };
+      tables = tables;
+      instructions = 0;
+    } in
+    let is_first : IsFirst given now main_region statics tables main = record {
+      were_built = were_built;
+      starts = (placement, ap (start build.source.main) is_initial);
+      shared =
+          shared_at_start build main_region statics tables now.memory placement is_initial loaded
+            linked.is_laid_out now.mapped nothing_mapped drained;
+      has_thread = refl;
+      has_frames = refl;
+      has_local = refl;
+      obeys =
+          main_obeys main_region main loaded.is_region
+            (record {
+              thread = refl;
+              frames = refl;
+              in_sync = loaded.statics_agree;
+              owns_nothing =
+                  main_owns_nothing build main_region statics tables now.memory placement is_initial
+                    loaded;
+            })
+            begins;
+      is_ready = is_ready;
+      is_alone = is_new.no_others;
+      has_count = is_new.one_task;
+      has_trace = is_new.no_trace;
+      asks_nothing = is_new.asks_nothing;
+      is_set_up = is_set_up;
+      goes_on = is_new.is_running;
+    } in
+    forward_from given now main_region statics tables safe main is_first drained
+
+pub threads_are_correct : ThreadsAreCorrect
+threads_are_correct processor host source layouts first linked it safe =
+    follows_from_start first it λ now booted.
+      let (place, has_pages, placement, statics, is_initial, prepared) = booted.holds in
+      let early = booted.is_early in
+      let cache = layouts.cache place in
+      let pages = layouts.pages place in
+      let build = layouts.build place in
+      let is_idle : (id : ThreadId) → is_executing (now.tasks id) ≡ false = elim [
+        | zero ↦ ap is_executing booted.is_ready
+        | suc n ↦ ap is_executing (early.no_others n)
+      ] in
+      let claimed =
+        λ (address : ℕ). early.has_pages address (sym early.has_stack ∙ booted.is_set_up.1) in
+      let view : ViewOf cache pages now = record {
+        own_tasks = λ id. converted cache (now.tasks id);
+        own_mapped = λ _. false;
+        own_stable = λ _ _. false;
+        same_tasks = λ _. refl;
+        has_pages = λ address.
+            grind_qf only ((claimed address).0, ap (λ own. in_range own address) has_pages);
+        are_apart = λ _ never. absurd (false≢true never);
+        are_stable = λ id _ never _. absurd (false≢true (sym (is_idle id) ∙ never));
+      } in
+      let seen = viewed cache pages now view in
+      let is_new : IsNew seen = record {
+        one_task = early.one_task;
+        no_others = λ n. ap (converted cache) (early.no_others n);
+        no_other_stores = early.no_other_stores;
+        no_trace = early.no_trace;
+        is_running = early.is_running;
+        asks_nothing = early.asks_nothing;
+      } in
+      let inner =
+        transport (λ i. Forward (layouts.has_host place i) (layouts.has_source place i) seen)
+          (once_prepared build (layouts.main_region place) statics seen booted.registers
+            (linked place)
+            (subst (λ own. MayBegin own statics seen) (sym (layouts.has_source place))
+              (placement, is_initial, safe, is_new))
+            (λ _. refl) booted.no_stores (booted.is_set_up.0, booted.is_set_up.1, refl)
+            (ap (converted cache) booted.is_ready) prepared) in
+      Explain.follows_source (
+        rehosted host cache build.host.image pages (layouts.has_same_code place) now view
+          (λ address.
+            grind_qf only ((claimed address).1, ap (λ own. in_range own address) has_pages))
+          inner)

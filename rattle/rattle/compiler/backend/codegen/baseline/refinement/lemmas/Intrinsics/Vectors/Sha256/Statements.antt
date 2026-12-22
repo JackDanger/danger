@@ -1,0 +1,401 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The statements that compute SHA-256's rounds and schedule.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Convention use bytes_from
+from Rattle.x64_refinement.specs.Instructions use Address, Rbp, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use Read, Write
+from Rattle.x64_refinement.specs.Internal.Frame use IsHoused, deeper, local_ty
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Sha256 use RoundsCode, ScheduleCode
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, along, assuming, at_address,
+    frame_base, the_context, the_declarations, unless_fault
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    Performs, frame_order, is_unreachable, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Copies use HasBase
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Sha256.Lanes use
+    HasLanes, fewer_lanes, lanes_at, lanes_from
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Sha256.Steps use
+    run_next_words, run_rounds
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Sha256.Vectors use
+    holds_of_words, is_vector_of_words, lanes_of_holds, size_of_words, vector_of_words
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, IsFrame, Ready, Scope, in_range_of, kept, local_is_own, local_place, own_type
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, can_write_private, constant_cases, finishing, place_has_room, read_is_housed,
+    written_is_housed
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use
+    Place, deeper_bound, is_at, room_of, spills_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use still_ready
+from Rattle.x64_refinement.specs.Lemmas.Transfers use below_has_base, run_read, run_write
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault, run_actions
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Sha256 use next, rounds, schedule, word
+from RattleDenotation.Vectors use
+    Plan, as_vector, just_words, plan_for, read_numbers, read_vector, read_words
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Local, Operand, Ty, constant, copy, local_types, sha256_rounds, sha256_schedule, u32
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) where
+  -- These bytes are among the statement's temporaries.
+  abbrev IsTemporary : (start size : ℕ) → Type 0
+  IsTemporary start size =
+      (frame_base this ≤ start + this.plan.greatest_depth)
+      × (start + size + scope.depth ≤ frame_base this)
+
+  temporary_has_base : {h : Heap} {address : Address} {start size : ℕ} (r : Register)
+      → Place this h Rbp (frame_base this) address start size
+      → IsTemporary start size
+      → HasBase r address
+  temporary_has_base r place is_temporary = subst⁻¹ (HasBase r) place.is_below (
+      below_has_base r place.down
+        (omega only (place.adds_up, is_temporary, scope.places.has_locals)))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) where
+  -- A copy that runs upward may go either way between a local and a temporary.
+  value_is_apart : (local : Local) (value : Value) (start size : ℕ)
+      → CanHold this local value
+      → IsHoused this.plan local
+      → value_size (the_declarations this) value ≡ size
+      → 0 < size
+      → IsTemporary scope start size
+      → let own = (local_place scope local).start in
+        ((start ≤ own) ⊎ (own + size ≤ start)) × ((own ≤ start) ⊎ (start + size ≤ own))
+  value_is_apart local value _ size can_hold is_housed has_size is_some is_temporary =
+      let place = local_place scope local in
+      let has_room = (place_has_room frame local value can_hold is_housed).0 in
+      let at_byte =
+        λ (address : ℕ) (inside : (place.start ≤ address) × (address < place.start + size)).
+          (local_is_own scope local address
+            (in_range_of place address (omega only (inside, has_room, has_size)))).2 in
+      omega only (at_byte place.start (omega only is_some),
+        at_byte (place.start + size - 1) (omega only is_some), is_some, is_temporary,
+        frame.is_scope.has_depth.0)
+
+  operand_is_typed : (source : Operand) (value : Value)
+      → Expressions.read (the_context this) locals source ≡ some value
+      → (ty : Ty) × (has_type (the_context this) value ty ≡ true)
+  operand_is_typed (copy local) value is_read =
+      (local_ty this.plan local, (frame.has_values local value is_read).can_hold.is_typed)
+  operand_is_typed (constant ty bits) value is_read =
+      (ty, (constant_cases (the_context this) ty bits value is_read).0)
+
+  words_are_read : (destination : Ty) (nans count : ℕ) (source : Operand) (words : List ℕ)
+      → read_words (the_context this) locals destination nans count source ≡ some words
+      → (Expressions.read (the_context this) locals source ≡ some (vector_of_words words))
+        × (length words ≡ count)
+  words_are_read destination nans count source words found =
+      let context = the_context this in
+      let (numbers, has_numbers, passes) =
+        bind_found (read_numbers context locals destination nans u32 source) _ found in
+      let (is_count, same) = only_if_found (eqb (length numbers) count) numbers passes in
+      let (it, is_vector, are_numbers) =
+        bind_found (read_vector context locals destination nans source) _ has_numbers in
+      let (value, is_read, has_lanes) =
+        bind_found (Expressions.read context locals source) as_vector is_vector in
+      let (ty, is_typed) = operand_is_typed source value is_read in
+      let is_value =
+        is_vector_of_words context ty value numbers is_typed (rw has_lanes are_numbers) in
+      (is_read ∙ ap some (is_value ∙ ap vector_of_words same),
+        ap length (sym same) ∙ grind_qf only is_count)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) {address : Address} {start : ℕ}
+    (count : ℕ) (place : Place this h Rbp (frame_base this) address start (4 * count))
+    (is_temporary : IsTemporary scope start (4 * count)) (is_some : 0 < count) (words : List ℕ)
+    (is_count : length words ≡ count) where
+  run_write_words : (source : Operand)
+      → Write this.plan address source at from to
+      → Expressions.read (the_context this) locals source ≡ some (vector_of_words words)
+      → ((t : Core)
+          → Ready scope scope.bottom locals h.shared (kept t)
+          → HasLanes start count (word words) t.bytes
+          → ((a : ℕ)
+              → scope.bottom ≤ a
+              → (a < start) ⊎ (start + 4 * count ≤ a)
+              → t.bytes a ≡ s.bytes a)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_write_words source code is_read rest = assuming λ well_formed _.
+      let value = vector_of_words words in
+      let (ty, is_typed) = operand_is_typed ready.frame source value is_read in
+      let is_for_x86 = this.host.is_linked.is_for_x86 in
+      let has_size : value_size (the_declarations this) value ≡ 4 * count =
+        size_of_words (the_context this) is_for_x86 ty words is_typed ∙ ap (λ n. 4 * n) is_count in
+      let is_start = is_at place s ready.has_rbp in
+      let order = frame_order ready.frame in
+      run_write at to {memory = h.shared.memory} ready address source value code is_read
+        (is_unreachable ready.frame well_formed) (temporary_has_base scope _ place is_temporary)
+        (can_write_private this h _ _ λ a above inside.
+          place.is_hidden a (omega only (above, is_start))
+            (omega only (inside, is_start, has_size)))
+        (inr (inr (omega only (is_start, is_temporary, order.1, order.2))))
+        (λ local is_copy.
+          let held = ready.frame.has_values local value (
+            subst (λ it. Expressions.read (the_context this) locals it ≡ some value) is_copy
+              is_read) in
+          omega only (is_start, has_size,
+            (value_is_apart ready.frame local value start (4 * count) held.can_hold
+              (written_is_housed code local is_copy) has_size (omega only is_some) is_temporary).0))
+        λ t (keeps, elsewhere) holds _. assuming λ still_formed _.
+          rest t
+            (subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps (record {
+              frame = with_scratch ready.frame well_formed t.bytes λ a. elim (elsewhere a) [
+                | inl same_byte ↦ inl same_byte
+                | inr (inl inside) ↦
+                    inr (inr (omega only (inside, is_start, has_size, is_temporary)))
+                | inr (inr pushed) ↦ inr (inl (omega only (pushed, ready.has_rsp.0, order.0)))
+              ];
+              has_rsp = ready.has_rsp;
+              has_rbp = ready.has_rbp;
+              keeps_others = ready.keeps_others;
+            }))
+            (subst (λ n. HasLanes start n (word words) t.bytes) is_count
+              (lanes_of_holds (the_context this) is_for_x86 ty words is_typed
+                (DescribedIn this h.shared.tables) h.shared.memory start t.bytes
+                still_formed.has_bytes
+                (subst (λ a. HoldsIn this h.shared value (bytes_from a t.bytes)) is_start holds)))
+            λ a above outside. elim (elsewhere a) [
+              | inl same_byte ↦ same_byte
+              | inr (inl inside) ↦ absurd (omega only (inside, outside, is_start, has_size))
+              | inr (inr pushed) ↦ absurd (omega only (pushed, above, ready.has_rsp.0))
+            ]
+
+  run_read_words : (target : Local)
+      → Read this.plan target address at from to
+      → CanHold this target (vector_of_words words)
+      → HasLanes start count (word words) s.bytes
+      → ((t : Core)
+          → Ready scope scope.bottom
+              (update locals target (vector_of_words words))
+              h.shared
+              (kept t)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_read_words target code can_hold has rest = assuming λ well_formed _.
+      let value = vector_of_words words in
+      let ty = local_ty this.plan target in
+      let is_for_x86 = this.host.is_linked.is_for_x86 in
+      let has_size : value_size (the_declarations this) value ≡ 4 * count =
+        size_of_words (the_context this) is_for_x86 ty words can_hold.is_typed
+        ∙ ap (λ n. 4 * n) is_count in
+      let is_start = is_at place s ready.has_rbp in
+      let order = frame_order ready.frame in
+      run_read at to ready target address value code can_hold
+        (temporary_has_base scope _ place is_temporary)
+        (can_read_private this h _ _ λ a above inside.
+          place.is_hidden a (omega only (above, is_start))
+            (omega only (inside, is_start, has_size)))
+        (inr (inr (omega only (is_start, is_temporary, order.1, order.2))))
+        (omega only (is_start, has_size,
+          (value_is_apart ready.frame target value start (4 * count) can_hold (read_is_housed code)
+            has_size (omega only is_some) is_temporary).1))
+        (subst⁻¹ (λ a. HoldsIn this h.shared value (bytes_from a s.bytes)) is_start
+          (holds_of_words (the_context this) is_for_x86 ty words can_hold.is_typed
+            (DescribedIn this h.shared.tables) h.shared.memory start s.bytes well_formed.has_bytes
+            (subst⁻¹ (λ n. HasLanes start n (word words) s.bytes) is_count has)))
+        rest
+
+mod _ {linked : Linked} (this : Activation linked) (locals : Locals) (target : Local)
+    (rest : Flow → Computation) where
+  abbrev pub Carrying : Plan → Computation
+  Carrying plan =
+      (run_actions plan.lanes >>= λ lanes.
+      finish_with (the_context this) (local_types this.plan.f) locals target (plan.result lanes))
+      >>= rest
+
+  mod _ {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core} where
+    -- No NaN needs bits.
+    pub planning : (plans : Ty → (nans : ℕ) → Option Plan)
+        → ((ty : Ty) (plan : Plan)
+            → local_ty this.plan target ≡ ty
+            → plans ty 0 ≡ some plan
+            → At aim (Carrying plan) h pc s)
+        → At aim
+            ((pure 0 >>= λ nans.
+                or_fault (bind (get_elem? (local_types this.plan.f) target) λ ty. plans ty nans)
+                >>= λ (plan : Plan). run_actions plan.lanes >>= λ lanes.
+                    finish_with
+                      (the_context this)
+                      (local_types this.plan.f)
+                      locals target
+                      (plan.result lanes))
+              >>= rest)
+            h pc s
+    planning plans planned =
+        along (ap (λ tree. tree >>= rest) (pure-bind 0 _) ∙ bind_assoc _ _ rest) (
+          unless_fault _ λ plan found.
+            let (ty, is_listed, is_plan) =
+              bind_found (get_elem? (local_types this.plan.f) target) _ found in
+            planned ty plan (own_type this.plan target ty is_listed) is_plan)
+
+    giving_words : (words : List ℕ) (plan : Plan)
+        → just_words words ≡ some plan
+        → (CanHold this target (vector_of_words words)
+            → At aim (rest (normally (update locals target (vector_of_words words)))) h pc s)
+        → At aim (Carrying plan) h pc s
+    giving_words words plan is_plan assigned =
+        subst (λ it. At aim (Carrying it) h pc s) (some-injective _ plan is_plan)
+          (along (ap (λ tree. tree >>= rest) (pure-bind [] _))
+            (finishing locals target (vector_of_words words) rest assigned))
+
+still_there : {start count : ℕ} {words old new : ℕ → ℕ}
+    → HasLanes start count words old
+    → ((a : ℕ) → start ≤ a → a < start + 4 * count → new a ≡ old a)
+    → HasLanes start count words new
+still_there {start} {old} {new} has same = record {
+  each = λ i is_inside.
+      load_cong 4 (start + 4 * i) (start + 4 * i) old new
+        (λ j is_within. ap (λ n. n % 256) (same _ (omega only) (omega only (is_inside, is_within))))
+      ∙ has.each i is_inside;
+}
+
+-- Sixteen words, and the four that follow them.
+abbrev extended : List ℕ → ℕ → ℕ
+extended words i = cond (ltb i 16) (word words i) (word (schedule words) (i - 16))
+
+is_later : (words : List ℕ) (i : ℕ) → extended words (16 + i) ≡ word (schedule words) i
+is_later words i =
+    ap (λ it. cond it (word words (16 + i)) (word (schedule words) (16 + i - 16))) {y = false}
+      (grind_qf only)
+    ∙ ap (word (schedule words)) {y = i} (omega only)
+
+follows : (words : List ℕ) (i : ℕ)
+    → i < 4
+    → next
+        (extended words (i + 14))
+        (extended words (i + 9))
+        (extended words (i + 1))
+        (extended words (i + 0))
+      ≡ extended words (16 + i)
+follows _ zero _ = refl
+follows _ (suc zero) _ = refl
+follows _ (suc (suc zero)) _ = refl
+follows _ (suc (suc (suc zero))) _ = refl
+follows _ (suc (suc (suc (suc _)))) never = absurd (omega only never)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (local : Local) where
+  pub rounds_performs : (state words : Operand)
+      → RoundsCode this.plan scope.depth local state words at from to
+      → Performs aim scope from to (Mir.vector local (sha256_rounds state words))
+  rounds_performs state words code locals h s rest _ ready afterwards =
+      planning this locals local rest
+        (λ ty nans. plan_for (the_context this) locals ty nans (sha256_rounds state words))
+        λ ty plan _ is_plan.
+          let context = the_context this in
+          let (variables, has_variables, later) =
+            bind_found (read_words context locals ty 0 8 state) _ is_plan in
+          let (sums, has_sums, gives) =
+            bind_found (read_words context locals ty 0 4 words) _ later in
+          let (state_is_read, are_eight) =
+            words_are_read ready.frame ty 0 8 state variables has_variables in
+          let (sums_are_read, are_four) = words_are_read ready.frame ty 0 4 words sums has_sums in
+          giving_words this locals local rest (rounds variables sums) plan gives λ can_hold.
+            assuming λ well_formed _.
+              let first = deeper scope.depth 48 8 in
+              let second = deeper first 16 8 in
+              let depths : (scope.depth + 48 ≤ first)
+                  × (first + 16 ≤ second)
+                  × (second ≤ this.plan.greatest_depth) =
+                (deeper_bound scope.depth 48, deeper_bound first 16, code.rest.first.fact) in
+              let room = room_of {h = h} ready well_formed scope.depth (omega only) in
+              let start = frame_base this - first in
+              let of_variables = room.place first (4 * 12) (omega only depths) in
+              let of_sums = room.place second (4 * 4) (omega only depths) in
+              let order = frame_order ready.frame in
+              let writes = code.rest.rest in
+              at_address code.first.code (
+                at_address code.rest.first.code (
+                  run_write_words at _ ready 8 (lanes_at {count = 12} of_variables 4 8 (omega only))
+                    (omega only (depths, room.is_inside)) (omega only) variables are_eight state
+                    writes.first state_is_read
+                    λ t ready_with_state has_state _.
+                      run_write_words at _ ready_with_state 4 of_sums
+                        (omega only (depths, room.is_inside)) (omega only) sums are_four words
+                        writes.rest.first sums_are_read
+                        λ u ready_with_both has_words elsewhere. assuming λ still_formed _.
+                          run_rounds at of_variables of_sums (omega only (depths, room.is_inside))
+                            ready_with_both.has_rbp variables
+                            (still_there has_state λ a above _.
+                              elsewhere a (omega only (above, depths, order.1, order.2))
+                                (inr (omega only (above, depths, room.is_inside))))
+                            has_words 4 _ _ writes.rest.rest.first (omega only)
+                            λ v stores has_result.
+                              run_read_words at to
+                                (still_ready still_formed (omega only)
+                                  (spills_of this scope.depth stores
+                                    (omega only (depths, room.is_inside)))
+                                  ready_with_both)
+                                8 (fewer_lanes {count = 12} of_variables 8 (omega only))
+                                (omega only (depths, room.is_inside)) (omega only)
+                                (rounds variables sums) refl local writes.rest.rest.rest can_hold
+                                (subst (λ a. HasLanes a 8 (word (rounds variables sums)) v.bytes)
+                                  {x = start + 4 * (4 - 4)} {y = start} (omega only) has_result)
+                                (afterwards _ h)))
+
+  pub schedule_performs : (words : Operand)
+      → ScheduleCode this.plan scope.depth local words at from to
+      → Performs aim scope from to (Mir.vector local (sha256_schedule words))
+  schedule_performs words code locals h s rest _ ready afterwards =
+      planning this locals local rest
+        (λ ty nans. plan_for (the_context this) locals ty nans (sha256_schedule words))
+        λ ty plan _ is_plan.
+          let (earlier, has_earlier, gives) =
+            bind_found (read_words (the_context this) locals ty 0 16 words) _ is_plan in
+          let (is_read, are_sixteen) =
+            words_are_read ready.frame ty 0 16 words earlier has_earlier in
+          giving_words this locals local rest (schedule earlier) plan gives λ can_hold.
+            assuming λ well_formed _.
+              let depth = deeper scope.depth 80 8 in
+              let depths : (scope.depth + 80 ≤ depth) × (depth ≤ this.plan.greatest_depth) =
+                (deeper_bound scope.depth 80, code.first.fact) in
+              let room = room_of {h = h} ready well_formed scope.depth (omega only) in
+              let start = frame_base this - depth in
+              let place = room.place depth (4 * 20) depths in
+              at_address code.first.code (
+                run_write_words at _ ready 16 (fewer_lanes {count = 20} place 16 (omega only))
+                  (omega only (depths, room.is_inside)) (omega only) earlier are_sixteen words
+                  code.rest.first is_read
+                  λ t is_ready has_words _. assuming λ still_formed _.
+                    run_next_words at place is_ready.has_rbp (extended earlier)
+                      (record {
+                        each = λ i is_inside. has_words.each i is_inside ∙ grind_qf only is_inside;
+                      })
+                      (follows earlier) 4 _ _ code.rest.rest.first (omega only)
+                      λ u stores has_all.
+                        run_read_words at to
+                          (still_ready still_formed (omega only)
+                            (spills_of this scope.depth stores
+                              (omega only (depths, room.is_inside)))
+                            is_ready)
+                          4 (lanes_at {count = 20} place 16 4 (omega only))
+                          (omega only (depths, room.is_inside)) (omega only) (schedule earlier) refl
+                          local code.rest.rest.rest can_hold
+                          (lanes_from has_all 16 _ 4 _ (omega only) λ i _. is_later earlier i)
+                          (afterwards _ h))

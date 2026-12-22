@@ -1,0 +1,260 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Places. Equal places in one function have the same handle.
+
+ghost {
+  from Rattle.body.specs.Internal.Placing use FindsNone, HasEntry, KeepsPlaces, fresh, place_at
+};
+ghost { from Rattle.body.specs.Internal.Ranking use rank_of };
+ghost { from RattleLemmas.Options use IfSome, IsSomeAnd, OnNone };
+ghost { from native.List use get_elem? as slice_get, get_or, set as slice_set };
+
+use crate::handle::Variable;
+use base::checked::to_u32;
+use types::Ty;
+
+/// A variable, or something reached from one. A place's number is greater than its parent's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Place(pub(crate) u32);
+
+impl Place {
+    pub fn from_index(index: u32) -> Self
+        ensures { result.field-0 ≡ index }
+    {
+        Place(index)
+    }
+
+    pub fn index(self) -> u32
+        ensures { result ≡ self.field-0 }
+    {
+        self.0
+    }
+}
+
+/// How a place is reached from its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Deref,
+    Field(u32),
+    /// A field of an enum, or of a struct with a written `Drop`.
+    Payload {
+        variant: u32,
+        index: u32,
+    },
+    /// At the index in this variable, of an array, or of a `RefSlice` or a `MutSlice`.
+    Element(Variable),
+}
+
+impl Step {
+    /// It grows as a body is written: an index is a fresh variable, and variants come in order.
+    fn rank(self) -> u64
+        ensures { result ≡ rank_of self }
+    {
+        match self {
+            Step::Deref => 0,
+            Step::Field(index) => index as u64,
+            Step::Payload { variant, index } => variant as u64 * (1 << 32) + index as u64,
+            Step::Element(index) => index.0 as u64,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    pub(crate) root: Variable,
+    pub(crate) ty: Ty,
+    pub(crate) from: Option<(Place, Step)>,
+    pub(crate) last_child: Option<Place>,
+    pub(crate) earlier_sibling: Option<Place>,
+    pub(crate) flag: Option<u32>,
+}
+
+/// A function's places, as one tree for each variable.
+#[derive(Drop)]
+pub struct Places {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) roots: Vec<Place>,
+}
+
+impl Places {
+    ghost { from Rattle.body.specs.Writer.Fitting use PartIn };
+    ghost { from Rattle.body.specs.Internal.Linking use IsAmong, IsLinked };
+    ghost { from Rattle.body.specs.Internal.Ranking use IsRanked };
+    ghost { from Rattle.body.specs.Ranges use HasType, StepIn };
+    ghost { from Rattle.body.specs.Writer.Seeing use KeepsPaths };
+    ghost { from Rattle.body.specs.Types.Function use Function };
+    ghost { from RattleLemmas.Quantifiers use All };
+
+    pub fn len(&self) -> u32
+        ensures { result ≡ length self.now.entries }
+    {
+        to_u32(self.entries.len())
+    }
+
+    #[inline]
+    pub(crate) fn entry(&self, place: Place) -> &Entry
+        requires { IsAmong self.now place }
+        ensures { slice_get self.now.entries place.field-0 ≡ Some result.now }
+    {
+        &self.entries[place.0 as usize]
+    }
+
+    fn child(&self, parent: Place, step: Step) -> Option<Place>
+        requires linked { IsLinked self.now }
+        requires parent { IsAmong self.now parent }
+        ensures none { OnNone result (FindsNone self.now.entries parent step) }
+        ensures some { IfSome result (IsAmong self.now) }
+        ensures found {
+            IfSome result
+              λ it. HasEntry self.now.entries it.field-0 λ its. its.from ≡ Some (parent, step)
+        }
+    {
+        let mut candidate = self.entry(parent).last_child;
+        while let Some(child) = candidate {
+            let entry = self.entry(child);
+            if entry.from == Some((parent, step)) {
+                return candidate;
+            }
+            candidate = entry.earlier_sibling;
+        }
+        None
+    }
+
+    /// It searches only if an earlier step ranks as high.
+    fn ranked_child(&self, highest: &[u64], parent: Place, step: Step) -> Option<Place>
+        requires linked { IsLinked self.now }
+        requires ranked { IsRanked self.now.entries highest.now }
+        requires parent { IsAmong self.now parent }
+        ensures none { OnNone result (FindsNone self.now.entries parent step) }
+        ensures some { IfSome result (IsAmong self.now) }
+        ensures found {
+            IfSome result
+              λ it. HasEntry self.now.entries it.field-0 λ its. its.from ≡ Some (parent, step)
+        }
+    {
+        if highest[parent.0 as usize] < step.rank() {
+            return None;
+        }
+        self.child(parent, step)
+    }
+
+    pub(crate) fn new() -> Self
+        ensures entries { result.entries ≡ [] }
+        ensures roots { result.roots ≡ [] }
+    {
+        Places {
+            entries: Vec::new(),
+            roots: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self)
+        ensures entries { self.new.entries ≡ [] }
+        ensures roots { self.new.roots ≡ [] }
+    {
+        self.entries.clear();
+        self.roots.clear();
+    }
+
+    #[inline(always)]
+    pub(crate) fn add_variable(&mut self, ty: Ty) -> Variable
+        ensures number { result.field-0 ≡ length self.old.roots }
+        ensures entries {
+            self.new.entries ≡ self.old.entries ++ [ fresh result ty None None ]
+        }
+        ensures roots {
+            self.new.roots ≡ self.old.roots
+              ++ [ place_at (length self.old.entries) ]
+        }
+    {
+        let root = Variable(to_u32(self.roots.len()));
+        let place = Place(self.len());
+        self.roots.push(place);
+        self.entries.push(Entry {
+            root,
+            ty,
+            from: None,
+            last_child: None,
+            earlier_sibling: None,
+            flag: None,
+        });
+        root
+    }
+
+    pub(crate) fn set_flag(&mut self, place: Place, flag: u32)
+        requires { IsAmong self.old place }
+        ensures entries {
+            IsSomeAnd (slice_get self.old.entries place.field-0) λ it.
+              self.new.entries ≡ slice_set self.old.entries place.field-0
+                (record it { flag = Some flag })
+        }
+        ensures roots { self.new.roots ≡ self.old.roots }
+    {
+        self.entries[place.0 as usize].flag = Some(flag);
+    }
+
+    pub(crate) fn intern(
+        &mut self,
+        highest: &mut Vec<u64>,
+        parent: Place,
+        step: Step,
+        ty: Ty,
+    ) -> Place
+        requires linked { IsLinked self.old }
+        requires ranked { IsRanked self.old.entries highest.old }
+        requires parent { IsAmong self.old parent }
+        ensures linked { IsLinked self.new }
+        ensures ranked { IsRanked self.new.entries highest.new }
+        ensures among { IsAmong self.new result }
+        ensures grows { length self.old.entries ≤ length self.new.entries }
+        ensures entries {
+            KeepsPlaces self.old.roots self.old.entries self.new.entries
+        }
+        ensures roots { self.new.roots ≡ self.old.roots }
+        ensures found {
+            HasEntry self.new.entries result.field-0 λ its. its.from ≡ Some (parent, step)
+        }
+        ensures paths { KeepsPaths self.old.entries self.new.entries }
+        ensures parts {
+            (it : Function)
+            → All (PartIn it) self.old.entries
+            → HasType it ty × StepIn it step
+            → All (PartIn it) self.new.entries
+        }
+    {
+        if let Some(place) = self.ranked_child(highest, parent, step) {
+            return place;
+        }
+        raise(highest, parent, step);
+
+        let place = Place(self.len());
+        let above = *self.entry(parent);
+        self.entries.push(Entry {
+            root: above.root,
+            ty,
+            from: Some((parent, step)),
+            last_child: None,
+            earlier_sibling: above.last_child,
+            flag: None,
+        });
+        self.entries[parent.0 as usize].last_child = Some(place);
+        place
+    }
+}
+
+/// For a new place, which is this step from its parent.
+fn raise(highest: &mut Vec<u64>, parent: Place, step: Step)
+    requires { parent.field-0 < length highest.old }
+    ensures count { length highest.new ≡ length highest.old + 1 }
+    ensures step { rank_of step ≤ get_or highest.new parent.field-0 0 }
+    ensures others {
+        (place : ℕ)
+        → place < length highest.old
+        → get_or highest.old place 0 ≤ get_or highest.new place 0
+    }
+{
+    let index = parent.0 as usize;
+    highest[index] = highest[index].max(step.rank());
+    highest.push(0);
+}

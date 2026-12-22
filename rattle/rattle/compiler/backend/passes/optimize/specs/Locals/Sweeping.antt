@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the census shows of a body, and what the sweep writes for it.
+
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Written
+from Rattle.mir_optimizer.specs.Copies use may_be_pure, may_be_pure_vector
+from Rattle.mir_optimizer.specs.Locals.Census use AreSolved, IsLive, fate_in, is_needed
+from Rattle.mir_optimizer.specs.Terms use Fits, Known
+from Rattle.mir_optimizer.specs.Traversal.Scoping use ReadsOnly
+from Rattle.mir_optimizer.specs.Traversal.Walking use Rewriting, Rules, Shows
+from Rattle.mir_optimizer.specs.Types.PassesSweepUsages use Usages
+from Rattle.mir_optimizer.types use passes-sweep-usages-Fate as Fate
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Tables use late_method
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Rvalue, Statement, VectorOp, arm, assign, block, call, copy, label, loop,
+    operand, otherwise, skip, switch, vector, with_storage, ◌⨾◌
+from RattleMirOptimizer.Copying use is_pure
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Solves : (Local → Fate) → Usages → Type 0
+Solves fate it = AreSolved fate it.locals it.sources it.waiting
+
+abbrev pub Narrows : (old new : Usages) → ((Local → Fate) → Type 0) → Type 0
+Narrows = Shows (record { World = Local → Fate; Fits = Solves })
+
+-- ## The census
+
+-- The local that gets the value of an assignment, a vector statement or a call.
+abbrev pub result_of : Statement → Option Local
+result_of (assign x _) = Some x
+result_of (vector x _) = Some x
+result_of (call x _ _) = Some x
+result_of _ = None
+
+pub record Count : Type 0 where
+  pub context : Context
+  pub types : List Written
+  pub fate : Local → Fate
+
+abbrev pub IsApart : Count → Local → Type 0
+IsApart w x = (other : Local) → w.fate x ≡ Fate.Joined other → ⊥
+
+-- It reads only live locals, or else it can be dropped.
+abbrev pub IsCounted : Count → Statement → Type 0
+IsCounted w (assign x e) =
+    (is_needed (w.fate x) ≡ false → may_be_pure e ≡ true → is_pure w.context e ≡ true)
+    × ((is_needed (w.fate x) ≡ true) ⊎ (may_be_pure e ≡ false)
+        → ReadsOnly (IsLive w.fate) (assign x e))
+IsCounted w (vector x operation) =
+    (is_needed (w.fate x) ≡ true) ⊎ (may_be_pure_vector operation ≡ false)
+    → ReadsOnly (IsLive w.fate) (vector x operation)
+IsCounted w it = ReadsOnly (IsLive w.fate) it
+
+abbrev pub MustStay : Statement → Type 0
+MustStay (assign _ e) = may_be_pure e ≡ false
+MustStay (vector _ operation) = may_be_pure_vector operation ≡ false
+MustStay _ = ⊤
+
+-- If nothing reads its target and the type has a layout.
+pub record AssignmentCanGo (it : Statement) (target : Local) (ty : Written) : Type 0 where
+  pub value : Rvalue
+  pub assigns : it ≡ assign target value
+  pub may : may_be_pure value ≡ true
+  pub pure : (c : Context) → is_some (type_layout c (ty_of ty)) ≡ true → is_pure c value ≡ true
+
+abbrev pub CanGo : Statement → (target : Local) → Written → Type 0
+CanGo it target ty =
+    AssignmentCanGo it target ty
+    ⊎ ((operation : VectorOp) × (it ≡ vector target operation)
+        × (may_be_pure_vector operation ≡ true))
+
+abbrev pub IsAlone : Count → Statement → Type 0
+IsAlone w it = IsCounted w it × ((x : Local) → result_of it ≡ Some x → IsApart w x)
+
+-- A call states the type of its result, and a vector statement reads it.
+abbrev pub CanReceive : List Written → Statement → (other : Local) → Type 0
+CanReceive types (call x _ _) other = get_elem? types x ≡ get_elem? types other
+CanReceive types (vector x _) other = get_elem? types x ≡ get_elem? types other
+CanReceive _ _ _ = ⊤
+
+pub record IsCopiedBy (first second : Statement) (temporary target : Local) : Type 0 where
+  pub is_early : is_some (late_method first) ≡ false
+  pub gives : result_of first ≡ Some temporary
+  pub takes : second ≡ assign target (operand (copy temporary))
+
+pub record IsPair (w : Count) (first second : Statement) : Type 0 where
+  pub temporary : Local
+  pub target : Local
+  pub is_copied : IsCopiedBy first second temporary target
+  pub is_counted : IsCounted w first
+  pub is_apart : IsApart w target
+  pub is_kept : is_needed (w.fate target) ≡ true → is_needed (w.fate temporary) ≡ true
+  pub joins : (other : Local)
+      → w.fate temporary ≡ Fate.Joined other
+      → (other ≡ target) × CanReceive w.types first other
+
+mod _ (w : Count) where
+  abbrev mutual
+    -- It follows this statement, if the two are a pair.
+    pub CountedAfter : Option Statement → Body → Type 0
+    CountedAfter None skip = ⊤
+    CountedAfter None (first ⨾ rest) =
+        (IsAlone w first × CountedInside first × CountedAfter None rest)
+        ⊎ CountedAfter (Some first) rest
+    CountedAfter (Some _) skip = ⊥
+    CountedAfter (Some first) (second ⨾ rest) = IsPair w first second × CountedAfter None rest
+
+    pub CountedInside : Statement → Type 0
+    CountedInside (block body) = CountedAfter None body
+    CountedInside (loop body) = CountedAfter None body
+    CountedInside (with_storage _ _ body) = CountedAfter None body
+    CountedInside (Statement.cond _ on_true on_false) =
+        CountedAfter None on_true × CountedAfter None on_false
+    CountedInside (switch _ arms) = CountedArms arms
+    CountedInside _ = ⊤
+
+    pub CountedArms : Arms → Type 0
+    CountedArms (arm _ body rest) = CountedAfter None body × CountedArms rest
+    CountedArms (otherwise body) = CountedAfter None body
+
+  abbrev pub Counted : Body → Type 0
+  Counted = CountedAfter None
+
+-- ## The sweep
+
+abbrev pub is_joined : Fate → Bool
+is_joined (Fate.Joined _) = true
+is_joined _ = false
+
+abbrev pub receiver : Fate → Local → Local
+receiver (Fate.Joined other) _ = other
+receiver _ x = x
+
+abbrev pub is_dropped_vector : (target : Fate) → VectorOp → Bool
+is_dropped_vector Fate.Dead operation = may_be_pure_vector operation
+is_dropped_vector _ _ = false
+
+mod _ (fate : Local → Fate) where
+  abbrev pub copies_joined : Rvalue → Bool
+  copies_joined (operand (copy x)) = is_joined (fate x)
+  copies_joined _ = false
+
+  abbrev pub is_dropped : (target : Fate) → Rvalue → Bool
+  is_dropped Fate.Dead e = may_be_pure e
+  is_dropped Fate.Live e = copies_joined e
+  is_dropped (Fate.Joined _) _ = false
+
+  abbrev pub kept_of : Statement → Body
+  kept_of (assign x e) = cond (is_dropped (fate x) e) skip (assign (receiver (fate x) x) e ⨾ skip)
+  kept_of (vector x operation) =
+      cond (is_dropped_vector (fate x) operation) skip
+        (vector (receiver (fate x) x) operation ⨾ skip)
+  kept_of (call x name arguments) = call (receiver (fate x) x) name arguments ⨾ skip
+  kept_of (label _) = skip
+  kept_of it = it ⨾ skip
+
+  abbrev pub sweeping : Rules
+  sweeping = record {
+    Leaf = λ _ it written. written ≡ kept_of it;
+    Test = λ old new. old ≡ new;
+    Storage = λ x ty before kept. (before ≡ skip) × (kept.0 ≡ x) × (ty_of kept.1 ≡ ty);
+  }
+
+abbrev pub sweeps : {State : Type 0} → (State → Known × List Fate) → Rewriting State
+sweeps parts = record {
+  worlds = record {
+    World = Context × List Fate;
+    Fits = λ w it. Fits w.0 (parts it).0 × ((parts it).1 ≡ w.1);
+  };
+  rules = λ w. sweeping (fate_in w.1);
+}

@@ -1,0 +1,359 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The invariant follows each step of the kernel.
+
+from RattleBehavior.Behavior use
+    Shows, Status, has_aborted, has_exited, has_returned, overflowed, panicked, status_for
+from RattleBehavior.Budget use Usage, usage_after
+from RattleDenotation.Operations use Builtin, abort
+from RattleDenotation.Platform use Event, calls_in, requested
+from RattleFunction.Operations use IsOverflowing, IsPanicking, at_builtin
+from RattleFunction.Processor use Processor
+from RattleIeee.Float use low
+from RattleInstances.Machine use Step, StepBy, exhausts, halts, schedules
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use AbortKind, stack_overflow, table_overflow, u8, user_abort
+from RattleLanguage.Value use int
+from RattleMachine.Machine use
+    Outcome, State, aborted, ending, halted, returned, running, runs_out, start, stopped
+from RattleMachine.Thread use Thread, at_node
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use moved_store
+from RattleThreads.Build use source_in
+from RattleThreads.Kernel use Service, ends_process, whole_pages
+from RattleThreads.Machine use
+    Host, KernelStep, Phase, Process, abandons, answered, clobbers, clobbers_early, copies, ends,
+    entered, gathers, grants_pages, grants_stack, grants_thread, has_advised, has_copied,
+    has_discarded, has_set_up, has_told, has_yielded, in_kernel, keeps_pages, moves_pages,
+    refuses_move, refuses_pages, refuses_stack, refuses_thread, removes_pages, replies,
+    reserves_pages, retries, sends, set_up, settles, skips_sleep, sleeps, starts_discard,
+    stops_sleeping, takes_advice, tells_size, uses_stack, wakes_some, with_task, withdraws
+from RattleThreads.Proofs.Foresight use Retags, Tags
+from RattleThreads.Proofs.Forward use IsRecent, no_stretch, starts_with
+from RattleThreads.Proofs.Protocol use for_abort, for_exit, for_panic, for_return
+from RattleThreads.Proofs.Steps.Accounts use Excuses, excuses_call
+from RattleThreads.Proofs.Steps.Alone use restrict_stable
+from RattleThreads.Proofs.Steps.Futexes use
+    follows_no_sleep, follows_sleep, follows_wake, follows_waking, follows_yield
+from RattleThreads.Proofs.Steps.Invariant use
+    Core, Delay, Ghost, IsPoised, Premises, is_plain_answer, slice_of, spares_of
+from RattleThreads.Proofs.Steps.Mir use Leads, requests
+from RattleThreads.Proofs.Steps.Moves use Followed, IsAwake
+from RattleThreads.Proofs.Steps.Pages use
+    follows_advice, follows_advised, follows_discard, follows_grant, follows_refusal,
+    follows_request, follows_unmap
+from RattleThreads.Proofs.Steps.Remapping use follows_no_remap, follows_remap
+from RattleThreads.Proofs.Steps.Serving use
+    Offers, changes_task, has_entered, is_living, plainly_answered, poise, tags_stay
+from RattleThreads.Proofs.Steps.Sleepers use is_awake
+from RattleThreads.Proofs.Steps.Spawning use follows_no_spawn, follows_spawn
+from RattleThreads.Proofs.Steps.Transfers use
+    follows_copy, follows_gather, follows_last_copy, follows_reply, follows_send, follows_stack_use
+from RattleTrees.Node use ret
+from native.List use get_elem?, length, length-map
+from std.Bool use false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} {host : Host processor} {now : Process processor} {id : ThreadId}
+    {registers : processor.Registers} where
+  -- The other steps are hidden from `Core`, or end the process.
+  abbrev pub IsCoreStep : {service : Service} {phase next : Phase} {after : Process processor}
+      → KernelStep host now id registers service phase next after
+      → Type 0
+  IsCoreStep retries = ⊥
+  IsCoreStep settles = ⊥
+  IsCoreStep abandons = ⊥
+  IsCoreStep (clobbers _ _ _) = ⊥
+  IsCoreStep withdraws = ⊥
+  IsCoreStep (clobbers_early _ _ _) = ⊥
+  IsCoreStep ends = ⊥
+  IsCoreStep _ = Unit
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) {now : Process processor}
+    {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) where
+  abbrev Retagging : (after : Process processor) → Tags → Type 0
+  Retagging after =
+      Retags tags id (length ghost.world.history.accesses) (length (now.memory.buffers id))
+        (length (after.memory.buffers id))
+
+  with_same_tags : {after : Process processor}
+      → Followed given id tags delays ghost false after tags
+      → (new_tags : Tags) → Retagging now new_tags
+      → Followed given id tags delays ghost false after new_tags
+  with_same_tags {after} it _ retags =
+      subst (Followed given id tags delays ghost false after) (tags_stay retags) it
+
+  by_service :
+      {registers : processor.Registers} {service : Service} {phase next : Phase}
+      {after : Process processor}
+      (step : KernelStep given.build.host now id registers service phase next after)
+      → now.tasks id ≡ in_kernel registers service phase
+      → IsCoreStep step
+      → (new_tags : Tags) → Retagging after new_tags
+      → Followed given id tags delays ghost false
+          (with_task after id (in_kernel registers service next))
+          new_tags
+  by_service reserves_pages is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags (follows_request given id core (poise given id core it) it.serves)
+  by_service (grants_pages start aligned low high unused) is_task _ =
+      elim (is_living given id core is_task λ never. never) [
+        | inl (_, _, it, (way, has_asked), offer) ↦
+            let spares = spares_of way in
+            with_same_tags (
+              follows_grant given id core it (rw spares.0 at offer) (has_asked ∙ spares.1) start
+                (aligned, low, high, λ address inside. grind_qf only (unused address inside))
+                λ address inside. grind_qf only (unused address inside))
+        | inr (_, never, _, _, _) ↦ absurd (cc only never)
+      ]
+  by_service takes_advice is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags (follows_advice given id core (poise given id core it) it.serves)
+  by_service (has_advised result) is_task _ =
+      elim (is_living given id core is_task λ never. never) [
+        | inl (_, _, it, (way, has_none), offer) ↦
+            let spares = spares_of way in
+            with_same_tags
+              (follows_advised given id core it (rw spares.0 at offer) (has_none ∙ spares.1) result)
+        | inr (_, never, _, _, _) ↦ absurd (cc only never)
+      ]
+  by_service (refuses_pages error) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags (follows_refusal given id core (poise given id core it) it.serves error)
+  by_service set_up is_task _ = elim ((has_entered given id core is_task tt).serves) [ ]
+  by_service (has_set_up _) is_task _ = elim (is_living given id core is_task λ never. never) [
+    | inl it ↦ elim it.4 [ ]
+    | inr (_, never, _, _, _) ↦ absurd (cc only never)
+  ]
+  by_service (tells_size _ _) is_task _ = elim ((has_entered given id core is_task tt).serves) [ ]
+  by_service (has_told _) is_task _ =
+      absurd (grind_qf only (is_living given id core is_task λ never. never).is_transfer.1)
+  by_service (grants_stack _ _) is_task _ = elim ((has_entered given id core is_task tt).serves) [ ]
+  by_service refuses_stack is_task _ = elim ((has_entered given id core is_task tt).serves) [ ]
+  by_service (removes_pages {part} result drained) is_task _ =
+      let it = has_entered given id core is_task tt in
+      let removed =
+        follows_unmap given id core (poise given id core it) it.serves true result drained in
+      with_same_tags (record {
+        later = removed.later;
+        delay = removed.delay;
+        moved = removed.moved;
+        leads = removed.leads;
+        core =
+            restrict_stable given removed.core (in_range (whole_pages part))
+              λ address gone. ap (λ is_gone. not is_gone && now.mapped address) gone;
+        gets_on = removed.gets_on;
+      })
+  by_service (keeps_pages result drained) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags
+        (follows_unmap given id core (poise given id core it) it.serves false result drained)
+  by_service (moves_pages {part} {size} start aligned low high unused) is_task _ =
+      let it = has_entered given id core is_task tt in
+      let old = whole_pages part in
+      let new = whole_pages (range start size) in
+      let remapped =
+        follows_remap given id core (poise given id core it) it.serves start
+          (aligned, low, high, λ address inside. grind_qf only (unused address inside))
+          λ address inside. grind_qf only (unused address inside) in
+      λ new_tags retags.
+        with_same_tags
+          (record {
+            later = remapped.later;
+            delay = remapped.delay;
+            moved = remapped.moved;
+            leads = remapped.leads;
+            core =
+                restrict_stable given remapped.core
+                  (λ address. in_range old address && not (in_range new address))
+                  λ _ gone. grind_qf only gone;
+            gets_on = remapped.gets_on;
+          })
+          new_tags (rw (length-map (now.memory.buffers id) (moved_store old new)) at retags)
+  by_service (starts_discard {part} drained) is_task _ =
+      let it = has_entered given id core is_task tt in
+      let removed = follows_discard given id core (poise given id core it) it.serves drained in
+      with_same_tags (record {
+        later = removed.later;
+        delay = removed.delay;
+        moved = removed.moved;
+        leads = removed.leads;
+        core =
+            restrict_stable given removed.core (in_range (whole_pages part))
+              λ address gone. ap (λ is_gone. not is_gone && now.mapped address) gone;
+        gets_on = removed.gets_on;
+      })
+  by_service {registers} {service} (has_discarded result) is_task _ =
+      elim (is_living given id core is_task λ never. never) [
+        | inl (_, _, _, (way, _), _) ↦ elim way [ ]
+        | inr (_, is_discard, it, _, _) ↦ with_same_tags (
+            changes_task given id core (in_kernel registers service (answered result)) (
+              plainly_answered given id service result
+                (ap (λ it. is_plain_answer it result) is_discard)
+                (record {
+                  region = it.region;
+                  spare = it.spare;
+                  now = it.now;
+                  is_in = it.is_in;
+                  awake = it.awake;
+                  goes_on = λ found _. it.goes_on found tt;
+                })))
+      ]
+  by_service (refuses_move error) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags (follows_no_remap given id core (poise given id core it) it.serves error)
+  by_service (grants_thread child number drained forks) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags
+        (follows_spawn given id core (poise given id core it) it.serves child number drained forks)
+  by_service (refuses_thread error) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags (follows_no_spawn given id core (poise given id core it) it.serves error)
+  by_service (sleeps drained is_expected) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags
+        (follows_sleep given id core (poise given id core it) it.serves drained is_expected)
+  by_service (skips_sleep result) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags (follows_no_sleep given id core (poise given id core it) it.serves result)
+  by_service (has_yielded result) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags (follows_yield given id core (poise given id core it) it.serves result)
+  by_service (stops_sleeping result) is_task _ =
+      with_same_tags (follows_waking given id core result is_task)
+  by_service (wakes_some is_woken result drained were_asleep enough) is_task _ =
+      let it = has_entered given id core is_task tt in
+      with_same_tags (
+        follows_wake given id core (poise given id core it) it.serves is_woken result drained
+          were_asleep enough)
+  by_service gathers is_task _ = with_same_tags (follows_gather given id core is_task)
+  by_service (uses_stack piece can_act within) is_task _ =
+      λ new_tags. follows_stack_use given id core is_task piece new_tags can_act within
+  by_service sends is_task _ = with_same_tags (follows_send given id core is_task)
+  by_service (replies row received result event is_event is_row allowed result_fit fit) is_task _ =
+      with_same_tags (
+        follows_reply given id core is_task row received result event is_event is_row allowed
+          result_fit fit)
+  by_service (copies piece can_act within) is_task _ =
+      λ new_tags. follows_copy given id core is_task piece new_tags can_act within
+  by_service (has_copied has_all) is_task _ =
+      with_same_tags (follows_last_copy given id core is_task has_all)
+  by_service _ _ never = absurd never
+
+  pub follows_kernel :
+      {registers : processor.Registers} {service : Service} {phase next : Phase}
+      {after : Process processor} {new_tags : Tags}
+      → now.tasks id ≡ in_kernel registers service phase
+      → (step : KernelStep given.build.host now id registers service phase next after)
+      → IsCoreStep step
+      → Retags tags id
+          (length ghost.world.history.accesses)
+          (length (now.memory.buffers id))
+          (length (after.memory.buffers id))
+          new_tags
+      → Followed given id tags delays ghost false
+          (with_task after id (in_kernel registers service next))
+          new_tags
+  follows_kernel {new_tags} is_task step is_core retags =
+      by_service step is_task is_core new_tags retags
+
+  abbrev pub HaltsAs : Status → Type 0
+  HaltsAs status =
+      (outcome : Outcome) × (trace : List Event) × (used : Usage) × Leads (source_in given.build)
+        (IsRecent tags) id true (running ghost.threads ghost.world) ghost.used
+        (halted outcome trace) used
+      × Shows (halted outcome trace) status now.trace
+      × Excuses given.build.source.config now.ledger trace
+
+  mod _ (awake : IsAwake given id ghost) where
+    abbrev as_step : (thread : Thread) {after : State}
+        → get_elem? ghost.threads id ≡ some thread
+        → StepBy (source_in given.build).program ghost.threads ghost.world id thread after
+        → Step (source_in given.build).program (running ghost.threads ghost.world) after
+    as_step thread found =
+        schedules ghost.threads ghost.world id thread found (is_awake id ghost.world awake)
+
+    shows_trace : {state : State} {status : Status}
+        → Shows state status (calls_in ghost.world.trace)
+        → Shows state status now.trace
+    shows_trace {state} {status} = subst (Shows state status) core.books.same_trace
+
+    halts_itself : (thread : Thread) (outcome : Outcome) {status : Status}
+        → get_elem? ghost.threads id ≡ some thread
+        → ending id thread ≡ some outcome
+        → Shows (halted outcome ghost.world.trace) status (calls_in ghost.world.trace)
+        → HaltsAs status
+    halts_itself thread outcome found is_end shown = (outcome, ghost.world.trace,
+        usage_after given.build.source.config (some (id, thread)) ghost.used, ([ id ],
+          starts_with (as_step thread found (halts thread outcome is_end))
+            (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+          grind_qf only tt),
+        shows_trace shown, core.books.few_failures)
+
+    panics_itself : (thread : Thread)
+        → get_elem? ghost.threads id ≡ some thread
+        → IsPanicking thread
+        → HaltsAs panicked
+    panics_itself (at_builtin (abort user_abort) _ _) found _ =
+        halts_itself _ (aborted user_abort) found refl has_aborted
+    panics_itself _ _ never = absurd never
+
+    aborts_itself : (thread : Thread)
+        → get_elem? ghost.threads id ≡ some thread
+        → IsOverflowing thread
+        → HaltsAs overflowed
+    aborts_itself (at_builtin (abort user_abort) _ _) _ never = absurd never
+    aborts_itself (at_builtin (abort kind) next callers) found _ =
+        halts_itself (at_builtin (abort kind) next callers) (aborted kind) found refl has_aborted
+    aborts_itself _ _ never = absurd never
+
+    runs_out_of_room : (thread : Thread) (kind : AbortKind)
+        → get_elem? ghost.threads id ≡ some thread
+        → runs_out thread ≡ some kind
+        → HaltsAs (status_for kind)
+    runs_out_of_room thread kind found may = (aborted kind, ghost.world.trace,
+        usage_after given.build.source.config (some (id, thread)) ghost.used, ([ id ],
+          starts_with (as_step thread found (exhausts {kind = kind} thread may))
+            (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+          grind_qf only tt),
+        shows_trace has_aborted, core.books.few_failures)
+
+  mod _ {registers : processor.Registers}
+      (it : IsPoised given id (delays id) (slice_of ghost id) registers) where
+    ends_alike : {status : Status} → Offers given id core it (ends_process status) → HaltsAs status
+    ends_alike (for_panic panicking) =
+        panics_itself it.awake it.now.thread it.is_in.thread panicking
+    ends_alike (for_abort (inl aborting)) =
+        aborts_itself it.awake it.now.thread it.is_in.thread aborting
+    ends_alike (for_abort (inr (inl may))) =
+        runs_out_of_room it.awake it.now.thread stack_overflow it.is_in.thread may
+    ends_alike (for_abort (inr (inr may))) =
+        runs_out_of_room it.awake it.now.thread table_overflow it.is_in.thread may
+    ends_alike (for_return code is_main is_at) =
+        let thread : Thread = at_node (ret (int u8 (pos code))) [] in
+        halts_itself it.awake thread (returned (int u8 (pos code)))
+          (it.is_in.thread ∙ ap some is_at) (λ i. ending (is_main i) thread) has_returned
+    ends_alike (for_exit name operands next callers code is_at call stops has_code named_exit starts) =
+        let thread = at_builtin (Builtin.system_call name operands) next callers in
+        let world = record ghost.world {
+          trace = ghost.world.trace ++ [ requested id call.request ];
+        } in
+        (stopped, world.trace, usage_after given.build.source.config (some (id, thread)) ghost.used,
+          requests (source_in given.build) given.is_x86 ghost.threads ghost.world id
+            (is_awake id ghost.world it.awake) (IsRecent tags) ghost.used name operands next callers
+            (λ _. 0) call world (it.is_in.thread ∙ ap some is_at) (starts ghost.world) true stops,
+          shows_trace it.awake (has_exited ghost.world.trace id call.request has_code named_exit),
+          excuses_call core.books.few_failures (requested id call.request) refl)
+
+  pub follows_end : {registers : processor.Registers} {status : Status}
+      → now.tasks id ≡ in_kernel registers (ends_process status) entered
+      → HaltsAs status
+  follows_end is_task =
+      let it = has_entered given id core is_task tt in ends_alike (poise given id core it) it.serves

@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whether some patterns match every value, one column at a time.
+
+use RattleLanguage.Options
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use is_signed, width
+from RattleReference.Elaboration.Builder use Build, Steps, all_items
+from RattleReference.Elaboration.Fields use variant_types, variants_with
+from RattleReference.Elaboration.Places use Place, is_owned, type_at
+from RattleReference.Encoding.Constants use bits_of
+from RattleReference.Names.Items use held_fuel, is_visible
+from RattleReference.Prelude use
+    Bool, List, Option, [], all, any, count_from, distinct, false, filter_map, flat_map, for_each,
+    get, get_or, in_declared_order, is_empty, is_some, last_or, length, lift, map, max, no_fuel,
+    none, not, numbered, only_if, pure, repeat, require, skip, some, suc, true, try_filter, try_map,
+    when, zero, zip, ℕ, if◌then◌else◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌>>=◌, ◌^◌, ◌∷◌,
+    ◌≤◌
+from RattleReference.Types use
+    Ty, array_ty, fuel, head, leaf, of_array, of_number, of_reference, of_scalar, of_slice, part,
+    parts, slice_ty, unit
+from RattleReference.Typing.Tree use
+    Expr, Pattern, Sort, Tree, absent, between, binding, either, elements, from_many, pat, pointee,
+    present, variant, wild
+
+abbrev anything : Pattern
+anything = wild unit
+
+abbrev is_wild : Pattern → Bool
+is_wild = elim [ wild _ ↦ true | _ ↦ false ]
+
+abbrev alternatives : Tree pat → List Pattern
+alternatives (binding _ _ _ inner) = alternatives inner
+alternatives (either _ left right) = alternatives left ++ alternatives right
+alternatives other = [ other ]
+
+-- As far as the fields that can be seen from here show.
+abbrev has_no_value : (fuel : ℕ) → Ty → Build Bool
+has_no_value zero _ = no_fuel
+has_no_value (suc fuel) (array_ty σ (leaf (of_number count))) = do
+  pure (0 < count && (← has_no_value fuel σ))
+has_no_value (suc fuel) τ = do
+  now ← get
+  variants ← variants_with (λ it. is_visible now.env.items now.owner it.visibility) τ
+  pure (not (any is_empty (← try_map variants λ fields. try_filter fields (has_no_value fuel))))
+
+-- A kind of value: its parts' types, and what each pattern that may match it asks of those parts.
+pub record Case : Type 0 where
+  pub parts : List Ty
+  pub asks : List (Option (List Pattern))
+
+abbrev variant_case : (column : List Pattern) → ℕ × List Ty → Case
+variant_case column (wanted, types) =
+    let asks : Pattern → Option (List Pattern) = elim [
+      | variant _ which indices fields ↦
+          only_if (which == wanted)
+            (in_declared_order anything (length types) indices (from_many fields))
+      | _ ↦ none
+    ] in
+    record { parts = types; asks = map asks column }
+
+-- Numbers count from the least. The first that is missed is the least, or comes just after a range.
+abbrev number_cases : (count negatives : ℕ) (column : List Pattern) → Build (List Case)
+number_cases count negatives column = do
+  let rank : Tree (Sort.maybe Sort.expr) → ℕ → Build ℕ = λ end otherwise. elim end [
+    | present it ↦ do pure (((← lift (bits_of (← all_items) it)) + negatives) % count)
+    | _ ↦ pure otherwise
+  ]
+  (spans : List (ℕ × ℕ)) ← try_map column (elim [
+    | between _ low is_inclusive high ↦ do
+      pure ((← rank low 0), (← rank high count) + (if is_inclusive then 1 else 0))
+    | _ ↦ pure (0, 0)
+  ])
+  pure (
+      map
+        (λ n. record {
+          parts = [];
+          asks = map (λ (low, end). only_if (low ≤ n && n < end) []) spans;
+        })
+        (distinct ◌==◌ (0 ∷ map (λ it. it.1 % count) spans)))
+
+abbrev length_case : (element : Ty) (column : List Pattern) (count : ℕ) → Case
+length_case element column count =
+    let asks : Pattern → Option (List Pattern) = elim [
+      | elements _ front rest back ↦
+          let listed = length (from_many front) + length (from_many back) in
+          only_if (elim rest [ absent ↦ listed == count | present _ ↦ listed ≤ count ])
+            (from_many front ++ repeat (count - listed) anything ++ from_many back)
+      | _ ↦ none
+    ] in
+    record { parts = repeat count element; asks = map asks column }
+
+-- Each length that a pattern asks for, after one that stands for all greater lengths.
+abbrev lengths_in : (column : List Pattern) → List ℕ
+lengths_in column =
+    let sizes : List (ℕ × Bool) =
+      filter_map
+        (elim [
+          | elements _ front rest back ↦
+              some (length (from_many front ++ from_many back),
+                elim rest [ absent ↦ true | _ ↦ false ])
+          | _ ↦ none
+        ])
+        column in
+    (2 * largest (map (λ it. it.0) sizes) + 1) ∷ filter_map (λ it. only_if it.1 it.0) sizes
+  where
+    largest : List ℕ → ℕ
+    largest [] = 0
+    largest (first ∷ rest) = max first (largest rest)
+
+-- Only a wildcard covers a `usize`, an `isize` or a float.
+abbrev cases_of : Ty → (column : List Pattern) → Build (List Case)
+cases_of τ column =
+    let only : List Ty → (Pattern → Option (List Pattern)) → Build (List Case) =
+      λ types asks. pure [ record { parts = types; asks = map asks column } ] in
+    let behind : Pattern → Option (List Pattern) = elim [ pointee _ it ↦ some [ it ] | _ ↦ none ] in
+    if all is_wild column then only [] (λ _. none) else elim (head τ) [
+      | of_scalar Mir.bool ↦ number_cases 2 0 column
+      | of_scalar (Mir.int it) ↦
+          number_cases (2 ^ width it) (if is_signed it then 2 ^ (width it - 1) else 0) column
+      | of_scalar _ ↦ only [] λ _. none
+      | of_reference _ ↦ only (parts τ) behind
+      | of_array ↦ pure [ length_case (part τ 0) column (last_or 0 (lengths_in column)) ]
+      | of_slice ↦
+          pure (
+            map (length_case (part τ 0) column) (count_from 0 (get_or (lengths_in column) 0 0 + 1)))
+      | _ ↦
+          if any (λ it. is_some (behind it)) column
+          then only [ slice_ty (part τ 0) ] behind
+          else do pure (map (variant_case column) (numbered (← variant_types τ)))
+    ]
+
+-- A type with no value needs no pattern, unless it is behind a pointer.
+abbrev covers : (fuel : ℕ) (columns : List (Ty × Bool)) (rows : List (List Pattern)) → Steps
+covers zero _ _ = no_fuel
+covers _ [] rows = require (not (is_empty rows)) "a pattern misses some values"
+covers (suc fuel) ((τ, owned) ∷ others) rows = do
+  let split : List (Pattern × List Pattern) =
+      flat_map (λ row. map (λ it. (it, skip 1 row)) (alternatives (get_or row 0 anything))) rows
+  let parts_owned : Bool = elim (head τ) [ of_reference _ ↦ false | _ ↦ owned ]
+  when (not (owned && (← has_no_value (held_fuel (← all_items)) τ))) do
+    for_each (← cases_of τ (map (λ it. it.0) split)) λ kind.
+        let remaining : List (List Pattern) =
+          filter_map
+            (λ ((first, rest), asked).
+              Options.bind (if is_wild first then some (map wild kind.parts) else asked)
+                λ own. some (own ++ rest))
+            (zip split kind.asks) in
+        covers fuel (map (λ σ. (σ, parts_owned)) kind.parts ++ others) remaining
+
+abbrev pub require_exhaustive : Place → List Pattern → Steps
+require_exhaustive place patterns = do
+  when (not (← get).env.is_known_valid) do
+    when (not (is_empty (← variant_types (type_at place))))
+        (covers fuel [ (type_at place, is_owned place) ] (map (λ it. [ it ]) patterns))

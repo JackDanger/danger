@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The target keeps each line and end of the source, in order, and adds lines that compute words
+-- whose lanes hold several of the source's numbers. Both sides agree on the source's registers.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, call, plain
+from Rattle.mid.specs.Meaning use Regs, effect, operand, set
+from Rattle.mid.specs.Shape use Successor, line_reads, line_writes
+from Rattle.mid.types use Addr, Inst, Operand
+from Rattle.packs_theory.specs.Packed use Certain, Reads as WritesNothing
+from Rattle.simplify_theory.specs.Carried use Low, Reads
+from Rattle.simplify_theory.specs.Fused use Quiet
+from Rattle.simplify_theory.specs.Uses use All, OfReg, end_inputs, input, output
+from Rattle.wide_run.specs.Run use AreBytes, Mem
+from RattleLemmas.Memory use update
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits
+from RattleLemmas.Words use truncate
+from native.List use get_elem?, get_or
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- each of the word's first `len` lanes is a part, cut to the width, and an exact fact's parts fit
+-- their lanes
+pub record Fact : Type 0 where
+  pub w : Width
+  pub word : ℕ
+  pub parts : List Operand
+  pub exact : Bool
+  pub len : ℕ
+
+abbrev pub part : Fact → ℕ → Operand
+part f k = get_or f.parts k (input 0)
+
+-- what may be known of the target's registers
+pub data Claim : Type 0 where
+  packed : Fact → Claim
+  -- the line would give its register the word that it holds
+  ran : Inst → Claim
+
+abbrev pub State : Type 1
+State = ℕ → Regs → Mem → Type 0
+
+abbrev pub Holds : Claim → State
+Holds (packed f) area ρ m =
+    (k : ℕ)
+    → k < f.len
+    → (lane f.w (ρ f.word) k ≡ truncate (width f.w) (operand ρ (part f k)))
+      × (Passes f.exact → operand ρ (part f k) < 2 ^ bits (width f.w))
+Holds (ran i) area ρ m = (d : ℕ) × (effect area ρ m i ≡ some (set d (ρ d)))
+
+-- what the target has done in a block
+pub data Event : Type 0 where
+  did : Line → Event
+  made : Fact → Event
+  -- a line that changed nothing
+  again : Event
+
+abbrev pub written : Event → List ℕ
+written (did x) = line_writes x
+written (made f) = [ f.word ]
+written again = []
+
+abbrev pub Other : ℕ → ℕ → Type 0
+Other r q = ¬ (q ≡ r)
+
+-- the claim does not name the register
+abbrev pub Spares : Claim → ℕ → Type 0
+Spares (packed f) r = Other r f.word × ((k : ℕ) → k < f.len → OfReg (Other r) (part f k))
+Spares (ran i) r = All (Other r) (line_reads (plain i)) × All (Other r) (line_writes (plain i))
+
+-- the claim does not rest on memory
+abbrev pub Steady : Claim → Type 0
+Steady (packed f) = Unit {0}
+Steady (ran i) = Quiet (plain i)
+
+abbrev pub Still : Event → Type 0
+Still (did (plain i)) = WritesNothing i
+Still (did (call g args results)) = ⊥
+Still (made f) = Unit {0}
+Still again = Unit {0}
+
+abbrev pub Leaves : Event → Claim → Type 0
+Leaves e c = All (Spares c) (written e) × (Steady c ⊎ Still e)
+
+pub data Makes : Event → Claim → Type 0 where
+  line : (i : Inst) (d : ℕ)
+      → output i ≡ some d
+      → Certain i
+      → All (Other d) (line_reads (plain i))
+      → Makes (did (plain i)) (ran i)
+  word : (f : Fact) → Makes (made f) (packed f)
+
+-- `at b k` says whether block b starts with fact k
+mod _ (n : ℕ) (facts : ℕ → Fact) (at : ℕ → ℕ → Bool) (b : ℕ) where
+  -- after these events, the newest first
+  pub data Stands (c : Claim) : List Event → Type 0 where
+    begun : (k : ℕ) → Passes (at b k) → c ≡ packed (facts k) → Stands c []
+    new : {e : Event} {h : List Event} → Makes e c → Stands c (e ∷ h)
+    kept : {e : Event} {h : List Event} → Leaves e c → Stands c h → Stands c (e ∷ h)
+
+  -- P follows from the claims that stand
+  abbrev pub Known : List Event → State → Type 0
+  Known h P =
+      (area : ℕ) (ρ : Regs) (m : Mem)
+      → AreBytes m.at
+      → ((c : Claim) → Stands c h → Holds c area ρ m)
+      → P area ρ m
+
+  pub data Merges (e : End) : List Event → List Line → List Line → Type 0 where
+    done : {h : List Event}
+        → ((l k : ℕ) → Successor e l → Passes (at l k) → Stands (packed (facts k)) h)
+        → Merges e h [] []
+    same : {h : List Event} {xs ys : List Line} (x : Line)
+        → Merges e (did x ∷ h) xs ys
+        → Merges e h (x ∷ xs) (x ∷ ys)
+    -- a store takes its bytes from another register
+    stored : {h : List Event} {xs ys : List Line} (w : Width) (a : Addr) (v t : Operand)
+        → Known h (λ area ρ m. truncate (width w) (operand ρ t) ≡ truncate (width w) (operand ρ v))
+        → Merges e (did (plain (Inst.Store w a t)) ∷ h) xs ys
+        → Merges e h (plain (Inst.Store w a v) ∷ xs) (plain (Inst.Store w a t) ∷ ys)
+    -- a new line on a register of the target's own
+    scratch : {h : List Event} {xs ys : List Line} (i : Inst) (d : ℕ)
+        → n ≤ d
+        → Known h (λ area ρ m. (v : ℕ) × (effect area ρ m i ≡ some (set d v)))
+        → Merges e (did (plain i) ∷ h) xs ys
+        → Merges e h xs (plain i ∷ ys)
+    makes : {h : List Event} {xs ys : List Line} (i : Inst) (f : Fact)
+        → n ≤ f.word
+        → Known h (λ area ρ m.
+          (v : ℕ) × (effect area ρ m i ≡ some (set f.word v))
+          × Holds (packed f) area (update ρ f.word v) m)
+        → Merges e (made f ∷ h) xs ys
+        → Merges e h xs (plain i ∷ ys)
+    -- a new line gives a register the word that it holds
+    takes : {h : List Event} {xs ys : List Line} (i : Inst)
+        → Known h (Holds (ran i))
+        → Merges e (again ∷ h) xs ys
+        → Merges e h xs (plain i ∷ ys)
+
+pub record Merged (G G' : Graph) : Type 0 where
+  pub n : ℕ
+  pub facts : ℕ → Fact
+  pub at : ℕ → ℕ → Bool
+  pub area : G'.area ≡ G.area
+  pub params : G'.params ≡ G.params
+  pub first : (k : ℕ) → at 0 k ≡ false
+  pub low : (b : ℕ) (c : Code)
+      → get_elem? G.blocks b ≡ some c
+      → All (Low n) c.0 × Reads n (end_inputs c.1)
+  pub blocks : (b : ℕ) (c : Code)
+      → get_elem? G.blocks b ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks b ≡ some c')
+        × (c'.1 ≡ c.1)
+        × Merges n facts at b c.1 [] c.0 c'.0

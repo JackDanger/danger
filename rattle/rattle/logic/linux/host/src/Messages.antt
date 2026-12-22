@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `sendmsg` and `recvmsg` have the signature `takes_header`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Buffer, Exchange, Footprint, SystemCall
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, byte_number, from_offset, read_digits, read_provenance
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Target use is_report, x86_64
+from RattleLanguage.Value use Pointer, Provenance, ptr
+from RattleLinux.Messages use Header, besides_list, header_at, header_in, message
+from RattleLinux.Translation use no_load
+from RattleLinux.Vectored use list_at, list_footprint, may_list
+from RattleLinuxHost.Lists use all_listed, is_answer, is_read, same_footprint
+from RattleSep.Signature use HasCall, takes_list
+from RattleSpecs.SystemCalls use
+    AreApart, HasAddress, HasCallAs, IsAnswer, IsHeader, IsList, Message, footprint_with,
+    message_footprint, takes_header
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev limit_for : (digits : ℕ) → ℕ
+limit_for zero = 1
+limit_for (suc n) = 256 * limit_for n
+
+abbrev pub more : (digits extra : ℕ) → ℕ
+more zero extra = extra
+more (suc n) extra = suc (more n extra)
+
+abbrev pub joined : (first others : Option ℕ) → Option ℕ
+joined first others = bind first λ low. bind others λ high. some (low + 256 * high)
+
+-- A small number is all in its first digits.
+fewer_digits : (digits extra : ℕ) (bytes : Bytes) (n : ℕ)
+    → n < limit_for digits
+    → read_digits (more digits extra) bytes ≡ some n
+    → read_digits digits bytes ≡ some n
+fewer_digits zero _ _ n small _ = let same : 0 ≡ n = omega only small in λ i. some (same i)
+fewer_digits (suc digits) extra bytes n small e =
+    let later = λ (i : ℕ). bytes (suc i) in
+    by_parts (byte_number (bytes 0)) (read_digits (more digits extra) later)
+      (read_digits digits later) (fewer_digits digits extra later) e
+  where
+    by_parts : (first others fewer : Option ℕ)
+        → ((high : ℕ) → high < limit_for digits → others ≡ some high → fewer ≡ some high)
+        → joined first others ≡ some n
+        → joined first fewer ≡ some n
+    by_parts none _ _ _ never = never
+    by_parts (some _) none _ _ never = absurd (none-ne-some _ never)
+    by_parts (some low) (some high) _ shorter found =
+        let total = some-injective (low + 256 * high) n found in
+        ap (joined (some low)) (shorter high (omega only (total, small)) refl) ∙ found
+
+abbrev as_pointer : (address : Option ℕ) → Provenance → Option Pointer
+as_pointer found origin =
+    bind found λ address. some (record { address = address; provenance = origin })
+
+pub same_pointer : (found : Option ℕ) (origin : Provenance) (p : Pointer)
+    → bind found (λ address.
+      only_if (leb 0 address) (ptr (record { address = address; provenance = origin })))
+      ≡ some (ptr p)
+    → as_pointer found origin ≡ some p
+same_pointer found origin p e =
+    let parts = is_read found origin p e in λ i. as_pointer (parts.0 i) (parts.1 i)
+
+abbrev header_of : Message → Option Buffer → Header
+header_of it address = record { address = address; list = it.list; count = length it.buffers }
+
+abbrev from_fields :
+    (start : Option Pointer) (size : Option ℕ) (list : Option Pointer)
+    (count control control_size : Option ℕ)
+    → Option Header
+from_fields a b c d e f = bind a λ start. bind b λ size. bind c λ list. bind d λ count.
+    bind e λ control. bind f λ control_size.
+      only_if (eqb (control + control_size) 0 && (eqb start.address 0 || ltb 0 size)) (record {
+        address = cond (eqb start.address 0) none (some (record { start = start; size = size }));
+        list = list;
+        count = count;
+      })
+
+mod _ (it : Message) (bytes : Bytes) where
+  abbrev with_address : (start : Option Pointer) (size : Option ℕ) → Option Header
+  with_address start size =
+      from_fields start size (some it.list) (some (length it.buffers)) (some 0) (some 0)
+
+  abbrev first_pointer : Option Pointer
+  first_pointer = as_pointer (read_digits 8 bytes) (read_provenance 8 bytes)
+
+  same_address : (address : Option Buffer)
+      → HasAddress x86_64 bytes address
+      → with_address first_pointer (read_digits 4 (from_offset 8 bytes))
+        ≡ some (header_of it address)
+  same_address none (start, size) = λ i.
+      with_address (as_pointer (start i) (read_provenance 8 bytes))
+        (fewer_digits 4 4 (from_offset 8 bytes) 0 omega size i)
+  same_address (some address) (start, size, not_null, not_empty, small) =
+      let is_there : eqb address.start.address 0 ≡ false = grind_qf only not_null in
+      let has_bytes : ltb 0 address.size ≡ true = grind_qf only not_empty in
+      let is_read : with_address first_pointer (read_digits 4 (from_offset 8 bytes))
+          ≡ with_address (some address.start) (some address.size) =
+        λ i.
+          with_address
+            (same_pointer (read_digits 8 bytes) (read_provenance 8 bytes) address.start start i)
+            (fewer_digits 4 4 (from_offset 8 bytes) address.size small size i) in
+      is_read ∙ λ i.
+      only_if (is_there i || has_bytes i) (header_of it (cond (is_there i) none (some address)))
+
+  same_header : IsHeader x86_64 it bytes → header_in bytes ≡ some (header_of it it.address)
+  same_header has =
+      let size = read_digits 4 (from_offset 8 bytes) in
+      let list =
+        same_pointer (read_digits 8 (from_offset 16 bytes))
+          (read_provenance 8 (from_offset 16 bytes)) it.list has.list in
+      let rest : header_in bytes ≡ with_address first_pointer size = λ i.
+        from_fields first_pointer size (list i) (has.count i) (has.control i)
+          (has.control_size i) in
+      rest ∙ same_address it.address has.address
+
+mod _ (may_pass : (flags : ℕ) → Bool) (descriptor : ℕ) (start : Pointer) (flags : ℕ) where
+  abbrev with_more : (fills : Bool) → Option Buffer → Footprint → Footprint
+  with_more fills address own =
+      let others = besides_list start fills flags address in
+      record own { sent = own.sent ++ others.sent; filled = own.filled ++ others.filled }
+
+  abbrev if_passed : (fills : Bool) → Option Buffer → Footprint → Option Footprint
+  if_passed fills address own =
+      only_if (may_pass flags && all (may_list true (header_at start)) own.filled)
+        (with_more fills address own)
+
+  abbrev from_header : (fills : Bool) (list : Bytes) → Header → Option Footprint
+  from_header fills list it =
+      bind
+        (list_footprint fills descriptor it.list it.count
+          (besides_list start fills flags it.address).arguments list)
+        (if_passed fills it.address)
+
+  mod _ (it : Message) (list : Bytes) (is_list : IsList x86_64 it.buffers list) where
+    abbrev of_list : (fills : Bool) → Option Buffer → Footprint
+    of_list fills address =
+        footprint_with fills descriptor (besides_list start fills flags address).arguments
+          it.buffers
+
+    same_rest : (fills : Bool) (address : Option Buffer)
+        → with_more fills address (of_list fills address)
+          ≡ message_footprint x86_64 fills descriptor start flags (record it { address = address })
+    same_rest false none = refl
+    same_rest false (some _) = refl
+    same_rest true none = refl
+    same_rest true (some _) = refl
+
+    clear_of_header : (fills : Bool)
+        → (fills ≡ true → AreApart (header_at start) it.buffers)
+        → all (may_list true (header_at start)) (cond fills it.buffers []) ≡ true
+    clear_of_header false _ = refl
+    clear_of_header true apart = all_listed true (header_at start) it.buffers list is_list apart
+
+    same_message : (fills : Bool)
+        → length it.buffers ≤ 1024
+        → may_pass flags ≡ true
+        → (fills ≡ true
+            → AreApart (list_at it.list (length it.buffers)) it.buffers
+              × AreApart (header_at start) it.buffers)
+        → from_header fills list (header_of it it.address)
+          ≡ some (message_footprint x86_64 fills descriptor start flags it)
+    same_message fills is_short passes apart =
+        ap (λ (found : Option Footprint). bind found (if_passed fills it.address))
+          (same_footprint fills descriptor it.list
+            (besides_list start fills flags it.address).arguments it.buffers list is_list is_short
+            λ e. (apart e).0)
+        ∙ λ i.
+            only_if (passes i && clear_of_header fills (λ e. (apart e).1) i)
+              (same_rest fills it.address i)
+
+like_a_list : (fills : Bool) (test : (ℕ → ℕ) → Bool) (call : Exchange) (result : ℤ)
+    → IsAnswer (takes_list fills) call result
+    → IsAnswer (takes_header fills test) call result
+like_a_list _ _ _ (pos _) it = it
+like_a_list _ _ _ (negsuc _) it = it
+
+pub has_header :
+    {table : String → Option SystemCall} {name : String} (fills : Bool)
+    (may_pass : (flags : ℕ) → Bool)
+    → table name ≡ some (message fills may_pass)
+    → HasCallAs
+        (is_report name)
+        x86_64 table name
+        (takes_header fills λ argument. may_pass (argument 2))
+has_header fills may_pass listed = record {
+  row = message fills may_pass;
+  listed = listed;
+  loads = λ descriptor start flags it. (refl,
+      λ header is_header.
+        let same = same_header it header is_header in
+        (ap
+            (λ (found : Option Header). elim found as (λ _. Buffer) [
+              | some own ↦ list_at own.list own.count
+              | none ↦ no_load
+            ])
+            same,
+          λ list is_list is_short passes apart.
+            ap
+              (λ (found : Option Header).
+                bind found (from_header may_pass descriptor start flags fills list))
+              same
+            ∙ same_message may_pass descriptor start flags it list is_list fills is_short passes
+                apart));
+  has_footprint = λ _ _ _ passed. absurd (cc only passed);
+  accepts = λ _ _. refl;
+  kind = refl;
+  stops = refl;
+  answers = λ _ call h.
+      like_a_list fills (λ argument. may_pass (argument 2)) call call.result
+        (is_answer fills call call.result h);
+}

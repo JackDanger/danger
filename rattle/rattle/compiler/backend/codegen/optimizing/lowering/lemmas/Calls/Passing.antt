@@ -1,0 +1,256 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pass passes a value as the convention does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌≤◌
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Soundness use AreSound
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.machine.specs.Sizes use width
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_rules.specs.Lemmas.Calls.Many use places_count
+from Rattle.o3_rules.specs.Lemmas.Calls.Passings use type_passing
+from Rattle.o3_tracking.specs.Arguments use direct_for, places_for, result_places
+from Rattle.to_mid.specs.Internal.Calls use in_so_many
+from Rattle.to_mid.specs.Internal.Calls.Parameters use IsPassedAs, IsReturnedAs
+from Rattle.to_mid.specs.Internal.Slots use scalar_of, shape_size, width_for, words_in
+from Rattle.to_mid.specs.Internal.Words.Kinds use
+    covers_local, covers_slot, covers_word, is_pair_shape, is_scalar_kind, is_unit_type
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, direct_passing, direct_returning, none_taken, passing_by_size,
+    returning_by_size, type_size
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Lemmas.Layouts use written-ty_of
+from RattleDenotation.Context use Context, concrete
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use Concrete, Declarations, Environment, concrete_type, scalar
+from RattleLemmas.Widths use bytes
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use cond, false, true
+from std.Logic use inl, inr
+from std.Option use Option as prelude-Option, none, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev HasRoom : Passing → (size : ℕ) → Type 0
+HasRoom passing size = ¬ (passing ≡ by_address) → size ≤ 8 * length (places_for passing none_taken)
+
+room_by_size : (size : ℕ) → HasRoom (passing_by_size size) size
+room_by_size size =
+    by_test (eqb size 0) (λ empty. rw empty λ _. grind_qf only empty)
+      λ some_bytes.
+        by_test (leb size 8) (λ one. rw (some_bytes, one) λ _. grind_qf only one)
+          λ more.
+            by_test (leb size 16) (λ two. rw (some_bytes, more, two) λ _. grind_qf only two)
+              λ many. rw (some_bytes, more, many) λ differs. absurd (differs refl)
+
+abbrev HasResultRoom : Passing → (size : ℕ) → Type 0
+HasResultRoom passing size = ¬ (passing ≡ by_address) → size ≤ 8 * length (result_places passing)
+
+result_room_by_size : (size : ℕ) → HasResultRoom (returning_by_size size) size
+result_room_by_size size =
+    by_test (leb size 16)
+      (λ few.
+        by_test (eqb size 0) (λ empty. rw (few, empty) λ _. grind_qf only empty)
+          λ some_bytes.
+            by_test (leb size 8) (λ one. rw (few, some_bytes, one) λ _. grind_qf only one)
+              λ more. rw (few, some_bytes, more) λ _. grind_qf only few)
+      λ more.
+        by_test (leb size 56)
+          (λ many.
+            let small : size ≤ 56 = grind_qf only many in
+            rw (more, many) λ _. omega only (small, places_count ((size + 7) / 8)))
+          λ large. rw (more, large) λ differs. absurd (differs refl)
+
+pub few_by_size : (size : ℕ)
+    → ¬ (passing_by_size size ≡ by_address)
+    → returning_by_size size ≡ passing_by_size size
+few_by_size size differs =
+    by_test (leb size 16) (λ few. rw few refl)
+      λ more.
+        let tests : (eqb size 0 ≡ false) × (leb size 8 ≡ false) = grind_qf only more in
+        absurd (differs (rw (tests.0, tests.1, more) refl))
+
+-- What goes in registers as an argument comes back the same way.
+pub returns_as_passed : (declarations : Declarations) (own : Concrete)
+    → ¬ (direct_passing declarations own ≡ by_address)
+    → direct_returning declarations own ≡ direct_passing declarations own
+returns_as_passed _ (scalar (Mir.Ty.float _)) _ = refl
+returns_as_passed _ (scalar (Mir.Ty.maybe_nan _)) _ = refl
+returns_as_passed declarations own differs = few_by_size (type_size declarations own) differs
+
+pub few_words : (total : ℕ) → ¬ (in_so_many total ≡ by_address)
+few_words zero never = cc only never
+few_words (suc zero) never = cc only never
+few_words (suc (suc _)) never = cc only never
+
+pub words_return : (declarations : Declarations) (own : Concrete) (total : ℕ)
+    → in_so_many total ≡ direct_passing declarations own
+    → in_so_many total ≡ direct_returning declarations own
+words_return declarations own total same =
+    same ∙ sym (returns_as_passed declarations own λ lent. few_words total (same ∙ lent))
+
+by_words : (size : ℕ) → size ≤ 16 → in_so_many ((size + 7) / 8) ≡ passing_by_size size
+by_words size small =
+    by_test (eqb size 0)
+      (λ empty. let words : (size + 7) / 8 ≡ 0 = grind_qf only empty in rw (words, empty) refl)
+      λ some_bytes.
+        by_test (leb size 8)
+          (λ one.
+            let words : (size + 7) / 8 ≡ 1 = grind_qf only (some_bytes, one) in
+            rw (words, some_bytes, one) refl)
+          λ more.
+            let words : (size + 7) / 8 ≡ 2 = grind_qf only (more, small) in
+            let two : leb size 16 ≡ true = grind_qf only small in
+            rw (words, some_bytes, more, two) refl
+
+mod _ (declarations : Declarations) where
+  abbrev for_target : Target → Declarations
+  for_target target = record declarations { target = target }
+
+  room_on_x86 : (own : Concrete)
+      → HasRoom (direct_passing (for_target x86_64) own) (type_size (for_target x86_64) own)
+  room_on_x86 (scalar (Mir.Ty.float binary32)) = λ _. omega only
+  room_on_x86 (scalar (Mir.Ty.float binary64)) = λ _. omega only
+  room_on_x86 (scalar (Mir.Ty.maybe_nan binary32)) = λ _. omega only
+  room_on_x86 (scalar (Mir.Ty.maybe_nan binary64)) = λ _. omega only
+  room_on_x86 own = room_by_size (type_size (for_target x86_64) own)
+
+  result_room_on_x86 : (own : Concrete)
+      → HasResultRoom (direct_returning (for_target x86_64) own) (type_size (for_target x86_64) own)
+  result_room_on_x86 (scalar (Mir.Ty.float binary32)) = λ _. omega only
+  result_room_on_x86 (scalar (Mir.Ty.float binary64)) = λ _. omega only
+  result_room_on_x86 (scalar (Mir.Ty.maybe_nan binary32)) = λ _. omega only
+  result_room_on_x86 (scalar (Mir.Ty.maybe_nan binary64)) = λ _. omega only
+  result_room_on_x86 own = result_room_by_size (type_size (for_target x86_64) own)
+
+  abbrev IsPlain : Declarations → Mir.Ty → Concrete → Type 0
+  IsPlain all ty own =
+      (in_so_many (cond (is_unit_type ty) 0 1) ≡ direct_passing all own)
+      × (covers_word ty ≡ true → type_size all own ≡ bytes (width (width_for (scalar_of ty))))
+
+  plain_on_x86 : (environment : Environment) (ty : Mir.Ty) (own : Concrete)
+      → covers_local ty ≡ true
+      → concrete_type x86_64 environment ty ≡ some own
+      → IsPlain (for_target x86_64) ty own
+  plain_on_x86 _ Mir.unit own _ found =
+      rw (← some-injective _ own found) (refl, λ never. absurd (cc only never))
+  plain_on_x86 _ (Mir.int Mir.u128) _ never _ = absurd (cc only never)
+  plain_on_x86 _ (Mir.int Mir.i128) _ never _ = absurd (cc only never)
+  plain_on_x86 _ (Mir.int _) own _ found = rw (← some-injective _ own found) (refl, λ _. refl)
+  plain_on_x86 _ Mir.bool own _ found = rw (← some-injective _ own found) (refl, λ _. refl)
+  plain_on_x86 _ Mir.usize own _ found = rw (← some-injective _ own found) (refl, λ _. refl)
+  plain_on_x86 _ Mir.isize own _ found = rw (← some-injective _ own found) (refl, λ _. refl)
+  plain_on_x86 _ Mir.raw_pointer own _ found = rw (← some-injective _ own found) (refl, λ _. refl)
+  plain_on_x86 _ Mir.non_null own _ found = rw (← some-injective _ own found) (refl, λ _. refl)
+  plain_on_x86 _ _ _ never _ = absurd (cc only never)
+
+by_size : (kind : Kind) (size : ℕ)
+    → is_scalar_kind kind ≡ false
+    → direct_for kind size ≡ passing_by_size size
+by_size (Kind.Scalar _) _ never = absurd (cc only never)
+by_size _ _ _ = refl
+
+mod _ (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64) where
+  pub has_room : (own : Concrete)
+      → ¬ (direct_passing context.declarations own ≡ by_address)
+      → type_size context.declarations own
+        ≤ 8 * length (places_for (direct_passing context.declarations own) none_taken)
+  has_room own =
+      subst⁻¹
+        (λ target.
+          let all = for_target context.declarations target in
+          HasRoom (direct_passing all own) (type_size all own))
+        is_for_x86 (room_on_x86 context.declarations own)
+
+  pub has_result_room : (own : Concrete)
+      → ¬ (direct_returning context.declarations own ≡ by_address)
+      → type_size context.declarations own
+        ≤ 8 * length (result_places (direct_returning context.declarations own))
+  has_result_room own =
+      subst⁻¹
+        (λ target.
+          let all = for_target context.declarations target in
+          HasResultRoom (direct_returning all own) (type_size all own))
+        is_for_x86 (result_room_on_x86 context.declarations own)
+
+  is_plain : (ty : Mir.Ty) (own : Concrete)
+      → covers_local ty ≡ true
+      → concrete context ty ≡ some own
+      → IsPlain context.declarations context.declarations ty own
+  is_plain ty own covered found =
+      subst⁻¹
+        (λ target. IsPlain context.declarations (for_target context.declarations target) ty own)
+        is_for_x86
+        (plain_on_x86 context.declarations context.environment ty own covered
+          (ap (λ target. concrete_type target context.environment ty) (sym is_for_x86) ∙ found))
+
+  pub has_width : (ty : Mir.Ty) (own : Concrete)
+      → covers_word ty ≡ true
+      → concrete context ty ≡ some own
+      → type_size context.declarations own ≡ bytes (width (width_for (scalar_of ty)))
+  has_width ty own covered found = (is_plain ty own (rw covered refl) found).1 covered
+
+  mod _ (layouts : Layouts)
+      (sound : AreSound
+        (answers_of layouts)
+        context.declarations context.environment
+        (StandsFor layouts context.declarations)) where
+    pair_is_direct : (written : Ty) (shape : prelude-Option ShapeId) (own : Concrete)
+        → (answers_of layouts).shape written ≡ shape
+        → is_pair_shape layouts shape ≡ true
+        → concrete context (ty_of written) ≡ some own
+        → in_so_many ((shape_size layouts shape + 7) / 8) ≡ direct_passing context.declarations own
+    pair_is_direct _ None _ _ never _ = absurd (cc only never)
+    pair_is_direct written (Some shape) own has_shape is_pair found =
+        let size = ((answers_of layouts).layout shape).size in
+        let kind = (answers_of layouts).kind shape in
+        let parts : (is_scalar_kind kind ≡ false) × (size ≤ 16) = grind_qf only is_pair in
+        by_words size parts.1
+        ∙ sym (by_size kind size parts.0)
+        ∙ sym (type_passing _ context _ sound is_for_x86 written shape has_shape own found).direct
+
+    pub slot_is_direct : (ty : Mir.Ty) (own : Concrete)
+        → covers_slot layouts ty ≡ true
+        → concrete context ty ≡ some own
+        → in_so_many (words_in layouts ty) ≡ direct_passing context.declarations own
+    slot_is_direct (Mir.generic index) own covered found =
+        pair_is_direct (Ty.Term index) _ own refl covered found
+    slot_is_direct ty own covered found = (is_plain ty own (grind_qf only covered) found).0
+
+    pub is_direct : (ty : Ty) (passing : Passing) (own : Concrete)
+        → IsPassedAs layouts ty passing
+        → concrete context (ty_of ty) ≡ some own
+        → passing ≡ direct_passing context.declarations own
+    is_direct ty _ own (inr (shape, has_shape, same)) found =
+        same ∙ sym (type_passing _ context _ sound is_for_x86 ty shape has_shape own found).direct
+    is_direct (Ty.Term index) _ own (inl (covered, same)) found =
+        same ∙ pair_is_direct (Ty.Term index) _ own refl covered found
+    is_direct ty _ own (inl (covered, same)) found =
+        same ∙ (is_plain (ty_of ty) own (grind_qf only covered) found).0
+
+    pub is_returned : (ty : Ty) (passing : Passing) (own : Concrete)
+        → IsReturnedAs layouts ty passing
+        → concrete context (ty_of ty) ≡ some own
+        → passing ≡ direct_returning context.declarations own
+    is_returned ty _ own (inr (shape, has_shape, same)) found =
+        same ∙ sym (type_passing _ context _ sound is_for_x86 ty shape has_shape own found).result
+    is_returned ty _ own (inl (covered, same)) found =
+        same ∙ words_return context.declarations own _ (slot_is_direct (ty_of ty) own covered found)
+
+pub has_its_shape : (layouts : Layouts) (ty : Ty) (shape : ShapeId)
+    → (answers_of layouts).shape ty ≡ Some shape
+    → ¬ ((shapes_of layouts).shape (ty_of ty) ≡ none)
+has_its_shape layouts ty _ found missing =
+    let same : (shapes_of layouts).shape (ty_of ty) ≡ to_maybe ((answers_of layouts).shape ty) =
+      ap (λ it. bind it λ own. to_maybe ((answers_of layouts).shape own)) (written-ty_of ty) in
+    cc only (rw found at (sym same ∙ missing))

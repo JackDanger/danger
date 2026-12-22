@@ -1,0 +1,223 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A piece's words have the bytes of its job.
+
+from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.link.types use Text
+from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLemmas.Lists use flat_map
+from RattleMini.Code use
+    Code, both, bytes_before, bytes_in as number, bytes_of, failure, is_valid, need, of_size,
+    size_of
+from RattleMini.Item use Item
+from RattleMini.Linker use Job, bytes_for, items, jobs, pack, piece, piece_for, quick_piece_for
+from RattleMini.Linker.Directory use Batch, Entry, Hints, entries_of
+from RattleMini.Linker.Quick use
+    Stream, code_before, flush, flush_if_long, lay_code, padded_words, without_bytes, words_of
+from RattleMini.Linker.Slots use definition_at, is_fine, is_from_runtime, lay, named, slot_for
+from RattleMini.Symbols use symbol_at
+from RattleMiniProof.Link.Claim use bytes_in
+from RattleMiniProof.Link.Pieces use unpacks
+from RattleMiniProof.Machine.Encoder use no_bytes, two_parts
+from RattleMiniProof.Machine.Placed use bytes_before-append, has_size
+from native.Bool use eqb
+from native.List use get_elem?, replicate
+from native.Nat use div-add-mod
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev spelled : Stream → List ℕ
+spelled it = little_endian it.size it.number ++ flat_map bytes_in it.words
+
+cut : (size more n : ℕ)
+    → little_endian (size + more) n ≡ little_endian size n ++ little_endian more (n / 256 ^ size)
+cut size more n =
+    let same : n ≡ n % 256 ^ size + 256 ^ size * (n / 256 ^ size) =
+      omega only (div-add-mod n (256 ^ size)) in
+    ap (little_endian (size + more)) same ∙ two_parts size more n (n / 256 ^ size)
+
+low_part : (size n : ℕ) → little_endian size (n % 256 ^ size) ≡ little_endian size n
+low_part size n =
+    let count : size ≡ size + 0 = omega in
+    let value : n % 256 ^ size ≡ n % 256 ^ size + 256 ^ size * 0 = omega in
+    (λ i. little_endian (count i) (value i))
+    ∙ two_parts size 0 n 0
+    ∙ ap (little_endian size n ++◌) (no_bytes 0)
+    ∙ append-nil (little_endian size n)
+
+spells_words : (count n : ℕ) (rest : List ℕ)
+    → flat_map bytes_in (words_of count n rest)
+      ≡ little_endian (8 * count) n ++ flat_map bytes_in rest
+unfolding words_of
+spells_words zero n rest = sym (ap (◌++ flat_map bytes_in rest) (no_bytes n))
+spells_words (suc count) n rest =
+    let size : 8 + 8 * count ≡ 8 * suc count = omega in
+    let high = n / 256 ^ 8 in
+    (λ i. low_part 8 n i ++ spells_words count high rest i)
+    ∙ sym (append_assoc (little_endian 8 n) (little_endian (8 * count) high) _)
+    ∙ ap (◌++ flat_map bytes_in rest)
+        (sym (cut 8 (8 * count) n) ∙ ap (λ it. little_endian it n) size)
+
+flushes : (it : Stream) → spelled (flush it) ≡ spelled it
+unfolding flush
+flushes it =
+    let left = it.size % 8 in
+    let high = it.number / 256 ^ left in
+    let size : left + 8 * (it.size / 8) ≡ it.size = omega in
+    (λ i. low_part left it.number i ++ spells_words (it.size / 8) high it.words i)
+    ∙ sym (append_assoc (little_endian left it.number) (little_endian (8 * (it.size / 8)) high) _)
+    ∙ ap (◌++ flat_map bytes_in it.words)
+        (sym (cut left (8 * (it.size / 8)) it.number) ∙ ap (λ n. little_endian n it.number) size)
+
+may_flush : (it : Stream) → spelled (flush_if_long it) ≡ spelled it
+unfolding flush_if_long
+may_flush it = by_order (compare it.size 64)
+  where
+    by_order : (order : Ordering)
+        → spelled (elim order as (λ _. Stream) [ Ordering.lt ↦ it | _ ↦ flush it ]) ≡ spelled it
+    by_order Ordering.lt = refl
+    by_order _ = flushes it
+
+spells_code : (code : Code) (rest : Stream)
+    → spelled (code_before code rest) ≡ bytes_before code (spelled rest)
+unfolding code_before bytes_before
+spells_code (of_size size (number n)) rest =
+    may_flush _
+    ∙ ap (◌++ flat_map bytes_in rest.words) (two_parts size rest.size n rest.number)
+    ∙ append_assoc (little_endian size n) (little_endian rest.size rest.number) _
+spells_code (of_size _ (both first second)) rest =
+    spells_code first (code_before second rest) ∙ ap (bytes_before first) (spells_code second rest)
+spells_code (of_size _ (need _)) _ = refl
+spells_code (of_size _ failure) _ = refl
+
+zeros : (count : ℕ) → little_endian count 0 ≡ replicate count 0
+unfolding little_endian replicate
+zeros zero = refl
+zeros (suc count) = ap (λ it. 0 ∷ it) (zeros count)
+
+pads : (code : Code) (padding : ℕ) (later words : List ℕ)
+    → padded_words code padding later ≡ some words
+    → flat_map bytes_in words ≡ bytes_of code ++ (replicate padding 0 ++ flat_map bytes_in later)
+unfolding padded_words
+pads code padding later words =
+    let start : Stream = record { size = padding; number = 0; words = later } in
+    let all = flush (code_before code start) in
+    by_size all.size all.number all.words (
+      flushes (code_before code start)
+      ∙ spells_code code start
+      ∙ bytes_before-append code _
+      ∙ ap (λ it. bytes_of code ++ (it ++ flat_map bytes_in later)) (zeros padding))
+  where
+    by_size : {bytes : List ℕ} (size n : ℕ) (own : List ℕ)
+        → little_endian size n ++ flat_map bytes_in own ≡ bytes
+        → (elim size as (λ _. Option (List ℕ)) [ zero ↦ some own | suc _ ↦ none ]) ≡ some words
+        → flat_map bytes_in words ≡ bytes
+    by_size zero n own same found =
+        ap (flat_map bytes_in) (sym (some-injective own words found))
+        ∙ sym (ap (◌++ flat_map bytes_in own) (no_bytes n))
+        ∙ same
+    by_size (suc _) _ _ _ never = absurd (cc only never)
+
+abbrev pub as_contents : Code → Contents
+as_contents code = Kinds.Code (record { bytes = bytes_of code; relocations = [] })
+
+mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
+    (define : Item → (offset : ℕ) → Option Contents) (code_for : Item → (offset : ℕ) → Option Code)
+    (agree : (item : Item) (offset : ℕ) (code : Code)
+      → code_for item offset ≡ some code
+      → (is_valid code ≡ true) × (define item offset ≡ some (as_contents code))) where
+  lays : (end cursor : ℕ) (entries : List Entry) (words : List ℕ)
+      → lay_code hints code_for end cursor entries ≡ some words
+      → lay hints runtime define Text end cursor entries ≡ some (flat_map bytes_in words)
+  unfolding lay_code lay definition_at is_fine replicate
+  lays end cursor [] words = by_test (eqb cursor end)
+    where
+      by_test : (test : Bool)
+          → (elim test as (λ _. Option (List ℕ)) [ true ↦ some [] | false ↦ none ]) ≡ some words
+          → (elim test as (λ _. Option (List ℕ)) [ true ↦ some [] | false ↦ none ])
+            ≡ some (flat_map bytes_in words)
+      by_test true found = ap (λ it. some (flat_map bytes_in it)) (some-injective [] words found)
+      by_test false never = absurd (cc only never)
+  lays end cursor (first ∷ rest) words = λ found.
+      let (code, has_code, more) = bind_found (code_for first.item first.offset) _ found in
+      by_test code (agree _ _ code has_code) (lays end (cursor + slot_for (size_of code) 1) rest) _
+        refl more
+    where
+      by_test : (code : Code)
+          → (is_valid code ≡ true) × (define first.item first.offset ≡ some (as_contents code))
+          → let next = cursor + slot_for (size_of code) 1 in
+            ((later : List ℕ)
+              → lay_code hints code_for end next rest ≡ some later
+              → lay hints runtime define Text end next rest ≡ some (flat_map bytes_in later))
+            → (test : Bool)
+            → not (is_from_runtime first.item)
+                && (eqb first.offset cursor
+                    && is_fine hints Text cursor (size_of code) first (without_bytes first))
+              ≡ test
+            → (elim test as (λ _. Option (List ℕ)) [
+              | true ↦
+                  bind
+                    (lay_code hints code_for end next rest)
+                    (padded_words code (next - (first.offset + size_of code)))
+              | false ↦ none
+            ])
+              ≡ some words
+            → lay hints runtime define Text end cursor (first ∷ rest)
+              ≡ some (flat_map bytes_in words)
+      by_test code (valid, defined) others true passes found =
+          let next = cursor + slot_for (size_of code) 1 in
+          let (later, has_later, padded) =
+            bind_found (lay_code hints code_for end next rest) _ found in
+          let is_own : is_from_runtime first.item ≡ false = grind_qf only passes in
+          let fine : is_fine hints Text cursor (size_of code) first
+                (named (symbol_at first.item first.offset) (as_contents code))
+              ≡ true =
+            grind_qf only passes in
+          let no_gap : first.offset - cursor ≡ 0 = grind_qf only passes in
+          let same_size : eqb (size_of code) (size_of code) ≡ true = grind_qf in
+          rw (is_own, defined, has_size code valid, fine, others later has_later, same_size, no_gap)
+            (ap some (sym (pads code _ later words padded)))
+      by_test _ _ _ false _ never = absurd (cc only never)
+
+  slowly : (job : Job) (words : List ℕ)
+      → piece_for hints runtime define job ≡ some words
+      → bytes_for hints runtime define job ≡ some (flat_map bytes_in words)
+  unfolding piece_for
+  slowly job words found =
+      let (own, has_own, packed) = bind_found (bytes_for hints runtime define job) pack found in
+      has_own ∙ ap some (sym (unpacks own words packed))
+
+  either_way : (job : Job) (words : List ℕ)
+      → quick_piece_for hints runtime define code_for job ≡ some words
+      → bytes_for hints runtime define job ≡ some (flat_map bytes_in words)
+  unfolding quick_piece_for bytes_for
+  either_way (items Text batch) words = by_found batch _ refl
+    where
+      by_found : (batch : Batch) (quick : Option (List ℕ))
+          → lay_code hints code_for batch.end batch.start (entries_of batch) ≡ quick
+          → (elim quick as (λ _. Option (List ℕ)) [
+            | some it ↦ some it
+            | none ↦ piece_for hints runtime define (items Text batch)
+          ])
+            ≡ some words
+          → bytes_for hints runtime define (items Text batch) ≡ some (flat_map bytes_in words)
+      by_found batch (some _) laid found = lays _ _ (entries_of batch) words (laid ∙ found)
+      by_found batch none _ found = slowly (items Text batch) words found
+  either_way job words = slowly job words
+
+  pub piece_has_bytes : (index : ℕ) (words : List ℕ)
+      → piece hints runtime define code_for index ≡ some words
+      → (job : Job) × (get_elem? (jobs hints) index ≡ some job)
+        × (bytes_for hints runtime define job ≡ some (flat_map bytes_in words))
+  unfolding piece
+  piece_has_bytes index words found =
+      let (job, is_job, has_words) = bind_found (get_elem? (jobs hints) index) _ found in
+      (job, is_job, either_way job words has_words)

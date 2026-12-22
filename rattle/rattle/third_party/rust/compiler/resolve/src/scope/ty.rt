@@ -1,0 +1,971 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! Written types.
+
+ghost { from Rattle.resolve.specs.Scopes use Continues, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Steps.Written use IsNext };
+ghost { from Rattle.resolve.specs.Terms use Adds };
+ghost { from Rattle.types.specs.Closure.Closed use KnowsNode };
+ghost { from Rattle.types.specs.Known use AddsNothing };
+ghost { from Rattle.types.specs.Ranges use HasAll };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::lifetime::{ArrowOf, FnModifiers};
+use super::path::Leading;
+use super::written::{Frame, Next, Task, call, done};
+use crate::Error;
+use crate::constant::integer_bits;
+use crate::error::{Outcome, at};
+use crate::names::{Namespace, Target};
+use crate::scope::{Generic, Numbers, Omitted, Scope};
+use base::{ItemId, SmallVec, Span};
+use std::collections::HashSet;
+use syntax::{
+    Bound, Expr, ExprKind, GenericArgument, List, Literal, Path, StatementKind, Type, TypeKind,
+};
+use types::proved::Inference;
+use types::{
+    Access, FloatTy, Head, Initializer, IntTy, Item, ItemKind, LangItem, Lifetime, Scalar, Table,
+    Ty, UnknownKind, Written,
+};
+
+#[derive(Clone, Copy)]
+enum Referent {
+    Slice,
+    Dyn,
+    /// A type that ends in a `dyn`, with its reference's form.
+    Tailed(ItemId),
+    RawSlice { is_mutable: bool },
+    RawDyn { is_mutable: bool },
+}
+
+/// A reference to something with no size, less its element or `dyn`. It becomes a struct.
+#[derive(Clone, Copy)]
+pub(crate) struct Unsized {
+    lifetime: Lifetime,
+    access: Access,
+    referent: Referent,
+    target: Span,
+}
+
+impl Unsized {
+    fn slice(lifetime: Lifetime, is_mutable: bool, target: Span) -> Self {
+        Unsized {
+            lifetime,
+            access: if is_mutable {
+                Access::Unique
+            } else {
+                Access::Shared
+            },
+            referent: Referent::Slice,
+            target,
+        }
+    }
+}
+
+/// Where a stand-in for a number is inert: no search meets it, and no other header copies it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Inert {
+    Never,
+    /// In the types that the item declares for its values, and in its discriminants.
+    InDeclared,
+    /// One of those is being resolved.
+    Here { has_stand_in: bool },
+}
+
+impl<'a> Scope<'a> {
+    /// Comes before the item's declared types, and says whether no other header depends on them.
+    pub(crate) fn declare_values(&mut self, are_its_own: bool)
+        ensures { Stays self.old self.new }
+    {
+        if are_its_own {
+            self.inert = Inert::InDeclared;
+        }
+    }
+
+    /// The type of a field, a constant, a parameter or a result.
+    pub(crate) fn declared_type(&mut self, types: &mut Inference, written: Type<'a>) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if self.inert == Inert::Never {
+            return self.ty(types, written);
+        }
+        let first = types.count();
+        self.inert = Inert::Here {
+            has_stand_in: false,
+        };
+        let outcome = self.ty(types, written);
+        if self.inert == (Inert::Here { has_stand_in: true })
+            && !only_data_holds_stand_ins(types.table(), first)
+        {
+            self.definitions.computed.note_that_one_matters();
+        }
+        self.inert = Inert::InDeclared;
+        outcome
+    }
+
+    pub(crate) fn discriminant(
+        &mut self,
+        types: &mut Inference,
+        value: Expr<'a>,
+        ty: Scalar,
+    ) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        self.inert = Inert::Here {
+            has_stand_in: false,
+        };
+        let outcome = self.number(types, value, ty);
+        self.inert = Inert::InDeclared;
+        outcome
+    }
+
+    pub(crate) fn ty(&mut self, types: &mut Inference, written: Type<'a>) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        match self.look_up(types, written)? {
+            Leading::Found(ty) => Ok(ty),
+            Leading::Wanted(task) => self.resolve(types, task),
+        }
+    }
+
+    /// What an alias stands for, which may be a `dyn` or a slice `[T]`.
+    pub(crate) fn aliased(&mut self, types: &mut Inference, written: Type<'a>) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if let TypeKind::Dyn(bounds) = written.kind() {
+            return self.resolve(types, Task::Dyn(bounds, Lifetime::Static));
+        }
+        if self.dyn_alias(written).is_some() {
+            return self.resolve(types, Task::Tailed(written));
+        }
+        if self.settings().unsized_syntax {
+            if let TypeKind::Slice(element) = written.kind() {
+                let marker = super::path::forms::slice_marker_id();
+                if self.items().find_known(marker).is_some() {
+                    let elem = self.declared_type(types, element)?;
+                    return Ok(types.make(Head::Named(marker), &[], &[elem]));
+                }
+            }
+            if self.slice_alias(written).is_some() {
+                return self.resolve(types, Task::Tailed(written));
+            }
+        }
+        self.declared_type(types, written)
+    }
+
+    pub(super) fn start_type(&mut self, types: &mut Inference, written: Type<'a>) -> Next<'a>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let span = written.span();
+        match written.kind() {
+            TypeKind::Path(path) => self.start_path(
+                types,
+                path,
+                path.segments().len(),
+                Omitted::Defaults,
+            ),
+            TypeKind::Reference {
+                lifetime,
+                access,
+                target,
+            } => {
+                let lifetime = self.lifetime_or_elided(lifetime, span)?;
+                if access.is_pinned()
+                    && let TypeKind::Slice(element) = target.kind()
+                {
+                    let slice = Unsized::slice(lifetime, access.is_mutable(), target.span());
+                    return call(Task::Type(element), Frame::PinnedSlice(slice, span));
+                }
+                match access_of(access) {
+                    Some(plain) => self.start_reference(types, lifetime, plain, target),
+                    None => call(Task::Type(target), Frame::SharedPin(lifetime, span)),
+                }
+            }
+            TypeKind::Pointer { is_mutable, target } => {
+                if self.settings().unsized_syntax {
+                    if let TypeKind::Slice(element) = target.kind() {
+                        let ptr = Unsized {
+                            lifetime: Lifetime::Static,
+                            access: Access::Shared,
+                            referent: Referent::RawSlice { is_mutable },
+                            target: target.span(),
+                        };
+                        return call(Task::Type(element), Frame::Unsized(ptr));
+                    }
+                    if self.is_str(target) {
+                        let name = if is_mutable { "MutStrPtr" } else { "ConstStrPtr" };
+                        let id = ItemId::root("core").child("ptr").child(name);
+                        if self.items().find_known(id).is_some() {
+                            return done(types.make(Head::Named(id), &[], &[]));
+                        }
+                    }
+                    if let TypeKind::Dyn(bounds) = target.kind() {
+                        let ptr = Unsized {
+                            lifetime: Lifetime::Static,
+                            access: Access::Shared,
+                            referent: Referent::RawDyn { is_mutable },
+                            target: target.span(),
+                        };
+                        return call(
+                            Task::Dyn(bounds, self.owned_dyn_lifetime()),
+                            Frame::Unsized(ptr),
+                        );
+                    }
+                    if self.dyn_alias(target).is_some() {
+                        let ptr = Unsized {
+                            lifetime: Lifetime::Static,
+                            access: Access::Shared,
+                            referent: Referent::RawDyn { is_mutable },
+                            target: target.span(),
+                        };
+                        return call(Task::Tailed(target), Frame::Unsized(ptr));
+                    }
+                    if self.slice_alias(target).is_some() {
+                        let ptr = Unsized {
+                            lifetime: Lifetime::Static,
+                            access: Access::Shared,
+                            referent: Referent::RawSlice { is_mutable },
+                            target: target.span(),
+                        };
+                        return call(Task::Tailed(target), Frame::Unsized(ptr));
+                    }
+                    if let Some((dst, elem)) = self.custom_dst(types, target) {
+                        let ptr_id = if is_mutable {
+                            super::path::forms::custom_dst_mut_ptr_id()
+                        } else {
+                            super::path::forms::custom_dst_const_ptr_id()
+                        };
+                        if self.items().find_known(ptr_id).is_some() {
+                            return done(types.make(Head::Named(ptr_id), &[], &[dst, elem]));
+                        }
+                    }
+                }
+                call(Task::Type(target), Frame::Pointer { is_mutable })
+            }
+            TypeKind::Array { element, length } => call(Task::Type(element), Frame::Array(length)),
+            TypeKind::Tuple(fields) => next_field(types, fields, SmallVec::new()),
+            TypeKind::Fn {
+                lifetimes,
+                is_unsafe,
+                abi,
+                levels,
+                inputs,
+                output,
+            } => {
+                let modifiers = FnModifiers::new(
+                    is_unsafe,
+                    abi,
+                    self.pointer_level(types, levels, span)?,
+                )?;
+                let binder = self.open_binder(written.span(), Some(lifetimes))?;
+                self.start_arrow(types, binder, inputs, output, ArrowOf::Function(modifiers))
+            }
+            TypeKind::Impl(_) => done(self.impl_type(span)?),
+            TypeKind::Macro { .. } => Err((span, Error::Macro(expansion::Error::UnknownMacro))),
+            TypeKind::Never => done(types.leaf(Head::Never)),
+            TypeKind::Inferred => done(self.unknown(types, span)?),
+            TypeKind::Slice(_) | TypeKind::Dyn(_) => Err((span, Error::Unsized)),
+        }
+    }
+
+    pub(super) fn array(
+        &mut self,
+        types: &mut Inference,
+        element: Ty,
+        length: GenericArgument<'a>,
+    ) -> Outcome<Ty>
+        requires ready { IsReady self.old types.old }
+        requires has { Has types.old.table element }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let parts = [
+            element,
+            self.const_argument(types, length, Scalar::Int(IntTy::Usize))?,
+        ];
+        Ok(types.make(Head::Array, &[], &parts))
+    }
+
+    /// A number has no type of its own, so this is what checks an argument against its parameter's.
+    pub(crate) fn const_argument(
+        &mut self,
+        types: &mut Inference,
+        written: GenericArgument<'a>,
+        wanted: Scalar,
+    ) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        match written {
+            GenericArgument::Literal(value) | GenericArgument::Const(value) =>
+                self.const_expression(types, value, wanted),
+            GenericArgument::Type(ty) => match ty.kind() {
+                TypeKind::Path(path) => self.const_path(types, path, Written::Type, wanted),
+                TypeKind::Inferred => self.unknown(types, ty.span()),
+                _ => Err((ty.span(), Error::ExpectedNumber)),
+            },
+            GenericArgument::Lifetime(name) | GenericArgument::AssociatedType { name, .. } => Err((
+                name.span(),
+                Error::ExpectedNumber,
+            )),
+            GenericArgument::GenericAssociatedType { left, .. }
+            | GenericArgument::AssociatedBound { left, .. } => Err((
+                left.span(),
+                Error::ExpectedNumber,
+            )),
+        }
+    }
+
+    pub(crate) fn const_expression(
+        &mut self,
+        types: &mut Inference,
+        value: Expr<'a>,
+        wanted: Scalar,
+    ) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if is_underscore(value) {
+            return self.unknown(types, value.span());
+        }
+        let inner = without_braces(value);
+        if let ExprKind::Path(path) = inner.kind() {
+            return self.const_path(types, path, Written::Expression, wanted);
+        }
+        self.number(types, inner, wanted)
+    }
+
+    fn number(&mut self, types: &mut Inference, value: Expr<'a>, ty: Scalar) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if let Some(bits) = plain_bits(value, ty) {
+            return Ok(types.leaf(Head::Number(bits)));
+        }
+        self.computed_at(types, value.span(), form_of(value), ty)
+    }
+
+    fn computed_at(
+        &mut self,
+        types: &mut Inference,
+        span: Span,
+        written: Written,
+        ty: Scalar,
+    ) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let (item, offset) = self.site.ok_or((span, Error::Uncomputed))?;
+        let start = span.start().saturating_add(offset);
+        self.computed(types, span, Head::Uncomputed(ty, written, start, item))
+    }
+
+    /// The value that the caller found for this stand-in, or else the stand-in itself.
+    fn computed(&mut self, types: &mut Inference, span: Span, stand_in: Head) -> Outcome<Ty>
+        requires ready { IsReady self.old types.old }
+        requires known { KnowsNode (items_of self.old) stand_in 0 }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let value = match (&mut self.numbers, &self.definitions.computed.values) {
+            (Some(numbers), _) => find_or_add(numbers, stand_in, self.module),
+            (None, Some(computed)) => computed.get(&stand_in).copied(),
+            (None, None) => return Err((span, Error::Uncomputed)),
+        };
+        if let Some(number) = value {
+            return Ok(types.leaf(Head::Number(number)));
+        }
+        if self.numbers.is_none() {
+            self.note_stand_in();
+        }
+        Ok(types.leaf(stand_in))
+    }
+
+    /// Naming an alias copies its type.
+    pub(super) fn note_stand_ins_of(&mut self, alias: &Item)
+        ensures { Stays self.old self.new }
+    {
+        if self.definitions.computed.values.is_some() && has_stand_in(alias.table()) {
+            self.note_stand_in();
+        }
+    }
+
+    fn note_stand_in(&mut self)
+        ensures { Stays self.old self.new }
+    {
+        match self.inert {
+            Inert::Here { .. } => self.inert = Inert::Here { has_stand_in: true },
+            _ => self.definitions.computed.note_that_one_matters(),
+        }
+    }
+
+    fn const_path(
+        &mut self,
+        types: &mut Inference,
+        path: Path<'a>,
+        written: Written,
+        wanted: Scalar,
+    ) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if let Some(name) = path.as_ident()
+            && let Some(index) = self.parameter_named(name.as_str())
+            && let Generic::Const(_, found) = self.parameters.as_slice()[index as usize]
+        {
+            if found != wanted {
+                return Err((path.span(), Error::ExpectedNumber));
+            }
+            return Ok(types.leaf(Head::Parameter(index)));
+        }
+
+        let id = match self.whole_path(path, Namespace::Values) {
+            Ok(Target::Item(id)) => id,
+            Ok(_) => return Err((path.span(), Error::ExpectedNumber)),
+            Err(_) if path.as_ident().is_none() => {
+                return self.computed_at(types, path.span(), written, wanted);
+            }
+            Err(error) => return Err(error),
+        };
+        let item = at(path.span(), self.item(id))?;
+        if matches!(item.kind(), ItemKind::Static(_)) {
+            return self.computed_at(types, path.span(), written, wanted);
+        }
+        if !is_constant_of(item, wanted) {
+            return Err((path.span(), Error::ExpectedNumber));
+        }
+
+        // Its value is for one target, so only a caller that computes constants may have it in a header.
+        if !self.is_body
+            && self.definitions.computed.values.is_none()
+            && matches!(item.constant(), Some((_, Initializer::Computed(_))))
+        {
+            return Err((path.span(), Error::Uncomputed));
+        }
+
+        match item.literal() {
+            Some(number) => Ok(types.leaf(Head::Number(number))),
+            // All headers share one stand-in for a constant, which has no text.
+            None if !self.is_body => {
+                let stand_in = Head::Uncomputed(wanted, Written::Elsewhere, 0, id);
+                self.computed(types, path.span(), stand_in)
+            }
+            None => self.computed_at(types, path.span(), written, wanted),
+        }
+    }
+
+    pub(crate) fn unknown(&self, types: &mut Inference, span: Span) -> Outcome<Ty>
+        requires { IsReady self.now types.old }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if self.is_body {
+            Ok(types.fresh(UnknownKind::Any))
+        } else {
+            Err((span, Error::InferredInHeader))
+        }
+    }
+
+    /// As with a scalar's name, a type that is called `str` hides it, and a module doesn't.
+    pub(super) fn is_str(&mut self, written: Type<'a>) -> bool
+        ensures { Stays self.old self.new }
+    {
+        let TypeKind::Path(path) = written.kind() else {
+            return false;
+        };
+        matches!(path.as_ident(), Some(name) if name.as_str() == "str")
+            && self.parameter_named("str").is_none()
+            && !matches!(
+                self.walk(path, path.segments().len(), Namespace::Types),
+                Ok((Target::Item(_), _))
+            )
+    }
+
+    fn start_reference(
+        &mut self,
+        types: &mut Inference,
+        lifetime: Lifetime,
+        access: Access,
+        target: Type<'a>,
+    ) -> Next<'a>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        if access == Access::Shared
+            && self.is_str(target)
+            && let Some(id) = self.items().known_lang(LangItem::RefStr)
+        {
+            return done(types.make(Head::Named(id), &[lifetime], &[]));
+        }
+        if access == Access::Unique && self.is_str(target) && self.settings().unsized_syntax {
+            let id = ItemId::root("core").child("str").child("MutStr");
+            if self.items().find_known(id).is_some() {
+                return done(types.make(Head::Named(id), &[lifetime], &[]));
+            }
+        }
+
+        if let Some(own) = self.reference_to_own(types, lifetime, access, target)? {
+            return done(own);
+        }
+
+        let (argument, referent) = match target.kind() {
+            TypeKind::Slice(element) => (Task::Type(element), Referent::Slice),
+            TypeKind::Dyn(bounds) => (Task::Dyn(bounds, lifetime), Referent::Dyn),
+            TypeKind::Path(path) if self.settings().unsized_syntax && self.is_bare_trait(path) => {
+                let ty = self.resolve_bare_trait(types, lifetime, access, path)?;
+                return done(ty);
+            }
+            _ => return self.start_sized_reference(types, lifetime, access, target),
+        };
+        let reference = Unsized {
+            lifetime,
+            access,
+            referent,
+            target: target.span(),
+        };
+        call(argument, Frame::Unsized(reference))
+    }
+
+    #[inline]
+    fn start_sized_reference(
+        &mut self,
+        types: &mut Inference,
+        lifetime: Lifetime,
+        access: Access,
+        target: Type<'a>,
+    ) -> Next<'a>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        if self.settings().unsized_syntax
+            && matches!(access, Access::Shared | Access::Unique)
+            && let Some((dst, elem)) = self.custom_dst(types, target)
+        {
+            let ref_id = if access == Access::Unique {
+                super::path::forms::custom_dst_mut_id()
+            } else {
+                super::path::forms::custom_dst_ref_id()
+            };
+            if self.items().find_known(ref_id).is_some() {
+                return done(types.make(Head::Named(ref_id), &[lifetime], &[dst, elem]));
+            }
+        }
+        match self.look_up(types, target)? {
+            Leading::Found(ty) => done(types.make(Head::Reference(access), &[lifetime], &[ty])),
+            Leading::Wanted(task) => match self.unsized_name(target) {
+                Some(name) if access == Access::Shared => done(at(
+                    target.span(),
+                    self.reference_form(types, name, lifetime),
+                )?),
+                Some(name) if access == Access::Unique && self.settings().unsized_syntax => {
+                    if let Some(mut_ty) = self.mut_reference_form(types, name, lifetime) {
+                        done(mut_ty)
+                    } else {
+                        Err((target.span(), Error::Unsized))
+                    }
+                }
+                _ => match self.tailed_referent(lifetime, access, target) {
+                    Some((bounds, reference)) => call(
+                        Task::Dyn(bounds, self.owned_dyn_lifetime()),
+                        Frame::Unsized(reference),
+                    ),
+                    None if self.dyn_alias(target).is_some() => {
+                        let reference = Unsized {
+                            lifetime,
+                            access,
+                            referent: Referent::Dyn,
+                            target: target.span(),
+                        };
+                        call(Task::Tailed(target), Frame::Unsized(reference))
+                    }
+                    None if self.slice_alias(target).is_some() => {
+                        let reference = Unsized {
+                            lifetime,
+                            access,
+                            referent: Referent::Slice,
+                            target: target.span(),
+                        };
+                        call(Task::Tailed(target), Frame::Unsized(reference))
+                    }
+                    None => call(task, Frame::Reference(lifetime, access)),
+                },
+            },
+        }
+    }
+
+    fn mut_reference_form(
+        &self,
+        types: &mut Inference,
+        name: ItemId,
+        lifetime: Lifetime,
+    ) -> Option<Ty>
+        requires { IsReady self.now types.old }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfSome result (Has types.new.table) }
+    {
+        let mut_id = if name == ItemId::root("std").child("path").child("Path") {
+            ItemId::root("std").child("path").child("MutPath")
+        } else if name == ItemId::root("std").child("ffi").child("os_string").child("OsStr") {
+            ItemId::root("std").child("ffi").child("os_string").child("MutOsStr")
+        } else if name == ItemId::root("std").child("ffi").child("c_string").child("CStr") {
+            ItemId::root("std").child("ffi").child("c_string").child("MutCStr")
+        } else {
+            return None;
+        };
+        self.items().find_known(mut_id)?;
+        Some(types.make(Head::Named(mut_id), &[lifetime], &[]))
+    }
+
+    /// If the target ends in a `dyn`, this gives that `dyn`'s bounds.
+    fn tailed_referent(
+        &mut self,
+        lifetime: Lifetime,
+        access: Access,
+        target: Type<'a>,
+    ) -> Option<(List<'a, Bound<'a>>, Unsized)>
+        ensures { Stays self.old self.new }
+    {
+        let tailed = self.tailed(target)?;
+        let reference = Unsized {
+            lifetime,
+            access,
+            referent: Referent::Tailed(tailed.reference?),
+            target: target.span(),
+        };
+        Some((tailed.bounds, reference))
+    }
+
+    /// `&pin const T`, given `T`.
+    pub(crate) fn shared_pin(
+        &self,
+        types: &mut Inference,
+        span: Span,
+        lifetime: Lifetime,
+        target: Ty,
+    ) -> Outcome<Ty>
+        requires { Has types.old.table target }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let reference = types.make(Head::Reference(Access::Shared), &[lifetime], &[target]);
+        self.pin_ref(types, span, reference)
+    }
+
+    pub(super) fn pin_ref(&self, types: &mut Inference, span: Span, reference: Ty) -> Outcome<Ty>
+        requires { Has types.old.table reference }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let Some(id) = self.items().known_lang(LangItem::PinRef) else {
+            return Err((span, Error::MissingLangItem(LangItem::PinRef)));
+        };
+        Ok(types.make(Head::Named(id), &[], &[reference]))
+    }
+
+    /// `extern "C" fn(..)`, given `fn(..)`.
+    pub(super) fn extern_pointer(
+        &self,
+        types: &mut Inference,
+        abi: Span,
+        function: Ty,
+    ) -> Outcome<Ty>
+        requires { Has types.old.table function }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let Some(id) = self.items().known_lang(LangItem::ExternFn) else {
+            return Err((abi, Error::MissingLangItem(LangItem::ExternFn)));
+        };
+        Ok(types.make(Head::Named(id), &[], &[function]))
+    }
+
+    pub(super) fn unsized_reference(
+        &self,
+        types: &mut Inference,
+        reference: Unsized,
+        argument: Ty,
+    ) -> Outcome<Ty>
+        requires ready { IsReady self.now types.old }
+        requires argument { Has types.old.table argument }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let argument = if matches!(reference.referent, Referent::Slice | Referent::RawSlice { .. })
+            && types.head(argument) == Head::Named(super::path::forms::slice_marker_id())
+            && !types.children(argument).is_empty()
+        {
+            types.child(argument, 0)
+        } else {
+            argument
+        };
+        let lang = match (reference.access, reference.referent) {
+            (Access::Shared, Referent::Slice) => LangItem::RefSlice,
+            (Access::Unique, Referent::Slice) => LangItem::MutSlice,
+            (Access::Shared, Referent::Dyn) => LangItem::RefDyn,
+            (Access::Unique, Referent::Dyn) => LangItem::MutDyn,
+            (Access::Pinned, Referent::Dyn) => LangItem::PinDyn,
+            (Access::Shared, Referent::Tailed(form)) => {
+                let ty = self.tail_reference(types, form, reference.lifetime, argument);
+                return at(reference.target, ty);
+            }
+            (_, Referent::RawSlice { is_mutable }) => {
+                let name = if is_mutable { "MutSlicePtr" } else { "ConstSlicePtr" };
+                let id = ItemId::root("core").child("ptr").child(name);
+                if self.items().find_known(id).is_none() {
+                    return Err((reference.target, Error::Unsized));
+                }
+                return Ok(types.make(Head::Named(id), &[], &[argument]));
+            }
+            (_, Referent::RawDyn { is_mutable }) => {
+                let name = if is_mutable { "MutDynPtr" } else { "ConstDynPtr" };
+                let id = ItemId::root("core").child("ptr").child(name);
+                if self.items().find_known(id).is_none() {
+                    return Err((reference.target, Error::Unsized));
+                }
+                return Ok(types.make(Head::Named(id), &[], &[argument]));
+            }
+            _ => return Err((reference.target, Error::Unsized)),
+        };
+        let Some(id) = self.items().known_lang(lang) else {
+            return Err((reference.target, Error::MissingLangItem(lang)));
+        };
+        Ok(types.make(Head::Named(id), &[reference.lifetime], &[argument]))
+    }
+
+    /// Rust 2015 bare trait object behind a reference, like `&error::Error`.
+    fn is_bare_trait(&mut self, path: Path<'a>) -> bool
+        ensures { Stays self.old self.new }
+    {
+        if self.parameter_named(path.segments().element(0).name().as_str()).is_some() {
+            return false;
+        }
+        if let Ok(Target::Item(id)) = self.whole_path(path, Namespace::Types)
+            && let Ok(item) = self.item(id)
+        {
+            return matches!(item.kind(), ItemKind::Trait(_));
+        }
+        false
+    }
+
+    fn resolve_bare_trait(
+        &mut self,
+        types: &mut Inference,
+        lifetime: Lifetime,
+        access: Access,
+        path: Path<'a>,
+    ) -> Outcome<Ty>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let bound = self.open_bound(path, None, true)?;
+        let trait_id = bound.item.id();
+        let hidden = types.leaf(super::object::HIDDEN);
+        let ty = self.resolve(types, Task::Bound(bound, hidden))?;
+        let mut bounds = Vec::new();
+        at(path.span(), self.add_dyn_bound(types, crate::terms::TraitBound { trait_id, ty }, &mut bounds))?;
+        let object = self.listing(types, bounds, lifetime)?;
+        let reference = Unsized {
+            lifetime,
+            access,
+            referent: Referent::Dyn,
+            target: path.span(),
+        };
+        self.unsized_reference(types, reference, object)
+    }
+}
+
+fn next_field<'a>(
+    types: &mut Inference,
+    fields: List<'a, Type<'a>>,
+    parts: SmallVec<Ty>,
+) -> Next<'a>
+    requires { HasAll types.old.table parts }
+    ensures keeps { AddsNothing types.old.table types.new.table }
+    ensures next { (items : _) → IsNext items types.new.table result }
+{
+    match fields.get(parts.len()) {
+        Some(field) => call(Task::Type(field), Frame::Tuple(fields, parts)),
+        None => done(types.tuple(parts.as_slice())),
+    }
+}
+
+pub(super) fn after_field<'a>(
+    types: &mut Inference,
+    fields: List<'a, Type<'a>>,
+    mut parts: SmallVec<Ty>,
+    field: Ty,
+) -> Next<'a>
+    requires parts { HasAll types.old.table parts }
+    requires has { Has types.old.table field }
+    ensures keeps { AddsNothing types.old.table types.new.table }
+    ensures next { (items : _) → IsNext items types.new.table result }
+{
+    parts.push(field);
+    next_field(types, fields, parts)
+}
+
+fn has_stand_in(table: &Table) -> bool {
+    for index in 0..table.len() {
+        if matches!(table.head_at(Ty::from_index(index)), Head::Uncomputed(..)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Among the types from `first` on. A search would have left its bound there, since a header forgets
+/// no type.
+#[cold]
+fn only_data_holds_stand_ins(table: &Table, first: u32) -> bool {
+    let mut holders = HashSet::new();
+    for index in first..table.len() {
+        let ty = Ty::from_index(index);
+        let head = table.head_at(ty);
+        if matches!(head, Head::Uncomputed(..)) {
+            holders.insert(ty);
+        } else if table.children_at(ty).iter().any(|it| holders.contains(it)) {
+            match head {
+                Head::Array | Head::Named(_) | Head::Tuple => holders.insert(ty),
+                Head::Pointer { .. } | Head::Reference(_) => holders.insert(ty),
+                _ => return false,
+            };
+        }
+    }
+    true
+}
+
+fn is_underscore(value: Expr<'_>) -> bool {
+    let ExprKind::Path(path) = value.kind() else {
+        return false;
+    };
+    matches!(path.as_ident(), Some(name) if name.as_str() == "_")
+}
+
+/// So `{ N }` may name a parameter, as `N` may.
+fn without_braces<'s>(value: Expr<'s>) -> Expr<'s> {
+    if let ExprKind::Block { label: None, block } = value.kind()
+        && block.statements().len() == 1
+        && let StatementKind::Expr {
+            value: inner,
+            has_semicolon: false,
+        } = block.statements().element(0).kind()
+    {
+        return inner;
+    }
+    value
+}
+
+/// A block, a literal and a negative number are the expressions that a `>` may follow.
+fn form_of(value: Expr<'_>) -> Written {
+    match value.kind() {
+        ExprKind::Block { label: None, .. } => Written::Block,
+        ExprKind::Literal(_) => Written::Literal,
+        ExprKind::Unary {
+            op: syntax::UnaryOp::Neg,
+            operand,
+        } if matches!(operand.kind(), ExprKind::Literal(_))
+            && end_of(operand.span()) == end_of(value.span()) => Written::Literal,
+        _ => Written::Expression,
+    }
+}
+
+fn end_of(span: Span) -> u32 {
+    span.start().saturating_add(span.len())
+}
+
+/// A literal that plainly has the type, or its negation. These need no computing.
+fn plain_bits(value: Expr<'_>, ty: Scalar) -> Option<u64> {
+    let (is_negative, operand) = match value.kind() {
+        ExprKind::Unary {
+            op: syntax::UnaryOp::Neg,
+            operand,
+        } => (true, operand),
+        _ => (false, value),
+    };
+    let ExprKind::Literal(token) = operand.kind() else {
+        return None;
+    };
+    match (token.value().ok()?, ty) {
+        (Literal::Bool(truth), Scalar::Bool) if !is_negative => Some(truth as u64),
+        (
+            Literal::Integer {
+                value: magnitude,
+                suffix,
+            },
+            Scalar::Int(int),
+        ) if suffix.is_empty() || primitive(suffix) == Some(ty) => u64::try_from(integer_bits(
+            int,
+            is_negative,
+            magnitude,
+        )?).ok(),
+        _ => None,
+    }
+}
+
+fn find_or_add(numbers: &mut Numbers, stand_in: Head, module: ItemId) -> Option<u64> {
+    for &(head, value, _) in numbers.as_slice() {
+        if head == stand_in {
+            return value;
+        }
+    }
+    numbers.push((stand_in, None, module));
+    None
+}
+
+fn is_constant_of(item: &Item, wanted: Scalar) -> bool {
+    matches!(item.kind(), ItemKind::Const(ty) if item.own_table().head_at(*ty) == Head::Scalar(wanted))
+}
+
+/// `&pin const` has none, since it is a struct of the library.
+pub(crate) fn access_of(written: syntax::Access) -> Option<Access> {
+    match (written.is_pinned(), written.is_mutable()) {
+        (false, false) => Some(Access::Shared),
+        (false, true) => Some(Access::Unique),
+        (true, true) => Some(Access::Pinned),
+        (true, false) => None,
+    }
+}
+
+pub(crate) fn primitive(name: &str) -> Option<Scalar> {
+    Some(match name {
+        "bool" => Scalar::Bool,
+        "char" => Scalar::Char,
+        "u8" => Scalar::Int(IntTy::U8),
+        "u16" => Scalar::Int(IntTy::U16),
+        "u32" => Scalar::Int(IntTy::U32),
+        "u64" => Scalar::Int(IntTy::U64),
+        "u128" => Scalar::Int(IntTy::U128),
+        "usize" => Scalar::Int(IntTy::Usize),
+        "i8" => Scalar::Int(IntTy::I8),
+        "i16" => Scalar::Int(IntTy::I16),
+        "i32" => Scalar::Int(IntTy::I32),
+        "i64" => Scalar::Int(IntTy::I64),
+        "i128" => Scalar::Int(IntTy::I128),
+        "isize" => Scalar::Int(IntTy::Isize),
+        "f32" => Scalar::Float(FloatTy::Binary32),
+        "f64" => Scalar::Float(FloatTy::Binary64),
+        _ => return None,
+    })
+}

@@ -1,0 +1,100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A step on the tree's memory is a step on the processor's.
+
+from Prim use grind_qf
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.x64_routines.specs.Lemmas.Numbers use Same, same_joined
+from RattleAssembly.Calls use Area
+use RattleAssembly.Machine as Asm
+from RattleAssembly.Machine use Instruction, Takes, written
+from RattleAssembly.State use Registers, Step, lane, size8
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use any
+from RattleRoutines.Tree use contains, take
+from native.Bool use all_below, leb, ltb, of_all_below
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub when_some : {A : Type 0} (holds : Bool) (it : Option A) {found : A}
+    → cond holds it none ≡ some found
+    → (holds ≡ true) × (it ≡ some found)
+when_some true _ same = (refl, same)
+when_some false _ {found} never = absurd (none-ne-some found never)
+
+abbrev pub rights_in : List Area → Asm.Rights
+rights_in areas = record {
+  Reads = λ address. any (contains address) areas ≡ true;
+  Writes = λ address. any (λ (it : Area). contains address it && it.is_writable) areas ≡ true;
+}
+
+abbrev pub OnlyWrites : List Area → (old new : ℕ → ℕ) → Type 0
+OnlyWrites areas old new =
+    (address : ℕ) → (new address ≡ old address) ⊎ (rights_in areas).Writes address
+
+pub both_writes : (areas : List Area) (a b c : ℕ → ℕ)
+    → OnlyWrites areas a b
+    → OnlyWrites areas b c
+    → OnlyWrites areas a c
+both_writes _ _ _ _ first second address = elim (second address) [
+  | inr may ↦ inr may
+  | inl later ↦ elim (first address) [ inl earlier ↦ inl (later ∙ earlier) | inr may ↦ inr may ]
+]
+
+mod _ (code : List Instruction) (areas : List Area)
+    (are_low : (address : ℕ) → (rights_in areas).Reads address → address < 2 ^ 47) where
+  pub takes_alike : (step : Step) (m bytes : ℕ → ℕ) (last : Registers × Asm.Memory)
+      → Same m bytes
+      → take code areas step m ≡ some last
+      → (new : ℕ → ℕ) × Takes (rights_in areas) step bytes last.0 new
+        × Same last.1 new
+        × OnlyWrites areas bytes new
+  takes_alike (Step.done s) m bytes last same took =
+      let is_last = some-injective (s, m) last took in
+      (bytes, (λ i. (sym is_last i).0, refl),
+        subst (λ (it : Registers × Asm.Memory). Same it.1 bytes) is_last same, λ _. inl refl)
+  takes_alike (Step.only_if holds next) m bytes last same took =
+      let found = when_some holds (take code areas next m) took in
+      let rest = takes_alike next m bytes last same found.1 in
+      (rest.0, (found.0, rest.1), rest.2, rest.3)
+  takes_alike (Step.load address count next) m bytes last same took =
+      let test = λ (k : ℕ). any (contains (address + k)) areas in
+      let found =
+        when_some (all_below count test) (take code areas (next (Asm.read address count m)) m)
+          took in
+      let reads = of_all_below count test found.0 in
+      let same_number =
+        same_joined count (λ k. m (address + k)) (λ k. bytes (address + k))
+          λ k inside. same (address + k) (are_low (address + k) (reads k inside)) in
+      let rest =
+        takes_alike (next (Asm.read address count bytes)) m bytes last same
+          (ap (λ n. take code areas (next n) m) (sym same_number) ∙ found.1) in
+      (rest.0, (reads, rest.1), rest.2, rest.3)
+  takes_alike (Step.store address count value next) m bytes last same took =
+      let test =
+        λ (k : ℕ). any (λ (it : Area). contains (address + k) it && it.is_writable) areas in
+      let found =
+        when_some (all_below count test) (take code areas next (written address count value m))
+          took in
+      let writes = of_all_below count test found.0 in
+      let changed = written address count value bytes in
+      let is_stored = λ (a : ℕ). leb address a && ltb a (address + count) in
+      let rest =
+        takes_alike next (written address count value m) changed last
+          (λ a is_low. ap (cond (is_stored a) (lane size8 (a - address) value)) (same a is_low))
+          found.1 in
+      (rest.0, (writes, rest.1), rest.2,
+        both_writes areas bytes changed rest.0
+          (λ a.
+            by_test (is_stored a)
+              (λ inside.
+                let is_at : address + (a - address) ≡ a = grind_qf only inside in
+                inr (
+                  subst (rights_in areas).Writes is_at
+                    (writes (a - address) (grind_qf only inside))))
+              λ outside. inl (ap (λ b. cond b (lane size8 (a - address) value) (bytes a)) outside))
+          rest.3)

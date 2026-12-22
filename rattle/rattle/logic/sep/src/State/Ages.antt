@@ -1,0 +1,512 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the machine's atomic operations compute to, at a word whose messages are known.
+mod Ages {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleAssertions.Shares use whole
+from RattleAssertions.Views use ◌⊆◌
+from RattleLanguage.Bytes use Bytes, in_range
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use All, index_in_bounds
+from RattleLanguage.Value use BlockId, Pointer
+from RattleMachine.History use
+    Access, History, Location, Message, View, collide, insert_message, join, learn as acquiring,
+    message_at_age, messages_at, record_access, same_location, set_messages
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, ◌>>=◌ as and_with, ◌>>◌ as and_next
+from RattleSep.Assertion {𝓁} use ⊆_least
+from RattleSep.State.Accessing {𝓁} use succeeds, trimmed, trimmed_alike, trimmed_at, written_at
+from RattleSep.State.Bytes {𝓁} use all_weaker, coherent_accessed, no_race, replaced_keeps
+from RattleSep.State.Log {𝓁} use
+    Sees, accessed, accessed_extends, get_earlier, get_last, length_snoc
+from RattleSep.State.Messages {𝓁} use Position, is_claimed
+from RattleSep.State.Spans {𝓁} use by_address
+from RattleSep.State.Values {𝓁} use Contains
+from RattleSpecs.Proofs.SepAssertion {𝓁} use ⊆_refl
+from RattleTriples.Locations use covers, located
+from RattleTriples.State.Bytes {𝓁} use Bounded, Coherent, Contents, Extends, IsLatest, stored
+from RattleTriples.State.Messages use
+    SameMessages, WordHistory, first_message, latest_of, same_newer, same_oldest
+from native.Bool use eqb
+from native.List use drop_left, get_elem?, length, take, take_left
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Finding a message
+
+pub record Reached (start V : View) (age : ℕ) (ours theirs : List Message) : Type 0 where
+  pub position : Position V ours
+  pub found : Message
+  pub older : List Message
+  pub parts : theirs ≡ position.passed ++ found ∷ older
+  pub alike : SameMessages start (position.found ∷ position.older) (found ∷ older)
+  pub counted : age ≡ length position.passed
+  pub computed : message_at_age V age theirs ≡ done found
+
+passing : (V : View) (age : ℕ) (m : Message) (rest : List Message) (t : Bool)
+    → V m.access ≡ t
+    → message_at_age V (suc age) (m ∷ rest) ≡ cond t impossible (message_at_age V age rest)
+passing V age m rest true e i =
+    and_next (assume (not (e i) && all (λ (newer : Message). not (V newer.access)) (take age rest)))
+      (assumed (get_elem? rest age))
+passing V age m rest false e i =
+    and_next (assume (not (e i) && all (λ (newer : Message). not (V newer.access)) (take age rest)))
+      (assumed (get_elem? rest age))
+
+no_message : (V : View) (age : ℕ) → message_at_age V age [] ≡ impossible
+no_message V zero = refl
+no_message V (suc _) = refl
+
+past_oldest : (V : View) (age : ℕ) (x : Message) (rest : List Message)
+    → (rest ≡ []) ⊎ (V x.access ≡ true)
+    → (t : Bool) → V x.access ≡ t
+    → message_at_age V (suc age) (x ∷ rest) ≡ impossible
+past_oldest V age x rest _ true e = passing V age x rest true e
+past_oldest V age x rest (inr e) false _ = passing V age x rest true e
+past_oldest V age x rest (inl empty) false e =
+    passing V age x rest false e ∙ ap (message_at_age V age) empty ∙ no_message V age
+
+one_further : {start V : View} {age : ℕ} {ours theirs : List Message} (m : Message) (t : Bool)
+    → V m.access ≡ t
+    → (message_at_age V age theirs ≡ impossible) ⊎ Reached start V age ours theirs
+    → (message_at_age V (suc age) (m ∷ theirs) ≡ impossible)
+      ⊎ Reached start V (suc age) (m ∷ ours) (m ∷ theirs)
+one_further {V} {age} {theirs} m true e _ = inl (passing V age m theirs true e)
+one_further {V} {age} {theirs} m false e (inl h) = inl (passing V age m theirs false e ∙ h)
+one_further {V} {age} {theirs} m false e (inr r) = inr (record {
+  position = record {
+    passed = m ∷ r.position.passed;
+    found = r.position.found;
+    older = r.position.older;
+    parts = λ i. m ∷ r.position.parts i;
+    unseen = (e, r.position.unseen);
+  };
+  found = r.found;
+  older = r.older;
+  parts = λ i. m ∷ r.parts i;
+  alike = r.alike;
+  counted = ap suc r.counted;
+  computed = passing V age m theirs false e ∙ r.computed;
+})
+
+pub reach : {start V : View}
+    → start ⊆ V
+    → (age : ℕ) (ours theirs : List Message) → SameMessages start ours theirs
+    → (message_at_age V age theirs ≡ impossible) ⊎ Reached start V age ours theirs
+reach since zero _ _ (same_oldest {m} {x} {rest} a b c) = inr (record {
+  position = record { passed = []; found = m; older = []; parts = refl; unseen = tt };
+  found = x;
+  older = rest;
+  parts = refl;
+  alike = same_oldest a b c;
+  counted = refl;
+  computed = refl;
+})
+reach since zero _ _ (same_newer {m} {ours} {theirs} h) = inr (record {
+  position = record { passed = []; found = m; older = ours; parts = refl; unseen = tt };
+  found = m;
+  older = theirs;
+  parts = refl;
+  alike = same_newer h;
+  counted = refl;
+  computed = refl;
+})
+reach {V} since (suc age) _ _ (same_oldest {x} {rest} _ _ c) = inl (
+    past_oldest V age x rest (elim c [ inl e ↦ inl e | inr e ↦ inr (since.each x.access e) ])
+      (V x.access) refl)
+reach {V} since (suc age) _ _ (same_newer {m} {ours} {theirs} h) =
+    one_further m (V m.access) refl (reach since age ours theirs h)
+
+pub same_latest : {start : View} {ours theirs : List Message}
+    → SameMessages start ours theirs
+    → ((latest_of theirs).bytes ≡ (latest_of ours).bytes)
+      × (latest_of ours).view ⊆ (latest_of theirs).view
+same_latest (same_oldest a b _) = (a, b)
+same_latest (same_newer _) = (refl, ⊆_refl)
+
+-- ---- Adding one
+
+last_passed : (rest : List Message) (m : Message) (passed : List Message)
+    → (last : Message) × (get_elem? (m ∷ passed ++ rest) (length passed) ≡ some last)
+      × (last.is_update ≡ is_claimed m.is_update passed)
+last_passed rest m [] = (m, refl, refl)
+last_passed rest m (next ∷ passed) = last_passed rest next passed
+
+pub inserting : (new : Message) (rest passed : List Message)
+    → insert_message new (length passed) (passed ++ rest)
+      ≡ and_next (assume (not (is_claimed false passed))) (done (passed ++ new ∷ rest))
+inserting new rest [] = refl
+inserting new rest (m ∷ passed) =
+    let (last, got, claims) = last_passed rest m passed in
+    let placed = λ (front back : List Message). succeeds (front ++ new ∷ back) in
+    let tested = λ (t : Bool) (r : Result (List Message)). and_next (assume (not t)) r in
+    let looked : insert_message new (suc (length passed)) (m ∷ passed ++ rest)
+        ≡ tested last.is_update (placed (m ∷ passed) rest) =
+      λ i. and_with (assumed (got i)) λ (following : Message).
+        tested following.is_update
+          (placed (take_left (m ∷ passed) rest i) (drop_left (m ∷ passed) rest i)) in
+    looked ∙ ap (λ t. tested t (placed (m ∷ passed) rest)) claims
+
+all_inserted : (P : Message → Type 0) (new : Message) (rest : List Message)
+    → P new
+    → (passed : List Message) → All P (passed ++ rest)
+    → All P (passed ++ new ∷ rest)
+all_inserted P new rest p [] h = (p, h)
+all_inserted P new rest p (m ∷ passed) h = (h.0, all_inserted P new rest p passed h.1)
+
+-- ---- A word's history
+
+abbrev pub atomically : Location → (writes : Bool) → Access
+atomically l writes = record { location = l; writes = writes; is_atomic = true }
+
+abbrev or_current : Bytes → List Message → List Message
+or_current current messages = elim messages [
+  | [] ↦ [ record { access = 0; bytes = current; view = λ _. false; is_update = false } ]
+  | latest ∷ rest ↦ latest ∷ rest
+]
+
+pub word_history_new : {c : Contents} {h : History} {start U : View} (l : Location) (xs : Bytes)
+    → Coherent c h
+    → Bounded U (length h.accesses)
+    → U ⊆ start
+    → Sees h whole l U
+    → Contains c whole l (λ a. trimmed l.addresses.size xs (a - l.addresses.start))
+    → WordHistory h l start U [ first_message l.addresses.size xs ]
+word_history_new {c} {h} {start} l xs coherent bounded since sees has = record {
+  bounded = bounded;
+  alike = by_messages (h.messages l) (coherent.latest l);
+  ordered = λ k a got touches.
+      ap (λ t. t || (a.is_atomic && same_location a.location l))
+        (since.each k (sees k a got touches (inr refl)));
+}
+  where
+    by_messages : (theirs : List Message)
+        → IsLatest c h.accesses l theirs
+        → SameMessages start
+            [ first_message l.addresses.size xs ]
+            (or_current (trimmed l.addresses.size xs) theirs)
+    by_messages [] _ = same_oldest refl ⊆_refl (inl refl)
+    by_messages (m ∷ _) latest =
+        same_oldest
+          (sym latest.4
+            ∙ trimmed_alike l.addresses.size m.bytes xs λ i below.
+              let a = l.addresses.start + i in
+              let facts : (in_range l.addresses a ≡ true) × (a - l.addresses.start ≡ i) =
+                grind only below in
+              let both = sym (latest.0 a facts.0) ∙ has a facts.0 in
+              let equal : m.bytes (a - l.addresses.start)
+                  ≡ trimmed l.addresses.size xs (a - l.addresses.start) =
+                cc only both in
+              ap m.bytes (sym facts.1)
+              ∙ equal
+              ∙ ap (trimmed l.addresses.size xs) facts.1
+              ∙ trimmed_at l.addresses.size xs i below)
+          ⊆_least (inr (since.each m.access (sees m.access latest.1 latest.2 latest.3 (inr refl))))
+
+unchanged_since : {old h : History} (l : Location) (U : View)
+    → 0 < l.addresses.size
+    → Extends old h
+    → Sees h whole l U
+    → Bounded U (length old.accesses)
+    → h.messages l ≡ old.messages l
+unchanged_since {old} l U sized e sees bounded = e.messages l sized λ k a late got.
+    let early : collide a.location l ≡ true → k < length old.accesses =
+      λ touches. bounded k (sees k a got touches (inr refl)) in
+    grind only (early, late)
+
+old_or_new : {A : Type 0} (new a : A) (xs : List A) (k : ℕ)
+    → get_elem? (xs ++ [ new ]) k ≡ some a
+    → (get_elem? xs k ≡ some a) ⊎ (new ≡ a)
+old_or_new new a [] zero e = inr cc
+old_or_new new a [] (suc k) e = absurd cc
+old_or_new new a (x ∷ xs) zero e = inl e
+old_or_new new a (x ∷ xs) (suc k) e = old_or_new new a xs k e
+
+not_empty : {start : View} {ours theirs : List Message} (current : Bytes)
+    → SameMessages start ours theirs
+    → SameMessages start ours (or_current current theirs)
+not_empty current (same_oldest a b c) = same_oldest a b c
+not_empty current (same_newer h) = same_newer h
+
+pub word_history_later : {old h : History} {l : Location} {start U : View} {messages : List Message}
+    → 0 < l.addresses.size
+    → WordHistory old l start U messages
+    → Extends old h
+    → Sees h whole l U
+    → WordHistory h l start U messages
+word_history_later {old} {h} {l} {start} {U} {messages} sized p e sees = record {
+  bounded = λ k has. let a = p.bounded k has in let b = e.longer in omega only (a, b);
+  alike =
+      subst (λ theirs. SameMessages start messages (or_current (latest_of messages).bytes theirs))
+        (sym (unchanged_since l U sized e sees p.bounded)) p.alike;
+  ordered = λ k a got touches.
+      p.ordered k a (sym (e.accesses k (p.bounded k (sees k a got touches (inr refl)))) ∙ got)
+        touches;
+}
+
+pub word_no_race :
+    {h : History} {l : Location} {start U : View} {messages : List Message} (me : ThreadId)
+    (writes : Bool)
+    → WordHistory h l start U messages
+    → start ⊆ h.views me
+    → record_access me (atomically l writes) h ≡ done (accessed me (atomically l writes) h)
+word_no_race {h} {l} {start} me writes p since =
+    no_race me (atomically l writes) h λ k old got clash. since.each k (
+      not_ours (start k) (collide old.location l) (old.writes || writes) old.is_atomic
+        (same_location old.location l) clash (p.ordered k old got))
+  where
+    not_ours : (before touches conflicts atomic here : Bool)
+        → (touches && conflicts && not (atomic && true && here)) ≡ true
+        → (touches ≡ true → (before || (atomic && here)) ≡ true)
+        → before ≡ true
+    not_ours before touches conflicts atomic here a b = grind only (a, b)
+
+mod _ {h : History} {l : Location} {start U : View} {messages : List Message}
+    (p : WordHistory h l start U messages) where
+  pub word_history_acquiring :
+      (me : ThreadId) (V : View) → WordHistory (acquiring me V h) l start U messages
+  word_history_acquiring me V = record { bounded = p.bounded; alike = p.alike; ordered = p.ordered }
+
+  one_more : (writes : Bool)
+      → Bounded (join (eqb (length h.accesses)) U) (length (h.accesses ++ [ atomically l writes ]))
+  one_more writes k e =
+      let size = length_snoc (atomically l writes) h.accesses in
+      let early = p.bounded k in grind only (e, size, early)
+
+  still_ordered : (writes : Bool) (k : ℕ) (a : Access)
+      → get_elem? (h.accesses ++ [ atomically l writes ]) k ≡ some a
+      → collide a.location l ≡ true
+      → (start k || (a.is_atomic && same_location a.location l)) ≡ true
+  still_ordered writes k a got touches =
+      elim (old_or_new (atomically l writes) a h.accesses k got) [
+        | inl old ↦ p.ordered k a old touches
+        | inr new ↦
+            let ours : (start k || (true && same_location l l)) ≡ true = grind in
+            subst (λ (b : Access). (start k || (b.is_atomic && same_location b.location l)) ≡ true)
+              new ours
+      ]
+
+  pub word_history_read : (me : ThreadId)
+      → WordHistory
+          (accessed me (atomically l false) h)
+          l start
+          (join (eqb (length h.accesses)) U)
+          messages
+  word_history_read me = record {
+    bounded = one_more false;
+    alike = p.alike;
+    ordered = still_ordered false;
+  }
+
+  pub word_history_write : {ours theirs : List Message} (me : ThreadId)
+      → SameMessages start ours theirs
+      → WordHistory
+          (set_messages l theirs (accessed me (atomically l true) h))
+          l start
+          (join (eqb (length h.accesses)) U)
+          ours
+  word_history_write {ours} {theirs} me alike = record {
+    bounded = one_more true;
+    alike =
+        let here : true ≡ same_location l l = grind in
+        subst
+          (λ t. SameMessages start ours (
+            or_current (latest_of ours).bytes
+              (cond t theirs (cond (collide l l) [] (h.messages l)))))
+          here (not_empty (latest_of ours).bytes alike);
+    ordered = still_ordered true;
+  }
+
+-- ---- The state after a write
+
+pub write_extends : (me : ThreadId) (l : Location) (theirs : List Message) (h : History)
+    → Extends h (set_messages l theirs (accessed me (atomically l true) h))
+write_extends me l theirs h = record {
+  longer = (accessed_extends me (atomically l true) h).longer;
+  accesses = get_earlier (atomically l true) h.accesses;
+  messages = λ other sized clear.
+      let far =
+        clear (length h.accesses) (atomically l true) omega
+          (get_last (atomically l true) h.accesses) in
+      let differs : same_location other l ≡ false = grind only (far, sized) in
+      λ i. cond (differs i) theirs (cond (far i) [] (h.messages other));
+  fenced = ⊆_refl;
+  woken = λ _. ⊆_refl;
+}
+
+coherent_messages : {c : Contents} {h : History} (l : Location) (theirs : List Message)
+    → All (λ (m : Message). Bounded m.view (length h.accesses)) theirs
+    → IsLatest c h.accesses l theirs
+    → Coherent c h
+    → Coherent c (set_messages l theirs h)
+coherent_messages {c} {h} l theirs bounded latest p = record {
+  views = p.views;
+  fenced = p.fenced;
+  released = λ other.
+      elim (same_location other l)
+        as (λ t.
+          All (λ (m : Message). Bounded m.view (length h.accesses))
+            (cond t theirs (h.messages other))) [ true ↦ bounded | false ↦ p.released other ];
+  latest = λ other. by_test other (same_location other l) refl;
+}
+  where
+    by_test : (other : Location) (t : Bool)
+        → same_location other l ≡ t
+        → IsLatest c h.accesses other (cond t theirs (h.messages other))
+    by_test other false _ = p.latest other
+    by_test other true e =
+        let parts : (l.block ≡ other.block)
+            × (l.addresses.start ≡ other.addresses.start)
+            × (l.addresses.size ≡ other.addresses.size) =
+          grind only e in
+        let is : l ≡ other = λ i. located (parts.0 i) (parts.1 i) (parts.2 i) in
+        subst (λ x. IsLatest c h.accesses x theirs) is latest
+
+pub messages_bounded : {c : Contents} {h : History} (l : Location) (current : Bytes)
+    → Coherent c h
+    → All (λ (m : Message). Bounded m.view (length h.accesses)) (messages_at l current h)
+messages_bounded {h} l current p = by_messages (h.messages l) (p.released l)
+  where
+    by_messages : (theirs : List Message)
+        → All (λ (m : Message). Bounded m.view (length h.accesses)) theirs
+        → All (λ (m : Message). Bounded m.view (length h.accesses)) (or_current current theirs)
+    by_messages [] _ = (λ k e. absurd (cc only e), tt)
+    by_messages (_ ∷ _) bounded = bounded
+
+pub all_found : (P : Message → Type 0) (found : Message) (older passed : List Message)
+    → All P (passed ++ found ∷ older)
+    → P found
+all_found P found older [] h = h.0
+all_found P found older (_ ∷ passed) h = all_found P found older passed h.1
+
+-- Memory takes a write only if it is the latest.
+pub latest_after : (size : ℕ) (xs : Bytes) (new : Message) (rest passed : List Message)
+    → trimmed size xs ≡ new.bytes
+    → (current : Bytes) → trimmed size current ≡ (latest_of (passed ++ rest)).bytes
+    → trimmed size (cond (eqb (length passed) 0) xs current)
+      ≡ (latest_of (passed ++ new ∷ rest)).bytes
+latest_after size xs new rest [] e current _ = e
+latest_after size xs new rest (m ∷ passed) _ current e =
+    let stale : eqb (suc (length passed)) 0 ≡ false = grind in
+    ap (λ t. trimmed size (cond t xs current)) stale ∙ e
+
+abbrev IsLogged : List Access → Location → Message → Type 0
+IsLogged accesses l m =
+    (write : Access) × (get_elem? accesses m.access ≡ some write)
+    × (collide write.location l ≡ true)
+
+passed_is_logged :
+    (c : Contents) (accesses : List Access) (l : Location) (current : Bytes) (m found : Message)
+    (older passed theirs : List Message)
+    → IsLatest c accesses l theirs
+    → or_current current theirs ≡ m ∷ passed ++ found ∷ older
+    → IsLogged accesses l m
+passed_is_logged c accesses l current m found older [] [] _ e = absurd (cc only e)
+passed_is_logged c accesses l current m found older (_ ∷ _) [] _ e = absurd (cc only e)
+passed_is_logged c accesses l current m found older _ (x ∷ _) h e =
+    subst (IsLogged accesses l) (ap latest_of e) (h.1, h.2, h.3)
+
+by_head : (c : Contents) (accesses : List Access) (l : Location) (theirs : List Message)
+    → IsLatest c accesses l [ latest_of theirs ]
+    → IsLatest c accesses l theirs
+by_head c accesses l [] _ = tt
+by_head c accesses l (_ ∷ _) h = h
+
+pub coherent_write_view :
+    {c : Contents} {h : History} (me : ThreadId) (id : BlockId) (p : Pointer) (size : ℕ)
+    (current xs : Bytes) (new found : Message) (passed older : List Message)
+    → 0 < size
+    → new.access ≡ length h.accesses
+    → Bounded new.view (length (h.accesses ++ [ atomically (located id p.address size) true ]))
+    → messages_at (located id p.address size) current h ≡ passed ++ found ∷ older
+    → trimmed size xs ≡ (latest_of (passed ++ new ∷ found ∷ older)).bytes
+    → Coherent c h
+    → Coherent (written_at id p size xs c) (
+        set_messages
+          (located id p.address size)
+          (passed ++ new ∷ found ∷ older)
+          (accessed me (atomically (located id p.address size) true) h))
+coherent_write_view {c} {h} me id p size current xs new found passed older sized numbered viewed
+      parts holds coherent =
+    let l = located id p.address size in
+    let write = atomically l true in
+    let after =
+      coherent_accessed (written_at id p size xs c) me write
+        (replaced_keeps l (λ a. stored (by_address p xs a) true) c) coherent in
+    let Early = λ (m : Message). Bounded m.view (length h.accesses) in
+    let Now = λ (m : Message). Bounded m.view (length (h.accesses ++ [ write ])) in
+    let logged = is_logged passed parts in
+    coherent_messages l (passed ++ new ∷ found ∷ older)
+      (all_inserted Now new (found ∷ older)
+        viewed
+        passed
+        (all_weaker Early Now
+          (λ m bounded k e.
+            let a = bounded k e in let b = length_snoc write h.accesses in omega only (a, b))
+          (passed ++ found ∷ older)
+          (subst (All Early) parts (messages_bounded l current coherent))))
+      (by_head (written_at id p size xs c) (h.accesses ++ [ write ]) l
+        (passed ++ new ∷ found ∷ older)
+        (λ a inside.
+            let facts : (covers l id a ≡ true) × a - p.address < size = grind only inside in
+            let e =
+              sym (trimmed_at size xs (a - p.address) facts.1)
+              ∙ ap (λ (ys : Bytes). ys (a - p.address)) holds in
+            λ i. cond (facts.0 i) (stored (e i) true) (c id a),
+          logged.0, logged.1, logged.2,
+          ap (trimmed size) (sym holds)
+            ∙ trimmed_alike size (trimmed size xs) xs (trimmed_at size xs)
+            ∙ holds))
+      after
+  where
+    is_logged : (front : List Message)
+        → messages_at (located id p.address size) current h ≡ front ++ found ∷ older
+        → IsLogged
+            (h.accesses ++ [ atomically (located id p.address size) true ])
+            (located id p.address size)
+            (latest_of (front ++ new ∷ found ∷ older))
+    is_logged [] _ =
+        let write = atomically (located id p.address size) true in
+        (write, ap (get_elem? (h.accesses ++ [ write ])) numbered ∙ get_last write h.accesses,
+          grind only sized)
+    is_logged (m ∷ front) e =
+        let l = located id p.address size in
+        let old =
+          passed_is_logged c h.accesses l current m found older front (h.messages l)
+            (coherent.latest l) e in
+        (old.0,
+          get_earlier (atomically l true) h.accesses m.access
+              (index_in_bounds h.accesses m.access old.0 old.1)
+            ∙ old.1,
+          old.2)
+
+pub coherent_write :
+    {c : Contents} {h : History} (me : ThreadId) (id : BlockId) (p : Pointer) (size : ℕ)
+    (current xs : Bytes) (new found : Message) (passed older : List Message)
+    → 0 < size
+    → new.access ≡ length h.accesses
+    → new.view ≡ (accessed me (atomically (located id p.address size) true) h).views me
+    → messages_at (located id p.address size) current h ≡ passed ++ found ∷ older
+    → trimmed size xs ≡ (latest_of (passed ++ new ∷ found ∷ older)).bytes
+    → Coherent c h
+    → Coherent (written_at id p size xs c) (
+        set_messages
+          (located id p.address size)
+          (passed ++ new ∷ found ∷ older)
+          (accessed me (atomically (located id p.address size) true) h))
+coherent_write {c} {h} me id p size current xs new found passed older sized numbered viewed parts
+      holds coherent =
+    let l = located id p.address size in
+    let write = atomically l true in
+    let after =
+      coherent_accessed (written_at id p size xs c) me write
+        (replaced_keeps l (λ a. stored (by_address p xs a) true) c) coherent in
+    coherent_write_view me id p size current xs new found passed older sized numbered
+      (subst (λ V. Bounded V (length (h.accesses ++ [ write ]))) (sym viewed) (after.views me))
+      parts holds coherent

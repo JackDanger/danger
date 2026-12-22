@@ -1,0 +1,602 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The table of a type that has no parameters, which is a constant in the executable.
+//!
+//! The tag words are worked out from the type's shape and then checked against it. So their proof
+//! needs nothing of the layout rules.
+
+ghost { from Rattle.layout.specs.Errors use to_maybe };
+ghost { from Rattle.layout.specs.Shape use as_extent, bytes_of };
+ghost { from Rattle.mir.specs.Items use type_definition_of };
+ghost {
+  from Rattle.recipes.specs.Constant use
+    AddsOffsets, AllCut, AllInRun, AreConsecutive, AreConstantWords, AreExplicit, AreFirst,
+    AreNicheWords, AreOffsets, AreSlots, AreTags, HasEnds, HasOffsets, HasOwnTag, IsCut, IsInFront,
+    IsInRun, IsInfo, IsPacked, IsShared, Reverses, count_in, flags_with, in_run, offset_at, tag_of,
+    tag_words, variants_in
+};
+ghost { from Rattle.recipes.specs.Recipes use IsRecipeOfType };
+ghost { from RattleLanguage.Options use all };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from RattleTables.Metadata use IsWidth, extended };
+ghost { from RattleTables.Recipe use is_enum };
+ghost { from native.List use get_or };
+ghost { from std.Option use none };
+
+use crate::Error;
+use crate::numbers::{is_width, log2, low_bytes, unpack, word_at, words_of};
+use crate::repr::{are_indexes, five, has_tag_words, tag_size};
+use crate::scratch::Scratch;
+use crate::types::{generic_recipe, plain_recipe};
+use crate::writer::Written;
+use layout::{Layout, Layouts, Shape};
+use mir::{Element, List, Ty, TypeDefinition};
+
+/// A type with no parameters has to be the first term of `layouts`. Its table follows its recipe.
+pub fn type_recipe(
+    definition: &TypeDefinition<'_>,
+    layouts: &Layouts<'_>,
+    scratch: &mut Scratch,
+) -> Result<Written, Error>
+    ensures { IfOk result (IsRecipeOfType (type_definition_of definition.now) layouts.now) }
+{
+    if definition.generics.parameter_count > 0 {
+        let written = generic_recipe(definition, scratch)?;
+        return Ok(written);
+    }
+
+    let words = constant_table(definition, layouts)?;
+    let plain = plain_recipe(definition, words.as_slice(), scratch)?;
+    Ok(plain)
+}
+
+/// The words below the table's address, from the lowest.
+fn constant_table(definition: &TypeDefinition<'_>, layouts: &Layouts<'_>) -> Result<Vec<u64>, Error>
+    ensures {
+        IfOk result λ it. AreConstantWords layouts.now (type_definition_of definition.now) it
+    }
+{
+    let Some(id) = layouts.shape(Ty::Term(0)) else {
+        return Err(Error::NoLayout);
+    };
+    let Some(shape) = layouts.find_shape(id) else {
+        return Err(Error::NoLayout);
+    };
+    let Some(depth) = layouts.depth(id) else {
+        return Err(Error::NoLayout);
+    };
+
+    let layout = layouts.layout(id);
+    let slots = slots_for(definition, layout, shape, depth)?;
+    Ok(reversed(&slots))
+}
+
+/// The same words, from the highest.
+fn slots_for(
+    definition: &TypeDefinition<'_>,
+    layout: Layout,
+    shape: &Shape,
+    depth: u64,
+) -> Result<Vec<u64>, Error>
+    ensures {
+        IfOk result λ it.
+          AreSlots (type_definition_of definition.now) (as_extent layout) shape.now depth it
+    }
+{
+    let offsets = all_offsets(definition.variants.copy(), shape)?;
+    let tags = tags_for(definition, shape)?;
+    let first = first_slots(layout, shape, tags, depth, offsets.len())?;
+    Ok(joined(first, offsets, tags))
+}
+
+fn joined(first: Vec<u64>, mut offsets: Vec<u64>, tags: Tags) -> Vec<u64>
+    ensures { result ≡ first ++ offsets ++ tag_words tags }
+{
+    let (mut slots, mut last) = (first, last_slots(tags));
+    slots.append(&mut offsets);
+    slots.append(&mut last);
+    slots
+}
+
+fn last_slots(tags: Tags) -> Vec<u64>
+    ensures { result ≡ tag_words tags }
+{
+    if tags.is_enum {
+        vec![tags.first, tags.packed]
+    } else {
+        Vec::new()
+    }
+}
+
+fn reversed(slots: &Vec<u64>) -> Vec<u64>
+    ensures { Reverses slots.now result (length slots.now) }
+{
+    let mut words = Vec::new();
+    for index in 0..slots.len() {
+        words.push(from_end(slots, index));
+    }
+    words
+}
+
+fn from_end(slots: &Vec<u64>, index: usize) -> u64
+    requires { index < length slots.now }
+    ensures { result ≡ get_or slots.now (length slots.now - 1 - index) 0 }
+{
+    slots[slots.len() - 1 - index]
+}
+
+// ## The five words that every type has
+
+fn first_slots(
+    layout: Layout,
+    shape: &Shape,
+    tags: Tags,
+    depth: u64,
+    field_count: usize,
+) -> Result<Vec<u64>, Error>
+    requires { IsWidth tags.size }
+    ensures {
+        IfOk result λ it. AreFirst (as_extent layout) shape.now tags depth field_count it
+    }
+{
+    let niche = niche_words(layout, shape)?;
+    let info = info_word(layout, tags, niche.size, depth, field_count)?;
+    Ok(five(layout.size(), info, niche.offset, niche.start, niche.count))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NicheWords {
+    /// The tag's, if the type has one.
+    offset: u64,
+    size: u64,
+    start: u64,
+    count: u64,
+}
+
+fn niche_words(layout: Layout, shape: &Shape) -> Result<NicheWords, Error>
+    ensures { IfOk result (AreNicheWords (as_extent layout).niche (bytes_of shape.now.tag)) }
+{
+    let (size, count) = (layout.niche_size(), layout.niche_count());
+    if !is_width(size) {
+        return Err(Error::Inconsistent);
+    }
+
+    let offset = shared_offset(shape, layout.niche_offset(), count)?;
+    Ok(NicheWords {
+        offset,
+        size,
+        start: low_bytes(layout.niche_start(), size),
+        count,
+    })
+}
+
+/// A tag lies where the niche does.
+fn shared_offset(shape: &Shape, niche: u64, count: u64) -> Result<u64, Error>
+    ensures { IfOk result (IsShared (bytes_of shape.now.tag) niche count) }
+{
+    let tag = shape.tag();
+    if tag.size() == 0 {
+        return Ok(niche);
+    }
+    if count > 0 && tag.offset() != niche {
+        return Err(Error::Inconsistent);
+    }
+    Ok(tag.offset())
+}
+
+fn info_word(
+    layout: Layout,
+    tags: Tags,
+    niche_size: u64,
+    depth: u64,
+    field_count: usize,
+) -> Result<u64, Error>
+    requires { IsWidth tags.size × IsWidth niche_size }
+    ensures { IfOk result (IsInfo (as_extent layout) tags niche_size depth field_count) }
+{
+    let Some(exponent) = log2(layout.align()) else {
+        return Err(Error::Inconsistent);
+    };
+    let flags = flags_of(layout.is_inhabited(), tags);
+
+    let low = pack_bytes(exponent, tags.size);
+    let high = pack_bytes(niche_size, flags);
+    let Some(info) = pack(low, high, depth, field_count as u64) else {
+        return Err(Error::NoLayout);
+    };
+    Ok(info)
+}
+
+fn flags_of(is_inhabited: bool, tags: Tags) -> u64
+    ensures value { result ≡ flags_with is_inhabited tags }
+    ensures small { result < 256 }
+{
+    let low = bit(!is_inhabited) + 4 * bit(tags.is_enum);
+    low + 8 * bit(tags.is_explicit) + 16 * bit(tags.is_signed)
+}
+
+fn bit(is_set: bool) -> u64
+    ensures value { result ≡ cond is_set 1 0 }
+    ensures small { result ≤ 1 }
+{
+    if is_set { 1 } else { 0 }
+}
+
+fn pack_bytes(low: u64, high: u64) -> u64
+    requires { low < 256 × high < 256 }
+    ensures { result ≡ low + 256 * high }
+{
+    low + 0x100 * high
+}
+
+/// Four numbers of 16 bits, from the lowest.
+fn pack(a: u64, b: u64, c: u64, d: u64) -> Option<u64>
+    ensures { IfSome result (IsPacked a b c d) }
+{
+    if a > 0xFFFF || b > 0xFFFF || c > 0xFFFF || d > 0xFFFF {
+        return None;
+    }
+    Some(a + 0x1_0000 * b + 0x1_0000_0000 * c + 0x1_0000_0000_0000 * d)
+}
+
+// ## Offsets
+
+fn all_offsets<'a>(listed: List<'a, List<'a, Ty>>, shape: &Shape) -> Result<Vec<u64>, Error>
+    ensures { IfOk result λ it. AreOffsets listed shape.now (length listed) it }
+{
+    let variants = unpack(listed);
+
+    let mut all = Vec::new();
+    for variant in 0..variants.len() {
+        add_offsets(&mut all, shape, variant, length_at(&variants, variant))?;
+    }
+    Ok(all)
+}
+
+fn length_at<'a>(variants: &Vec<List<'a, Ty>>, variant: usize) -> usize
+    requires { variant < length variants.now }
+    ensures { result ≡ length (get_or variants.now variant []) }
+{
+    variants[variant].len()
+}
+
+fn add_offsets(all: &mut Vec<u64>, shape: &Shape, variant: usize, count: usize) -> Result<(), Error>
+    ensures { OnOk result (AddsOffsets shape.now variant count all.old all.new) }
+{
+    if variant > 0xFFFF {
+        return Err(Error::TooManyMembers);
+    }
+
+    let mut own = offsets_of(shape, variant as u32);
+    if own.len() != count {
+        return Err(Error::Inconsistent);
+    }
+    all.append(&mut own);
+    Ok(())
+}
+
+fn offsets_of(shape: &Shape, variant: u32) -> Vec<u64>
+    ensures { HasOffsets shape.now variant result (count_in shape.now variant) }
+{
+    let count = field_count(shape, variant);
+
+    let mut own = Vec::new();
+    for index in 0..count {
+        own.push(field_offset(shape, variant, index));
+    }
+    own
+}
+
+fn field_count(shape: &Shape, variant: u32) -> u64
+    ensures { result ≡ count_in shape.now variant }
+{
+    match shape.field_count(variant) {
+        Some(count) => count,
+        None => 0,
+    }
+}
+
+fn field_offset(shape: &Shape, variant: u32, index: u64) -> u64
+    requires { index < count_in shape.now variant }
+    ensures { result ≡ offset_at shape.now variant index }
+{
+    shape.offset(variant, index).unwrap()
+}
+
+// ## Tags
+
+#[derive(Clone, Copy)]
+pub(crate) struct Tags {
+    size: u64,
+    is_enum: bool,
+    is_explicit: bool,
+    is_signed: bool,
+    first: u64,
+    packed: u64,
+}
+
+/// From `lowest` on, `count` variants have the tags from `first` on. Any other tag means `other`.
+#[derive(Clone, Copy)]
+pub(crate) struct Run {
+    first: u64,
+    lowest: u64,
+    count: u64,
+    other: u64,
+}
+
+fn tags_for(definition: &TypeDefinition<'_>, shape: &Shape) -> Result<Tags, Error>
+    ensures { IfOk result (AreTags (type_definition_of definition.now) shape.now) }
+{
+    let (size, count) = (shape.tag().size(), shape.variant_count());
+    if !is_width(size) || count as usize != definition.variants.len() {
+        return Err(Error::Inconsistent);
+    }
+
+    let words = words_of(definition.repr.discriminants.copy());
+    if is_explicit(shape, &words) {
+        return explicit_tags(shape, size, &words, tag_size(definition.repr.tag));
+    }
+    consecutive_tags(shape, size, has_tag_words(definition))
+}
+
+fn is_explicit(shape: &Shape, words: &Vec<u64>) -> bool
+    ensures { result ≡ true → IsInFront shape.now }
+{
+    is_in_front(shape) && !are_indexes(words, shape.variant_count() as usize)
+}
+
+fn is_in_front(shape: &Shape) -> bool
+    ensures { result ≡ true → IsInFront shape.now }
+{
+    match shape.untagged() {
+        Some(_) => false,
+        None => shape.tag().size() > 0,
+    }
+}
+
+/// `given` is the size of the `repr`'s tag, or zero.
+fn explicit_tags(shape: &Shape, size: u64, words: &Vec<u64>, given: u64) -> Result<Tags, Error>
+    requires { IsWidth size × IsInFront shape.now }
+    ensures { IfOk result (AreExplicit shape.now size words.now given) }
+{
+    let is_signed = any_negative(shape, words);
+    if !suits(given, size) {
+        return Err(Error::Inconsistent);
+    }
+
+    check_explicit(shape, size, words, given == 0, is_signed)?;
+    Ok(Tags {
+        size,
+        is_enum: true,
+        is_explicit: true,
+        is_signed,
+        first: 0,
+        packed: 0,
+    })
+}
+
+fn suits(given: u64, size: u64) -> bool
+    ensures { result ≡ true → 0 < given → given ≡ size }
+{
+    given == 0 || given == size
+}
+
+fn any_negative(shape: &Shape, words: &Vec<u64>) -> bool {
+    for variant in 0..shape.variant_count() {
+        let is_negative = word_at(words, variant as usize) > i64::MAX as u64;
+        if is_negative && shape.tag_of_variant(variant).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_explicit(
+    shape: &Shape,
+    size: u64,
+    words: &Vec<u64>,
+    extends: bool,
+    is_signed: bool,
+) -> Result<(), Error>
+    requires { IsWidth size }
+    ensures {
+        OnOk result
+          (AllCut shape.now size words.now extends is_signed (variants_in shape.now))
+    }
+{
+    for variant in 0..shape.variant_count() {
+        let word = word_at(words, variant as usize);
+        if !is_cut(
+            shape.tag_of_variant(variant),
+            size,
+            word,
+            extends,
+            is_signed,
+        ) {
+            return Err(Error::Inconsistent);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the tag is the word's low bytes, and gives the word back if it has to.
+fn is_cut(tag: Option<u64>, size: u64, word: u64, extends: bool, is_signed: bool) -> bool
+    requires { IsWidth size }
+    ensures { result ≡ true → IsCut size word extends is_signed (to_maybe tag) }
+{
+    let Some(number) = tag else { return true };
+    if low_bytes(word, size) != number {
+        return false;
+    }
+    gives_back(number, size, word, extends, is_signed)
+}
+
+fn gives_back(tag: u64, size: u64, word: u64, extends: bool, is_signed: bool) -> bool
+    requires { IsWidth size }
+    ensures { result ≡ true → extends ≡ true → extended is_signed size tag ≡ word }
+{
+    !extends || extend(tag, tag_count(size), is_signed) == word as u128
+}
+
+fn tag_count(size: u64) -> u128
+    requires { IsWidth size }
+    ensures value { result ≡ 256 ^ size }
+    ensures small { result ≤ 2 ^ 64 }
+{
+    low_bytes(u64::MAX, size) as u128 + 1
+}
+
+fn extend(tag: u64, count: u128, is_signed: bool) -> u128
+    requires { count ≤ 2 ^ 64 }
+    ensures { result ≡ cond (is_signed && leb (count / 2) tag) (tag + 2 ^ 64 - count) tag }
+{
+    if is_signed && count / 2 <= tag as u128 {
+        tag as u128 + 0x1_0000_0000_0000_0000 - count
+    } else {
+        tag as u128
+    }
+}
+
+fn consecutive_tags(shape: &Shape, size: u64, is_enum: bool) -> Result<Tags, Error>
+    requires { IsWidth size }
+    ensures { IfOk result (AreConsecutive shape.now size) }
+{
+    let run = run_of(shape);
+    let Some(packed) = pack(run.lowest, run.count, run.other, 0) else {
+        return Err(Error::TooManyMembers);
+    };
+
+    if !has_ends(shape, run) || !has_kind(run, size, is_enum) {
+        return Err(Error::Inconsistent);
+    }
+
+    check_run(shape, size, run)?;
+    Ok(Tags {
+        size,
+        is_enum,
+        is_explicit: false,
+        is_signed: false,
+        first: run.first,
+        packed,
+    })
+}
+
+fn run_of(shape: &Shape) -> Run {
+    if is_in_front(shape) {
+        return Run {
+            first: 0,
+            lowest: 0,
+            count: shape.variant_count() as u64,
+            other: crate::format::NO_VARIANT as u64,
+        };
+    }
+
+    let mut run = Run {
+        first: 0,
+        lowest: 0,
+        count: 0,
+        other: shape.untagged().unwrap_or(0) as u64,
+    };
+    for variant in 0..shape.variant_count() {
+        run = run_with(run, variant as u64, shape.tag_of_variant(variant));
+    }
+    run
+}
+
+fn run_with(run: Run, variant: u64, tag: Option<u64>) -> Run
+    requires { run.lowest ≤ variant × variant < 2 ^ 32 }
+    ensures { result.lowest ≤ variant }
+{
+    match tag {
+        Some(first) if run.count == 0 => Run {
+            first,
+            lowest: variant,
+            count: 1,
+            other: run.other,
+        },
+        Some(_) => Run {
+            count: variant - run.lowest + 1,
+            ..run
+        },
+        None => run,
+    }
+}
+
+fn has_ends(shape: &Shape, run: Run) -> bool
+    ensures { result ≡ true → HasEnds shape.now run }
+{
+    if run.lowest as u128 + run.count as u128 > shape.variant_count() as u128 {
+        return false;
+    }
+    match shape.untagged() {
+        Some(variant) => variant as u64 == run.other,
+        None => true,
+    }
+}
+
+/// A struct has no tag words, so its only variant has to need none.
+fn has_kind(run: Run, size: u64, is_enum: bool) -> bool
+    ensures kind { result ≡ true → is_enum ≡ false → size + run.count + run.other ≡ 0 }
+    ensures fits { run.first < 2 ^ 64 }
+{
+    is_enum || (size == 0 && run.count == 0 && run.other == 0)
+}
+
+fn check_run(shape: &Shape, size: u64, run: Run) -> Result<(), Error>
+    requires { IsWidth size }
+    ensures { OnOk result (AllInRun shape.now size run (variants_in shape.now)) }
+{
+    for variant in 0..shape.variant_count() {
+        if !is_in_run(shape, size, run, variant) {
+            return Err(Error::Inconsistent);
+        }
+    }
+    Ok(())
+}
+
+fn is_in_run(shape: &Shape, size: u64, run: Run, variant: u32) -> bool
+    requires { IsWidth size }
+    ensures { result ≡ true → IsInRun shape.now size run variant (tag_of shape.now variant) }
+{
+    match shape.tag_of_variant(variant) {
+        Some(tag) => has_tag(size, run, variant as u64, tag),
+        None => needs_no_tag(shape, run, variant as u64),
+    }
+}
+
+fn has_tag(size: u64, run: Run, variant: u64, tag: u64) -> bool
+    requires { IsWidth size }
+    ensures { result ≡ true → HasOwnTag size run variant tag }
+{
+    if !is_tagged(run, variant) {
+        return false;
+    }
+
+    let steps = variant - run.lowest;
+    low_bytes(steps, size) == steps && low_bytes(sum(run.first, steps), size) == tag
+}
+
+fn sum(a: u64, b: u64) -> u64
+    ensures { result ≡ (a + b) % 2 ^ 64 }
+{
+    ((a as u128 + b as u128) % 0x1_0000_0000_0000_0000) as u64
+}
+
+fn needs_no_tag(shape: &Shape, run: Run, variant: u64) -> bool
+    ensures { result ≡ true → in_run run variant ≡ true → to_maybe shape.now.untagged ≡ none }
+{
+    match shape.untagged() {
+        Some(_) => !is_tagged(run, variant),
+        None => true,
+    }
+}
+
+fn is_tagged(run: Run, variant: u64) -> bool
+    ensures { result ≡ in_run run variant }
+{
+    run.lowest <= variant
+        && (variant as u128) < run.lowest as u128 + run.count as u128
+        && variant != run.other
+}

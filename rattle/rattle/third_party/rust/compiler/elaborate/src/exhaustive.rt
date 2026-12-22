@@ -1,0 +1,813 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! Whether some patterns match every value, by Maranget's method.
+
+mod constants;
+mod missing;
+mod overlap;
+
+ghost { from Rattle.elaborate.specs.Internal.Trees use Agree, HasCells, HasSimpleRow, HasSplit };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, HasTy, HasTys };
+ghost { from Rattle.typeck.specs.Ids use Column, HasExpr, HasPattern, HasRun };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::Error;
+use crate::context::Context;
+use crate::subtrees::Patterns;
+use base::SmallVec;
+pub(crate) use constants::variant_of_value;
+pub(crate) use overlap::{may_both_match, may_overlap};
+use typeck::{ClosedTree, Expr, ExprKind, Pattern, PatternKind, Run};
+use types::{Head, IntTy, LangItem, Scalar, Ty};
+
+/// A pattern for each value that is still to be matched, with the next one last. `None` is `_`.
+type Row = SmallVec<Option<Pattern>>;
+
+/// A row whose next pattern isn't a binding and has no alternatives.
+#[derive(Drop)]
+struct SimpleRow {
+    rest: Row,
+    next: Option<Pattern>,
+}
+
+/// A set of values that each pattern of a column either matches all of, or none of, at the top.
+#[derive(Clone, Copy)]
+enum Case {
+    Variant(u32),
+    /// A variant inside a struct, whose field may be hidden. Only a constant names it.
+    Wrapped(u32),
+    /// A number's position among those of its type.
+    Number(u128),
+    /// A slice's or an array's length. The greatest of a column stands for all longer ones too.
+    Length(usize),
+    /// An address-sized integer that only a wider target has.
+    Below,
+    Above,
+    /// What only a wildcard matches.
+    Other,
+}
+
+/// Rows that have to cover each case of their next value.
+#[derive(Drop)]
+struct Split {
+    rows: Vec<SimpleRow>,
+    ty: Ty,
+    other_types: SmallVec<Ty>,
+    /// How many columns of each case are known to be valid. They come first.
+    valid_columns: usize,
+    /// Those that are left, with the next one last.
+    cases: Vec<Case>,
+}
+
+/// Two patterns for one value.
+#[derive(Clone, Copy)]
+struct Pair {
+    left: Pattern,
+    right: Pattern,
+    /// One of the pairs that a `|` makes has to match. Of those that fields make, each one has to.
+    is_alternative: bool,
+}
+
+/// A value behind a pointer isn't known to be valid, so there even an empty variant needs a pattern.
+pub(crate) fn covers_everything(
+    cx: &mut Context<'_>,
+    tree: &ClosedTree<'_>,
+    patterns: &[Pattern],
+    ty: Ty,
+    is_valid: bool,
+) -> Result<(), Error>
+    requires known {
+        Agree cx.old.types tree.now × All (HasPattern tree.now) patterns.now × HasTy cx.old.types ty
+    }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    for &pattern in patterns {
+        if needs_no_test(cx, tree, pattern) {
+            return Ok(());
+        }
+    }
+
+    let mut rows = Vec::with_capacity(patterns.len());
+    for &pattern in patterns {
+        rows.push(SmallVec::from_slice(&[Some(pattern)]));
+    }
+    let valid_columns = if is_valid || cx.variant_count(ty) == 0 {
+        1
+    } else {
+        0
+    };
+    covers(cx, tree, &rows, &[ty], valid_columns)
+}
+
+pub(crate) fn needs_no_test(cx: &Context<'_>, tree: &ClosedTree<'_>, pattern: Pattern) -> bool
+    requires known { Agree cx.now.types tree.now × HasPattern tree.now pattern }
+{
+    none_needs_a_test(cx, tree, Patterns::new(tree, pattern))
+}
+
+pub(crate) fn fields_need_no_test(cx: &Context<'_>, tree: &ClosedTree<'_>, fields: Run) -> bool
+    requires known { Agree cx.now.types tree.now × HasRun tree.now Column.subpatterns fields }
+{
+    none_needs_a_test(cx, tree, Patterns::over(tree, fields))
+}
+
+fn none_needs_a_test(cx: &Context<'_>, tree: &ClosedTree<'_>, mut walk: Patterns<'_>) -> bool
+    requires known { Agree cx.now.types tree.now × (walk ≡ tree.now) }
+{
+    while let Some((pattern, kind)) = walk.next() {
+        match kind {
+            PatternKind::Wild | PatternKind::Binding(_, _, None) => {}
+            PatternKind::Deref(inner) => walk.push(inner),
+            PatternKind::Construct(_, fields) if has_one_variant(cx, tree.pattern_ty(pattern)) => {
+                walk.enter(fields)
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn has_one_variant(cx: &Context<'_>, ty: Ty) -> bool
+    requires known { HasTy cx.now.types ty }
+{
+    cx.variant_count(ty) == 1 && !cx.may_gain_variants(ty)
+}
+
+/// A field's subpattern, unless it is left to `..`.
+pub(crate) fn field_pattern(tree: &ClosedTree<'_>, fields: Run, wanted: usize) -> Option<Pattern>
+    requires known { HasRun tree.now Column.subpatterns fields }
+    ensures typed { IfSome result (HasPattern tree.now) }
+{
+    for &(index, field) in tree.subpatterns(fields) {
+        if index as usize == wanted {
+            return Some(field);
+        }
+    }
+    None
+}
+
+fn covers(
+    cx: &mut Context<'_>,
+    tree: &ClosedTree<'_>,
+    rows: &[Row],
+    types: &[Ty],
+    valid_columns: usize,
+) -> Result<(), Error>
+    requires known {
+        Agree cx.old.types tree.now
+        × All (HasCells tree.now) rows.now
+        × HasTys cx.old.types types.now
+    }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let mut open = Vec::new();
+    let mut may_cover = split(cx, tree, rows, types, valid_columns, &mut open);
+    while may_cover
+        && let Some(mut last) = open.pop()
+    {
+        if let Some(case) = last.cases.pop() {
+            let (remaining, next_types) = in_case(cx, tree, &last, case);
+            let still_valid = last.valid_columns;
+            open.push(last);
+            may_cover = split(
+                cx,
+                tree,
+                &remaining,
+                next_types.as_slice(),
+                still_valid,
+                &mut open,
+            );
+        }
+    }
+    if may_cover {
+        Ok(())
+    } else {
+        Err(missing::error_at(cx, tree, &open))
+    }
+}
+
+/// Adds the cases that are left to check. It is false if no row is left for some value.
+fn split(
+    cx: &mut Context<'_>,
+    tree: &ClosedTree<'_>,
+    rows: &[Row],
+    types: &[Ty],
+    valid_columns: usize,
+    open: &mut Vec<Split>,
+) -> bool
+    requires known {
+        Agree cx.old.types tree.now
+        × All (HasCells tree.now) rows.now
+        × HasTys cx.old.types types.now
+        × All (HasSplit cx.old.types tree.now) open.old
+    }
+    ensures extends { Extends cx.old.types cx.new.types }
+    ensures typed { All (HasSplit cx.new.types tree.now) open.new }
+{
+    let Some((&ty, other_types)) = types.split_last() else {
+        return !rows.is_empty();
+    };
+
+    let mut simple = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some((&next, rest)) = row.as_slice().split_last()
+            && !matches_all(cx, tree, row.as_slice())
+        {
+            simplify(tree, rest, next, &mut simple);
+        } else {
+            return true;
+        }
+    }
+
+    let is_valid = other_types.len() < valid_columns;
+    let still_valid = valid_after(cx, ty, other_types.len(), valid_columns);
+    let mut cases = cases(cx, tree, &simple, ty, is_valid);
+    if cases.len() > 1 && has_unnamed_value(cx, tree, &simple, &cases, ty, is_valid) {
+        // Only the wildcards match that value, and if they cover it, they cover the others.
+        cases = vec![Case::Other];
+    }
+    cases.reverse();
+    open.push(Split {
+        rows: simple,
+        ty,
+        other_types: SmallVec::from_slice(other_types),
+        valid_columns: still_valid,
+        cases,
+    });
+    true
+}
+
+/// Whether some case has a value, and no pattern but a wildcard matches it.
+fn has_unnamed_value(
+    cx: &mut Context<'_>,
+    tree: &ClosedTree<'_>,
+    rows: &[SimpleRow],
+    cases: &[Case],
+    ty: Ty,
+    is_valid: bool,
+) -> bool
+    requires known {
+        Agree cx.old.types tree.now × All (HasSimpleRow tree.now) rows.now × HasTy cx.old.types ty
+    }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    for &case in cases {
+        if !is_named(cx, tree, rows, case) && !(is_valid && has_empty_field(cx, ty, case)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_named(cx: &Context<'_>, tree: &ClosedTree<'_>, rows: &[SimpleRow], case: Case) -> bool
+    requires known { Agree cx.now.types tree.now × All (HasSimpleRow tree.now) rows.now }
+{
+    for row in rows {
+        let is_match = match case {
+            Case::Length(length) => tested_elements(cx, tree, row.next, length).is_some(),
+            _ => matches_case(cx, tree, row.next, case),
+        };
+        if is_match && row.next.is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_empty_field(cx: &mut Context<'_>, ty: Ty, case: Case) -> bool
+    requires known { HasTy cx.old.types ty }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let Case::Variant(variant) = case else {
+        return false;
+    };
+    if cx.is_union(ty) {
+        return false;
+    }
+    for &field in cx.fields(ty, variant).as_slice() {
+        if is_uninhabited(cx, field, 8) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_uninhabited(cx: &mut Context<'_>, ty: Ty, depth: usize) -> bool
+    requires known { HasTy cx.old.types ty }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    if cx.may_gain_variants(ty) || cx.is_union(ty) {
+        return false;
+    }
+    let count = cx.variant_count(ty);
+    if count == 0 {
+        return true;
+    }
+    if depth == 0 || count != 1 {
+        return false;
+    }
+    for &field in cx.fields(ty, 0).as_slice() {
+        if is_uninhabited(cx, field, depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many columns are known to be valid once the last one gives way to its parts.
+fn valid_after(cx: &Context<'_>, ty: Ty, others: usize, valid_columns: usize) -> usize
+    requires known { HasTy cx.now.types ty }
+{
+    if others < valid_columns && !is_reference(cx, ty) {
+        usize::MAX
+    } else {
+        valid_columns.min(others)
+    }
+}
+
+pub(crate) fn is_reference(cx: &Context<'_>, ty: Ty) -> bool
+    requires known { HasTy cx.now.types ty }
+{
+    cx.access(ty).is_some()
+        || matches!(
+            cx.lang_of(ty),
+            Some(LangItem::RefSlice | LangItem::MutSlice)
+        )
+}
+
+/// The rows that match a case, and the types of what they go on to match.
+fn in_case(
+    cx: &mut Context<'_>,
+    tree: &ClosedTree<'_>,
+    split: &Split,
+    case: Case,
+) -> (Vec<Row>, SmallVec<Ty>)
+    requires known { Agree cx.old.types tree.now × HasSplit cx.old.types tree.now split.now }
+    ensures typed {
+        Extends cx.old.types cx.new.types
+        × All (HasCells tree.now) result.0
+        × HasTys cx.new.types result.1
+    }
+{
+    if let Case::Length(length) = case {
+        return of_length(cx, tree, split, length);
+    }
+    let (types, field_count) = with_fields(cx, split.other_types.as_slice(), split.ty, case);
+    (rows_for(cx, tree, &split.rows, case, field_count), types)
+}
+
+/// Some types followed by those of a case's fields, from the last back, and how many those are.
+fn with_fields(cx: &mut Context<'_>, others: &[Ty], ty: Ty, case: Case) -> (SmallVec<Ty>, usize)
+    requires known { HasTys cx.old.types others.now × HasTy cx.old.types ty }
+    ensures typed { Extends cx.old.types cx.new.types × HasTys cx.new.types result.0 }
+{
+    let mut types = SmallVec::from_slice(others);
+    let Case::Variant(variant) = case else {
+        return (types, 0);
+    };
+    if cx.is_union(ty) {
+        return union_fields(cx, types, ty);
+    }
+    let fields = cx.fields(ty, variant);
+    for &field in fields.as_slice().iter().rev() {
+        types.push(field);
+    }
+    (types, fields.len())
+}
+
+/// A union has one case, with a column for each field, and a pattern names one of them.
+fn union_fields(cx: &mut Context<'_>, mut types: SmallVec<Ty>, ty: Ty) -> (SmallVec<Ty>, usize)
+    requires known { HasTys cx.old.types types.now × HasTy cx.old.types ty }
+    ensures typed { Extends cx.old.types cx.new.types × HasTys cx.new.types result.0 }
+{
+    let count = cx.definition(ty).map_or(0, |it| it.variants().len());
+    for variant in (0..count).rev() {
+        let fields = cx.fields(ty, variant as u32);
+        for &field in fields.as_slice().iter().rev() {
+            types.push(field);
+        }
+    }
+    (types, count)
+}
+
+fn rows_for(
+    cx: &Context<'_>,
+    tree: &ClosedTree<'_>,
+    rows: &[SimpleRow],
+    case: Case,
+    field_count: usize,
+) -> Vec<Row>
+    requires known { Agree cx.now.types tree.now × All (HasSimpleRow tree.now) rows.now }
+    ensures typed { All (HasCells tree.now) result }
+{
+    let mut remaining = Vec::with_capacity(rows.len());
+    for row in rows {
+        if matches_case(cx, tree, row.next, case) {
+            let is_union = row.next.is_some_and(|it| cx.is_union(tree.pattern_ty(it)));
+            remaining.push(specialize(tree, row, field_count, is_union));
+        }
+    }
+    remaining
+}
+
+/// For a slice or an array. Only the elements that some row tests become columns.
+fn of_length(
+    cx: &Context<'_>,
+    tree: &ClosedTree<'_>,
+    split: &Split,
+    length: usize,
+) -> (Vec<Row>, SmallVec<Ty>)
+    requires known { Agree cx.now.types tree.now × HasSplit cx.now.types tree.now split.now }
+    ensures typed { All (HasCells tree.now) result.0 × HasTys cx.now.types result.1 }
+{
+    let mut indices = Vec::new();
+    for row in &split.rows {
+        if let Some(tested) = tested_elements(cx, tree, row.next, length) {
+            for &(index, _) in &tested {
+                indices.push(index);
+            }
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices.reverse();
+
+    let element = cx.types.child(split.ty, 0);
+    let mut types = SmallVec::from_slice(split.other_types.as_slice());
+    for _ in &indices {
+        types.push(element);
+    }
+    let mut remaining = Vec::with_capacity(split.rows.len());
+    for it in &split.rows {
+        if let Some(cells) = with_elements(cx, tree, it, length, &indices) {
+            remaining.push(cells);
+        }
+    }
+    (remaining, types)
+}
+
+/// Replaces a row's next pattern with those of some elements, unless it is for another length.
+fn with_elements(
+    cx: &Context<'_>,
+    tree: &ClosedTree<'_>,
+    row: &SimpleRow,
+    length: usize,
+    indices: &[usize],
+) -> Option<Row>
+    requires known { Agree cx.now.types tree.now × HasSimpleRow tree.now row.now }
+    ensures typed { IfSome result (HasCells tree.now) }
+{
+    let tested = tested_elements(cx, tree, row.next, length)?;
+    let mut cells = SmallVec::from_slice(row.rest.as_slice());
+    for &index in indices {
+        cells.push(match tested.iter().position(|it| it.0 == index) {
+            Some(found) => Some(tested[found].1),
+            None => None,
+        });
+    }
+    Some(cells)
+}
+
+/// Each with its index, unless the pattern is for another length.
+fn tested_elements(
+    cx: &Context<'_>,
+    tree: &ClosedTree<'_>,
+    cell: Option<Pattern>,
+    length: usize,
+) -> Option<Vec<(usize, Pattern)>>
+    requires known { Agree cx.now.types tree.now × IfSome cell (HasPattern tree.now) }
+    ensures typed { IfSome result (λ all. All (λ it. HasPattern tree.now it.1) all) }
+{
+    let Some(pattern) = cell else {
+        return Some(Vec::new());
+    };
+    let (parts, rest) = match tree.pattern_kind(pattern) {
+        PatternKind::Construct(_, parts)
+            if cx.types.head(tree.pattern_ty(pattern)) == Head::Array => { (parts, u32::MAX) }
+        PatternKind::Slice(parts, None, _) if tree.subpatterns(parts).len() == length => {
+            (parts, u32::MAX)
+        }
+        PatternKind::Slice(parts, Some(rest), _)
+            if cx.difference(tree.subpatterns(parts).len(), 1) <= length => { (parts, rest) }
+        _ => return None,
+    };
+
+    let (all, mut tested) = (tree.subpatterns(parts), Vec::new());
+    for &(position, part) in all {
+        if !needs_no_test(cx, tree, part) {
+            let index = if position < rest {
+                position as usize
+            } else {
+                let from_end = cx.difference(all.len(), position as usize);
+                cx.difference(length, from_end)
+            };
+            tested.push((index, part));
+        }
+    }
+    Some(tested)
+}
+
+fn matches_all(cx: &Context<'_>, tree: &ClosedTree<'_>, row: &[Option<Pattern>]) -> bool
+    requires known { Agree cx.now.types tree.now × HasCells tree.now row.now }
+{
+    for &cell in row {
+        if matches!(cell, Some(pattern) if !needs_no_test(cx, tree, pattern)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Adds a row for each alternative of the next pattern, without its bindings.
+fn simplify(
+    tree: &ClosedTree<'_>,
+    rest: &[Option<Pattern>],
+    next: Option<Pattern>,
+    rows: &mut Vec<SimpleRow>,
+)
+    requires known {
+        HasCells tree.now rest.now
+        × IfSome next (HasPattern tree.now)
+        × All (HasSimpleRow tree.now) rows.old
+    }
+    ensures typed { All (HasSimpleRow tree.now) rows.new }
+{
+    let Some(whole) = next else {
+        return rows.push(simple_row(rest, None));
+    };
+    let mut walk = Patterns::new(tree, whole);
+    while let Some((pattern, kind)) = walk.next() {
+        match kind {
+            PatternKind::Wild | PatternKind::Binding(_, _, None) => {
+                rows.push(simple_row(rest, None))
+            }
+            PatternKind::Binding(_, _, Some(inner)) => walk.push(inner),
+            PatternKind::Or(alternatives) => walk.enter(alternatives),
+            _ => rows.push(simple_row(rest, Some(pattern))),
+        }
+    }
+}
+
+fn simple_row(rest: &[Option<Pattern>], next: Option<Pattern>) -> SimpleRow
+    ensures { (result.rest ≡ rest.now) × (result.next ≡ next) }
+{
+    SimpleRow {
+        rest: SmallVec::from_slice(rest),
+        next,
+    }
+}
+
+fn cases(
+    cx: &mut Context<'_>,
+    tree: &ClosedTree<'_>,
+    rows: &[SimpleRow],
+    ty: Ty,
+    is_valid: bool,
+) -> Vec<Case>
+    requires known {
+        Agree cx.old.types tree.now × All (HasSimpleRow tree.now) rows.now × HasTy cx.old.types ty
+    }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let mut column = SmallVec::new();
+    for row in rows {
+        if let Some(pattern) = row.next {
+            column.push(pattern);
+        }
+    }
+
+    let mut cases = past_the_ends(cx.types.head(ty));
+    let may_exist = !is_valid || !is_uninhabited(cx, ty, 8);
+    if cx.may_gain_variants(ty) || column.is_empty() && may_exist {
+        cases.push(Case::Other);
+    } else if cx.types.head(ty) == Head::Array {
+        // An array's patterns have their elements' indices, so no length is read.
+        cases.push(Case::Length(0));
+    } else if let Some(enough) = enough_elements(cx, tree, column.as_slice()) {
+        for length in 0..=enough {
+            cases.push(Case::Length(length));
+        }
+    } else if let Some(last) = last_position(cx.types.head(ty)) {
+        for number in starts(cx, tree, column.as_slice(), last) {
+            cases.push(Case::Number(past_surrogates(cx.types.head(ty), number)));
+        }
+    } else {
+        add_variants(cx, tree, column.as_slice(), ty, &mut cases);
+    }
+    cases
+}
+
+fn add_variants(
+    cx: &Context<'_>,
+    tree: &ClosedTree<'_>,
+    column: &[Pattern],
+    ty: Ty,
+    cases: &mut Vec<Case>,
+)
+    requires known {
+        Agree cx.now.types tree.now × All (HasPattern tree.now) column.now × HasTy cx.now.types ty
+    }
+{
+    match constants::variant_count_of(cx, tree, column) {
+        Some(count) if cx.variant_count(ty) == 1 => {
+            for position in 0..count {
+                cases.push(Case::Wrapped(position));
+            }
+        }
+        _ => {
+            for variant in 0..cx.variant_count(ty) {
+                cases.push(Case::Variant(variant));
+            }
+        }
+    }
+}
+
+/// The set of patterns that match a number shrinks only at these, just after one of them ends.
+fn starts(cx: &Context<'_>, tree: &ClosedTree<'_>, column: &[Pattern], last: u128) -> Vec<u128>
+    requires known { Agree cx.now.types tree.now × All (HasPattern tree.now) column.now }
+{
+    let mut starts = vec![0];
+    for &pattern in column {
+        if let Some((_, high)) = range(cx, tree, pattern)
+            && high < last
+        {
+            starts.push(high + 1);
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+/// A length past which no slice pattern of the column tells slices apart by their length.
+fn enough_elements(cx: &Context<'_>, tree: &ClosedTree<'_>, column: &[Pattern]) -> Option<usize>
+    requires known { All (HasPattern tree.now) column.now }
+{
+    let (mut past_exact, mut front, mut back): (usize, usize, usize) = (0, 0, 0);
+    let mut has_slice = false;
+    for &pattern in column {
+        let PatternKind::Slice(parts, rest, _) = tree.pattern_kind(pattern) else {
+            continue;
+        };
+        has_slice = true;
+        let count = tree.subpatterns(parts).len();
+        match rest {
+            Some(position) => {
+                front = front.max(position as usize);
+                back = back.max(cx.difference(count, position as usize + 1));
+            }
+            None => past_exact = past_exact.max(count + 1),
+        }
+    }
+    if has_slice {
+        Some(past_exact.max(front.saturating_add(back)))
+    } else {
+        None
+    }
+}
+
+fn matches_case(cx: &Context<'_>, tree: &ClosedTree<'_>, next: Option<Pattern>, case: Case) -> bool
+    requires known { Agree cx.now.types tree.now × IfSome next (HasPattern tree.now) }
+{
+    let Some(pattern) = next else {
+        return true;
+    };
+    if let Some((position, _)) = constants::variant_of(cx, tree, pattern) {
+        return match case {
+            Case::Variant(wanted) => position == wanted
+                && cx.variant_count(tree.pattern_ty(pattern)) > 1,
+            Case::Wrapped(wanted) => position == wanted,
+            _ => false,
+        };
+    }
+    match (tree.pattern_kind(pattern), case) {
+        (PatternKind::Deref(_), _) => true,
+        (PatternKind::Construct(variant, _), Case::Variant(wanted)) => {
+            variant == wanted || cx.is_union(tree.pattern_ty(pattern))
+        }
+        (PatternKind::Between(low, ..), Case::Below) => low.is_none(),
+        (PatternKind::Between(_, high, _), Case::Above) => high.is_none(),
+        (_, Case::Number(number)) => {
+            matches!(range(cx, tree, pattern), Some((low, high)) if low <= number && number <= high)
+        }
+        _ => false,
+    }
+}
+
+/// Replaces a row's next pattern with one for each of its fields.
+fn specialize(tree: &ClosedTree<'_>, row: &SimpleRow, field_count: usize, is_union: bool) -> Row
+    requires known { HasSimpleRow tree.now row.now }
+    ensures typed { HasCells tree.now result }
+{
+    let mut cells = SmallVec::from_slice(row.rest.as_slice());
+    for index in (0..field_count).rev() {
+        cells.push(part_of(tree, row.next, index, is_union));
+    }
+    cells
+}
+
+/// A union's pattern has its one field in the column of that field's variant.
+fn part_of(tree: &ClosedTree<'_>, cell: Option<Pattern>, index: usize, is_union: bool) -> Option<Pattern>
+    requires known { IfSome cell (HasPattern tree.now) }
+    ensures typed { IfSome result (HasPattern tree.now) }
+{
+    match tree.pattern_kind(cell?) {
+        PatternKind::Deref(inner) => Some(inner),
+        PatternKind::Construct(variant, fields) if is_union => {
+            if variant as usize == index { field_pattern(tree, fields, 0) } else { None }
+        }
+        PatternKind::Construct(_, fields) => field_pattern(tree, fields, index),
+        _ => None,
+    }
+}
+
+fn range(cx: &Context<'_>, tree: &ClosedTree<'_>, pattern: Pattern) -> Option<(u128, u128)>
+    requires known { Agree cx.now.types tree.now × HasPattern tree.now pattern }
+{
+    match tree.pattern_kind(pattern) {
+        PatternKind::Equal(value) => Some((position(cx, tree, value)?, position(cx, tree, value)?)),
+        PatternKind::Between(low, high, is_inclusive) => {
+            let first = match low {
+                Some(constant) => position(cx, tree, constant)?,
+                None => 0,
+            };
+            let last = match high {
+                Some(constant) if is_inclusive => position(cx, tree, constant)?,
+                Some(constant) => position(cx, tree, constant)?.checked_sub(1)?,
+                None => last_position(cx.types.head(tree.pattern_ty(pattern)))?,
+            };
+            Some((first, last))
+        }
+        _ => None,
+    }
+}
+
+/// Refuses a range whose known ends leave nothing between them.
+pub(crate) fn check_range(cx: &mut Context<'_>, tree: &ClosedTree<'_>, pattern: Pattern)
+    requires known { Agree cx.old.types tree.now × HasPattern tree.now pattern }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    if is_empty_range(cx, tree, pattern) == Some(true) {
+        cx.report(tree.pattern_span(pattern), Error::EmptyRange);
+    }
+}
+
+fn is_empty_range(cx: &Context<'_>, tree: &ClosedTree<'_>, pattern: Pattern) -> Option<bool>
+    requires known { Agree cx.now.types tree.now × HasPattern tree.now pattern }
+{
+    let PatternKind::Between(low, high, is_inclusive) = tree.pattern_kind(pattern) else {
+        return None;
+    };
+    let first = match low {
+        Some(constant) => position(cx, tree, constant)?,
+        None => 0,
+    };
+    let end = position(cx, tree, high?)?;
+    Some(first > end || (first == end && !is_inclusive))
+}
+
+/// The value of a computed constant isn't known here, so it covers nothing.
+fn position(cx: &Context<'_>, tree: &ClosedTree<'_>, constant: Expr) -> Option<u128>
+    requires known { Agree cx.now.types tree.now × HasExpr tree.now constant }
+{
+    let bits = match tree.kind(constant) {
+        ExprKind::WideConstant(bits) => bits.get(),
+        _ => cx.bits_of(tree, constant)? as u128,
+    };
+    let head = cx.types.head(tree.ty(constant));
+    let last = last_position(head)?;
+    let is_signed = matches!(head, Head::Scalar(Scalar::Int(int)) if int.is_signed());
+    Some(if is_signed {
+        (bits & last) ^ (last / 2 + 1)
+    } else {
+        bits
+    })
+}
+
+/// Only open ranges cover an address-sized integer, so that a `match` holds on every target.
+fn past_the_ends(head: Head) -> Vec<Case> {
+    match head {
+        Head::Scalar(Scalar::Int(IntTy::Usize)) => vec![Case::Above],
+        Head::Scalar(Scalar::Int(IntTy::Isize)) => vec![Case::Below, Case::Above],
+        _ => Vec::new(),
+    }
+}
+
+/// No `char` is a surrogate.
+fn past_surrogates(head: Head, position: u128) -> u128 {
+    match (head, position) {
+        (Head::Scalar(Scalar::Char), 0xD800..0xE000) => 0xE000,
+        _ => position,
+    }
+}
+
+fn last_position(head: Head) -> Option<u128> {
+    match head {
+        Head::Scalar(Scalar::Bool) => Some(1),
+        Head::Scalar(Scalar::Char) => Some(char::MAX as u128),
+        Head::Scalar(Scalar::Int(int)) => Some(int.mask()),
+        _ => None,
+    }
+}

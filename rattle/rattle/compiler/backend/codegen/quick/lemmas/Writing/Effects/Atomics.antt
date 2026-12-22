@@ -1,0 +1,347 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lines round an atomic instruction.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Accessing use
+    CanPoint, Points, Synchronizes, displaced, words_at
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanMove, CanRead, Fetches, IsGiven, Reaches, Runs, Spares, Suits, Symbols, Writes, scratch,
+    word_at
+from Rattle.flat.specs.Internal.Writing.Forms use
+    IsMemory, IsWidth, instruction, mem_of, sync_of, width_of, xmm
+from Rattle.flat.specs.Internal.Writing.Moving use address_in
+from Rattle.flat.specs.Lemmas.Writing.Effects.Addresses use
+    can_point, displaced_base, displaced_form
+from Rattle.flat.specs.Lemmas.Writing.Effects.Syncing use Accesses, adds, loads, span, swaps
+from Rattle.flat.specs.Lemmas.Writing.Lines.Floating use gives_bits, takes_bits
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    address_kept, adds_nothing, adds_then, float_register, gpr_kept, reaches_less, reaches_now,
+    reaches_then, register_fits, spares_less, spares_now, spares_then, spent_is_scratch,
+    still_readable, word_kept, word_register
+from Rattle.flat.specs.Lemmas.Writing.Lines.Sides use
+    IsWordPlace, is_word_place, suited_is_apart, word_can_move, word_is_moved
+from Rattle.flat.specs.Written use Adds
+from Rattle.flat.types use emit-Place as Place, encode-Encoder as Encoder, encode-Rm as Rm
+from Rattle.flat_ir.specs.Lemmas.Numbers use among_cases
+from Rattle.flat_ir.specs.Program use Program, atomic_of, is_among
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Selected use is_straight, register
+from Rattle.flat_machine.specs.Internal.Shows use register_word
+from Rattle.flat_machine.specs.Lines use Line, plain
+from Rattle.machine.types use Size, Width
+from Rattle.o3_interface.specs.Names use Atomic, compare_swap, release_store
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Inst, Mem-Type as Mem, Op-Type as Machine-Op
+from Rattle.x64_theory.specs.Lemmas.Keeps use exec-Kept
+from RattleLanguage.Options use all
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleTables.Table use IsIn
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+span_is : (width : ℕ) → IsWidth width → span (width_of width) ≡ width
+span_is _ (inl one) = rw one refl
+span_is _ (inr (inl two)) = rw two refl
+span_is _ (inr (inr (inl four))) = rw four refl
+span_is _ (inr (inr (inr eight))) = rw eight refl
+
+pub suited_fits : (program : Program) (index : ℕ) (core : Core) (place : Place)
+    → IsWellFormed core
+    → Suits program index place
+    → word_at core place < 2 ^ 64
+suited_fits _ _ core (Place.Register own) fits _ = register_fits core own fits
+suited_fits _ _ core (Place.Slot _) fits _ = load_bytes-lt core.mem fits.2 8 _
+suited_fits _ _ _ (Place.Constant _) _ suits = suits.2
+suited_fits _ _ _ (Place.Frame _) _ _ = omega
+
+same_word : (core other : Core) (number : ℕ)
+    → (¬ (number ≡ 0) → other.gpr number ≡ core.gpr number)
+    → other.vec ≡ core.vec
+    → ¬ (number ≡ 0)
+    → register_word other number ≡ register_word core number
+same_word _ _ _ words vectors later = rw (words later, vectors)
+
+abbrev pub IsExchange : (which : ℕ) → Type 0
+IsExchange which =
+    ¬ (atomic_of which ≡ release_store)
+    × ¬ (atomic_of which ≡ compare_swap)
+    × ((w : Width) (place : Mem) (words : List ℕ)
+        → Accesses w place words (atomic_of which) 0
+            (Inst.Sync (sync_of which) w place (register 0)))
+
+pub is_exchange : (which : ℕ) → is_among [ 0, 2, 3 ] which ≡ true → IsExchange which
+is_exchange = among_cases IsExchange [ 0, 2, 3 ] ((λ never. cc, λ never. cc, loads),
+    ((λ never. cc, λ never. cc, swaps), ((λ never. cc, λ never. cc, adds), tt)))
+
+mod _ (program : Program) (op : Op) (pointer operand third : Place)
+    (given : IsGiven program op pointer operand) (suits : Suits program op.c third)
+    (kind : op.kind ≡ Kind.Atomic) where
+  abbrev word : Rm
+  word = displaced pointer 11 0
+
+  are_words : IsWordPlace pointer × IsWordPlace operand × IsWordPlace third
+  are_words =
+      let sides = rw kind at given.has_right_sides in
+      (is_word_place program given.any_is_zero op.a pointer given.has_first (grind_qf only sides),
+        is_word_place program given.any_is_zero op.b operand given.has_second (grind_qf only sides),
+        is_word_place program given.any_is_zero op.c third suits (grind_qf only (sides, kind)))
+
+  pub fields : IsWidth op.width × (op.x ≤ 4)
+  fields = grind_qf only (rw kind at given.is_valid)
+
+  base_is : (word.base < 16) × ((word.base ≡ 11) ⊎ ¬ IsIn word.base scratch)
+  base_is = displaced_base pointer 11 0 are_words.0 omega
+
+  pub can_point_here : (11 < 16) × (word.base < 16) × CanPoint pointer
+  can_point_here = (omega, base_is.0, can_point program op.a pointer given.has_first)
+
+  pub word_is_memory : IsMemory word
+  word_is_memory =
+      let (no_index, no_scale, _) = displaced_form pointer 11 0 omega in
+      (base_is.0, omega only no_index, omega only no_scale, λ _. no_scale)
+
+  pub can_fetch_operand : CanMove 0 operand
+  can_fetch_operand = word_can_move 0 omega operand are_words.1
+
+  pub can_fetch_third : (spare : ℕ) → spare < 16 → CanMove spare third
+  can_fetch_third spare is_word = word_can_move spare is_word third are_words.2
+
+  abbrev CanReadAll : Symbols → Core → Type 0
+  CanReadAll _ core = CanRead core pointer × CanRead core operand × CanRead core third
+
+  -- `spare` has the third word, and waits in `xmm15`. It is `rax` if there is none.
+  pub record IsReady (spare : ℕ) (start now : Core) : Type 0 where
+    pub fits : IsWellFormed now
+    pub names : address_in now word ≡ word_at start pointer
+    pub has_operand : now.gpr 0 ≡ word_at start operand
+    pub has_third :
+        ¬ (spare ≡ 0)
+        → (now.gpr spare ≡ word_at start third) × (register_word now 31 ≡ start.gpr spare)
+    pub kept : (number : ℕ)
+        → number < 32
+        → ¬ IsIn number (spare ∷ scratch)
+        → register_word now number ≡ register_word start number
+    pub kept_whole : (number : ℕ)
+        → (16 ≤ number) × (number < 32)
+        → ¬ IsIn number (spare ∷ scratch)
+        → now.vec (number - 16) ≡ start.vec (number - 16)
+
+  abbrev pub Prepares : (spare : ℕ) → List Line → Type 0
+  Prepares spare =
+      Runs CanReadAll λ _ start now. Spares (spare ∷ scratch) start now × IsReady spare start now
+
+  pub prepares : (first second : List Line)
+      → Points pointer 11 0 first
+      → Fetches 0 operand second
+      → Prepares 0 (first ++ second)
+  prepares _ _ points fetches place core are_low fits reads =
+      reaches_then (points place core are_low fits reads.0) λ one (spent, names).
+        let spares =
+          spares_less scratch (spares_less [ 11 ] spent (spent_is_scratch pointer 11))
+            λ _ is. grind_qf only is in
+        reaches_less
+          (fetches place one are_low spares.0.fits
+            (still_readable spares.0 grind_qf operand reads.1))
+          λ two (spared, fetched).
+            let both =
+              spares_less (0 ∷ scratch) (spares_then spares spared λ _ is. grind_qf only is)
+                λ _. inr in
+            (both,
+              record {
+                fits = spared.0.fits;
+                names =
+                    address_kept spared.0 word word_is_memory (grind_qf only base_is.1)
+                      (inl (displaced_form pointer 11 0 omega).0)
+                    ∙ omega only
+                        (names, suited_fits program op.a core pointer fits given.has_first);
+                has_operand =
+                    sym (word_register two 0 omega)
+                    ∙ fetched (word_is_moved 0 omega operand)
+                    ∙ word_kept spares operand
+                        (suited_is_apart program op.b operand given.has_second);
+                has_third = λ never. absurd (never refl);
+                kept = both.0.registers;
+                kept_whole = both.0.vectors;
+              })
+
+  pub prepares_third : (spare : ℕ) (first last : List Line)
+      → ((spare ≡ 1) ⊎ (spare ≡ 2)) × ¬ (word.base ≡ spare)
+      → Prepares 0 first
+      → Fetches spare third last
+      → Prepares spare
+          (first ++ [ instruction (Machine-Op.ToXmm Size.S64 (xmm 31) (register spare)) ] ++ last)
+  prepares_third spare _ _ (which, apart) ready fetches place core are_low fits reads =
+      let is_word : spare < 16 = omega only which in
+      reaches_then
+        {Midway = λ two.
+          Spares scratch core two × IsReady 0 core two × (register_word two 31 ≡ core.gpr spare)}
+        (reaches_then (ready place core are_low fits reads) λ one (spent, was).
+          let spares = spares_less scratch spent λ _ is. grind_qf only is in
+          reaches_less (takes_bits place one spares.0.fits 31 (omega, omega) Size.S64 spare)
+            λ two sets.
+              let both = spares_then spares sets.spares λ _ is. grind_qf only is in
+              let held = gpr_kept spares.0 spare is_word (grind_qf only which) in
+              (both,
+                record {
+                  fits = both.0.fits;
+                  names =
+                      address_kept sets.spares.0 word word_is_memory (grind_qf only base_is.0)
+                        (inl (displaced_form pointer 11 0 omega).0)
+                      ∙ was.names;
+                  has_operand = gpr_kept sets.spares.0 0 omega grind_qf ∙ was.has_operand;
+                  has_third = λ never. absurd (never refl);
+                  kept = λ number real other. both.0.registers number real λ is. other (inr is);
+                  kept_whole =
+                      λ number float other. both.0.vectors number float λ is. other (inr is);
+                },
+                float_register two 31 (omega, omega) ∙ omega only (sets.has, held, fits.0 spare)))
+        λ two (spares, was, saved).
+          reaches_less
+            (fetches place two are_low spares.0.fits
+              (still_readable spares.0 grind_qf third reads.2))
+            λ new (spared, fetched).
+              let both =
+                spares_then (spares_less (spare ∷ scratch) spares λ _. inr) spared
+                  λ _ is. grind_qf only is in
+              (both,
+                record {
+                  fits = spared.0.fits;
+                  names =
+                      address_kept spared.0 word word_is_memory (grind_qf only apart)
+                        (inl (displaced_form pointer 11 0 omega).0)
+                      ∙ was.names;
+                  has_operand = gpr_kept spared.0 0 omega (grind_qf only which) ∙ was.has_operand;
+                  has_third = λ _.
+                      (sym (word_register new spare is_word)
+                          ∙ fetched (word_is_moved spare is_word third)
+                          ∙ word_kept spares third (suited_is_apart program op.c third suits),
+                        spared.0.registers 31 omega (grind_qf only which) ∙ saved);
+                  kept = both.0.registers;
+                  kept_whole = both.0.vectors;
+                })
+
+  -- They bring `spare` back.
+  abbrev Restores : (spare : ℕ) → List Line → Type 0
+  Restores spare last =
+      (place : Symbols) (core : Core)
+      → IsWellFormed core
+      → Reaches place last core λ new.
+        Spares [ spare ] core new
+        × (new.gpr 0 ≡ core.gpr 0)
+        × (¬ (spare ≡ 0) → register_word new spare ≡ register_word core 31)
+
+  synchronizes :
+      {old one two new : Encoder} (spare : ℕ) (operation : Atomic) (it : Inst) (last : List Line)
+      → spare ≤ 2
+      → (atomic_of op.x ≡ operation)
+        × (operation ≡ release_store → op.x ≡ 1)
+        × (operation ≡ compare_swap → ¬ (spare ≡ 0))
+      → ((words : List ℕ) → Accesses (width_of op.width) (mem_of word) words operation spare it)
+      → Writes old one (Prepares spare)
+      → Adds one two [ plain it ]
+      → Adds two new last × (all is_straight last ≡ true) × Restores spare last
+      → Synchronizes op pointer operand third old new
+  synchronizes spare operation it last small (is_operation, is_store, takes_third) accesses first
+        second (added, straight, restores) =
+      let size = span_is op.width fields.0 in
+      record {
+        first = first.lines;
+        instruction = it;
+        last = last;
+        adds = adds_then first.adds (adds_then second added);
+        are_straight = (first.are_straight, straight);
+        Ready = IsReady spare;
+        prepares = λ place core are_low fits reads.
+            reaches_less (first.does place core are_low fits reads) λ _ (spares, ready).
+              (spares_less _ spares λ _ is. grind_qf only (is, small),
+                λ _. record {
+                  fits = ready.fits;
+                  names = ready.names;
+                  has_operand = ready.has_operand;
+                  has_third = ready.has_third;
+                  kept = ready.kept;
+                  kept_whole = ready.kept_whole;
+                });
+        accesses = λ start now ready aligned. rw is_operation (
+            rw size at (
+              (accesses (words_at op pointer operand third start)).makes now ready.names
+                (rw size aligned)));
+        finishes = λ place start now seen later rights after (are_bytes, still_bytes) ready ran.
+            let before : Core = record now { mem = seen } in
+            let fits : IsWellFormed before = (ready.fits.0, ready.fits.1, are_bytes) in
+            let did =
+              (accesses (words_at op pointer operand third start)).does before after fits
+                (ready.names, ready.has_operand) (λ is. (ready.has_third (takes_third is)).0) ran in
+            let after_fits = (exec-Kept it 0 before after fits ran).1 in
+            let next : Core = record after.core { mem = later; perm = rights } in
+            let same =
+              λ (number : ℕ). same_word before next number (did.registers number) did.vectors in
+            (rw is_operation (rw size at did.bytes),
+              reaches_less (restores place next (after_fits.0, after_fits.1, still_bytes))
+                λ new (spares, has_result, restored).
+                  ((record {
+                    fits = spares.0.fits;
+                    rights = spares.0.rights;
+                    registers = λ number real other.
+                        let cases : (number ≡ spare) ⊎ ¬ (number ≡ spare) = omega in
+                        let later_one : ¬ (number ≡ 0) = grind_qf only other in
+                        elim cases [
+                          | inl is_spare ↦
+                              let used : ¬ (spare ≡ 0) = omega only (is_spare, later_one) in
+                              rw is_spare (
+                                restored used
+                                ∙ same 31 omega
+                                ∙ (ready.has_third used).1
+                                ∙ sym (word_register start spare (omega only small)))
+                          | inr differs ↦
+                              spares.0.registers number real (grind_qf only differs)
+                              ∙ same number later_one
+                              ∙ ready.kept number real (grind_qf only (differs, other))
+                        ];
+                    vectors = λ number float other.
+                        let differs : ¬ (number ≡ spare) = omega only (float, small) in
+                        spares.0.vectors number float (grind_qf only differs)
+                        ∙ ap (λ (table : ℕ → ℕ). table (number - 16)) did.vectors
+                        ∙ ready.kept_whole number float (grind_qf only (differs, other));
+                  },
+                      spares.1),
+                    λ answers.
+                      rw (has_result, is_operation)
+                        (rw size at (did.result λ is. answers (is_store is)))));
+      }
+
+  pub synchronizes_plainly : {old one new : Encoder} (operation : Atomic) (it : Inst)
+      → (atomic_of op.x ≡ operation)
+        × (operation ≡ release_store → op.x ≡ 1)
+        × ¬ (operation ≡ compare_swap)
+      → ((words : List ℕ) → Accesses (width_of op.width) (mem_of word) words operation 0 it)
+      → Writes old one (Prepares 0)
+      → Adds one new [ plain it ]
+      → Synchronizes op pointer operand third old new
+  synchronizes_plainly {new = new} operation it (is_operation, is_store, other) accesses first
+        second =
+      synchronizes 0 operation it [] omega (is_operation, is_store, λ is. absurd (other is))
+        accesses first second (adds_nothing new, refl,
+          λ _ _ fits. reaches_now (spares_now [ 0 ] fits, refl, λ never. absurd (never refl)))
+
+  pub synchronizes_with_third : {old one two new : Encoder} (spare : ℕ) (it : Inst)
+      → (spare ≡ 1) ⊎ (spare ≡ 2)
+      → op.x ≡ 4
+      → ((words : List ℕ) → Accesses (width_of op.width) (mem_of word) words compare_swap spare it)
+      → Writes old one (Prepares spare)
+      → Adds one two [ plain it ]
+      → Adds two new [ instruction (Machine-Op.FromXmm Size.S64 (register spare) (xmm 31)) ]
+      → Synchronizes op pointer operand third old new
+  synchronizes_with_third spare it which is_last accesses first second last =
+      synchronizes spare compare_swap it _ (omega only which)
+        (ap atomic_of is_last, λ never. cc, λ _. omega only which) accesses first second (last,
+          refl,
+          λ place core fits.
+            reaches_less (gives_bits place core fits spare (omega only which) Size.S64 31) λ _ sets.
+              (sets.spares, gpr_kept sets.spares.0 0 omega (grind_qf only which),
+                λ _. sets.has ∙ sym (float_register core 31 (omega, omega))))

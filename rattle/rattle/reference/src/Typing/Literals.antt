@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Classes of types, and what a literal means.
+
+use Rattle.syntax.specs.Literals as Token
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use Float, Format
+from RattleIeee.Round use round
+use RattleLanguage.Syntax as Mir
+use RattleLanguage.Value
+from RattleLemmas.Lists use prefix_length
+from RattleReference.Prelude use
+    Bool, List, Option, Text, [], any, false, filter, get_or, length, map, none, not, only_if, skip,
+    some, suc, take, true, unwrap_or, zero, ℕ, if◌then◌else◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌, ◌≤◌
+from RattleReference.Traits use is_in_range
+from RattleReference.Types use
+    Ty, any_float, any_integer, has_head, head, of_char, of_dyn, of_pointer, of_scalar, of_slice,
+    of_str
+from RattleReference.Typing.Tree use Literal, bytes, fraction, truth
+
+abbrev pub is_integer : Ty → Bool
+is_integer τ = is_in_range any_integer (head τ)
+
+abbrev pub is_float : Ty → Bool
+is_float τ = is_in_range any_float (head τ)
+
+abbrev pub is_pointer : Ty → Bool
+is_pointer τ = elim (head τ) [ of_pointer _ ↦ true | _ ↦ false ]
+
+abbrev pub is_unsized : Ty → Bool
+is_unsized τ = has_head of_slice τ || has_head of_str τ || has_head of_dyn τ
+
+abbrev pub is_scalar : Ty → Bool
+is_scalar τ = elim (head τ) [ of_scalar _ ↦ true | of_char ↦ true | _ ↦ is_integer τ || is_float τ ]
+
+abbrev pub is_signed : Ty → Bool
+is_signed τ = elim (head τ) [
+  | of_scalar (Mir.int it) ↦ Value.is_signed it
+  | of_scalar Mir.isize ↦ true
+  | _ ↦ is_float τ
+]
+
+abbrev digits_in : Text → List ℕ
+digits_in token = filter (λ it. it < 10) (map Token.digit_value token)
+
+abbrev append_digits : ℕ → List ℕ → ℕ
+append_digits so_far [] = so_far
+append_digits so_far (digit ∷ rest) = append_digits (10 * so_far + digit) rest
+
+abbrev pub decimal : (is_negative : Bool) → Text → Literal
+decimal is_negative token =
+    let point = Token.digits_end token 0 10 in
+    let end = Token.fraction_end token point in
+    let digits = append_digits 0 (digits_in (take end token)) in
+    let divisor = 10 ^ length (digits_in (skip point (take end token))) in
+    let scale = 10 ^ append_digits 0 (digits_in (skip end token)) in
+    if any (λ it. it == b'-') token
+    then fraction is_negative digits (divisor * scale)
+    else fraction is_negative (digits * scale) divisor
+
+abbrev utf8 : (code : ℕ) → Text
+utf8 code =
+    let part = λ (shift : ℕ). 0x80 + code / 2 ^ shift % 64 in
+    if code < 0x80 then [ code ]
+    else if code < 0x800 then [ 0xc0 + code / 2 ^ 6, part 0 ]
+    else if code < 0x10000 then [ 0xe0 + code / 2 ^ 12, part 6, part 0 ]
+    else [ 0xf0 + code / 2 ^ 18, part 12, part 6, part 0 ]
+
+abbrev continued : ℕ → Text → ℕ
+continued code [] = code
+continued code (byte ∷ rest) = continued (64 * code + byte % 64) rest
+
+-- Of one character in UTF-8.
+abbrev pub code_point : Text → ℕ
+code_point (first ∷ next ∷ rest) = continued (first % 2 ^ (5 - length rest)) (next ∷ rest)
+code_point ascii = get_or ascii 0 0
+
+abbrev hexadecimal : Text → ℕ
+hexadecimal digits = unwrap_or (Token.append_digits 16 none digits) 0
+
+-- What follows a backslash gives these bytes, and is this long.
+abbrev escape : Text → Text × ℕ
+escape source =
+    let first = get_or source 0 0 in
+    let brace = prefix_length (λ it. not (it == b'}')) source in
+    if first == b'x' then ([ hexadecimal (skip 1 (take 3 source)) ], 3)
+    else if first == b'u' then (utf8 (hexadecimal (skip 2 (take brace source))), brace + 1)
+    else if first == b'\n' then ([], prefix_length (λ it. it ≤ b' ') source)
+    else ([ unwrap_or (Token.escaped first) first ], 1)
+
+abbrev pub unescaped : (ignored : ℕ) → Text → Text
+unescaped _ [] = []
+unescaped (suc ignored) (_ ∷ rest) = unescaped ignored rest
+unescaped zero (first ∷ rest) = elim (first == b'\\') [
+  | true ↦ let it = escape rest in it.0 ++ unescaped it.1 rest
+  | false ↦ first ∷ unescaped 0 rest
+]
+
+abbrev integer_bits : (is_signed : Bool) (width : ℕ) (is_negative : Bool) → ℕ → Option ℕ
+integer_bits true width true n = only_if (n ≤ 2 ^ (width - 1)) ((2 ^ width - n) % 2 ^ width)
+integer_bits true width false n = only_if (n < 2 ^ (width - 1)) n
+integer_bits false width is_negative n = only_if (n < 2 ^ width && not is_negative) n
+
+abbrev finite_bits : Format → Float → Option ℕ
+finite_bits _ (Float.inf _) = none
+finite_bits format number = some (to_bits format number)
+
+-- It is `none` if the literal doesn't fit the type.
+abbrev pub literal_bits : Ty → Literal → Option ℕ
+literal_bits _ (truth value) = some (if value then 1 else 0)
+literal_bits _ (bytes _) = none
+literal_bits τ (fraction is_negative n d) = elim (head τ) [
+  | of_char ↦ some n
+  | of_scalar (Mir.float format) ↦ finite_bits format (round format is_negative n d)
+  | of_scalar (Mir.maybe_nan format) ↦ finite_bits format (round format is_negative n d)
+  | of_scalar (Mir.int it) ↦ integer_bits (is_signed τ) (Value.width it) is_negative n
+  | _ ↦ if is_integer τ then integer_bits (is_signed τ) 64 is_negative n else none
+]

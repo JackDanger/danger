@@ -1,0 +1,402 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The parts of the backend give what the runtime's theorem asks of one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Follows use Follows
+from Rattle.assembler.specs.Running use the_processor
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.base.specs.Item use item_id
+from Rattle.link.specs.Link use definitions_of, is_cache, is_code, is_thread_local, suits
+from Rattle.link.specs.Loading use file_of
+from Rattle.linux.specs.Internal.Executable use IsExecutableOf
+from Rattle.linux.specs.Lemmas.Executable use chip_of
+from Rattle.linux.specs.Settings use launched
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.File use image_has_code
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, address_of, code_is_loaded, image_of, linked_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use
+    IsIn, first_is_in, holds_of_one, index_is_in
+from Rattle.runtime_theory.specs.Lemmas.Memory.Locals use FitsRoom
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use each_weaken
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use IsBacked, IsServed, build_with
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Core use HasOffsets, backed_is_executable
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Early use starts_no_items
+from Rattle.x64_refinement.specs.Convention use not_passed
+from Rattle.x64_refinement.specs.Interface use Interface, symbol_in
+use Rattle.x86_processor.specs.Instruction as Processor
+use RattleBehavior.Behavior
+from RattleBehavior.Locals use layout_of_local
+from RattleDenotation.Operations use call
+from RattleFunction.Function use CallSite, Implements, routine_of
+from RattleFunction.Processor use Routine, function
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use no_instances
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use FunctionId, StaticId, Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Text use codes
+from RattleMini.Code use is_valid
+from RattleMini.Control use compiled, function_code
+from RattleMini.Data use local_contents
+from RattleMini.Item use
+    Item, Places, descriptor_item, function_item, local_item, static_item, table_item
+from RattleMini.Linker.Directory use Hints, offset_of, places
+from RattleMini.Linker.Slots use is_from_runtime, named
+from RattleMini.Program use
+    as_contents, code_for, define, is_among, is_complete, main_callee, may_keep, program_of,
+    runtime_or_nothing, usual_config
+from RattleMini.Source use Source
+from RattleMini.Symbols use symbol_at, symbol_for
+from RattleMiniProof.Data.Descriptors use has_descriptors
+from RattleMiniProof.Data.Given use Defines, IsGiven
+use RattleMiniProof.Data.Statics
+from RattleMiniProof.Data.Tables use has_tables
+from RattleMiniProof.Functions use simulates
+from RattleMiniProof.Host use Host, IsAt, any_view, item_for, no_cache, runner_of
+from RattleMiniProof.Link use still_runtime
+from RattleMiniProof.Link.Claim use IsLinked, whole
+from RattleMiniProof.Machine.Placed use At
+from RattleMiniProof.Runtime use IsLinkable, can_link, is_runtime
+from RattleMiniProof.Theorem.Checks use
+    has_runtime, statics_are_distinct, statics_are_kept, statics_are_listed
+from RattleThreads.Build use Region, setting_of
+from native.List use get_or
+from std.Bool use false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+use std.Option
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev way_in : Places → Callee → (way : ℕ) → Option Symbol
+way_in known callee (suc zero) = symbol_for known (function_item callee)
+way_in _ _ _ = none
+
+abbrev interface_at : (image : ℕ) → Places → Interface
+interface_at image known = record {
+  Tables = Unit;
+  cache = no_cache image known;
+  view = λ _. any_view;
+  declared = λ _. record { parameters = []; result = not_passed };
+  returns_by_size = false;
+  way_in = way_in known;
+  system_call_id = λ name. item_id [ codes name ];
+}
+
+append-nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+append-nil [] = refl
+append-nil (first ∷ rest) = ap (λ it. first ∷ it) (append-nil rest)
+
+not_local : (contents : Contents)
+    → not (is_thread_local contents) || (is_code contents || is_cache contents) ≡ true
+    → is_thread_local contents ≡ false
+not_local (Kinds.ThreadLocal _ _) never = absurd (cc only never)
+not_local _ _ = refl
+
+mod _ (source : Source) (ids : List StaticId) (hints : Hints)
+    (complete : is_complete source ids (places hints) ≡ true) where
+  abbrev given : Behavior.Source
+  given = record {
+    program = program_of source ids;
+    main = call (main_callee source) [] (scalar (Ty.int u8));
+    config = usual_config;
+  }
+
+  mod _ (is_for_x86 : source.declarations.target ≡ x86_64) (bytes : List ℕ)
+      (linked : IsLinked hints
+        (runtime_or_nothing source ids (places hints))
+        (define source ids (places hints))
+        bytes) where
+    abbrev object : Object
+    object =
+        whole hints (runtime_or_nothing source ids (places hints))
+          (define source ids (places hints))
+
+    defines_local : (item : Item) (offset id : ℕ)
+        → symbol_at item offset ≡ Symbol.ThreadLocal id
+        → (contents : Contents) → define source ids (places hints) item offset ≡ some contents
+        → local_contents source.declarations id ≡ some contents
+    unfolding define
+    defines_local (local_item own) _ id same contents found =
+        let is_it : own ≡ id = cc only same in rw is_it at found
+    defines_local _ _ _ never _ _ = absurd (cc only never)
+
+    local_fits : (it : Definition) (id : StaticId)
+        → symbol_of it ≡ Symbol.ThreadLocal id
+        → local_contents source.declarations id ≡ some it.contents
+        → FitsRoom source.declarations it
+    local_fits it id = Statics.local_fits source.declarations id it
+
+    record Serves : Type 0 where
+      it : IsServed given [ object ]
+      is_main : it.main ≡ source.main
+      has_entry : symbol_for (places hints) (function_item (main_callee source)) ≡ some it.entry
+      is_plain : (it.is_runtime.ids ≡ []) × (it.is_runtime.holes ≡ [])
+
+    served : Serves
+    served =
+        let made = has_runtime source ids (places hints) complete in
+        let definitions = runtime_or_nothing source ids (places hints) tt in
+        let entry = Symbol.Function made.main_offset in
+        let small : Object = record { definitions = definitions ++ []; imports = [] } in
+        let (it, no_ids, no_holes) =
+          still_runtime small object
+            (λ own inside.
+              subst (λ all. IsIn all own) (append-nil object.definitions)
+                (linked.has_runtime own
+                  (subst (λ all. IsIn all own) (append-nil definitions) inside)))
+            (is_runtime (λ _. true) entry usual_config definitions made.is_made refl [] []) in
+        record {
+          it = record {
+            main = source.main;
+            entry = entry;
+            has_main = refl;
+            object = object;
+            is_linked = first_is_in object [];
+            wanted = λ _. true;
+            has_enough = λ _ _ _ _ _ _. refl;
+            is_runtime = it;
+          };
+          is_main = refl;
+          has_entry = rw made.has_main;
+          is_plain = (no_ids, no_holes);
+        }
+
+    fits_room : (it : Definition)
+        → IsIn (definitions_of [ object ]) it
+        → (symbol : Symbol) → symbol_of it ≡ symbol
+        → suits symbol it.contents ≡ true
+        → FitsRoom source.declarations it
+    fits_room it inside (Symbol.ThreadLocal id) is _ = elim (linked.are_known it inside) [
+      | inl ours ↦
+          let made = has_runtime source ids (places hints) complete in
+          let linkable =
+            holds_of_one
+              (IsLinkable (Symbol.Function made.main_offset)
+                (runtime_or_nothing source ids (places hints) tt))
+              (can_link (λ _. true) _ usual_config.stack_size _ made.is_made).1 ours in
+          absurd (elim linkable.is_own [
+            | inl (_, other) ↦ cc only (is, other)
+            | inr other ↦ cc only (is, other)
+          ])
+      | inr own ↦ local_fits it id is (
+          defines_local own.item own.offset id (sym own.has_symbol ∙ is) it.contents
+            own.has_contents)
+    ]
+    fits_room it _ _ is passes = rw is (not_local it.contents (grind_qf only passes))
+
+    locals_fit : All (FitsRoom source.declarations) (definitions_of [ object ])
+    locals_fit i d inside =
+        let it = get_or (definitions_of [ object ]) i d in
+        fits_room it (index_is_in _ i d inside) _ refl
+          (linked.can_link.can_lay_out.are_placeable i d inside).0.0
+
+    mod _ (run : Behavior.Source) (same_program : run.program ≡ given.program)
+        (chip : Processor.Host) (follows : Follows (x86_chip chip)) (mapped : Mapped)
+        (same_objects : mapped.objects ≡ [ object ])
+        (same_instances : mapped.instances ≡ no_instances)
+        (offsets : HasOffsets
+          (λ symbol offset. offset ≡ offset_of hints symbol)
+          mapped.program.offset) where
+      abbrev interface : Interface
+      interface = interface_at mapped.program.base (places hints)
+
+      is_there : (item : Item) (offset : ℕ)
+          → places hints item ≡ some offset
+          → (mapped.program.offset (symbol_at item offset) ≡ offset) × (offset < 2 ^ 31)
+      is_there item offset found =
+          let (same, is_small, is_ours) = linked.is_there item offset found in
+          (offsets (symbol_at item offset) is_ours ∙ same, is_small)
+
+      defines : (item : Item) (offset : ℕ)
+          → places hints item ≡ some offset
+          → is_from_runtime item ≡ false
+          → Defines mapped item offset (define source ids (places hints) item offset)
+      defines item offset found is_ours =
+          let (contents, is_defined, is_item) = linked.defines item offset found is_ours in
+          record {
+            it = named (symbol_at item offset) contents;
+            is_item = rw same_objects is_item;
+            has_symbol = refl;
+            has_contents = is_defined;
+          }
+
+      places_fit : (item : Item) (offset : ℕ)
+          → places hints item ≡ some offset
+          → offset < 2 ^ 31 × mapped.program.base + offset + 8 < 2 ^ 47
+      places_fit item offset found =
+          let bounds = mapped.program.has_bounds in
+          omega only (is_there item offset found, bounds.in_user_space,
+            bounds.last (symbol_at item offset) (linked.is_there item offset found).2)
+
+      names_item : (routine : Routine) (item : Item) (offset : ℕ)
+          → item_for routine ≡ some item
+          → places hints item ≡ some offset
+          → symbol_in interface routine ≡ some (symbol_at item offset)
+      names_item (function callee _ (suc zero)) item offset same found =
+          let is_it = some-injective (function_item callee) item same in
+          rw (← is_it) (rw (rw (← is_it) at found))
+      names_item (function _ _ zero) _ _ never _ = absurd (cc only never)
+      names_item (function _ _ (suc (suc _))) _ _ never _ = absurd (cc only never)
+      names_item _ _ offset same _ = ap (λ found. bind found λ it. some (symbol_at it offset)) same
+
+      has_entry : (space : Space) (routine : Routine) (item : Item) (address : ℕ)
+          → item_for routine ≡ some item
+          → IsAt mapped.program.base (places hints) item address
+          → (image_of mapped space (symbol_in interface)).entry routine ≡ some address
+      unfolding Option.bind
+      has_entry _ routine item _ same (offset, found, is_at) =
+          rw (names_item routine item offset same found, (is_there item offset found).0, is_at)
+
+      is_given : IsGiven mapped run.program (places hints) (is_among ids)
+      unfolding define
+      is_given = record {
+        is_for_x86 = (λ i. (same_program i).declarations.target) ∙ is_for_x86;
+        is_there = is_there;
+        descriptor = λ callee offset found. defines (descriptor_item callee) offset found refl;
+        table = λ it offset found. rw same_program (defines (table_item it) offset found refl);
+        tables_differ = λ a b offset first second.
+            let same = linked.places_differ (table_item a) (table_item b) offset first second in
+            cc only same;
+        local = λ id offset found. rw same_program (defines (local_item id) offset found refl);
+        statics = rw same_program (
+            each_weaken _ _
+              (λ item kept.
+                let it = defines (static_item item.id) kept.offset kept.is_placed kept.is_own in
+                record {
+                  it = it.it;
+                  is_item = it.is_item;
+                  has_symbol = it.has_symbol;
+                  has_contents =
+                      rw kept.is_found at
+                        (bind_found (only_if (is_among ids item.id) tt) _ it.has_contents).2;
+                })
+              _ (statics_are_kept source ids (places hints) complete));
+        are_listed = rw same_program (statics_are_listed source ids (places hints) complete);
+      }
+
+      local_offset : (space : Space) (id : StaticId) (address : ℕ) (it : Layout)
+          → IsAt mapped.program.base (places hints) (local_item id) address
+          → layout_of_local run.program.declarations id ≡ some it
+          → (image_of mapped space (symbol_in interface)).thread_local_offset id it.size it.align
+            ≡ some address
+      local_offset space = Statics.local_offset mapped is_given space (symbol_in interface)
+
+      abbrev host_in : Space → Region → Host (linked_of mapped)
+      host_in space region = record {
+        chip = x86_chip chip;
+        follows = follows;
+        places = places hints;
+        setting = setting_of (build_with run chip mapped space interface) region;
+        has_code = image_has_code mapped space (symbol_in interface);
+        is_for_x86 = is_given.is_for_x86;
+        is_not_null = omega only mapped.program.has_bounds.is_above_null;
+        places_fit = places_fit;
+        has_no_instances = λ callee i. same_instances i callee;
+        entry = has_entry space;
+        static_address =
+            λ id _ (offset, found, is_at). rw ((is_there (static_item id) offset found).0, is_at);
+        local_offset = local_offset space;
+        has_tables = has_tables mapped is_given space (symbol_in interface);
+      }
+
+      was_entered : (space : Space) (site : CallSite) (address : ℕ)
+          → (image_of mapped space (symbol_in interface)).entry (routine_of site) ≡ some address
+          → (offset : ℕ) × (site.way ≡ 1) × (places hints (function_item site.callee) ≡ some offset)
+      unfolding Option.bind
+      was_entered _ site address = by_way site.way
+        where
+          by_way : (way : ℕ)
+              → bind (way_in (places hints) site.callee way) (λ it. some (address_of mapped it))
+                ≡ some address
+              → (offset : ℕ) × (way ≡ 1) × (places hints (function_item site.callee) ≡ some offset)
+          by_way (suc zero) found =
+              let (_, named, _) = bind_found (way_in (places hints) site.callee 1) _ found in
+              let (offset, placed, _) =
+                bind_found (places hints (function_item site.callee)) _ named in
+              (offset, refl, placed)
+          by_way zero never = absurd (cc only never)
+          by_way (suc (suc _)) never = absurd (cc only never)
+
+      has_function : (callee : Callee) (offset : ℕ)
+          → places hints (function_item callee) ≡ some offset
+          → At
+              (linked_of mapped).text
+              (function_code source.declarations (places hints) source.functions callee offset)
+              (mapped.program.base + offset)
+      unfolding define code_for function_code
+      has_function callee offset found =
+          let code =
+            function_code source.declarations (places hints) source.functions callee offset in
+          let it = defines (function_item callee) offset found refl in
+          let own = source.functions callee.id in
+          let body = compiled source.declarations (places hints) own callee offset in
+          let (made, has_made, is_made) =
+            bind_found (code_for source ids (places hints) (function_item callee) offset) _
+              it.has_contents in
+          let (_, _, kept) = bind_found (may_keep source.declarations own callee body) _ has_made in
+          let (valid, same) = only_if_found (is_valid code) _ kept in
+          let loaded =
+            code_is_loaded mapped _ it.is_item
+              (sym (ap as_contents same ∙ some-injective _ _ is_made)) in
+          record {
+            is_valid = valid;
+            has_text =
+                rw (it.has_symbol, (is_there (function_item callee) offset found).0) at
+                  loaded.has_text;
+          }
+
+      implements : (space : Space) (region : Region) (f : FunctionId)
+          → Implements
+              (the_processor (runner_of (host_in space region)))
+              (host_in space region).setting
+              f
+      implements space region _ site start _ is_entry =
+          let (offset, by_words, found) = was_entered space site _ is_entry.is_call.is_at in
+          simulates (host_in space region) site start offset by_words found
+            (rw same_program (has_function site.callee offset found)) is_entry
+
+      backed : (entry : Symbol)
+          → symbol_for (places hints) (function_item (main_callee source)) ≡ some entry
+          → IsBacked run chip mapped source.main entry [] []
+      backed entry has_entry = record {
+        interface = interface;
+        cache = λ _ _. interface.cache;
+        is_for_x86 = is_given.is_for_x86;
+        has_calls = λ i. (same_program i).system_calls;
+        names_calls = λ _. refl;
+        main_way = 1;
+        has_entry = has_entry;
+        starts_zeroed = λ _ _ _ _. refl;
+        has_descriptors = λ space _.
+            has_descriptors run chip mapped is_given interface.declared interface.way_in
+              interface.system_call_id (λ _. refl) space;
+        Started = λ _ _ _. Unit;
+        can_start = λ _ _ _ _ _. starts_no_items {linked = linked_of mapped} _;
+        holes_fit = λ _. tt;
+        are_distinct = rw same_program (statics_are_distinct source ids (places hints) complete);
+        are_typed = Statics.are_typed run chip mapped is_given;
+        has_statics = λ _ _ _ _ _. Statics.has_statics run chip mapped is_given;
+        implements = λ space _ region. implements space region;
+      }
+
+    pub is_executable : IsExecutableOf (declaring given no_instances) (file_of bytes)
+    is_executable =
+        backed_is_executable given [ object ] bytes linked.can_link linked.is_pie
+          (λ symbol offset. offset ≡ offset_of hints symbol) linked.loads served.it locals_fit
+          no_instances
+          λ _ _ size is_host follows mapped same_objects same_instances offsets.
+            rw (served.is_main, served.is_plain.0, served.is_plain.1)
+              (backed (launched mapped.launch size given) refl (chip_of is_host) follows mapped
+                same_objects same_instances offsets served.it.entry served.has_entry)

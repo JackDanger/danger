@@ -1,0 +1,153 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function still has to do with a call's result.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use
+    BinaryOp, Body, IntTy, Local, Operand, Statement, Ty, add, assign, binary, bit_xor, block,
+    constant, copy, exit, label, mul, operand, return, skip, strict, unreachable, wrapping, ◌⨾◌
+from RattleLanguage.Types use compare_numbers
+from RattleLanguage.Value use width
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+
+abbrev pub compare_types : Discrete Ty
+compare_types = hlevel compare_numbers
+
+abbrev pub is_same_type : Ty → Ty → Bool
+is_same_type a b = elim (compare_types a b) [ yes _ ↦ true | no _ ↦ false ]
+
+-- Operations on integers whose operands may be grouped and ordered in any way, once they wrap.
+pub data Operation : Type 0 where
+  sum product exclusive_or : Operation
+
+abbrev pub wrapping_form : Operation → BinaryOp
+wrapping_form sum = add wrapping
+wrapping_form product = mul wrapping
+wrapping_form exclusive_or = bit_xor
+
+-- A strict form gives what the wrapping one does, unless it faults.
+abbrev pub is_form_of : Operation → BinaryOp → Bool
+is_form_of sum (add strict) = true
+is_form_of sum (add wrapping) = true
+is_form_of product (mul strict) = true
+is_form_of product (mul wrapping) = true
+is_form_of exclusive_or bit_xor = true
+is_form_of _ _ = false
+
+abbrev pub neutral : Operation → ℕ
+neutral product = 1
+neutral _ = 0
+
+pub data Word : Type 0 where
+  sized : IntTy → Word
+  usize isize : Word
+
+abbrev pub type_of : Word → Ty
+type_of (sized ty) = Ty.int ty
+type_of usize = Ty.usize
+type_of isize = Ty.isize
+
+-- On every target.
+abbrev pub is_constant_of : Word → (bits : ℕ) → Bool
+is_constant_of (sized ty) bits = ltb bits (2 ^ width ty)
+is_constant_of _ bits = ltb bits (2 ^ 31)
+
+-- The gatherer holds the values that are still to be joined with the result.
+pub record Join : Type 0 where
+  pub operation : Operation
+  pub word : Word
+  pub gatherer : Local
+
+-- What a local holds after the call. An operand stands for its value before the call.
+pub data Held : Type 0 where
+  earlier : Operand → Held
+  result : Held
+  joined : Operand → Held  -- the result, joined with that value
+
+pub record Holds : Type 0 where
+  pub at : Local → Held
+  pub tested : Option Bool  -- the result, in an arm of a branch on it
+
+abbrev pub is_truth : Option Bool → Ty → (bits : ℕ) → Bool
+is_truth (some it) Ty.bool bits = eqb bits (cond it 1 0)
+is_truth _ _ _ = false
+
+abbrev pub held_by : Holds → Operand → Held
+held_by holds (copy local) = holds.at local
+held_by holds (constant ty bits) =
+    cond (is_truth holds.tested ty bits) result (earlier (constant ty bits))
+
+abbrev pub holding : Holds → Local → Held → Holds
+holding holds target it = record holds { at = λ local. cond (eqb local target) it (holds.at local) }
+
+abbrev pub after_call : (destination : Local) → Holds
+after_call destination =
+    holding (record { at = λ local. earlier (copy local); tested = none }) destination result
+
+abbrev pub join_of : Held → Held → Option Held
+join_of result (earlier other) = some (joined other)
+join_of (earlier other) result = some (joined other)
+join_of _ _ = none
+
+pub data Owed : Type 0 where
+  just_result : Owed
+  joined_with : Operand → Owed
+
+-- All values of the unit type are the same.
+abbrev pub returned : (result_type : Ty) → Held → Option Owed
+returned _ result = some just_result
+returned _ (joined other) = some (joined_with other)
+returned ty (earlier _) = only_if (is_same_type ty Ty.unit) just_result
+
+-- As in `a || f(x)`, which tests the result and then returns `true` or `false`.
+abbrev pub is_first_test : Holds → Operand → Bool
+is_first_test holds test = elim (held_by holds test) [
+  | result ↦ not (is_some holds.tested)
+  | _ ↦ false
+]
+
+abbrev pub in_both : Option Owed → Option Owed → Option Owed
+in_both (some just_result) (some just_result) = some just_result
+in_both _ _ = none
+
+-- What the code from some point on returns, if it does nothing else.
+abbrev pub Ending : Type 0
+Ending = Holds → Option Owed
+
+abbrev pub elsewhere : Ending
+elsewhere _ = none
+
+abbrev pub push : (innermost : Ending) (outer : ℕ → Ending) → ℕ → Ending
+push innermost _ zero = innermost
+push _ outer (suc depth) = outer depth
+
+abbrev pub joins : Option Join → BinaryOp → Ty → Bool
+joins (some it) operator ty = is_form_of it.operation operator && is_same_type ty (type_of it.word)
+joins none _ _ = false
+
+mod _ (join : Option Join) (result_type : Ty) where
+  -- The body's end leads to `next`, and its exits lead to `exits`.
+  abbrev pub ending : (next : Ending) (exits : ℕ → Ending) → Body → Ending
+  ending next _ skip holds = next holds
+  ending next exits (assign target (operand source) ⨾ rest) holds =
+      ending next exits rest (holding holds target (held_by holds source))
+  ending next exits (assign target (binary operator ty left right) ⨾ rest) holds =
+      bind (cond (joins join operator ty) (join_of (held_by holds left) (held_by holds right)) none)
+        λ it. ending next exits rest (holding holds target it)
+  ending next exits (block inner ⨾ rest) holds =
+      ending (ending next exits rest) (push (ending next exits rest) exits) inner holds
+  ending next exits (Statement.cond test on_true on_false ⨾ rest) holds =
+      cond (is_first_test holds test)
+        (in_both
+          (ending (ending next exits rest) exits on_true (record holds { tested = some true }))
+          (ending (ending next exits rest) exits on_false (record holds { tested = some false })))
+        none
+  ending next exits (label _ ⨾ rest) holds = ending next exits rest holds
+  ending _ exits (exit depth ⨾ _) holds = exits depth holds
+  ending _ _ (return source ⨾ _) holds = returned result_type (held_by holds source)
+  ending _ _ (unreachable ⨾ _) _ = some just_result
+  ending _ _ _ _ = none

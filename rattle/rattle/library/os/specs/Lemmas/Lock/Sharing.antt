@@ -1,0 +1,359 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- How a borrow of a mutex becomes a lock.
+mod Sharing {𝓁} where
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Unsafe.Fields use field_at
+from Rattle.core.specs.Threads.Guarded use guarded, value_in
+from Rattle.core.specs.Lemmas.Threads.Cells {𝓁} use
+    StartsWithContent, cell_content, in_cell, lent_longer, struct_fields
+from Rattle.os.specs.Guarded use definition_by, lock_at, lock_in, lock_of, value_of
+from Rattle.os.specs.Lemmas.Lock.QueueStart {𝓁} use queue_begins, queue_twice
+from Rattle.os.specs.Lemmas.Lock.WordStart {𝓁} use unlocked_rests, word_begins
+from Rattle.os.specs.Lock.QueueAtRest use fempty_tail
+from Rattle.os.specs.Lock.Statuses use is_open
+from Rattle.os.specs.Lock.Whole use
+    Lock, LockNames, at_rest, fseat_before, is_lock, its_queue, its_seat, its_word, lock_value,
+    raw_lock_type, seat_terms, unlocked_lock, word_terms
+from Rattle.os.specs.Lock.Word use Terms, Word, fmay_claim, fshared_word
+from Rattle.os.specs.Lock.WordAtRest use
+    funless_open, fword_at_rest, fword_place, terms_for, word_named
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use exists, for_any, given
+from RattleAssertions.Shares use Share, whole
+from RattleContracts.AtomicSteps {𝓁} use HasAtomicPointers, HasAtomics
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, to_values
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Atom {𝓁} use has_credit
+from RattleOwnership.Builtin {𝓁} use freferent
+from RattleOwnership.Formula {𝓁} use Formula, fatom, fpoints, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Formula.Forms {𝓁} use flent_place
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use defining, mean, own, place
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Place {𝓁} use lent_points, points
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use world
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use
+    FieldValues, HasType, HasVariants, IsPlace, Splits, field_pointer, int_type, raw_pointer_type,
+    values_in
+from RattleSep.Derived {𝓁} use seen_twice
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Fields {𝓁} use fields_points, lent_in, lent_out, points_fields
+from RattleSep.Places.Laws {𝓁} use lent_typed, points_place, points_typed
+from RattleSep.Places.Typing use the_variant
+from RattleSep.Script {𝓁} use both_twice
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, along, applied, assoc, assuming, comm, first, itself, mono, same, second, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_all, for_each, give, picking
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Builtin.Mutable {𝓁} use name_place
+from RattleTypes.Builtin.Shared {𝓁} use some_twice
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Rules.Borrows {𝓁} use
+    borrow_open, end_lending, fractured_twice, lend_part, start_lending
+from RattleTypes.Rules.Inclusion {𝓁} use included_twice
+from RattleTypes.Rules.Invariants {𝓁} use atomic_twice
+from RattleTypes.Rules.Ownership {𝓁} use Shares
+from RattleTypes.Setting {𝓁} use borrow
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+mod _ ⦃D : Declarations⦄ where
+  pub record HasLockFields : Type 0 where
+    pub variants :
+        HasVariants (raw_lock_type {𝓁}) false [ [ int_type u32, int_type u32, raw_pointer_type ] ]
+    pub splits : Splits (raw_lock_type {𝓁})
+
+  -- c is a struct of two cells, for a `RawLock` and a T.
+  pub record MutexShape (c T : Concrete) : Type 0 where
+    pub lock_cell : Concrete
+    pub value_cell : Concrete
+    pub marker : Concrete
+    pub splits : Splits c
+    pub fields : HasVariants c false [ [ lock_cell, value_cell, marker ] ]
+    pub is_empty : HasVariants marker false [ [] ]
+    pub marker_splits : Splits marker
+    pub has_lock : HasVariants lock_cell true [ [ raw_lock_type {𝓁} ] ]
+    pub lock_cell_splits : Splits lock_cell
+    pub has_value : HasVariants value_cell true [ [ T ] ]
+    pub value_cell_splits : Splits value_cell
+    pub lock_fields : HasLockFields
+    pub lock_is_first : StartsWithContent lock_cell
+    pub value_is_first : StartsWithContent value_cell
+
+  abbrev pub mutex_value : {c T : Concrete} → MutexShape c T → (lock value : Value) → Value
+  mutex_value {c} shape lock value =
+      aggregate c 0 (
+        to_values [ in_cell shape.lock_cell lock, in_cell shape.value_cell value,
+          aggregate shape.marker 0 (to_values []) ])
+
+  pub mutex_is : {c T : Concrete} {v : Value} (shape : MutexShape c T)
+      → HasType c v
+      → (lock value : Value) × (mutex_value shape lock value ≡ v)
+  mutex_is {c} shape typed =
+      let (cells, is_whole, each) = struct_fields shape.fields shape.splits typed in
+      let lock = struct_fields shape.has_lock shape.lock_cell_splits each.0 in
+      let value = struct_fields shape.has_value shape.value_cell_splits each.1.0 in
+      let marker = struct_fields shape.is_empty shape.marker_splits each.1.1.0 in
+      (lock.0.0, value.0.0,
+        (λ i. aggregate c 0 (to_values [ lock.1 i, value.1 i, marker.1 i ])) ∙ is_whole)
+
+  abbrev pub lock_place : (Value → Formula) → Pointer → Formula
+  lock_place resting p = fsome Value λ v. fpoints (raw_lock_type {𝓁}) whole p v ⋆ resting v
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev pub both_fields : (c T : Concrete) → Pointer → Value × Value → Assertion
+  both_fields c T p z =
+      points (raw_lock_type {𝓁}) whole (lock_of c p) z.0 ∗ points T whole (value_of c p) z.1
+
+  pub mutex_parts :
+      {c T : Concrete} (shape : MutexShape c T) (r : Share) (p : Pointer) (lock value : Value)
+      → lent_points c r p (mutex_value shape lock value)
+        ⊢ both_fields c T p (lock, value)
+          ∗ for_any λ z. both_fields c T p z -∗ lent_points c r p (mutex_value shape z.0 z.1)
+  mutex_parts shape r p lock value =
+      let only = the_variant shape.fields 0 refl in
+      let cells : Value → Value → FieldValues [ shape.lock_cell, shape.value_cell, shape.marker ] =
+        λ a b. (in_cell shape.lock_cell a,
+          (in_cell shape.value_cell b, (aggregate shape.marker 0 (to_values []), tt))) in
+      by do
+        from [ "mutex" ]
+        have [ "mutex" ] [ "lock", "value", "rest" ] (lent_out _ _ only shape.splits (cells lock value))
+        have [ "lock" ] [ "lock", "lock back" ]
+            (cell_content shape.has_lock shape.lock_cell_splits shape.lock_is_first _ _ lock)
+        have [ "value" ] [ "value", "value back" ]
+            (cell_content shape.has_value shape.value_cell_splits shape.value_is_first _ _ value)
+        have [ "lock", "value" ] [ "both" ] itself
+        exact [ "both", "lock back", "value back", "rest" ] (
+            mono itself (
+              for_all λ z. assuming _ _ _ (
+                comm _ _
+                ⨾ assoc _ _ _
+                ⨾ by do
+                  from [ "lock", "value", "lock back", "value back", "rest" ]
+                  have [ "lock back", "lock" ] [ "lock" ] (mono (picking _ z.0) itself ⨾ applied _)
+                  have [ "value back", "value" ] [ "value" ]
+                      (mono (picking _ z.1) itself ⨾ applied _)
+                  exact [ "lock", "value", "rest" ] (lent_in _ _ only shape.splits (cells z.0 z.1)))))
+
+  -- The owner of an M has a T, and `resting` of its model and its lock.
+  pub record IsMutex (M T : Name) (resting : Model → Value → Formula) : Type (𝓁 + 1) where
+    pub shape : MutexShape (concrete_of M) (concrete_of T)
+    pub unpacks : (m : Model) (v : Value)
+        → own M m v ⊢ exists λ x. own T x (value_in v) ∗ mean (resting m (lock_in v))
+    pub packs :
+        (m x : Model) (v : Value) → own T x (value_in v) ∗ mean (resting m (lock_in v)) ⊢ own M m v
+
+  mod _ {β : Lifetime} (G : Assertion) (σ : Token) (lasts : σ.lifetime ⊑ β) where
+    pub split_mutex : {M T : Name} {resting : Model → Value → Formula}
+        → IsMutex M T resting
+        → (r : Share) (m : Model) (p : Pointer)
+        → let c = concrete_of M in
+          Update (world G) (borrow β (flent_place M r m p) ∗ alive σ) (
+            exists λ (z : ℕ × IsPlace c p).
+              borrow β (lock_place (resting m) (lock_of c p))
+              ∗ mean (guarded T β z.0 (value_of c p))
+              ∗ alive σ)
+    split_mutex {M} {T} {resting} it r m p = by do
+      begin [ "both" ]
+      let c = concrete_of M
+      let q = value_of c p
+      update [ "both" ] [ "lending", "place" ] (borrow_open G σ (flent_place M r m p) lasts)
+      _ ← obtain "lending" (start_lending _ _ (⊑_refl {α = β}))
+      v ← obtain "place" itself
+      is_place ← learn [ "place" ] (first _ ⨾ lent_typed _ _ _ _)
+      let parts = mutex_is it.shape is_place.0
+      have [ "place" ] [ "place", "mutex" ]
+          (along (λ w. lent_points c r p w ∗ own M m w) (sym parts.2))
+      y ← obtain "mutex" (it.unpacks m (mutex_value it.shape parts.0 parts.1))
+      have [ "mutex" ] [ "mutex", "resting" ] itself
+      have [ "place" ] [ "lock", "value", "back" ]
+          (mutex_parts it.shape r p parts.0 parts.1 ⨾ assoc _ _ _)
+      have [ "value", "mutex" ] [ "value" ] (choosing _ parts.1 itself ⨾ same (place T y q))
+      update [ "value" ] [ "value" ] (name_place _ T y q)
+      δ ← obtain "value" itself
+      have [ "value" ] [ "name", "referent" ] itself
+      update [ "lending", "referent" ] [ "lending", "borrow" ]
+          (lend_part _ _ _ _ _ _ _ (freferent T δ q))
+      have [ "lock", "resting" ] [ "lock" ]
+          (choosing _ parts.0 itself ⨾ same (mean (lock_place (resting m) (lock_of c p))))
+      update [ "lending", "lock" ] [ "lending", "lock" ]
+          (lend_part _ _ _ _ _ _ _ (lock_place (resting m) (lock_of c p)))
+      update [ "lending", "back" ] [ "_", "alive" ] (
+          end_lending _ _ _ _ _ _ _ (flent_place M r m p) (
+            second _
+            ⨾ assoc _ _ _
+            ⨾ by do
+              from [ "lock", "referent", "back" ]
+              lock ← obtain "lock" itself
+              have [ "lock" ] [ "lock", "resting" ] itself
+              x ← obtain "referent" (first _)
+              value ← obtain "referent" (first _)
+              have [ "referent" ] [ "value", "owned" ] itself
+              have [ "back", "lock", "value" ] [ "place" ]
+                  (mono (picking _ (lock, value)) itself ⨾ applied _)
+              let last = mutex_value it.shape lock value
+              exact [ "place", "owned", "resting" ]
+                  (choosing _ last (mono itself (it.packs m x last)))))
+      have [ "name", "borrow" ] [ "guarded" ] (choosing _ y itself ⨾ same (mean (guarded T β δ q)))
+      finish [ "lock", "guarded", "alive" ] (choosing _ (δ, is_place.1) itself)
+
+    split_lock :
+        HasLockFields
+        → (level : Option ℕ) (p : Pointer)
+        → let field = λ (index : ℕ). field_pointer (raw_lock_type {𝓁}) 0 index p in
+          Update (world G) (borrow β (lock_place (at_rest level) p) ∗ alive σ) (
+            given (IsPlace (raw_lock_type {𝓁}) p) (
+              borrow β (fword_place level (field 0))
+              ∗ borrow β (fword_place level (field 1))
+              ∗ borrow β (fempty_tail (field 2))
+              ∗ alive σ))
+    split_lock lock level p = by do
+      begin [ "both" ]
+      let field = λ (index : ℕ). field_pointer (raw_lock_type {𝓁}) 0 index p
+      let only = the_variant lock.variants 0 refl
+      update [ "both" ] [ "lending", "place" ]
+          (borrow_open G σ (lock_place (at_rest level) p) lasts)
+      _ ← obtain "lending" (start_lending _ _ (⊑_refl {α = β}))
+      v ← obtain "place" itself
+      typed ← learn [ "place" ] (first _ ⨾ points_typed _ _ _ _)
+      is_place ← learn [ "place" ] (first _ ⨾ points_place _ _ _ _)
+      let (values, is_whole, _) = struct_fields lock.variants lock.splits typed
+      have [ "place" ] [ "place", "resting" ]
+          (along (λ w. points (raw_lock_type {𝓁}) whole p w ∗ mean (at_rest level w)) (sym is_whole))
+      have [ "place" ] [ "word", "seat", "tail", "remainder" ]
+          (points_fields whole p only lock.splits.0 values)
+      is_null ← obtain "resting" itself
+      have [ "resting" ] [ "word rests", "seat rests" ] itself
+      have [ "word", "word rests" ] [ "word" ]
+          (choosing _ values.0 itself ⨾ same (mean (fword_place level (field 0))))
+      have [ "seat", "seat rests" ] [ "seat" ]
+          (choosing _ values.1.0 itself ⨾ same (mean (fword_place level (field 1))))
+      have [ "tail" ] [ "tail" ]
+          (choosing _ (values.1.1.0, is_null) itself ⨾ same (mean (fempty_tail (field 2))))
+      update [ "lending", "tail" ] [ "lending", "tail" ]
+          (lend_part _ _ _ _ _ _ _ (fempty_tail (field 2)))
+      update [ "lending", "seat" ] [ "lending", "seat" ]
+          (lend_part _ _ _ _ _ _ _ (fword_place level (field 1)))
+      update [ "lending", "word" ] [ "lending", "word" ]
+          (lend_part _ _ _ _ _ _ _ (fword_place level (field 0)))
+      update [ "lending", "remainder" ] [ "_", "alive" ] (
+          end_lending _ _ _ _ _ _ _ (lock_place (at_rest level) p) (
+            second _
+            ⨾ by do
+              from [ "lent", "remainder" ]
+              have [ "lent" ] [ "word", "seat", "tail", "_" ] itself
+              word ← obtain "word" itself
+              seat ← obtain "seat" itself
+              tail ← obtain "tail" itself
+              have [ "word" ] [ "word", "word rests" ] itself
+              have [ "seat" ] [ "seat", "seat rests" ] itself
+              have [ "word", "seat", "tail", "remainder" ] [ "place" ]
+                  (fields_points whole p only lock.splits (word, (seat, (tail.0, tt))))
+              exact [ "place", "word rests", "seat rests" ]
+                  (choosing _ (lock_value {𝓁} word seat tail.0) (mono itself (give tail.1)))))
+      finish [ "word", "seat", "tail", "alive" ] (give is_place)
+
+    pub lock_begins : ⦃A : HasAtomics⦄ ⦃W : HasAtomicPointers⦄
+        → HasLockFields
+        → (level : Option ℕ) (p : Pointer) (P : Formula)
+        → Update
+            (world G)
+            (borrow β (lock_place (at_rest level) p) ∗ mean P ∗ alive σ)
+            (exists λ names. mean (is_lock (lock_at level β p names) P) ∗ alive σ)
+    lock_begins variants level p P = by do
+      begin [ "lock", "guarded", "alive" ]
+      let field = λ (index : ℕ). field_pointer (raw_lock_type {𝓁}) 0 index p
+      update [ "lock", "alive" ] [ "parts" ] (split_lock variants level p)
+      is_place ← obtain "parts" itself
+      have [ "parts" ] [ "word", "seat", "tail", "alive" ] itself
+      update [ "word", "guarded", "alive" ] [ "word" ] (word_begins G σ level (field 0) P lasts)
+      word ← obtain "word" itself
+      have [ "word" ] [ "word", "claim", "_", "alive" ] itself
+      let of_word = fmay_claim (word_named (field 0) level word.1) (terms_for word.0 P) 0
+      update [ "seat", "claim", "alive" ] [ "seat" ] (word_begins G σ level (field 1) of_word lasts)
+      seat ← obtain "seat" itself
+      have [ "seat" ] [ "seat", "claim", "key", "alive" ] itself
+      let names : ℕ × ℕ → LockNames = λ queue. record { word = word; seat = seat; queue = queue }
+      let of_seat = fseat_before (lock_at level β p (names (0, 0))) P
+      have [ "claim" ] [ "claim" ] (choosing _ (0, omega) itself ⨾ same (mean (of_seat 1)))
+      update [ "tail", "claim", "alive" ] [ "queue" ]
+          (queue_begins G σ (field 2) level of_seat 1 lasts)
+      queue ← obtain "queue" itself
+      have [ "queue" ] [ "queue", "alive" ] itself
+      have [ "word", "seat", "key", "queue" ] [ "lock" ] itself
+      finish [ "lock", "alive" ] (choosing _ (names queue) (mono (give is_place) itself))
+
+  -- ---- The laws of a type that has such a lock
+
+  pub is_lock_twice :
+      (l : Lock) (P : Formula) → mean (is_lock l P) ⊢ mean (is_lock l P) ∗ mean (is_lock l P)
+  is_lock_twice l P = some_twice λ _. both_twice (word_twice (its_word {𝓁} l) (word_terms l P)) (
+      both_twice (word_twice (its_seat {𝓁} l) (seat_terms l P))
+        (both_twice (fractured_twice _ _) (queue_twice (its_queue {𝓁} l) (fseat_before l P))))
+    where
+      word_twice :
+          (w : Word) (T : Terms {𝓁}) → let it = mean (fshared_word w T l.lifetime) in it ⊢ it ∗ it
+      word_twice _ _ =
+          both_twice (included_twice _ _) (both_twice (seen_twice _) (atomic_twice _ _))
+
+  pub unlocked_at_rest : (level : Option ℕ) → emp ⊢ mean (at_rest level (unlocked_lock {𝓁}))
+  unlocked_at_rest level = add_emp ⨾ mono (unlocked_rests level) (unlocked_rests level) ⨾ give refl
+
+  pub unless_open_defining : (level : Option ℕ) (is_free : Bool)
+      → mean (funless_open level is_free) ⊢ defining (funless_open level is_free)
+  unless_open_defining _ true = itself
+  unless_open_defining none false = itself
+  unless_open_defining (some _) false =
+      either (on_left _) (for_each λ z. choosing _ z (mono itself (each z.1 z.2)) ⨾ on_right _)
+    where
+      each : (is_awaited : Bool) (i : ℕ)
+          → let it = cond is_awaited ftrue (fatom (has_credit i)) in mean it ⊢ defining it
+      each true _ = itself
+      each false _ = itself
+
+  pub at_rest_defining :
+      (level : Option ℕ) (v : Value) → mean (at_rest level v) ⊢ defining (at_rest level v)
+  at_rest_defining level v = for_each λ is_null.
+      mono (each (field_at 0 (values_in v))) (each (field_at 1 (values_in v))) ⨾ give is_null
+    where
+      each : (w : Value) → mean (fword_at_rest level w) ⊢ defining (fword_at_rest level w)
+      each _ = for_each λ z. choosing _ z (unless_open_defining level (is_open z.0))
+
+  pub lock_shares :
+      ⦃A : HasAtomics⦄ ⦃W : HasAtomicPointers⦄ {M T : Name} (level_of : Model → Option ℕ)
+      → IsMutex M T (λ m. at_rest (level_of m))
+      → (ϝ κ β : Lifetime) (m : Model) (p : Pointer)
+      → let d = definition_by level_of (concrete_of M) T in
+        Shares M d ϝ κ β m p (lent_longer d κ m p)
+  lock_shares {M} {T} level_of it ϝ κ β m p =
+      let lock = lock_of (concrete_of M) p in
+      let value = λ (δ : ℕ). guarded T β δ (value_of (concrete_of M) p) in
+      record {
+        begins = λ r G σ lasts _. by do
+          begin [ "both" ]
+          update [ "both" ] [ "parts" ] (split_mutex G σ lasts it r m p)
+          z ← obtain "parts" itself
+          update [ "parts" ] [ "lock" ]
+              (lock_begins G σ lasts it.shape.lock_fields (level_of m) lock (value z.0))
+          names ← obtain "lock" itself
+          finish [ "lock" ] (mono (choosing _ (z.0, names, z.1) itself) itself);
+        begins_pinned = tt;
+        twice = some_twice λ z. is_lock_twice (lock_at (level_of m) β lock z.1) (value z.0);
+        shortens = choosing _ β itself;
+      }

@@ -1,0 +1,468 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the code for lanes meets the rest: a word put in a new vector register, and a result taken
+-- from one.
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg as XReg, Size, Vreg, Width
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.specs.Shape use line_writes
+from Rattle.mid.types use Inst as MidInst, LaneOp, Operand, Reg-Type as Reg, VectorOp
+from Rattle.select_base.specs.Appends use Did-nothing
+from Rattle.select_base.specs.Emits use Frame-then
+from Rattle.select_base.specs.Lemmas.BlockRows.Lines use first_key
+from Rattle.select_base.specs.Lemmas.Joining use
+    For, Prep-so, both, classed, defined, grows, set_after, set_v_after
+from Rattle.select_base.specs.Lemmas.Lanes.Halving use
+    Lanes-Gives, has_two_on, lanes_of, result_is, twos
+from Rattle.select_base.specs.Lemmas.Making use
+    fresh_set_v, fresh_v, line_Refused, line_set, line_set_v, moved_v, op_set_if, op_set_whole,
+    set_new_whole
+from Rattle.select_base.specs.Made use Knows, SetsV, step_of
+from Rattle.select_base.specs.Views use Emitted, Fine, RegOk, SameFrame, noted_of, out
+from Rattle.select_base.specs.Words use HasAll, HasTwo, InUse, bits_of
+from Rattle.select_base.types use joints-Sides as Sides
+from Rattle.selected.specs.Lemmas.Kit use Runs-append, Runs-map, runs-op
+from Rattle.selected.specs.Lemmas.Lanes use tops, upper, word_of_lem
+from Rattle.selected.specs.Lemmas.Lines use Gives, Value
+from Rattle.selected.specs.Lemmas.Registers use Lone, Runs-none
+from Rattle.selected.specs.Lemmas.Steps use
+    Grows, Has-word, Moved-then, but_v_wrote, has_v_on, move_sets_v, moved_here
+from Rattle.selected.specs.Lemmas.Values use Move-gives, zext_Gives
+from Rattle.selected.specs.Selected use Runs
+from Rattle.selected.specs.Steps use
+    Above, Always, Emits, Has, HasIn, HasV, Later, Now, SettingV, Step, Values, above, under,
+    word_of
+from Rattle.wide_low.specs.Meaning use core, put_both
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use LowInst, Regs, x64
+from Rattle.x64.specs.Packed use whole_val
+from Rattle.x64.types use
+    Op-Type as Op, vector-Long as Long, vector-PackedOp as PackedOp, vector-Whole as Whole
+from Rattle.x64_select.specs.At use Cx, Did, LineSelected, Ready, choice_now, frame_of
+from Rattle.x64_select.specs.Lemmas.LaneForms.Filling use Fresh
+from Rattle.x64_select.specs.Views use ForLines, Held, HeldX
+from Rattle.x64_select.specs.Words use Low, One, Prep, Two, result_of
+from Rattle.x64_select_theory.specs.Chip use chip
+from Rattle.x64_select_theory.specs.Choices use choices
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg, vxmm
+from Rattle.x64_select_theory.specs.Lemmas.Operands use const_word
+from Rattle.x64_select_theory.specs.Lemmas.Rules.FloatKit use
+    clear_code, exec_from_xmm, exec_to_xmm, exec_xorps, take_of, xorps
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Lanes use
+    exec_insert, exec_long_signs, exec_signs, word
+from RattleLemmas.Lanes use Halves, sign_mask
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Tests use Passes, is_one_of
+from RattleLemmas.Widths use w8
+from native.Bits use bit_xor_self
+from native.Nat use mod-eq_of_lt
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the three ways of cx::materialize_xmm
+abbrev Gets : Vreg → Operand → Above → Low → Low → Mem → Type 0
+Gets g a = SettingV true g.n λ u w y. y ≡ word_of u a
+
+clears : (s : Step chip) (g : Vreg) (u : Above) (t : Regs)
+    → Grows s
+    → Runs
+        (clear_code g)
+        t u.memory
+        λ t' m'. Gets g (Operand.Imm 0) u (under t s.n s.x) (under t' s.n' s.x') m'
+unfolding Runs
+clears s g u t more = λ z.
+    let v = z 0 % 2 ^ 128 in
+    let t₁ = put_both t (Loc.Xmm g) v (z 1) in
+    let y = bit_xor (t₁.vec g.n) (t₁.vec g.n) in
+    let fit : t₁.vec g.n < 2 ^ 128 = rw (update_same t.vec g.n v) omega in
+    runs-op (xorps g g) [] t₁ u.memory
+      (λ t' m'. Gets g (Operand.Imm 0) u (under t s.n s.x) (under t' s.n' s.x') m') _
+      (exec_xorps g g (core t₁ u.memory) fit fit)
+      (record {
+        memory = refl;
+        but = record {
+          more = more.0;
+          more_vectors = more.1;
+          general = λ r l n. refl;
+          vector = λ r l n. update_other t₁.vec g.n y r n ∙ update_other t.vec g.n v r n;
+          arguments = λ k. refl;
+          outgoing = λ k. refl;
+          flags = λ k. refl;
+        };
+        says = ap (λ (a : ℕ). a % 2 ^ 64) (update_same t₁.vec g.n y ∙ bit_xor_self (t₁.vec g.n));
+      })
+
+crosses : (g : Vreg) (q : XReg) (a : Operand) (n x : ℕ) (u : Above) (w : Low) (t : Regs) (m : Mem)
+    → m ≡ u.memory
+    → Later true w (under t n x)
+    → t.gpr q.n ≡ word_of u a
+    → word_of u a < 2 ^ 64
+    → Runs [ Inst.Op (Op.ToXmm Size.S64 g q) ] t m λ t' m'. Gets g a u w (under t' n x) m'
+crosses g q a n x u w t m same l e small =
+    let y = t.gpr q.n in
+    runs-op (Op.ToXmm Size.S64 g q) [] t m _ _ (exec_to_xmm Size.S64 g q (core t m)) (
+      Runs-none _ _ _ (record {
+        memory = same;
+        but = Moved-then l (but_v_wrote t m g.n y n x n x omega omega);
+        says = ap (λ (a : ℕ). a % 2 ^ 64) (update_same t.vec g.n y ∙ e) ∙ mod-eq_of_lt small;
+      }))
+
+-- the register that a step noted holds its word
+pub noted_in : (c c' : Cx) (code : List LowInst) (r : Reg) (k : Class) (u : Above) (w : Low)
+    → ((q : ℕ) → Passes (is_one_of [ r.id ] q) → Passes (is_one_of (noted_of c') q))
+    → (frame_of c).class r.id ≡ k
+    → Values chip
+        (step_of chip c c' code).live
+        (above (step_of chip c c' code).scene u.area u.regs u.memory)
+        w
+    → HasIn (frame_of c).class k r.id (u.regs r.id) w
+noted_in c c' code r k u w noted e vals =
+    subst (λ (y : Class). HasIn (frame_of c).class y r.id (u.regs r.id) w) e
+      (vals r.id (noted r.id (first_key r.id [])))
+
+abbrev Puts : Cx → Cx → List LowInst → Vreg → Operand → Type 0
+Puts c c' code g a = Emits (step_of chip c c' code) Always (Gets g a)
+
+by_general : (c c' : Cx) (pre : List LowInst) (g : Vreg) (q : XReg) (a : Operand)
+    → (out c).nregs ≤ (out c').nregs
+    → (out c).nxmms ≤ (out c').nxmms
+    → ((r : Reg) → a ≡ Operand.Reg r → (frame_of c).class r.id ≡ Class.Int)
+    → Held c c' pre q a
+    → Puts c c' (pre ++ [ Inst.Op (Op.ToXmm Size.S64 g q) ]) g a
+by_general c c' pre g q a more more_x int (noted, fits, inl h) =
+    let r = h.0 in
+    let code = [ Inst.Op (Op.ToXmm Size.S64 g (vreg r)) ] in
+    let own : Puts c c' code g (Operand.Reg r) = record {
+      run = λ area ρ m t k vals p.
+          let u = above (step_of chip c c' code).scene area ρ m in
+          let w = under t (out c).nregs (out c).nxmms in
+          let has : Has (32 + r.id) (ρ r.id) w =
+            noted_in c c' code r Class.Int u w (rw h.1 at noted) h.2 vals in
+          crosses g (vreg r) (Operand.Reg r) (out c').nregs (out c').nxmms u w t m refl
+            (moved_here true _ _ t _ _ _ _ more more_x) has.1 (Has-word k has);
+    } in
+    rw (h.1, h.3, h.4) own
+by_general c c' pre g q (Operand.Reg r) more more_x int (noted, fits, inr h) =
+    absurd (subst not_int (sym (h.3 r refl) ∙ int r refl) tt)
+  where
+    not_int : Class → Type 0
+    not_int Class.Int = ⊥
+    not_int Class.Float = Unit {0}
+    not_int Class.Low = Unit {0}
+    not_int Class.High = Unit {0}
+by_general c c' pre g q (Operand.Imm n) more more_x int (noted, fits, inr h) =
+    let const = [ Inst.Op (Op.Const q n) ] in
+    let last = [ Inst.Op (Op.ToXmm Size.S64 g q) ] in
+    let new : Puts c c' (const ++ last) g (Operand.Imm n) = record {
+      run = λ area ρ m t k vals p.
+          let u = above (step_of chip c c' (const ++ last)).scene area ρ m in
+          let w = under t (out c).nregs (out c).nxmms in
+          let goal : Regs → Mem → Type 0 =
+            λ t' m'. Gets g (Operand.Imm n) u w (under t' (out c').nregs (out c').nxmms) m' in
+          Runs-append const last t m goal (
+            Runs-map const t m _ _
+              (λ t₁ m₁ b.
+                crosses g q (Operand.Imm n) (out c').nregs (out c').nxmms u w t₁ m₁ b.0
+                  (record {
+                    more = more;
+                    more_vectors = more_x;
+                    general = λ r l z. b.2.general r λ e. omega h.0;
+                    vector = λ r l z. b.2.vector r;
+                    arguments = b.2.arguments;
+                    outgoing = b.2.outgoing;
+                    flags = λ z. b.3;
+                  })
+                  b.1 fits)
+              (const_word (choice_now c) q n t m fits));
+    } in
+    rw h.2 new
+
+puts : (c c' : Cx) (code : List LowInst) (g : Vreg) (a : Operand)
+    → Emitted c c' code
+    → HeldX c c' code g a
+    → Puts c c' code g a
+puts c c' code g a e (noted, fits, inl h) =
+    let zero : Puts c c' (clear_code g) g (Operand.Imm 0) = record {
+      run = λ area ρ m t k vals p.
+          clears (step_of chip c c' (clear_code g)) g
+            (above (step_of chip c c' code).scene area ρ m) t (e.rows.nregs, e.rows.nxmms);
+    } in
+    rw (h.0, h.1) zero
+puts c c' code g a e (noted, fits, inr (inl h)) =
+    let r = h.0 in
+    let own : Puts c c' code g (Operand.Reg r) = record {
+      run = λ area ρ m t k vals p.
+          let u = above (step_of chip c c' code).scene area ρ m in
+          let w = under t (out c).nregs (out c).nxmms in
+          let has : HasV (32 + r.id) (ρ r.id) w =
+            noted_in c c' code r Class.Float u w (rw h.1 at noted) h.2 vals in
+          Runs-map code t m _ _
+            (λ t' m' z. record { memory = z.memory; but = z.but; says = z.says ∙ has.1 })
+            ((move_sets_v (step_of chip c c' code) g (vxmm r) h.3 (grows chip e)).run area ρ m t k
+              vals tt);
+    } in
+    rw h.1 own
+puts c c' code g a e (noted, fits, inr (inr h)) =
+    rw h.5 (by_general c c' h.2 g h.3 a e.rows.nregs e.rows.nxmms h.1 h.4)
+
+-- cx::fresh_xmm, then cx::materialize_xmm
+pub held_one : {c c₁ c₂ : Cx} {g : Vreg} {a : Operand}
+    → Did c c₁ [] × (Fine c₁ → (g.n ≡ (out c).nxmms) × (g.n < (out c₁).nxmms))
+    → Ready c₂
+      × SameFrame c₁ c₂
+      × (Fine c₂ → Fine c₁ × (code : List LowInst) × Emitted c₁ c₂ code × HeldX c₁ c₂ code g a)
+    → One c c₂ g λ u. word_of u a
+held_one {c} {c₁} {c₂} {g} {a} h m =
+    let sets : SetsV chip c₁ c₂ true g (λ u w y. y ≡ word_of u a) = (m.0, m.1,
+      record { made = λ fine. let x = m.2 fine in (x.0, x.1, x.2, puts c₁ c₂ x.1 g a x.2 x.3) }) in
+    fresh_set_v chip h sets λ u w w₁ w₂ v k l l' has e. (has.0, has.1 ∙ e)
+
+-- ---- a result
+-- the word is ready, and the file of d is k
+ready_for : {c c₁ : Cx} {x : Vreg} {V : Above → ℕ} (k : Class) (d : Reg)
+    → One c c₁ x V
+    → (frame_of c₁).class d.id ≡ k
+    → Prep c c₁ λ u w w'. For x64 k (32 + d.id) d u × HasV x.n (V u) w'
+ready_for {c} {c₁} k d one e =
+    both chip one (classed chip k (32 + d.id) d (Did-nothing chip c₁ one.0) λ fine. (refl, e))
+      λ u w w₁ w₂ now l l' a b. (b, has_v_on l' a)
+
+taken_as : {c c₁ c₂ : Cx} {x : Vreg} {V : Above → ℕ} (i : MidInst) (d : Reg) (f : Value) (k : Class)
+    → (frame_of c₁).class d.id ≡ k
+    → Ready c
+    → RegOk c d
+    → Gives i d.id f
+    → line_writes (Mid.plain i) ≡ d.id ∷ []
+    → One c c₁ x V
+    → Did c₁ c₂ (take_of k d x)
+    → (Fine c₂ → Lone k)
+    → ((u : Above) (w : Low) → Now chip u w → V u ≡ f u.area u.regs u.memory)
+    → LineSelected c c₂ i
+taken_as {x = x} {V = V} i d f Class.Int e ready ok gives writes one did lone same =
+    let move =
+      op_set_if chip (vreg d) {P = Always} {R = λ u w v. v ≡ bits_of x w % 2 ^ 64} did
+        λ u w k p. (_, exec_from_xmm Size.S64 (vreg d) x (core w.regs u.memory), refl) in
+    let whole =
+      set_after chip {R = λ u w v. For x64 Class.Int (32 + d.id) d u × (v ≡ V u)}
+        (ready_for Class.Int d one e) move λ u w w₁ v k l a z. (a.0, z ∙ a.1.1) in
+    line_set chip i d f ready ok gives writes whole λ u w k p. (tt, λ v z. (z.0, z.1 ∙ same u w k))
+taken_as {x = x} {V = V} i d f Class.Float e ready ok gives writes one did lone same =
+    let whole =
+      set_v_after chip {R = λ u w v. For x64 Class.Float (32 + d.id) d u × (v ≡ V u)}
+        (ready_for Class.Float d one e) (moved_v chip (vxmm d) x did)
+        λ u w w₁ v k l a z. (a.0, z ∙ a.1.1) in
+    line_set_v chip i d f ready gives writes whole λ u w k p. (tt, λ v z. (z.0, z.1 ∙ same u w k))
+taken_as i d f Class.Low e ready ok gives writes one did lone same =
+    line_Refused chip i (did.0, Frame-then one.1 did.1, lone)
+taken_as i d f Class.High e ready ok gives writes one did lone same =
+    line_Refused chip i (did.0, Frame-then one.1 did.1, lone)
+
+-- what cx::move_result_xmm leaves
+abbrev pub Taken : Cx → Cx → Reg → Vreg → Type 0
+Taken c c' d x =
+    Did c c' (take_of ((frame_of c).class d.id) d x) × (Fine c' → Lone ((frame_of c).class d.id))
+
+pub line_Taken : {c c₁ c₂ : Cx} {x : Vreg} {V : Above → ℕ} (i : MidInst) (d : Reg) (f : Value)
+    → Ready c
+    → RegOk c d
+    → Gives i d.id f
+    → line_writes (Mid.plain i) ≡ d.id ∷ []
+    → One c c₁ x V
+    → Taken c₁ c₂ d x
+    → ((u : Above) (w : Low) → Now chip u w → V u ≡ f u.area u.regs u.memory)
+    → LineSelected c c₂ i
+line_Taken i d f ready ok gives writes one h same =
+    taken_as i d f _ refl ready ok gives writes one h.0 h.1 same
+
+pub Move-Taken : {c c₁ c₂ : Cx} {x : Vreg} (d : Reg) (a : Operand)
+    → Ready c
+    → RegOk c d
+    → One c c₁ x (λ u. word_of u a)
+    → Taken c₁ c₂ d x
+    → LineSelected c c₂ (MidInst.Move d a)
+Move-Taken d a ready ok one h =
+    line_Taken (MidInst.Move d a) d (λ area ρ m. operand ρ a) ready ok (Move-gives d a) refl one h
+      λ u w k. refl
+
+pub Whole-Taken : {c c₁ c₂ : Cx} {x : Vreg} (d a : Reg)
+    → Ready c
+    → RegOk c d
+    → One c c₁ x (λ u. word_of u (Operand.Reg a))
+    → Taken c₁ c₂ d x
+    → LineSelected c c₂ (MidInst.Zext Width.W64 d a)
+Whole-Taken {c} {c₁} {x = x} d a ready ok one h =
+    let whole : One c c₁ x (λ u. u.regs a.id % 2 ^ 64) =
+      Prep-so chip one λ u w w' now l has. (has.0, omega only has.1) in
+    line_Taken (MidInst.Zext Width.W64 d a) d _ ready ok (zext_Gives Width.W64 d a) refl whole h
+      λ u w k. refl
+
+-- the top bits of two words, in a general register
+pub Signs-taken : {c c₁ c₂ c₃ : Cx} {x : Vreg} {g : XReg} (w : Width) (d : Reg) (s : Sides)
+    → Ready c
+    → RegOk c d
+    → Two c c₁ x (λ u. word_of u s.lhs) (λ u. word_of u s.rhs)
+    → Did c₁ c₂ [] × (Fine c₂ → (g ≡ vreg d) × ((frame_of c₁).class d.id ≡ Class.Int))
+    → Did c₂ c₃ (Inst.Op (Op.Signs w g x) ∷ [])
+    → LineSelected c c₃ (MidInst.Lanes (LaneOp.Vector VectorOp.Tops) w d s.lhs s.rhs)
+Signs-taken {x = x} {g = g} w d s ready ok two def did =
+    let op = LaneOp.Vector VectorOp.Tops in
+    let held =
+      both chip
+        {R = λ u v v'. For x64 Class.Int g.n d u × HasTwo x (word_of u s.lhs) (word_of u s.rhs) v'}
+        two (defined chip def) λ u v v₁ v₂ k l l' a b. (b, has_two_on l' a) in
+    let take =
+      op_set_if chip g {P = Always} {R = λ u v y. y ≡ word op w (bits_of x v) (upper (bits_of x v))}
+        did λ u v k p. (_, exec_signs w g x (core v.regs u.memory), tops choices w (bits_of x v)) in
+    let whole =
+      set_after chip {R = λ u v y. For x64 Class.Int g.n d u × (y ≡ result_of op w s u)} held take
+        λ u v v₁ y k l a z. (a.0, z ∙ word_of_lem choices op w _ _ _ _ a.1.1.low a.1.1.high) in
+    line_set chip _ d (lanes_of op w s) ready ok (Lanes-Gives op w d s) refl whole
+      λ u v k p. (tt, λ y z. (z.0, z.1 ∙ result_is chip op w s u v k))
+
+-- the top bits of two words of lanes of 16 bits and of two others, by one pack of the two registers
+pub Packed-tops :
+    {c c₀ c₁ c₂ c₃ c₄ c₅ : Cx} {x y a : Vreg} {g : XReg} {K : Above → Type 0} (d : Reg)
+    (V : Above → ℕ) (l l' t t' : Operand)
+    → Ready c
+    → RegOk c d
+    → Knows chip c c₀ K
+    → Two c₀ c₁ x (λ u. word_of u l) (λ u. word_of u l')
+    → Two c₁ c₂ y (λ u. word_of u t) (λ u. word_of u t')
+    → Prep c₂ c₃ (λ u w w'.
+      InUse y w
+      → HasAll a (whole_val (Whole.Packed PackedOp.Packsswb) (bits_of x w) (bits_of y w)) w')
+    → Did c₃ c₄ [] × (Fine c₄ → (g ≡ vreg d) × ((frame_of c₃).class d.id ≡ Class.Int))
+    → Did c₄ c₅ (Inst.Op (Op.Signs Width.W8 g a) ∷ [])
+    → ((u : Above) (X Y : ℕ)
+        → K u
+        → Halves X (word_of u l) (word_of u l')
+        → Halves Y (word_of u t) (word_of u t')
+        → X < 2 ^ 128
+        → Y < 2 ^ 128
+        → sign_mask 16 w8 (whole_val (Whole.Packed PackedOp.Packsswb) X Y) ≡ V u)
+    → (i : MidInst) (f : Value) → Gives i d.id f
+    → line_writes (Mid.plain i) ≡ d.id ∷ []
+    → ((u : Above) (v : Low) → Now chip u v → V u ≡ f u.area u.regs u.memory)
+    → LineSelected c c₅ i
+Packed-tops {c₀ = c₀} {x = x} {y = y} {a = a} {g = g} {K = K} d V l l' t t' ready ok known p q pack
+      def did value i f gives writes same =
+    let by = Whole.Packed PackedOp.Packsswb in
+    let lows = λ (u : Above) (v : Low). HasTwo x (word_of u l) (word_of u l') v in
+    let highs = λ (u : Above) (v : Low). HasTwo y (word_of u t) (word_of u t') v in
+    let two =
+      both chip {R = λ u v v'. K u × lows u v' × highs u v'} known (twos chip p q)
+        λ u v v₁ v₂ k e e' h z. (h, z.0, z.1) in
+    let Packs = λ (u : Above) (v : Low).
+      (X Y : ℕ) × K u
+      × Halves X (word_of u l) (word_of u l')
+      × Halves Y (word_of u t) (word_of u t')
+      × (X < 2 ^ 128)
+      × (Y < 2 ^ 128)
+      × HasAll a (whole_val by X Y) v in
+    let packed = both chip {R = λ u v v'. Packs u v'} two pack λ u v v₁ v₂ k e e' h z.
+      (bits_of x v₁, bits_of y v₁, h.0, h.1.1, h.2.1, k.fit.vector x.n, k.fit.vector y.n,
+        z h.2.0) in
+    let ready_g =
+      both chip {R = λ u v v'. Packs u v' × For x64 Class.Int g.n d u} packed (defined chip def)
+        λ u v v₁ v₂ k e e' h z. ((h.0, h.1, h.2, h.3, h.4, h.5, h.6,
+            (omega (e'.more_vectors, h.7.0), e'.vector a.n h.7.0 (λ z. z) ∙ h.7.1)),
+          z) in
+    let take =
+      op_set_if chip g {P = Always} {R = λ u v z. z ≡ sign_mask 16 w8 (v.regs.vec a.n)} did
+        λ u v k p₀. (_, exec_signs Width.W8 g a (core v.regs u.memory), refl) in
+    let whole =
+      set_after chip {R = λ u v z. For x64 Class.Int g.n d u × (z ≡ V u)} ready_g take
+        λ u v v₁ z k e h y. (h.1,
+          y ∙ ap (sign_mask 16 w8) h.0.7.1 ∙ value u h.0.0 h.0.1 h.0.2 h.0.3 h.0.4 h.0.5 h.0.6) in
+    line_set chip i d f ready ok gives writes whole λ u v k p₀. (tt, λ z e. (e.0, e.1 ∙ same u v k))
+
+-- the low half of a whole register is its `vec`
+whole_low : (a h : ℕ) → a < 2 ^ 128 → (a + 2 ^ 128 * h) % 256 ^ 32 % 2 ^ 128 ≡ a
+whole_low a h small = omega
+
+-- the top bits of four words, by way of a register of 256 bits that only the last instruction reads
+pub Signs-appended :
+    {c c₀ c₁ c₂ c₃ c₄ c₅ c₆ : Cx} {x y a : Vreg} {g : XReg} {K : Above → Type 0} (w : Width)
+    (d : Reg) (f : Value) (l l' t t' : Operand)
+    → Ready c
+    → RegOk c d
+    → Knows chip c c₀ K
+    → Two c₀ c₁ x (λ u. word_of u l) (λ u. word_of u l')
+    → Two c₁ c₂ y (λ u. word_of u t) (λ u. word_of u t')
+    → Fresh c₂ c₃ a
+    → Did c₃ c₄ [] × (Fine c₄ → (g ≡ vreg d) × ((frame_of c₃).class d.id ≡ Class.Int))
+    → Did c₄ c₅ (Inst.Op (Op.Long (Long.Insert a x y true)) ∷ [])
+    → Did c₅ c₆ (Inst.Op (Op.Long (Long.Signs w g a)) ∷ [])
+    → ((u : Above) (X Y : ℕ)
+        → K u
+        → Halves X (word_of u l) (word_of u l')
+        → Halves Y (word_of u t) (word_of u t')
+        → X < 2 ^ 128
+        → Y < 2 ^ 128
+        → sign_mask 32 (width w) (X + 2 ^ 128 * Y) ≡ f u.area u.regs u.memory)
+    → ForLines c c₆ d f
+Signs-appended {c₀ = c₀} {x = x} {y = y} {a = a} {g = g} {K = K} w d f l l' t t' ready ok known p q
+      fresh def ins did value i f' gives val writes =
+    let lows = λ (u : Above) (v : Low). HasTwo x (word_of u l) (word_of u l') v in
+    let highs = λ (u : Above) (v : Low). HasTwo y (word_of u t) (word_of u t') v in
+    let two =
+      both chip {R = λ u v v'. K u × lows u v' × highs u v'} known (twos chip p q)
+        λ u v v₁ v₂ k e e' h z. (h, z.0, z.1) in
+    let fresh_a =
+      both chip {R = λ u v v'. K u × lows u v' × highs u v' × (v.x ≤ a.n) × (a.n < v'.x)} two
+        (fresh_v chip fresh)
+        λ u v v₁ v₂ k e e' h z.
+          (h.0, has_two_on e' h.1, has_two_on e' h.2, omega (e.more_vectors, z.0), z.1) in
+    let ready_g =
+      both chip
+        {R = λ u v v'.
+          K u × lows u v' × highs u v' × (v.x ≤ a.n) × (a.n < v'.x) × For x64 Class.Int g.n d u}
+        fresh_a (defined chip def)
+        λ u v v₁ v₂ k e e' h z.
+          (h.0, has_two_on e' h.1, has_two_on e' h.2, h.3, omega (h.4, e'.more_vectors), z) in
+    let insert =
+      op_set_whole chip a {P = Always} {R = λ u v z. z ≡ v.regs.vec x.n + 2 ^ 128 * v.regs.vec y.n}
+        ins
+        λ u v k p₀. (_, exec_insert a x y (core v.regs u.memory) (k.fit.vector y.n),
+          ap (λ (z : ℕ). z + 2 ^ 128 * v.regs.vec y.n)
+            (whole_low (v.regs.vec x.n) (v.regs.high x.n) (k.fit.vector x.n))) in
+    let filled =
+      set_new_whole chip
+        {R = λ u v v'.
+          For x64 Class.Int g.n d u
+          × (X Y : ℕ) × K u
+          × Halves X (word_of u l) (word_of u l')
+          × Halves Y (word_of u t) (word_of u t')
+          × (X < 2 ^ 128)
+          × (Y < 2 ^ 128)
+          × (v'.regs.vec a.n + 2 ^ 128 * v'.regs.high a.n ≡ X + 2 ^ 128 * Y)}
+        ready_g insert
+        λ u v v₁ k e h. (h.3, tt,
+          λ v₂ more z. (h.5, bits_of x v₁, bits_of y v₁, h.0, h.1.1, h.2.1, k.fit.vector x.n,
+            k.fit.vector y.n, z)) in
+    let take =
+      op_set_if chip g {P = Always}
+        {R = λ u v z.
+          z ≡ sign_mask 32 (width w) ((v.regs.vec a.n + 2 ^ 128 * v.regs.high a.n) % 256 ^ 32)}
+        did λ u v k p₀. (_, exec_long_signs w g a (core v.regs u.memory), refl) in
+    let whole =
+      set_after chip {R = λ u v z. For x64 Class.Int g.n d u × (z ≡ f u.area u.regs u.memory)}
+        filled take
+        λ u v v₁ z k e h y.
+          let X = h.1 in
+          let Y = h.2 in
+          let fits : (X + 2 ^ 128 * Y) % 256 ^ 32 ≡ X + 2 ^ 128 * Y = omega (h.6, h.7) in
+          (h.0,
+            y
+              ∙ ap (λ (n : ℕ). sign_mask 32 (width w) (n % 256 ^ 32)) h.8
+              ∙ ap (sign_mask 32 (width w)) fits
+              ∙ value u X Y h.3 h.4 h.5 h.6 h.7) in
+    line_set chip i d f' ready ok gives writes whole
+      λ u v k p₀. (tt, λ z e. (e.0, e.1 ∙ val u.area u.regs u.memory))

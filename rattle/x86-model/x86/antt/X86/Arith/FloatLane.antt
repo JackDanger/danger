@@ -1,0 +1,262 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Rounding, decomposition, selection and classification of one lane.
+use X86.Arith.FloatCompare.{CompareKind-raises}
+use X86.Arith.Ieee.{
+  ExactResult, FloatFormat, FloatFormat-width, FloatOrder, FloatResult, FloatResult-without,
+  FloatValue, asRead, compare, defaultNan, eqFloatOrder, exactly, infinityCode, isNan, logB, mul,
+  one, operate, pack, quiet, raisedIf, round, roundDiv, roundToMultiple, scale, smallestNormal, sub,
+  subnormal, unary, unpack,
+}
+use X86.Arith.Ieee.ExactResult.{infinite, invalid, ratio}
+use X86.Arith.Ieee.FloatValue.{finite, nan}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqNat, false, min, modNat, mulNat, subNat, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{FloatException, Mxcsr, RoundMode}
+use X86.State.Mxcsr.FloatException.{denormal, inexact, invalid, underflow, zeroDivide}
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+use X86.Syntax.Simd.{
+  CompareKind, FloatBinaryOp, FloatUnaryOp, Inexact, Interval, NanRule, Negatives, RangeOp,
+  RangeSign, RoundGrid, SignKept,
+}
+use X86.Syntax.Simd.FloatBinaryOp.{fixupimm, minmax, range, scalef}
+use X86.Syntax.Simd.Interval.{aroundOne, halfToOne, halfToTwo, oneToTwo}
+
+-- The number nearest to `a / b`.
+unfoldable pub nearest :
+    (t : FloatFormat) (negative : Bool) (a b : Nat) → Bits (FloatFormat-width t)
+nearest t negative a b = (round t Mxcsr.initial negative (a * one t) b).value
+
+-- ## Rounding to a grid
+
+unfoldable pub RoundGrid-control : (g : RoundGrid) (c : Mxcsr) → Mxcsr
+RoundGrid-control g c = record c { mode = Option.getD g.mode c.mode }
+
+unfoldable pub RoundGrid-step : (g : RoundGrid) (t : FloatFormat) → Nat
+RoundGrid-step g t = one t / 2 ^ Bits.toNat g.places
+
+unfoldable pub Inexact-ignored : Inexact → List FloatException
+Inexact-ignored Inexact.reported = []
+Inexact-ignored Inexact.suppressed = [ inexact ]
+
+-- Only half precision has a denormal on the grid, so only it can underflow.
+unfoldable pub roundToGrid :
+    (t : FloatFormat) (c : Mxcsr) (step : Nat) (x : Bits (FloatFormat-width t))
+    → FloatResult (FloatFormat-width t)
+roundToGrid t c step x =
+    let before = unpack t c x in
+    let after = roundToMultiple c.mode step before in
+    let lost = ! isNan before && compare before after != FloatOrder.equal in
+    let r = operate t c [ x ] (exactly after) in
+    record {
+      value = r.value;
+      raised = r.raised ++ raisedIf (lost && subnormal t after) underflow ++ raisedIf lost inexact;
+    }
+
+unfoldable pub remainderOnGrid : (mode : RoundMode) (step : Nat) → FloatValue → ExactResult
+remainderOnGrid mode step (FloatValue.infinity _) = ratio false 0 1
+remainderOnGrid mode step v = sub mode v (roundToMultiple mode step v)
+
+-- ## Exponent and significand
+
+unfoldable pub exponentOf : (t : FloatFormat) → FloatValue → ExactResult
+exponentOf t (finite _ u) = if u == 0 then infinite true else logB t u
+exponentOf t _ = infinite false
+
+-- Is the significand of `u` units, in [1, 2), halved to lie in the interval?
+unfoldable pub Interval-halves : (t : FloatFormat) (u : Nat) → Interval → Bool
+Interval-halves t u oneToTwo = false
+Interval-halves t u halfToTwo = (Nat.log2 u + Nat.log2 (one t)) % 2 == 1
+Interval-halves t u halfToOne = true
+Interval-halves t u aroundOne = 3 * 2 ^ Nat.log2 u ≤ᵇ 2 * u
+
+unfoldable pub SignKept-apply : (negative : Bool) → SignKept → Bool
+SignKept-apply negative SignKept.kept = negative
+SignKept-apply negative SignKept.cleared = false
+
+unfoldable pub Negatives-rejects : (negative : Bool) → Negatives → Bool
+Negatives-rejects negative Negatives.allowed = false
+Negatives-rejects negative Negatives.invalid = negative
+
+unfoldable pub significandOf :
+    (t : FloatFormat) (interval : Interval) (sign : SignKept) (negatives : Negatives)
+    → FloatValue
+    → ExactResult
+significandOf t interval sign negatives (finite s u) =
+    let shift = if Interval-halves t u interval then Nat.log2 u + 1 else Nat.log2 u in
+    if u == 0 then ratio (SignKept-apply s sign) (one t) 1
+    else if Negatives-rejects s negatives then invalid
+    else ratio (SignKept-apply s sign) (u * one t) (2 ^ shift)
+significandOf t interval sign negatives (FloatValue.infinity s) =
+    if Negatives-rejects s negatives then invalid else ratio (SignKept-apply s sign) (one t) 1
+significandOf t interval sign negatives (nan _) = invalid
+
+unfoldable pub FloatUnaryOp-apply : (t : FloatFormat) (c : Mxcsr) (x : Bits (FloatFormat-width t))
+    → FloatUnaryOp
+    → FloatResult (FloatFormat-width t)
+FloatUnaryOp-apply t c x (FloatUnaryOp.round g) =
+    FloatResult-without (roundToGrid t (RoundGrid-control g c) (RoundGrid-step g t) x)
+      (denormal ∷ Inexact-ignored g.inexact)
+FloatUnaryOp-apply t c x (FloatUnaryOp.reduce g) =
+    FloatResult-without
+      (unary t (RoundGrid-control g c)
+        (remainderOnGrid (RoundGrid-control g c).mode (RoundGrid-step g t)) x)
+      (denormal ∷ underflow ∷ Inexact-ignored g.inexact)
+FloatUnaryOp-apply t c x FloatUnaryOp.getexp = unary t c (exponentOf t) x
+FloatUnaryOp-apply t c x (FloatUnaryOp.getmant interval sign negatives) =
+    unary t c (significandOf t interval sign negatives) x
+
+-- ## Scaling
+
+-- `a * 2 ^ ⌊b⌋`. A power beyond the range of the format rounds like the cap put on it.
+unfoldable pub timesPower : (t : FloatFormat) (a : FloatValue) → FloatValue → ExactResult
+timesPower t a (finite s v) =
+    let power = 2 ^ min (roundDiv RoundMode.down s v (one t)) (2 ^ t.exponent + t.fraction) in
+    if s then scale 1 power (exactly a) else scale power 1 (exactly a)
+timesPower t a (FloatValue.infinity false) = mul t a (FloatValue.infinity false)
+timesPower t a _ = mul t a (finite false 0)
+
+-- An infinite power overrides a quiet NaN, and a denormal power is not reported.
+unfoldable pub scaleByPower : (t : FloatFormat) (c : Mxcsr) (x y : Bits (FloatFormat-width t))
+    → FloatResult (FloatFormat-width t)
+scaleByPower t c x y = match (unpack t c x) (unpack t c y)
+  where
+    match : FloatValue → FloatValue → FloatResult (FloatFormat-width t)
+    match (nan false) (FloatValue.infinity s) = record {
+      value = pack t false (if s then 0 else infinityCode t);
+      raised = [];
+    }
+    match _ (nan _) = operate t c [ x, y ] invalid
+    match a b = operate t c [ x ] (timesPower t a b)
+
+-- ## Range
+
+-- A total order on numbers. Ties of value or of magnitude put the negative one first.
+unfoldable pub RangeOp-rank : {n : Nat} (x : Bits n) → RangeOp → Nat
+RangeOp-rank {n} x RangeOp.min =
+    Bits.toNat (if Bits.msb x then ~~~ x else Bits.setBit x (n - 1) true)
+RangeOp-rank {n} x RangeOp.max =
+    Bits.toNat (if Bits.msb x then ~~~ x else Bits.setBit x (n - 1) true)
+RangeOp-rank {n} x RangeOp.minAbs = 2 * Bits.field x 0 (n - 1) + (if Bits.msb x then 0 else 1)
+RangeOp-rank {n} x RangeOp.maxAbs = 2 * Bits.field x 0 (n - 1) + (if Bits.msb x then 0 else 1)
+
+unfoldable pub RangeOp-select : {n : Nat} (op : RangeOp) (x y : Bits n) → Bits n
+RangeOp-select op x y =
+    let ordered = RangeOp-rank x op ≤ᵇ RangeOp-rank y op in
+    elim op [
+      | RangeOp.min ↦ if ordered then x else y
+      | RangeOp.minAbs ↦ if ordered then x else y
+      | RangeOp.max ↦ if ordered then y else x
+      | RangeOp.maxAbs ↦ if ordered then y else x
+    ]
+
+unfoldable pub RangeSign-apply : {n : Nat} (first chosen : Bits n) → RangeSign → Bits n
+RangeSign-apply {n} first chosen RangeSign.left = Bits.setBit chosen (n - 1) (Bits.msb first)
+RangeSign-apply first chosen RangeSign.selected = chosen
+RangeSign-apply {n} first chosen RangeSign.positive = Bits.setBit chosen (n - 1) false
+RangeSign-apply {n} first chosen RangeSign.negative = Bits.setBit chosen (n - 1) true
+
+-- A quiet NaN loses to a number.
+unfoldable pub selectInRange :
+    (t : FloatFormat) (c : Mxcsr) (op : RangeOp) (sign : RangeSign)
+    (x y : Bits (FloatFormat-width t))
+    → FloatResult (FloatFormat-width t)
+selectInRange t c op sign x y = match (unpack t c x) (unpack t c y)
+  where
+    match : FloatValue → FloatValue → FloatResult (FloatFormat-width t)
+    match (nan true) _ = record { value = quiet t x; raised = [ invalid ] }
+    match _ (nan true) = record { value = quiet t y; raised = [ invalid ] }
+    match _ (nan false) = record { value = RangeSign-apply x (asRead t c x) sign; raised = [] }
+    match (nan false) _ = record { value = RangeSign-apply x (asRead t c y) sign; raised = [] }
+    match a b = record {
+      value = RangeSign-apply x (RangeOp-select op (asRead t c x) (asRead t c y)) sign;
+      raised = raisedIf (subnormal t a || subnormal t b) denormal;
+    }
+
+-- The operands that compete: a NaN that loses is replaced by the number.
+unfoldable pub NanRule-replace :
+    (t : FloatFormat) (c : Mxcsr) (x other : Bits (FloatFormat-width t))
+    → NanRule
+    → Bits (FloatFormat-width t)
+NanRule-replace t c x other NanRule.nan = x
+NanRule-replace t c x other NanRule.number =
+    if isNan (unpack t c x) && ! isNan (unpack t c other) then other else x
+
+-- A signaling NaN wins over a quiet one, and a NaN keeps its sign. AVX10.2 11.2.
+unfoldable pub minOrMaxNumber :
+    (t : FloatFormat) (c : Mxcsr) (op : RangeOp) (sign : RangeSign)
+    (x y : Bits (FloatFormat-width t))
+    → Bits (FloatFormat-width t)
+minOrMaxNumber t c op sign x y = match (unpack t c x) (unpack t c y)
+  where
+    match : FloatValue → FloatValue → Bits (FloatFormat-width t)
+    match (nan false) (nan true) = quiet t y
+    match (nan _) _ = quiet t x
+    match _ (nan _) = quiet t y
+    match _ _ = RangeSign-apply x (RangeOp-select op (asRead t c x) (asRead t c y)) sign
+
+-- Fix-up. SDM 2C VFIXUPIMMPD.
+
+-- The position of a number's entry in the table, and the exception each bit of the constant
+-- enables for it.
+unfoldable pub fixupClass : (t : FloatFormat) → FloatValue → Nat × List (Nat × FloatException)
+fixupClass t (nan false) = (0, [])
+fixupClass t (nan true) = (1, [ (4, invalid) ])
+fixupClass t (FloatValue.infinity true) = (4, [ (5, invalid) ])
+fixupClass t (FloatValue.infinity false) = (5, [ (7, invalid) ])
+fixupClass t (finite s u) =
+    if u == 0 then (2, [ (0, zeroDivide), (1, invalid) ])
+    else if s then (6, [ (6, invalid) ])
+    else if u == one t then (3, [ (2, zeroDivide), (3, invalid) ])
+    else (7, [])
+
+-- The results an entry can name. The long ratio is π/2.
+unfoldable pub fixupResults :
+    (t : FloatFormat) (old x : Bits (FloatFormat-width t)) → List (Bits (FloatFormat-width t))
+fixupResults t old x =
+    let infinity = infinityCode t in
+    [ old, x, quiet t (x ||| pack t false infinity), defaultNan t, pack t true infinity,
+      pack t false infinity, pack t (Bits.msb x) infinity, pack t true 0, pack t false 0,
+      nearest t true 1 1, nearest t false 1 1, nearest t false 1 2, nearest t false 90 1,
+      nearest t false 157079632679489661923 (10 ^ 20), pack t false (infinity - 1),
+      pack t true (infinity - 1) ]
+
+unfoldable pub fixUp :
+    (t : FloatFormat) (c : Mxcsr) (raises : Byte) (old x table : Bits (FloatFormat-width t))
+    → FloatResult (FloatFormat-width t)
+fixUp t c raises old x table =
+    let entry = fixupClass t (unpack t c x) in
+    record {
+      value = List.getD (fixupResults t old (asRead t c x)) (Bits.field table (4 * entry.0) 4) old;
+      raised = List.map (λ e. e.1) (List.filter (λ e. Bits.bit raises e.0) entry.1);
+    }
+
+unfoldable pub FloatBinaryOp-apply :
+    (t : FloatFormat) (c : Mxcsr) (old x y : Bits (FloatFormat-width t))
+    → FloatBinaryOp
+    → FloatResult (FloatFormat-width t)
+FloatBinaryOp-apply t c old x y scalef = scaleByPower t c x y
+FloatBinaryOp-apply t c old x y (range op sign) = selectInRange t c op sign x y
+FloatBinaryOp-apply t c old x y (minmax op sign rule) = record {
+  value = minOrMaxNumber t c op sign (NanRule-replace t c x y rule) (NanRule-replace t c y x rule);
+  raised = CompareKind-raises CompareKind.quiet t (unpack t c x) (unpack t c y);
+}
+FloatBinaryOp-apply t c old x y (fixupimm raises) = fixUp t c raises old x y
+
+-- Is the number in one of the classes? SDM 2C VFPCLASSPD.
+unfoldable pub inClasses : (t : FloatFormat) (classes : Byte) → FloatValue → Bool
+inClasses t classes (nan signaling) = Bits.bit classes (if signaling then 7 else 0)
+inClasses t classes (FloatValue.infinity s) = Bits.bit classes (if s then 4 else 3)
+inClasses t classes (finite s u) =
+    if u == 0
+    then Bits.bit classes (if s then 2 else 1)
+    else (u <ᵇ smallestNormal t && Bits.bit classes 5) || (s && Bits.bit classes 6)

@@ -1,0 +1,755 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two machines stay tied however the kernel's requests are answered.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.linux.specs.Lemmas.Follows.Buffers use
+    IsExpected, StoreArea, all_pieces, area_is_filled, guards_for_write, in_larger_area,
+    is_uncontested, store_area, stored_holds, stored_is_within, thread_fills, waits_on_present
+from Rattle.linux.specs.Lemmas.Follows.Calls use Never
+from Rattle.linux.specs.Lemmas.Follows.Follows use
+    Becomes, Folds, Guards, Leaves, Stay, StoresIn, Then, stored
+from Rattle.linux.specs.Lemmas.Follows.Frame use
+    Outcome, Ready, all_sound, all_unfiltered, all_waiters, being_filled, by_becoming, by_number,
+    count_after_set, each_after_set, has_bytes, knows_stays, knows_with_duties, memory_shifts,
+    moves_match, moves_shift, moves_with_duties, others_stay, pinned_by_some, reach_has_pages,
+    real_of, scene_after, scene_with_memory, tells_block, windows_stay, with_event
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Keeping use window_moves
+from Rattle.linux.specs.Lemmas.Follows.Relation use
+    IsInside, IsThread, IsUser, Purpose, RealThread, Returning, StaysSound, Tied, filled_is_pinned,
+    guarded_has_right, guarded_is_present, guarded_is_steady, inside_stays, purpose_stays,
+    scene_has_pages, steady_may_read, thread_stays, working
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    assigned_other, assigned_own, other_id, own_task, unchanged
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    Local, Moves, Scene, Sees, Setup, host_of, linux_of, one_seat, pages_in, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Subscribed use
+    IsSubscribed, hears_nothing, hears_reply, hears_start, still_subscribed
+from Rattle.linux.specs.Lemmas.Follows.Table use
+    Duty, HasDuty, after_counting, assign_duty, has_next_duty, keeps_duty, stays_balanced
+from Rattle.linux.specs.Observe use LinuxEvent, numbers
+from Rattle.x86_processor.specs.Instruction use registers_of
+from Rattle.x86_processor.specs.Lemmas.User.Changes use forget_matches, seats_match
+from Rattle.x86_processor.specs.Lemmas.User.Kernel use
+    Buffers, HasStored, Throughout, buffer_is_placed, copies_out, is_drained, loads_word,
+    place_is_listed, places, reads_range, stores_whole
+from Rattle.x86_processor.specs.Lemmas.User.Matches use MemoryMatches
+from Rattle.x86_processor.specs.Lemmas.User.Thread use before_instruction, is_between
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, IsWithin, Patch, assigned, seen_by, through
+from RattleThreads.Kernel use bytes_in, filled_with
+from RattleThreads.Machine use Task, word_at
+from RattleThreads.Runs use is_being_filled
+from RattleX86Process.Proofs.Rules use nil_of_isEmpty
+from X86.Base.Address use Bytes, Bytes-loc, Contents-write, Loc-place
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, ◌==◌, ◌∈◌
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, BufferEntry, BufferEntry-bytes, MemEvent, Memory, StoreKind
+from X86.Proofs.Basics use map_congr_left
+from X86.Proofs.Bytes use Contents-get_write, written_outside
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind, eqAccessKind
+use X86.Std.List
+from X86User.Linux.Interface use Notice, interface
+from X86User.Linux.Monad use M
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use Buffer, Buffer-forStore, Buffer-loc, Buffer-word32
+use X86User.Machine.Interface
+from X86User.Machine.Interface use U64
+use X86User.Machine.Kernel
+from X86User.Machine.KernelProg use KernelReq, KernelReq-Ans, ask
+from X86User.Machine.Pins use
+    Buffer-pin, KernelReq-pinnedAfter, KernelReq-pinsAfter, Pin-isLooseInput, Thread-pinned,
+    Thread-pinnedForWrite, UserMachine-input, UserMachine-nonzero, UserMachine-peek,
+    UserMachine-pinnedForWrite
+from X86User.Machine.Step use KernelAnswer, UserMachine-copyingTo, enqueueAll, isCopy
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use
+    CanStart, Pin, Pins, Serves, Thread, Thread-born, Threads-get, Threads-set, UserMachine,
+    memView, setThread
+from X86User.Proofs.Basics use
+    forall_mem_cons, mem_filter, mem_filter_of_mem, mem_map, mem_of_contains, not_contains
+from X86User.Proofs.Threads use CanStart-free, Threads-length_set
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {setup : Setup} {threads : List RealThread} {memory : Memory ℕ} {now : Scene setup}
+    {retired : ℕ → Bool} (tied : Tied threads memory now retired) (safe : StaysSound now) (slot : ℕ)
+    (unretired : retired slot ≡ false) where
+  abbrev real : UserMachine interface State
+  real = real_of threads memory now
+
+  abbrev pub after_step : State → Memory ℕ → RealThread → UserMachine interface State
+  after_step kernel new thread =
+      real_of (Threads-set threads slot thread) new (record now { kernel = kernel })
+
+  mod _ (purpose : Purpose setup) where
+    abbrev Rest : M UserRegs → Stay setup → Type 0
+    Rest = Folds slot (Returning slot purpose) Never
+
+    mod _ {stay : Stay setup} {pins : Pins} (inside : IsInside now slot purpose stay pins) where
+      pub seeing : Sees slot stay.local now
+      seeing = record {
+        scene = tied.scene;
+        knows = inside.knows;
+        sound = all_sound tied.scene safe;
+        stays_sound = λ labels later steps alive. (safe labels later steps alive).0;
+        unfiltered = all_unfiltered tied.scene safe;
+        waiters = all_waiters tied.scene safe;
+        code = tied.matches.has_image;
+        bytes = has_bytes tied.matches;
+      }
+
+      by_then : (kernel : State) {events : List LinuxEvent}
+          → IsSubscribed setup.subscription events now.kernel.tasks now.process.task_count
+          → (rest : M UserRegs) → Then slot stay now kernel events (Rest rest)
+          → Outcome slot now retired (after_step kernel memory (Thread.inKernel pins rest)) events
+      by_then _ told rest (local, change, follows) =
+          let duties = (scene_after tied safe slot change).duties in
+          by_becoming tied safe slot change (Thread.inKernel pins rest) told inside.has_duty
+            (inside.knows, λ _. inside.stays_on) (unretired,
+              working purpose (record stay { local = local })
+                (inside_stays
+                  (moves_shift tied.scene safe (moves_with_duties duties change.moves) slot refl)
+                  local (knows_with_duties duties change.knows)
+                  (has_next_duty slot now.duties change.table inside.has_duty) change.guards inside)
+                (record { holds = follows }))
+
+      by_staying : (rest : M UserRegs)
+          → Rest rest stay
+          → Outcome slot now retired
+              (after_step now.kernel memory (Thread.inKernel pins rest))
+              now.events
+      by_staying rest follows =
+          by_then now.kernel tied.subscribed rest (stay.local, unchanged seeing, follows)
+
+      placed : (buffer : Buffer)
+          → Guards setup stay.local.task buffer
+          → Buffer-loc buffer (Kernel.reach (linux_of setup) now.kernel)
+            ≡ places (pages_in now) (toNat buffer.start) buffer.size
+      placed buffer guards =
+          (buffer_is_placed (reach_has_pages tied.scene) buffer
+            (guarded_has_right inside.knows seeing.sound buffer guards)).0
+
+      with_pin : (loose : Bool) (buffer : Buffer) {marked : List ℕ}
+          → Guards setup stay.local.task buffer
+          → marked ≡ []
+          → IsInside now slot purpose
+              (record stay { pins = buffer ∷ stay.pins })
+              (record pins {
+                held =
+                    record (Buffer-pin buffer (Kernel.reach (linux_of setup) now.kernel)) {
+                      loose = loose;
+                    }
+                    ∷ pins.held;
+                contested = marked;
+              })
+      unfolding Buffer-pin
+      with_pin _ buffer guards clear = record {
+        knows = inside.knows;
+        has_pins = record {
+          held =
+              forall_mem_cons (◌∈◌.head, placed buffer guards)
+                λ it member. let old = inside.has_pins.held it member in (◌∈◌.tail old.0, old.1);
+          guarded = forall_mem_cons guards inside.has_pins.guarded;
+          uncontested = clear;
+          is_first = inside.has_pins.is_first;
+        };
+        has_purpose = inside.has_purpose;
+        has_duty = inside.has_duty;
+        stays_on = inside.stays_on;
+      }
+
+      abbrev after_storing : Patch → Stay setup
+      after_storing seen = record stay {
+        local.seen = seen;
+        local.is_drained = false;
+        may_have_stored = true;
+      }
+
+      -- The thread buffers some stores to the buffer that it is filling.
+      by_storing :
+          (area : ℕ → Bool) (new : Buffered) (after : Memory ℕ) (seen : Patch) (written : List ℕ)
+          (rest : M UserRegs)
+          → sleeps_on stay.local.task ≡ none
+          → StoresIn stay.local.task area
+          → Buffers stay.local.id area now.process.memory new
+          → MemoryMatches (pages_in now) now.seats after new
+          → IsWithin seen (is_being_filled stay.local.task) × Holds (seen_by new stay.local.id) seen
+          → Rest rest (after_storing seen)
+          → Outcome slot now retired
+              (after_step now.kernel after
+                (Thread.inKernel (record pins { written = written }) rest))
+              now.events
+      by_storing area new after seen written rest awake storing pieces matches view follows =
+          let (labels, steps, same_ram, same_queues) =
+            all_pieces (host_of setup) stay.local.id now.process stay.local.task
+              tied.scene.is_running storing (own_task seeing awake) pieces in
+          let later : Scene setup = record now { process.memory = new } in
+          let shifts = memory_shifts tied.scene safe new steps in
+          let own : IsInside later slot purpose (after_storing seen)
+              (record pins { written = written }) =
+            record {
+              knows = record {
+                seat = inside.knows.seat;
+                task = inside.knows.task;
+                mood = inside.knows.mood;
+                reserved = inside.knows.reserved;
+                drained = λ never. absurd (false≢true never);
+                seen = view;
+              };
+              has_pins = record {
+                held = inside.has_pins.held;
+                guarded = inside.has_pins.guarded;
+                uncontested = inside.has_pins.uncontested;
+                is_first = λ never. absurd (false≢true (sym never));
+              };
+              has_purpose = purpose_stays (shifts slot) purpose inside.has_purpose;
+              has_duty = inside.has_duty;
+              stays_on = inside.stays_on;
+            } in
+          (labels,
+            inl
+              (record {
+                later = later;
+                steps = steps;
+                is_real = refl;
+                has_events = refl;
+                tied = record {
+                  scene = scene_with_memory new tied.scene;
+                  table = tied.table;
+                  subscribed = tied.subscribed;
+                  same_count = count_after_set tied slot _ inside.knows.seat _;
+                  matches = matches;
+                  each =
+                      each_after_set (λ place it. IsThread later place it (retired place)) threads
+                        slot (Thread.inKernel (record pins { written = written }) rest)
+                        (unretired, working purpose _ own (record { holds = follows }))
+                        λ other differ.
+                          thread_stays (shifts other) (λ _ it. it)
+                            (λ local knows.
+                              let same =
+                                same_queues local.id (other_id seeing other local differ knows) in
+                              knows_stays knows later.process refl (λ empty. same ∙ empty)
+                                λ address _ i. through (same i) (same_ram i) address)
+                            (Threads-get threads other) (retired other) (tied.each other);
+                };
+                same_world = refl;
+                keeps_seats = λ _ _. inl;
+                keeps_ending = λ ending. (ending, λ _ it. it);
+                keeps_windows = λ _ _ it _. it;
+              },
+                λ _ _ _ _ found. inl found))
+
+      mod _ (start : U64) (bytes : List Byte) (next : Unit {0} → M UserRegs)
+          (follows : Rest (ask (KernelReq.store start bytes) next) stay) where
+        is_filled : (address : ℕ)
+            → in_range (range (toNat start) (List.length bytes)) address ≡ true
+            → is_being_filled stay.local.task address ≡ true
+        is_filled =
+            guards_for_write setup stay.local.task (Buffer-forStore start bytes) follows.0 refl
+
+        is_writable : Throughout (toNat start) (List.length bytes) (pages_in now).is_writable
+        is_writable =
+            guarded_has_right inside.knows seeing.sound (Buffer-forStore start bytes) follows.0
+
+        is_placed :
+            UserMachine.loc (linux_of setup) real (Buffer-forStore start bytes)
+            ≡ places (pages_in now) (toNat start) (List.length bytes)
+        unfolding UserMachine.reach
+        is_placed = placed (Buffer-forStore start bytes) follows.0
+
+        new_view : (view : ℕ → ℕ)
+            → ((address : ℕ)
+                → (pages_in now).is_present address ≡ true
+                → view address
+                  ≡ filled_with
+                      [ range (toNat start) (List.length bytes) ]
+                      [ numbers bytes ]
+                      (seen_by now.process.memory stay.local.id)
+                      address)
+            → let seen = stored start bytes stay.local.seen in
+              IsWithin seen (is_being_filled stay.local.task) × Holds view seen
+        new_view view same =
+            let within =
+              stored_is_within start bytes stay.local.seen _ inside.knows.seen.0 is_filled in
+            (within,
+              λ address n found.
+                let filled =
+                  being_filled inside.knows address (within address (ap is_some found)) in
+                same address
+                  ((seeing.sound stay.local.id).pins address
+                    (filled_is_pinned (now.process.tasks stay.local.id) address filled)).is_mapped
+                ∙ stored_holds start bytes stay.local.seen
+                    (seen_by now.process.memory stay.local.id) address n inside.knows.seen.1 found)
+
+        its_area : StoreArea (pages_in now) stay pins (Buffer-forStore start bytes)
+        its_area = store_area _ inside.has_pins is_filled follows.1
+
+        by_whole_store : (after : Memory ℕ) (written : List ℕ) {area : ℕ → Bool}
+            → ((address : ℕ) → area address ≡ true → its_area.area address ≡ true)
+            → HasStored
+                (scene_has_pages tied.scene).are_valid
+                tied.matches slot stay.local.id inside.knows.seat
+                (toNat start)
+                bytes is_writable area after
+            → Outcome slot now retired
+                (after_step now.kernel after
+                  (Thread.inKernel (record pins { written = written }) (next tt)))
+                now.events
+        by_whole_store after written within (new, pieces, matches, view) =
+            by_storing _ new after _ written (next tt) follows.0.0 its_area.is_allowed
+              (in_larger_area within pieces) matches (new_view (seen_by new stay.local.id) view)
+              follows.2
+
+        pub by_copying : (place : List ℕ) (pieces : List BufferEntry)
+            → Threads-get threads slot
+              ≡ Thread.inKernel pins (ask (KernelReq.store start bytes) next)
+            → place ≡ UserMachine.loc (linux_of setup) real (Buffer-forStore start bytes)
+            → isCopy pieces ≡ true
+            → UserMachine-copyingTo real slot
+                (place ++ pins.written)
+                (List.zip place bytes)
+                (List.flatMap BufferEntry-bytes pieces)
+              ≡ true
+            → Outcome slot now retired
+                (after_step now.kernel
+                  (enqueueAll memory (Agent.processor slot) pieces)
+                  (Thread.inKernel (record pins { written = place ++ pins.written }) (next tt)))
+                now.events
+        by_copying place pieces is_here target is_copy same =
+            by_whole_store _ _ {area = its_area.area} (λ _ it. it)
+              (copies_out (scene_has_pages tied.scene).are_valid real tied.matches slot
+                stay.local.id inside.knows.seat (toNat start) bytes is_writable its_area.area
+                (place ++ pins.written)
+                (λ address here.
+                  ((seeing.sound stay.local.id).fills address (
+                    being_filled inside.knows address
+                      (area_is_filled its_area.is_allowed address here))).is_mapped)
+                (λ it member listed.
+                  its_area.has_pieces _ it
+                    (subst (λ (thread : RealThread). it ∈ Thread-pinnedForWrite thread) is_here
+                      member)
+                    (subst (λ own. it ∈ own ++ pins.written) (target ∙ is_placed) listed))
+                (is_uncontested now slot _ (retired slot) (tied.each slot)) pieces is_copy
+                (sym (λ i.
+                    UserMachine-copyingTo real slot (place ++ pins.written)
+                      (List.zip ((target ∙ is_placed) i) bytes)
+                      (List.flatMap BufferEntry-bytes pieces))
+                  ∙ same))
+
+      by_spawning :
+          (told : ℕ → Notice) (admit : ℕ → State → Option State) (child : UserRegs)
+          (hold : Option (State → Bool)) (next : Bool → M UserRegs) (new : ℕ) (kernel : State)
+          → CanStart real admit new kernel
+          → Rest (ask (KernelReq.spawn told admit child hold) next) stay
+          → Outcome slot now retired
+              (record {
+                threads =
+                    Threads-set
+                      (Threads-set threads new (Thread-born child hold))
+                      slot
+                      (Thread.inKernel pins (next true));
+                kernel = kernel;
+                mem = Memory.setPrefetched memory (Agent.processor new) [];
+                status = none;
+              })
+              (now.events ++ [ Interface.notice slot (told new) ])
+      unfolding Thread-born
+      by_spawning told admit child hold next new kernel can follows =
+          let was_free =
+            subst (λ thread. IsThread now new thread (retired new)) (CanStart-free can)
+              (tied.each new) in
+          let (local, born, closed, rest) =
+            follows.4 now seeing new kernel (can.next ∙ tied.same_count) was_free.1 can.admitted in
+          let later = born.later in
+          let fresh = now.process.task_count in
+          let same_seat = λ (place : ℕ) (differ : place ≢ new).
+            ap (λ (seats : ℕ → Option ThreadId). seats place) born.has_seats
+            ∙ assigned_other now.seats new place (some fresh) differ in
+          let valid = (scene_has_pages born.moves.is_scene).are_valid in
+          let moved = moves_match tied.scene safe born.moves tied.matches in
+          let seated : MemoryMatches (pages_in later) later.seats memory later.process.memory =
+            seats_match valid moved later.seats (one_seat born.moves.is_scene.seating) λ other.
+              by_number other new
+                (λ same. inr (moved.free_slots other (ap now.seats same ∙ was_free.1),
+                  λ id found.
+                    let is_fresh : fresh ≡ id =
+                      some-injective _ _
+                        (sym born.child_knows.seat ∙ ap later.seats (sym same) ∙ found) in
+                    moved.unseated id
+                      λ place held. omega (is_fresh, tied.scene.seating.in_bounds place id held)))
+                λ differ. inl (same_seat other differ) in
+          let is_child : IsThread later new (Thread-born child hold) (retired new) =
+            subst (λ it. IsThread later new (Thread-born child it) (retired new)) (sym follows.2)
+              (subst (IsUser later new (Thread.ready child)) (sym was_free.0) (fresh,
+                Task.ready (registers_of child), born.child_knows,
+                is_between (before_instruction born.child_is_ordinary λ set. set))) in
+          let own =
+            inside_stays
+              (moves_shift tied.scene safe born.moves slot (
+                same_seat slot λ same.
+                  none-ne-some _ (sym was_free.1 ∙ ap now.seats (sym same) ∙ inside.knows.seat)))
+              local born.knows (rw born.is_clear tt)
+              (λ buffer member. elim (subst (λ items. buffer ∈ items) follows.1 member) [ ])
+              inside in
+          (born.moves.labels,
+            inl
+              (record {
+                later = later;
+                steps = born.moves.steps;
+                is_real = λ i. record {
+                  threads =
+                      Threads-set (Threads-set threads new (Thread-born child hold)) slot
+                        (Thread.inKernel pins (next true));
+                  kernel = sym born.has_kernel i;
+                  mem = Memory.setPrefetched memory (Agent.processor new) [];
+                  status = none;
+                };
+                has_events = sym born.has_events;
+                tied = record {
+                  scene = born.moves.is_scene;
+                  subscribed =
+                      rw born.has_events
+                        (still_subscribed (born.tells tied.subscribed) born.moves.keeps_held refl);
+                  table =
+                      rw (born.same_trace, born.same_duties)
+                        (stays_balanced _ now.kernel.current later.kernel.current born.table
+                          tied.table);
+                  same_count = omega only (Threads-length_set threads new (Thread-born child hold),
+                      Threads-length_set (Threads-set threads new (Thread-born child hold)) slot
+                        (Thread.inKernel pins (next true)),
+                      can.next, tied.same_count, born.one_more,
+                      tied.scene.seating.own_seat slot _ inside.knows.seat,
+                      tied.scene.seating.in_bounds slot _ inside.knows.seat);
+                  matches = forget_matches valid seated (Agent.processor new);
+                  each =
+                      each_after_set (λ place it. IsThread later place it (retired place))
+                        (Threads-set threads new (Thread-born child hold)) slot
+                        (Thread.inKernel pins (next true))
+                        (unretired, working purpose _ own (record { holds = rest }))
+                        (each_after_set
+                          (λ place it. place ≢ slot → IsThread later place it (retired place))
+                          threads new (Thread-born child hold) (λ _. is_child)
+                          λ other not_new not_own.
+                            others_stay tied safe slot born.moves other not_own
+                              (same_seat other not_new)
+                              λ duty. subst (λ it. HasDuty other it duty) (sym born.same_duties));
+                };
+                same_world = born.same_world;
+                keeps_seats = λ place id found.
+                    by_number place new
+                      (λ same. inr (
+                        some-injective _ _
+                          (sym born.child_knows.seat ∙ ap later.seats (sym same) ∙ found)))
+                      λ differ. inl (sym (same_seat place differ) ∙ found);
+                keeps_ending =
+                    λ ending. absurd (false≢true (ap is_some (sym born.is_not_ending) ∙ ending));
+                keeps_windows =
+                    windows_stay tied safe slot (Thread.inKernel pins (next true)) born.moves λ _.
+                      window_moves inside.knows born.knows
+                        λ address never. absurd (false≢true (sym (closed address) ∙ never));
+              },
+                λ _ _ _ _ found. inl (rw born.same_pages at found)))
+
+      pub by_leaving : (kernel : State) (events : List LinuxEvent)
+          → Memory.drained memory (Agent.processor slot) ≡ true
+          → Leaves slot now kernel events
+          → Outcome slot now retired (after_step kernel memory Thread.absent) events
+      unfolding Memory.drained
+      by_leaving kernel events empty gone =
+          let later : Scene setup = record now {
+            kernel = kernel;
+            events = events;
+            process = gone.process;
+            seats = assigned now.seats slot none;
+          } in
+          let same_seat = λ (place : ℕ). assigned_other now.seats slot place none in
+          let is_free = assigned_own now.seats slot none in
+          (gone.moves.labels,
+            inl
+              (record {
+                later = later;
+                steps = gone.moves.steps;
+                is_real = refl;
+                has_events = refl;
+                tied = record {
+                  scene = gone.moves.is_scene;
+                  subscribed =
+                      still_subscribed (gone.tells tied.subscribed) gone.moves.keeps_held
+                        gone.same_count;
+                  table =
+                      rw gone.same_trace
+                        (stays_balanced _ now.kernel.current kernel.current gone.table tied.table);
+                  same_count =
+                      count_after_set tied slot _ inside.knows.seat Thread.absent ∙ gone.same_count;
+                  matches =
+                      seats_match (scene_has_pages gone.moves.is_scene).are_valid
+                        (moves_match tied.scene safe gone.moves tied.matches) later.seats
+                        (one_seat gone.moves.is_scene.seating)
+                        λ other.
+                          by_number other slot
+                            (λ same.
+                              inr
+                                (ap (λ it. Table.get memory.buffer (Agent.processor it)) same
+                                    ∙ nil_of_isEmpty _ empty,
+                                  λ id found. absurd (
+                                    none-ne-some id
+                                      (sym is_free ∙ ap later.seats (sym same) ∙ found))))
+                            λ differ. inl (same_seat other differ);
+                  each =
+                      each_after_set (λ place it. IsThread later place it (retired place)) threads
+                        slot Thread.absent (unretired, is_free)
+                        λ other differ.
+                          others_stay tied safe slot gone.moves other differ
+                            (same_seat other differ) λ _ it. it;
+                };
+                same_world = refl;
+                keeps_seats = λ place id found. inl (
+                    by_number place slot
+                      (λ same.
+                        absurd (none-ne-some id (sym is_free ∙ ap later.seats (sym same) ∙ found)))
+                      λ differ. sym (same_seat place differ) ∙ found);
+                keeps_ending = λ ending. (gone.moves.keeps_ending ending,
+                    λ place free.
+                      by_number place slot (λ same. ap later.seats same ∙ is_free)
+                        λ differ. same_seat place differ ∙ free);
+                keeps_windows =
+                    windows_stay tied safe slot Thread.absent gone.moves λ never. absurd never;
+              },
+                λ _ _ _ _ found. inl (rw gone.same_pages at found)))
+
+    abbrev bytes_seen : Buffer → List Byte
+    bytes_seen it = map (Table.get (memView real slot)) (UserMachine.loc (linux_of setup) real it)
+
+    sees_bytes :
+        {stay : Stay setup} {pins : Pins} (inside : IsInside now slot purpose stay pins)
+        (buffer : Buffer)
+        → Guards setup stay.local.task buffer
+        → numbers (bytes_seen buffer)
+          ≡ bytes_in (seen_by now.process.memory stay.local.id) (toNat buffer.start) buffer.size
+    unfolding UserMachine.reach
+    sees_bytes {stay} inside buffer guards =
+        ap (λ place. numbers (map (Table.get (memView real slot)) place))
+          (placed inside buffer guards)
+        ∙ reads_range (scene_has_pages tied.scene).are_valid tied.matches slot stay.local.id
+            inside.knows.seat buffer.size (toNat buffer.start)
+            (guarded_is_present inside.knows (seeing inside).sound buffer guards)
+
+    peeked : (buffer : Buffer) (bytes : List Byte)
+        → UserMachine-peek (linux_of setup) real slot buffer ≡ some bytes
+        → bytes ≡ bytes_seen buffer
+    unfolding UserMachine-peek
+    peeked buffer bytes same = grind_qf only same
+
+    -- No other thread fills a byte that this one guards.
+    others_miss :
+        {stay : Stay setup} {pins : Pins} (inside : IsInside now slot purpose stay pins)
+        (buffer : Buffer)
+        → Guards setup stay.local.task buffer
+        → (it : ℕ) → it ∈ UserMachine.loc (linux_of setup) real buffer
+        → ¬ (it ∈ UserMachine-pinnedForWrite (setThread real slot Thread.absent))
+    unfolding UserMachine-pinnedForWrite setThread UserMachine.reach
+    others_miss {stay} inside buffer guards it mine theirs =
+        let sees = seeing inside in
+        let (address, here, low, high) =
+          place_is_listed (pages_in now) (toNat buffer.start) buffer.size it
+            (subst (λ items. it ∈ items) (placed inside buffer guards) mine) in
+        let reads =
+          steady_may_read now stay.local.id address
+            (guarded_is_steady inside.knows buffer guards address low high) sees.scene sees.sound in
+        let (filler, fills) = pinned_by_some (Threads-set threads slot Thread.absent) it theirs in
+        each_after_set (λ _ (thread : RealThread). ¬ (it ∈ Thread-pinnedForWrite thread)) threads
+          slot Thread.absent
+          (unfold Thread-pinnedForWrite Thread-pinned in λ member. elim member [ ])
+          (λ other differ member.
+            let (local, knows, used, there, filled) =
+              thread_fills now other (Threads-get threads other) (retired other) (tied.each other)
+                it member in
+            let task = now.process.tasks local.id in
+            let really = being_filled knows used filled in
+            let same =
+              (scene_has_pages tied.scene).are_valid.has_no_aliases address used reads.is_mapped
+                ((sees.sound local.id).pins used (filled_is_pinned task used really)).is_mapped
+                (here ∙ sym there) in
+            other_id sees other local differ knows
+              (reads.no_race local.id (ap (is_being_filled task) same ∙ really)))
+          filler fills
+
+    abbrev input : Bytes → Buffer → List Byte
+    input junk buffer = UserMachine-input real slot junk [
+      record { buffer = buffer; loc = UserMachine.loc (linux_of setup) real buffer; loose = true },
+    ]
+
+    has_no_junk :
+        {stay : Stay setup} {pins : Pins} (inside : IsInside now slot purpose stay pins)
+        (junk : Bytes) (buffer : Buffer)
+        → Guards setup stay.local.task buffer
+        → buffer.kind ≡ AccessKind.read
+        → input junk buffer ≡ bytes_seen buffer
+    unfolding UserMachine-input Pin-isLooseInput
+    has_no_junk inside junk buffer guards reads =
+        let theirs = UserMachine-pinnedForWrite (setThread real slot Thread.absent) in
+        let test = λ (x : ℕ × Byte). List.contains theirs x.0 in
+        let place = UserMachine.loc (linux_of setup) real buffer in
+        let is_input : (buffer.kind == AccessKind.read) ≡ true =
+          ap (λ (kind : AccessKind). kind == AccessKind.read) reads in
+        rw (is_input, append-nil place)
+          (map_congr_left (Table.get (Contents-write (memView real slot) (List.filter test junk)))
+            (Table.get (memView real slot)) place
+            λ it mine.
+              Contents-get_write _ (List.filter test junk) it
+              ∙ written_outside (List.filter test junk) it _
+                  unfold Bytes-loc in
+                    not_contains _ it λ listed.
+                      let (pair, kept, same) =
+                        mem_map (λ (x : ℕ × Byte). x.0) (List.filter test junk) listed in
+                      others_miss inside buffer guards it mine (
+                        subst (λ x. x ∈ theirs) same
+                          (mem_of_contains theirs pair.0 (mem_filter test junk kept).1)))
+
+    pub by_answer : {stay : Stay setup} {pins : Pins}
+        → IsInside now slot purpose stay pins
+        → {asked : KernelReq interface State} {found : KernelReq-Ans asked}
+          {event : Option LinuxEvent} {after : UserMachine interface State}
+        → KernelAnswer setup.chip.config (linux_of setup) real slot asked found event after
+        → (next : KernelReq-Ans asked → M UserRegs) → Ready now slot purpose (ask asked next) stay
+        → IsExpected now event
+        → Outcome slot now retired
+            (setThread after slot (
+              Thread.inKernel
+                (KernelReq-pinsAfter (UserMachine.reach (linux_of setup) real) pins asked)
+                (next found)))
+            (with_event now.events event)
+    unfolding setThread KernelReq-pinnedAfter UserMachine.reach Buffer-pin
+    by_answer inside (KernelAnswer.choose {a} allowed) next follows _ =
+        by_staying inside (next a) (follows a allowed)
+    by_answer inside (KernelAnswer.getModify {f}) next follows _ =
+        by_then inside (f now.kernel) tied.subscribed (next now.kernel) follows
+    by_answer inside (KernelAnswer.scanNonzero {f}) next follows _ =
+        let used = UserMachine-nonzero real slot in
+        by_then inside (f used now.kernel) tied.subscribed (next tt)
+          (follows now (seeing inside) used)
+    by_answer inside (KernelAnswer.pinRead {buffer}) next follows _ =
+        by_then (with_pin inside false buffer follows.0 inside.has_pins.uncontested) now.kernel
+          tied.subscribed (next (bytes_seen buffer))
+          (follows.1 now (seeing inside) (bytes_seen buffer) (sees_bytes inside buffer follows.0))
+    by_answer inside (KernelAnswer.peek {buffer}) next follows _ =
+        let found = UserMachine-peek (linux_of setup) real slot buffer in
+        by_then inside now.kernel tied.subscribed (next (found, now.kernel))
+          let (guards, each) = follows now (seeing inside) in
+            each found
+              λ bytes same. ap numbers (peeked buffer bytes same) ∙ sees_bytes inside buffer guards
+    by_answer inside (KernelAnswer.pin {buffer}) next follows _ =
+        by_staying (with_pin inside false buffer follows.0 inside.has_pins.uncontested) (next tt)
+          follows.1
+    by_answer inside (KernelAnswer.pinLoose {buffer} junk) next follows _ =
+        by_then
+          (with_pin inside true buffer follows.0 (ap (List.filter _) inside.has_pins.uncontested))
+          now.kernel tied.subscribed (next (input junk buffer))
+          (follows.1 now (seeing inside) (input junk buffer) λ reads.
+            ap numbers (has_no_junk inside junk buffer follows.0 reads)
+            ∙ sees_bytes inside buffer follows.0)
+    by_answer {stay} {pins} inside (KernelAnswer.unpin {kept}) next follows _ =
+        let fewer : IsInside now slot purpose (record stay { pins = List.filter kept stay.pins })
+            (record pins { held = List.filter (λ (x : Pin). kept x.buffer) pins.held }) =
+          record {
+            knows = inside.knows;
+            has_pins = record {
+              held = λ it member.
+                  let (listed, stays) = mem_filter (λ (x : Pin). kept x.buffer) pins.held member in
+                  let old = inside.has_pins.held it listed in
+                  (mem_filter_of_mem kept old.0 stays, old.1);
+              guarded = λ buffer member.
+                  inside.has_pins.guarded buffer (mem_filter kept stay.pins member).0;
+              uncontested = inside.has_pins.uncontested;
+              is_first = inside.has_pins.is_first;
+            };
+            has_purpose = inside.has_purpose;
+            has_duty = inside.has_duty;
+            stays_on = inside.stays_on;
+          } in
+        by_staying fewer (next tt) follows
+    by_answer {stay} inside (KernelAnswer.load {a} {f} {v} served) next follows _ =
+        let id = stay.local.id in
+        let present = waits_on_present (seeing inside) (toNat a) follows.1 in
+        let place =
+          (buffer_is_placed (reach_has_pages tied.scene) (Buffer-word32 a AccessKind.read)
+            present).0 in
+        by_then inside (f v now.kernel) tied.subscribed (next v) (
+          follows.2 now (seeing inside) v (
+            loads_word (scene_has_pages tied.scene).are_valid tied.matches slot id inside.knows.seat
+              (toNat a) v present
+              (subst
+                (λ it. Serves setup.chip.config real slot (MemEvent.load (Loc-place it v)) memory)
+                place served)
+            ∙ ap (λ queue. word_at (through queue now.process.memory.ram) (toNat a))
+                (inside.knows.drained follows.0)))
+    by_answer {stay} {pins} inside (KernelAnswer.store {a} {bytes} {m} served) next follows _ =
+        by_whole_store inside a bytes next follows m pins.written
+          (its_area inside a bytes next follows).has_buffer
+          (stores_whole (scene_has_pages tied.scene).are_valid tied.matches slot stay.local.id
+            inside.knows.seat (toNat a) bytes (is_writable inside a bytes next follows)
+            (subst
+              (λ it.
+                Serves setup.chip.config real slot
+                  (MemEvent.store StoreKind.plain (List.zip it bytes)) m)
+              (is_placed inside a bytes next follows) served))
+    by_answer {stay} {pins} inside (KernelAnswer.drain empty) next follows _ =
+        let known : IsInside now slot purpose (record stay { local.is_drained = true }) pins =
+          record {
+            knows = record {
+              seat = inside.knows.seat;
+              task = inside.knows.task;
+              mood = inside.knows.mood;
+              reserved = inside.knows.reserved;
+              drained = λ _.
+                  is_drained (scene_has_pages tied.scene).are_valid tied.matches slot stay.local.id
+                    inside.knows.seat empty;
+              seen = inside.knows.seen;
+            };
+            has_pins = record {
+              held = inside.has_pins.held;
+              guarded = inside.has_pins.guarded;
+              uncontested = inside.has_pins.uncontested;
+              is_first = inside.has_pins.is_first;
+            };
+            has_purpose = inside.has_purpose;
+            has_duty = inside.has_duty;
+            stays_on = inside.stays_on;
+          } in
+        by_staying known (next tt) follows
+    by_answer inside (KernelAnswer.wake over) next follows _ =
+        by_then inside now.kernel tied.subscribed (next tt) ((follows now (seeing inside)).1 over)
+    by_answer inside (KernelAnswer.spawn {notice = told} {admit} {child} {hold} {j} {x} can) next
+          follows _ =
+        by_spawning inside told admit child hold next j x can follows
+    by_answer inside (KernelAnswer.noSpawn _) next follows _ =
+        by_staying inside (next false) follows.3
+    by_answer inside (KernelAnswer.notify {what = Notice.sigprocmask how set}) next follows heard =
+        let (blocks, goes_on) = follows now (seeing inside) in
+        by_then inside now.kernel (tells_block tied slot how set blocks) (next tt) (goes_on heard)
+    by_answer inside (KernelAnswer.notify {what = Notice.started new number}) next follows _ =
+        by_then inside now.kernel (hears_start tied.subscribed slot new number _) (next tt)
+          (follows now (seeing inside))
+    by_answer inside KernelAnswer.notify next follows _ =
+        by_then inside now.kernel (hears_nothing tied.subscribed refl) (next tt)
+          (follows now (seeing inside))
+    by_answer inside (KernelAnswer.send {f}) next follows _ =
+        by_then inside (f now.kernel) (hears_nothing tied.subscribed refl) (next tt)
+          (follows now (seeing inside))
+    by_answer inside (KernelAnswer.receive {a} {x} admitted) next follows quiet =
+        by_then inside x (hears_reply tied.subscribed slot _ a) (next (some a))
+          ((follows.1 now (seeing inside)).2 a x admitted quiet)
+    by_answer inside (KernelAnswer.noReply over) next follows _ =
+        by_then inside now.kernel tied.subscribed (next none)
+          ((follows.1 now (seeing inside)).1 over)
+    by_answer _ _ _ never _ = absurd never

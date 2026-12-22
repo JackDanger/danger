@@ -1,0 +1,241 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The merge of two stores, one step at a time: what stores::merge carries from one merge to the
+-- next.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class, Run
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Graph use graph, line_of, plain
+from Rattle.mid.specs.Grown use block_row, fresh_row
+from Rattle.mid.types use Addr, BinOp, Func, Inst, Operand, Reg-Type as Reg
+pub from Rattle.mid_func.specs.Lanes use twice_of
+from Rattle.simplify.specs.Bounds.Marks use row_at, with_row
+from Rattle.simplify.specs.Kept use Good, Kept
+from Rattle.simplify.specs.View use order_of, parent_of
+from Rattle.simplify.types use
+    analyses-Analyses as Analyses, cleanup-stores-Tables as Tables, link-Link as Link
+from Rattle.simplify_theory.specs.Dropped use Covers, Passes
+from Rattle.simplify_theory.specs.Fused use Quiet
+from Rattle.simplify_theory.specs.Uses use output
+from Rattle.walk_rules.specs.Lemmas.Addresses use W
+from Rattle.walk_rules.specs.Lemmas.Arms.Stores use Part
+from Rattle.walk_rules.specs.Lemmas.Bits use bits'
+from Rattle.walk_theory.specs.Defined use Scoped
+from Rattle.walk_theory.specs.Walked use ◌∈◌
+from RattleIntegers.Integer use ◌+ℤ◌
+from RattleLanguage.Bits use bit_at
+from RattleLemmas.Integers use extent
+from RattleLemmas.Widths use bits, bytes, to_ℤ, w64
+from native.List use get_or
+from std.Bool use Bool, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub writer_of : Tables → ℕ → Link
+writer_of t r = get_or t.writer r Link.End
+
+abbrev pub is_taken : Tables → ℕ → Bool
+is_taken t r = get_or t.taken r false
+
+-- the rows of the run were free and are taken now, where the answer is true
+abbrev pub Took : Tables → Tables → Run → Bool → Type 0
+Took t t' run r =
+    ((x : ℕ) → is_taken t x ≡ true → is_taken t' x ≡ true)
+    × (t'.writer ≡ t.writer)
+    × (r ≡ true
+        → (x : ℕ) → run.first ≤ x
+        → x < run.first + run.len
+        → (is_taken t x ≡ false) × (is_taken t' x ≡ true))
+
+-- what the table holds now was there before, or is a row of the run
+abbrev pub Noted : Tables → Tables → Run → Type 0
+Noted t t' run =
+    (r row : ℕ)
+    → writer_of t' r ≡ Link.Row row
+    → (writer_of t r ≡ Link.Row row) ⊎ ((run.first ≤ row) × (row < run.first + run.len))
+
+-- the row is one of the block's
+abbrev pub RowOf : Func → ℕ → ℕ → Type 0
+RowOf f b row =
+    ((block_row f b).insts.first ≤ row)
+    × (row < (block_row f b).insts.first + (block_row f b).insts.len)
+
+-- the row that the table names for a register writes it
+abbrev pub Writers : Func → Tables → Type 0
+Writers f t =
+    (r row : ℕ)
+    → r < f.nregs
+    → writer_of t r ≡ Link.Row row
+    → (row < f.ninsts) × (output (row_at f row) ≡ some r)
+
+-- and it is a row of a block of the walk
+abbrev pub Placed : Func → Analyses → Tables → Type 0
+Placed f a t =
+    (r row : ℕ)
+    → r < f.nregs
+    → writer_of t r ≡ Link.Row row
+    → (b : ℕ) × (b < f.nblocks) × (b ∈ order_of a) × RowOf f b row
+
+-- no row is in two blocks of the walk
+abbrev pub Apart : Func → Analyses → Type 0
+Apart f a = (b c row : ℕ) → b ∈ order_of a → c ∈ order_of a → RowOf f b row → RowOf f c row → b ≡ c
+
+-- Through lines of the table, the len bits of the word from one place up are those of the part.
+pub data Traced (f : Func) (t : Tables) (len : ℕ) : Operand → ℕ → Operand → ℕ → Type 0 where
+  here : (o : Operand) (s : ℕ) → Traced f t len o s o s
+  by_zext : {shift u : ℕ} {part : Operand} (r d src : Reg) (row : ℕ) (w : Width)
+      → r.id < f.nregs
+      → writer_of t r.id ≡ Link.Row row
+      → row_at f row ≡ Inst.Zext w d src
+      → shift + len ≤ bits (width w)
+      → Traced f t len (Operand.Reg src) shift part u
+      → Traced f t len (Operand.Reg r) shift part u
+  by_shr : {shift u : ℕ} {part : Operand} (r d : Reg) (lhs : Operand) (row n : ℕ) (s : Size)
+      → r.id < f.nregs
+      → writer_of t r.id ≡ Link.Row row
+      → row_at f row ≡ Inst.Bin BinOp.Shr s d lhs (Operand.Imm n)
+      → n < 64
+      → shift + n + len ≤ bits' s
+      → Traced f t len lhs (shift + n) part u
+      → Traced f t len (Operand.Reg r) shift part u
+  by_bits : (x v shift u : ℕ)
+      → Part x shift len ≡ Part v u len
+      → v < 2 ^ 64
+      → Traced f t len (Operand.Imm x) shift (Operand.Imm v) u
+
+-- no row after the first and before the last touches memory
+abbrev pub QuietBetween : Func → ℕ → ℕ → Type 0
+QuietBetween f last row = (k : ℕ) → last < k → k < row → Quiet (line_of f (row_at f k))
+
+-- two stores that one may replace: the bits of the second follow those of the first in one word
+pub record Pair (f : Func) (t : Tables) (last row : ℕ) (w : Width) (a a₂ : Addr)
+    (s s₂ word : Operand) (shift : ℕ) : Type 0 where
+  pub low : row_at f last ≡ Inst.Store w a s
+  pub high : row_at f row ≡ Inst.Store w a₂ s₂
+  pub apart : last < row
+  pub quiet : QuietBetween f last row
+  pub narrow : ¬ (w ≡ Width.W64)
+  pub same_base : a₂.base ≡ a.base
+  pub same_index : a₂.index ≡ a.index
+  pub next : a₂.disp ≡ a.disp +ℤ to_ℤ w64 (bytes (width w))
+  pub small : extent a.disp < W
+  pub small₂ : extent a₂.disp < W
+  pub low_part : Traced f t (bits (width w)) s 0 word shift
+  pub high_part : Traced f t (bits (width w)) s₂ 0 word (shift + bits (width w))
+  pub fit : shift + bits (width w) + bits (width w) ≤ 64
+
+abbrev pub merged : Func → ℕ → ℕ → Width → Addr → Operand → Inst → Func
+merged f last row w a s x = with_row (with_row f last x) row (Inst.Store (twice_of w) a s)
+
+-- the function after the merge: with no shift the word itself is stored, else a new register takes
+-- the shift
+abbrev pub Replaced : Func → Func → ℕ → ℕ → Width → Addr → Operand → ℕ → Type 0
+Replaced f g last row w a word shift =
+    ((shift ≡ 0) × (g ≡ merged f last row w a word Inst.Nop))
+    ⊎ (¬ (shift ≡ 0)
+        × (g ≡ merged (fresh_row f Class.Int) last row w a (Operand.Reg (record { id = f.nregs }))
+              (Inst.Bin BinOp.Shr Size.S64 (record { id = f.nregs }) word (Operand.Imm shift))))
+
+-- what one merge leaves: all so far keeps the function that the pass was given, and the walk of its
+-- blocks still stands
+pub record Merging (f₀ f : Func) (a : Analyses) (t : Tables) : Type 0 where
+  pub kept : Kept f₀ f
+  pub same_blocks : f.blocks ≡ f₀.blocks
+  pub same_nblocks : f.nblocks ≡ f₀.nblocks
+  pub same_cases : f.cases ≡ f₀.cases
+  pub join : ℕ → Option (ℕ × ℕ)
+  pub clean : (r : ℕ) → f.nregs ≤ r → join r ≡ none
+  pub scoped : Scoped (graph f) join (order_of a) (parent_of a)
+  pub writers : Writers f t
+  pub placed : Placed f a t
+  pub apart : Apart f a
+
+-- what a row's writer says of an operand: the register's row, or Nop
+abbrev pub WriterIs : Func → Tables → Operand → Inst → Type 0
+WriterIs f t o x =
+    (x ≡ Inst.Nop)
+    ⊎ ((r : Reg) × (row : ℕ) × (o ≡ Operand.Reg r)
+        × (writer_of t r.id ≡ Link.Row row)
+        × (row_at f row ≡ x))
+
+-- the last row before `row` that touches memory, or none
+abbrev pub LastAccess : Func → ℕ → ℕ → Link → Type 0
+LastAccess f first row Link.End = QuietBetween f first row
+LastAccess f first row (Link.Row last) = (first ≤ last) × (last < row) × QuietBetween f last row
+
+-- the row now extracts the part, and the result names it
+abbrev pub ShiftedIn : Func → Func → Tables → Tables → ℕ → Operand → ℕ → Operand → Type 0
+ShiftedIn f f' t t' row word shift r =
+    ((shift ≡ 0) × (f' ≡ with_row f row Inst.Nop) × (r ≡ word) × (t' ≡ t))
+    ⊎ (¬ (shift ≡ 0)
+        × (f' ≡ with_row (fresh_row f Class.Int) row
+              (Inst.Bin BinOp.Shr Size.S64 (record { id = f.nregs }) word (Operand.Imm shift)))
+        × (r ≡ Operand.Reg (record { id = f.nregs }))
+        × (writer_of t' f.nregs ≡ Link.Row row)
+        × ((x : ℕ) → ¬ (x ≡ f.nregs) → writer_of t' x ≡ writer_of t x))
+
+-- a merge, or nothing changed
+abbrev pub OneMerge : Func → Func → Tables → Tables → ℕ → ℕ → Bool → Type 0
+OneMerge f f' t t' first row r =
+    (r ≡ false → (f' ≡ f) × (t' ≡ t))
+    × (r ≡ true
+        → (last : ℕ) × (w : Width) × (ad : Addr) × (ad₂ : Addr) × (s : Operand) × (s₂ : Operand)
+          × (word : Operand) × (shift : ℕ) × (first ≤ last)
+          × Pair f t last row w ad ad₂ s s₂ word shift
+          × Replaced f f' last row w ad word shift
+          × Good f'
+          × Writers f' t'
+          × ((x at : ℕ)
+              → x < f'.nregs
+              → writer_of t' x ≡ Link.Row at
+              → ((x < f.nregs) × (writer_of t x ≡ Link.Row at)) ⊎ (at ≡ last)))
+
+-- the block that holds a row of the walk
+abbrev pub RowIn : Func → Analyses → ℕ → ℕ → Type 0
+RowIn f a first row =
+    (b : ℕ) × (b < f.nblocks)
+    × (b ∈ order_of a)
+    × (first ≡ (block_row f b).insts.first)
+    × RowOf f b row
+
+-- What each call of merge_with_last asks of the theorem of one merge.
+abbrev pub MergeKeeps : Type 0
+MergeKeeps =
+    (f₀ f f' : Func) (a : Analyses) (t t' : Tables) (first row : ℕ)
+    → Merging f₀ f a t
+    → RowIn f a first row
+    → OneMerge f f' t t' first row true
+    → Merging f₀ f' a t'
+
+-- ---- a store that a later one writes over
+-- the blocks are one block, or share no row
+abbrev pub Apart₂ : Func → ℕ → ℕ → Type 0
+Apart₂ f b c = ¬ (c ≡ b) → (row : ℕ) → RowOf f b row → ¬ RowOf f c row
+
+-- no other block shares a row with this one
+abbrev pub Alone : Func → ℕ → Type 0
+Alone f b = (c : ℕ) → c < f.nblocks → Apart₂ f b c
+
+-- the set holds only bytes that the instruction writes, and it has some only if the instruction is
+-- a store
+abbrev pub WrittenAgain : Inst → Addr → ℕ → Type 0
+WrittenAgain i a r =
+    ((r ≡ 0) ⊎ ((x : Width) × (b : Addr) × (v : Operand) × (i ≡ Inst.Store x b v)))
+    × ((w : Width) (j : ℕ) → j < bytes (width w) → bit_at r j ≡ true → Covers w a j (plain i))
+
+-- later rows up to next write each byte again, and each of those rows passes them by
+abbrev pub Overwritten : Func → ℕ → ℕ → Width → Addr → Type 0
+Overwritten f row end w a =
+    (next : ℕ) × (row < next)
+    × (next < end)
+    × ((k : ℕ) → row < k → k ≤ next → Passes w a (line_of f (row_at f k)))
+    × ((i : ℕ)
+        → i < bytes (width w)
+        → (k : ℕ) × (row < k) × (k ≤ next) × Covers w a i (line_of f (row_at f k)))
+
+-- what a drop leaves: the function is kept, and its blocks stand
+abbrev pub Drops : Func → Func → Type 0
+Drops f g = Kept f g × (g.blocks ≡ f.blocks) × (g.nblocks ≡ f.nblocks)

@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Programs that look at addresses and niches, in MIR.
+from RattleLanguage.Syntax use
+    Function, Intrinsic, Local, Operand, Place, TypeDefinition, acquire_release, addr, address_of,
+    arm, atomic_store, binary, bit_and, bit_or, bit_xor, bool, call, cast, constant, construct,
+    copy, deref, expose_provenance, field_of, function, function_pointer, int, intrinsic, load,
+    named, non_null, otherwise, raw_pointer, return, skip, spawn, store, switch, u32, u64, u8, unit,
+    usize, variant_at, with_addr, with_exposed_provenance, with_storage, ◌⨾◌
+from RattleLanguageTests.Layouts use enum, struct
+from RattleMachineTests.Build use fn, word, ◌≔◌
+from std.Bool use Bool, cond
+from std.List use [], ◌∷◌
+
+abbrev nothing : Operand
+nothing = constant unit 0
+
+-- ---- A pointer with a tag in its lowest bit, by strict provenance
+
+--     fn tag(p: *mut u32, bit: usize) -> *mut u32 { p.with_addr(p.addr() | bit) }
+abbrev pub tag_pointer : Function
+tag_pointer = fn [ raw_pointer, usize ] raw_pointer [ usize ] λ p bit address.
+    address ≔ intrinsic addr [ copy p ]
+    ⨾ address ≔ binary bit_or usize (copy address) (copy bit)
+    ⨾ p ≔ intrinsic with_addr [ copy p, copy address ]
+    ⨾ return (copy p)
+    ⨾ skip
+
+--     unsafe fn store_tag(p: *mut u32) { let bit = p.addr() & 1; *p.with_addr(p.addr() ^ bit) = bit as u32 }
+abbrev pub store_tag : Function
+store_tag = fn [ raw_pointer ] unit [ usize, usize, int u32 ] λ p address bit value.
+    address ≔ intrinsic addr [ copy p ]
+    ⨾ bit ≔ binary bit_and usize (copy address) (word 1)
+    ⨾ address ≔ binary bit_xor usize (copy address) (copy bit)
+    ⨾ p ≔ intrinsic with_addr [ copy p, copy address ]
+    ⨾ value ≔ cast usize (int u32) (copy bit)
+    ⨾ store (deref (copy p) (int u32)) (copy value)
+    ⨾ return nothing
+    ⨾ skip
+
+--     fn main() -> u32 { let mut x; store_tag(tag(&raw mut x, 1)); x }
+abbrev pub tagged_main : Function
+tagged_main =
+    fn [] (int u8) [ raw_pointer, raw_pointer, unit, int u32, int u8 ]
+      λ x tagged ignored result status.
+        with_storage x (int u32) (
+          call tagged (function 1 []) [ copy x, word 1 ]
+          ⨾ call ignored (function 2 []) [ copy tagged ]
+          ⨾ result ≔ load (deref (copy x) (int u32))
+          ⨾ skip)
+        ⨾ status ≔ cast (int u32) (int u8) (copy result)
+        ⨾ return (copy status)
+        ⨾ skip
+
+-- A twin. It is fine if `source` is y.
+--     fn main() { let (mut x, mut y); *(&raw mut source).with_addr((&raw mut y).addr()) = 1 }
+abbrev pub forges : (from_x : Bool) → Function
+forges from_x = fn [] unit [ raw_pointer, raw_pointer, usize, raw_pointer ] λ x y address forged.
+    with_storage x (int u32) (
+      with_storage y (int u32) (
+        address ≔ intrinsic addr [ copy y ]
+        ⨾ forged ≔ intrinsic with_addr [ copy (cond from_x x y), copy address ]
+        ⨾ store (deref (copy forged) (int u32)) (constant (int u32) 1)
+        ⨾ skip)
+      ⨾ skip)
+    ⨾ return nothing
+    ⨾ skip
+
+-- ---- An XOR list, by exposed provenance
+
+--     struct Node { value: u8, link: usize }
+abbrev pub node_definition : TypeDefinition
+node_definition = struct [ int u8, usize ]
+
+abbrev node_at : Local → Place
+node_at p = deref (copy p) (named 0)
+
+--     unsafe fn push(head: usize, node: *mut Node, value: u8) -> usize {
+--         *node = Node { value, link: head };
+--         let address = node.expose_provenance();
+--         if head != 0 { (*with_exposed_provenance_mut::<Node>(head)).link ^= address }
+--         address
+--     }
+abbrev pub push : Function
+push =
+    fn [ usize, raw_pointer, int u8 ] usize [ named 0, usize, raw_pointer, usize ]
+      λ head node value fresh address old link.
+        let relink =
+          old ≔ intrinsic with_exposed_provenance [ copy head ]
+          ⨾ link ≔ load (field_of (node_at old) 0 1)
+          ⨾ link ≔ binary bit_xor usize (copy address) (copy link)
+          ⨾ store (field_of (node_at old) 0 1) (copy link)
+          ⨾ return (copy address)
+          ⨾ skip in
+        fresh ≔ construct (named 0) 0 [ copy value, copy head ]
+        ⨾ store (node_at node) (copy fresh)
+        ⨾ address ≔ intrinsic expose_provenance [ copy node ]
+        ⨾ switch (copy head) (arm [ 0 ] (return (copy address) ⨾ skip) (otherwise relink))
+        ⨾ skip
+
+-- It walks in either direction.
+--     unsafe fn far_end(previous: usize, current: usize) -> usize {
+--         if current == 0 { return previous }
+--         far_end(current, previous ^ (*with_exposed_provenance::<Node>(current)).link)
+--     }
+abbrev pub far_end : Function
+far_end = fn [ usize, usize ] usize [ raw_pointer, usize ] λ previous current node next.
+    let go_on =
+      node ≔ intrinsic with_exposed_provenance [ copy current ]
+      ⨾ next ≔ load (field_of (node_at node) 0 1)
+      ⨾ next ≔ binary bit_xor usize (copy previous) (copy next)
+      ⨾ call next (function 2 []) [ copy current, copy next ]
+      ⨾ return (copy next)
+      ⨾ skip in
+    switch (copy current) (arm [ 0 ] (return (copy previous) ⨾ skip) (otherwise go_on)) ⨾ skip
+
+--     fn main() -> u8 {
+--         let (mut a, mut b, mut c);
+--         let head = push(push(push(0, &raw mut a, 1), &raw mut b, 2), &raw mut c, 3);
+--         (*with_exposed_provenance::<Node>(far_end(0, far_end(0, head)))).value
+--     }
+abbrev pub xor_main : Function
+xor_main =
+    fn [] (int u8) [ raw_pointer, raw_pointer, raw_pointer, usize, raw_pointer, int u8 ]
+      λ a b c end node result.
+        let there_and_back =
+          call end (function 1 []) [ word 0, copy a, constant (int u8) 1 ]
+          ⨾ call end (function 1 []) [ copy end, copy b, constant (int u8) 2 ]
+          ⨾ call end (function 1 []) [ copy end, copy c, constant (int u8) 3 ]
+          ⨾ call end (function 2 []) [ word 0, copy end ]
+          ⨾ call end (function 2 []) [ word 0, copy end ]
+          ⨾ node ≔ intrinsic with_exposed_provenance [ copy end ]
+          ⨾ result ≔ load (field_of (node_at node) 0 0)
+          ⨾ skip in
+        with_storage a (named 0)
+          (with_storage b (named 0) (with_storage c (named 0) there_and_back ⨾ skip) ⨾ skip)
+        ⨾ return (copy result)
+        ⨾ skip
+
+-- ---- Two threads match on an `Option<AtomicBool>` while they store to it
+
+--     struct AtomicBool(UnsafeCell<bool>);      In the twin it is a plain `bool`, whose niche shows.
+abbrev pub flag_definition : (in_a_cell : Bool) → TypeDefinition
+flag_definition in_a_cell = record (struct [ bool ]) { hides_niche = in_a_cell }
+
+abbrev pub maybe_flag_definition : TypeDefinition
+maybe_flag_definition = enum [ [], [ named 0 ] ]
+
+--     fn raise(option: &Option<AtomicBool>) { if let Some(flag) = option { flag.store(true, Release) } }
+abbrev pub raise : Function
+raise = fn [ raw_pointer ] unit [ int u32, raw_pointer, unit ] λ option variant flag ignored.
+    let it = deref (copy option) (named 1) in
+    let if_some =
+      flag ≔ address_of (field_of (field_of it 1 0) 0 0)
+      ⨾ ignored ≔ intrinsic (atomic_store acquire_release bool) [ copy flag, constant bool 1 ]
+      ⨾ skip in
+    variant ≔ variant_at it
+    ⨾ switch (copy variant) (arm [ 0 ] skip (otherwise if_some))
+    ⨾ return nothing
+    ⨾ skip
+
+-- It never leaves the scope, so the reference is 'static.
+--     fn main() { let option = Some(AtomicBool::new(false)); spawn(raise, &option); raise(&option); exit(0) }
+abbrev pub flag_main : Function
+flag_main =
+    fn [] unit [ raw_pointer, named 0, named 1, non_null, bool, unit ]
+      λ option flag value entry started ignored.
+        with_storage option (named 1) (
+          flag ≔ construct (named 0) 0 [ constant bool 0 ]
+          ⨾ value ≔ construct (named 1) 1 [ copy flag ]
+          ⨾ store (deref (copy option) (named 1)) (copy value)
+          ⨾ entry ≔ function_pointer (function 1 [])
+          ⨾ started ≔ intrinsic spawn [ copy entry, copy option, constant (int u64) 0 ]
+          ⨾ call ignored (function 1 []) [ copy option ]
+          ⨾ ignored ≔ intrinsic (Intrinsic.system_call "exit_group") [ constant (int u8) 0 ]
+          ⨾ skip)
+        ⨾ skip

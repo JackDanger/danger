@@ -1,0 +1,769 @@
+// ----------------------------------------------------------------------------
+// Copyright (c) 2018, Microsoft Research, Daan Leijen
+// This is free software; you can redistribute it and/or modify it under the
+// terms of the MIT license. A copy of the license can be found in the file
+// "LICENSE" at the root of this distribution.
+// -----------------------------------------------------------------------------
+//
+// ----------------------------------------------------------------------------
+// Copyright (c) 2018-2024, Microsoft Research, Daan Leijen
+// This is free software; you can redistribute it and/or modify it under the
+// terms of the MIT license. A copy of the license can be found in the file
+// "LICENSE" at the root of this distribution.
+// -----------------------------------------------------------------------------
+// Modified by Anthropic, 2026-12-14
+
+//! A heap, which only its own thread uses. Other threads just push to its stack of delayed frees.
+
+mod ending;
+mod finding;
+pub mod zeros;
+
+use crate::abandoned;
+use crate::lent::{self, Lent};
+use crate::mapping;
+use crate::page::{self, Page};
+use crate::queue::{self, Link};
+use crate::recent::{self, Recent};
+use crate::run::{self, Run};
+use crate::segment::{self, Segment, lending};
+use crate::shared;
+use crate::size::{
+    self, EXTENT, FULL, MAX_DIRECT, MAX_PAGES, MAX_SMALL, MEDIUM_PAGES, MEDIUM_PAGE_SHIFT, QUEUES,
+    SEGMENT, SEGMENT_SHIFT, SMALL_PAGE_SHIFT,
+};
+use crate::stack::{self, Block};
+use crate::vacant;
+use core::operations;
+use finding::reuse;
+
+pub use ending::end;
+
+/// A heap gains at least this many pages between two looks for empty pages.
+const GAINS_PER_LOOK: usize = 8;
+
+/// Looking for empty pages takes about this many steps for each of those.
+const STEPS_PER_GAIN: usize = 4;
+
+/// A heap with more pages than this looks as often as one with this many. The count only sets a pace, so it stops
+/// here, where bounding it would need the queues to show that their pages differ.
+const MOST_COUNTED: usize = 16777216;
+
+/// How many segments of small pages an early heap takes before it asks for huge pages, and how many a later one does.
+const FEWEST_PLAIN: usize = 2;
+const MOST_PLAIN: usize = 4;
+
+/// More of a segment of medium pages may stay untouched. An early heap asks for those once it has taken
+/// `MOST_PLAIN` segments of small pages, and a later one never does.
+const LAST_EARLY: usize = 2;
+
+pub struct Local {
+    /// The pages of each bin, and then the full ones.
+    pages: [*mut Link; QUEUES],
+
+    /// The segments that have a free page, and those that don't.
+    unfilled: *mut Link,
+    filled: *mut Link,
+
+    delayed: *mut Block,
+    id: usize,
+    recent: Recent,
+
+    /// How many pages it gains before it looks for empty pages again.
+    until_sweep: usize,
+
+    /// How many segments of small pages it has taken, up to `MOST_PLAIN`.
+    plain: usize,
+
+    lent: Lent,
+    run: Run,
+}
+
+pub fn new() -> *mut Local
+    ensures* { specs.unless_failed result (specs.some_local result) }
+{
+    unsafe {
+        let local = mapping::map(shared::spare_heap(), operations::size_of::<Local>()) as *mut Local;
+        if operations::addr(local) == 0 {
+            return local;
+        }
+
+        let id = shared::new_id();
+        if id == 0 {
+            mapping::release(local as *mut u8, operations::size_of::<Local>());
+            return 0 as *mut Local;
+        }
+
+        let none = 0 as *mut Link;
+        let delayed = 0 as *mut Block;
+        let recent = Recent { first: [delayed; recent::BINS], room: [recent::MOST; recent::BINS] };
+        let pages = [none; QUEUES];
+        let lent = Lent {
+            blank: none,
+            blanks: 0,
+            fewest: 0,
+            sweeps: 0,
+            held: 0,
+            medium: none,
+            segments: [0; lent::SEGMENTS],
+            counts: [0; lent::SEGMENTS],
+            small_unfilled: 0,
+            larger_unfilled: 0,
+            gains: 0,
+        };
+        let run = Run { page: 0 as *mut Page, count: 0, first: delayed, last: delayed };
+        let empty =
+            Local { pages, unfilled: none, filled: none, delayed, id, recent, until_sweep: 0, plain: 0, lent, run };
+        operations::store(local, empty);
+        local
+    }
+}
+
+// ---- Allocating
+
+#[inline(always)]
+pub unsafe fn allocate(local: *mut Local, size: usize, align: usize) -> *mut u8
+    ghost h: { specs.Local }
+    requires { specs.IsAlignment align × size + align ≤ specs.max_size }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+    ensures* { specs.unless_failed result (specs.newly_leased result size align) }
+{
+    if size::is_natural(align) {
+        unsafe { allocate_block(local, size) as *mut u8 }
+    } else {
+        unsafe { allocate_aligned(local, size, align) }
+    }
+}
+
+#[inline(never)]
+unsafe fn allocate_aligned(local: *mut Local, size: usize, align: usize) -> *mut u8
+    ghost h: { specs.Local }
+    requires { specs.IsAlignment align × size + align ≤ specs.max_size × ¬ (specs.IsNatural align) }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+    ensures* { specs.unless_failed result (specs.newly_leased result size align) }
+{
+    unsafe {
+        let block = allocate_block(local, size + align) as *mut u8;
+        let address = operations::addr(block);
+        operations::with_addr(block, address + ((align - (address & (align - 1))) & (align - 1)))
+    }
+}
+
+#[inline(always)]
+unsafe fn allocate_block(local: *mut Local, size: usize) -> *mut Block
+    ghost h: { specs.Local }
+    requires { size ≤ specs.max_size }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+    ensures* { specs.unless_failed result (specs.block_for result size) }
+{
+    unsafe {
+        let bin = size::bin_of(size);
+        let page = (*local).pages[bin] as *mut Page;
+        if operations::addr(page) != 0 {
+            let block = page::pop(page);
+            if operations::addr(block) != 0 {
+                return block;
+            }
+        }
+        allocate_generic(local, bin)
+    }
+}
+
+/// The slow path, for when the bin's first page has no free block.
+#[inline(never)]
+unsafe fn allocate_generic(local: *mut Local, bin: usize) -> *mut Block
+    ghost h: { specs.Local }
+    ghost size: { ℕ }
+    requires { specs.IsBinFor size bin }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+    ensures* { specs.unless_failed result (specs.block_for result size) }
+{
+    unsafe {
+        if bin < recent::BINS {
+            let block = recent::pop(&raw mut (*local).recent, bin);
+            if operations::addr(block) != 0 {
+                return block;
+            }
+            recent::open(&raw mut (*local).recent, bin);
+        }
+        run::end(&raw mut (*local).run);
+        let is_first = operations::addr((*local).pages[bin]) == 0;
+        let block = reuse(local, bin, is_first);
+        if operations::addr(block) != 0 {
+            return block;
+        }
+
+        let mut page = add_page(local, bin, is_first);
+        if operations::addr(page) == 0 {
+            trim(local);
+            let block = reuse(local, bin, is_first);
+            if operations::addr(block) != 0 {
+                return block;
+            }
+            page = add_page(local, bin, is_first);
+            if operations::addr(page) == 0 {
+                // With no memory from the host, a first page may be a whole segment too.
+                return reuse(local, bin, false);
+            }
+        }
+        page::extend(page);
+        page::pop(page)
+    }
+}
+
+/// The page is first in its bin.
+unsafe fn add_page(local: *mut Local, bin: usize, is_first: bool) -> *mut Page
+    ghost h: { specs.Local }
+    requires { bin < specs.full }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.state h specs.running }
+    ensures* { specs.maybe_new_page h bin result }
+{
+    let block_size = size::block_size(bin);
+    unsafe {
+        if block_size > MAX_SMALL && !is_first {
+            let segment = segment::map(SEGMENT_SHIFT, SEGMENT, 1, EXTENT);
+            if operations::addr(segment) == 0 {
+                return segment as *mut Page;
+            }
+            return fill_segment(local, segment, block_size, bin);
+        }
+
+        let mut page_shift = SMALL_PAGE_SHIFT;
+        let mut page_count = MAX_PAGES;
+        if block_size > MAX_SMALL {
+            page_shift = MEDIUM_PAGE_SHIFT;
+            page_count = MEDIUM_PAGES;
+        }
+        let mut segment = take_unfilled(local, page_count);
+        if operations::addr(segment) == 0 {
+            let wanted = size_to_map(local, page_count);
+            segment = segment::map(page_shift, SEGMENT / page_count, page_count, wanted);
+            if operations::addr(segment) == 0 {
+                return segment as *mut Page;
+            }
+        }
+        fill_segment(local, segment, block_size, bin)
+    }
+}
+
+/// The first with this many pages comes off the queue. This is null if there is none.
+unsafe fn take_unfilled(local: *mut Local, page_count: usize) -> *mut Segment
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.state h specs.running }
+    ensures* { specs.maybe_unfilled h page_count result }
+{
+    unsafe {
+        let mut link = (*local).unfilled;
+        while operations::addr(link) != 0 {
+            let segment = link as *mut Segment;
+            if (*segment).page_count == page_count {
+                queue::remove(&raw mut (*local).unfilled, link);
+                lent::count_unfilled(&raw mut (*local).lent, page_count, !0);
+                return segment;
+            }
+            link = (*link).next;
+        }
+        link as *mut Segment
+    }
+}
+
+/// A huge page is all in memory once it is touched, so a heap first has to show that it fills its segments.
+/// With more heaps there is more to waste, and a later one has a higher id.
+unsafe fn size_to_map(local: *mut Local, page_count: usize) -> usize
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.state h specs.running }
+    ensures* { specs.with_wanted h result }
+{
+    unsafe {
+        let id = (*local).id;
+        let plain = (*local).plain;
+        if page_count != MAX_PAGES {
+            if id <= LAST_EARLY && plain >= MOST_PLAIN {
+                return SEGMENT;
+            }
+            return EXTENT;
+        }
+        if plain >= MOST_PLAIN {
+            return SEGMENT;
+        }
+        (*local).plain = plain + 1;
+        if id <= LAST_EARLY && plain >= FEWEST_PLAIN {
+            return SEGMENT;
+        }
+        EXTENT
+    }
+}
+
+/// Takes a page of a segment that is on no queue, and queues both.
+unsafe fn fill_segment(local: *mut Local, segment: *mut Segment, block_size: usize, bin: usize) -> *mut Page
+    ghost h: { specs.Local }
+    ghost e: { specs.Entry }
+    requires { specs.used_pages e < e.segment.page_count }
+    requires { specs.CanHold e.segment block_size × specs.Holds bin block_size }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (segment ≡ specs.header_of e.segment)) }
+    requires* { specs.state_without h specs.running [ e ] }
+    requires* { specs.loose e }
+    ensures* { specs.new_page h block_size bin result }
+{
+    unsafe {
+        let page = segment::take_blank(segment);
+        segment::start_page(page, block_size, bin);
+        segment::set_owner(segment, (*local).id);
+        if !segment::is_filled(segment) {
+            lent::count_unfilled(&raw mut (*local).lent, (*segment).page_count, 1);
+        }
+        queue::push(queue_of(local, segment), segment as *mut Link);
+        enter(local, page, bin, true);
+        page
+    }
+}
+
+/// The page becomes this heap's, and the first in its bin.
+unsafe fn enter(local: *mut Local, page: *mut Page, bin: usize, was_free: bool)
+    ghost h: { specs.Local }
+    ghost p: { specs.Page }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (page ≡ specs.page_at p)) }
+    requires* { specs.state h specs.running }
+    requires* { specs.known p }
+    requires* { specs.unlinked (specs.page_at p) }
+    requires* { specs.page_in p bin }
+    ensures* { specs.new_page h p.block_size bin (specs.page_at p) }
+{
+    unsafe {
+        page::set_was_free(page, was_free);
+        page::set_owner(page, (*local).id);
+        queue::push(&raw mut (*local).pages[bin], page as *mut Link);
+    }
+}
+
+unsafe fn queue_of(local: *mut Local, segment: *mut Segment) -> *mut *mut Link
+    ghost h: { specs.Local }
+    ghost e: { specs.Entry }
+    requires* { specs.fact (specs.IsLocal h local × (segment ≡ specs.header_of e.segment)) }
+    requires* { specs.segment e }
+    ensures* { specs.fact (result ≡ specs.queue_for h e) }
+    ensures* { specs.segment e }
+{
+    unsafe { if segment::is_filled(segment) { &raw mut (*local).filled } else { &raw mut (*local).unfilled } }
+}
+
+// ---- Freeing
+
+#[inline]
+pub unsafe fn deallocate(local: *mut Local, start: *mut u8, size: usize, align: usize)
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.leased start size align }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+{
+    unsafe {
+        let is_natural = size::is_natural(align);
+        let segment = segment::of(start);
+        let page = segment::page_of(segment, start);
+        let block = if is_natural { start as *mut Block } else { page::block_of(page, start) };
+        if !free_quickly(local, page, block) {
+            free_slowly(local, page, block, size, is_natural);
+        }
+    }
+}
+
+/// Whether the page is this heap's and isn't full, which is the usual case. If not, the caller still has the block.
+#[inline]
+unsafe fn free_quickly(local: *mut Local, page: *mut Page, block: *mut Block) -> bool
+    ghost h: { specs.Local }
+    ghost p: { specs.Page }
+    ghost i: { ℕ }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (page ≡ specs.page_at p) × (block ≡ specs.block_at p i)) }
+    requires* { specs.known p }
+    requires* { specs.whole_block p i }
+    requires* { specs.state h specs.running }
+    ensures* { specs.state h specs.running }
+    ensures* { specs.unless_kept result p i }
+{
+    unsafe {
+        if page::owner(page) != (*local).id {
+            return false;
+        }
+        if (*page).is_full {
+            return false;
+        }
+        page::free_local(page, block);
+        if (*page).used == 0 {
+            retire(local, page);
+        }
+        true
+    }
+}
+
+/// Keeping the block for reuse takes no atomic operation.
+#[inline(never)]
+unsafe fn free_slowly(local: *mut Local, page: *mut Page, block: *mut Block, size: usize, is_natural: bool)
+    ghost h: { specs.Local }
+    ghost p: { specs.Page }
+    ghost i: { ℕ }
+    requires { size ≤ p.block_size }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (page ≡ specs.page_at p) × (block ≡ specs.block_at p i)) }
+    requires* { specs.known p }
+    requires* { specs.whole_block p i }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+{
+    unsafe {
+        if is_natural && size <= MAX_DIRECT {
+            let recent = &raw mut (*local).recent;
+            let bin = size::bin_of(size);
+            if recent::push(recent, bin, block) {
+                return;
+            }
+            let kept = recent::take(recent, bin);
+            if operations::addr(kept) != 0 {
+                free_kept(local, kept);
+            }
+        }
+
+        if run::join(&raw mut (*local).run, page, block, size <= MAX_SMALL) {
+            return;
+        }
+        free_block(local, segment::of(block as *mut u8), page, block, MEDIUM_PAGE_SHIFT);
+    }
+}
+
+/// For a thread that has no heap.
+#[inline(never)]
+pub unsafe fn deallocate_remote(start: *mut u8)
+    ghost size: { ℕ }
+    ghost align: { ℕ }
+    requires* { specs.leased start size align }
+{
+    unsafe {
+        let segment = segment::of(start);
+        let page = segment::page_of(segment, start);
+        let block = page::block_of(page, start);
+        run::free_other(page, block, page::owner(page));
+    }
+}
+
+/// A full page of the shift `draining` stays so until it is empty, unless it was lent with blocks.
+#[inline]
+unsafe fn free_block(local: *mut Local, segment: *mut Segment, page: *mut Page, block: *mut Block, draining: usize)
+    ghost h: { specs.Local }
+    ghost phase: { specs.Phase }
+    ghost p: { specs.Page }
+    ghost i: { ℕ }
+    requires { ¬ (specs.MayPark phase) }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (page ≡ specs.page_at p)) }
+    requires* { specs.fact ((segment ≡ specs.header_of p.segment) × (block ≡ specs.block_at p i)) }
+    requires* { specs.known p }
+    requires* { specs.whole_block p i }
+    requires* { specs.state h phase }
+    ensures* { specs.state h phase }
+{
+    unsafe {
+        let owner = page::owner(page);
+        if owner != (*local).id {
+            return run::free_other(page, block, owner);
+        }
+        let reopens = ((*segment).page_shift != draining) | !page::was_free(page);
+        page::free_local(page, block);
+        if ((*page).is_full & reopens) || (*page).used == 0 {
+            retire(local, page);
+        }
+    }
+}
+
+/// Requeues a page that was full, and frees an empty one if its bin has another.
+#[inline(never)]
+unsafe fn retire(local: *mut Local, page: *mut Page)
+    ghost h: { specs.Local }
+    ghost phase: { specs.Phase }
+    ghost p: { specs.Page }
+    ghost queue: { ℕ }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (page ≡ specs.page_at p)) }
+    requires* { specs.focused h phase queue p }
+    requires* { specs.queued_page h queue p }
+    ensures* { specs.state h phase }
+{
+    unsafe {
+        if (*page).is_full {
+            move_from_full(local, page);
+        }
+        page::collect(page);
+        if (*page).used == 0 && !queue::is_alone(page as *mut Link) {
+            free_page(local, page);
+        }
+    }
+}
+
+unsafe fn free_delayed(local: *mut Local)
+    ghost h: { specs.Local }
+    ghost phase: { specs.Phase }
+    requires { ¬ (specs.MayPark phase) }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.state h phase }
+    ensures* { specs.state h phase }
+{
+    unsafe {
+        let mut block = stack::take(&raw mut (*local).delayed);
+        while operations::addr(block) != 0 {
+            let next = stack::next(block);
+            let segment = segment::of(block as *mut u8);
+            free_block(local, segment, segment::page_of(segment, block as *mut u8), block, 0);
+            block = next;
+        }
+    }
+}
+
+/// Gives the recent blocks back to their pages.
+unsafe fn free_recent(local: *mut Local)
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+{
+    unsafe {
+        run::end(&raw mut (*local).run);
+        let mut bin = 0;
+        while bin < recent::BINS {
+            free_kept(local, recent::take(&raw mut (*local).recent, bin));
+            bin += 1;
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn free_kept(local: *mut Local, first: *mut Block)
+    ghost h: { specs.Local }
+    ghost size: { ℕ }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.state h specs.running }
+    requires* { specs.some_kept size first }
+    ensures* { specs.state h specs.running }
+{
+    unsafe {
+        let mut block = first;
+        while operations::addr(block) != 0 {
+            let next = (*block).next;
+            let segment = segment::of(block as *mut u8);
+            free_block(local, segment, segment::page_of(segment, block as *mut u8), block, 0);
+            block = next;
+        }
+    }
+}
+
+unsafe fn free_page(local: *mut Local, page: *mut Page)
+    ghost h: { specs.Local }
+    ghost phase: { specs.Phase }
+    ghost p: { specs.Page }
+    ghost bin: { ℕ }
+    ghost at: { specs.Spot }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (page ≡ specs.page_at p)) }
+    requires* { specs.focused_at h phase bin p at }
+    requires* { specs.known p }
+    requires* { specs.empty_page p bin }
+    ensures* { specs.state_with h phase (specs.without at bin) }
+{
+    unsafe {
+        let segment = segment::of(page as *mut u8);
+        queue::remove(&raw mut (*local).pages[(*page).bin], page as *mut Link);
+        let was_free = page::clear(page);
+        if segment::owner(segment) != (*local).id {
+            return free_lent(&raw mut (*local).lent, segment, page, was_free);
+        }
+        let was_filled = segment::is_filled(segment);
+        queue::remove(queue_of(local, segment), segment as *mut Link);
+        segment::return_page(segment, page);
+        let page_count = (*segment).page_count;
+        if (*segment).used == 0 {
+            if !was_filled {
+                lent::count_unfilled(&raw mut (*local).lent, page_count, !0);
+            }
+            segment::unmap(segment);
+        } else {
+            if was_filled {
+                lent::count_unfilled(&raw mut (*local).lent, page_count, 1);
+            }
+            queue::push(&raw mut (*local).unfilled, segment as *mut Link);
+        }
+    }
+}
+
+/// Keeps it or hands it back.
+unsafe fn free_lent(lent: *mut Lent, segment: *mut Segment, page: *mut Page, was_free: bool)
+    ghost s: { specs.Segment }
+    ghost j: { ℕ }
+    requires { j < s.page_count }
+    requires* { specs.fact ((segment ≡ specs.header_of s) × (page ≡ specs.page_header s j)) }
+    requires* { specs.lent lent }
+    requires* { specs.backs s }
+    requires* { specs.held s j specs.unused }
+    ensures* { specs.lent lent }
+{
+    unsafe {
+        let shift = (*segment).page_shift;
+        if shift == SMALL_PAGE_SHIFT && was_free && lent::keep(lent, page) {
+            return;
+        }
+        if shift == MEDIUM_PAGE_SHIFT && lent::keep_medium(lent, page) {
+            return;
+        }
+        lending::hand_back_blank(page);
+        abandoned::reclaim_known(operations::addr(segment));
+    }
+}
+
+// ---- Full pages
+
+unsafe fn move_to_full(local: *mut Local, page: *mut Page)
+    ghost h: { specs.Local }
+    ghost p: { specs.Page }
+    ghost bin: { ℕ }
+    ghost at: { specs.Spot }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (page ≡ specs.page_at p)) }
+    requires* { specs.focused_at h specs.running bin p at }
+    requires* { specs.known p }
+    requires* { specs.page_in p bin }
+    ensures* { specs.ending_in h bin at.back }
+{
+    unsafe {
+        if page::mark_full(page, &raw mut (*local).delayed) {
+            queue::remove(&raw mut (*local).pages[(*page).bin], page as *mut Link);
+            queue::push(&raw mut (*local).pages[FULL], page as *mut Link);
+        }
+    }
+}
+
+unsafe fn move_from_full(local: *mut Local, page: *mut Page)
+    ghost h: { specs.Local }
+    ghost phase: { specs.Phase }
+    ghost p: { specs.Page }
+    ghost at: { specs.Spot }
+    requires* { specs.fact ((local ≡ specs.local_at h) × (page ≡ specs.page_at p)) }
+    requires* { specs.focused_at h phase specs.full p at }
+    requires* { specs.known p }
+    requires* { specs.full_page h p }
+    ensures* { specs.requeued h phase p (specs.without at specs.full) }
+{
+    unsafe {
+        page::unmark_full(page);
+        queue::remove(&raw mut (*local).pages[FULL], page as *mut Link);
+        queue::push(&raw mut (*local).pages[(*page).bin], page as *mut Link);
+    }
+}
+
+/// A medium page may have room that waits for the page to be empty. Back in its bin it is found, and so is the
+/// fact that the size has a page already.
+unsafe fn reopen_larger(local: *mut Local)
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.state h specs.running }
+    ensures* { specs.state h specs.running }
+{
+    let last_small = size::bin_of(MAX_SMALL);
+    unsafe {
+        let mut link = (*local).pages[FULL];
+        while operations::addr(link) != 0 {
+            let page = link as *mut Page;
+            link = (*link).next;
+            if (*page).bin > last_small {
+                move_from_full(local, page);
+            }
+        }
+    }
+}
+
+// ---- Abandoned segments
+
+/// Other threads may empty pages in a bin that this heap isn't using, and only this finds those.
+unsafe fn sweep_if_due(local: *mut Local)
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.state h specs.running }
+    ensures* { specs.state h specs.running }
+{
+    unsafe {
+        if lent::note_gain(&raw mut (*local).lent, (*local).id) % GAINS_PER_LOOK == 0 {
+            abandoned::reclaim_in_turn();
+        }
+        if (*local).until_sweep > 0 {
+            (*local).until_sweep -= 1;
+        } else {
+            lent::note_sweep(&raw mut (*local).lent);
+            (*local).until_sweep = GAINS_PER_LOOK + free_empty_pages(local, true) / STEPS_PER_GAIN;
+        }
+    }
+}
+
+/// How many pages are left in the bins. A sweep keeps each bin's last one, since replacing those would bring on
+/// the next sweep.
+unsafe fn free_empty_pages(local: *mut Local, keeps_last: bool) -> usize
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.state h specs.running }
+    ensures* { specs.state h specs.running }
+{
+    unsafe {
+        let mut left = 0;
+        let mut bin = 0;
+        while bin < FULL {
+            let mut link = (*local).pages[bin];
+            while operations::addr(link) != 0 {
+                let page = link as *mut Page;
+                link = (*link).next;
+                page::collect(page);
+                if (*page).used == 0 && !(queue::is_alone(page as *mut Link) & keeps_last) {
+                    free_page(local, page);
+                    continue;
+                }
+                if left < MOST_COUNTED {
+                    left += 1;
+                }
+            }
+            bin += 1;
+        }
+        left
+    }
+}
+
+#[inline(never)]
+pub unsafe fn trim(local: *mut Local)
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+{
+    unsafe {
+        free_recent(local);
+        reopen_larger(local);
+        free_delayed(local);
+
+        free_empty_pages(local, false);
+        lent::hand_back(&raw mut (*local).lent, !0);
+        abandoned::reclaim_all();
+        vacant::clear(shared::spares());
+    }
+}
+
+/// Before a large block is mapped.
+pub unsafe fn give_back(local: *mut Local, most: usize)
+    ghost h: { specs.Local }
+    requires* { specs.fact (local ≡ specs.local_at h) }
+    requires* { specs.ready h }
+    ensures* { specs.ready h }
+{
+    unsafe {
+        run::end(&raw mut (*local).run);
+        lent::hand_back(&raw mut (*local).lent, most);
+    }
+}

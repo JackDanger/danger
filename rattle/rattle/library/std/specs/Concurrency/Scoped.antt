@@ -1,0 +1,180 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a `Scope<'env>` means, and the contracts of the functions behind it.
+from Prim.Native.Nat use ℕ
+from Rattle.alloc.specs.Heap use allocation
+from Rattle.core.specs.Threads.AtomicWord use as_number, word_type
+from Rattle.core.specs.Cells.Counting use fcounted, fpiece
+from Rattle.core.specs.Unsafe.Limits use IsUnlimited
+from Rattle.std.specs.Concurrency.Latch use end_token, fsetter
+from Rattle.std.specs.Concurrency.Spawning use IsReady, MayReturn, closure_of
+from Rattle.std.specs.Concurrency.Thread use Child, Handle, fdone, foutcome, promises
+from RattleAssertions.Shares use Share, half, whole
+from RattleDescriptions.Callable use Callable, Stated
+from RattleDescriptions.Calls use Asked
+from RattleDescriptions.Rows use OneRowEach, Rows
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Atom use has_obligations
+from RattleOwnership.Builtin use freadable
+from RattleOwnership.Formula use
+    Definition, Formula, Row, falive, fatom, fdead, feither, fincluded, fown, fpoints, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fobservation, fsome
+from RattleOwnership.Formula.Forms use ffalse
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Model use Model, nil
+from RattleOwnership.Name use Name, concrete_of
+from RattleOwnership.Needs use Home
+from RattleOwnership.Tokens use Portion, Token, with_atom
+from RattleOwnership.Values use raw_pointer_type, unit_type
+from RattleOwnership.Word use Cargo, fword_for
+from RattleSpecs.Accounts use new_thread
+from RattleSpecs.Thread use fthread
+from RattleSpecs.Threads use fwound_up
+from RattleSpecs.Witness use froom
+from std.Bool use false
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- A count of running threads. Each has a piece of a token, which keeps what it borrows alive.
+pub record Pool : Type 0 where
+  pub running : Pointer
+  -- The count lasts for this one's lifetime.
+  pub outer : Token
+  pub counter : ℕ
+  -- An atom. Whoever may still change the count has a share, and closing the pool ends it.
+  pub gate : ℕ
+
+-- The threads divide one of these, and the scope's maker has the other.
+abbrev pub pool_token : Pool → Token
+pool_token it = with_atom it.gate (λ _. half whole) it.outer
+
+abbrev pub pool_life : Pool → Lifetime
+pool_life it = (pool_token it).lifetime
+
+abbrev pub portion_of : Share → Portion → Portion
+portion_of whole q = q
+portion_of (half r) q = λ k. half (portion_of r q k)
+
+abbrev pub part_of : Share → Token → Token
+part_of r τ = record τ { portions = λ i. portion_of r (τ.portions i) }
+
+abbrev pub fshare {𝓁} : Pool → Share → Formula {𝓁}
+fshare it r = falive (part_of r (pool_token it))
+
+abbrev pub fpermit {𝓁} : Pool → Formula {𝓁}
+fpermit it = fpiece (fshare it) it.counter
+
+-- Whoever changes the count gets the pieces that aren't out.
+abbrev pub counting {𝓁} : Pool → Cargo {𝓁}
+counting it = record {
+  passed = λ count. feither (fcounted (fshare it) it.counter (as_number count)) (fdead [ it.gate ]);
+  kept = λ _. ftrue;
+}
+
+abbrev pub scope_value : Concrete → (running : Pointer) (marker : Value) → Value
+scope_value c running marker = aggregate c 0 (to_values [ ptr running, marker ])
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub fcount {𝓁} : Pool → Formula {𝓁}
+  fcount it = fword_for it.outer.lifetime word_type it.running (counting it)
+
+  -- Only a `scope` has one, and it gives out just a `&`.
+  abbrev pub definition {𝓁} : Concrete → (env : Lifetime) → Definition {𝓁}
+  definition c env = record {
+    owned = λ _ _. ffalse;
+    lent = λ κ _ p. fsome ((it : Pool) × Value × pool_life it ⊑ env) λ (it, marker, _).
+        freadable c κ p (scope_value c it.running marker) ⋆ fincluded κ (pool_life it) ⋆ fcount it;
+    pinned = none;
+  }
+
+  -- The caller has a piece, for a thread that may borrow for `env`.
+  abbrev pub is_counted {𝓁} : (env : Lifetime) (running : Pointer) → Formula {𝓁}
+  is_counted env running =
+      fsome ((it : Pool) × (it.running ≡ running) × pool_life it ⊑ env)
+        λ z. fcount z.0 ⋆ fpermit z.0
+
+  -- The scope's maker has a token like the pool's.
+  abbrev pub may_close {𝓁} : Pool → (running : Pointer) → Formula {𝓁}
+  may_close it running = fgiven (it.running ≡ running) (fcount it ⋆ falive (pool_token it))
+
+  abbrev pub is_closed {𝓁} : Pool → Formula {𝓁}
+  is_closed it = falive it.outer ⋆ falive it.outer
+
+  -- ---- The new thread
+
+  pub record Job {𝓁} (during : Lifetime) : Type 𝓁 where
+    pub address : Pointer
+    pub model : Model
+    pub closure : Value
+    pub pool : Pool
+    pub lasts : pool_life pool ⊑ during
+
+  pub record Spawned {𝓁} (during : Lifetime) : Type 𝓁 where
+    pub job : Job {𝓁} during
+    pub child : Value
+    pub claim : Model × Value
+
+  -- O is the type of its claim.
+  abbrev pub fjob {𝓁} : {during : Lifetime} (J O : Name {𝓁}) → Stated {𝓁} → Asked → Spawned {𝓁} during → Formula {𝓁}
+  fjob J O work asked it =
+      let job = it.job in
+      let c = concrete_of J in
+      fpoints c whole job.address
+        (aggregate c 0 (to_values [ job.closure, it.child, it.claim.1, ptr job.pool.running ]))
+      ⋆ allocation J job.address 1
+      ⋆ fown (closure_of work) job.model job.closure
+      ⋆ fobservation (IsReady work job.model asked.wanted asked.lock_limit asked.ambient)
+      ⋆ fown O it.claim.0 it.claim.1
+      ⋆ fcount job.pool
+      ⋆ fpermit job.pool
+
+  -- The scope keeps what a thread borrows alive, so its latch carries no real token.
+  abbrev pub no_token : Pool → Token
+  no_token it = record it.outer { lifetime = [] }
+
+  abbrev pub unleveled : (outcome : ℕ) → Handle
+  unleveled outcome = record { level = none; outcome = outcome }
+
+  -- The right to give the closure's result to whoever joins the thread.
+  abbrev pub fsending {𝓁} : {during : Lifetime}
+      → Stated {𝓁}
+      → Asked
+      → (it : Spawned {𝓁} during) → (outcome : ℕ) × Child (unleveled outcome) it.child
+      → Formula {𝓁}
+  fsending work asked it z =
+      let job = it.job in
+      let h = unleveled z.0 in
+      falive (end_token (z.1).signal (no_token job.pool))
+      ⋆ froom work.result (z.1).result
+      ⋆ (promises h (MayReturn work job.model asked.wanted asked.lock_limit asked.ambient)
+          ⋆ foutcome h nil)
+      ⋆ fsetter (z.1).signal (no_token job.pool) (fdone work.result h (z.1).result)
+
+  abbrev pub fmay_finish {𝓁} : {during : Lifetime} → Stated {𝓁} → Asked → Spawned {𝓁} during → Formula {𝓁}
+  fmay_finish work asked it =
+      fsome ((outcome : ℕ) × Child (unleveled outcome) it.child) (fsending work asked it)
+
+  -- It may never end, and may do anything but panic.
+  abbrev pub IsLoose : Asked → Type 0
+  IsLoose asked = (false ≡ asked.wanted.is_total) × IsUnlimited asked.wanted.may
+
+  -- Its only token is in its piece, which its last write gives back.
+  abbrev pub run_row {𝓁} : (J O : Name {𝓁}) → Stated {𝓁} → Asked → Row {𝓁}
+  run_row J O work asked = record {
+    Ghost = Spawned {𝓁} asked.during × (id : ℕ) × Home × IsLoose asked;
+    claim = λ z. record { thread = z.1; fold = asked.needs.fold };
+    parameters = [ raw_pointer_type ];
+    result = unit_type;
+    pre = λ z arguments.
+        fgiven ([ ptr z.0.job.address ] ≡ arguments) (
+          fthread (new_thread z.1 z.2 whole)
+          ⋆ fmay_finish work asked z.0
+          ⋆ fjob J O work asked z.0);
+    post = λ z _. fwound_up z.1 z.2 ⋆ fatom (has_obligations z.1 []);
+  }
+
+  abbrev pub runs {𝓁} : (J O : Name {𝓁}) (work : Callable {𝓁}) → Rows {𝓁}
+  runs J O work asked = OneRowEach work.Ghost λ g. run_row J O (work.stated g) asked

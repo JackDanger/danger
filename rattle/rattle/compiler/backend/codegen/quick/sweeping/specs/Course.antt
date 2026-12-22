@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where runs of the old program and of the swept one meet.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Program use
+    IsLoop, Program, SameHeader, is_jump_to, is_label, is_loop, is_static, nothing, op_at, third
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Live use goes_on, jumps
+from Rattle.flat_sweeping.specs.Steps use
+    Fixed, Row, View, absent, is_noted, is_pure_kind, jump_to, negated, nowhere, unreachable
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- What is left of an operation. Variables go by their numbers.
+abbrev pub left_of : Fixed → (position end : ℕ) → Op → Op
+left_of fixed position end op = elim op.kind [
+  | Kind.Constant ↦ op
+  | Kind.Frame ↦ cond (ltb position end) (record op { x = 0 }) nothing
+  | Kind.Set ↦ record op { c = op.c - fixed.count; d = 0 }
+  | Kind.EndLoop ↦ op
+  | Kind.Unreachable ↦ op
+  | Kind.Get ↦ cond (eqb end 0) nothing (record op { c = fixed.number op.c })
+  | _ ↦ cond (eqb end 0) nothing op
+]
+
+abbrev pub Ops : Type 0
+Ops = (position : ℕ) → Op
+
+abbrev pub left : Fixed → View → Ops
+left fixed v position = left_of fixed position (v.end position) (v.ops position)
+
+infix 40 ◌⊆◌
+abbrev pub ◌⊆◌ : Row → Row → Type 0
+◌⊆◌ some all = (number : ℕ) → some number ≡ true → all number ≡ true
+
+-- It changes nothing but the position and the words that came in.
+abbrev pub is_idle : Op → Bool
+is_idle op = elim op.kind [
+  | Kind.Nothing ↦ true
+  | Kind.Constant ↦ true
+  | Kind.Frame ↦ eqb op.x 0
+  | Kind.Label ↦ true
+  | Kind.EndLoop ↦ true
+  | _ ↦ false
+]
+
+pub data Slide (new : Ops) (label : ℕ) : (from : ℕ) → Type 0 where
+  at_label : {from : ℕ} → is_label label (new from) ≡ true → Slide new label from
+  by_jump : {from : ℕ} → new from ≡ jump_to label → Slide new label from
+  past : {from : ℕ} → is_idle (new from) ≡ true → Slide new label (suc from) → Slide new label from
+
+-- `way` is `nowhere` where the old program can only get stuck, a label where it gets there with
+-- nothing to show, and `absent` where both programs stop. `needs` has the variables that the new
+-- program may read, and `aim` those at each label.
+pub record Trace : Type 0 where
+  pub way : (position : ℕ) → ℕ
+  pub needs : (position : ℕ) → Row
+  pub aim : (label : ℕ) → Row
+
+mod _ (old : Program) (fixed : Fixed) (new : Ops) (it : Trace) where
+  abbrev pub wanted : (position : ℕ) → Row
+  wanted position =
+      cond (eqb (it.way position) absent) (it.needs position)
+        (cond (eqb (it.way position) nowhere) (λ _. false) (it.aim (it.way position)))
+
+  -- Where a jump from this position may as well go.
+  pub data Goes (from label : ℕ) : (goal : ℕ) → Type 0 where
+    back :
+        (start : ℕ) → is_loop label (op_at old start) ≡ true → start < from → Goes from label label
+    onward : (to : ℕ)
+        → is_label label (op_at old to) ≡ true
+        → from < to
+        → ¬ (it.way to ≡ absent)
+        → Goes from label (it.way to)
+
+  abbrev pub Enters : (position : ℕ) → Type 0
+  Enters position =
+      (it.way position ≡ absent)
+      ⊎ (it.way position ≡ nowhere)
+      ⊎ Slide new (it.way position) position
+
+  abbrev pub IsUnread : (position : ℕ) → Row → Type 0
+  IsUnread position after =
+      let number = fixed.number (op_at old position).c in (number ≡ absent) ⊎ (after number ≡ false)
+
+  -- The new program has nothing of it.
+  pub data IsDropped (position : ℕ) (after : Row) : Type 0 where
+    is_fixed : is_static (op_at old position).kind ≡ true → IsDropped position after
+    is_unused :
+        is_pure_kind (op_at old position).kind ≡ true
+        → new position ≡ nothing
+        → IsDropped position after
+    is_unread :
+        (op_at old position).kind ≡ Kind.Set → IsUnread position after → IsDropped position after
+    is_marker :
+        ((op_at old position).kind ≡ Kind.EndLoop) ⊎ ((op_at old position).kind ≡ Kind.Label)
+        → IsDropped position after
+
+  -- The old program goes on alone.
+  pub data Passes (position : ℕ) : Type 0 where
+    drifts :
+        it.way (suc position) ≡ it.way position
+        → IsDropped position (it.aim (it.way position))
+        → Passes position
+    sinks :
+        (it.way position ≡ nowhere) × (it.way (suc position) ≡ nowhere)
+        → ((op_at old position).kind ≡ Kind.Get) ⊎ ((op_at old position).kind ≡ Kind.Set)
+        → Passes position
+    is_stuck :
+        it.way position ≡ nowhere → (op_at old position).kind ≡ Kind.Unreachable → Passes position
+    arrives :
+        is_label (it.way position) (op_at old position) ≡ true
+        → it.way (suc position) ≡ absent
+        → it.needs (suc position) ⊆ it.aim (it.way position)
+        → Passes position
+    leaps :
+        (op_at old position).kind ≡ Kind.Jump
+        → Goes position (op_at old position).c (it.way position)
+        → Passes position
+    either_way : (goal : ℕ)
+        → (op_at old position).kind ≡ Kind.Branch
+        → Goes position (op_at old position).c goal
+        → (goal ≡ it.way position) ⊎ (goal ≡ nowhere)
+        → (it.way (suc position) ≡ it.way position) ⊎ (it.way (suc position) ≡ nowhere)
+        → Passes position
+
+  abbrev pub IsThere : (value : ℕ) → Type 0
+  IsThere value = (value ≡ 0) ⊎ ¬ ((new value).kind ≡ Kind.Nothing)
+
+  abbrev pub HasOperands : Op → Type 0
+  HasOperands op = IsThere op.a × IsThere op.b × IsThere (third op)
+
+  -- Both programs move.
+  pub data Meets (is_float : Row) (position : ℕ) : Type 0 where
+    idles :
+        it.way (suc position) ≡ absent
+        → IsDropped position (it.needs (suc position))
+        → is_idle (new position) ≡ true
+        → it.needs (suc position) ⊆ it.needs position
+        → Meets is_float position
+    does :
+        is_noted (op_at old position).kind ≡ true
+        → new position ≡ op_at old position
+        → HasOperands (op_at old position)
+        → (goes_on (op_at old position) ≡ true
+            → Enters (suc position) × wanted (suc position) ⊆ it.needs position)
+        → ((label : ℕ)
+            → is_loop label (op_at old position) ≡ true
+            → it.needs position ⊆ it.aim label)
+        → Meets is_float position
+    gets : (op : Op)
+        → op ≡ op_at old position
+        → op.kind ≡ Kind.Get
+        → new position ≡ record op { c = fixed.number op.c }
+        → (it.needs position (fixed.number op.c) ≡ true)
+          × (is_float (fixed.number op.c) ≡ fixed.is_float op.c)
+        → Enters (suc position) × wanted (suc position) ⊆ it.needs position
+        → Meets is_float position
+    sets : (op : Op)
+        → op ≡ op_at old position
+        → op.kind ≡ Kind.Set
+        → new position ≡ record op { c = fixed.number op.c; d = 0 }
+        → ¬ (fixed.number op.c ≡ absent) × (is_float (fixed.number op.c) ≡ fixed.is_float op.c)
+        → IsThere op.a
+        → Enters (suc position)
+        → ((number : ℕ)
+            → wanted (suc position) number ≡ true
+            → (number ≡ fixed.number op.c) ⊎ (it.needs position number ≡ true))
+        → Meets is_float position
+    never_branches :
+        (op_at old position).kind ≡ Kind.Branch
+        → Goes position (op_at old position).c nowhere
+        → (it.way (suc position) ≡ absent) × (new position ≡ nothing)
+        → it.needs (suc position) ⊆ it.needs position
+        → Meets is_float position
+    branches : (op : Op) (goal : ℕ)
+        → op ≡ op_at old position
+        → op.kind ≡ Kind.Branch
+        → Goes position op.c goal × ¬ (goal ≡ nowhere)
+        → (new position ≡ record op { c = goal }) × HasOperands op
+        → Enters (suc position)
+        → it.aim goal ⊆ it.needs position × wanted (suc position) ⊆ it.needs position
+        → Meets is_float position
+    turns : (op : Op) (goal other : ℕ)
+        → (op ≡ op_at old position) × (other ≡ it.way (suc position))
+        → op.kind ≡ Kind.Branch
+        → Goes position op.c goal × ¬ (goal ≡ nowhere)
+        → ¬ (other ≡ absent) × ¬ (other ≡ nowhere)
+        → (new position ≡ record op { x = negated op.x; c = other }) × HasOperands op
+        → Slide new goal (suc position)
+        → it.aim goal ⊆ it.needs position × it.aim other ⊆ it.needs position
+        → Meets is_float position
+
+  abbrev pub Fate : (is_float : Row) (position : ℕ) → Type 0
+  Fate is_float position =
+      (it.way position ≡ absent → Meets is_float position)
+      × (¬ (it.way position ≡ absent) → Passes position)
+
+-- ## The form of what is left
+
+-- A jump from this position may go to the label.
+abbrev pub Reaches : (old : Program) (from label : ℕ) → Type 0
+Reaches old from label =
+    ((to : ℕ) × (is_label label (op_at old to) ≡ true)
+      × (from ≤ to)
+      × ((outer start end : ℕ)
+          → IsLoop old outer start end
+          → (start < to) × (to < end)
+          → start < from))
+    ⊎ ((start end : ℕ) × IsLoop old label start end × (start < from) × (from < end))
+
+abbrev pub may_go : Kind → Bool
+may_go Kind.Constant = false
+may_go Kind.Set = true
+may_go Kind.Jump = true
+may_go Kind.Branch = true
+may_go kind = is_pure_kind kind
+
+abbrev pub IsLike : Op → (x c d : ℕ) → Type 0
+IsLike op x c d = elim op.kind [
+  | Kind.Frame ↦ (x ≡ 0) × (c ≡ op.c) × (d ≡ op.d)
+  | Kind.Get ↦ (x ≡ op.x) × (c < 2 ^ 31) × (d ≡ op.d)
+  | Kind.Set ↦ (x ≡ op.x) × (c < 2 ^ 31) × (d ≡ 0)
+  | Kind.Jump ↦ ⊥
+  | Kind.Branch ↦ (x < 16) × (c < 2 ^ 31) × (d ≡ op.d)
+  | _ ↦ (x ≡ op.x) × (c ≡ op.c) × (d ≡ op.d)
+]
+
+mod _ (old : Program) (fixed : Fixed) (new : Ops) where
+  abbrev pub IsIn : (value : ℕ) → Type 0
+  IsIn value = (value ≡ 0) ⊎ ¬ ((new value).kind ≡ Kind.Nothing)
+
+  pub data IsTidy (is_float : Row) (position : ℕ) : Type 0 where
+    is_gone :
+        may_go (op_at old position).kind ≡ true → new position ≡ nothing → IsTidy is_float position
+    is_like : (op : Op) (x c d : ℕ)
+        → op ≡ op_at old position
+        → new position ≡ record op { x = x; c = c; d = d }
+        → IsLike op x c d
+        → IsIn op.a × IsIn op.b × IsIn (third op)
+        → (is_jump_to c (new position) ≡ true → Reaches old position c)
+        → ((op.kind ≡ Kind.Get) ⊎ (op.kind ≡ Kind.Set)
+            → (c ≡ fixed.number op.c) × (is_float c ≡ fixed.is_float op.c))
+        → IsTidy is_float position
+    is_jump_now : (label : ℕ)
+        → jumps (op_at old position) ≡ true
+        → new position ≡ jump_to label
+        → Reaches old position label × (label < 2 ^ 31)
+        → IsTidy is_float position
+    is_cut :
+        jumps (op_at old position) ≡ true → new position ≡ unreachable → IsTidy is_float position
+
+-- What the sweep leaves, as far as runs can tell.
+pub record IsCourse (old : Program) (fixed : Fixed) (it : Trace) (new : Program) : Type 0 where
+  pub same_length : length new.ops ≡ length old.ops
+  pub header : SameHeader old new
+  pub first : op_at new 0 ≡ op_at old 0
+  pub fates : (position : ℕ)
+      → (1 ≤ position) × (position < length old.ops)
+      → Fate old fixed (op_at new) it new.is_float position
+  pub are_tidy : (position : ℕ)
+      → (1 ≤ position) × (position < length old.ops)
+      → IsTidy old fixed (op_at new) new.is_float position
+  pub ends : it.way (length old.ops) ≡ nowhere
+  pub enters : Enters old fixed (op_at new) it 1

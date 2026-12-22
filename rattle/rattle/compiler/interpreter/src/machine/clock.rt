@@ -1,0 +1,100 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Time, which the semantics doesn't have: Linux's `clock_gettime` and `nanosleep`, and when a
+//! sleeper's time is up. It passes with the steps, and skips ahead when every thread is asleep.
+
+use crate::language::bytes::{number_bytes, read_number};
+use crate::language::integer::Integer;
+use crate::language::value::{Pointer, Provenance};
+use crate::machine::platform::{EFAULT, EINTR, EINVAL, error};
+use crate::machine::world::{Sleeper, World};
+use crate::outcome::{Fault, require};
+
+const NANOSECONDS_PER_STEP: u64 = 100;
+
+const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
+
+/// What the clocks that tell the date read at the start, in seconds.
+const START_DATE: u64 = 1 << 30;
+
+const CLOCK_REALTIME: u64 = 0;
+
+const CLOCK_REALTIME_COARSE: u64 = 5;
+
+/// A program may not name a later one.
+const LAST_CLOCK: u64 = 7;
+
+/// Of a `timespec`, which has the seconds and then the nanoseconds.
+const TIME_SIZE: u64 = 16;
+
+impl World {
+    pub(crate) fn pass_steps(&mut self, steps: usize) {
+        let passed = NANOSECONDS_PER_STEP.saturating_mul(steps as u64);
+        self.now = self.now.saturating_add(passed);
+    }
+
+    pub(crate) fn deadline_in(&self, nanoseconds: u64) -> u64 {
+        self.now.saturating_add(nanoseconds)
+    }
+
+    /// For when no thread is awake.
+    pub(crate) fn skip_to_first_deadline(&mut self) {
+        let first = self.sleepers.iter().filter_map(|it| it.deadline).min();
+        self.now = self.now.max(first.unwrap_or(0));
+    }
+
+    pub(crate) fn read_clock(&mut self, clock: u64, buffer: Pointer) -> Result<Integer, Fault> {
+        require(
+            !self.is_computing && clock <= LAST_CLOCK,
+            Fault::InvalidSystemCall,
+        )?;
+        self.count_as_written(buffer, TIME_SIZE)?;
+        self.has_read_clock = true;
+
+        self.pass_steps(1);
+        let mut seconds = self.now / NANOSECONDS_PER_SECOND;
+        if clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE {
+            seconds += START_DATE;
+        }
+        let rest = self.now % NANOSECONDS_PER_SECOND;
+        let time = (rest as u128) << 64 | seconds as u128;
+        self.memory.store(buffer, 1, &number_bytes(TIME_SIZE, time, Provenance::None))?;
+        Ok(Integer::natural(0))
+    }
+
+    /// If it is interrupted, that is before any time has passed.
+    pub(crate) fn sleep(&mut self, asked: Pointer, left: Pointer) -> Result<Integer, Fault> {
+        require(!self.is_computing, Fault::InvalidSystemCall)?;
+        if left.address != 0 {
+            self.count_as_written(left, TIME_SIZE)?;
+        }
+        if asked.address == 0 {
+            return Ok(error(EFAULT));
+        }
+
+        let bytes = self.send(asked, TIME_SIZE)?;
+        let time = read_number(&bytes)?;
+        let (seconds, rest) = ((time % (1 << 64)) as u64, (time >> 64) as u64);
+        if seconds > i64::MAX as u64 || rest >= NANOSECONDS_PER_SECOND {
+            return Ok(error(EINVAL));
+        }
+        if self.falls_short(16) {
+            if left.address != 0 {
+                self.memory.store(left, 1, &bytes)?;
+            }
+            return Ok(error(EINTR));
+        }
+
+        let length = seconds
+            .saturating_mul(NANOSECONDS_PER_SECOND)
+            .saturating_add(rest);
+        self.sleepers.push(Sleeper {
+            thread: self.me,
+            futex: None,
+            deadline: Some(self.deadline_in(length)),
+        });
+        Ok(Integer::natural(0))
+    }
+}

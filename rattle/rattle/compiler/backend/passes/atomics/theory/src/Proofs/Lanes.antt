@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The same for vector operations.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌/◌, ◌^◌
+from RattleDenotation.Context use Action, Context, as_pointer, concrete, type_layout
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Vectors use
+    Plan, as_all_ones, as_index, as_vector, build, fold_from, for_lanes, in_lane, is_active,
+    lane_of, lane_pointer, loads, plan_for, read_lane, read_lane_as, read_numbers, read_vector,
+    read_words, shuffled, stores
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use binary_mode
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use IntTy, Mask, Operand, Rvalue, Ty, VectorOp, u32, works_on_lanes
+from RattleLanguage.Types use array_of, scalar, simd_of
+from RattleLanguage.Value use Value, aggregate, bool, int
+from RattleOneThread.Proofs.Staying use
+    Any, Does, Shared, Stays, after, encoded, gives_in_is_shared, held, is_still, itself, reads,
+    rvalues, spawns, stays_bind, stays_cond, then_same, type_laid_out, was_none
+from RattleTrees.Node use ret
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub data LanesStay : (old new : List (Option Action)) → Type 0 where
+  no_lanes : LanesStay [] []
+  next_lane : {a b : Option Action} {old new : List (Option Action)}
+      → Stays Shared a b
+      → LanesStay old new
+      → LanesStay (a ∷ old) (b ∷ new)
+
+pub data PlanStays : (old new : Option Plan) → Type 0 where
+  no_plan : {new : Option Plan} → PlanStays none new
+  by_lanes : (old new : List (Option Action)) (result : List Value → Value)
+      → LanesStay old new
+      → PlanStays
+          (some (record { lanes = old; result = result }))
+          (some (record { lanes = new; result = result }))
+
+plan_after : {A : Type 0} {P : A → Type 0} (old new : Option A) (f g : A → Option Plan)
+    → Stays P old new
+    → ((a : A) → PlanStays (f a) (g a))
+    → PlanStays (bind old f) (bind new g)
+plan_after _ _ _ _ was_none _ = no_plan
+plan_after _ _ _ _ (is_still a _) next = next a
+
+plan_with : {A : Type 0} {P : A → Type 0} (it : Option A) (f g : A → Option Plan)
+    → Stays P it it
+    → ((a : A) → P a → PlanStays (f a) (g a))
+    → PlanStays (bind it f) (bind it g)
+plan_with (some a) _ _ holds next = next a (held holds)
+plan_with none _ _ _ _ = no_plan
+
+plan_if : (test : Bool) (a b : Option Plan)
+    → PlanStays a b
+    → PlanStays (cond test a none) (cond test b none)
+plan_if true _ _ it = it
+plan_if false _ _ _ = no_plan
+
+each_lane : (count : ℕ) (f g : ℕ → Option Action)
+    → ((lane : ℕ) → Stays Shared (f lane) (g lane))
+    → LanesStay (for_lanes count f) (for_lanes count g)
+each_lane zero _ _ _ = no_lanes
+each_lane (suc count) f g each =
+    next_lane (each 0) (each_lane count (λ i. f (suc i)) (λ i. g (suc i)) λ i. each (suc i))
+
+all_ones : (ty : Ty) (action : Action) → Does (as_all_ones ty action)
+all_ones (Ty.int _) (ret (bool _)) = is_still _ tt
+all_ones _ _ = was_none
+
+on_lanes : (rvalue : Rvalue) → works_on_lanes rvalue ≡ true → spawns rvalue ≡ false
+on_lanes (Mir.intrinsic Mir.spawn _) never = absurd (false≢true never)
+on_lanes _ _ = refl
+
+mod _ (context : Context) (old new : Locals)
+    (more : (local : ℕ) → Stays Any (old local) (new local)) (destination : Ty) (nans : ℕ) where
+  values : (source : Operand) → Stays Any (read context old source) (read context new source)
+  values = reads context old new more
+
+  vectors : (source : Operand)
+      → Stays Any
+          (read_vector context old destination nans source)
+          (read_vector context new destination nans source)
+  vectors source = then_same _ _ as_vector (values source)
+
+  lanes : (source : Operand) (count lane : ℕ)
+      → Stays Any
+          (read_lane context old destination nans source count lane)
+          (read_lane context new destination nans source count lane)
+  lanes source count lane = then_same _ _ (lane_of count lane) (values source)
+
+  typed_lanes : (ty : Ty) (source : Operand) (count lane : ℕ)
+      → Stays Any
+          (read_lane_as context old destination nans ty source count lane)
+          (read_lane_as context new destination nans ty source count lane)
+  typed_lanes _ source count lane = then_same _ _ _ (lanes source count lane)
+
+  indices : (source : Operand)
+      → Stays Any
+          (bind (read context old source) as_index)
+          (bind (read context new source) as_index)
+  indices source = then_same _ _ as_index (values source)
+
+  masks : (mask : Mask) (count lane : ℕ)
+      → Stays Any
+          (is_active context old destination nans mask count lane)
+          (is_active context new destination nans mask count lane)
+  masks (Mir.true_lanes source) count lane = then_same _ _ _ (lanes source count lane)
+  masks (Mir.top_bits source) count lane = then_same _ _ _ (lanes source count lane)
+  masks (Mir.set_bits source) _ _ = then_same _ _ _ (values source)
+  masks (Mir.first_lanes source) _ _ = then_same _ _ _ (indices source)
+
+  in_lanes : (rvalue : Rvalue) (count lane : ℕ)
+      → Stays Shared
+          (in_lane context old destination nans rvalue count lane)
+          (in_lane context new destination nans rvalue count lane)
+  in_lanes rvalue count lane = by_test _ refl
+    where
+      by_test : (test : Bool)
+          → works_on_lanes rvalue ≡ test
+          → Stays Shared
+              (cond test
+                (evaluate context (λ local. bind (old local) (lane_of count lane)) rvalue)
+                none)
+              (cond test
+                (evaluate context (λ local. bind (new local) (lane_of count lane)) rvalue)
+                none)
+      by_test false _ = was_none
+      by_test true works =
+          rvalues context _ _ (λ local. then_same _ _ (lane_of count lane) (more local)) rvalue
+            (on_lanes rvalue works)
+
+  addresses : (is_scattered : Bool) (source : Operand) (count lane size : ℕ)
+      → Stays Any
+          (lane_pointer context old destination nans is_scattered source count lane size)
+          (lane_pointer context new destination nans is_scattered source count lane size)
+  addresses true source count lane _ = then_same _ _ as_pointer (lanes source count lane)
+  addresses false source _ _ _ = then_same _ _ _ (then_same _ _ as_pointer (values source))
+
+  builds : (f g : Ty → ℕ → ℕ → Option Action)
+      → ((ty : Ty) (count lane : ℕ) → Stays Shared (f ty count lane) (g ty count lane))
+      → PlanStays (build context old destination nans f) (build context new destination nans g)
+  builds f g each = plan_after _ _ _ _ (itself (concrete context destination)) (elim [
+    | simd_of (scalar ty) count ↦
+        by_lanes _ _ _ (each_lane count (f ty count) (g ty count) (each ty count))
+    | _ ↦ no_plan
+  ])
+
+  shuffles : (first second : Operand) (f g : ℕ → ℕ → Option ℕ)
+      → ((count lane : ℕ) → Stays Any (f count lane) (g count lane))
+      → PlanStays
+          (shuffled context old destination nans first second f)
+          (shuffled context new destination nans first second g)
+  shuffles first second _ _ each = builds _ _ λ _ count lane.
+      stays_bind _ _ _ _ (vectors first) λ x _. stays_bind _ _ _ _ (vectors second) λ y _.
+        stays_bind _ _ _ _ (each count lane) λ index _.
+          stays_cond _ _ _ _ _
+            (after (get_elem? (x.values ++ y.values) index) _ _ λ _. is_still _ tt) was_none
+
+  gathers : (is_scattered : Bool) (mask : Mask) (pointer fallback : Operand)
+      → PlanStays
+          (loads context old destination nans is_scattered mask pointer fallback)
+          (loads context new destination nans is_scattered mask pointer fallback)
+  gathers is_scattered mask pointer fallback = builds _ _ λ ty count lane.
+      stays_bind _ _ _ _ (masks mask count lane) λ active _.
+        stays_bind _ _ _ _ (typed_lanes ty fallback count lane) λ _ _.
+          after (type_layout context ty) _ _ λ layout.
+            stays_bind _ _ _ _ (addresses is_scattered pointer count lane layout.size)
+              λ _ _. stays_cond active _ _ _ _ (is_still _ (refl, tt)) (is_still _ tt)
+
+  scatters : (is_scattered : Bool) (mask : Mask) (pointer source : Operand)
+      → PlanStays
+          (stores context old destination nans is_scattered mask pointer source)
+          (stores context new destination nans is_scattered mask pointer source)
+  scatters is_scattered mask pointer source = plan_after _ _ _ _ (vectors source) λ it.
+      plan_with _ _ _ (type_laid_out context it.lane_type) λ layout stores.
+        let count = length it.values in
+        by_lanes _ _ _ (
+          each_lane count _ _ λ lane. stays_bind _ _ _ _ (masks mask count lane) λ active _.
+            stays_bind _ _ _ _ (addresses is_scattered pointer count lane layout.size) λ _ _.
+              stays_bind _ _ _ _
+                (after (get_elem? it.values lane) _ _
+                  λ value. encoded layout (nans / 256 ^ (lane * layout.size)) value stores)
+                λ _ valid. stays_cond active _ _ _ _ (is_still _ (refl, valid)) (is_still _ tt))
+
+  numbers : (ty : IntTy) (source : Operand)
+      → Stays Any
+          (read_numbers context old destination nans ty source)
+          (read_numbers context new destination nans ty source)
+  numbers _ source = then_same _ _ _ (vectors source)
+
+  words : (count : ℕ) (source : Operand)
+      → Stays Any
+          (read_words context old destination nans count source)
+          (read_words context new destination nans count source)
+  words _ source = then_same _ _ _ (numbers u32 source)
+
+  pub plans : (operation : VectorOp)
+      → PlanStays
+          (plan_for context old destination nans operation)
+          (plan_for context new destination nans operation)
+  plans (Mir.each_lane rvalue) = builds _ _ λ _. in_lanes rvalue
+  plans (Mir.all_ones_if test) =
+      builds _ _ λ ty count lane.
+        stays_bind _ _ _ _ (in_lanes test count lane) λ action _. all_ones ty action
+  plans Mir.lane_indices =
+      builds _ _ (elim [ Ty.int _ ↦ λ _ _. is_still _ tt | _ ↦ λ _ _. was_none ])
+  plans (VectorOp.select mask on_true on_false) = builds _ _ λ ty count lane.
+      stays_bind _ _ _ _ (masks mask count lane) λ _ _.
+        stays_bind _ _ _ _ (typed_lanes ty on_true count lane)
+          λ _ _. stays_bind _ _ _ _ (typed_lanes ty on_false count lane) λ _ _. is_still _ tt
+  plans (Mir.fold operator start source) = plan_after _ _ _ _ (vectors source) λ it.
+      plan_after _ _ _ _ (values start) λ first.
+        plan_after _ _ _ _ (itself (fold_from operator first it.values)) λ total.
+          by_lanes _ _ _ (next_lane (gives_in_is_shared (binary_mode operator) total) no_lanes)
+  plans (Mir.get_lane source position) = plan_after _ _ _ _ (vectors source) λ it.
+      plan_after _ _ _ _ (indices position) λ index.
+        plan_after _ _ _ _ (itself (get_elem? it.values index)) λ _. by_lanes _ _ _ no_lanes
+  plans (Mir.set_lane source position value) = builds _ _ λ ty count lane.
+      stays_bind _ _ _ _ (indices position) λ _ _.
+        stays_bind _ _ _ _ (typed_lanes ty source count lane) λ _ _.
+          stays_bind _ _ _ _ (values value) λ _ _. stays_cond _ _ _ _ _ (is_still _ tt) was_none
+  plans (Mir.shuffle first second _) = shuffles first second _ _ λ _ _. itself _
+  plans (Mir.shuffle_by first second by) =
+      shuffles first second _ _ λ count lane. then_same _ _ as_index (lanes by count lane)
+  plans (Mir.swizzle block table by) = builds _ _ λ _ count lane.
+      stays_bind _ _ _ _ (vectors table) λ it _.
+        stays_bind _ _ _ _ (then_same _ _ as_index (lanes by count lane)) λ _ _.
+          after
+            (elim it.lane_type as (λ _. Option Value) [
+              | Ty.int own ↦ some (int own (pos 0))
+              | _ ↦ none
+            ])
+            _ _ λ _. after _ _ _ λ _. is_still _ tt
+  plans (Mir.to_bools mask) =
+      builds _ _ λ _ count lane. stays_bind _ _ _ _ (masks mask count lane) λ _ _. is_still _ tt
+  plans (Mir.to_bitmask mask) =
+      plan_after _ _ _ _ (then_same _ _ _ (vectors mask))
+        λ _. plan_if _ _ _ (by_lanes _ _ _ no_lanes)
+  plans (Mir.from_array source) =
+      plan_after _ _ _ _ (values source)
+        (elim [ aggregate (array_of _ _) _ _ ↦ by_lanes _ _ _ no_lanes | _ ↦ no_plan ])
+  plans (Mir.to_array source) =
+      plan_after _ _ _ _ (values source)
+        (elim [ aggregate (simd_of _ _) _ _ ↦ by_lanes _ _ _ no_lanes | _ ↦ no_plan ])
+  plans (Mir.reinterpret source) = plan_after _ _ _ _ (vectors source) λ it.
+      plan_after _ _ _ _ (itself (type_layout context (Mir.simd it.lane_type (length it.values))))
+        λ before. plan_after _ _ _ _ (itself (type_layout context destination)) λ later.
+          plan_after _ _ _ _
+            (then_same _ _ later.decode (then_same _ _ (before.encode nans) (values source)))
+            λ _. plan_if _ _ _ (by_lanes _ _ _ no_lanes)
+  plans (Mir.masked_load mask pointer fallback) = gathers false mask pointer fallback
+  plans (VectorOp.gather mask pointer fallback) = gathers true mask pointer fallback
+  plans (Mir.masked_store mask pointer source) = scatters false mask pointer source
+  plans (Mir.scatter mask pointer source) = scatters true mask pointer source
+  plans (Mir.sha256_rounds state sums) =
+      plan_after _ _ _ _ (words 8 state)
+        λ _. plan_after _ _ _ _ (words 4 sums) λ _. by_lanes _ _ _ no_lanes
+  plans (Mir.sha256_schedule source) =
+      plan_after _ _ _ _ (words 16 source) λ _. by_lanes _ _ _ no_lanes

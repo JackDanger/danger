@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is kept of a function's listing stands for a function that does the same.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.specializer_passes.specs.Compacts use Compacts, is_kept, rank, select
+from Rattle.specializer_passes.specs.Lemmas.Selecting use
+    by_cases, length-select, origin, rank-origin, rank_grows, rank_mono, selected
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Scopes use outermost
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Setup use
+    Sweep, at_new, counts_parameters, is_inside, is_named, is_tracked, kept, moving, name,
+    names_variable, new, number, of_variable, same_parameters, used_is_kept
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.State use InStep
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Steps use as_based, lands_nowhere
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Swept use
+    Ends, OldAt, Swept, append-skip, both_go_on, both_head, both_return, old_exits, old_falls
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Whole use swept_body
+from Rattle.specializer_rules.specs.Lemmas.Control use by_weakening
+from Rattle.specializer_rules.specs.Lemmas.Functions use body_replaces
+from Rattle.specializer_rules.specs.Lemmas.Offering use still_a_version
+from Rattle.specializer_rules.specs.Lemmas.Skipping use sees_known
+from RattleDenotation.Context use Context, has_type, have_types, type_layout
+from RattleDenotation.Denotation use Flow, returning
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use Function, Local, Ty, local_types, skip
+from RattleLanguage.Value use Value, to_values
+from RattleLists.Tests use all-append
+from RattleMirOptimizer.Copying use Starts
+from RattleMirOptimizer.Proofs.Hiding.Confined use KnowsLocals
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Known, KnowsValue, KnowsValues, Secrets, no_secrets
+from RattleMirOptimizer.Sleeping use body_keeps_to, sleeps_apart
+from RattleSpecializer.Code use Instruction, Listing, Op, Reading, Store, blank
+from RattleSpecializer.Leaves use parts
+from RattleSpecializer.Meaning use
+    Frame, HasType, IsListingOf, Ready, Rewrites, Spells, Written, at, ends, frame_of, variable
+from native.Bool use ltb
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-append,
+    get_or-append_right, get_or-drop, get_or-eq_default, length, length-append, length-drop,
+    length-map
+from std.Bool use Bool, false, false≢true, true, true≢false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} (test : A → Bool) where
+  all_at : (list : List A) (other : A) (index : ℕ)
+      → all test list ≡ true
+      → test other ≡ true
+      → test (get_or list index other) ≡ true
+  all_at [] _ _ _ p = p
+  all_at (_ ∷ _) _ zero all_do _ = grind_qf only all_do
+  all_at (_ ∷ rest) other (suc index) all_do p = all_at rest other index (grind_qf only all_do) p
+
+  all_drop : (count : ℕ) (list : List A) → all test list ≡ true → all test (drop count list) ≡ true
+  all_drop zero _ p = p
+  all_drop (suc _) [] p = p
+  all_drop (suc count) (_ ∷ rest) p = all_drop count rest (grind_qf only p)
+
+  all_made : (make : ℕ → A) (list : List ℕ)
+      → ((it : ℕ) → test (make it) ≡ true)
+      → all test (map make list) ≡ true
+  all_made _ [] _ = refl
+  all_made make (first ∷ rest) each = grind_qf only (each first, all_made make rest each)
+
+pub as_many : (context : Context) (values : List Value) (types : List Ty)
+    → have_types context values types ≡ true
+    → length values ≡ length types
+as_many _ [] [] _ = refl
+as_many context (_ ∷ values) (_ ∷ types) p = ap suc (as_many context values types (grind_qf only p))
+as_many _ _ _ never = absurd (false≢true never)
+
+pub argument_is_known : (known : Known) (values : List Value)
+    → KnowsValues known (to_values values)
+    → KnowsLocals known (get_elem? values)
+argument_is_known _ [] _ _ value never = absurd (none-ne-some value never)
+argument_is_known known (first ∷ _) h zero value p =
+    subst (KnowsValue known) (some-injective first value p) h.0
+argument_is_known known (_ ∷ rest) h (suc x) value p = argument_is_known known rest h.1 x value p
+
+abbrev returned : Flow → Option Value
+returned (returning value) = some value
+returned _ = none
+
+mod _ (store : Store) (reading : Reading) (old : Written) (rows : Listing) (lists : List ℕ)
+    (after : Written) (source : Program) (f : Function) (it : Compacts store old lists after)
+    (given : IsListingOf store reading old source.declarations f) where
+  abbrev frame : Frame
+  frame = frame_of store reading old source.declarations f given.terms
+
+  abbrev named : Local → Bool
+  named = is_named frame it.plan
+
+  abbrev type_at : Local → Ty
+  type_at x = get_or (local_types f) x f.result
+
+  abbrev kept_types : List Ty
+  kept_types = map type_at (select named (length (local_types f)))
+
+  abbrev variables : List Ty
+  variables = drop old.parameter_count kept_types
+
+  same_types : (x : Local) (ty : Ty)
+      → named x ≡ true
+      → get_elem? (local_types f) x ≡ some ty
+      → get_elem? (f.parameters ++ variables) (rank named x) ≡ some ty
+  same_types x ty is found =
+      let count = length (local_types f) in
+      let inside = index_in_bounds (local_types f) x ty found in
+      let own : type_at x ≡ ty =
+        some-injective _ ty (sym (get_elem?-eq-get_or (local_types f) f.result inside) ∙ found) in
+      let first = counts_parameters frame it.plan.is_read (is_kept store old.listing it.plan) in
+      let whole_size = length-append f.parameters variables in
+      let size = given.has_parameters in
+      by_cases (ltb x old.parameter_count)
+        (λ p.
+          let early : x < length f.parameters = grind_qf only (p, given.has_parameters) in
+          ap (get_elem? (f.parameters ++ variables)) (first x (grind_qf only p))
+          ∙ get_elem?-eq-get_or (f.parameters ++ variables) f.result (omega (early, whole_size))
+          ∙ ap some (
+              get_or-append f.parameters variables f.result x early
+              ∙ sym (get_or-append f.parameters f.variables f.result x early)
+              ∙ own))
+        λ p.
+          let late : old.parameter_count ≤ rank named x =
+            omega (rank_mono named x old.parameter_count (grind_qf only p),
+              first old.parameter_count omega) in
+          let within : rank named x < length kept_types =
+            omega (length-map (select named count) type_at, length-select named count,
+              rank_grows named x count is inside) in
+          let back : old.parameter_count + (rank named x - length f.parameters) ≡ rank named x =
+            omega (late, size) in
+          get_elem?-eq-get_or (f.parameters ++ variables) f.result
+            (omega (within, late, whole_size, size, length-drop old.parameter_count kept_types))
+          ∙ ap some (
+              get_or-append_right f.parameters variables f.result _ (omega (late, size))
+              ∙ get_or-drop old.parameter_count kept_types _ f.result
+              ∙ ap (λ n. get_or kept_types n f.result) back
+              ∙ selected named type_at f.result count x is inside
+              ∙ own)
+
+  abbrev s : Sweep
+  s = record {
+    old = frame;
+    plan = it.plan;
+    rows = rows;
+    lists = lists;
+    types = f.parameters ++ variables;
+    checked = it.each;
+    liveness = it.liveness;
+    parameters = it.parameters;
+    more_lists = it.more_lists;
+    same_types = same_types;
+  }
+
+  abbrev arguments : Ready
+  arguments value = ltb value old.parameter_count
+
+  whole : Swept s [] arguments old.parameter_count (length old.listing) f.body λ _. false
+  whole = swept_body s given.parts.3 outermost (lands_nowhere s [] _ _ it.ends_nowhere)
+
+  abbrev g : Function
+  g = record f { variables = variables; body = whole.body }
+
+  starts : Starts source.declarations g [] given.terms
+  starts =
+      let is_laid = λ (ty : Ty). is_some (type_layout frame.context ty) in
+      let was = given.starts.has_layouts in
+      let each : (x : Local) → is_laid (type_at x) ≡ true =
+        λ x. all_at is_laid (local_types f) f.result x (grind_qf only was) (grind_qf only was) in
+      let rest =
+        all_drop is_laid old.parameter_count kept_types
+          (all_made is_laid type_at (select named (length (local_types f))) each) in
+      record {
+        has_terms = given.starts.has_terms;
+        has_layouts = grind_qf only (was, rest, all-append is_laid f.parameters f.variables,
+            all-append is_laid f.parameters variables);
+      }
+
+  parameter_again : (index : ℕ)
+      → index < old.parameter_count
+      → ((at (new s) index).folds ≡ false)
+        × HasType (new s) index (at (new s) index).ty
+        × ((at (new s) index).op ≡ Op.parameter)
+  parameter_again index inside =
+      let (plain, (ty, found, typed), is) = given.parts.0 index inside in
+      let stays = used_is_kept s index (it.parameters index inside) in
+      let same = same_parameters s index (omega inside) in
+      let there : at (new s) index ≡ moving s (at frame index) =
+        ap (at (new s)) (sym same) ∙ at_new s index stays (is_inside s index is refl) in
+      let p : ltb index old.parameter_count ≡ true = grind_qf only inside in
+      let first = counts_parameters frame it.plan.is_read (kept s) index (omega inside) in
+      rw there (plain,
+        (ty, ap (get_elem? s.types) (sym first) ∙ same_types index ty (rw p) found, typed), is)
+
+  abbrev kept_variables : List ℕ
+  kept_variables =
+      map (λ n. get_or old.variables n 0) (select it.plan.is_read (length old.variables))
+
+  as_long : length kept_variables ≡ rank it.plan.is_read (length old.variables)
+  as_long =
+      length-map (select it.plan.is_read (length old.variables)) _
+      ∙ length-select it.plan.is_read (length old.variables)
+
+  variable_again : (index term : ℕ)
+      → get_elem? kept_variables index ≡ some term
+      → HasType (new s) (variable (new s) index) term
+  variable_again index term found =
+      let count = length old.variables in
+      let inside = index_in_bounds kept_variables index term found in
+      let was = origin it.plan.is_read count index in
+      let (is_read, within, back) =
+        rank-origin it.plan.is_read count index (omega (inside, as_long)) in
+      let same : get_or old.variables was 0 ≡ term =
+        sym (selected it.plan.is_read (λ n. get_or old.variables n 0) 0 count was is_read within)
+        ∙ ap (λ n. get_or kept_variables n 0) back
+        ∙ some-injective _ term (sym (get_elem?-eq-get_or kept_variables 0 inside) ∙ found) in
+      let (ty, has, typed) =
+        given.parts.1 was term (get_elem?-eq-get_or old.variables 0 within ∙ ap some same) in
+      (ty,
+        ap (get_elem? s.types)
+            (ap (variable (new s)) (sym back) ∙ sym (names_variable s was within))
+          ∙ same_types _ ty (of_variable frame it.plan.is_read (kept s) was within ∙ is_read) has,
+        typed)
+
+  spelled :
+      Spells (new s) [] arguments old.parameter_count (length (new s).listing) g.body λ _. false
+  spelled =
+      let count = length old.listing in
+      let past = get_or-eq_default old.listing blank {n = count} omega in
+      let size : number s count ≡ length (new s).listing =
+        sym (length-map (select (kept s) count) _ ∙ length-select (kept s) count) in
+      let begun =
+        whole.spells (λ never. cc only (never.0, ap (λ (i : Instruction). i.op) past)) arguments
+          (λ _. false) (number s count) skip
+          (as_based s arguments whole.lands
+            λ value _ _ p. ap arguments (same_parameters s value (grind_qf only p)) ∙ p)
+          λ _ _. ends λ _ never. absurd (false≢true never) in
+      subst₂ (λ from to. Spells (new s) [] arguments from to g.body λ _. false)
+        (same_parameters s old.parameter_count omega) size
+        (subst
+          (λ body.
+            Spells (new s) [] arguments (number s old.parameter_count) (number s count) body
+              λ _. false)
+          (append-skip whole.body) begun)
+
+  abbrev written : Written
+  written = record old { listing = (new s).listing; variables = kept_variables }
+
+  abbrev later : Store
+  later = record store { instructions = rows; lists = lists }
+
+  is_listing : IsListingOf later reading written source.declarations g
+  is_listing =
+      let Counted = λ (count : ℕ).
+        let now : Frame = record (new s) { variable_count = count } in
+        Spells now [] arguments old.parameter_count (length written.listing) g.body λ _. false in
+      record {
+        terms = given.terms;
+        starts = starts;
+        has_parameters = given.has_parameters;
+        parts =
+            (parameter_again, variable_again, given.parts.2, subst Counted (sym as_long) spelled);
+      }
+
+  at_first : (values : List Value) (known : Known)
+      → have_types frame.context values f.parameters ≡ true
+      → KnowsValues known (to_values values)
+      → InStep s old.parameter_count (no_secrets known) (get_elem? values) (get_elem? values)
+  at_first values known typed knows =
+      let count : length values ≡ old.parameter_count =
+        as_many frame.context values f.parameters typed ∙ given.has_parameters in
+      let first = counts_parameters frame it.plan.is_read (kept s) in
+      let each = argument_is_known known values knows in
+      let same : (x : Local) → get_elem? values x ≡ get_elem? values (name s x) = λ x.
+        by_cases (ltb x old.parameter_count)
+          (λ p. ap (get_elem? values) (sym (first x (grind_qf only p))))
+          λ p.
+            let past : old.parameter_count ≤ x = grind_qf only p in
+            get_elem?-eq-none values (omega (count, past))
+            ∙ sym (
+                get_elem?-eq-none values (
+                  omega (count, rank_mono named x old.parameter_count past,
+                    first old.parameter_count omega))) in
+      (known,
+        record {
+          agree = λ x y found.
+              by_cases (is_tracked s old.parameter_count x)
+                (λ p. (same x ∙ ap (get_elem? values) (some-injective _ y (rw p at found)), each x))
+                λ p. absurd (none-ne-some y (rw p at found));
+          sees = sees_known (no_secrets known);
+          knows = each;
+          hidden = λ position value hides found.
+              let inside = index_in_bounds values _ value found in
+              let early : position < old.parameter_count = grind_qf only (inside, count) in
+              absurd (true≢false (sym (it.parameters position early) ∙ hides.1));
+        })
+
+  never_returns : {target : ℕ} {m : Locals} {y : Flow}
+      → OldAt s [] (length old.listing) target m y
+      → returned y ≡ none
+  never_returns (old_exits _ _ _ _ _) = refl
+  never_returns (old_falls _) = refl
+
+  at_last : (now : Secrets) (x y : Flow)
+      → Ends s [] (length old.listing) now x y
+      → (value : Value) → y ≡ returning value
+      → has_type frame.context value f.result ≡ true
+      → (x ≡ returning value) × KnowsValue now.known value
+  at_last _ _ _ (both_go_on _) value never _ = absurd (none-ne-some value (ap returned never))
+  at_last now _ _ (both_return own known) value same _ =
+      (same, subst (KnowsValue now.known) (some-injective own value (ap returned same)) known)
+  at_last _ _ _ (both_head _ _ heads _) value never _ =
+      absurd (none-ne-some value (sym (never_returns heads) ∙ ap returned never))
+
+  rewrites : Rewrites source f g
+  rewrites = record {
+    is_version = λ instances _ are_instances version.
+        still_a_version source instances (λ _ _. ⊥) are_instances (λ _ _ never. absurd never) g
+          given.terms version starts
+          λ values result.
+            body_replaces _ source.declarations g f [] given.terms given.terms starts given.starts
+              refl refl values result
+              λ typed.
+                by_weakening _ _ _ _ _
+                  (λ now _ _ (fresh, knows, p, q).
+                    rw (p, q)
+                      (subst
+                        (λ w. InStep s old.parameter_count w (get_elem? values) (get_elem? values))
+                        (sym fresh) (at_first values now.known typed knows)))
+                  at_last (whole.follows _);
+    sleeps_apart = λ p.
+        by_cases (body_keeps_to false f.body) (λ q. grind_qf only (whole.keeps_to false q))
+          λ q. grind_qf only (whole.keeps_to true (grind_qf only (p, q)));
+    same_header = λ terms begins.
+        let same : terms ≡ given.terms =
+          some-injective _ _ (sym begins.has_terms ∙ given.starts.has_terms) in
+        (given.terms, starts, rw same);
+  }
+
+  pub compacting_rewrites :
+      (new_function : Function) × IsListingOf
+        (record store { instructions = rows; lists = lists })
+        reading after source.declarations new_function
+      × Rewrites source f new_function
+      × (new_function.generics ≡ f.generics)
+  compacting_rewrites =
+      let same : written ≡ after = λ i. record {
+        listing = sym it.listing i;
+        variables = sym it.variables i;
+        parameter_count = sym it.same_header.0 i;
+        result = sym it.same_header.1 i;
+      } in
+      (g, subst (λ w. IsListingOf later reading w source.declarations g) same is_listing, rewrites,
+        refl)

@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One instruction at a time.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Follows use Allows
+from Rattle.assembler.specs.Instructions use
+    Alu, Bits64, Bits8, Call, CallIndirect, Condition, EqualWide, Imul, Instruction, Load, LoadWide,
+    Locked, Mem, Mov, Relative, Ret, Source, Store, StoreWide, Width
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, assume_valid, forget_instruction, may_read, rights_of, run_any,
+    run_branch, run_jump, same_address
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, MayGive, access_of, byte_count, destination, execute, is_known, source_access,
+    test
+from RattleFunction.Agreement use IsWellFormed, has_byte
+from RattleFunction.Operations use is_writable
+from RattleFunction.Processor use Access, reads, updates, writes
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+use RattleMachine.History
+from RattleMemory.Memory use Block
+from RattleMini.Code use emit, jump, jump_back, jump_if, jump_if_size, jump_size, size_of
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Machine.Placed use
+    At, emitted, ends_low, jumps, jumps_back, jumps_if, past, unlabeled
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use subst⁻¹, ◌≡◌
+
+pub has_some_bytes : (w : Width) → 0 < byte_count w
+has_some_bytes Bits8 = omega
+has_some_bytes _ = omega
+
+abbrev HasBytes : Option Access → Type 0
+HasBytes (some (reads part)) = 0 < part.size
+HasBytes (some (writes part)) = 0 < part.size
+HasBytes _ = Unit
+
+source_has_bytes : (source : Source) (s : Core) → HasBytes (source_access source s)
+source_has_bytes (Mem _) _ = omega
+source_has_bytes _ _ = tt
+
+access_has_bytes : (i : Instruction) (s : Core) → HasBytes (access_of i s)
+access_has_bytes (Mov _ source) s = source_has_bytes source s
+access_has_bytes (Alu _ _ source) s = source_has_bytes source s
+access_has_bytes (Imul _ source) s = source_has_bytes source s
+access_has_bytes (Load _ w _) _ = has_some_bytes w
+access_has_bytes (Store w _ _) _ = has_some_bytes w
+access_has_bytes (LoadWide _) _ = omega
+access_has_bytes (StoreWide _) _ = omega
+access_has_bytes (EqualWide _) _ = omega
+access_has_bytes (Locked _ _ _ _) _ = tt
+access_has_bytes (Relative Call _) _ = has_some_bytes Bits64
+access_has_bytes (CallIndirect _) _ = has_some_bytes Bits64
+access_has_bytes Ret _ = has_some_bytes Bits64
+access_has_bytes _ _ = tt
+
+mod _ {linked : Linked} {runner : Runner linked} (w : World runner) where
+  abbrev pub may_write : (address : ℕ) → Bool
+  may_write = is_writable runner.setting w.memory w.touched
+
+  pub writable_is_readable : (address : ℕ) → may_write address ≡ true → may_read w address ≡ true
+  writable_is_readable a can_write =
+      by_test
+        (any (λ (it : History.Access). it.writes && in_range it.location.addresses a) w.touched)
+        (λ is_written.
+          let (index, it, is_at, has_it) =
+            any_found (λ (it : History.Access). it.writes && in_range it.location.addresses a)
+              w.touched is_written in
+          grind_qf only (can_write,
+            any_at (λ (other : History.Access). in_range other.location.addresses a) w.touched index
+              it is_at (grind_qf only has_it)))
+        λ is_not. grind_qf only (is_not, can_write)
+
+  abbrev pub MayAccess : Option Access → Type 0
+  MayAccess none = Unit
+  MayAccess (some (reads part)) = AllIn (may_read w) part.start part.size
+  MayAccess (some (writes part)) = AllIn may_write part.start part.size
+  MayAccess (some (updates _)) = ⊥
+
+  mod _ {bytes : ℕ → ℕ} (well_formed : IsWellFormed runner.setting w.memory bytes) where
+    pub readable_is_low : (address : ℕ) → may_read w address ≡ true → address + 4096 < 2 ^ 47
+    readable_is_low address can_read =
+        (well_formed.is_mapped address (
+          by_test (any (λ (it : Block). has_byte address it && not it.writable) w.memory)
+            (λ is_constant.
+              let (id, it, is_at, has_it) = any_found _ w.memory is_constant in
+              grind_qf only (any_at (has_byte address) w.memory id it is_at (grind_qf only has_it)))
+            λ is_not. grind_qf only (is_not, can_read))).1
+
+    pub writable_is_low : (address : ℕ) → may_write address ≡ true → address + 4096 < 2 ^ 47
+    writable_is_low address can_write = (well_formed.is_mapped address (grind_qf only can_write)).1
+
+    allows :
+        (access : Option Access) → HasBytes access → MayAccess access → Allows (rights_of w) access
+    allows none _ _ = tt
+    allows (some (reads part)) has_bytes can = record {
+      each = can;
+      is_low =
+          let last = part.start + part.size - 1 in
+          omega only (has_bytes,
+            readable_is_low last (can last (omega only has_bytes) (omega only has_bytes)));
+    }
+    allows (some (writes part)) has_bytes can = record {
+      each = can;
+      is_low =
+          let last = part.start + part.size - 1 in
+          omega only (has_bytes,
+            writable_is_low last (can last (omega only has_bytes) (omega only has_bytes)));
+    }
+    allows (some (updates _)) _ never = absurd never
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} {from : ℕ}
+    {s : Core} where
+  pub step_any : (i : Instruction)
+      → At linked.text (emit i) from
+      → CanExecute i (past (emit i) from) s
+      → MayAccess w (access_of i s)
+      → ((result : ℕ)
+          → MayGive i s result
+          → From goal w
+              (destination i (past (emit i) from) s)
+              (execute i (past (emit i) from) result s))
+      → From goal w from s
+  step_any i code can_execute may_access rest = assume_valid λ valid.
+      run_any {at = unlabeled linked} (emitted i code) can_execute
+        (allows w valid.well_formed _ (access_has_bytes i s) may_access) rest
+
+  -- For an instruction that has only one result. The equation holds by `refl`.
+  pub step : (i : Instruction)
+      → At linked.text (emit i) from
+      → CanExecute i (past (emit i) from) s
+      → MayAccess w (access_of i s)
+      → ◌≡◌ {A = ℕ → Core}
+          (λ result. execute i (past (emit i) from) result s)
+          (λ _. execute i (past (emit i) from) 0 s)
+      → From goal w (destination i (past (emit i) from) s) (execute i (past (emit i) from) 0 s)
+      → From goal w from s
+  step i code can_execute may_access is_fixed rest =
+      step_any i code can_execute may_access λ result _.
+        subst⁻¹ (λ (f : ℕ → Core). From goal w (destination i (past (emit i) from) s) (f result))
+          is_fixed rest
+
+  pub step_jump : (distance to : ℕ)
+      → At linked.text (jump distance) from
+      → (size_of (jump distance) ≡ jump_size → to ≡ from + jump_size + distance)
+      → IsUserAddress to
+      → From goal w to s
+      → From goal w from s
+  step_jump distance to code lands is_low rest =
+      let (sized, refers) = jumps {at = unlabeled linked} distance code in
+      run_jump refers (omega only (lands sized, is_low))
+        (forget_instruction (same_address (lands sized) rest))
+
+  pub step_back : (distance to : ℕ)
+      → At linked.text (jump_back distance) from
+      → to + distance ≡ from + jump_size
+      → From goal w to s
+      → From goal w from s
+  step_back distance to code lands rest =
+      let (sized, refers) = jumps_back {at = unlabeled linked} distance code (omega only lands) in
+      run_jump refers (omega only (lands, sized, ends_low code))
+        (forget_instruction (same_address (omega only lands) rest))
+
+  pub step_branch : (c : Condition) (distance to : ℕ)
+      → At linked.text (jump_if c distance) from
+      → (size_of (jump_if c distance) ≡ jump_if_size → to ≡ from + jump_if_size + distance)
+      → IsUserAddress to
+      → is_known c s.flags ≡ true
+      → (test c s.flags ≡ true → From goal w to s)
+      → (test c s.flags ≡ false → From goal w (past (jump_if c distance) from) s)
+      → From goal w from s
+  step_branch c distance to code lands is_low known taken not_taken =
+      let (sized, refers) = jumps_if {at = unlabeled linked} c distance code in
+      run_branch refers (omega only (lands sized, is_low)) known
+        (λ holds. same_address (lands sized) (taken holds))
+        λ fails. same_address (omega only sized) (not_taken fails)

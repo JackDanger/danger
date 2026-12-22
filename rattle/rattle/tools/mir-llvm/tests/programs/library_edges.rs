@@ -1,0 +1,37 @@
+use std::hint::black_box as bb;
+use std::time::Duration;
+fn main() {
+    let m = bb(usize::MAX);
+    println!("a {:?}", (0..m).step_by(m / 2 + 1).count());
+    println!("b {:?}", (bb(0u8)..200).step_by(100).collect::<Vec<u8>>());
+    println!("c {:?}", (bb(250u8)..=255).step_by(3).collect::<Vec<u8>>());
+    println!("d {:?}", (bb(0u8)..=255).rev().step_by(100).collect::<Vec<u8>>());
+    println!("e {:?} {:?}", (bb(i32::MIN)..i32::MAX).len(), (bb(-128i8)..127).len());
+    println!("f {:?}", (0..m).chain(0..m).size_hint());
+    println!("g {:?}", std::iter::repeat(1u8).take(m).skip(m - 1).size_hint());
+    println!("h {:?}", (bb(u64::MAX - 2)..=u64::MAX).collect::<Vec<u64>>());
+    println!("i {:?}", (bb(u64::MAX - 2)..=u64::MAX).rev().last());
+    println!("j {:?} {:?}", (0..m).nth(m - 1), (bb(0u8)..255).nth(254));
+    println!("k {:?}", [1u8, 2, 3].chunks(m).map(|c| c.len()).collect::<Vec<_>>());
+    println!("l {:?}", [1u8, 2, 3].windows(m).count());
+    println!("m {:?}", [1u8, 2, 3].iter().skip(m).count());
+    println!("n {:?}", [1u8, 2, 3].iter().enumerate().skip(1).step_by(m).collect::<Vec<_>>());
+    println!("o {:?} {:?}", Duration::from_secs(bb(u64::MAX)).checked_add(Duration::from_secs(1)), Duration::from_millis(bb(u64::MAX)).as_nanos());
+    println!("p {:?}", Duration::from_secs(1).saturating_sub(Duration::from_secs(bb(2))));
+    println!("q {:?} {:?}", bb(10u64).checked_pow(20), bb(u32::MAX).div_ceil(bb(1)));
+    println!("r {:?} {:?} {:?}", "1e400".parse::<f64>(), "-0".parse::<f64>(), "4294967296".parse::<u32>().is_err());
+    println!("s {:05} {:#x} {:e}", bb(-1i32), bb(i64::MIN), bb(1234.5f64));
+    println!("t {:?}", "héllo wörld".char_indices().rev().map(|(i, _)| i).collect::<Vec<_>>());
+    println!("u {:?}", "a,b,,c".rsplitn(m, ',').collect::<Vec<_>>());
+    println!("v {:?}", "ab".repeat(bb(0)).len());
+    let mut v = vec![3u32, 1, 2];
+    v.rotate_left(bb(3)); v.truncate(m); v.dedup();
+    println!("w {:?} {:?}", v, v.binary_search(&9));
+    println!("x {:?}", v.iter().rev().skip(m).next());
+    println!("y {:?}", v.get(m..).is_none());
+    println!("z {:?} {:?}", v.get(1..m).is_none(), v.get(2..=m).is_none());
+    println!("A {:?}", v.iter().zip(0..).map(|(a, b): (&u32, u8)| *a + b as u32).collect::<Vec<_>>());
+    println!("B {:?} {:?}", v.first().map(|x| x.pow(0)), v.split_at_checked(m));
+    println!("C {:?}", v.chunks_exact(2).remainder());
+    println!("D {:?}", v.iter().copied().cycle().take(7).collect::<Vec<_>>());
+}

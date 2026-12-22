@@ -1,0 +1,121 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What holds of the VMX of a real processor. SDM 3C 26.8, 27.2 and 27.4.1, 3D Appendices A
+-- and B.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature.{Feature, apx, cetIbt, cetSs, fred, hypervisor, pks, uintr}
+use X86.Config.Vmx.{Vmcs, VmcsImage, VmxSupport}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqBits, eqNat, false, id, mulNat, subNat, true, !◌, if◌then◌else◌,
+  ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌|||◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌,
+}
+use X86.Insn.System.ControlReg.{Cr4-implemented}
+use X86.Machine.Walk.{writeBackType}
+use X86.Msr.Masks.{bitsBelow, high32}
+use X86.Msr.VmxSupport
+use X86.Msr.VmxSupport.{Default1Field-all, VmxMsr-secondary}
+use X86.State.Control.{Cr0-ofBits, Cr4-ofBits}
+use X86.State.Vmcs
+use X86.State.Vmcs.{
+  cr3Targets, definedRights, executiveVmcs, extendedInfo, guestRights, guestSmbase, injectedData,
+  ioRcx, ioRdi, ioRip, ioRsi, originalData, width,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-Run, Vmcs-Run-fields, Vmcs-basicRuns, Vmcs-optionalRuns, VmxControl}
+use X86.Std.List
+
+-- The fields that the manual lists, and whether the processor has them.
+unfoldable pub CpuModel-listedFields : (c : CpuModel) → List (Nat × Bool)
+CpuModel-listedFields c =
+    let moreTargets : Vmcs-Run = record {
+      first = cr3Targets + 8;
+      count = VmxSupport.cr3TargetLimit c.vmx - 4;
+      needs = [];
+    } in
+    List.map (λ x. (x, true)) (List.flatMap Vmcs-Run-fields (moreTargets ∷ Vmcs-basicRuns))
+    ++ List.flatMap
+        (λ x. List.map (λ y. (y, List.any x.needs (VmxSupport.allows c.vmx))) (Vmcs-Run-fields x))
+        Vmcs-optionalRuns
+    ++ [
+      (injectedData, CpuModel-has c fred),
+      (originalData, CpuModel-has c fred),
+      (extendedInfo, CpuModel-has c apx),
+    ]
+
+-- Fields for system management mode and unused CR3 targets, which a hypervisor may omit.
+unfoldable pub CpuModel-mayOmit : (c : CpuModel) (field : Nat) → Bool
+CpuModel-mayOmit c field =
+    let targets =
+      List.map (λ x. cr3Targets + 2 * x)
+        (List.drop (VmxSupport.cr3TargetLimit c.vmx) (List.range 4)) in
+    CpuModel-has c hypervisor
+    && List.contains ([ executiveVmcs, guestSmbase, ioRcx, ioRsi, ioRdi, ioRip ] ++ targets) field
+
+-- A field keeps all its bits if the processor has it, and none if not. Some processors drop the
+-- reserved bits of segment rights.
+unfoldable pub CpuModel-keepsListedFields : (c : CpuModel) → Bool
+CpuModel-keepsListedFields c = List.all (CpuModel-listedFields c) λ x.
+    c.vmx.kept x.0 == (if x.1 then bitsBelow (width x.0) else 0 # 64)
+    || (List.any Vmcs.Slot-all (λ y. guestRights y == x.0) && c.vmx.kept x.0 == definedRights)
+    || (CpuModel-mayOmit c x.0 && c.vmx.kept x.0 == 0 # 64)
+
+-- Controls that load registers of a feature.
+unfoldable pub swappedFeatures : List (List VmxControl × List Feature)
+swappedFeatures = [
+  ([ VmxControl.loadGuestCet, VmxControl.loadHostCet ], [ cetSs, cetIbt ]),
+  ([ VmxControl.loadGuestPkrs, VmxControl.loadHostPkrs ], [ pks ]),
+  ([ VmxControl.loadUinv, VmxControl.clearUinv ], [ uintr ]),
+  ([ VmxControl.loadGuestFred, VmxControl.loadHostFred, VmxControl.saveFred ], [ fred ]),
+]
+
+-- The MSRs agree with each other, with the features and with the fields.
+unfoldable pub CpuModel-vmxCoherent : (c : CpuModel) → Bool
+CpuModel-vmxCoherent c =
+    let x = c.vmx in
+    let cr0 = Cr0-ofBits (VmxSupport.cr0 x).required in
+    List.all [ Bits.slice (VmxSupport.basic x) 0 32 == Bits.zext 32 (VmxSupport.revision x),
+        8 <ᵇ VmxSupport.regionBytes x, VmxSupport.regionBytes x ≤ᵇ pageBytes,
+        ! VmxSupport.narrowAddresses x, VmxSupport.memoryType x == Bits.toNat writeBackType,
+        VmxSupport.cr3TargetLimit x ≤ᵇ 256,
+        List.all (VmxSupport.cr0 x ∷ VmxSupport.cr4 x ∷ List.map (λ y. y.1) (VmxSupport.controls x))
+          λ s. Bits.subsetOf s.required s.allowed,
+        List.all Default1Field-all λ f.
+          x.capability f.msr
+          == x.capability (if VmxSupport.hasTrueMsrs x then f.trueMsr else f.msr) ||| f.default1,
+        List.all Default1Field-all λ f. Bits.subsetOf (x.capability f.msr) (f.default1 ||| high32),
+        Bits.subsetOf (x.capability VmxMsr-secondary) high32, VmxSupport.allows x VmxControl.host64,
+        VmxSupport.allows x VmxControl.guest64,
+        List.all swappedFeatures
+          λ y. ! List.any y.0 (VmxSupport.allows x) || List.any y.1 (CpuModel-has c),
+        cr0.pe, cr0.pg, Bits.subsetOf (VmxSupport.cr0 x).allowed (bitsBelow 32),
+        (Cr4-ofBits (VmxSupport.cr4 x).required).vmxe,
+        Bits.subsetOf (VmxSupport.cr4 x).allowed (Cr4-implemented c),
+        ! VmxSupport.allows x VmxControl.unrestricted || VmxSupport.savesLongMode x,
+        ! CpuModel-has c fred || (VmxSupport.freeErrorCodes x && VmxSupport.nestedExceptions x),
+        CpuModel-keepsListedFields c ]
+      id
+
+-- What `writer` leaves at VMCLEAR reads back.
+pub record VmxSupport-Reads (reader writer : VmxSupport) : Type 0 where
+  pub size : VmxSupport.regionBytes reader ≡ VmxSupport.regionBytes writer
+  pub clear : (v : Vmcs) (old : VmcsImage)
+      → (reader.read (VmxSupport.inRegion writer (writer.write v old))).launched ≡ false
+  pub fields : (v : Vmcs) (old : VmcsImage) (field : Nat)
+      → Vmcs.get (reader.read (VmxSupport.inRegion writer (writer.write v old))) field
+        ≡ Vmcs.get v field &&& writer.kept field &&& reader.kept field
+
+pub record CpuModel-ValidVmx (c : CpuModel) : Type 0 where
+  pub coherent : CpuModel-vmxCoherent c ≡ true
+  pub listed : (field : Nat)
+      → VmxSupport.hasField c.vmx field ≡ true
+      → (field, true) ∈ CpuModel-listedFields c
+  pub onlyCleared : (image : VmcsImage)
+      → (c.vmx.read image).launched ≡ false
+      → (v : Vmcs) × (old : VmcsImage) × (VmxSupport.inRegion c.vmx image
+          ≡ VmxSupport.inRegion c.vmx (c.vmx.write v old))
+  pub onlyKept : (image : VmcsImage) (field : Nat)
+      → Bits.subsetOf (Vmcs.get (c.vmx.read image) field) (c.vmx.kept field) ≡ true

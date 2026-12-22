@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model's decoder reads back an address whose offset has no byte or four.
+--
+-- This is adapted from `ModRm.antt` in the optimizing backend's encoder.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembly_theory.specs.Lemmas.Encodes use four_bytes
+from Rattle.assembly_theory.specs.Lemmas.Numbers use by_sign, number-lt
+from Rattle.assembly_theory.specs.Translation use to_mem, to_reg, to_scale, with_index
+from Rattle.parts.specs.Lemmas.Constants use disp0, disp32
+from Rattle.parts.specs.Lemmas.ModRm use low_field, middle_field, top_field
+from Rattle.x64.specs.Operand use addr, byte, scale, segment, word
+from RattleAssembly.Bytes use
+    address_bytes, far_operand_bytes, index_number, indirect, low_bytes, mode, scale_code,
+    three_fields
+from RattleAssembly.Forms use is_address, is_index
+from RattleAssembly.Operands use Address
+from RattleAssembly.State use Register, Size, number, size8
+from RattleLemmas.Widths use FitsSigned, of_ℤ, to_ℤ, w32, w64
+from RattleX86Decoding.Addresses use
+    ReadsAddress, address_of, address_parts, decoder_state, displacement_parser, scale_of
+from RattleX86Decoding.Heads use IsPlain
+from RattleX86Decoding.Proofs.Addresses use finds_with_sib, finds_without_sib
+from RattleX86Decoding.Proofs.Decoding use byte_fields
+from RattleX86Instructions.Proofs.Registers use Gpr-ofNumber_injective
+from X86.Base.Bits use Byte, field
+from X86.Config.Config use CpuModel
+from X86.Decode.DecodeM use DecodeState, ModrmAddress, PrefixField, TupleType, TupleType-unscaled
+from X86.Decode.Head use Head
+from X86.Init use eqOption, ◌==◌
+from X86.Proofs.Basics use beq_false_of_ne
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.State.Regs use Gpr, Gpr-ofBits, Gpr-ofNumber, eqGpr
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev Index : Type 0
+Index = Option (Register × Size)
+
+far_mode : Address → ℕ
+far_mode a = cond (eqb (mode a) 0) 0 2
+
+abbrev far_offset : Address → List ℕ
+far_offset a = low_bytes (far_mode a * far_mode a) a.offset
+
+is_far_mode : (a : Address)
+    → far_mode a < 3
+      × (eqb (far_mode a) 1 ≡ false)
+      × (eqb (far_mode a) 0 && eqb (number a.base % 8) 5 ≡ false)
+unfolding far_mode
+is_far_mode a = grind_qf
+
+reads_offset : (a : Address) (rest : List ℕ)
+    → is_address a ≡ true
+    → Parser-feed (displacement_parser (far_mode a) false) (map byte (far_offset a ++ rest))
+      ≡ some (word (to_ℤ w64 a.offset), map byte rest)
+unfolding far_mode
+reads_offset a rest is_valid =
+    let n = a.offset in
+    let four =
+      by_sign w64 n (λ z. FitsSigned w32 z × (of_ℤ w32 z % 2 ^ 32 ≡ n % 2 ^ 32))
+        (λ low. (grind_qf only (low, is_valid), refl)) λ high. grind_qf only (high, is_valid) in
+    by_cases (eqb (mode a) 0)
+      (λ is_none. let is_zero : n ≡ 0 = grind_qf only is_none in rw (is_none, is_zero) (disp0 rest))
+      λ is_long. rw is_long (rw (four_bytes _ n rest four.1) at (disp32 _ rest four.0))
+
+is_some : (g k : Gpr) → (some g == some k) ≡ (g == k)
+is_some g k = grind_qf
+
+is_rsp : (Gpr-ofNumber 4 == Gpr.rsp) ≡ true
+unfolding byte_fields Gpr-ofNumber Gpr-ofBits
+is_rsp = refl
+
+is_not_rsp : (it : Register × Size)
+    → is_index (some it) ≡ true
+    → (Gpr-ofNumber (number it.0) == Gpr.rsp) ≡ false
+is_not_rsp it is_other =
+    let four : Gpr.rsp ≡ Gpr-ofNumber 4 = unfold byte_fields Gpr-ofNumber Gpr-ofBits in refl in
+    beq_false_of_ne _ _ λ same.
+      grind_qf only (is_other, Gpr-ofNumber_injective _ 4 (number-lt it.0) omega (same ∙ four))
+
+has_scale :
+    (size : Size) → scale_code size < 4 × (scale_of (scale_code size) ≡ scale (to_scale size))
+has_scale size8 = (omega, refl)
+has_scale _ = (omega, refl)
+
+mod _ (r : ℕ) (a : Address) where
+  abbrev base : ℕ
+  base = number a.base
+
+  abbrev last : Index → ℕ
+  last (some _) = 4
+  last none = base
+
+  abbrev first_for : Index → Byte
+  first_for index = byte (three_fields (far_mode a) r (last index))
+
+  abbrev after_for : Index → List ℕ → List ℕ
+  after_for (some it) rest =
+      three_fields (scale_code it.1) (number it.0) base ∷ (far_offset a ++ rest)
+  after_for none rest = cond (eqb (base % 8) 4) [ three_fields 0 4 base ] [] ++ far_offset a ++ rest
+
+  -- The byte after the opcode, and those that follow it.
+  pub first : Byte
+  first = first_for a.index
+
+  pub after : List ℕ → List Byte
+  after rest = map byte (after_for a.index rest)
+
+  pub is_laid :
+      (rest : List ℕ) → map byte (far_operand_bytes r (indirect a) ++ rest) ≡ first ∷ after rest
+  unfolding first after far_mode
+  is_laid rest = by_index a.index
+    where
+      by_index : (index : Index)
+          → map byte ((address_bytes (far_mode a) r base index ++ far_offset a) ++ rest)
+            ≡ first_for index ∷ map byte (after_for index rest)
+      by_index (some _) = refl
+      by_index none = by_cases (eqb (base % 8) 4) (λ it. rw it) λ it. rw it
+
+  pub is_short : (rest : List ℕ) → length (after rest) ≤ 5 + length (map byte rest)
+  unfolding after far_mode
+  is_short rest = by_shape a.index (eqb (mode a) 0) (eqb (base % 8) 4) refl refl
+    where
+      by_shape : (index : Index) (is_none has_byte : Bool)
+          → eqb (mode a) 0 ≡ is_none
+          → eqb (base % 8) 4 ≡ has_byte
+          → length (map byte (after_for index rest)) ≤ 5 + length (map byte rest)
+      by_shape (some _) true _ one _ = rw one omega
+      by_shape (some _) false _ one _ = rw one omega
+      by_shape none true true one other = rw (one, other) omega
+      by_shape none false true one other = rw (one, other) omega
+      by_shape none _ _ one other = rw (one, other) omega
+
+  top : (index : Index) → field (first_for index) 6 2 ≡ far_mode a
+  top index = top_field (far_mode a) r (last index) (omega (is_far_mode a).0)
+
+  pub has_fields : field first 6 2 < 3 × (field first 3 3 ≡ r % 8)
+  unfolding first
+  has_fields = (rw (top a.index) (is_far_mode a).0, middle_field (far_mode a) r (last a.index))
+
+  mod _ (h : Head) where
+    abbrev with : Index → (has_index_byte : Bool) → Byte → ModrmAddress
+    with index has it = address_parts h (first_for index) has it (word (to_ℤ w64 a.offset))
+
+    abbrev parts_for : Index → ModrmAddress
+    parts_for (some it) =
+        with (some it) true (byte (three_fields (scale_code it.1) (number it.0) base))
+    parts_for none =
+        cond (eqb (base % 8) 4) (with none true (byte (three_fields 0 4 base)))
+          (with none false (first_for none))
+
+    pub parts : ModrmAddress
+    parts = parts_for a.index
+
+    names : (index : Index)
+        → is_index index ≡ true
+        → h.prefix67 ≡ false
+        → h.x ≡ index_number index / 8 * 8
+        → h.b ≡ base / 8 * 8
+        → address_of h (parts_for index)
+          ≡ addr (with_index (to_reg a.base) index (to_ℤ w64 a.offset))
+    unfolding addr segment
+    names (some it) is_valid is_wide x b =
+        let k = scale_code it.1 in
+        let i = number it.0 in
+        let whole_base : base % 8 + h.b ≡ base = omega only b in
+        let whole_index : number it.0 % 8 + h.x ≡ number it.0 = omega only x in
+        rw (is_wide, top (some it), low_field k i base, middle_field k i base,
+          top_field k i base (has_scale it.1).0, (is_far_mode a).2, whole_base, whole_index,
+          is_not_rsp it is_valid, (has_scale it.1).1, is_some (Gpr-ofNumber base) Gpr.rsp,
+          is_some (Gpr-ofNumber base) Gpr.rbp)
+    names none _ is_wide x b =
+        let whole_base : base % 8 + h.b ≡ base = omega only b in
+        by_cases (eqb (base % 8) 4)
+          (λ it. rw (is_wide, it, top none, low_field 0 4 base, middle_field 0 4 base,
+            (is_far_mode a).2, whole_base, x, is_rsp, is_some (Gpr-ofNumber base) Gpr.rsp,
+            is_some (Gpr-ofNumber base) Gpr.rbp))
+          λ it. rw (is_wide, it, top none, low_field (far_mode a) r base, (is_far_mode a).2,
+            whole_base, is_some (Gpr-ofNumber base) Gpr.rsp, is_some (Gpr-ofNumber base) Gpr.rbp)
+
+    mod _ (c : CpuModel) (apx : Bool) (plain : IsPlain h) (t : TupleType)
+        (unused : List PrefixField) (rest : List ℕ) (is_valid : is_address a ≡ true) where
+      abbrev state : Byte → DecodeState
+      state modrm = record (decoder_state c apx h (some modrm) none unused) { tuple = t }
+
+      is_never_short :
+          (index : Index) → eqb (field (first_for index) 6 2) 1 ≡ true → t ≡ TupleType-unscaled
+      is_never_short index never = absurd (grind_qf only (never, top index, (is_far_mode a).1))
+
+      finds : (index : Index)
+          → ReadsAddress
+              (state (first_for index))
+              (map byte (after_for index rest))
+              (parts_for index)
+              (address_of h (parts_for index))
+              (map byte rest)
+      finds (some it) =
+          finds_with_sib c apx h _ plain t (is_never_short (some it))
+            (grind_qf only (top (some it), (is_far_mode a).0)) unused _ _
+            (rw (low_field (far_mode a) r 4))
+            (rw (top (some it), low_field (scale_code it.1) (number it.0) base, (is_far_mode a).2)
+              (reads_offset a rest is_valid))
+      finds none =
+          let is_memory : eqb (field (first_for none) 6 2) 3 ≡ false =
+            grind_qf only (top none, (is_far_mode a).0) in
+          let low = low_field (far_mode a) r base in
+          by_cases (eqb (base % 8) 4)
+            (λ it. rw it (
+              finds_with_sib c apx h _ plain t (is_never_short none) is_memory unused _ _
+                (rw low it)
+                (rw (top none, low_field 0 4 base, (is_far_mode a).2)
+                  (reads_offset a rest is_valid))))
+            λ it. rw it (
+              finds_without_sib c apx h _ plain t (is_never_short none) is_memory unused _
+                (rw low it) (rw (top none, low, (is_far_mode a).2) (reads_offset a rest is_valid)))
+
+      pub reads_address :
+          h.prefix67 ≡ false
+          → h.x ≡ index_number a.index / 8 * 8
+          → h.b ≡ number a.base / 8 * 8
+          → ReadsAddress
+              (record (decoder_state c apx h (some first) none unused) { tuple = t })
+              (after rest)
+              parts
+              (addr (to_mem a))
+              (map byte rest)
+      unfolding first after parts
+      reads_address is_wide x b =
+          rw (← names a.index (grind_qf only is_valid) is_wide x b) (finds a.index)

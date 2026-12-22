@@ -1,0 +1,344 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a `ThreadLocal<T>` and a thread's list of them own. ν is the lifetime of a thread's thread locals.
+--
+-- A thread local has a stage, which is its model. It is destroyed only once its thread is past that stage.
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Unsafe.Fields use field_at
+from Rattle.core.specs.Unsafe.Limits use without_limit
+use Rattle.core.types as core_types
+from Rattle.os.specs.Lending use fbank, flent
+use Rattle.os.types as types
+from RattleAssertions.Shares use half, whole
+from RattleDenotation.Intrinsics use as_callee
+from RattleDescriptions.Calls use ThisCall
+from RattleDescriptions.Rows use OneRowEach, Rows
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, negsuc, pos, ℤ
+from RattleLanguage.Syntax use Ty, u32, u64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee, Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Atom use has_obligations
+from RattleOwnership.Builtin use Scalar
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula use
+    Definition, Formula, Row, falive, fatom, fborrow, fdead, fdeclared, feither, fhere, fown,
+    fpoints, fshared, fsome_name, ftrue, fvariable, fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms use fplace
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, number, number_of
+from RattleOwnership.Name use Name, concrete_of
+from RattleOwnership.Needs use Home, Needs
+from RattleOwnership.References use HasBlock, pointer_model
+from RattleOwnership.Stage use Alive, Extent, IsAlive, unbounded, up_to
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use
+    HasType, IsPlace, field_pointer, first_value, int_type, integer_of, non_null_type, pointer_of,
+    raw_pointer_type, unit_type, values_in
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract use frunning
+from RattleSpecs.Forms.Needs use AllFrom, Offers
+from RattleSpecs.Forms.Picking use Contract, row_of
+from RattleSpecs.Termination use returns
+from RattleSpecs.Thread use fatom_of
+from RattleSpecs.Threads use fallows_level, fpast, fthread_cell, fwound_up
+from RattleTriples.Fold use MayCall
+from RattleTriples.Measure use Depth, Measure, at_depth, bounded, no_calls
+from RattleTriples.Obligations use Obligation
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ---- What a destructor may need
+
+-- A destructor's depth, which is above every rank.
+abbrev pub exit_depth : Depth
+exit_depth = bounded 1 0
+
+-- Above every destructor's measure.
+abbrev pub ceiling : Measure
+ceiling = at_depth (bounded 1 1) no_calls
+
+-- The lock limit of a destructor that takes a `Mutex` of this level. The heap counts as 0, and a `Mutex` at
+-- level 0 as 1. A thread's `join` waits for its destructors, so this can't be above the thread's own limit.
+abbrev pub exit_limit : (level : ℕ) → ℕ
+exit_limit level = suc (suc level)
+
+abbrev pub alive_at_exit : (stage level : ℕ) → Alive
+alive_at_exit stage level = record { stages = up_to stage; exit_level = up_to level }
+
+-- A total `main` has debts and no bound, but it runs no destructor.
+abbrev pub OwesAbove : (exit_level : Extent) → List Obligation → Type 0
+OwesAbove unbounded debts = debts ≡ []
+OwesAbove (up_to level) debts = AllFrom (exit_limit level) debts
+
+abbrev pub stage_in : ℤ → ℕ
+stage_in (pos stage) = stage
+stage_in (negsuc _) = 0
+
+-- It is total, can't panic, and uses only thread locals of lower stages.
+pub record FitsExit (stage level : ℕ) (needs : Needs) : Type 0 where
+  pub has_limit : exit_limit level ≡ needs.waits_below
+  pub uses_lower : alive_at_exit stage level ≡ needs.alive
+  pub is_bounded : MayCall (returns ceiling) needs.fold
+
+abbrev pub local_name {𝓁} : Name {𝓁} → Name {𝓁}
+local_name = types.thread_local-ThreadLocal-name
+
+abbrev pub optional {𝓁} : Name {𝓁} → Name {𝓁}
+optional = core_types.option-Option-name
+
+abbrev pub in_a_cell {𝓁} : Name {𝓁} → Name {𝓁}
+in_a_cell T = core_types.cell-UnsafeCell-name (optional T)
+
+abbrev pub stored {𝓁} : Name {𝓁} → Name {𝓁}
+stored T = optional (in_a_cell T)
+
+abbrev pub lent_name {𝓁} : Name {𝓁} → Name {𝓁}
+lent_name = types.thread_local-Lent-name
+
+-- What `lend` gives.
+abbrev pub maybe_lent {𝓁} : Name {𝓁} → Name {𝓁}
+maybe_lent T = core_types.result-Result-name (lent_name T) (Scalar Ty.bool)
+
+abbrev pub slot_type {𝓁} : Name {𝓁} → Concrete
+slot_type T = concrete_of (types.thread_local-Slot-name {𝓁} T)
+
+abbrev pub node_type {𝓁} : Concrete
+node_type = concrete_of (types.thread_local-Node-name {𝓁})
+
+abbrev pub node_value {𝓁} : (next code local : Pointer) (stage : Value) → Value
+node_value next code local stage =
+    aggregate (node_type {𝓁}) 0 (to_values [ ptr next, ptr code, ptr local, stage ])
+
+abbrev pub inside_cell : Value → Value
+inside_cell v = first_value (values_in (first_value (values_in v)))
+
+abbrev pub is_unused : (state : Value) → Bool
+is_unused state = eqb_ℤ (integer_of state) (pos 0)
+
+-- It is destroyed or lent.
+abbrev pub is_fixed : (state : Value) → Bool
+is_fixed state = ltb_ℤ (pos 1) (integer_of state)
+
+abbrev pub is_destroyed : (state : Value) → Bool
+is_destroyed state = eqb_ℤ (integer_of state) (pos 2)
+
+mod _ ⦃D : Declarations⦄ where
+  -- This thread's copy of a thread local of type L.
+  abbrev pub fmine {𝓁} : Name {𝓁} → Model → Home → Pointer → Formula {𝓁}
+  fmine L m home p = fsome ℕ λ ν. fatom_of home 1 ν ⋆ fshared L [ ν ] m p
+
+  abbrev pub fmy_local {𝓁} : Name {𝓁} → (stage : ℕ) → Home → Pointer → Formula {𝓁}
+  fmy_local T stage home = fmine (local_name T) (number stage) home
+
+  abbrev pub fexplained {𝓁} : (stage : ℕ) → Home → (state : Value) → Formula {𝓁}
+  fexplained stage home state = feither (ftruth (is_destroyed state ≡ false)) (fpast home stage)
+
+  abbrev pub destroying {𝓁} : Name {𝓁} → (stage : ℕ) → Needs → Contract {0, 𝓁}
+  destroying T stage needs = record {
+    parameters = [ raw_pointer_type ];
+    result = unit_type;
+    Ghost = Home × Pointer;
+    arguments = λ g. [ ptr g.1 ];
+    fold = λ _. needs.fold;
+    during = λ _. [];
+    Suits = λ g t. (g.0 ≡ t.home) × Offers needs t × (t.share ≡ whole);
+    pre = λ g. fmy_local T stage g.0 g.1 ⋆ fpast g.0 stage;
+    post = λ _ _. ftrue;
+  }
+
+  pub record Destructor (stage : ℕ) (code : Pointer) (passed : Value) : Type 0 where
+    pub callee : Callee
+    pub needs : Needs
+    pub is_code : as_callee (ptr code) ≡ some callee
+    pub typed : HasType non_null_type (ptr code)
+    pub level : ℕ
+    pub fits : FitsExit stage level needs
+    pub is_stage : stage ≡ stage_in (integer_of passed)
+
+  abbrev pub fdestroyable {𝓁} :
+      Name {𝓁} → (stage : ℕ) → Home → (code local : Pointer) (passed : Value) → Formula {𝓁}
+  fdestroyable T stage home code local passed = fsome (Destructor stage code passed) λ it.
+      fdeclared it.callee (row_of (destroying T stage it.needs))
+        (fmy_local T stage home local ⋆ fallows_level home it.level)
+
+  abbrev pub fentry {𝓁} : Home → (code local : Pointer) (passed : Value) → Formula {𝓁}
+  fentry home code local passed =
+      fsome_name (λ _. Unit {0}) λ z. fsome ℕ λ stage. fdestroyable z.0 stage home code local passed
+
+  -- ---- One thread local
+
+  abbrev pub fany_node {𝓁} : Pointer → Formula {𝓁}
+  fany_node p = fsome Value (fpoints (node_type {𝓁}) whole p)
+
+  abbrev pub fvalue {𝓁} : Name {𝓁} → (slot : Pointer) → Formula {𝓁}
+  fvalue T slot = fsome Model λ m. fplace (stored T) m (field_pointer (slot_type T) 0 2 slot)
+
+  abbrev pub fheir {𝓁} : Name {𝓁} → (stage : ℕ) → Home → (slot : Pointer) → Formula {𝓁}
+  fheir T stage home slot = fsome (ℕ × ℕ) λ (α, ν).
+      fbank home α ν stage ⋆ fwand (fdead [ α, ν ]) (fborrow [ ν ] (fvalue T slot))
+
+  -- The value, or once it is lent, the right to it.
+  abbrev pub fkept {𝓁} : Name {𝓁} → (stage : ℕ) → Home → Lifetime → (slot : Pointer) (state : Value) → Formula {𝓁}
+  fkept T stage home β slot state =
+      feither (fborrow β (fvalue T slot)) (
+        fgiven (is_fixed state ≡ true)
+          (feither (ftruth (is_destroyed state ≡ true)) (fheir T stage home slot)))
+
+  abbrev pub fmaybe_lent {𝓁} : Name {𝓁} → Home → Pointer → Formula {𝓁}
+  fmaybe_lent T home p = feither (ftruth (p.address ≡ 0)) (flent T home p)
+
+  abbrev pub faddress {𝓁} : Name {𝓁} → Home → (slot : Pointer) → Formula {𝓁}
+  faddress T home slot = fsome Value λ v.
+      fpoints raw_pointer_type whole (field_pointer (slot_type T) 0 3 slot) v
+      ⋆ fmaybe_lent T home (pointer_of v)
+
+  -- It has its node until its first use, and never gets that back.
+  abbrev pub fslot {𝓁} : Name {𝓁} → (stage : ℕ) → Home → Lifetime → Pointer → Formula {𝓁}
+  fslot T stage home β p = fsome Value λ state.
+      fexplained stage home state
+      ⋆ fpoints (int_type u32) whole (field_pointer (slot_type T) 0 1 p) state
+      ⋆ fkept T stage home β p state
+      ⋆ faddress T home p
+      ⋆ cond (is_unused state) (fborrow β (fany_node (field_pointer (slot_type T) 0 0 p))) ftrue
+
+  abbrev pub definition {𝓁} : Concrete → Name {𝓁} → Definition {𝓁}
+  definition c T = record {
+    owned = λ stage v. fhere λ home.
+        let fields = values_in (inside_cell v) in
+        fsome Model λ m.
+          fown (stored T) m (field_at 2 fields)
+          ⋆ fexplained (number_of stage) home (field_at 1 fields)
+          ⋆ fmaybe_lent T home (pointer_of (field_at 3 fields));
+    lent = λ β stage p. fhere λ home.
+        let slot = field_pointer c 0 0 p in
+        fgiven (IsPlace c p × IsPlace (slot_type T) slot)
+          (fthread_cell home 0 (fborrow β (fslot T (number_of stage) home β slot)));
+    pinned = none;
+  }
+
+  -- ---- The list
+
+  pub record Linked {𝓁} (p : Pointer) : Type 0 where
+    pub ν : ℕ
+    -- The ghost name that says which node is next.
+    pub link : ℕ
+    pub next : Pointer
+    pub code : Pointer
+    pub local : Pointer
+    pub stage : Value
+    pub is_place : IsPlace (node_type {𝓁}) p
+    pub has_block : HasBlock p
+
+  abbrev pub fnode {𝓁} : (p : Pointer) → Linked {𝓁} p → Formula {𝓁}
+  fnode p it = fsome Pointer λ next.
+      fpoints (node_type {𝓁}) whole p (node_value {𝓁} next it.code it.local it.stage)
+      ⋆ fvariable it.link (half whole) (pointer_model next)
+
+  -- This doesn't say that the list is sorted.
+  abbrev pub fnodes {𝓁} : Home → (count : ℕ) → Pointer → Formula {𝓁}
+  fnodes _ zero p = ftruth (p.address ≡ 0)
+  fnodes home (suc count) p = fsome (Linked {𝓁} p) λ it.
+      fatom_of home 1 it.ν
+      ⋆ (fborrow [ it.ν ] (fnode p it) ⋆ fvariable it.link (half whole) (pointer_model it.next))
+      ⋆ fentry home it.code it.local it.stage
+      ⋆ fnodes home count it.next
+
+  abbrev pub flist {𝓁} : Home → Pointer → Formula {𝓁}
+  flist home p = fsome ℕ λ count. fnodes home count p
+
+  abbrev pub fhead {𝓁} : Home → Pointer → Formula {𝓁}
+  fhead home p = fsome Pointer λ node. fpoints raw_pointer_type whole p (ptr node) ⋆ flist home node
+
+  abbrev pub list_definition {𝓁} : Concrete → Definition {𝓁}
+  list_definition c = record {
+    owned = λ _ v. fhere λ home. flist home (pointer_of (inside_cell v));
+    lent = λ β _ p. fhere λ home.
+        fgiven (IsPlace c p) (fthread_cell home 0 (fborrow β (fhead home (field_pointer c 0 0 p))));
+    pinned = none;
+  }
+
+  -- ---- The rows
+
+  abbrev pub replacing {𝓁} : Name {𝓁} → (stage : ℕ) → Needs → Contract {0, 𝓁}
+  replacing T stage needs = record {
+    parameters = [ raw_pointer_type, concrete_of (optional T), non_null_type, int_type u64 ];
+    result = concrete_of (optional T);
+    Ghost = Home × Pointer × Pointer × Model × Value × Value;
+    arguments = λ (_, local, code, _, v, passed). [ ptr local, v, ptr code, passed ];
+    fold = λ _. needs.fold;
+    during = λ _. [];
+    Suits = λ g t. (g.0 ≡ t.home) × Offers needs t × IsAlive stage t.alive;
+    pre = λ (home, local, code, m, v, passed).
+        fdestroyable T stage home code local passed ⋆ fown (optional T) m v;
+    post = λ _ v. fsome Model λ m. fown (optional T) m v;
+  }
+
+  abbrev pub replaces {𝓁} : Name {𝓁} → Rows {𝓁}
+  replaces T =
+      λ asked. OneRowEach ℕ λ stage. row_of (replacing T stage asked.needs)
+
+  abbrev pub lending {𝓁} : Name {𝓁} → (stage : ℕ) → Needs → Contract {0, 𝓁}
+  lending T stage needs = record {
+    parameters = [ raw_pointer_type ];
+    result = concrete_of (maybe_lent T);
+    Ghost = Home × Pointer;
+    arguments = λ g. [ ptr g.1 ];
+    fold = λ _. needs.fold;
+    during = λ _. [];
+    Suits = λ g t. (g.0 ≡ t.home) × Offers needs t × IsAlive stage t.alive;
+    pre = λ g. fmy_local T stage g.0 g.1;
+    post = λ _ v. fsome Model λ m. fown (maybe_lent T) m v;
+  }
+
+  abbrev pub lends {𝓁} : Name {𝓁} → Rows {𝓁}
+  lends T = λ asked. OneRowEach ℕ λ stage. row_of (lending T stage asked.needs)
+
+  abbrev pub destroys {𝓁} : Name {𝓁} → (Returns : ThisCall → Type 𝓁) → Rows {𝓁}
+  destroys T Returns = without_limit λ asked.
+      OneRowEach
+        (ℕ × ((π : Ends)
+            → Returns (record { ends = π; lock_limit = asked.lock_limit; alive = asked.needs.alive; depth = asked.ambient.depth })))
+        λ z. row_of (destroying T z.0 asked.needs)
+
+  abbrev pub registering {𝓁} : Needs → Contract {0, 𝓁}
+  registering needs = record {
+    parameters = [ raw_pointer_type, raw_pointer_type, raw_pointer_type, int_type u64 ];
+    result = unit_type;
+    Ghost = Home × ℕ × Pointer × Pointer × Pointer × Value;
+    arguments = λ (_, _, node, code, local, stage). [ ptr node, ptr code, ptr local, stage ];
+    fold = λ _. needs.fold;
+    during = λ _. [];
+    Suits = λ g t. g.0 ≡ t.home;
+    pre = λ (home, ν, node, code, local, stage).
+        fatom_of home 1 ν ⋆ fborrow [ ν ] (fany_node node) ⋆ fentry home code local stage;
+    post = λ _ _. ftrue;
+  }
+
+  abbrev pub registers {𝓁} : Rows {𝓁}
+  registers asked = OneRowEach (Unit {0}) λ _. row_of (registering asked.needs)
+
+  abbrev pub MayWindUp : Needs → Thread → Type 0
+  MayWindUp needs t =
+      MayCall needs.fold (returns ceiling)
+      × OwesAbove t.alive.exit_level t.owes
+      × (t.share ≡ whole)
+      × (t.alive.stages ≡ unbounded)
+
+  -- The thread can call no contract afterward.
+  abbrev pub destroying_all {𝓁} : Needs → Row {𝓁}
+  destroying_all needs = record {
+    Ghost = Token × (t : Thread) × Lift {0, 𝓁} (MayWindUp needs t);
+    claim = λ z. record { thread = z.1.id; fold = needs.fold };
+    parameters = [];
+    result = unit_type;
+    pre = λ z arguments. fgiven ([] ≡ arguments) (frunning z.0 z.1 ftrue);
+    post = λ z _. falive z.0 ⋆ fwound_up z.1.id z.1.home ⋆ fatom (has_obligations z.1.id z.1.owes);
+  }
+
+  abbrev pub destroys_all {𝓁} : Rows {𝓁}
+  destroys_all asked = OneRowEach (Unit {0}) λ _. destroying_all asked.needs

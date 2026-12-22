@@ -1,0 +1,332 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a stored entry says of the typed body that is folded.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.body.specs.Erasure use erase_arguments, is_marker, term_index
+from Rattle.body.specs.Internal.Paths use is_indexed
+from Rattle.body.specs.Lemmas.Bodies use moves_on, statements_in_order
+from Rattle.body.specs.Lemmas.Built use built_parts
+from Rattle.body.specs.Lemmas.Paths use
+    flag_is_position, of_step, root_is_stored, same_place_is_same_handle
+use Rattle.body.specs.Meaning as body
+from Rattle.body.specs.Moves use same_place
+from Rattle.body.specs.Storage use contents_fill, is_body
+use Rattle.body.specs.Syntax
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    function-Declaration as Declaration, function-Node as Node, place-Entry as Entry,
+    place-Place as Place, place-Step as Step, statement-Operand as Operand,
+    statement-Rvalue as Rvalue, statement-Statement as Statement
+from Rattle.lower.specs.Internal.Erasures.Erasing use HasEntry, HasTerm
+from Rattle.lower.specs.Internal.Scene use
+    FlagsNoElement, IsErasureOf, Scene, lang, number, place, tables, typed
+from Rattle.lower.specs.Internal.Statics.Evaluating use
+    Computes, Evaluates, Folds, Seen, Steps, Takes, held_in, length_said, operand,
+    statements_between, value_at, value_of
+from Rattle.lower.specs.Internal.Statics.Folding use GoesOn, folded
+from Rattle.lower.specs.Internal.Statics.Folds use HasLength, Held, IsNumber, after_use
+from Rattle.lower.specs.Lemmas.Erasing.Terms use has_its_term, is_no_marker, term_is_plain
+from Rattle.lower.specs.Lemmas.Folding.Held use goes_on_twice
+from Rattle.lower.specs.Lemmas.Lists use without-append
+from Rattle.lower.specs.Lemmas.Machines use entry_has_term
+from Rattle.lower.specs.Lowers use listing
+from Rattle.lower.specs.Statics use IsDynReference, constructors_of
+from Rattle.lower.specs.Terms use head, parameter_at, plain_term_of
+from Rattle.lower.types use
+    erasure-Erased as Erased, erasure-Erasure as Erasure, statics-Evaluator as Evaluator,
+    statics-Length as Length
+from Rattle.mir.specs.Constants use Constants, add_constant
+from Rattle.types.specs.Lemmas.Closure.Closed use All-found
+from Rattle.types.types use head-Head as Head, lang-LangItem as LangItem, table-Ty as Ty
+from RattleLanguage.Options use any
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Tests use IsTrue
+from RattleLists.Elements use is_below
+from native.List use drop, get_elem?, get_elem? as slice_get, length, length-map
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none as None, some, some as Some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub still_seen : {old new : Evaluator} {Holds : Scene → Type 0}
+    → GoesOn old new
+    → Seen new Holds
+    → Seen old Holds
+still_seen goes_on seen s sees =
+    seen s (rw (goes_on.function, goes_on.erasure, goes_on.constructors, goes_on.lengths) sees)
+
+mapped_at : {A B : Type 0} (f : A → B) (list : List A) (index : ℕ) (found : A)
+    → slice_get list index ≡ Some found
+    → get_elem? (map f list) index ≡ some (f found)
+mapped_at _ [] _ _ never = absurd (cc only never)
+mapped_at f (first ∷ _) zero found is =
+    let same : first ≡ found = cc only is in ap (λ it. some (f it)) same
+mapped_at f (_ ∷ rest) (suc index) found is = mapped_at f rest index found is
+
+any_mapped : {A B : Type 0} (test : B → Bool) (f : A → B) (list : List A) (index : ℕ) (found : A)
+    → slice_get list index ≡ Some found
+    → test (f found) ≡ true
+    → any test (map f list) ≡ true
+any_mapped _ _ [] _ _ never _ = absurd (cc only never)
+any_mapped test f (first ∷ _) zero found is passes =
+    let same : first ≡ found = cc only is in rw (same, passes)
+any_mapped test f (_ ∷ rest) (suc index) found is passes =
+    let later = any_mapped test f rest index found is passes in grind_qf only later
+
+drop_at : {A : Type 0} (list : List A) (index : ℕ) (found : A)
+    → slice_get list index ≡ Some found
+    → drop index list ≡ found ∷ drop (suc index) list
+drop_at [] _ _ never = absurd (cc only never)
+drop_at (first ∷ rest) zero found is =
+    let same : first ≡ found = cc only is in ap (λ it. it ∷ rest) same
+drop_at (_ ∷ rest) (suc index) found is = drop_at rest index found is
+
+-- ## Lengths
+
+said_of : (terms : List Mir.Term) (index : ℕ) (said : Length)
+    → slice_get (map length_said terms) index ≡ Some said
+    → (term : Mir.Term) × (get_elem? terms index ≡ some term) × (length_said term ≡ said)
+said_of [] _ _ never = absurd (cc only never)
+said_of (first ∷ _) zero _ is = (first, refl, cc only is)
+said_of (_ ∷ rest) (suc index) said is = said_of rest index said is
+
+pub is_number : (terms : List Mir.Term) (index n : ℕ)
+    → slice_get (map length_said terms) index ≡ Some (Length.Number n)
+    → IsNumber terms index n
+is_number terms index n is =
+    let (term, found, said) = said_of terms index _ is in found ∙ ap some (by_term term said)
+  where
+    by_term : (term : Mir.Term) → length_said term ≡ Length.Number n → term ≡ Mir.const_term n
+    by_term (Mir.const_term _) said = cc only said
+    by_term _ never = absurd (cc only never)
+
+pub has_length : (terms : List Mir.Term) (index count n : ℕ)
+    → slice_get (map length_said terms) index ≡ Some (Length.Term count)
+    → slice_get (map length_said terms) count ≡ Some (Length.Number n)
+    → HasLength terms (Mir.generic index) n
+has_length terms index count n is_array counts =
+    let (term, found, said) = said_of terms index _ is_array in
+    let (element, same) = by_term term said in
+    (element, count, found ∙ ap some same, is_number terms count n counts)
+  where
+    by_term : (term : Mir.Term)
+        → length_said term ≡ Length.Term count
+        → (element : ℕ) × (term ≡ Mir.array_term element count)
+    by_term (Mir.array_term element _) said = (element, cc only said)
+    by_term _ never = absurd (cc only never)
+
+mod _ (s : Scene) where
+  -- ## Variables and places
+
+  mod _ (x : ℕ) (declared : Declaration)
+      (found : slice_get (tables s).declarations x ≡ Some declared) where
+    pub has_type : Syntax.type_of (typed s) (Syntax.variable x) ≡ some (number s declared.ty)
+    unfolding typed
+    has_type = rw (mapped_at (body.declaration_of (number s) (tables s)) _ x declared found)
+
+    pub has_home : Syntax.home_of (typed s) x ≡ some (body.home_of declared.home)
+    unfolding typed
+    has_home = rw (mapped_at (body.declaration_of (number s) (tables s)) _ x declared found)
+
+    pub value_is_typed : (value : Rvalue)
+        → body.rvalue_of (number s) (tables s) (record { field-0 = x }) value
+          ≡ value_at s declared.ty value
+    value_is_typed (Rvalue.WideConstant _) = rw found
+    value_is_typed _ = refl
+
+  pub variable_count : length (typed s).variables ≡ length (tables s).declarations
+  unfolding typed
+  variable_count = length-map _ _
+
+  mod _ (at : Place) (entry : Entry)
+      (found : slice_get (tables s).places at.field-0 ≡ Some entry) where
+    pub has_root : Syntax.root_of (place s at) ≡ entry.root.field-0
+    has_root =
+        root_is_stored (number s) (tables s) s.function.body s.function.is_built at entry found
+
+    pub is_deref : (parent : Place)
+        → entry.from ≡ Some (parent, Step.Deref)
+        → place s at ≡ Syntax.deref (place s parent) (number s entry.ty)
+    is_deref parent from =
+        (of_step (number s) (tables s) s.function.body s.function.is_built at parent Step.Deref
+          entry found from).1
+
+    pub is_flagged : (flag : ℕ)
+        → FlagsNoElement (number s) (tables s)
+        → entry.flag ≡ Some flag
+        → any (same_place (place s at)) (typed s).flagged ≡ true
+    unfolding typed
+    is_flagged flag plain has =
+        let listed =
+          (flag_is_position (number s) (tables s) s.function.body s.function.is_built at entry flag
+              found).0
+            has in
+        let inside = is_below _ at.field-0 {a = entry} found in
+        let same =
+          same_place_is_same_handle (number s) (tables s) s.function.body s.function.is_built at at
+            inside inside
+            (All-found (λ it. is_indexed (place s it) ≡ false) _ flag at plain listed) in
+        any_mapped (same_place (place s at)) (place s) _ flag at listed (grind_qf only same)
+
+  pub is_dyn : (f : Function) (erasure : Erasure) (x id : ℕ) (declared : Declaration)
+      → IsErasureOf s f erasure
+      → slice_get (tables s).declarations x ≡ Some declared
+      → declared.ty.index < length s.function.table.entries
+      → head s.function.table declared.ty ≡ Head.Named id
+      → (s.known.lang LangItem.RefDyn ≡ Some id) ⊎ (s.known.lang LangItem.MutDyn ≡ Some id)
+      → IsDynReference (lang s) (constructors_of s.known) (typed s) x
+  unfolding typed
+  is_dyn _ _ x id declared erased found inside named is =
+      let known = s.known in
+      let generics = s.function.generics in
+      let table = s.function.table in
+      let order = listing known s.function s.uses s.spare in
+      let no_parameter : parameter_at known generics table declared.ty ≡ None = rw named in
+      let term =
+        has_its_term known generics table order erased.1.lists_all declared.ty inside no_parameter
+        ∙ ap some (
+            term_is_plain known generics table order declared.ty
+              (is_no_marker known generics table declared.ty _ named λ never. never)) in
+      rw (has_type x declared found) (names term named)
+    where
+      names :
+          Types.term_at (typed s).table (number s declared.ty)
+            ≡ some (
+                plain_term_of s.known s.function.generics s.function.table
+                  (listing s.known s.function s.uses s.spare)
+                  declared.ty)
+          → head s.function.table declared.ty ≡ Head.Named id
+          → elim (Types.term_at (typed s).table (number s declared.ty)) [
+            | some (Types.named own _) ↦ (own ≡ (lang s).ref_dyn) ⊎ (own ≡ (lang s).mut_dyn)
+            | _ ↦ ⊥
+          ]
+      names term named =
+          rw (term, named) (elim is [ inl shared ↦ inl (rw shared) | inr unique ↦ inr (rw unique) ])
+
+  -- ## Generic arguments
+
+  abbrev pub erased_terms : List Ty → List Mir.TermIndex
+  erased_terms types =
+      erase_arguments (lang s) (typed s).table
+        (record { lifetimes = []; terms = map (number s) types })
+
+  mod _ (f : Function) (erasure : Erasure) (erased : IsErasureOf s f erasure) (ty : Ty)
+      (earlier : List Ty) where
+    pub skips_marker :
+        HasEntry erasure ty (λ it. it ≡ Erased.Marker)
+        → erased_terms (earlier ++ [ ty ]) ≡ erased_terms earlier
+    unfolding typed
+    skips_marker (it, found, is) =
+        let marks : is_marker (lang s) (typed s).table (number s ty) ≡ true =
+          rw is at (erased.1.each_entry ty it found).is_erased in
+        rw (map-append, without-append, marks, append-nil)
+
+    pub adds_term : (term : ℕ)
+        → HasEntry erasure ty (HasTerm term)
+        → erased_terms (earlier ++ [ ty ]) ≡ erased_terms earlier ++ [ term ]
+    unfolding typed
+    adds_term term (Erased.Term own other, found, has) =
+        let plain : is_marker (lang s) (typed s).table (number s ty) ≡ false =
+          (erased.1.each_entry ty _ found).is_erased.2 in
+        let index : term ≡ term_index (lang s) (typed s).table (number s ty) =
+          entry_has_term s f erasure ty term erased (Erased.Term own other, found, has) in
+        rw (map-append, without-append, plain, map-append, index)
+    adds_term _ (_, _, has) = absurd has
+
+  -- ## Operands and statements
+
+  pub takes_one_more :
+      (held between : Held) (earlier : List Syntax.Operand) (last : Syntax.Operand)
+      (fields : Mir.Constants) (it : Mir.Constant)
+      → Takes s held earlier fields between
+      → value_of s between last ≡ some it
+      → Takes s held (earlier ++ [ last ]) (add_constant fields it) (after_use between last)
+  takes_one_more _ _ [] _ _ it (none_yet, same) value =
+      (it, Mir.no_constants, rw same at value, (refl, rw same), rw none_yet)
+  takes_one_more held between (first ∷ rest) last _ it (own, others, has, takes, same) value = (own,
+      add_constant others it, has,
+      takes_one_more (after_use held first) between rest last others it takes value, rw same)
+
+  pub all_statements :
+      Syntax.statements (typed s).body
+      ≡ statements_between s s.function.body.field-0.start s.function.body.field-0.end
+  unfolding typed
+  all_statements =
+      statements_in_order (number s) (tables s) s.function.body s.function.is_built
+        s.function.body.field-0 (built_parts (tables s) s.function.body s.function.is_built).whole
+
+  mod _ (point end : ℕ) (node : Node) (found : slice_get (tables s).nodes point ≡ Some node)
+      (inside : point < end) where
+    abbrev own : Syntax.Statement
+    own = body.statement_of (number s) (tables s) node.statement
+
+    pub first_statement :
+        statements_between s point end ≡ own ∷ statements_between s (point + 1) end
+    first_statement =
+        let count : end - point ≡ suc (end - (point + 1)) = omega only inside in
+        let next : point + 1 ≡ suc point = omega only in
+        rw (count, drop_at (tables s).nodes point node found, next)
+
+    pub fills :
+        IsTrue (
+          contents_fill (tables s) (is_body (tables s)) (point + 1) node.end.field-0 node.statement)
+    fills = (moves_on (number s) (tables s) s.function.body s.function.is_built point node found).1
+
+    pub steps_to : (held later : Held) (next : ℕ) (it : Mir.Constant)
+        → next ≡ point + 1
+        → Steps s held own later
+        → Folds s later (statements_between s next end) it
+        → Folds s held (statements_between s point end) it
+    steps_to _ later _ _ is_next steps rest =
+        rw first_statement (inr (later, steps, rw is_next at rest))
+
+-- ## One turn of the walk
+
+pub record HasFolded (start now : Evaluator) (first point end : ℕ) : Type 0 where
+  pub goes_on : GoesOn start now
+  pub folds : Seen start λ s. (it : Mir.Constant)
+      → Folds s (held_in now) (statements_between s point end) it
+      → Folds s (held_in start) (statements_between s first end) it
+
+mod _ {start now : Evaluator} {first point end : ℕ} (so_far : HasFolded start now first point end)
+    (node : Node) (stored : slice_get (folded start).tables.nodes point ≡ Some node)
+    (inside : point < end) where
+  abbrev at : Scene → Syntax.Statement
+  at s = body.statement_of (number s) (tables s) node.statement
+
+  pub folds_one : (later : Evaluator) (next : ℕ)
+      → GoesOn now later
+      → ((s : Scene)
+          → IsTrue (
+              contents_fill
+                (tables s)
+                (is_body (tables s))
+                (point + 1)
+                node.end.field-0 node.statement)
+          → next ≡ point + 1)
+      → Seen now (λ s. Steps s (held_in now) (at s) (held_in later))
+      → HasFolded start later first next end
+  folds_one later next goes_on is_next steps = record {
+    goes_on = goes_on_twice so_far.goes_on goes_on;
+    folds = λ s sees it rest.
+        let found = rw sees.erasure.0 at stored in
+        so_far.folds s sees it (
+          steps_to s point end node found inside _ _ next it
+            (is_next s (fills s point end node found inside))
+            (still_seen so_far.goes_on steps s sees) rest);
+  }
+
+  pub folds_to : (value : Operand) (buffer : Constants) (later : Held) (ty : Scene → ℕ)
+      → node.statement ≡ Statement.Return value
+      → Computes now buffer
+          (λ s it. Evaluates s (held_in now) (ty s) (Syntax.operand (operand s value)) it later)
+      → Computes start buffer λ s. Folds s (held_in start) (statements_between s first end)
+  folds_to _ _ _ _ is computes s sees =
+      let (it, just, (has, _)) = still_seen so_far.goes_on computes s sees in
+      (it, just,
+        so_far.folds s sees it (
+          rw (first_statement s point end node (rw sees.erasure.0 at stored) inside, is) (inl has)))

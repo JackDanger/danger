@@ -1,0 +1,423 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Atomic operations and fences.
+
+pub mod Synchronizing
+pub mod Instruction
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.o3_interface.specs.Frame use is_spill
+from Rattle.o3_interface.specs.Lowered use IsFrom, MirState, Points
+from Rattle.o3_interface.specs.Names use Atomic, access_of, answer, atomic, swap, written
+from Rattle.o3_rules.specs.Lemmas.Machine.Passing use in_frame
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics.Instruction use by_access
+pub from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics.Synchronizing use
+    Synced, passed_twice, still_public, still_stands, synced
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Agrees, Describes, Ends, Goes, IsLaidOut, IsOwn, Passed, Public, Stands, setting
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Bytes, Junk, call
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Locked use bind_done
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Spelling use
+    same_low_bytes, some_found, spelled_number
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-suc
+use RattleDenotation.Operations
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic_load, fence, on_world
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, has_byte, is_private, own_part
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use
+    IsAtomic, at_builtin, atomic_access, is_atomic, is_fence, perform_atomic, resumed
+use RattleFunction.Processor as Processors
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use Grows, Slots, grows_reflexive
+from RattleFunction.Proofs.Moves use
+    frame_after_store, from_done, loaded_from, public_is_shared, store_keeps_private
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range, read_number
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use BlockId, Pointer
+from RattleLemmas.Memory use load_bytes as load_le, store_bytes as store_le
+from RattleLemmas.Proofs.Memory use load_bytes-lt, store_bytes_inside, store_bytes_outside
+from RattleMachine.Thread use Caller, Computation, Thread
+use RattleMachine.World
+from RattleMachine.World use atomic_answer, may_write, needs_a_number
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use done, require
+from RattleTables.View use Extends
+from native.Bool use eqb
+from native.List use get_or
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Spells : (this : Activation) → MirState → (size : ℕ) → Mir.Bytes → (word : ℕ) → Type 0
+Spells this now size it word = (i : ℕ) → i < size → Stands this now (it i) (word_bytes word i)
+
+-- Whatever the two find, they write the same.
+abbrev pub WriteAlike :
+    (this : Activation) → MirState → AtomicOp → Atomic → (size : ℕ) → List ℕ → Type 0
+WriteAlike this now o operation size words =
+    (later : MirState) (old new : Mir.Bytes) (found : ℕ)
+    → Grows (setting this) now.memory later.memory
+    → Extends now.tables.view later.tables.view
+    → found < 256 ^ size
+    → Spells this later size old found
+    → (needs_a_number o ≡ true → read_number little_endian size old ≡ some found)
+    → (World.written little_endian o size old ≡ some new
+        → Spells this later size new (written size words operation found))
+      × (World.written little_endian o size old ≡ none
+          → written size words operation found % 256 ^ size ≡ found)
+
+word_bytes-load_le : (seen : Bytes) (size address i : ℕ)
+    → AreBytes seen
+    → i < size
+    → word_bytes (load_le seen size address) i ≡ seen (address + i)
+unfolding load_le
+word_bytes-load_le _ zero _ _ _ never = absurd (omega only never)
+word_bytes-load_le seen (suc size) address zero are_bytes _ =
+    let same : address + 0 ≡ address = omega only in
+    let low : word_bytes (load_le seen (suc size) address) 0 ≡ seen address =
+      omega only (are_bytes address) in
+    low ∙ ap seen (sym same)
+word_bytes-load_le seen (suc size) address (suc i) are_bytes inside =
+    let high : load_le seen (suc size) address / 256 ≡ load_le seen size (suc address) =
+      omega only (are_bytes address) in
+    let same : suc address + i ≡ address + suc i = omega only in
+    word_bytes-suc _ i
+    ∙ ap (λ n. word_bytes n i) high
+    ∙ word_bytes-load_le seen size (suc address) i are_bytes (omega only inside)
+    ∙ ap seen same
+
+was_required : (holds : Bool) {it : Unit {0}} → require holds ≡ done it → holds ≡ true
+was_required true _ = refl
+was_required false gives = absurd (cc only gives)
+
+abbrev or_old : (old : Mir.Bytes) → Option Mir.Bytes → Mir.Bytes
+or_old old new = elim new [ some it ↦ it | none ↦ old ]
+
+reads_only : (o : AtomicOp) (size : ℕ) (old : Mir.Bytes)
+    → may_write o ≡ false
+    → World.written little_endian o size old ≡ none
+reads_only atomic_load _ _ _ = refl
+reads_only _ _ _ never = absurd (false≢true (sym never))
+
+fits_size : (n m : ℕ) → n < m → n % m ≡ n
+fits_size _ _ small = mod-eq_of_lt small
+
+mod _ (this : Activation) (slots : Slots) (before : MirState) (seen : Bytes) (pointer : Pointer)
+    (size : ℕ) (laid_out : IsLaidOut this slots before) (agrees : Agrees this before seen)
+    (well_formed : IsWellFormed (setting this) before.memory seen)
+    (is_public : Public this before pointer.provenance) (is_positive : 0 < size) where
+  record Changed (memory : Memory) (word : ℕ) : Type 0 where
+    in_sync : (new : Bytes)
+        → ((it : ℕ) → new it ≡ store_le seen size pointer.address word it)
+        → Agree (Describes this before) memory new
+    grows : Grows (setting this) before.memory memory
+    same_parts : (id : BlockId)
+        → own_part (setting this) memory id ≡ own_part (setting this) before.memory id
+    same_private :
+        (it : ℕ) → is_private (setting this) memory it ≡ is_private (setting this) before.memory it
+
+  after_update : (changes : Bool) (new : Mir.Bytes) (word : ℕ) (memory : Memory)
+      → cond changes (store_bytes before.memory pointer size size new) (done before.memory)
+        ≡ done memory
+      → Spells this before size new word
+      → (changes ≡ false → (i : ℕ) → i < size → word_bytes word i ≡ seen (pointer.address + i))
+      → Changed memory word
+  after_update false _ word memory same _ unchanged =
+      subst (λ it. Changed it word) (from_done _ _ same)
+        (record {
+          in_sync = λ new is_stored id block it found has.
+              subst⁻¹ (Encodes (Describes this before) before.memory (block.contents it))
+                (is_stored it
+                  ∙ by_test (in_range (range pointer.address size) it)
+                      (λ inside.
+                        let place : (it - pointer.address < size)
+                            × (it ≡ pointer.address + (it - pointer.address)) =
+                          grind_qf only inside in
+                        ap (store_le seen size pointer.address word) place.1
+                        ∙ store_bytes_inside seen size pointer.address word _ place.0
+                        ∙ unchanged refl _ place.0
+                        ∙ ap seen (sym place.1))
+                      λ outside.
+                        store_bytes_outside seen size pointer.address word it
+                          (grind_qf only outside))
+                (agrees.agree id block it found has);
+          grows = grows_reflexive;
+          same_parts = λ _. refl;
+          same_private = λ _. refl;
+        })
+  after_update true new word memory stores spells _ =
+      let frame = in_frame this laid_out agrees in
+      let is_shared = public_is_shared (Describes this before) before.memory pointer is_public in
+      let after_store =
+        λ (changed : Bytes)
+            (is_stored : (it : ℕ) → changed it ≡ store_le seen size pointer.address word it).
+          frame_after_store frame well_formed pointer size size new memory changed is_shared
+            is_positive stores
+            (λ it inside.
+              let place : (it - pointer.address < size)
+                  × (it ≡ pointer.address + (it - pointer.address)) =
+                grind_qf only inside in
+              subst⁻¹ (Encodes (Describes this before) before.memory (new (it - pointer.address)))
+                (is_stored it
+                  ∙ ap (store_le seen size pointer.address word) place.1
+                  ∙ store_bytes_inside seen size pointer.address word _ place.0)
+                (spells _ place.0))
+            λ it outside.
+              is_stored it
+              ∙ store_bytes_outside seen size pointer.address word it (grind_qf only outside) in
+      let once = after_store (store_le seen size pointer.address word) λ _. refl in
+      record {
+        in_sync = λ changed is_stored. (after_store changed is_stored).0.agree;
+        grows = once.1;
+        same_parts = λ id. once.0.blocks id ∙ sym (frame.blocks id);
+        same_private =
+            store_keeps_private (setting this) before.memory pointer size size new memory
+              is_positive stores;
+      }
+
+  mod _ (old : Mir.Bytes) (loaded : load_bytes before.memory pointer size size ≡ done old) where
+    has_byte_at : (i : ℕ) → i < size → any (has_byte (pointer.address + i)) before.memory ≡ true
+    has_byte_at i inside =
+        let (id, block, _, found, has, _) =
+          loaded_from before.memory pointer size size old
+            (public_is_shared (Describes this before) before.memory pointer is_public) loaded i
+            inside in
+        any_at (has_byte (pointer.address + i)) before.memory id block found has
+
+    spells_old : Spells this before size old (load_le seen size pointer.address)
+    spells_old i inside =
+        let (id, block, _, found, has, is_byte) =
+          loaded_from before.memory pointer size size old
+            (public_is_shared (Describes this before) before.memory pointer is_public) loaded i
+            inside in
+        subst (λ it. Stands this before it (word_bytes (load_le seen size pointer.address) i))
+          is_byte
+          (subst⁻¹ (Stands this before (block.contents (pointer.address + i)))
+            (word_bytes-load_le seen size pointer.address i well_formed.has_bytes inside)
+            (agrees.agree id block (pointer.address + i) found has))
+
+    is_aligned : pointer.address % size ≡ 0
+    is_aligned =
+        let (_, checks, _) = bind_done (require (eqb (pointer.address % size) 0)) _ loaded in
+        let holds = was_required _ checks in grind_qf only holds
+
+    is_shared_byte : (it : ℕ)
+        → in_range (range pointer.address size) it ≡ true
+        → any (has_byte it) before.memory ≡ true
+    is_shared_byte it inside =
+        let place : (it - pointer.address < size)
+            × (it ≡ pointer.address + (it - pointer.address)) =
+          grind_qf only inside in
+        ap (λ at. any (has_byte at) before.memory) place.1 ∙ has_byte_at _ place.0
+
+spells_new :
+    (this : Activation) (before : MirState) (size found word : ℕ) (old : Mir.Bytes)
+    (made : Option Mir.Bytes)
+    → Spells this before size old found
+    → found < 256 ^ size
+    → ((new : Mir.Bytes) → made ≡ some new → Spells this before size new word)
+    → (made ≡ none → word % 256 ^ size ≡ found)
+    → Spells this before size (or_old old made) word
+spells_new _ _ _ _ _ _ (some new) _ _ writes _ = writes new refl
+spells_new this before size found word old none spells fits _ keeps = λ i inside.
+    subst⁻¹ (Stands this before (old i))
+      (same_low_bytes size word found (keeps refl ∙ sym (fits_size found _ fits)) i inside)
+      (spells i inside)
+
+mod _ (this : Activation) {points : Points this.mid} {mir : Bool} {now : MirState} {bytes : Bytes}
+    {slots : Slots} {number : ℕ} {words : List ℕ} {next : List ℕ → Junk → this.mid.S} where
+  pub by_atomic :
+      (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (is_locked : Bool)
+      (onward : AtomicAnswer o → Computation) (callers : List Caller) (operation : Atomic)
+      → now.thread ≡ at_builtin (on_world (Operations.atomic order o pointer size)) onward callers
+      → (this.scene.names.callee number).action ≡ atomic operation size
+      → IsLaidOut this slots now
+      → Agrees this now bytes
+      → Public this now pointer.provenance
+      → (0 < size) × (8 % size ≡ 0)
+      → get_or words 0 0 ≡ pointer.address
+      → access_of size words operation
+        ≡ atomic_access (setting this) order o is_locked (range pointer.address size)
+      → WriteAlike this now o operation size words
+      → ((found : ℕ) → found < 256 ^ size → AreWords (answer words operation found))
+      → ((old : Mir.Bytes) (found : ℕ) (later : MirState) (new : Bytes)
+          → later.thread ≡ resumed (onward (atomic_answer o old)) callers
+          → Passed this slots (λ _. false) now bytes later new
+          → found < 256 ^ size
+          → Spells this later size old found
+          → Goes this points true true later (IsFrom (next (answer words operation found)) new))
+      → Ends this points mir now bytes (call number words next)
+  by_atomic order o pointer size is_locked onward callers operation is_at is_action laid_out agrees
+        is_public has_size has_address is_access alike small rest =
+      let After : ℕ → MirState → Type 0 = λ found later.
+        (old : Mir.Bytes) × (later.thread ≡ resumed (onward (atomic_answer o old)) callers)
+        × Spells this later size old found in
+      by_access this now bytes slots number words operation size (λ _. false) After _
+        (subst⁻¹
+          (λ it.
+            IsAtomic (setting this) now.memory it
+              (atomic_access (setting this) order o is_locked (range pointer.address size)))
+          is_at
+          (is_atomic (public_is_shared (Describes this now) now.memory pointer is_public) has_size.1
+            is_locked))
+        is_action is_access laid_out agrees (ap (λ it. frames_after it now.frames) is_at)
+        (λ _ never. absurd (false≢true never)) small
+        (λ before seen thread memory to_before well_formed performed.
+          let (old, loaded, checks) =
+            bind_done (load_bytes before.memory pointer size size) _
+              (ap (λ it. perform_atomic it before.memory) (sym is_at) ∙ performed) in
+          let (_, is_number, stores) =
+            bind_done
+              (require (not (needs_a_number o) || is_some (read_number little_endian size old))) _
+              checks in
+          let made = World.written little_endian o size old in
+          let (changed, is_stored, ends) =
+            bind_done
+              (cond (may_write o) (store_bytes before.memory pointer size size (or_old old made))
+                (done before.memory))
+              _ stores in
+          let result = from_done _ _ ends in
+          let still = still_public this now before to_before.memory to_before.tables _ is_public in
+          let found = load_le seen size pointer.address in
+          let word = written size words operation found in
+          let fits = load_bytes-lt seen well_formed.has_bytes size pointer.address in
+          let spells =
+            spells_old this slots before seen pointer size to_before.is_laid_out to_before.agrees
+              well_formed still has_size.0 old loaded in
+          let shared =
+            is_shared_byte this slots before seen pointer size to_before.is_laid_out
+              to_before.agrees well_formed still has_size.0 old loaded in
+          let has_number : needs_a_number o ≡ true
+              → read_number little_endian size old ≡ some found =
+            λ needs.
+              let checked = was_required _ is_number in
+              let (n, is_n) =
+                some_found (read_number little_endian size old) (grind_qf only (needs, checked)) in
+              is_n
+              ∙ ap some (
+                  sym (
+                    spelled_number (Describes this before) before.memory size old found n spells
+                      is_n)
+                  ∙ fits_size found _ fits) in
+          let both = λ (new : Mir.Bytes).
+            alike before old new found to_before.memory to_before.tables fits spells has_number in
+          let updated =
+            subst
+              (λ it.
+                Changed this slots before seen pointer size to_before.is_laid_out to_before.agrees
+                  well_formed still has_size.0 it word)
+              (ap (λ (it : Thread × Memory). it.1) result)
+              (after_update this slots before seen pointer size to_before.is_laid_out
+                to_before.agrees well_formed still has_size.0 (may_write o) (or_old old made) word
+                changed is_stored
+                (spells_new this before size found word old made spells fits (λ new. (both new).0)
+                  (both old).1)
+                λ reads i inside.
+                  same_low_bytes size word found
+                    ((both old).1 (reads_only o size old reads) ∙ sym (fits_size found _ fits)) i
+                    inside
+                  ∙ word_bytes-load_le seen size pointer.address i well_formed.has_bytes inside) in
+          record {
+            can_access = record {
+              is_aligned =
+                  ap (λ it. it % size) has_address
+                  ∙ is_aligned this slots before seen pointer size to_before.is_laid_out
+                      to_before.agrees well_formed still has_size.0 old loaded;
+              has_no_spill = λ it low high.
+                  let taken = shared it (grind_qf only (low, high, has_address)) in
+                  by_test (is_spill this.frame it)
+                    (λ spilled.
+                      grind_qf only (taken, to_before.is_laid_out.spills_are_private it spilled))
+                    λ shown. shown;
+              is_low =
+                  let last = pointer.address + size - 1 in
+                  let taken = shared last (grind_qf only has_size.0) in
+                  omega only
+                    (has_address, has_size.0, (well_formed.is_mapped last (grind_qf only taken)).1);
+            };
+            in_sync = λ new is_new. updated.in_sync new λ it.
+                is_new it
+                ∙ ap
+                    (λ at.
+                      store_le seen size at (written size words operation (load_le seen size at))
+                        it)
+                    has_address;
+            grows = updated.grows;
+            same_parts = updated.same_parts;
+            same_private = updated.same_private;
+            is_apart = λ it hidden _.
+                by_test (in_range (range (get_or words 0 0) size) it)
+                  (λ inside.
+                    let taken = shared it (grind_qf only (inside, has_address)) in
+                    grind_qf only (taken, hidden))
+                  λ outside. outside;
+            goes_on = λ later is_thread grows extends. (old,
+                is_thread ∙ sym (ap (λ (it : Thread × Memory). it.0) result),
+                λ i inside.
+                  subst⁻¹ (λ at. Stands this later (old i) (word_bytes (load_le seen size at) i))
+                    has_address
+                    (still_stands this before later grows extends _ _ (spells i inside)));
+          })
+        λ found later new fits has_passed (old, is_thread, spells).
+          rest old found later new is_thread has_passed fits spells
+
+  pub by_fence : (onward : Unit {0} → Computation) (callers : List Caller)
+      → now.thread ≡ at_builtin (on_world fence) onward callers
+      → (this.scene.names.callee number).action ≡ atomic swap 1
+      → IsLaidOut this slots now
+      → Agrees this now bytes
+      → IsOwn this now (get_or words 0 0)
+      → ((found : ℕ) (later : MirState) (new : Bytes)
+          → later.thread ≡ resumed (onward tt) callers
+          → Passed this slots (eqb (get_or words 0 0)) now bytes later new
+          → found < 256
+          → Goes this points true true later (IsFrom (next [ found ]) new))
+      → Ends this points mir now bytes (call number words next)
+  by_fence onward callers is_at is_action laid_out agrees own rest =
+      let address = get_or words 0 0 in
+      by_access this now bytes slots number words swap 1 (eqb address)
+        (λ _ later. later.thread ≡ resumed (onward tt) callers) _
+        (subst⁻¹
+          (λ it. IsAtomic (setting this) now.memory it (Processors.updates (range address 1))) is_at
+          (is_fence own.is_hidden))
+        is_action refl laid_out agrees (ap (λ it. frames_after it now.frames) is_at)
+        (λ it same.
+          let equal : address ≡ it = grind_qf only same in subst (IsOwn this now) equal own)
+        (λ found fits. elim [ zero ↦ omega only fits | suc _ ↦ omega ])
+        (λ before seen thread memory to_before well_formed performed.
+          let result =
+            from_done _ _ (ap (λ it. perform_atomic it before.memory) (sym is_at) ∙ performed) in
+          let same : before.memory ≡ memory = ap (λ (it : Thread × Memory). it.1) result in
+          let hidden = to_before.stays_private address ∙ own.is_hidden in
+          record {
+            can_access = record {
+              is_aligned = omega only;
+              has_no_spill = λ it low high.
+                  let equal : it ≡ address = omega only (low, high) in
+                  ap (is_spill this.frame) equal ∙ own.is_seen;
+              is_low = omega only (well_formed.is_mapped address (grind_qf only hidden)).1;
+            };
+            in_sync = λ new is_new.
+                subst (λ it. Agree (Describes this before) it new) same
+                  λ id block it found has.
+                    let taken = any_at (has_byte it) before.memory id block found has in
+                    let differs : ¬ (it ≡ address) = λ equal.
+                      let also = ap (is_private (setting this) before.memory) equal ∙ hidden in
+                      grind_qf only (taken, also) in
+                    subst⁻¹ (Encodes (Describes this before) before.memory (block.contents it))
+                      (is_new it ∙ store_bytes_outside seen 1 address _ it (omega only differs))
+                      (to_before.agrees.agree id block it found has);
+            grows = subst (Grows (setting this) before.memory) same grows_reflexive;
+            same_parts = λ id. ap (λ it. own_part (setting this) it id) (sym same);
+            same_private = λ it. ap (λ m. is_private (setting this) m it) (sym same);
+            is_apart = λ _ _ fixed. grind_qf only fixed;
+            goes_on =
+                λ _ is_thread _ _. is_thread ∙ sym (ap (λ (it : Thread × Memory). it.0) result);
+          })
+        λ found later new fits has_passed is_thread. rest found later new is_thread has_passed fits

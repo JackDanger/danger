@@ -1,0 +1,296 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Junk that makes Low's registers after a call the processor's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.o3_emission.specs.Internal.Setup use
+    Setup, at_rest, base, body_rsp, entry_rsp, frame, layout, opened_rsp, resting, tight
+from Rattle.o3_emission.specs.Internal.Tracks use Room, Tracks
+from Rattle.o3_emission.specs.Lemmas.Geometry use
+    above_is_spill, area_is_below, is_spill_at, opened_is_below, top_is
+from Rattle.o3_emission.specs.Lemmas.Saved use same_at_key, saved_alike, still_reserved
+from Rattle.o3_interface.specs.Frame use KeepsSpills, top
+from Rattle.o3_interface.specs.Held use memory_of
+from Rattle.wide_low.specs.Meaning use clobber, receive, receive_all
+from Rattle.wide_run.specs.Places use Where, gpr, stack, vec
+from Rattle.wide_run.specs.Processor use word_at
+from Rattle.wide_run.specs.Run use Bytes, Junk
+from Rattle.wide_x64_low.specs.Low use Regs, any_regs, keeps
+from Rattle.x64.specs.Abi use callee_saved
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64_layout_theory.specs.Agrees use Agrees, Layout, spare, upper
+from Rattle.x64_layout_theory.specs.Laid use Each, InRegister
+from Rattle.x64_layout_theory.specs.Lemmas.Agreeing use
+    cell_ends, keep_update, receive_all_lem, span_big, word_of
+from Rattle.x64_layout_theory.specs.Lemmas.Calling use in_Travels, keeps_virtual
+from Rattle.x64_layout_theory.specs.Lemmas.Junk use
+    got-flags, got-gpr, got-outs, got_high, got_masks, got_xmm, junk, view
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from native.Bool use eqb, leb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+unfoldable pub junk_of : Layout → Core → Junk
+junk_of layout after = junk (view layout after)
+
+-- Low's registers once a call has left the processor with the core `after`.
+abbrev pub returned : Layout → Regs → (results : List Where) (after : Core) → Regs
+returned layout registers results after =
+    receive_all (clobber registers (junk_of layout after)) results (map (word_at after) results)
+
+-- The two have the same real registers, but for the stack pointer.
+record AreAlike (core : Core) (registers : Regs) : Type 0 where
+  gprs : (number : ℕ) → number < 32 → ¬ (number ≡ rsp) → core.gpr number ≡ registers.gpr number
+  xmms : (number : ℕ) → number < 32 → core.vec number ≡ registers.vec number
+
+alike_received : (core : Core) (registers : Regs) (place : Where)
+    → InRegister place
+    → AreAlike core registers
+    → AreAlike core (receive registers place (word_at core place))
+alike_received core registers (gpr to) real alike = record {
+  gprs = λ number small other.
+      alike.gprs number small other
+      ∙ sym (keep_update registers.gpr to _ number λ same. rw same (alike.gprs to real.0 real.1));
+  xmms = alike.xmms;
+}
+alike_received core registers (vec to) real alike = record {
+  gprs = alike.gprs;
+  xmms = λ number small.
+      alike.xmms number small
+      ∙ sym (keep_update registers.vec to _ number λ same. rw (same, ← alike.xmms to real) omega);
+}
+alike_received _ _ (stack _) never _ = absurd never
+
+alike_received_all : (core : Core) (places : List Where) (registers : Regs)
+    → Each InRegister places
+    → AreAlike core registers
+    → AreAlike core (receive_all registers places (map (word_at core) places))
+alike_received_all _ [] _ _ alike = alike
+alike_received_all core (place ∷ rest) registers real alike =
+    alike_received_all core rest _ real.1 (alike_received core registers place real.0 alike)
+
+is_real : (number : ℕ) → number < 32 → leb 32 number ≡ false
+is_real number small = grind_qf
+
+is_virtual : (number : ℕ) → leb 32 (32 + number) ≡ true
+is_virtual number = grind_qf
+
+mod _ (layout : Layout) (registers : Regs) (after : Core) (fits : IsWellFormed after)
+    (saved : map after.gpr callee_saved ≡ map registers.gpr callee_saved) where
+  alike_clobbered : AreAlike after (clobber registers (junk_of layout after))
+  unfolding clobber junk_of
+  alike_clobbered = record {
+    gprs = λ number small other. by number small other (keeps number) refl;
+    xmms = λ number small. rw (is_real number small) (sym (got_xmm layout after fits number small));
+  }
+    where
+      by : (number : ℕ)
+          → number < 32
+          → ¬ (number ≡ rsp)
+          → (is_kept : Bool) → keeps number ≡ is_kept
+          → after.gpr number
+            ≡ cond is_kept (registers.gpr number) ((any_regs (junk_of layout after)).gpr number)
+      by number small other true is_kept =
+          let not_rsp : eqb number rsp ≡ false = grind_qf only other in
+          let is_saved = rw (not_rsp, is_real number small) at is_kept in
+          same_at_key after.gpr registers.gpr callee_saved number saved (grind_qf only is_saved)
+      by number small _ false _ = sym (got-gpr layout after fits number small)
+
+mod _ (layout : Layout) (registers : Regs) (results : List Where) (after : Core)
+    (in_registers : Each InRegister results) (fits : IsWellFormed after)
+    (saved : map after.gpr callee_saved ≡ map registers.gpr callee_saved) where
+  alike_returned : AreAlike after (returned layout registers results after)
+  alike_returned =
+      alike_received_all after results _ in_registers
+        (alike_clobbered layout registers after fits saved)
+
+  pub returned_gpr : (number : ℕ)
+      → number < 32
+      → ¬ (number ≡ rsp)
+      → after.gpr number ≡ (returned layout registers results after).gpr number
+  returned_gpr = alike_returned.gprs
+
+  pub returned_xmm : (number : ℕ)
+      → number < 32
+      → after.vec number ≡ (returned layout registers results after).vec number
+  returned_xmm = alike_returned.xmms
+
+words_in_registers : (layout : Layout) (core : Core) (places : List Where)
+    → Each InRegister places
+    → map (word_at core) places ≡ map (word_of layout core) places
+words_in_registers _ _ [] _ = refl
+words_in_registers layout core (gpr number ∷ rest) real =
+    ap (core.gpr number ∷◌) (words_in_registers layout core rest real.1)
+words_in_registers layout core (vec number ∷ rest) real =
+    ap (core.vec number % 2 ^ 64 ∷◌) (words_in_registers layout core rest real.1)
+words_in_registers _ _ (stack _ ∷ _) real = absurd real.0
+
+mod _ (it : Setup) (room : Room it) (from : ℕ) (before after : Bytes)
+    (kept : KeepsSpills (frame it) from before after) where
+  -- What lies above the area is kept.
+  pub keeps_load : (size address : ℕ)
+      → from ≤ address
+      → base it + it.function.area ≤ address
+      → address + size ≤ top (frame it)
+      → load_bytes after size address ≡ load_bytes before size address
+  keeps_load size address late above below =
+      load_bytes_alike after before size address address λ k small. kept (address + k) omega (
+        is_spill_at it room (address + k) (omega only (above, room.is_deep))
+          (omega only (below, small)) (inr (omega only above)))
+
+  pub keeps_top : (address : ℕ)
+      → from ≤ address
+      → opened_rsp it ≤ address
+      → address ≤ entry_rsp it
+      → load_bytes after 8 address ≡ load_bytes before 8 address
+  keeps_top address late above below = load_bytes_alike after before 8 address address λ k small.
+      kept (address + k) omega (
+        above_is_spill it room (address + k) (omega only above)
+          (omega only (below, small, top_is it)))
+
+-- `after` is any core that keeps what a callee has to.
+mod _ (it : Setup) (registers : Regs) (first : ℕ → ℕ) (bytes : Bytes) (core after : Core)
+    (fits : IsWellFormed after) (has_rsp : after.gpr rsp ≡ core.gpr rsp)
+    (saved : map after.gpr callee_saved ≡ map core.gpr callee_saved)
+    (tracks : Tracks it registers first bytes core)
+    (kept : KeepsSpills
+      (frame it)
+      (body_rsp it + 8 * (layout it).outgoing)
+      core.mem after.mem) where
+  keeps_cell : (size offset address : ℕ)
+      → address ≡ core.gpr rsp + offset
+      → offset + size ≤ (layout it).top + 8 + 8 * (layout it).incoming
+      → 8 * (layout it).outgoing + (layout it).area ≤ offset
+      → load_bytes core.mem size address ≡ load_bytes after.mem size address
+  keeps_cell size offset address is_at ends starts = sym (
+      keeps_load it tracks.room _ core.mem after.mem kept size address
+        (omega only (is_at, starts, tracks.has_rsp))
+        (omega only (is_at, starts, tracks.has_rsp, it.laid.area))
+        (omega only (is_at, ends, tracks.has_rsp, tracks.room.has_top, top_is it,
+          opened_is_below it tracks.room)))
+
+  -- Low's registers are the processor's, and its cells are as they were.
+  pub record AreResumed (now : Regs) : Type 0 where
+    pub gprs : (number : ℕ) → number < 32 → after.gpr number ≡ now.gpr number
+    pub xmms : (number : ℕ) → number < 32 → after.vec number ≡ now.vec number
+    pub highs : (number : ℕ)
+        → number < 32
+        → upper (layout it) (after.high number) ≡ upper (layout it) (now.high number)
+    pub flags : after.flags ≡ now.flags
+    pub masks : after.mask ≡ now.mask
+    pub cells : (k : ℕ) → now.gpr (32 + k) ≡ registers.gpr (32 + k)
+    pub vectors : (k : ℕ) → now.vec (32 + k) ≡ registers.vec (32 + k)
+    pub uppers : (k : ℕ) → now.high (32 + k) ≡ registers.high (32 + k)
+    pub ins : now.ins ≡ registers.ins
+    pub outs : (k : ℕ)
+        → k < (layout it).outgoing
+        → now.outs k ≡ load_bytes after.mem 8 (after.gpr rsp + 8 * k)
+
+  abbrev AgreesAfter : Regs → Type 0
+  AgreesAfter now =
+      Agrees (layout it) now (memory_of (tight it) (resting it) after.mem) (at_rest it after)
+
+  agrees : (now : Regs) → AreResumed now → AgreesAfter now
+  agrees now resumed =
+      let old = tracks.agrees in
+      let apart = it.laid.apart in
+      record {
+        fits = fits;
+        gprs = resumed.gprs;
+        xmms = resumed.xmms;
+        highs = resumed.highs;
+        flags = resumed.flags;
+        masks = resumed.masks;
+        cells = λ k small.
+            rw (resumed.cells k, has_rsp)
+              (old.cells k small
+                ∙ keeps_cell 8 ((layout it).cells + 8 * k) _ omega (omega only (small, apart))
+                    (omega only apart));
+        vectors = λ k small.
+            let ends = cell_ends apart k (layout it).nvectors small in
+            let big = span_big apart in
+            rw (resumed.vectors k, has_rsp)
+              (old.vectors k small
+                ∙ keeps_cell 16 ((layout it).vectors + (layout it).span * k) _ omega
+                    (omega only (ends, big, apart)) (omega only apart));
+        uppers = λ k small.
+            let ends = cell_ends apart k (layout it).nvectors small in
+            let big = span_big apart in
+            rw (resumed.uppers k, has_rsp)
+              (old.uppers k small
+                ∙ keeps_cell (spare (layout it)) ((layout it).vectors + (layout it).span * k + 16) _
+                    omega (omega only (ends, big, apart)) (omega only apart));
+        ins = λ k small.
+            rw (resumed.ins, has_rsp)
+              (old.ins k small
+                ∙ keeps_cell 8 ((layout it).top + 8 + 8 * k) _ omega (omega only small)
+                    (omega only apart));
+        outs = resumed.outs;
+        usable = λ _ _. refl;
+        held = refl;
+        rom = old.rom;
+        frame = rw has_rsp old.frame;
+        hidden = rw has_rsp old.hidden;
+        high = rw has_rsp old.high;
+      }
+
+  tracks_agreeing : (now : Regs) → AgreesAfter now → Tracks it now first after.mem after
+  tracks_agreeing _ agreed =
+      let room = tracks.room in
+      let below = opened_is_below it room in
+      let low : body_rsp it + 8 * (layout it).outgoing ≤ opened_rsp it =
+        omega only (area_is_below it room) in
+      record {
+        room = room;
+        agrees = agreed;
+        has_rsp = has_rsp ∙ tracks.has_rsp;
+        reserved = still_reserved it core after saved tracks.reserved;
+        saved = tracks.saved;
+        has_return_address =
+            keeps_top it room _ core.mem after.mem kept (entry_rsp it) (omega only (low, below))
+              below omega
+            ∙ tracks.has_return_address;
+        has_saved_rsp = λ lowered.
+            keeps_top it room _ core.mem after.mem kept (opened_rsp it) low omega below
+            ∙ tracks.has_saved_rsp lowered;
+      }
+
+  pub tracks_resumed : (now : Regs) → AreResumed now → Tracks it now first after.mem after
+  tracks_resumed now resumed = tracks_agreeing now (agrees now resumed)
+
+  clobbered : AreResumed (clobber registers (junk_of (layout it) after))
+  unfolding clobber junk_of
+  clobbered =
+      let old = tracks.agrees in
+      let alike =
+        alike_clobbered (layout it) registers after fits
+          (saved ∙ saved_alike core.gpr registers.gpr λ number small _. old.gprs number small) in
+      record {
+        gprs = λ number small. elim (ℕ_discrete number rsp) [
+          | yes same ↦ rw same (has_rsp ∙ old.gprs rsp omega)
+          | no other ↦ alike.gprs number small other
+        ];
+        xmms = alike.xmms;
+        highs = λ number small.
+            rw (is_real number small, got_high (layout it) after fits number small) refl;
+        flags = sym (got-flags (layout it) after fits);
+        masks = sym (got_masks (layout it) after fits);
+        cells = λ k. rw (keeps_virtual k) refl;
+        vectors = λ k. rw (is_virtual k) refl;
+        uppers = λ k. rw (is_virtual k) refl;
+        ins = refl;
+        outs = λ k _. got-outs (layout it) after fits k;
+      }
+
+  pub tracks_again : (results : List Where)
+      → Each InRegister results
+      → Tracks it (returned (layout it) registers results after) first after.mem after
+  tracks_again results in_registers = tracks_agreeing _ (
+      rw (words_in_registers (layout it) (at_rest it after) results in_registers)
+        (receive_all_lem results _ (agrees _ clobbered) (in_Travels _ results in_registers)))

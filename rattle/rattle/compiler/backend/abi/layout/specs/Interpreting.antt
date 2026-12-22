@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Types` promises an interpreter.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Errors use Gives
+from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Internal.Arrays use shape_of_elements
+from Rattle.layout.specs.Internal.Lookups use scalar_at, shape_for, size_for
+from Rattle.layout.specs.Internal.Memos use FixedItems, Includes
+from Rattle.layout.specs.Internal.Nodes use Explains
+from Rattle.layout.specs.Internal.Owning use IsScalarOrKept
+from Rattle.layout.specs.Internal.Ranges use IsAt, Knows, KnowsAll
+from Rattle.layout.specs.Shape use at_field, offsets_in, types_in
+from Rattle.layout.specs.Types.Memo use Memo
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.specs.Types.Table use Table
+from Rattle.layout.types use
+    concrete-Concrete as Concrete, concrete-Node as Node, error-Error as Error, types-View as View
+from Rattle.mir.specs.Meaning use ty_of
+from RattleDenotation.Expressions use method_of
+from RattleGenerated.Prelude use Result, ⊤
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Target use x86_64
+use RattleLanguage.Types
+from RattleLanguage.Types use
+    Declarations, GenericArgs, a_const, array_of, from_args, instance_of, lookup, maybe_uninit_of,
+    scalar, simd_of, to_args, witness_of
+from RattleLanguage.Value use Callee
+from native.List use length
+from std.Bool use true
+from std.List use List, List as Vec, [], map, ◌∷◌
+use std.Option as maybe
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- The model of `Types`.
+pub record Known : Type 0 where
+  pub items : FixedItems
+  pub nodes : List Node
+  pub memo : Memo
+
+abbrev pub known_of : {R : Type 0} → FixedItems → Table R → Known
+known_of items table = record { items = items; nodes = table.nodes; memo = table.kept.memo }
+
+abbrev pub IsMeaningOf : Meaning → Known → Type 0
+IsMeaningOf m known = Includes m.program known.items × Explains m known.nodes
+
+-- The handle can have come from this table. Every scalar's can.
+abbrev pub Owns : Known → Concrete → Type 0
+Owns known = Knows known.nodes
+
+abbrev pub OwnsAll : Known → List (Result Concrete Error) → Type 0
+OwnsAll known = KnowsAll known.nodes
+
+abbrev pub IsLaidOut : Known → Concrete → Type 0
+IsLaidOut known = IsScalarOrKept known.memo
+
+-- These need no meaning, and `Learns` keeps them.
+abbrev pub size_in : Known → Concrete → Option ℕ
+size_in known = size_for known.memo
+
+abbrev pub shape_in : Known → Concrete → Option Shape
+shape_in known = shape_for known.memo
+
+-- What `view` gives.
+abbrev pub Shows : Known → Concrete → View → Type 0
+Shows _ handle (View.Scalar ty) = scalar_at handle ≡ Some ty
+Shows known handle (View.Array element count) =
+    IsAt known.nodes handle.index (Node.Array element count)
+Shows known handle (View.Simd lane count) = IsAt known.nodes handle.index (Node.Simd lane count)
+Shows known handle (View.MaybeUninit inner) = IsAt known.nodes handle.index (Node.MaybeUninit inner)
+Shows known handle (View.Instance id) =
+    (list : ℕ) × IsAt known.nodes handle.index (Node.Instance list id)
+Shows known handle (View.Const number) = IsAt known.nodes handle.index (Node.Const number)
+Shows known handle (View.Witness id) =
+    (list : ℕ) × IsAt known.nodes handle.index (Node.Witness list id)
+
+pub record EndsWithin (known : Known) (field : Concrete) (offset size : ℕ) : Type 0 where
+  pub owned : Owns known field
+  pub own : ℕ
+  pub has_size : size_in known field ≡ Some own
+  pub ends : offset + own ≤ size
+
+-- The tag and the fields lie inside a value of this size.
+pub record IsInside (known : Known) (shape : Shape) (size : ℕ) : Type 0 where
+  pub tag : shape.tag.offset + shape.tag.size ≤ size
+  pub field : (variant index offset : ℕ) (ty : Concrete)
+      → at_field (offsets_in shape.parts) variant index ≡ some offset
+      → at_field (types_in shape.parts) variant index ≡ some ty
+      → EndsWithin known ty offset size
+
+abbrev pub HasElements : Known → (ty element : Concrete) (count : ℕ) → Type 0
+HasElements known ty element count =
+    (size : ℕ) × (shape_in known ty ≡ Some (shape_of_elements element size count))
+
+-- This is true of every `Types`.
+pub record IsTidy (known : Known) : Type 0 where
+  pub inside : (ty : Concrete) (shape : Shape)
+      → shape_in known ty ≡ Some shape
+      → (size : ℕ) × (size_in known ty ≡ Some size) × IsInside known shape size
+  pub untagged : (ty : Concrete) (shape : Shape) (variant : ℕ)
+      → shape_in known ty ≡ Some shape
+      → shape.untagged ≡ Some variant
+      → variant < length (offsets_in shape.parts)
+  pub array : (ty element : Concrete) (count : ℕ)
+      → Shows known ty (View.Array element count)
+      → is_some (size_in known ty) ≡ true
+      → HasElements known ty element count
+  pub simd : (ty lane : Concrete) (count : ℕ)
+      → Shows known ty (View.Simd lane count)
+      → is_some (size_in known ty) ≡ true
+      → HasElements known ty lane count
+  pub instance : (ty : Concrete) (id : ℕ)
+      → Shows known ty (View.Instance id)
+      → is_some (size_in known ty) ≡ true
+      → is_some (shape_in known ty) ≡ true
+  pub const :
+      (ty : Concrete) (number : ℕ) → Shows known ty (View.Const number) → size_in known ty ≡ None
+  pub witness :
+      (ty : Concrete) (id : ℕ) → Shows known ty (View.Witness id) → size_in known ty ≡ None
+
+-- This is true of every `Types`. So a program that has the items also has a meaning of it.
+abbrev pub HasMeanings : Known → Type 0
+HasMeanings known =
+    (program : Declarations)
+    → program.target ≡ x86_64
+    → (m : Meaning) × (m.program ≡ program) × Explains m known.nodes
+
+pub record Learns (old new : Known) (P : Meaning → Type 0) : Type 0 where
+  pub items : new.items ≡ old.items
+  pub owns : (handle : Concrete) → Owns old handle → Owns new handle
+  pub laid_out : (ty : Concrete) → IsLaidOut old ty → IsLaidOut new ty
+  pub shows : (handle : Concrete) (view : View) → Shows old handle view → Shows new handle view
+  pub sizes : (ty : Concrete) (size : ℕ) → size_in old ty ≡ Some size → size_in new ty ≡ Some size
+  pub shapes :
+      (ty : Concrete) (shape : Shape) → shape_in old ty ≡ Some shape → shape_in new ty ≡ Some shape
+  pub at : (m : Meaning) → IsMeaningOf m new → IsMeaningOf m old × P m
+
+abbrev pub IsViewOf : Meaning → Types.Concrete → View → Type 0
+IsViewOf m value (View.Scalar ty) = value ≡ scalar (ty_of ty)
+IsViewOf m value (View.Array element count) = value ≡ array_of (value_of m element) count
+IsViewOf m value (View.Simd lane count) = value ≡ simd_of (value_of m lane) count
+IsViewOf m value (View.MaybeUninit inner) = value ≡ maybe_uninit_of (value_of m inner)
+IsViewOf m value (View.Instance id) = (arguments : GenericArgs) × (value ≡ instance_of id arguments)
+IsViewOf m value (View.Const number) = value ≡ a_const number
+IsViewOf m value (View.Witness id) = (arguments : GenericArgs) × (value ≡ witness_of id arguments)
+
+abbrev pub OwnsParts : Known → View → Type 0
+OwnsParts known (View.Array element _) = Owns known element
+OwnsParts known (View.Simd lane _) = Owns known lane
+OwnsParts known (View.MaybeUninit inner) = Owns known inner
+OwnsParts _ _ = ⊤
+
+abbrev pub least_arguments : View → ℕ
+least_arguments (View.Array _ _) = 1
+least_arguments (View.Simd _ _) = 1
+least_arguments (View.MaybeUninit _) = 1
+least_arguments _ = 0
+
+-- Only a witness has these.
+abbrev pub arguments_of : Types.Concrete → maybe.Option (List Types.Concrete)
+arguments_of (witness_of _ arguments) = some (from_args arguments)
+arguments_of _ = none
+
+abbrev pub argument_count_of : (witness : Types.Concrete) → maybe.Option ℕ
+argument_count_of witness = bind (arguments_of witness) λ arguments. some (length arguments)
+
+abbrev pub argument_of : (witness : Types.Concrete) (index : ℕ) → maybe.Option Types.Concrete
+argument_of witness index =
+    bind (arguments_of witness) λ arguments. lookup (map some arguments) index
+
+abbrev pub IsMethod :
+    Meaning
+    → (witness : Types.Concrete) (trait index : ℕ) → Result (ℕ × Vec Concrete) Error
+    → Type 0
+IsMethod m witness trait index result =
+    Gives {B = Callee} result
+      (λ (it : ℕ × Vec Concrete). record { id = it.0; generic_args = map (value_of m) it.1 })
+      (method_of m.program witness trait index [])

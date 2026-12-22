@@ -1,0 +1,142 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `control.rt` may do to a body: anything that makes the same statements run in the same order.
+--
+-- The new body steps through the source's points. It may have other blocks, and may hold the code of
+-- one point any number of times.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Statement, Ty, abort, arm, assign, block, bulk, call, exit, label,
+    loop, otherwise, read_constant, return, skip, store, switch, unreachable, vector, with_storage,
+    ◌⨾◌
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- What is left to run, at some place in the source.
+pub data Point : Type 0 where
+  -- A body inside this many `with_storage`s, with the points that its end and its exits lead to.
+  start_of : (storages : ℕ) → Body → (next : Point) (exits : (depth : ℕ) → Point) → Point
+  again : (loop_start : Point) → Point
+  nowhere : Point  -- past the end of the function
+
+abbrev pub push : (innermost : Point) (outer : ℕ → Point) → ℕ → Point
+push innermost _ zero = innermost
+push _ outer (suc depth) = outer depth
+
+abbrev pub top_of : (storages : ℕ) (repeated : Body) (next : Point) (exits : ℕ → Point) → Point
+top_of n repeated next exits = again (start_of n (loop repeated ⨾ skip) next exits)
+
+abbrev pub is_straight : Statement → Bool
+is_straight (assign _ _) = true
+is_straight (store _ _) = true
+is_straight (vector _ _) = true
+is_straight (bulk _ _ _) = true
+is_straight (call _ _ _) = true
+is_straight (read_constant _ _ _ _) = true
+is_straight (label _) = true
+is_straight _ = false
+
+abbrev pub ends_function : Statement → Bool
+ends_function (return _) = true
+ends_function (abort _) = true
+ends_function unreachable = true
+ends_function _ = false
+
+abbrev pub bodies_of : Arms → List Body
+bodies_of (arm _ body rest) = body ∷ bodies_of rest
+bodies_of (otherwise body) = [ body ]
+
+abbrev pub with_bodies : Arms → (ℕ → Body) → Arms
+with_bodies (arm keys _ rest) new = arm keys (new 0) (with_bodies rest λ i. new (suc i))
+with_bodies (otherwise _) new = otherwise (new 0)
+
+-- A branch, its arms, and the same branch with other arms.
+pub data IsBranch : Statement → List Body → ((ℕ → Body) → Statement) → Type 0 where
+  is_cond : (test : Operand) (on_true on_false : Body)
+      → IsBranch
+          (Statement.cond test on_true on_false)
+          [ on_true, on_false ]
+          λ new. Statement.cond test (new 0) (new 1)
+  is_switch : (test : Operand) (arms : Arms)
+      → IsBranch (switch test arms) (bodies_of arms) λ new. switch test (with_bodies arms new)
+
+-- Starting the body is the same as being at the point.
+pub data IsAt (n : ℕ) (next : Point) (exits : ℕ → Point) : Body → Point → Type 0 where
+  at_start : (body : Body) → IsAt n next exits body (start_of n body next exits)
+  at_end : IsAt n next exits skip next
+  at_exit : (depth : ℕ) (rest : Body) → IsAt n next exits (exit depth ⨾ rest) (exits depth)
+
+-- A new body does what the source does from a point. It is inside `n` storages, and its own end and
+-- exits lead to `fall` and `blocks`. It runs only code that was inside `n` storages too.
+pub data Implements : (n : ℕ) (fall : Point) (blocks : ℕ → Point) → Point → Body → Type 0 where
+  falls : {n : ℕ} {fall : Point} {blocks : ℕ → Point} → Implements n fall blocks fall skip
+  jumps : {n : ℕ} {fall : Point} {blocks : ℕ → Point} (depth : ℕ)
+      → Implements n fall blocks (blocks depth) (exit depth ⨾ skip)
+  joins : {n : ℕ} {fall from : Point} {blocks : ℕ → Point} (between : Point) (first second : Body)
+      → Implements n between blocks from first
+      → Implements n fall blocks between second
+      → Implements n fall blocks from (append first second)
+  adds_block : {n : ℕ} {fall from : Point} {blocks : ℕ → Point} {new : Body}
+      → Implements n fall (push fall blocks) from new
+      → Implements n fall blocks from (block new ⨾ skip)
+  moves_on : {n : ℕ} {fall next to : Point} {blocks exits : ℕ → Point} {old new : Body}
+      → IsAt n next exits old to
+      → Implements n fall blocks to new
+      → Implements n fall blocks (start_of n old next exits) new
+  takes_first :
+      {n : ℕ} {fall next after : Point} {blocks exits : ℕ → Point} {first : Statement}
+      {rest new : Body}
+      → IsAt n next exits rest after
+      → Implements n fall blocks (start_of n (first ⨾ skip) after exits) new
+      → Implements n fall blocks (start_of n (first ⨾ rest) next exits) new
+  -- The rest are for a body of one statement.
+  copies : {n : ℕ} {next : Point} {blocks exits : ℕ → Point} (it : Statement)
+      → is_straight it ≡ true
+      → Implements n next blocks (start_of n (it ⨾ skip) next exits) (it ⨾ skip)
+  ends : {n : ℕ} {fall next : Point} {blocks exits : ℕ → Point} (it : Statement)
+      → ends_function it ≡ true
+      → Implements n fall blocks (start_of n (it ⨾ skip) next exits) (it ⨾ skip)
+  drops_block : {n : ℕ} {fall next : Point} {blocks exits : ℕ → Point} {old new : Body}
+      → Implements n fall blocks (start_of n old next (push next exits)) new
+      → Implements n fall blocks (start_of n (block old ⨾ skip) next exits) new
+  branches :
+      {n : ℕ} {fall next : Point} {blocks exits : ℕ → Point} {it : Statement} {arms : List Body}
+      {rebuild : (ℕ → Body) → Statement}
+      → IsBranch it arms rebuild
+      → (new : ℕ → Body)
+      → ((i : ℕ) (old : Body)
+          → get_elem? arms i ≡ some old
+          → Implements n fall blocks (start_of n old next exits) (new i))
+      → Implements n fall blocks (start_of n (it ⨾ skip) next exits) (rebuild new ⨾ skip)
+  drops_branch :
+      {n : ℕ} {fall next : Point} {blocks exits : ℕ → Point} {it : Statement} {arms : List Body}
+      {rebuild : (ℕ → Body) → Statement} {new : Body}
+      → IsBranch it arms rebuild
+      → ((i : ℕ) (old : Body)
+          → get_elem? arms i ≡ some old
+          → Implements n fall blocks (start_of n old next exits) new)
+      → Implements n fall blocks (start_of n (it ⨾ skip) next exits) new
+  loops : {n : ℕ} {fall next : Point} {blocks exits : ℕ → Point} {old new : Body}
+      → Implements n
+          (top_of n old next exits)
+          (push (top_of n old next exits) blocks)
+          (start_of n old (top_of n old next exits) (push (top_of n old next exits) exits))
+          new
+      → Implements n fall blocks (start_of n (loop old ⨾ skip) next exits) (loop new ⨾ skip)
+  allocates :
+      {n : ℕ} {fall next : Point} {blocks exits : ℕ → Point} {old new : Body} (pointer : Local)
+      (ty : Ty)
+      → Implements (suc n) fall blocks (start_of (suc n) old next exits) new
+      → Implements n fall blocks
+          (start_of n (with_storage pointer ty old ⨾ skip) next exits)
+          (with_storage pointer ty new ⨾ skip)
+
+-- For a function's whole body.
+abbrev pub Rearranges : (new old : Body) → Type 0
+Rearranges new old = Implements 0 nowhere (λ _. nowhere) (start_of 0 old nowhere λ _. nowhere) new

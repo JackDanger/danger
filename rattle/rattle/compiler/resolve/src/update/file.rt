@@ -1,0 +1,333 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Resolving one file again, against the rest of its crate as it stands.
+
+use crate::collect::Source;
+use crate::collect::blocks::body_with_items;
+use crate::collect::tests::is_second_name;
+use crate::macros::macro_derives;
+use crate::names::Opened;
+use crate::resolver::resolve_file;
+use crate::terms::trait_of;
+use crate::update::difference::{Difference, Place, missing_bindings};
+use crate::update::{Contents, Entry, text_before};
+use crate::{Changes, Definitions, Location};
+use base::{ItemId, Span};
+use pool::Pool;
+use std::collections::HashSet;
+use syntax::{ItemKind, Visibility};
+use types::{Head, Item, Ty};
+
+impl Definitions {
+    /// Like [`Self::update_functions`], but it also takes new items and imports, and changes to fields.
+    pub fn update_file<'s>(
+        &mut self,
+        old: Source<'_>,
+        located: &[(ItemId, Span)],
+        new: Source<'s>,
+        pool: &Pool,
+    ) -> Option<(Changes, Vec<Location<'s>>)> {
+        let (before, after) = (Contents::of(old)?, Contents::of(new)?);
+        let is_leaf = before.is_leaf() && after.is_leaf();
+        if self.is_core()
+            || self.changes_claim(new)
+            || self.depends_on_reach
+            || !self.places.is_empty()
+            || self.depends_on_macros(old)
+            || self.depends_on_macros(new)
+            || before.has_macros(old)
+            || after.has_macros(new)
+            || before.has_extern_block()
+            || after.has_extern_block()
+            || before.crate_wide() != after.crate_wide()
+            || !is_subsequence(
+                &before.outlines(old.text(), is_leaf)?,
+                &after.outlines(new.text(), is_leaf)?,
+            )
+        {
+            return None;
+        }
+
+        let modules = before.modules(old.module());
+        if is_used_by_other_outlines(self, located) || imports_impls(self, &modules) {
+            return None;
+        }
+
+        let earlier = removal(self, &modules, located).swap(self);
+        let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
+        for (item, _) in &earlier.added {
+            // A family's hidden trait is found without a path, so it has to go.
+            if matches!(item.kind(), types::ItemKind::Trait(_))
+                && item.generics().inherited() == 0
+            {
+                self.keep_stale(item);
+            }
+        }
+
+        let globs = self.names().globs().to_vec();
+        let mut others = globs.clone();
+        others.retain(|glob| !modules.contains(&glob.0));
+        let glob_count = others.len();
+        self.names_mut().set_globs(others);
+
+        let locations = resolve_file(self, new, pool);
+        let has_traits = self.forget_stale();
+        let has_same_globs =
+            matches!(self.names().globs().get(glob_count..), Some(found) if are_globs_of(found, &globs, &modules));
+
+        self.names_mut().set_globs(globs);
+        let only_added = item_count <= self.items().added().len()
+            && binding_count <= self.names().added().len();
+        let later = removal_from(self, item_count, binding_count).swap(self);
+        let restored = earlier.swap(self);
+
+        let locations = locations.filter(|_| has_same_globs && only_added && has_traits)?;
+        let place = if is_leaf {
+            Place::LeafFile
+        } else {
+            Place::File
+        };
+        let changes = compare(self, &restored, later)?.apply(self, place)?;
+        Some((changes, locations))
+    }
+}
+
+impl<'s> Contents<'s> {
+    /// Whether only this file can see its imports.
+    fn is_leaf(&self) -> bool {
+        self.others.iter().all(|entry| match entry.item.kind() {
+            ItemKind::Use(_) => matches!(entry.item.visibility(), Visibility::Private),
+            ItemKind::Module { items, .. } => items.is_some(),
+            _ => true,
+        })
+    }
+
+    /// Whether it defines a macro, or leads to an expansion.
+    pub(super) fn has_macros(&self, source: Source<'s>) -> bool {
+        for entry in &self.others {
+            if is_about_macros(source, entry.item) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn has_extern_block(&self) -> bool {
+        self.others.iter().any(|entry| matches!(entry.item.kind(), ItemKind::Extern { .. }))
+    }
+
+    /// The items that are only read when the whole crate resolves, each with where it is.
+    pub(super) fn crate_wide(&self) -> Vec<(ItemId, Option<usize>, String)> {
+        let mut found = self.crate_wide_functions();
+        for entry in &self.others {
+            if entry.item.is_const()
+                || is_linked_by_name(entry.item)
+                || crate::attributes::find(entry.item.attributes(), "test").is_some()
+                || matches!(
+                    entry.item.kind(),
+                    ItemKind::Const { .. } | ItemKind::Static { .. } | ItemKind::InnerAttribute(_)
+                )
+            {
+                found.push((entry.module, entry.parent, String::from(entry.header)));
+            }
+        }
+        found
+    }
+
+    /// The same, among the plain functions.
+    pub(super) fn crate_wide_functions(&self) -> Vec<(ItemId, Option<usize>, String)> {
+        let mut found = Vec::new();
+        for entry in &self.functions {
+            if is_linked_by_name(entry.item) {
+                found.push((entry.module, entry.parent, String::from(entry.header)));
+            }
+        }
+        found
+    }
+
+    /// The text that has to stay. Otherwise two files could come to define something by each other, and
+    /// the one that isn't resolved again would supply the old answer.
+    fn outlines(&self, text: &'s str, is_leaf: bool) -> Option<Vec<(ItemId, &'s str)>> {
+        let mut outlines = Vec::new();
+        for entry in &self.others {
+            match entry.item.kind() {
+                ItemKind::Function(_) => {}
+                ItemKind::Use(_) if is_leaf => {}
+                _ => outlines.push((entry.module, without_fields(text, entry)?)),
+            }
+        }
+        Some(outlines)
+    }
+
+    pub(super) fn modules(&self, outermost: ItemId) -> HashSet<ItemId> {
+        let mut modules = HashSet::new();
+        modules.insert(outermost);
+        for entry in &self.others {
+            if let ItemKind::Module {
+                name,
+                items: Some(_),
+            } = entry.item.kind()
+            {
+                modules.insert(entry.module.child(name.as_str()));
+            }
+        }
+        modules
+    }
+}
+
+/// A `main` may bring the default allocator, and only one item may define what another crate declares.
+fn is_linked_by_name(item: syntax::Item<'_>) -> bool {
+    crate::collect::is_named_main(item) || crate::attributes::defined_path(item).is_some()
+}
+
+fn is_about_macros<'s>(source: Source<'s>, item: syntax::Item<'s>) -> bool {
+    matches!(
+        item.kind(),
+        ItemKind::MacroRules { .. } | ItemKind::ExternCrate { .. }
+    ) || source.needs_expanding(item)
+        || body_with_items(item).is_some()
+        || macro_derives(item).is_ok_and(|paths| !paths.is_empty())
+}
+
+fn without_fields<'s>(text: &'s str, entry: &Entry<'s>) -> Option<&'s str> {
+    let start = match entry.item.kind() {
+        ItemKind::Enum(it) if !it.variants().is_empty() => text_before(
+            text,
+            entry.item.span(),
+            Some(it.variants().element(0).name().span()),
+        )?,
+        ItemKind::Struct(_) | ItemKind::Enum(_) => entry.header,
+        _ => return Some(entry.header),
+    };
+    Some(start.rsplit_once("{").map_or(start, |(outline, _)| outline))
+}
+
+fn is_subsequence(mut part: &[(ItemId, &str)], whole: &[(ItemId, &str)]) -> bool {
+    for &(module, text) in whole {
+        if matches!(part.first(), Some(next) if next.0 == module && next.1 == text) {
+            part = &part[1..];
+        }
+    }
+    part.is_empty()
+}
+
+/// A finished outline could lead the file's own to one of its traits or impls before that is back.
+fn is_used_by_other_outlines(definitions: &Definitions, located: &[(ItemId, Span)]) -> bool {
+    let mut own = HashSet::new();
+    for &(id, _) in located {
+        own.insert(id);
+    }
+    definitions
+        .items()
+        .added()
+        .iter()
+        .any(|item| relies_on(item, &own) && !own.contains(&item.id()))
+}
+
+pub(super) fn imports_impls(definitions: &Definitions, modules: &HashSet<ItemId>) -> bool {
+    modules
+        .iter()
+        .any(|module| !definitions.imported_impls(*module).is_empty())
+}
+
+/// An impl is found through its trait, so that one doesn't count.
+fn relies_on(item: &Item, ids: &HashSet<ItemId>) -> bool {
+    let table = item.own_table();
+    let implemented = match item.kind() {
+        types::ItemKind::Function(_) => return false,
+        types::ItemKind::Impl(it) => it
+            .implements()
+            .and_then(|bound| trait_of(table.head_at(bound))),
+        _ => None,
+    };
+
+    for index in 0..table.len() {
+        if let Head::Impl(id) | Head::Bound { trait_id: id, .. } = table.head_at(Ty::from_index(
+            index,
+        ))
+            && implemented != Some(id)
+            && ids.contains(&id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Takes out all that a file defines.
+fn removal(
+    definitions: &Definitions,
+    modules: &HashSet<ItemId>,
+    located: &[(ItemId, Span)],
+) -> Difference {
+    let (mut difference, mut parents) = (Difference::new(), modules.clone());
+    for &(id, _) in located {
+        difference.removed.push(id);
+
+        // An enum's variants go with it. But a function may share its id with another file's module.
+        if definitions.items().has(id, types::Sort::Data) {
+            parents.insert(id);
+        }
+    }
+    for binding in definitions.names().added() {
+        let is_own = if is_second_name(definitions.names().root(), binding) {
+            difference.removed.contains(&binding.target.id())
+        } else {
+            parents.contains(&binding.parent)
+        };
+        if is_own {
+            difference.unbound.push(binding.clone());
+        }
+    }
+    difference
+}
+
+/// Takes out all that was defined since there were this many items and bindings.
+pub(super) fn removal_from(
+    definitions: &Definitions,
+    item_count: usize,
+    binding_count: usize,
+) -> Difference {
+    let mut difference = Difference::new();
+    let items = definitions.items().added();
+    for index in item_count..items.len() {
+        difference.removed.push(items[index].id());
+    }
+    let bindings = definitions.names().added();
+    for index in binding_count..bindings.len() {
+        difference.unbound.push(bindings[index].clone());
+    }
+    difference
+}
+
+/// Whether `found` are exactly those of `globs` that are in these modules.
+fn are_globs_of(found: &[Opened], globs: &[Opened], modules: &HashSet<ItemId>) -> bool {
+    found.iter().all(|glob| globs.contains(glob))
+        && globs
+            .iter()
+            .all(|glob| !modules.contains(&glob.0) || found.contains(glob))
+}
+
+/// `old` would take out what the file had, and `new` would put in what it has now.
+fn compare(definitions: &Definitions, old: &Difference, new: Difference) -> Option<Difference> {
+    let Difference { added, bound, .. } = new;
+    let mut difference = Difference::new();
+    difference.unbound = missing_bindings(&old.unbound, &bound);
+    difference.bound = missing_bindings(&bound, &old.unbound);
+
+    let mut same = HashSet::new();
+    for (item, home) in added {
+        if definitions.items().find(item.id()) == Some(&item) {
+            same.insert(item.id());
+        } else {
+            difference.added.push((item, home));
+        }
+    }
+    for &id in &old.removed {
+        if !same.contains(&id) {
+            difference.removed.push(id);
+        }
+    }
+    Some(difference)
+}

@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The levels of a thread and of its parent.
+mod Levels {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Steps.Unlimited {𝓁} use may_do
+from Rattle.core.specs.Unsafe.Limits use IsUnlimited
+from Rattle.os.specs.Lemmas.Local {𝓁} use exit_is_unlimited
+from Rattle.os.specs.Local use OwesAbove, ceiling, exit_limit
+from Rattle.std.specs.Concurrency.Latch use Latch, latch_debts, or_lowest
+from Rattle.std.specs.Concurrency.Spawning use
+    IsFirstCall, MayRunAt, MayWaitAt, above_every_rank, limit_for, walk_measure
+from Rattle.std.specs.Concurrency.Thread use child_level, exit_level_at, level_in
+from RattleDenotation.Operations use Builtin, Invocation, abort, spawn
+from RattleDescriptions.Calls use
+    Asked, Floor, Wanted, ambient_for, asked_at, full_measure, needs_for, no_cost
+from RattleDescriptions.Mode {𝓁} use
+    higher_measure, rank_cost, ranked_floor, relax, same_measure, unbounded_with
+use RattleDescriptions.Mode {𝓁} as Mode
+from RattleLanguage.Syntax use heap_overflow
+from RattleLanguage.Types use Declarations
+from RattleOwnership.Stage use Alive, ending_at, everything
+from RattleSep.Measure use as_deep, greatest_depth
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Forms.Needs use AllFrom, Offers
+from RattleSpecs.Proofs.SepFold use allowed_within, includes_trans
+from RattleSpecs.Termination use returns
+from RattleStatements.Mode {𝓁} use all_but_panics, deepened
+from RattleStatements.Proofs.Effects {𝓁} use same_limit
+from RattleStatements.Proofs.Floors {𝓁} use below_deepened, same_floor
+from RattleTriples.Fold use Fold, Includes, IsTotal, MayCall, allowing, partial_fold, total_fold
+from RattleTriples.Measure use Measure, bounded, by_step, no_calls, one_below, shallower, ◌≺◌
+from RattleTriples.Obligations use IsBelow, Obligation
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Stage use everything_suffices, within_everything
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+is_below :
+    (level limit : ℕ) (O : List Obligation) → level < limit → AllFrom limit O → IsBelow level O
+is_below level limit [] _ _ = tt
+is_below level limit (o ∷ rest) less (this, later) = (omega, is_below level limit rest less later)
+
+-- Total code sleeps only on a promise, below all that it owes. Partial code owes nothing.
+abbrev pub MaySleep : Fold → (level : Option ℕ) → List Obligation → Type 0
+MaySleep fold level O =
+    (¬ (level ≡ none) × IsBelow (or_lowest level) O) ⊎ (¬ (IsTotal fold) × (O ≡ []))
+
+pub may_wait : (is_total : Bool) (may : Builtin → Bool) (floor : Floor) (level : Option ℕ) (t : Thread)
+    → let wanted : Wanted = record { is_total = is_total; may = may } in
+      MayWaitAt (asked_at wanted floor) level t
+      → MaySleep (needs_for wanted floor).fold level t.owes
+may_wait true _ _ none _ = λ h. absurd (h.1 refl)
+may_wait true _ floor (some level) t =
+    λ h. inl (λ e. cc only e, is_below level (suc floor.level) t.owes (h.1 refl) h.0.0)
+may_wait false _ _ _ _ = λ h. inr (λ is_total. is_total, h.0.0)
+
+-- A total call's child has to wait below the level at which it is joined.
+abbrev pub one_lower : (is_total : Bool) → Floor → Floor
+one_lower is_total floor = record floor { level = cond is_total (floor.level - 1) floor.level }
+
+pub child_limit_is : (is_total : Bool) (may : Builtin → Bool) (floor : Floor) (t : Thread)
+    → let wanted : Wanted = record { is_total = is_total; may = may } in
+      MayWaitAt (asked_at wanted floor) (some (exit_limit 0)) t
+      → (asked_at wanted (one_lower is_total floor)).lock_limit
+        ≡ limit_for (asked_at wanted floor)
+child_limit_is true _ floor _ = λ h.
+    let enough : exit_limit 0 < suc floor.level = h.1 refl in
+    let same_level : suc (floor.level - 1) ≡ suc floor.level - 1 = omega only enough in same_level
+child_limit_is false _ _ _ = λ _. refl
+
+pub child_level_is : (is_total : Bool) (limit own : ℕ)
+    → own ≡ cond is_total (child_level limit) limit
+    → ◌≡◌ {A = Option ℕ}
+        (cond is_total (some own) none)
+        (cond is_total (some (child_level limit)) none)
+child_level_is true _ _ e = λ i. some (e i)
+child_level_is false _ _ _ = refl
+
+pub offered_anywhere :
+    ⦃D : Declarations⦄ (is_total : Bool) (may : Builtin → Bool) (floor : Floor) (t : Thread) (l : Latch)
+    → let wanted : Wanted = record { is_total = is_total; may = may } in
+      MayRunAt {𝓁} (asked_at wanted floor) l.level
+      → Offers (needs_for wanted floor) (record t { owes = latch_debts l; alive = everything })
+offered_anywhere is_total may floor t l = λ may_run.
+    let Offered = λ (total : Bool) (level : Option ℕ).
+      Offers (needs_for (record { is_total = total; may = may }) floor)
+        (record t { owes = latch_debts (record l { level = level }); alive = everything }) in
+    subst (Offered is_total) may_run.0
+      (elim is_total as (λ total. Offered total (cond total (some (suc floor.level)) none)) [
+        | true ↦ ((omega, tt), everything_suffices floor.alive)
+        | false ↦ (refl, refl)
+      ])
+
+-- A new thread has all of its thread locals.
+abbrev pub afresh : Floor → Floor
+afresh floor = record (deepened floor) { alive = ending_at (exit_level_at true (suc floor.level)) }
+
+pub below_afresh : (floor : Floor) → Mode.IsBelow floor (afresh floor)
+below_afresh floor = record {
+  measure = same_measure;
+  generic = λ _. same_measure;
+  during = ⊑_refl;
+  alive = within_everything floor.alive;
+  depth = greatest_depth;
+}
+
+pub all_alive : (is_total : Bool) (floor : Floor)
+    → ambient_for is_total (afresh floor)
+      ≡ unbounded_with (ending_at (exit_level_at is_total (suc floor.level)))
+all_alive true _ = refl
+all_alive false _ = refl
+
+abbrev pub level_code : Option ℕ → ℕ
+level_code none = 0
+level_code (some level) = suc level
+
+pub level_decodes : (level : Option ℕ) → level ≡ level_in (level_code level)
+level_decodes none = refl
+level_decodes (some _) = refl
+
+-- ---- What a thread with no limit may do
+
+pub may_spawn : (wanted : Wanted) ⦃free : IsUnlimited wanted.may⦄ (it : Invocation) (size : ℕ)
+    → wanted.may (spawn it size) ≡ true
+may_spawn wanted it size = may_do wanted (spawn it size) tt
+
+pub may_give_up :
+    (wanted : Wanted) ⦃free : IsUnlimited wanted.may⦄ → wanted.may (abort heap_overflow) ≡ true
+may_give_up wanted = may_do wanted (abort heap_overflow) tt
+
+-- A destructor may do anything but panic.
+pub includes_returning : (may : Builtin → Bool) ⦃free : IsUnlimited may⦄ (own : Fold) (m : Measure)
+    → Includes (allowing may own) (returns m)
+includes_returning may ⦃free⦄ own m = λ operation does.
+    same_limit may own partial_fold operation (
+      free.lets operation
+        (allowed_within (record partial_fold { may_abort = false }) (returns m) tt operation does))
+
+-- The walk over the destructors is called with that limit.
+abbrev pub walk_fold : Fold
+walk_fold = allowing (all_but_panics false) (total_fold (walk_measure {𝓁}))
+
+pub walk_is_allowed : Includes walk_fold (returns ceiling)
+walk_is_allowed =
+    includes_returning (all_but_panics false) ⦃free = exit_is_unlimited⦄ (total_fold (walk_measure {𝓁}))
+      ceiling
+
+pub may_call_walk : (own : Fold) → MayCall own (returns (walk_measure {𝓁})) → MayCall own walk_fold
+may_call_walk own may_call =
+    (includes_trans own (returns (walk_measure {𝓁})) walk_fold may_call.0 tt, may_call.1)
+
+pub unlimited_at_exit : (wanted : Wanted) (floor : Floor)
+    → MayCall (needs_for wanted floor).fold (returns (walk_measure {𝓁}))
+    → IsUnlimited wanted.may
+unlimited_at_exit wanted floor may_call = record {
+  lets = λ operation does.
+      same_limit wanted.may partial_fold (needs_for wanted floor).fold operation (
+        may_call.0 operation (
+          allowed_within (returns (walk_measure {𝓁})) (record partial_fold { may_abort = false }) tt
+            operation does));
+}
+
+-- ---- A new thread's depth has no bound, so it is above every destructor's.
+
+abbrev pub with_exit : Floor → Floor
+with_exit = deepened
+
+abbrev pub exit_floor : Measure → Floor
+exit_floor m = record {
+  measure = m;
+  generic = no_cost;
+  during = [];
+  level = 0;
+  alive = everything;
+  depth = bounded 1 2;
+  rank = 0;
+  is_deep = λ _ _. inl omega;
+}
+
+pub below_exit : (floor : Floor) → Mode.IsBelow floor (with_exit floor)
+below_exit floor = below_deepened (same_floor floor)
+
+abbrev pub walk_floor : (rank : ℕ) → Floor
+walk_floor rank = record (exit_floor (above_every_rank {𝓁})) {
+  generic = rank_cost rank no_cost;
+  rank = rank;
+  is_deep = λ _ _. inl omega;
+}
+
+pub above_any_rank :
+    (rank : ℕ) → Mode.IsBelow (ranked_floor rank (exit_floor no_calls)) (walk_floor rank)
+above_any_rank rank = record {
+  measure = higher_measure (one_below {each = λ r. rank_cost r no_cost no_calls} rank);
+  generic = λ _. Mode.same_measure;
+  during = ⊑_refl;
+  alive = refl;
+  depth = as_deep;
+}
+
+pub may_call_exit : (is_total : Bool) (may : Builtin → Bool) ⦃free : IsUnlimited may⦄ (floor : Floor)
+    → MayCall
+        (needs_for (record { is_total = is_total; may = may }) (with_exit floor)).fold
+        (returns (walk_measure {𝓁}))
+may_call_exit true may floor =
+    (includes_returning may (total_fold (full_measure (with_exit floor))) (walk_measure {𝓁}), by_step (shallower tt))
+may_call_exit false may _ = (includes_returning may partial_fold (walk_measure {𝓁}), tt)
+
+pub above_ceiling : ceiling ≺ walk_measure {𝓁}
+above_ceiling = by_step (shallower (inr (refl, omega)))
+
+pub may_spawn_any : (is_total : Bool) (may : Builtin → Bool) (parent : Floor) (ends : Bool) (child : Floor)
+    → Includes
+        (needs_for (record { is_total = is_total; may = may }) parent).fold
+        (needs_for (record { is_total = ends; may = may }) child).fold
+may_spawn_any is_total may parent ends child =
+    same_limit may (needs_for (record { is_total = is_total; may = may }) parent).fold
+      (needs_for (record { is_total = ends; may = may }) child).fold
+
+from_lower : (low high : ℕ) (O : List Obligation) → low ≤ high → AllFrom high O → AllFrom low O
+from_lower _ _ [] _ _ = tt
+from_lower low high (_ ∷ rest) less (this, later) =
+    (omega only (this, less), from_lower low high rest less later)
+
+pub child_may_exit : (is_total : Bool) (floor : Floor)
+    → (is_total ≡ true → exit_limit 0 < suc floor.level)
+    → is_total ≡ true
+    → exit_limit 0 ≤ suc (one_lower is_total floor).level
+child_may_exit true floor enough e =
+    let less = enough e in let fits : exit_limit 0 ≤ suc (floor.level - 1) = omega only less in fits
+child_may_exit false floor enough e =
+    let less = enough e in let fits : exit_limit 0 ≤ suc floor.level = omega only less in fits
+
+pub owes_above_exit : (is_total : Bool) (may : Builtin → Bool) (floor : Floor) (t : Thread)
+    → Offers (needs_for (record { is_total = is_total; may = may }) floor) t
+    → (is_total ≡ true → exit_limit 0 ≤ suc floor.level)
+    → AllFrom (exit_limit 0) t.owes
+owes_above_exit true _ floor t =
+    λ h enough. from_lower (exit_limit 0) (suc floor.level) t.owes (enough refl) h.0
+owes_above_exit false _ _ _ = λ h _. subst (AllFrom (exit_limit 0)) (sym h.0) tt
+
+from_both : (limit : ℕ) (O : List Obligation)
+    → AllFrom limit O
+    → AllFrom (exit_limit 0) O
+    → AllFrom (exit_limit (limit - exit_limit 0)) O
+from_both _ [] _ _ = tt
+from_both limit (_ ∷ rest) (a, later) (b, others) =
+    (omega only (a, b), from_both limit rest later others)
+
+pub may_wind_up : (is_total : Bool) (may : Builtin → Bool) (floor : Floor) (t : Thread)
+    → let asked = asked_at (record { is_total = is_total; may = may }) floor in
+      Offers asked.needs t
+      → AllFrom (exit_limit 0) t.owes
+      → IsFirstCall asked
+      → OwesAbove asked.needs.alive.exit_level t.owes
+may_wind_up true _ floor t = λ h low is_first.
+    subst (λ (a : Alive). OwesAbove a.exit_level t.owes) (sym is_first)
+      (from_both (suc floor.level) t.owes h.0 low)
+may_wind_up false _ _ _ = λ h _ _. h.0

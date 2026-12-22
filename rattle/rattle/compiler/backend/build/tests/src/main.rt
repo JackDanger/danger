@@ -1,0 +1,125 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A proved build gives a thunk to a function that O3 compiles, whatever the width of its result.
+
+use base::{ItemId, Name};
+use codegen::{BuildError, Named, Unit, link_pieces};
+use limits::CompilationConfig;
+use mir::{
+    BodyBuf, Constant, Declaration, Entry, Function, Generics, IntTy, List, Operand,
+    PackedDeclaration, PackedFunction, Statement, Static, Ty,
+};
+use mir_library::{Bodies, Declared, Defined, Hint, Source};
+use mir_optimizer::Budget;
+use o3_worker::Worker;
+use backend::{compile_crate, executable_from, rewrite_crate};
+use pool::Pool;
+
+const BYTE: Ty = Ty::Int(IntTy::U8);
+
+fn main() {
+    let mut workers = vec![Worker::fresh().expect("room for the tables")];
+
+    let narrow = build(Ty::Int(IntTy::U64), &mut workers);
+    expect("a thunk of 64 bits builds", narrow.is_ok());
+
+    let wide = build(Ty::Int(IntTy::U128), &mut workers);
+    expect("a thunk of 128 bits builds", wide.is_ok());
+}
+
+/// A crate with a static that points to a function, which has this result.
+fn build(returns: Ty, workers: &mut Vec<Worker>) -> Result<(), BuildError> {
+    let functions = vec![function("main", BYTE), function("pointee", returns)];
+    let declarations = vec![pointer("static", "pointee")];
+    let crates = [bodies_of(&functions, &declarations)];
+    let proved = [Unit::new(functions, declarations)];
+
+    let (main, pool) = (ItemId::root("main"), Pool::new(1));
+    let budget = Budget {
+        specializes_pointers: false,
+        ..Budget::large()
+    };
+    let rewrite = rewrite_crate(
+        ItemId::root("app"),
+        &crates,
+        CompilationConfig::default(),
+        budget,
+        &pool,
+    )
+    .expect("it is small");
+    let pieces = compile_crate(&crates, &rewrite, workers, &pool)?;
+    let linked = link_pieces(
+        pieces.into_vec(),
+        main,
+        CompilationConfig::default(),
+        codegen::runtime_config(),
+        &pool,
+    )?;
+    executable_from(
+        &proved,
+        main,
+        &[rewrite],
+        CompilationConfig::default(),
+        &linked,
+    )?;
+    Ok(())
+}
+
+/// Returns 7.
+fn function(name: &str, returns: Ty) -> Named<PackedFunction> {
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Return(Operand::Constant(returns, 7)));
+
+    let packed = PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: List::new(&[]),
+        },
+        parameters: List::new(&[]),
+        result: returns,
+        variables: List::new(&[]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    });
+    Named::new(ItemId::root(name), Name::new(name), packed)
+}
+
+fn pointer(name: &str, function: &str) -> Named<PackedDeclaration> {
+    let packed = PackedDeclaration::new(&Declaration::Static(Static {
+        id: ItemId::root(name),
+        terms: List::new(&[]),
+        ty: Ty::NonNull,
+        initial: Constant::Function(ItemId::root(function), List::new(&[])),
+        writable: false,
+    }));
+    Named::new(ItemId::root(name), Name::new(name), packed)
+}
+
+fn bodies_of(
+    functions: &[Named<PackedFunction>],
+    declarations: &[Named<PackedDeclaration>],
+) -> Bodies {
+    let (mut defined, mut declared) = (Vec::new(), Vec::new());
+    for named in functions {
+        defined.push(Defined {
+            id: named.id(),
+            name: named.name().clone(),
+            header: None,
+            source: Some(Source::new(named.item().clone(), Hint::UNMARKED)),
+        });
+    }
+    for named in declarations {
+        declared.push(Declared {
+            id: named.id(),
+            name: named.name().clone(),
+            declaration: named.item().clone(),
+        });
+    }
+    Bodies::new(defined, declared, Vec::new())
+}
+
+fn expect(claim: &str, holds: bool) {
+    assert!(holds, "{}", claim);
+    println!("ok: {}", claim);
+}

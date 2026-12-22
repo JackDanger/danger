@@ -1,0 +1,280 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bodies whose terms are in the table stay so as the table grows, and as statements are written.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body as Packed, body_of
+from Rattle.mir.specs.Meaning use operand_of, place_of, project, ty_of
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place as WrittenPlace
+from Rattle.mir.types use
+    rvalue-Operand as WrittenOperand, rvalue-Projection as Projection, ty-Ty as Written
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use
+    all_then, everywhere_append, everywhere_more, holds_of_branch, holds_of_numbered,
+    nothing_within, within_more
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Writing use next_text
+from Rattle.mir_optimizer.specs.Lemmas.Tables use all_pushed
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use
+    AreTyped, ArgumentIn, CalleeIn, HasArity, IntrinsicIn, IsTyped, OperandIn, PlaceIn, RvalueIn,
+    StatementIn, StepIn, TypeIn, VectorIn, WholeIn
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsBranchOf, IsLeaf, cond_branch, switch_branch
+from Rattle.mir_optimizer.specs.Traversal.Writing use
+    after_writing, new_branch, numbered_arms, texts
+from Rattle.mir_optimizer.types use walk-Branch as Branch
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Body, FunctionRef, GenericArg, Intrinsic, Local, Operand, Place, Rvalue, Statement, Ty,
+    VectorOp, skip, ◌⨾◌
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleMirOptimizer.Promote.Reads use vector_operands
+from native.List use get_or, length, length-map
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {count larger : ℕ} (more : count ≤ larger) where
+  term_more : {term : ℕ} → term < count → term < larger
+  term_more h = omega only (h, more)
+
+  pub type_more : (it : Ty) → TypeIn count it → TypeIn larger it
+  type_more (Ty.array element _) h = type_more element h
+  type_more (Ty.simd lane _) h = type_more lane h
+  type_more (Ty.maybe_uninit inner) h = type_more inner h
+  type_more (Ty.generic _) h = term_more h
+  type_more _ _ = tt
+
+  pub types_more : (all : List Written) → AreTyped count all → AreTyped larger all
+  types_more all each =
+      λ index other inside. type_more (ty_of (get_or all index other)) (each index other inside)
+
+  pub operand_more : (it : Operand) → OperandIn count it → OperandIn larger it
+  operand_more (Operand.copy _) _ = tt
+  operand_more (Operand.constant ty _) h = type_more ty h
+
+  pub operands_more : (all : List Operand) → All (OperandIn count) all → All (OperandIn larger) all
+  operands_more [] _ = tt
+  operands_more (first ∷ rest) h = (operand_more first h.0, operands_more rest h.1)
+
+  pub place_more : (it : Place) → PlaceIn count it → PlaceIn larger it
+  place_more (Place.deref pointer ty) h = (operand_more pointer h.0, type_more ty h.1)
+  place_more (Place.field_of place _ _) h = place_more place h
+  place_more (Place.element_of place index) h = (place_more place h.0, operand_more index h.1)
+  place_more (Place.further place by) h = (place_more place h.0, operand_more by h.1)
+  place_more (Place.unaligned place) h = place_more place h
+
+  pub argument_more : (it : GenericArg) → ArgumentIn count it → ArgumentIn larger it
+  argument_more (GenericArg.known _) h = term_more h
+  argument_more (GenericArg.from_table table) h = operand_more table h
+  argument_more (GenericArg.table_part table _) h = operand_more table h
+
+  pub arguments_more :
+      (all : List GenericArg) → All (ArgumentIn count) all → All (ArgumentIn larger) all
+  arguments_more [] _ = tt
+  arguments_more (first ∷ rest) h = (argument_more first h.0, arguments_more rest h.1)
+
+  pub callee_more : (it : FunctionRef) → CalleeIn count it → CalleeIn larger it
+  callee_more (FunctionRef.function _ arguments) h = arguments_more arguments h
+  callee_more (FunctionRef.method witness _ _ arguments) h =
+      (argument_more witness h.0, arguments_more arguments h.1)
+  callee_more (FunctionRef.indirect pointer) h = operand_more pointer h
+  callee_more (FunctionRef.indirect_c pointer) h = operand_more pointer h
+
+  intrinsic_more : (it : Intrinsic) → IntrinsicIn count it → IntrinsicIn larger it
+  intrinsic_more (Intrinsic.wide _ ty) h = type_more ty h
+  intrinsic_more (Intrinsic.select ty) h = type_more ty h
+  intrinsic_more (Intrinsic.repeat ty) h = type_more ty h
+  intrinsic_more (Intrinsic.black_box ty) h = type_more ty h
+  intrinsic_more (Intrinsic.transmute from to) h = (type_more from h.0, type_more to h.1)
+  intrinsic_more (Intrinsic.atomic_load _ ty) h = type_more ty h
+  intrinsic_more (Intrinsic.atomic_store _ ty) h = type_more ty h
+  intrinsic_more (Intrinsic.swap _ ty) h = type_more ty h
+  intrinsic_more (Intrinsic.compare_exchange _ ty) h = type_more ty h
+  intrinsic_more (Intrinsic.fetch _ _ ty) h = type_more ty h
+  intrinsic_more _ _ = tt
+
+  pub rvalue_more : (it : Rvalue) → RvalueIn count it → RvalueIn larger it
+  rvalue_more (Rvalue.operand a) h = operand_more a h
+  rvalue_more (Rvalue.unary _ ty a) h = (type_more ty h.0, operand_more a h.1)
+  rvalue_more (Rvalue.binary _ ty a b) h =
+      (type_more ty h.0, operand_more a h.1, operand_more b h.2)
+  rvalue_more (Rvalue.mul_add _ ty a b c) h =
+      (type_more ty h.0, operand_more a h.1, operand_more b h.2, operand_more c h.3)
+  rvalue_more (Rvalue.cast from to a) h = (type_more from h.0, type_more to h.1, operand_more a h.2)
+  rvalue_more (Rvalue.truncating_cast from to a) h =
+      (type_more from h.0, type_more to h.1, operand_more a h.2)
+  rvalue_more (Rvalue.saturating_cast from to a) h =
+      (type_more from h.0, type_more to h.1, operand_more a h.2)
+  rvalue_more (Rvalue.bit_cast from to a) h =
+      (type_more from h.0, type_more to h.1, operand_more a h.2)
+  rvalue_more (Rvalue.rounding_cast _ from to a) h =
+      (type_more from h.0, type_more to h.1, operand_more a h.2)
+  rvalue_more (Rvalue.choose_bits _ a) h = operand_more a h
+  rvalue_more (Rvalue.construct ty _ fields) h = (type_more ty h.0, operands_more fields h.1)
+  rvalue_more (Rvalue.extract a _ _) h = operand_more a h
+  rvalue_more (Rvalue.variant_of a) h = operand_more a h
+  rvalue_more (Rvalue.load place) h = place_more place h
+  rvalue_more (Rvalue.address_of place) h = place_more place h
+  rvalue_more (Rvalue.variant_at place) h = place_more place h
+  rvalue_more (Rvalue.size_of ty) h = type_more ty h
+  rvalue_more (Rvalue.align_of ty) h = type_more ty h
+  rvalue_more (Rvalue.size_from it) h = argument_more it h
+  rvalue_more (Rvalue.align_from it) h = argument_more it h
+  rvalue_more (Rvalue.const_value _) h = term_more h
+  rvalue_more (Rvalue.is_same a b) h = (argument_more a h.0, argument_more b h.1)
+  rvalue_more (Rvalue.function_pointer it) h = callee_more it h
+  rvalue_more (Rvalue.table_pointer _) h = term_more h
+  rvalue_more (Rvalue.intrinsic it operands) h =
+      (intrinsic_more it h.0, operands_more operands h.1, h.2)
+  rvalue_more _ _ = tt
+
+  vector_more : (it : VectorOp) → VectorIn count it → VectorIn larger it
+  vector_more (VectorOp.each_lane lane) h = rvalue_more lane h
+  vector_more (VectorOp.all_ones_if test) h = rvalue_more test h
+  vector_more it h = operands_more (vector_operands it) h
+
+  pub statement_more : (it : Statement) → StatementIn count it → StatementIn larger it
+  statement_more (Statement.assign _ value) h = rvalue_more value h
+  statement_more (Statement.store place value) h = (place_more place h.0, operand_more value h.1)
+  statement_more (Statement.vector _ operation) h = vector_more operation h
+  statement_more (Statement.bulk _ _ operands) h = operands_more operands h
+  statement_more (Statement.call _ callee operands) h =
+      (callee_more callee h.0, operands_more operands h.1)
+  statement_more (Statement.with_storage _ ty _) h = type_more ty h
+  statement_more (Statement.cond test _ _) h = operand_more test h
+  statement_more (Statement.switch test _) h = operand_more test h
+  statement_more (Statement.return value) h = operand_more value h
+  statement_more _ _ = tt
+
+  pub whole_more : (it : Statement) → WholeIn count it → WholeIn larger it
+  whole_more it h = (statement_more it h.0, within_more statement_more it h.1)
+
+  pub typed_more : (body : Body) → IsTyped count body → IsTyped larger body
+  typed_more = everywhere_more statement_more
+
+mod _ (count : ℕ) where
+  steps_in : (place : Place) (steps : List Projection)
+      → PlaceIn count (project place steps)
+      → PlaceIn count place × All (StepIn count) steps
+  steps_in _ [] h = (h, tt)
+  steps_in place (Projection.Further by ∷ rest) h =
+      let it = steps_in (Place.further place (operand_of by)) rest h in (it.0.0, (it.0.1, it.1))
+  steps_in place (Projection.Element index ∷ rest) h =
+      let it = steps_in (Place.element_of place (operand_of index)) rest h in
+      (it.0.0, (it.0.1, it.1))
+  steps_in place (Projection.Field variant index ∷ rest) h =
+      let it = steps_in (Place.field_of place variant index) rest h in (it.0, (tt, it.1))
+  steps_in place (Projection.Unaligned ∷ rest) h =
+      let it = steps_in (Place.unaligned place) rest h in (it.0, (tt, it.1))
+
+  pub projected_in : (place : Place) (steps : List Projection)
+      → PlaceIn count place
+      → All (StepIn count) steps
+      → PlaceIn count (project place steps)
+  projected_in _ [] h _ = h
+  projected_in place (Projection.Further by ∷ rest) h later =
+      projected_in (Place.further place (operand_of by)) rest (h, later.0) later.1
+  projected_in place (Projection.Element index ∷ rest) h later =
+      projected_in (Place.element_of place (operand_of index)) rest (h, later.0) later.1
+  projected_in place (Projection.Field variant index ∷ rest) h later =
+      projected_in (Place.field_of place variant index) rest h later.1
+  projected_in place (Projection.Unaligned ∷ rest) h later =
+      projected_in (Place.unaligned place) rest h later.1
+
+  pub record PartsIn (it : WrittenPlace) : Type 0 where
+    pub pointer : OperandIn count (operand_of it.pointer)
+    pub ty : TypeIn count (ty_of it.ty)
+    pub steps : All (StepIn count) it.projections
+
+  pub parts_in : (it : WrittenPlace) → PlaceIn count (place_of it) → PartsIn it
+  parts_in it h =
+      let (first, steps) =
+        steps_in (Place.deref (operand_of it.pointer) (ty_of it.ty)) it.projections h in
+      record { pointer = first.0; ty = first.1; steps = steps }
+
+  pub place_in : (it : WrittenPlace) → PartsIn it → PlaceIn count (place_of it)
+  place_in it parts =
+      projected_in (Place.deref (operand_of it.pointer) (ty_of it.ty)) it.projections
+        (parts.pointer, parts.ty) parts.steps
+
+  pub typed_after : (written old : Body) {new : Body}
+      → new ≡ after_writing written old
+      → IsTyped count written
+      → IsTyped count old
+      → IsTyped count new
+  typed_after written old same added before =
+      rw same (everywhere_append (StatementIn count) old written before added)
+
+  pub typed_after_one : (it : Statement) (old : Body) {new : Body}
+      → new ≡ after_writing (it ⨾ skip) old
+      → WholeIn count it
+      → IsTyped count old
+      → IsTyped count new
+  typed_after_one it old same h = typed_after (it ⨾ skip) old same (h.0, h.1, tt)
+
+  pub typed_after_assignment : (target : Local) (value : Rvalue) (old : Body) {new : Body}
+      → new ≡ after_writing (Statement.assign target value ⨾ skip) old
+      → RvalueIn count value
+      → IsTyped count old
+      → IsTyped count new
+  typed_after_assignment target value old same h =
+      typed_after_one (Statement.assign target value) old same (h, tt)
+
+  pub typed_after_leaf : (it : Statement) (old : Body) {new : Body}
+      → new ≡ after_writing (it ⨾ skip) old
+      → ((depth : ℕ) × IsLeaf depth it)
+      → StatementIn count it
+      → IsTyped count old
+      → IsTyped count new
+  typed_after_leaf it old same (depth, leaf) h =
+      typed_after_one it old same (h, nothing_within (StatementIn count) depth it leaf)
+
+  pub typed_arm_added : (done : List Packed) (last : Packed) {now : List Packed}
+      → now ≡ done ++ [ last ]
+      → IsTyped count (body_of last)
+      → All (IsTyped count) (texts done)
+      → All (IsTyped count) (texts now)
+  typed_arm_added done last closes h each =
+      all_then (IsTyped count) (texts done) (body_of last) (next_text done last closes refl) each h
+
+  pub types_pushed : (old : List Written) (ty : Written) {new : List Written}
+      → new ≡ old ++ [ ty ]
+      → TypeIn count (ty_of ty)
+      → AreTyped count old
+      → AreTyped count new
+  types_pushed old ty pushed h each =
+      all_pushed (λ it. TypeIn count (ty_of it)) old ty pushed each h
+
+  pub first_type : {all rest : List Written} {first : Written}
+      → all ≡ first ∷ rest
+      → AreTyped count all
+      → TypeIn count (ty_of first) × AreTyped count rest
+  first_type {rest} {first} is each =
+      let listed = rw is at each in
+      let is_in = λ (it : Written). TypeIn count (ty_of it) in
+      (All-head is_in first rest listed, All-tail is_in first rest listed)
+
+  pub test_in : {s : Statement} {it : Branch}
+      → IsBranchOf s it
+      → StatementIn count s
+      → OperandIn count (operand_of it.test)
+  test_in (cond_branch _ _ _) h = h
+  test_in (switch_branch _ _) h = h
+
+  pub branch_is_typed : (test : Operand) (original : Branch) (arms : List Body)
+      → OperandIn count test
+      → All (IsTyped count) arms
+      → IsTyped count (new_branch test original arms)
+  branch_is_typed test original arms h =
+      holds_of_branch (StatementIn count) test original arms (λ _ _. h) λ _. h
+
+  pub match_is_typed : (tag : Local) (arms : List Body) (last : Body)
+      → All (IsTyped count) arms
+      → IsTyped count last
+      → WholeIn count (Statement.switch (Operand.copy tag) (numbered_arms 0 arms last))
+  match_is_typed _ arms last each h = (tt, holds_of_numbered (StatementIn count) 0 arms last each h)
+
+pub same_arity : (it : Intrinsic) (old new : List WrittenOperand)
+    → length new ≡ length old
+    → HasArity it (length (map operand_of old))
+    → HasArity it (length (map operand_of new))
+same_arity it old new same =
+    subst (HasArity it) (length-map old operand_of ∙ sym same ∙ sym (length-map new operand_of))

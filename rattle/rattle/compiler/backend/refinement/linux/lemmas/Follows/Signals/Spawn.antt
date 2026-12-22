@@ -1,0 +1,572 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Putting a new thread on the kernel's lists.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Executable use Subscription
+from Rattle.linux.specs.Lemmas.Follows.Follows use Spawns
+from Rattle.linux.specs.Lemmas.Follows.Group use
+    Feels, HasMask, IsGroup, IsMask, IsPlainTask, IsSpared, KeepsHeld, aims_at, all_let_through,
+    calm, is_held, is_quiet, is_trap_for, listing, may_spawn, threatens
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use in_window
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    accounts_event, all_snoc, assigned_other, assigned_own, memory_unchanged, other_id, own_task,
+    queue_keeps, seating_keeps, trace_snoc
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    AreFew, IsQueue, IsSeating, IsStaying, Local, Scene, Sees, Setup, ends_with, is_leaving,
+    pages_in, plain_with, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Held use
+    each_holds, held_is_blocked, or_mono, stays_known
+from Rattle.linux.specs.Lemmas.Follows.Signals.Lists use
+    contains_without, own_lets_through, same_or_not, the_value
+from Rattle.linux.specs.Lemmas.Follows.Signals.Quiet use
+    quiet_holds, quiet_mask, quiet_not_woken, quiet_signals, quiet_spared
+from Rattle.linux.specs.Lemmas.Follows.Signals.Steps use KeepsOthers, feels_kept
+from Rattle.linux.specs.Lemmas.Follows.Signals.Subscribed use hears_start
+from Rattle.linux.specs.Lemmas.Follows.Table use clear
+from Rattle.linux.specs.Lemmas.Services use Forks
+from Rattle.linux.specs.Observe use LinuxEvent, is_ordinary
+from Rattle.x86_processor.specs.Instruction use IsOrdinary, Registers, registers_of
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned, no_patch
+from RattleThreads.Kernel use starts_thread
+from RattleThreads.Machine use
+    Task, absent, answered, by_kernel, charged, entered, grants_thread, in_kernel, other_step, ready
+from RattleThreads.Runs use stays, then_steps
+from X86.Base.Bits use toNat
+from X86.Init use eqBits, eqNat, ◌!=◌, ◌#◌, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use by_cases, false_of_not, or_true
+from X86.State.Regs use UserRegs
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Flags use isTaskId
+from X86User.Abi.Signal use Signo
+from X86User.Linux.Fork use State-pidInUse, addTask
+from X86User.Linux.Interface use Notice, SigInfo
+from X86User.Linux.Signal.Pending use State-signalPending, isFor, sigismember
+use X86User.Linux.State
+from X86User.Linux.State use KernelTask, KernelTask-new, ProcessState, State
+use X86User.Machine.Interface
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Basics use any_of_mem, forall_mem_cons, mem_cons, mem_of_any, of_find?
+from std.Bool use false, false≢true, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub few_if_listed :
+    {world : Subscription} {processor : Processor} (seats : ℕ → Option ThreadId)
+    (tasks : ThreadId → Task processor) (group : ProcessState)
+    → IsGroup world group
+    → ((slot : ℕ) (id : ThreadId)
+        → seats slot ≡ some id
+        → is_leaving (tasks id) || is_some (listing group.tasks slot) ≡ true)
+    → AreFew seats tasks
+unfolding isTaskId
+few_if_listed seats tasks group is_group listed =
+    let number_of : Option KernelTask → ℕ = elim [ some it ↦ toNat it.tid - 1 | none ↦ 0 ] in
+    let entry : (slot : ℕ)
+        → IsStaying seats tasks slot
+        → (it : KernelTask) × (listing group.tasks slot ≡ some it)
+          × (toNat it.tid ≡ suc (number_of (listing group.tasks slot)))
+          × toNat it.tid ≤ 2 ^ 22 =
+      λ slot h.
+        let found =
+          the_value (listing group.tasks slot)
+            (ap (λ b. b || is_some (listing group.tasks slot)) (sym h.2) ∙ listed slot h.0 h.1) in
+        let valid = (is_group.listed.each slot found.0 found.1).1 in
+        let positive : 0 < toNat found.0.tid = grind_qf only valid in
+        (found.0, found.1, omega (positive, ap number_of found.1), grind_qf only valid) in
+    (λ slot. number_of (listing group.tasks slot),
+      λ slot h. omega ((entry slot h).2, (entry slot h).3),
+      λ a b left right same.
+        let one = entry a left in
+        let two = entry b right in
+        is_group.listed.distinct a b one.0 two.0 one.1 two.1 (one.2 ∙ ap suc same ∙ sym two.2))
+
+abbrev child_of : (parent : KernelTask) (new : ℕ) (number : U64) → KernelTask
+child_of parent new number = record (KernelTask-new new number (0 # 64) parent.blocked) {
+  seccomp = parent.seccomp;
+  filterAdders = parent.filterAdders;
+  attrs = parent.attrs;
+}
+
+abbrev with_thread : ProcessState → (new : ℕ) (number : U64) (parent : KernelTask) → ProcessState
+with_thread group new number parent = record group {
+  threads = new ∷ group.threads;
+  tasks = child_of parent new number ∷ group.tasks;
+  spuriouslyWoken = List.filter (◌!= new) group.spuriouslyWoken;
+}
+
+inherits_held : (tasks : List KernelTask) (parent : KernelTask) (new : ℕ) (number : U64)
+    → ((signo : Signo) → is_held tasks signo ≡ true → sigismember parent.blocked signo ≡ true)
+    → KeepsHeld tasks (child_of parent new number ∷ tasks)
+unfolding KernelTask-new
+inherits_held tasks parent new number blocks =
+    each_holds tasks (child_of parent new number ∷ tasks) λ signo held.
+      forall_mem_cons {P = λ (it : KernelTask). sigismember it.blocked signo ≡ true}
+        {y = child_of parent new number} (blocks signo held)
+        λ _ member. held_is_blocked tasks signo member held
+
+mod _ {world : Subscription} (old : ProcessState) (is_group : IsGroup world old) (new : ℕ)
+    (number : U64) (parent : KernelTask) (is_free : List.contains old.threads new ≡ false)
+    (valid : isTaskId number ≡ true)
+    (unused : List.any old.tasks (λ it. it.tid == number) ≡ false) where
+  abbrev group : ProcessState
+  group = with_thread old new number parent
+
+  abbrev newcomer : KernelTask
+  newcomer = child_of parent new number
+
+  is_not_new : (slot : ℕ) (it : KernelTask)
+      → listing old.tasks slot ≡ some it
+      → (slot ≢ new) × (toNat it.tid ≢ toNat number)
+  is_not_new slot it found =
+      (λ same. false≢true (
+          sym is_free
+          ∙ ap (λ (who : ℕ). List.contains old.threads who) (sym same)
+          ∙ (is_group.listed.each slot it found).2),
+        λ same. false≢true (
+          sym unused
+          ∙ any_of_mem (λ (entry : KernelTask). entry.tid == number) (of_find? _ old.tasks found).0
+              (grind_qf only same)))
+
+  new_is_listed : listing group.tasks new ≡ some newcomer
+  unfolding KernelTask-new
+  new_is_listed = grind_qf only is_free
+
+  still_listed : (slot : ℕ) (it : KernelTask)
+      → listing old.tasks slot ≡ some it
+      → listing group.tasks slot ≡ some it
+  unfolding KernelTask-new
+  still_listed slot it found = grind_qf only (found, (is_not_new slot it found).0)
+
+  new_or_old : (slot : ℕ) (it : KernelTask)
+      → listing group.tasks slot ≡ some it
+      → ((slot ≡ new) × (newcomer ≡ it)) ⊎ (listing old.tasks slot ≡ some it)
+  new_or_old slot it found = elim (same_or_not slot new) [
+    | inl same ↦ inl (same,
+        some-injective newcomer it
+          (sym new_is_listed ∙ ap (listing group.tasks) (sym same) ∙ found))
+    | inr differ ↦ inr unfold KernelTask-new in grind_qf only (found, differ)
+  ]
+
+  remains_listed : (slot : ℕ)
+      → is_some (listing old.tasks slot) ≡ true
+      → is_some (listing group.tasks slot) ≡ true
+  remains_listed slot listed =
+      let it = the_value (listing old.tasks slot) listed in ap is_some (still_listed slot it.0 it.1)
+
+  adding_is_group :
+      may_spawn world ≡ true
+      → IsMask is_group.blocks_pipe parent.blocked
+      → KeepsHeld old.tasks group.tasks
+      → IsGroup world group
+  unfolding KernelTask-new
+  adding_is_group may inherited holds = record {
+    is_usual = is_group.is_usual;
+    are_default = is_group.are_default;
+    is_killable = is_group.is_killable;
+    was_sent = is_group.was_sent;
+    orders_once = is_group.orders_once;
+    is_single = λ never. absurd (false≢true (sym never ∙ may));
+    pipe_can_change = is_group.pipe_can_change;
+    blocks_pipe = is_group.blocks_pipe;
+    masks =
+        forall_mem_cons {P = HasMask is_group.blocks_pipe} {y = newcomer} (refl, inherited)
+          is_group.masks;
+    has_no_handler = is_group.has_no_handler;
+    is_not_replaced = is_group.is_not_replaced;
+    listed = record {
+      each = λ slot it found. elim (new_or_old slot it found) [
+        | inl (same, is_new) ↦ (subst IsPlainTask is_new (refl, refl, refl, refl),
+            ap (λ (entry : KernelTask). isTaskId entry.tid) (sym is_new) ∙ valid,
+            grind_qf only same)
+        | inr was ↦
+            let facts = is_group.listed.each slot it was in
+            (facts.0, facts.1, grind_qf only facts.2)
+      ];
+      has_all = λ it member. elim (mem_cons member) [
+        | inl same ↦
+            subst (λ (entry : KernelTask). listing group.tasks entry.thread ≡ some entry) (sym same)
+              new_is_listed
+        | inr was ↦ still_listed it.thread it (is_group.listed.has_all it was)
+      ];
+      distinct = λ a b first second left right same.
+          let number_of : KernelTask → ℕ = λ it. toNat it.tid in
+          elim (new_or_old a first left) [
+            | inl one ↦ elim (new_or_old b second right) [
+              | inl two ↦ one.0 ∙ sym two.0
+              | inr two ↦ absurd ((is_not_new b second two).1 (sym (ap number_of one.1 ∙ same)))
+            ]
+            | inr one ↦ elim (new_or_old b second right) [
+              | inl two ↦ absurd ((is_not_new a first one).1 (same ∙ ap number_of (sym two.1)))
+              | inr two ↦ is_group.listed.distinct a b first second one two same
+            ]
+          ];
+    };
+    only_known = stays_known is_group group.tasks holds;
+    has_targets = λ target due.
+        let it = is_group.has_targets target due in (it.0, it.1, still_listed it.0 it.1 it.2, it.3);
+  }
+
+  adding_keeps :
+      ((call : ℕ) (args : List U64)
+        → all_let_through old.tasks call args ≡ true
+        → Option.isNone (parent.seccomp call args) ≡ true)
+      → KeepsHeld old.tasks group.tasks
+      → (slot : ℕ) → KeepsOthers slot old group
+  adding_keeps inherits holds _ = record {
+    entries = λ other it _ found. (still_listed other it found, λ _. refl);
+    threats = λ _ _ _ _ _. refl;
+    woken = λ other _ _ _ _ it. grind_qf only (it, contains_without new other old.spuriouslyWoken);
+    ending = λ it. it;
+    fatal = λ _ it. it;
+    filter = λ call args it. rw (inherits call args it) it;
+    held = holds;
+    given = refl;
+    table = refl;
+    pipe = λ it. it;
+  }
+
+  new_is_calm : IsSpared old parent → Feels world new calm group
+  unfolding Feels KernelTask-new isFor
+  new_is_calm spared =
+      let unaimed = λ (signal : SigInfo) (member : signal ∈ old.pending).
+        false_of_not (aims_at (toNat number) signal) λ aimed.
+          let it =
+            is_group.has_targets (toNat number)
+              (any_of_mem (aims_at (toNat number)) member aimed) in
+          (is_not_new it.0 it.1 it.2).1 it.3 in
+      (newcomer, new_is_listed,
+        false_of_not _ λ due.
+          let (signal, member, trap) = mem_of_any (is_trap_for (toNat number)) old.pending due in
+          grind_qf only (trap, unaimed signal member),
+        grind_qf only (contains_without new new old.spuriouslyWoken), (refl,
+        λ _ alive. false_of_not _ λ due.
+          let (signal, member, threat) = mem_of_any (threatens newcomer) old.pending due in
+          grind_qf only
+            (threat, unaimed signal member, spared alive, any_of_mem (threatens parent) member)))
+
+pub small_result : (n : ℕ) → n < 2 ^ 63 → from_bits i64 n ≡ pos n
+small_result _ small = grind_qf
+
+pub adds_if_alive : (slot : ℕ) (number : U64) (new : ℕ) (old kernel : State)
+    → addTask slot number (0 # 64) new old ≡ some kernel
+    → old.groupExit ≡ none
+unfolding addTask
+adds_if_alive _ number _ old kernel found =
+    by_cases
+      (State-pidInUse old number
+        || List.any old.ending (λ it. it.tid == number)
+        || Option.isSome old.groupExit)
+      (λ on. absurd (none-ne-some kernel (simp on at found))) λ off. grind_qf only off
+
+mod _ {setup : Setup} {slot : ℕ} {local : Local setup} {now : Scene setup}
+    (sees : Sees slot local now) (may : may_spawn now.world ≡ true) (number : U64) (new : ℕ) where
+  admitted : (kernel : State)
+      → is_quiet local.mood ≡ true
+      → addTask slot number (0 # 64) new now.kernel ≡ some kernel
+      → (now.kernel.groupExit ≡ none)
+        × (List.any now.kernel.tasks (λ it. it.tid == number) ≡ false)
+        × (record now.kernel {
+          current = with_thread now.kernel.current new number (State.task now.kernel slot);
+        }
+            ≡ kernel)
+  unfolding addTask
+  admitted kernel quiet found =
+      by_cases
+        (State-pidInUse now.kernel number
+          || List.any now.kernel.ending (λ it. it.tid == number)
+          || Option.isSome now.kernel.groupExit)
+        (λ on. absurd (none-ne-some kernel (simp on at found)))
+        λ off.
+          let alive : now.kernel.groupExit ≡ none = grind_qf only off in
+          let undisturbed : State-signalPending now.kernel slot
+                || List.contains now.kernel.spuriouslyWoken slot
+              ≡ false =
+            let quiet_now =
+              false_of_not (State-signalPending now.kernel slot)
+                λ due. grind_qf only (may, (quiet_signals sees quiet due alive).0) in
+            λ i. quiet_now i || quiet_not_woken sees quiet i in
+          (alive, unfold State-pidInUse State.processes State.spaces in grind_qf only off,
+            some-injective _ kernel (simp (off, undisturbed) at found))
+
+  mod _ (registers : Registers) (child : UserRegs) (parent : KernelTask)
+      (quiet : is_quiet local.mood ≡ true) (spared : IsSpared now.kernel.current parent)
+      (inherited : IsMask sees.scene.group.blocks_pipe parent.blocked)
+      (holds : KeepsHeld now.kernel.tasks (child_of parent new number ∷ now.kernel.tasks))
+      (same_filter : (call : ℕ) (args : List U64)
+        → all_let_through now.kernel.tasks call args ≡ true
+        → Option.isNone (parent.seccomp call args) ≡ true)
+      (valid : isTaskId number ≡ true)
+      (unused : List.any now.kernel.tasks (λ it. it.tid == number) ≡ false)
+      (alive : now.kernel.groupExit ≡ none) (is_next : new ≡ now.process.task_count)
+      (is_empty : now.seats new ≡ none) where
+    abbrev born : ThreadId
+    born = now.process.task_count
+
+    abbrev new_seats : ℕ → Option ThreadId
+    new_seats = assigned now.seats new (some born)
+
+    abbrev new_tasks : ThreadId → Task (processor_of setup)
+    new_tasks = assigned now.process.tasks born (ready (registers_of child))
+
+    abbrev new_group : ProcessState
+    new_group = with_thread now.kernel.current new number parent
+
+    slot_is_free : List.contains now.kernel.threads new ≡ false
+    slot_is_free = sees.scene.seating.are_threads new ∙ ap is_some is_empty
+
+    new_is_group : IsGroup now.world new_group
+    new_is_group =
+        adding_is_group now.kernel.current sees.scene.group new number parent slot_is_free valid
+          unused may inherited holds
+
+    keeps_seat : (other : ℕ) (id : ThreadId)
+        → now.seats other ≡ some id
+        → (new_seats other ≡ some id) × (new_tasks id ≡ now.process.tasks id)
+    keeps_seat other id found =
+        (assigned_other now.seats new other (some born)
+              (λ same. none-ne-some id (sym is_empty ∙ ap now.seats (sym same) ∙ found))
+            ∙ found,
+          assigned_other now.process.tasks born id _
+            (omega (sees.scene.seating.in_bounds other id found)))
+
+    which_seat : (other : ℕ) (id : ThreadId)
+        → new_seats other ≡ some id
+        → ((other ≡ new) × (id ≡ born)) ⊎ ((now.seats other ≡ some id) × id < born)
+    which_seat other id found = elim (same_or_not other new) [
+      | inl same ↦ inl (same,
+          some-injective id born
+            (sym found ∙ ap new_seats same ∙ assigned_own now.seats new (some born)))
+      | inr differ ↦
+          let was = sym (assigned_other now.seats new other (some born) differ) ∙ found in
+          inr (was, sees.scene.seating.in_bounds other id was)
+    ]
+
+    was_unborn : now.process.tasks born ≡ absent
+    was_unborn = sees.scene.seating.unborn born omega
+
+    all_are_listed : (other : ℕ) (id : ThreadId)
+        → new_seats other ≡ some id
+        → is_leaving (new_tasks id) || is_some (listing new_group.tasks other) ≡ true
+    all_are_listed other id found = elim (which_seat other id found) [
+      | inl is_new ↦
+          ap (λ it. is_leaving (new_tasks id) || is_some it)
+            (ap (listing new_group.tasks) is_new.0
+              ∙ new_is_listed now.kernel.current sees.scene.group new number parent slot_is_free
+                  valid unused)
+          ∙ or_true _
+      | inr was ↦
+          ap (λ it. is_leaving it || is_some (listing new_group.tasks other))
+            (keeps_seat other id was.0).1
+          ∙ or_mono _ _ _
+              (remains_listed now.kernel.current sees.scene.group new number parent slot_is_free
+                valid unused other)
+              (sees.scene.seating.all_listed alive other id was.0)
+    ]
+
+    new_seating : IsSeating new_seats new_tasks (suc born) new_group
+    new_seating =
+        let it = sees.scene.seating in
+        record {
+          own_seat = λ other id found. elim (which_seat other id found) [
+            | inl is_new ↦ is_new.0 ∙ is_next ∙ sym is_new.1
+            | inr was ↦ it.own_seat other id was.0
+          ];
+          in_bounds = λ other id found. elim (which_seat other id found) [
+            | inl is_new ↦ omega is_new.1
+            | inr was ↦ omega was.1
+          ];
+          are_threads = λ other. grind_qf only (it.are_threads other);
+          has_thread = λ never. false≢true (ap List.isEmpty never);
+          unborn = λ id beyond.
+              assigned_other now.process.tasks born id _ (omega beyond)
+              ∙ it.unborn id (omega beyond);
+          all_seated = λ _ id. elim (same_or_not id born) [
+            | inl same ↦ inr (new, assigned_own now.seats new (some born) ∙ ap some (sym same))
+            | inr differ ↦ elim (it.all_seated alive id) [
+              | inl gone ↦ inl (assigned_other now.process.tasks born id _ differ ∙ gone)
+              | inr (other, found) ↦ inr (other, (keeps_seat other id found).0)
+            ]
+          ];
+          all_listed = λ _. all_are_listed;
+          are_few = few_if_listed new_seats new_tasks new_group new_is_group all_are_listed;
+          has_cause = λ status ending. absurd (none-ne-some status (sym alive ∙ ending));
+        }
+
+    new_queue : IsQueue new_seats new_tasks now.kernel.futexQueue
+    new_queue =
+        let it =
+          queue_keeps born (ready (registers_of child)) sees.scene.queue
+            (sym (ap (sleeps_on {processor = processor_of setup}) was_unborn)) in
+        record {
+          has_only = λ entry member.
+              let old = it.has_only entry member in
+              (old.0, (keeps_seat entry.0 old.0 old.1).0, old.2, old.3, old.4, old.5);
+          has_all = λ id address found.
+              let old = it.has_all id address found in
+              (old.0, old.1, (keeps_seat old.0.0 id old.2).0);
+          has_no_repeats = it.has_no_repeats;
+        }
+
+    spawns_as : (kernel : State)
+        → record now.kernel { current = new_group } ≡ kernel
+        → local.task ≡ in_kernel registers starts_thread entered
+        → local.is_drained ≡ true
+        → Forks registers (registers_of child)
+        → IsOrdinary child
+        → Spawns slot now kernel
+            (now.events ++ [ Interface.notice slot (Notice.started new number) ])
+            new child
+            (record local {
+              task = in_kernel registers starts_thread (answered (pos (suc (toNat number - 1))));
+              duty = clear;
+              seen = no_patch;
+            })
+    spawns_as _ same_kernel asks drained forks ordinary =
+        let event : LinuxEvent = Interface.notice slot (Notice.started new number) in
+        let last : Task (processor_of setup) =
+          in_kernel registers starts_thread (answered (pos (suc (toNat number - 1)))) in
+        let was = own_task sees (ap (sleeps_on {processor = processor_of setup}) asks) ∙ asks in
+        let own = (keeps_seat slot local.id sees.knows.seat).1 ∙ was in
+        let seated = (keeps_seat slot local.id sees.knows.seat).0 in
+        let keeps =
+          adding_keeps now.kernel.current sees.scene.group new number parent slot_is_free valid
+            unused same_filter holds in
+        let is_thread = sees.scene.seating.are_threads slot ∙ ap is_some sees.knows.seat in
+        record {
+          later = record now {
+            kernel = record now.kernel { current = new_group };
+            events = now.events ++ [ event ];
+            process = record now.process {
+              tasks = assigned new_tasks local.id last;
+              task_count = suc born;
+              ledger = charged now.process.ledger starts_thread;
+            };
+            seats = new_seats;
+          };
+          has_kernel = same_kernel;
+          has_events = refl;
+          has_seats = refl;
+          one_more = refl;
+          table = (keeps slot).table;
+          same_trace = refl;
+          same_duties = refl;
+          same_world = refl;
+          is_clear = refl;
+          tells = λ old. hears_start old slot new number _;
+          moves = record {
+            labels = [ other_step ];
+            steps =
+                then_steps local.id sees.scene.is_running
+                  (by_kernel was (
+                    grants_thread (registers_of child) (toNat number - 1)
+                      (sees.knows.drained drained) forks))
+                  stays;
+            is_scene = record {
+              plain = plain_with now.kernel new_group.tasks sees.scene.plain (keeps slot).filter;
+              group = new_is_group;
+              layout = sees.scene.layout;
+              movable = sees.scene.movable;
+              leaving = sees.scene.leaving;
+              queue =
+                  queue_keeps local.id last new_queue
+                    (sym (ap (sleeps_on {processor = processor_of setup}) own));
+              seating =
+                  seating_keeps local.id last slot new_seating seated
+                    (ap (ends_with {processor = processor_of setup}) own)
+                    (ap (is_leaving {processor = processor_of setup}) own);
+              is_running = sees.scene.is_running;
+              set_up = sees.scene.set_up;
+              ordinary = all_snoc is_ordinary now.events event sees.scene.ordinary refl;
+              trace = trace_snoc now.events event sees.scene.trace;
+              ledger = accounts_event sees.scene.ledger _ event (omega, omega, omega, omega, omega);
+            };
+            keeps_memory = memory_unchanged (pages_in now) now.process.memory now.process.stable;
+            keeps_stable = λ _ _ _ it. it;
+            keeps_ending = λ it. it;
+            keeps_held = holds;
+            keeps_others = λ other theirs differ knows.
+                let kept = keeps_seat other theirs.id knows.seat in
+                let same =
+                  assigned_other new_tasks local.id theirs.id last
+                    (other_id sees other theirs differ knows)
+                  ∙ kept.1 in
+                record {
+                  seat = kept.0;
+                  task = elim knows.task [
+                    | inl it ↦ inl (same ∙ it)
+                    | inr it ↦ inr (it.0, same ∙ it.1)
+                  ];
+                  mood =
+                      feels_kept sees.scene.group (keeps slot) other differ theirs.mood
+                        (λ _ alone. absurd (differ (sym (alone slot is_thread)))) knows.mood;
+                  reserved = knows.reserved;
+                  drained = knows.drained;
+                  seen = knows.seen;
+                };
+          };
+          knows = record {
+            seat = seated;
+            task = inl (assigned_own new_tasks local.id last);
+            mood =
+                feels_kept sees.scene.group (keeps (suc slot)) slot omega local.mood
+                  (λ never. absurd (false≢true (sym never ∙ quiet))) sees.knows.mood;
+            reserved = sees.knows.reserved;
+            drained = sees.knows.drained;
+            seen =
+                (λ _ never. absurd (false≢true never), λ _ n never. absurd (none-ne-some n never));
+          };
+          child_knows = record {
+            seat = assigned_own now.seats new (some born);
+            task = inl (
+                assigned_other new_tasks local.id born last
+                  (omega (sees.scene.seating.in_bounds slot local.id sees.knows.seat))
+                ∙ assigned_own now.process.tasks born _);
+            mood =
+                new_is_calm now.kernel.current sees.scene.group new number parent slot_is_free valid
+                  unused spared;
+            reserved = tt;
+            drained = λ never. absurd (false≢true never);
+            seen =
+                (λ _ never. absurd (false≢true never), λ _ n never. absurd (none-ne-some n never));
+          };
+          child_is_ordinary = ordinary;
+          is_not_ending = alive;
+          same_pages = refl;
+        }
+
+  pub spawns_thread : (registers : Registers) (child : UserRegs) (kernel : State)
+      → isTaskId number ≡ true
+      → is_quiet local.mood ≡ true
+      → new ≡ now.process.task_count
+      → now.seats new ≡ none
+      → addTask slot number (0 # 64) new now.kernel ≡ some kernel
+      → local.task ≡ in_kernel registers starts_thread entered
+      → local.is_drained ≡ true
+      → Forks registers (registers_of child)
+      → IsOrdinary child
+      → Spawns slot now kernel
+          (now.events ++ [ Interface.notice slot (Notice.started new number) ])
+          new child
+          (record local {
+            task = in_kernel registers starts_thread (answered (pos (suc (toNat number - 1))));
+            duty = clear;
+            seen = no_patch;
+          })
+  spawns_thread registers child kernel valid quiet is_next is_empty found =
+      let facts = admitted kernel quiet found in
+      spawns_as registers child (State.task now.kernel slot) quiet
+        (quiet_spared sees quiet (grind_qf only may)) (quiet_mask sees quiet)
+        (inherits_held now.kernel.tasks (State.task now.kernel slot) new number
+          (quiet_holds sees quiet))
+        (own_lets_through now.kernel slot) valid facts.1 facts.0 is_next is_empty kernel facts.2

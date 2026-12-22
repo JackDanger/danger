@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/statement/cases.rt` emits. The value is in `rax`, or if long in `rdx:rax`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, ForEach, Fragment, Given, Is, Label, Nothing, RefersToLabel, When, WithLabel, ◌▹◌
+from Rattle.x64_refinement.specs.Instructions use
+    AboveOrEqual, Add, Alu, Cmp, Condition, Equal, Imul, Jump, JumpIf, JumpIndirect, LoadAddress,
+    Mov, NotEqual, Rax, Rcx, Rdx, Reg, Rsi, Sbb, Sub
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    JumpWhen, LoadWord, PrepareWord, small, word_at, word_source
+from Rattle.x64_refinement.specs.Internal.Long use JumpIfLong
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A key, and where the code goes for it.
+abbrev pub Case : Type 0
+Case = ℕ × Label
+
+abbrev pub with_label : (keys : List ℕ) → Label → List Case
+with_label keys label = map (λ key. (key, label)) keys
+
+abbrev pub with_key : (key : Option ℕ) → Label → List Case → List Case
+with_key (some key) label rest = (key, label) ∷ rest
+with_key none _ rest = rest
+
+-- The first case with the key wins.
+abbrev pub target_of : {T : Type 0} → List (ℕ × T) → (default : T) (bits : ℕ) → T
+target_of [] default _ = default
+target_of (first ∷ rest) default bits =
+    cond (eqb bits first.0) first.1 (target_of rest default bits)
+
+-- ## Tests
+
+abbrev pub CompareWord : Condition → (key : ℕ) → Label → Fragment
+CompareWord condition key label =
+    When (ltb key (2 ^ 64))
+      (PrepareWord key Rcx ▹ JumpWhen Rax condition (word_source key Rcx) label)
+
+abbrev pub JumpOnKey : (is_long : Bool) (key : ℕ) → Label → Fragment
+JumpOnKey true key label = Given (key < 2 ^ 128) (JumpIfLong key label)
+JumpOnKey false key label = CompareWord Equal key label
+
+abbrev pub JumpOnCases : (is_long : Bool) → List Case → Fragment
+JumpOnCases _ [] = Nothing
+JumpOnCases is_long (first ∷ rest) = JumpOnKey is_long first.0 first.1 ▹ JumpOnCases is_long rest
+
+abbrev pub JumpIfAtLeast : (is_long : Bool) (key : ℕ) → Label → Fragment
+JumpIfAtLeast true key label = Given (key < 2 ^ 128) (
+    LoadWord Rcx (word_at key 0)
+    ▹ Is (Mov Rsi (Reg Rdx))
+    ▹ Is (Alu Cmp Rax (Reg Rcx))
+    ▹ LoadWord Rcx (word_at key 8)
+    ▹ Is (Alu Sbb Rsi (Reg Rcx))
+    ▹ RefersToLabel (JumpIf AboveOrEqual) label)
+JumpIfAtLeast false key label = CompareWord AboveOrEqual key label
+
+-- ## Tables
+
+abbrev pub LeaveIfWide : (is_long : Bool) (default : Label) → Fragment
+LeaveIfWide is_long default = When is_long (JumpWhen Rdx NotEqual (small 0) default)
+
+abbrev pub Subtract : (first : ℕ) → Fragment
+Subtract first =
+    When (not (eqb first 0)) (PrepareWord first Rcx ▹ Is (Alu Sub Rax (word_source first Rcx)))
+
+-- An entry has five bytes.
+abbrev pub JumpToEntry : Fragment
+JumpToEntry = WithLabel λ table.
+    RefersToLabel (LoadAddress Rcx) table
+    ▹ Is (Imul Rax (small 5))
+    ▹ Is (Alu Add Rax (Reg Rcx))
+    ▹ Is (JumpIndirect Rax)
+    ▹ Binds table
+
+abbrev pub EnterTable : (is_long : Bool) (first count : ℕ) (default : Label) → Fragment
+EnterTable is_long first count default =
+    LeaveIfWide is_long default
+    ▹ Subtract first
+    ▹ CompareWord AboveOrEqual count default
+    ▹ JumpToEntry
+
+abbrev pub Entries : (target : ℕ → Label) (first count : ℕ) → Fragment
+Entries target first count = ForEach count λ entry. RefersToLabel Jump (target (first + entry))
+
+-- ## Searches
+
+pub data Search : Type 0 where
+  by_tests : List Case → Search
+  by_table : (first count : ℕ) → Search
+  by_halves : (key : ℕ) (lower upper : Search) → Search
+
+mod _ (is_long : Bool) (target : ℕ → Label) (default : Label) where
+  -- Jumps to the target of a value that is from `low` up to `high`.
+  abbrev pub SearchCode : Search → (low high : ℕ) → Fragment
+  SearchCode (by_tests cases) low high =
+      Given ((bits : ℕ) → low ≤ bits → bits < high → target bits ≡ target_of cases default bits)
+        (JumpOnCases is_long cases ▹ RefersToLabel Jump default)
+  SearchCode (by_table first count) low high =
+      Given
+        ((first + count ≤ 2 ^ 64)
+          × (first < 2 ^ 64)
+          × ((bits : ℕ)
+              → low ≤ bits
+              → bits < high
+              → (bits < first) ⊎ (first + count ≤ bits)
+              → target bits ≡ default))
+        (EnterTable is_long first count default ▹ Entries target first count)
+  SearchCode (by_halves key lower upper) low high = WithLabel λ above.
+      JumpIfAtLeast is_long key above
+      ▹ SearchCode lower low key
+      ▹ Binds above
+      ▹ SearchCode upper key high
+
+  pub record JumpWithin (low high : ℕ) (at : _) (from to : ℕ) : Type 0 where
+    pub search : Search
+    pub code : SearchCode search low high at from to
+
+abbrev pub JumpToCase : (is_long : Bool) → List Case → (default : Label) → Fragment
+JumpToCase is_long cases default = JumpWithin is_long (target_of cases default) default 0 (2 ^ 128)

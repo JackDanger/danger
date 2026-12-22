@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a text is read from its pieces.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.encoding.types use spliced-Part as Part
+from RattleLemmas.Options use and_then
+from RattleLemmas.Tests use if◌then◌else◌
+from native.Bool use leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use ◌&&◌
+from std.List use List, [], ◌++◌
+from std.Option use Option, map, none as None, some as Some
+from std.Path use ◌≡◌
+
+unfoldable pub between : List ℕ → (start end : ℕ) → Option (List ℕ)
+between bytes start end =
+    if leb start end && leb end (length bytes) then Some (drop start (take end bytes)) else None
+
+unfoldable pub byte_at : List ℕ → (position : ℕ) → ℕ
+byte_at bytes position = get_or bytes position 0
+
+abbrev pub distance_at : List ℕ → (position : ℕ) → ℕ
+distance_at bytes position =
+    byte_at bytes (position + 1)
+    + byte_at bytes (position + 2) * 0x100
+    + byte_at bytes (position + 3) * 0x1_0000
+
+unfoldable pub phrase_at : List ℕ → (number : ℕ) → Option (List ℕ)
+phrase_at bytes number =
+    let from = distance_at bytes (number * 4) in
+    if ltb (length bytes) (number * 4 + 4)
+    then None
+    else between bytes from (from + byte_at bytes (number * 4))
+
+unfoldable pub piece_at : List ℕ → (position : ℕ) → Option (List ℕ)
+piece_at bytes position =
+    let first = byte_at bytes position in
+    let from = position - distance_at bytes position in
+    if ltb first 128 then between bytes (position + 1) (position + first + 2)
+    else if leb 224 first
+    then phrase_at bytes ((first - 224) * 0x100 + byte_at bytes (position + 1))
+    else if ltb position (distance_at bytes position) then None
+    else between bytes from (from + first - 124)
+
+unfoldable pub after_piece : List ℕ → (position : ℕ) → ℕ
+after_piece bytes position =
+    let first = byte_at bytes position in
+    if ltb first 128 then position + first + 2
+    else if leb 224 first then position + 2
+    else position + 4
+
+unfoldable pub pieces_from : List ℕ → (position end most : ℕ) → Option (List ℕ)
+pieces_from bytes position end zero = Some []
+pieces_from bytes position end (suc most) =
+    if leb end position then Some []
+    else if ltb end (after_piece bytes position) then None
+    else and_then
+        (λ piece.
+          map (λ rest. piece ++ rest) (pieces_from bytes (after_piece bytes position) end most))
+        (piece_at bytes position)
+
+unfoldable pub unspliced : List ℕ → (start end : ℕ) → Option (List ℕ)
+unspliced bytes start end =
+    if ltb (length bytes) end then None else pieces_from bytes start end (end - start)
+
+abbrev pub ReadsAs : List ℕ → (start end : ℕ) → List ℕ → Type 0
+ReadsAs bytes start end text =
+    (most : ℕ) → end - start ≤ most → pieces_from bytes start end most ≡ Some text
+
+-- The pieces from `start` to `end` give the text, whatever comes after them.
+unfoldable pub Spells : List ℕ → (start end : ℕ) → List ℕ → Type 0
+Spells bytes start end text =
+    (more rest : List ℕ) (last : ℕ)
+    → end ≤ last
+    → ReadsAs (bytes ++ more) end last rest
+    → ReadsAs (bytes ++ more) start last (text ++ rest)
+
+pub record Adds (old new text : List ℕ) : Type 0 where
+  pub keeps : new ≡ old ++ drop (length old) new
+  pub spells : Spells new (length old) (length new) text
+
+-- The text starts with these bytes.
+abbrev pub Matches : (bytes text : List ℕ) (from len : ℕ) → Type 0
+Matches bytes text from len =
+    (len ≤ 99)
+    × (len ≤ length text)
+    × (from + len ≤ length bytes)
+    × (take len (drop from bytes) ≡ take len text)
+
+-- They are still near after `pending` literal ones.
+abbrev pub Repeats : (bytes text : List ℕ) (pending from len : ℕ) → Type 0
+Repeats bytes text pending from len =
+    Matches bytes text from len
+    × ((at : ℕ) → at < 2 ^ 64 → at ≤ length bytes + pending * 2 → at - from ≤ 0xff_ffff)
+
+abbrev pub IsPhrase : (bytes text : List ℕ) (number len : ℕ) → Type 0
+IsPhrase bytes text number len =
+    (number < 8192) × (len ≤ length text) × (phrase_at bytes number ≡ Some (take len text))
+
+abbrev pub len_of : Part → ℕ
+len_of (Part.Phrase it) = it.len
+len_of (Part.Repeat it) = it.len
+
+-- The text starts with it.
+abbrev pub IsPart : (bytes text : List ℕ) (pending : ℕ) → Part → Type 0
+IsPart bytes text pending (Part.Phrase it) = (6 ≤ it.len) × IsPhrase bytes text it.number it.len
+IsPart bytes text pending (Part.Repeat it) =
+    (6 ≤ it.len) × Repeats bytes text pending it.from it.len

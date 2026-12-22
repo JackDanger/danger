@@ -1,0 +1,588 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the homes of locals are laid out, one after another.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Run
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.types use Addr, Base, Reg-Type as Reg
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_rules.specs.Lemmas.Values.Covering use held_by_more, held_whole
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Operands use is_covered
+from Rattle.o3_tracking.specs.Padding use IsHeld
+from Rattle.to_mid.specs.Internal.Code use Before
+from Rattle.to_mid.specs.Internal.Existing use largest_in_registers
+from Rattle.to_mid.specs.Internal.Locals use
+    AddsHome, AddsPieces, AreLocals, ArePieces, IsInside, IsLocal, IsNew, IsPlacedAt, IsSorted,
+    IsWithin, LaysOut, LiesIn, Stays, at_base, in_area, is_word, numbered, pair_of
+from Rattle.to_mid.specs.Internal.Moves use piece_of, pieces_in
+from Rattle.to_mid.specs.Internal.Places.Leaves use ForTypes, Partitions, in_leaves
+from Rattle.to_mid.specs.Internal.Slots use is_bare
+from Rattle.to_mid.specs.Internal.Temporaries use count
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use rows_of_start
+from Rattle.to_mid.specs.Lemmas.Building.Lists use earlier_or_last, found_in_take, get_elem?-append
+from Rattle.to_mid.specs.Lemmas.Values.Leaves use has_size
+from Rattle.to_mid.types use
+    builder-Builder as Builder, place-pieces-Leaf as Leaf, place-pieces-Zone as Zone,
+    value-Piece as Piece, value-Source as Source, value-Value as Value
+from Rattle.x64_refinement.specs.Convention use padded
+from RattleLanguage.Proofs.Options use index_in_bounds
+from native.List use
+    get_elem?, get_or, length, length-append, map-take, take, take-length, take_of_length-le
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some as Some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Taking registers, pieces and stack
+
+pub lays_nothing : (it : Builder) → LaysOut it it
+lays_nothing it = record {
+  advances = record {
+    registers = omega only;
+    pieces = ([], sym (append-nil it.pieces));
+    depth = omega only;
+  };
+  same = refl;
+  back = λ _ _ before. before;
+}
+
+pub lays_then : {a b c : Builder} → LaysOut a b → LaysOut b c → LaysOut a c
+lays_then {a} first second = record {
+  advances = record {
+    registers = omega only (first.advances.registers, second.advances.registers);
+    pieces =
+        let (early, is_b) = first.advances.pieces in
+        let (late, is_c) = second.advances.pieces in
+        (early ++ late, is_c ∙ ap (λ it. it ++ late) is_b ∙ append_assoc a.pieces early late);
+    depth = omega only (first.advances.depth, second.advances.depth);
+  };
+  same = second.same ∙ first.same;
+  back = λ graph code before. first.back graph code (second.back graph code before);
+}
+
+pub adds_nothing : (it : Builder) → AddsPieces it it [] 0
+adds_nothing it = record {
+  pieces = sym (append-nil it.pieces);
+  count = omega only;
+  lays_out = lays_nothing it;
+}
+
+pub adds_then : {a b c : Builder} {early late : List Piece} {m n : ℕ} (all : List Piece) (total : ℕ)
+    → AddsPieces a b early m
+    → AddsPieces b c late n
+    → (all ≡ early ++ late) × (total ≡ m + n)
+    → AddsPieces a c all total
+adds_then {a} {early} {late} _ _ first second (same, sum) = record {
+  pieces =
+      second.pieces
+      ∙ ap (λ it. it ++ late) first.pieces
+      ∙ append_assoc a.pieces early late
+      ∙ ap (λ it. a.pieces ++ it) (sym same);
+  count = omega only (first.count, second.count, sum);
+  lays_out = lays_then first.lays_out second.lays_out;
+}
+
+pub two_words : (size : ℕ) (own second : Reg)
+    → 8 < size
+    → pair_of size own second ≡ [
+      record { offset = 0; size = 8; reg = own },
+      record { offset = 8; size = 8; reg = second },
+    ]
+two_words size _ _ is_large = take_of_length-le _ (omega only is_large)
+
+pub one_more_numbered : (first : ℕ) (leaves : List Leaf) (index next : ℕ) (default : Leaf)
+    → index < length leaves
+    → next ≡ first + index
+    → numbered first (take (index + 1) leaves)
+      ≡ numbered first (take index leaves) ++ numbered next [ get_or leaves index default ]
+one_more_numbered _ [] _ _ _ never _ = absurd (omega only never)
+one_more_numbered first (_ ∷ _) zero next _ _ same =
+    let is_first : next ≡ first = omega only same in rw is_first refl
+one_more_numbered first (leaf ∷ rest) (suc index) next default early same =
+    let sum : suc index + 1 ≡ suc (index + 1) = omega only in
+    rw (sum,
+        one_more_numbered (first + 1) rest index next default (omega only early) (omega only same))
+      refl
+
+-- ## One local's pieces
+
+numbered_at : (first : ℕ) (leaves : List Leaf) (index : ℕ) (it : Homes.Piece)
+    → get_elem? (map piece_of (numbered first leaves)) index ≡ some it
+    → (leaf : Leaf) × (get_elem? leaves index ≡ some leaf)
+      × (it ≡ record { offset = leaf.offset; size = leaf.size; register = first + index })
+numbered_at _ [] _ _ never = absurd (cc only never)
+numbered_at first (leaf ∷ _) zero it found =
+    let sum : first + 0 ≡ first = omega only in
+    (leaf, refl, rw sum (sym (some-injective _ it found)))
+numbered_at first (_ ∷ rest) (suc index) it found =
+    let (leaf, is_leaf, same) = numbered_at (first + 1) rest index it found in
+    let sum : first + suc index ≡ first + 1 + index = omega only in (leaf, is_leaf, rw sum same)
+
+covers_leaves : (first : ℕ) (leaves : List Leaf) (i : ℕ)
+    → is_covered (map piece_of (numbered first leaves)) i ≡ in_leaves leaves i
+covers_leaves _ [] _ = refl
+covers_leaves first (_ ∷ rest) i = rw (covers_leaves (first + 1) rest i) refl
+
+mod _ (layouts : Layouts) (shape : ShapeId) (size : ℕ) (own second : Reg) (next end : ℕ) where
+  all_held : (pieces : List Homes.Piece)
+      → size ≡ ((answers_of layouts).layout shape).size
+      → ((i : ℕ) → i < size → is_covered pieces i ≡ true)
+      → ForTypes layouts shape λ program ty. IsHeld program (is_covered pieces) ty 0
+  all_held pieces is_size each program environment ty _ sound stands =
+      held_whole program (is_covered pieces) ty 0 λ i inside.
+        each (0 + i)
+          (omega only (inside, is_size, has_size layouts shape program environment ty sound stands))
+
+  pub word_is_home :
+      is_word layouts shape size ≡ true
+      → size ≡ ((answers_of layouts).layout shape).size
+      → ArePieces layouts shape size own.id second.id next end
+          [ record { offset = 0; size = size; register = own.id } ]
+  word_is_home is_it is_size = record {
+    are_apart = elim [
+      | zero ↦ elim [
+        | zero ↦ λ _ _ _ _ never. absurd (omega only never)
+        | suc _ ↦ λ _ _ _ never. absurd (cc only never)
+      ]
+      | suc _ ↦ λ _ _ _ never. absurd (cc only never)
+    ];
+    each = elim [
+      | zero ↦ λ it found. rw (← some-injective _ it found) (grind_qf only is_it, inl refl)
+      | suc _ ↦ λ _ never. absurd (cc only never)
+    ];
+    is_slot = λ _ _ _. rw is_it refl;
+    holds = inr (
+        all_held [ record { offset = 0; size = size; register = own.id } ] is_size
+          λ i inside. grind_qf only inside);
+  }
+
+  mod _ (is_not : is_word layouts shape size ≡ false) (is_small : size ≤ 16)
+      (differs : ¬ (own.id ≡ second.id))
+      (is_size : size ≡ ((answers_of layouts).layout shape).size) where
+    abbrev both : List Homes.Piece
+    both = [
+      record { offset = 0; size = 8; register = own.id },
+      record { offset = 8; size = 8; register = second.id },
+    ]
+
+    both_are_apart : Homes.AreApart both
+    both_are_apart zero (suc zero) a b is_a is_b _ =
+        rw (← some-injective _ a is_a, ← some-injective _ b is_b) (differs, omega only)
+    both_are_apart _ zero _ _ _ _ never = absurd (omega only never)
+    both_are_apart (suc _) (suc zero) _ _ _ _ never = absurd (omega only never)
+    both_are_apart _ (suc (suc _)) _ _ _ never _ = absurd (cc only never)
+
+    each_of_both : (index : ℕ) (it : Homes.Piece)
+        → get_elem? both index ≡ some it
+        → (it.size ≤ 8)
+          × ((it.register ≡ own.id)
+              ⊎ (it.register ≡ second.id)
+              ⊎ ((next ≤ it.register) × (it.register < end)))
+    each_of_both zero it found = rw (← some-injective _ it found) (omega only, inl refl)
+    each_of_both (suc zero) it found = rw (← some-injective _ it found) (omega only, inr (inl refl))
+    each_of_both (suc (suc _)) _ never = absurd (cc only never)
+
+    covers_words : (words : ℕ)
+        → words ≡ (size + 7) / 8
+        → (i : ℕ) → i < size
+        → is_covered (take words both) i ≡ true
+    covers_words zero same _ inside = absurd (omega only (same, inside))
+    covers_words (suc zero) same _ inside = grind_qf only (same, inside)
+    covers_words (suc (suc zero)) same _ inside = grind_qf only (same, inside)
+    covers_words (suc (suc (suc _))) same _ _ = absurd (omega only (same, is_small))
+
+    pub pair_is_home :
+        ArePieces layouts shape size own.id second.id next end
+          (map piece_of (pair_of size own second))
+    pair_is_home =
+        let words = (size + 7) / 8 in
+        rw (map-take piece_of words _) (record {
+          are_apart = λ i j a b is_a is_b.
+              both_are_apart i j a b (found_in_take both words i a is_a).1
+                (found_in_take both words j b is_b).1;
+          each =
+              λ index it found. each_of_both index it (found_in_take both words index it found).1;
+          is_slot = λ _ same _. rw (is_not, ← same) refl;
+          holds = inr (all_held (take words both) is_size (covers_words words refl));
+        })
+
+  pub partition_is_home : (leaves : List Leaf)
+      → Partitions layouts shape size leaves
+      → (16 < size) × (end ≡ next + length leaves)
+      → (size ≡ ((answers_of layouts).layout shape).size) × (size ≤ largest_in_registers)
+      → ArePieces layouts shape size own.id second.id next end (map piece_of (numbered next leaves))
+  partition_is_home leaves (in_order, held) sizes (is_size, is_small) = record {
+    are_apart = λ i j a b is_a is_b is_before.
+        let (x, is_x, same_a) = numbered_at next leaves i a is_a in
+        let (y, is_y, same_b) = numbered_at next leaves j b is_b in
+        rw (same_a, same_b) (omega only is_before, in_order.1 i j x y is_x is_y is_before);
+    each = λ index it found.
+        let (leaf, is_leaf, same) = numbered_at next leaves index it found in
+        rw same (in_order.0 index leaf is_leaf,
+          inr (inr (omega only (sizes, index_in_bounds leaves index leaf is_leaf))));
+    is_slot = λ _ _ never. absurd (omega only (never, sizes));
+    holds = inr λ program environment ty is_for_x86 sound stands.
+        held_by_more program (in_leaves leaves) _ ty 0
+          (λ i is_in. covers_leaves next leaves i ∙ is_in)
+          (held is_size is_small program environment ty is_for_x86 sound stands);
+  }
+
+added_rows : {A : Type 0} (old added : List A) (run : Run)
+    → (run.first ≡ length old) × (run.len ≡ length added)
+    → rows (old ++ added) run ≡ added
+added_rows old added run (first, len) =
+    rw (first, len, native.List.drop_left old added) (take-length added)
+
+mod _ (layouts : Layouts) (old new : Builder) (own second : ℕ) (shape : ShapeId) (size : ℕ)
+    (is_size : size ≡ ((answers_of layouts).layout shape).size) where
+  pub local_in_pieces : (run : Run) (home : Value)
+      → home ≡ record { source = Source.Pieces run; start = 0; size = size }
+      → (run.first ≡ length old.pieces) × (run.len ≡ length new.pieces - length old.pieces)
+      → size ≤ largest_in_registers
+      → AddsHome old new layouts shape size own second
+      → ¬ (own ≡ second)
+      → IsLocal layouts new own second (count old) old.depth shape home
+  local_in_pieces run _ is_home place is_small (added, _, adds, pieces) differs =
+      let total = ap length adds.pieces ∙ length-append old.pieces added in
+      let listed : rows new.pieces run ≡ added =
+        ap (λ it. rows it run) adds.pieces
+        ∙ added_rows old.pieces added run (omega only (place, total)) in
+      rw is_home (refl,
+        record {
+          has_size = omega only (is_size, is_small);
+          exists = omega only (place, total);
+          pieces = rw (listed, ← is_size) (pieces differs (is_size, is_small));
+        })
+
+mod _ (layouts : Layouts) (out : Builder) (own second : ℕ) (shape : ShapeId) (size : ℕ)
+    (is_size : size ≡ ((answers_of layouts).layout shape).size) (zone : Zone) where
+  pub bare_local :
+      (16 < size) × (size < 2 ^ 31)
+      → IsLocal layouts out own second (count out) out.depth shape (record {
+        source = Source.Pieces (record { first = 0; len = 0 });
+        start = 0;
+        size = size;
+      })
+  bare_local facts = (refl,
+      record {
+        has_size = omega only (is_size, facts);
+        exists = omega only;
+        pieces = record {
+          are_apart = λ _ _ _ _ never. absurd (cc only never);
+          each = λ _ _ never. absurd (cc only never);
+          is_slot = λ _ _ never. absurd (omega only (never, is_size, facts));
+          holds = inl (omega only (is_size, facts), refl);
+        };
+      })
+
+  pub local_in_zone : (base : Base) (offset : ℕ)
+      → (16 < size) × (offset + padded size < 2 ^ 31)
+      → IsWithin zone base (offset + padded size)
+      → (zone.anchor.id < count out) × (zone.end ≤ out.depth)
+      → let home : Value = record {
+        source = Source.Memory (at_base base offset);
+        start = 0;
+        size = size;
+      } in
+        IsLocal layouts out own second (count out) 0 shape home × LiesIn zone home
+  local_in_zone base offset facts inside bounds = ((refl, (omega only (facts, is_size), offset,
+        refl, placed base inside)),
+      λ other further same.
+        let at : at_base base offset ≡ at_base other further = cc only same in
+        let is_further : further ≡ offset = cc only (ap (λ (it : Addr). it.disp) at) in
+        rw (is_further, ← ap (λ (it : Addr). it.base) at) inside)
+    where
+      placed : (side : Base)
+          → IsWithin zone side (offset + padded size)
+          → IsPlacedAt layouts out own second
+              (count out)
+              0 shape
+              (record { source = Source.Memory (at_base side offset); start = 0; size = size })
+              side offset
+      placed Base.Area within = λ _ _ before. record {
+        has_size = is_size;
+        is_taken = rw (← is_size) (omega only (within, bounds));
+        fits = rw (← is_size) (omega only (within, bounds, before.others.depth));
+        is_small = omega only (facts, is_size);
+      }
+      placed (Base.Reg _) (is_anchor, _) = (is_size, rw is_anchor bounds.0)
+
+-- ## All of them
+
+mod _ {old new : Builder} (lays : LaysOut old new) (layouts : Layouts) (own second next depth : ℕ)
+    (shape : ShapeId) where
+  same_pieces : (home : Value)
+      → IsLocal layouts old own second next depth shape home
+      → pieces_in new home ≡ pieces_in old home
+  same_pieces record { source = Source.Pieces run; .. } (_, it) =
+      let (more, longer) = lays.advances.pieces in
+      ap (map piece_of) (
+        ap (λ list. rows list run) longer
+        ∙ rows_of_start run.first run.len old.pieces more it.exists)
+  same_pieces _ _ = refl
+
+  -- Fewer registers and less stack were taken before.
+  still_local : (fewer lower : ℕ) (home : Value)
+      → (fewer ≤ next) × (lower ≤ depth)
+      → IsLocal layouts old own second next depth shape home
+      → IsLocal layouts new own second fewer lower shape home
+  still_local _ _ record { source = Source.Pieces run; start = start; size = size } less
+        (at_start, it) =
+      let home : Value = record { source = Source.Pieces run; start = start; size = size } in
+      let (more, longer) = lays.advances.pieces in
+      (at_start,
+        record {
+          has_size = it.has_size;
+          exists = omega only (it.exists, ap length longer, length-append old.pieces more);
+          pieces = rw (same_pieces home (at_start, it)) (record {
+            are_apart = it.pieces.are_apart;
+            each = λ index piece found.
+                let (small, where_) = it.pieces.each index piece found in
+                (small,
+                  elim where_ [
+                    | inl first ↦ inl first
+                    | inr (inl other) ↦ inr (inl other)
+                    | inr (inr fresh) ↦
+                        inr (inr (omega only (fresh, less, lays.advances.registers)))
+                  ]);
+            is_slot = it.pieces.is_slot;
+            holds = it.pieces.holds;
+          });
+        })
+  still_local _ _ record { source = Source.Memory record { base = Base.Reg _; .. }; .. } _
+        (at_start, (large, offset, is_at, (size, early))) =
+      (at_start, (large, offset, is_at, (size, omega only (early, lays.advances.registers))))
+  still_local _ _ record { source = Source.Memory record { base = Base.Area; .. }; .. } less
+        (at_start, (large, offset, is_at, placed)) =
+      (at_start, (large, offset, is_at,
+        λ graph code before.
+          let it = placed graph code (lays.back graph code before) in
+          record {
+            has_size = it.has_size;
+            is_taken = omega only (it.is_taken, less, lays.advances.depth);
+            fits = it.fits;
+            is_small = it.is_small;
+          }))
+  still_local _ _ record { source = Source.Bits _; .. } _ (_, never) = absurd never
+
+mod _ (layouts : Layouts) (builder : Builder) (own second next depth : ℕ) (shape : ShapeId) where
+  register_of_piece : (home : Value) (index : ℕ) (it : Homes.Piece)
+      → IsLocal layouts builder own second next depth shape home
+      → get_elem? (pieces_in builder home) index ≡ some it
+      → (it.register ≡ own)
+        ⊎ (it.register ≡ second)
+        ⊎ ((next ≤ it.register) × (it.register < count builder))
+  register_of_piece record { source = Source.Pieces _; .. } index it (_, local) found =
+      (local.pieces.each index it found).1
+  register_of_piece _ _ _ _ never = absurd (cc only never)
+
+  place_of_home : (home : Value) (offset : ℕ) (graph : Graph) (code : Code)
+      → IsLocal layouts builder own second next depth shape home
+      → home.source ≡ Source.Memory (in_area offset)
+      → Before graph builder code
+      → (depth ≤ offset) × (offset + padded home.size ≤ builder.depth) × (16 < home.size)
+  place_of_home record { source = Source.Memory record { base = Base.Area; .. }; .. } offset graph
+        code (_, (large, at, is_at, placed)) same before =
+      let it = placed graph code before in
+      let is_offset : at ≡ offset = grind_qf only (is_at, same) in
+      (rw (← is_offset) it.is_taken.0, rw (← is_offset, it.has_size) it.is_taken.1, large.0)
+  place_of_home _ _ _ _ _ never _ = absurd (cc only never)
+
+mod _ (layouts : Layouts) (zone : Zone) (types : List Ty) where
+  pub no_locals : (builder : Builder)
+      → (2 * length types ≤ zone.anchor.id) × (zone.anchor.id < count builder)
+      → AreLocals layouts builder zone types []
+  no_locals _ registers = record {
+    registers = omega only registers;
+    has_anchor = registers;
+    anchored = λ _ _ _ _ never. absurd (cc only never);
+    spare = λ _ _ _ _ never. absurd (cc only never);
+    each = λ _ _ never. absurd (cc only never);
+    differ = λ _ _ _ _ _ _ _ _ _ never. absurd (cc only never);
+    apart = λ _ _ _ _ _ _ _ _ _ never. absurd (cc only never);
+    zoned = λ _ _ _ _ _ never. absurd (cc only never);
+    bare = λ _ _ never. absurd (cc only never);
+  }
+
+  still_inside : (homes : List Value) (more : Value) (local : ℕ) (home : Value)
+      → IsInside homes zone local home
+      → IsInside (homes ++ [ more ]) zone local home
+  still_inside homes more _ _ inside = record {
+    parameter = inside.parameter;
+    offset = inside.offset;
+    whole = inside.whole;
+    is_late = inside.is_late;
+    has_whole = get_elem?-append homes [ more ] inside.parameter inside.whole inside.has_whole;
+    stays = inside.stays;
+    is_at = inside.is_at;
+    fits = inside.fits;
+  }
+
+  pub one_more_local :
+      {old new : Builder} (homes longer : List Value) (home : Value) (ty : Ty) (shape : ShapeId)
+      (depth : ℕ)
+      → AreLocals layouts old zone types homes
+      → zone.end ≤ old.depth
+      → IsNew old depth home
+        ⊎ ((zone.parameters ≤ length homes) × LiesIn zone home)
+        ⊎ Stays layouts zone (length homes) shape home
+        ⊎ IsInside homes zone (length homes) home
+      → LaysOut old new
+      → longer ≡ homes ++ [ home ]
+      → get_elem? types (length homes) ≡ some ty
+      → (answers_of layouts).shape ty ≡ Some shape
+      → IsSorted layouts ty shape
+      → IsLocal layouts new
+          (length homes)
+          (length homes + length types)
+          (count old)
+          depth shape home
+      → (is_bare home ≡ true → (zone.parameters ≤ length homes) × (zone.lends ≡ true))
+      → AreLocals layouts new zone types longer
+  one_more_local {old} {new} homes _ home ty shape depth before is_above placed lays same has_type
+        has_shape is_sorted is_local may_be_bare =
+      let total = length types in
+      let is_short = index_in_bounds types (length homes) ty has_type in
+      let earlier : (a b : ℕ) (first second : Value)
+          → a < b
+          → get_elem? (homes ++ [ home ]) a ≡ some first
+          → get_elem? (homes ++ [ home ]) b ≡ some second
+          → get_elem? homes a ≡ some first =
+        λ a b first second is_before is_a is_b. elim (earlier_or_last homes home a first is_a) [
+          | inl found ↦ found
+          | inr (is_last, _) ↦ absurd (
+              omega only (is_last, is_before, index_in_bounds (homes ++ [ home ]) b second is_b,
+                length-append homes [ home ]))
+        ] in
+      let kept : (local : ℕ) (it : Value)
+          → get_elem? homes local ≡ some it
+          → pieces_in new it ≡ pieces_in old it =
+        λ local it found.
+          let was = before.each local it found in
+          same_pieces lays layouts local (local + total) (2 * total) 0 was.shape it was.is_local in
+      rw same (record {
+        registers = omega only (before.registers, lays.advances.registers);
+        has_anchor = omega only (before.has_anchor, lays.advances.registers);
+        anchored = λ local offset register it found is_at.
+            elim (earlier_or_last homes home local it found) [
+              | inl was ↦ elim (before.anchored local offset register it was is_at) [
+                | inl within ↦ inl within
+                | inr (inl stays) ↦ inr (inl stays)
+                | inr (inr inside) ↦ inr (inr (still_inside homes home local it inside))
+              ]
+              | inr (is_last, is_home) ↦ elim placed [
+                | inl (_, in_frame) ↦ absurd (cc only (in_frame _ (rw is_home at is_at)))
+                | inr (inl (late, below)) ↦
+                    rw (is_last, is_home) (inl (late, below _ offset (rw is_home at is_at)))
+                | inr (inr (inl stays)) ↦
+                    rw (is_last, is_home) (inr (inl (ty, shape, has_type, has_shape, stays)))
+                | inr (inr (inr inside)) ↦
+                    rw (is_last, is_home) (inr (inr (still_inside homes home _ home inside)))
+              ]
+            ];
+        spare = λ local index it piece found is_piece.
+            elim (earlier_or_last homes home local it found) [
+              | inl was ↦
+                  before.spare local index it piece was
+                    (ap (λ own. get_elem? own index) (sym (kept local it was)) ∙ is_piece)
+              | inr (_, is_home) ↦ omega only (is_short, before.has_anchor,
+                  register_of_piece layouts new (length homes) (length homes + total) (count old)
+                    depth shape home index piece is_local (rw is_home at is_piece))
+            ];
+        bare = λ local it found. elim (earlier_or_last homes home local it found) [
+          | inl was ↦ before.bare local it was
+          | inr (is_last, is_home) ↦ rw (is_last, is_home) may_be_bare
+        ];
+        each = λ local it found. elim (earlier_or_last homes home local it found) [
+          | inl old_one ↦
+              let was = before.each local it old_one in
+              record {
+                ty = was.ty;
+                shape = was.shape;
+                has_type = was.has_type;
+                has_shape = was.has_shape;
+                is_sorted = was.is_sorted;
+                is_local =
+                    still_local lays layouts local (local + total) (2 * total) 0 was.shape
+                      (2 * total) 0 it (omega only) was.is_local;
+              }
+          | inr (is_last, is_home) ↦
+              rw (is_last, is_home)
+                (record {
+                  ty = ty;
+                  shape = shape;
+                  has_type = has_type;
+                  has_shape = has_shape;
+                  is_sorted = is_sorted;
+                  is_local =
+                      still_local (lays_nothing new) layouts (length homes) (length homes + total)
+                        (count old) depth shape (2 * total) 0 home (omega only before.registers)
+                        is_local;
+                })
+        ];
+        differ = λ a b i j first second x y is_before is_a is_b is_x is_y.
+            let was_a = earlier a b first second is_before is_a is_b in
+            let was_x = ap (λ it. get_elem? it i) (sym (kept a first was_a)) ∙ is_x in
+            elim (earlier_or_last homes home b second is_b) [
+              | inl was_b ↦
+                  before.differ a b i j first second x y is_before was_a was_b was_x
+                    (ap (λ it. get_elem? it j) (sym (kept b second was_b)) ∙ is_y)
+              | inr (is_last, is_home) ↦
+                  let was = before.each a first was_a in
+                  omega only (is_before, is_last, is_short, before.registers,
+                    register_of_piece layouts old a (a + total) (2 * total) 0 was.shape first i x
+                      was.is_local was_x,
+                    register_of_piece layouts new (length homes) (length homes + total) (count old)
+                      depth shape home j y is_local (rw is_home at is_y))
+            ];
+        apart = λ a b x y first second graph code is_before is_a is_b at_x at_y is_ahead past.
+            let was_a = earlier a b first second is_before is_a is_b in
+            let was_ahead = lays.back graph code is_ahead in
+            elim (earlier_or_last homes home b second is_b) [
+              | inl was_b ↦
+                  before.apart a b x y first second graph code is_before was_a was_b at_x at_y
+                    was_ahead past
+              | inr (_, is_home) ↦
+                  let was = before.each a first was_a in
+                  let below =
+                    place_of_home layouts old a (a + total) (2 * total) 0 was.shape first x graph
+                      code was.is_local at_x was_ahead in
+                  let (above, _, large) =
+                    place_of_home layouts new (length homes) (length homes + total) (count old)
+                      depth shape home y graph code is_local (rw is_home at at_y) is_ahead in
+                  elim placed [
+                    | inl (is_new, _) ↦ omega only (below, above, is_new)
+                    | inr (inl (_, inside)) ↦
+                        absurd (omega only (inside Base.Area y (rw is_home at at_y), past, large))
+                    | inr (inr (inl (_, is_lent, _))) ↦
+                        absurd (cc only (is_lent, rw is_home at at_y))
+                    | inr (inr (inr inside)) ↦ absurd (cc only (inside.is_at, rw is_home at at_y))
+                  ]
+            ];
+        zoned = λ local offset it graph code found is_at is_ahead inside.
+            elim (earlier_or_last homes home local it found) [
+              | inl was ↦
+                  before.zoned local offset it graph code was is_at (lays.back graph code is_ahead)
+                    inside
+              | inr (is_last, is_home) ↦ elim placed [
+                | inl (is_new, _) ↦ absurd (
+                    omega only (is_new, is_above, inside,
+                      (place_of_home layouts new (length homes) (length homes + total) (count old)
+                        depth shape home offset graph code is_local (rw is_home at is_at)
+                        is_ahead).0))
+                | inr (inl (late, below)) ↦
+                    rw (is_last, is_home) (late, below Base.Area offset (rw is_home at is_at))
+                | inr (inr (inl (_, is_lent, _))) ↦ absurd (cc only (is_lent, rw is_home at is_at))
+                | inr (inr (inr within)) ↦ absurd (cc only (within.is_at, rw is_home at is_at))
+              ]
+            ];
+      })

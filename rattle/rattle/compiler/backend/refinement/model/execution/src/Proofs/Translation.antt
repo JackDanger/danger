@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Translating a permitted access finds its places, in one page or across two.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleLemmas.Proofs.Tests use eq_of_eqb, lt_of_not-leb, ne_of_not-eqb
+from RattleX86Execution.Environment use
+    CanPage, Environment, IsRightTranslation, Permits, paged_out, permits, place_of, places_of
+from RattleX86Execution.Proofs.Addresses use wrap-b64
+from RattleX86Execution.Proofs.Places use
+    Permits_ends_low, Permits_part, can_read_of_permits, places_of_in_page, places_of_split
+from RattleX86Execution.Proofs.Sharing use
+    Becomes_refl, Finds-parAll_pair, Finds-ret, Finds-shows, SharedWp-Finds, SharedWp-if,
+    SharedWp_either_way
+from RattleX86Execution.Sharing use Finds, FromNowOn, Rely, asks, pages
+from RattleX86Execution.Trees use Allows
+from RattleX86Execution.User use user_access
+from RattleX86Words.Proofs.Addresses use canonical_of_low
+from RattleX86Words.Proofs.Words use toNat-add-ofNat_of_lt
+from X86.Base.Address use Contents, Loc
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Init use List, refl, true, ◌≡◌
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Sem.Physical use locate, locateInPage, locateLines, retried, translate
+from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind, Translation
+from X86.Std.BitVec use add
+from std.List use append-nil
+
+pub Allows-translate : (env : Environment) (kind : AccessKind) (linear : Bits 64)
+    → permits kind (env.permissions (toNat linear)) ≡ true
+    → Allows env.space (Req.translate linear (user_access kind))
+unfolding Access-isUser Access-isShadow
+Allows-translate env kind linear permitted =
+    let in_user_space = env.in_user_space _ (can_read_of_permits kind _ permitted) in
+    (refl, grind_qf only permitted,
+      env.translatable linear kind (canonical_of_low linear (omega in_user_space.1) env.start)
+        permitted)
+
+-- An address inside a permitted access doesn't wrap.
+pub toNat-add_of_Permits :
+    {env : Environment} {kind : AccessKind} {address size : ℕ} (linear : Bits 64)
+    → toNat linear ≡ address
+    → Permits env kind address size
+    → (index : ℕ) → index < size
+    → toNat (add linear (ofNat 64 index)) ≡ address + index
+toNat-add_of_Permits linear is_at permitted index inside =
+    omega (toNat-add-ofNat_of_lt linear index (omega (Permits_ends_low permitted omega)))
+
+mod _ {env : Environment} {rely : Rely} {now : Contents}
+    (can_page : FromNowOn rely now (CanPage env)) {kind : AccessKind} where
+  pub Finds-translate : (linear : Bits 64)
+      → permits kind (env.permissions (toNat linear)) ≡ true
+      → Finds env rely now (translate linear (user_access kind)) (◌≡ place_of env (toNat linear))
+  unfolding translate Prog.request
+  Finds-translate linear permitted = rw wrap-b64 (
+      SharedWp-Finds {Fact = IsRightTranslation (place_of env (toNat linear)) _ env.MayPage}
+        (asks (Allows-translate env kind linear permitted) Becomes_refl
+          λ _ _ found fits. Finds-ret (env.translates linear kind found fits))
+        (elim [
+          | Translation.ok _ ↦ λ is_right. Finds-ret (is_right permitted)
+          | Translation.pageFault _ ↦ λ may_page.
+              pages
+                λ later step. paged_out permitted ((can_page later step).out (may_page permitted))
+          | Translation.unmodelled ↦ λ never. absurd never
+        ]))
+
+  Finds-locateInPage : {address size : ℕ} (linear : Bits 64)
+      → toNat linear ≡ address
+      → Permits env kind address size
+      → 0 < size × address % 4096 + size ≤ 4096
+      → Finds env rely now
+          (locateInPage linear size (user_access kind))
+          (◌≡ places_of env address size)
+  unfolding locateInPage
+  Finds-locateInPage {address} {size} linear is_at permitted (not_empty, in_page) =
+      SharedWp-Finds (Finds-translate linear (permitted.out _ omega omega))
+        λ _ is_place. Finds-ret (rw (is_place, is_at) (places_of_in_page env address size in_page))
+
+  Finds-retried : {pages : Prog (List Loc)} {Fact : List Loc → Type 0}
+      → Finds env rely now pages Fact
+      → Finds env rely now (retried pages) Fact
+  unfolding retried
+  Finds-retried finds =
+      SharedWp-Finds finds λ _ holds. SharedWp_either_way (Finds-shows _) finds (Finds-ret holds)
+
+  mod _ {address size : ℕ} (linear : Bits 64) (is_at : toNat linear ≡ address)
+      (permitted : Permits env kind address size) (not_empty : 0 < size) where
+    -- The bytes before and after a cut.
+    mod _ (cut : ℕ) (inside : cut < size) where
+      finds_before :
+          0 < cut × address % 4096 + cut ≤ 4096
+          → Finds env rely now
+              (locateInPage linear cut (user_access kind))
+              (◌≡ places_of env address cut)
+      finds_before =
+          Finds-locateInPage linear is_at (Permits_part permitted address cut omega omega)
+
+      finds_after :
+          (address + cut) % 4096 + (size - cut) ≤ 4096
+          → Finds env rely now
+              (locateInPage (add linear (ofNat 64 cut)) (size - cut) (user_access kind))
+              (◌≡ places_of env (address + cut) (size - cut))
+      finds_after in_page =
+          Finds-locateInPage _ (toNat-add_of_Permits linear is_at permitted cut inside)
+            (Permits_part permitted (address + cut) (size - cut) omega omega) (omega, in_page)
+
+    Finds-locateLines :
+        address % 4096 + size ≤ 4096
+        → Finds env rely now
+            (locateLines linear size (user_access kind))
+            (◌≡ places_of env address size)
+    unfolding locateLines
+    Finds-locateLines in_page =
+        let cut = 64 - toNat linear % 64 in
+        let at_once = Finds-locateInPage linear is_at permitted (not_empty, in_page) in
+        SharedWp-if _ (λ _. at_once)
+          λ crosses.
+            let inside = lt_of_not-leb size cut crosses in
+            SharedWp_either_way (Finds-shows _)
+              (SharedWp-Finds (finds_before cut inside (omega, omega)) λ _ before.
+                SharedWp-Finds (finds_after cut inside omega) λ _ after.
+                  Finds-ret (rw (before, after) (places_of_split env address size cut omega)))
+              at_once
+
+    pub Finds-locate :
+        size ≤ 4096
+        → Finds env rely now (locate linear size (user_access kind)) (◌≡ places_of env address size)
+    unfolding locate
+    Finds-locate fits_page =
+        let cut = min size (4096 - toNat linear % 4096) in
+        SharedWp-if _ (λ whole. Finds-locateLines (omega (eq_of_eqb cut size whole)))
+          λ crosses.
+            let inside : cut < size = omega (ne_of_not-eqb cut size crosses) in
+            let second_page : ((size - cut - 1) / 4096 ≡ 0)
+                × (cut + 0 ≡ cut)
+                × (min 4096 (size - cut) ≡ size - cut) =
+              (omega, omega, omega) in
+            rw (second_page.0, second_page.1, second_page.2)
+              (SharedWp-Finds
+                (Finds-retried (
+                  Finds-parAll_pair _ (finds_before cut inside (omega, omega))
+                    (finds_after cut inside omega)))
+                λ _ both.
+                  Finds-ret (rw (both, append-nil) (places_of_split env address size cut omega)))

@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the decoder reads an address, with and without a SIB byte.
+
+from RattleLists.Cases use by_test
+from RattleX86Decoding.Addresses use
+    ReadsAddress, address_of, address_parts, decoder_state, displacement_parser, has_no_base
+from RattleX86Decoding.Heads use IsOrdinary, IsPlain
+from RattleX86Decoding.Proofs.Decoding use decoder_monad
+from RattleX86Words.Proofs.Words use mul-one
+from X86.Base.Bits use Bits, Byte
+from X86.Config.Config use CpuModel
+use X86.Decode.DecodeM
+from X86.Decode.DecodeM use
+    DecodeM, DecodeState, ModrmAddress, PrefixField, TupleType, TupleType-unscaled, eqPrefixField,
+    mem, modrmAddress32
+from X86.Decode.Head use Head, modOf, rmOf
+from X86.Init use Bool, List, Option, eqNat, false, none, refl, some, true, ◌!=◌, ◌==◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use Parser-feed, Parser-feed_bind
+from X86.Std.List use filter
+from native.Nat use add-zero
+
+-- EVEX scales a displacement of one byte, which this leaves out.
+mod _ (cpu : CpuModel) (has_apx : Bool) (head : Head) (modrm : Byte) (plain : IsPlain head)
+    (tuple : TupleType) (is_unscaled : (modOf modrm == 1) ≡ true → tuple ≡ TupleType-unscaled) where
+  unfolding decoder_monad
+
+  abbrev state : Option ModrmAddress → List PrefixField → DecodeState
+  state address unused = record (decoder_state cpu has_apx head (some modrm) address unused) {
+    tuple = tuple;
+  }
+
+  -- The action takes some bytes, and changes nothing else.
+  abbrev Takes : {A : Type 0} → DecodeM A → (bytes : List Byte) → A → (rest : List Byte) → Type 0
+  Takes action bytes value rest =
+      (unused : List PrefixField)
+      → Parser-feed (action (state none unused)) bytes ≡ some ((value, state none unused), rest)
+
+  takes_displacement :
+      (no_base : Bool) (bytes : List Byte) {displacement : Bits 64} {rest : List Byte}
+      → Parser-feed (displacement_parser (modOf modrm) no_base) bytes ≡ some (displacement, rest)
+      → Takes (DecodeM.displacement no_base 32) bytes displacement rest
+  unfolding DecodeM.displacement DecodeM.operandBytes
+  takes_displacement _ _ parses _ =
+      by_test (modOf modrm == 1)
+        (λ is_short.
+          rw (is_unscaled is_short)
+            (simp (is_short, Parser-feed_bind, rw is_short at parses, plain.no_broadcast, mul-one)))
+        λ is_long. simp (is_long, Parser-feed_bind, rw is_long at parses)
+
+  mod _ (is_memory : (modOf modrm == 3) ≡ false) (unused : List PrefixField) where
+    abbrev Finds : List Byte → ModrmAddress → (rest : List Byte) → Type 0
+    Finds bytes parts = ReadsAddress (state none unused) bytes parts (address_of head parts)
+
+    reads_parts : (bytes : List Byte) (parts : ModrmAddress) (rest : List Byte)
+        → Takes modrmAddress32 bytes parts rest
+        → Finds bytes parts rest
+    unfolding mem DecodeM.modrmAddress DecodeM.addressSize DecodeM.segFor
+    reads_parts _ _ _ takes =
+        let parses = takes (filter (◌!= PrefixField.x4) unused) in
+        by_test head.prefix67
+          (λ is_cut.
+            simp (is_memory, is_cut, Parser-feed_bind, rw is_cut at parses)
+              (simp (plain.no_segment, plain.no_apx.1, add-zero)))
+          λ is_whole.
+            simp (is_memory, is_whole, Parser-feed_bind, rw is_whole at parses)
+              (simp (plain.no_segment, plain.no_apx.1, add-zero))
+
+    pub finds_without_sib : (bytes : List Byte) {displacement : Bits 64} {rest : List Byte}
+        → (rmOf modrm == 4) ≡ false
+        → Parser-feed (displacement_parser (modOf modrm) (has_no_base modrm modrm)) bytes
+          ≡ some (displacement, rest)
+        → Finds bytes (address_parts head modrm false modrm displacement) rest
+    unfolding modrmAddress32
+    finds_without_sib bytes {displacement} {rest} no_sib parses =
+        reads_parts bytes (address_parts head modrm false modrm displacement) rest
+          λ _. simp (no_sib, Parser-feed_bind, takes_displacement _ bytes parses) grind_qf
+
+    pub finds_with_sib :
+        (sib : Byte) (bytes : List Byte) {displacement : Bits 64} {rest : List Byte}
+        → (rmOf modrm == 4) ≡ true
+        → Parser-feed (displacement_parser (modOf modrm) (has_no_base modrm sib)) bytes
+          ≡ some (displacement, rest)
+        → Finds (sib ∷ bytes) (address_parts head modrm true sib displacement) rest
+    unfolding modrmAddress32
+    finds_with_sib sib bytes {displacement} {rest} has_sib parses =
+        reads_parts (sib ∷ bytes) (address_parts head modrm true sib displacement) rest
+          λ _. simp (has_sib, Parser-feed_bind, takes_displacement _ bytes parses) grind_qf
+
+-- ## Without EVEX
+
+mod _ (cpu : CpuModel) (has_apx : Bool) (head : Head) (modrm : Byte) (ordinary : IsOrdinary head)
+    (is_memory : (modOf modrm == 3) ≡ false) (unused : List PrefixField) where
+  abbrev Reads : List Byte → ModrmAddress → (rest : List Byte) → Type 0
+  Reads bytes parts =
+      ReadsAddress (decoder_state cpu has_apx head (some modrm) none unused) bytes parts
+        (address_of head parts)
+
+  pub reads_without_sib : (bytes : List Byte) {displacement : Bits 64} {rest : List Byte}
+      → (rmOf modrm == 4) ≡ false
+      → Parser-feed (displacement_parser (modOf modrm) (has_no_base modrm modrm)) bytes
+        ≡ some (displacement, rest)
+      → Reads bytes (address_parts head modrm false modrm displacement) rest
+  reads_without_sib bytes =
+      finds_without_sib cpu has_apx head modrm (grind_qf only ordinary) _ (λ _. refl) is_memory
+        unused bytes
+
+  pub reads_with_sib : (sib : Byte) (bytes : List Byte) {displacement : Bits 64} {rest : List Byte}
+      → (rmOf modrm == 4) ≡ true
+      → Parser-feed (displacement_parser (modOf modrm) (has_no_base modrm sib)) bytes
+        ≡ some (displacement, rest)
+      → Reads (sib ∷ bytes) (address_parts head modrm true sib displacement) rest
+  reads_with_sib sib bytes =
+      finds_with_sib cpu has_apx head modrm (grind_qf only ordinary) _ (λ _. refl) is_memory unused
+        sib bytes

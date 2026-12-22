@@ -1,0 +1,446 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The executable of a correct program keeps `main`'s contract, and shows only traces of its MIR.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.linux.specs.Claim use KeepsClaim, MeetsClaim, RunsWell, ShowsOnly, source_of
+from Rattle.linux.specs.Executable use
+    IsCompiledFrom, IsHost, IsStart, Process, RunsAs, is_open, linux_with, outside, snapshot,
+    was_killed
+from Rattle.linux.specs.Lemmas.Inputs use inputs_are_possible
+from Rattle.linux.specs.Lemmas.Placement use usually_runs_well
+from Rattle.linux.specs.Lemmas.Traces use
+    HeldBeforeExit, before_exit, count_grows, count_in, no_exit_at_start
+from Rattle.linux.specs.Observe use status_of
+from Rattle.linux.specs.Settings use config_at, inputs_of, launched
+from RattleBehavior.Behavior use
+    Behavior, Explains, Explanation, HangingCalls, IsSafe, Shows, Snapshot, Source, StartsIn,
+    Status, as_loaded, has_aborted, has_exited, has_returned
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use
+    IsRunning, IsUnfinished, Means, keeps_termination, never_crashes, never_halts, shows_means,
+    steps_to
+from RattleBehavior.Proofs.Statics use same_run, same_steps, still_fair
+from RattleDenotation.Operations use Builtin, abort, await_reply, on_world
+from RattleDenotation.Platform use Event, SystemCall, calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Assumptions, Claim, IsCorrect, MayEndAs, may_block
+from RattleGuarantees.Limit use DoesOnly, KeepsWithin, RequestsOnly
+from RattleGuarantees.Proofs.Termination use fair_with_more, on_fair_runs
+from RattleGuarantees.Verified use IsCorrectForAllInputs, IsVerified
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleLanguage.Target use x86_64
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxDescriptors.Proofs.Seen use IsSeenOf, same_calls, with_refusals
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMachine.Fairness use Run, in_calls
+from RattleMachine.Machine use MayHaveTrace, Outcome, State, Steps, halted, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleThreads.Proofs.Endless.Extend use is_true
+from RattleTrees.Node use op
+from X86.Isa use x86Isa
+from X86User.Abi.Elf use File
+from X86User.Linux.Execve.Loaded use Launch, loadable
+from X86User.Linux.Host use Host
+from X86User.Linux.Interface use ExitStatus
+from X86User.Linux.Kernel use linux
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Machine.Properties use Reachable
+from X86User.Machine.UserConfig use UserConfig
+from std.Bool use Bool, cond, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Traces
+
+same_parts : (a b : List Event) (x y : Event) → a ++ [ x ] ≡ b ++ [ y ] → (a ≡ b) × (x ≡ y)
+same_parts [] [] _ _ same = (refl, grind_qf)
+same_parts [] [ _ ] _ _ never = absurd grind_qf
+same_parts [] (_ ∷ _) _ _ never = absurd grind_qf
+same_parts [ _ ] [] _ _ never = absurd grind_qf
+same_parts (_ ∷ _) [] _ _ never = absurd grind_qf
+same_parts (_ ∷ a) (_ ∷ b) x y same =
+    let rest = same_parts a b x y grind_qf in (grind_qf rest.0, rest.1)
+
+only_grows : (f : ℕ → ℕ)
+    → ((time : ℕ) → f time ≤ f (suc time))
+    → (early late : ℕ) → early ≤ late
+    → f early ≤ f late
+only_grows f _ early zero order = let same : early ≡ 0 = omega in omega (ap f same)
+only_grows f grows early (suc late) order =
+    let cases : (early ≡ suc late) ⊎ (early ≤ late) = omega in
+    elim cases [
+      | inl same ↦ omega (ap f same)
+      | inr less ↦ omega (only_grows f grows early late less, grows late)
+    ]
+
+among_calls : (table : String → Option SystemCall) (Allowed : Builtin → Type 0) (trace : List Event)
+    → RequestsOnly table Allowed trace
+    → RequestsOnly table Allowed (calls_in trace)
+among_calls _ _ [] _ = tt
+among_calls table Allowed (Event.requested _ _ ∷ rest) (first, more) =
+    (first, among_calls table Allowed rest more)
+among_calls table Allowed (_ ∷ rest) more = among_calls table Allowed rest more
+
+-- ## One state
+
+goes_on : (is_ordinary all_stuck : Bool)
+    → ¬ (cond is_ordinary (status_of none all_stuck) Status.crashed ≡ Status.crashed)
+    → IsUnfinished (cond is_ordinary (status_of none all_stuck) Status.crashed)
+goes_on false _ never = never refl
+goes_on true true _ = tt
+goes_on true false _ = tt
+
+pub is_unkilled : (now : Process) → now.status ≡ none → was_killed now ≡ false
+is_unkilled now alive = λ i. was_killed (record now { machine.status = alive i })
+
+pub is_unfinished : (now : Process)
+    → now.status ≡ none
+    → ¬ ((snapshot now).status ≡ Status.crashed)
+    → IsUnfinished (snapshot now).status
+is_unfinished now alive =
+    let status =
+      λ (it : Option ExitStatus). (snapshot (record now { machine.status = it })).status in
+    subst (λ it. ¬ (status it ≡ Status.crashed) → IsUnfinished (status it)) (sym alive)
+      (goes_on _ _)
+
+mod _ {κ μ} (claim : Claim {κ, μ}) where
+  can_show : (outcome : Outcome) (trace : List Event)
+      → MayEndAs claim outcome trace
+      → (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+  can_show (Outcome.returned _) trace it = (Status.exited it.0, calls_in trace,
+      subst
+        (λ value.
+          Shows (halted (Outcome.returned value) trace) (Status.exited it.0) (calls_in trace))
+        it.2 has_returned)
+  can_show Outcome.stopped _ it = (Status.exited (it.2 % 256), calls_in it.0,
+      subst
+        (λ trace. Shows (halted Outcome.stopped trace) (Status.exited (it.2 % 256)) (calls_in it.0))
+        (ap (λ last. it.0 ++ [ last ]) it.4.is_it ∙ it.3)
+        (has_exited it.0 it.4.thread it.4.request it.4.arguments ?is_exit_group))
+  can_show (Outcome.aborted _) _ _ = (_, _, has_aborted)
+  can_show Outcome.faulted _ never = absurd never.lower
+
+  abbrev EndsWell : State → Type μ
+  EndsWell (halted outcome trace) = MayEndAs claim outcome trace
+  EndsWell _ = Unit
+
+  abbrev Ensures : Status → List Event → Type μ
+  Ensures (Status.exited code) shown = claim.ensures code shown
+  Ensures Status.panicked _ = Lift {0, μ} (claim.may_panic ≡ true)
+  Ensures _ _ = Unit
+
+  with_same : {a b : ℕ} {before after : List Event}
+      → a ≡ b
+      → before ≡ after
+      → claim.ensures a before
+      → claim.ensures b after
+  with_same {b} {before} status events holds =
+      subst (claim.ensures b) events (subst (λ it. claim.ensures it before) status holds)
+
+  as_shown : {state : State} {status : Status} {shown : List Event}
+      → Shows state status shown
+      → EndsWell state
+      → Ensures status shown
+  as_shown (has_returned {code}) it =
+      let same : it.0 ≡ code = grind_qf only it.2 in with_same same refl it.3
+  as_shown (has_exited {code} trace id last has_code _) it =
+      let (earlier, final) = same_parts it.0 trace it.1 (Event.requested id last) it.3 in
+      let same : it.2 % 256 ≡ code % 256 =
+        grind_qf only (it.4.is_it ∙ final, has_code, it.4.arguments) in
+      with_same same (ap calls_in earlier) it.5
+  as_shown (has_aborted {kind = user_abort}) may = may
+  as_shown _ _ = tt
+
+-- What is shown is a trace of the run: this state's, or the one before an exit.
+was_a_trace : (Holds : List Event → Type 0) {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → Holds (trace_of state)
+    → HeldBeforeExit Holds state
+    → (trace : List Event) × Holds trace × (calls_in trace ≡ shown)
+was_a_trace _ (has_exited trace id last _ _) _ (earlier, final, same, holds) =
+    (earlier, holds, ap calls_in (same_parts earlier trace final (Event.requested id last) same).0)
+was_a_trace _ {state} _ holds _ = (trace_of state, holds, refl)
+
+calls_shown : {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → IsRunning state
+    → calls_of (trace_of state) ≡ calls_of shown
+calls_shown (has_exited _ _ _ _ _) never = absurd never
+calls_shown {state} _ _ = same_calls (trace_of state)
+
+-- ## The process
+
+mod _ (config : RuntimeConfig) (program : Program) (main : FunctionId) where
+  abbrev IsPossible : List Event → Type 0
+  IsPossible = MayHaveTrace (as_loaded config program) (source_of config program main).main
+
+  had_traces : (run : Run program)
+      → StartsIn (source_of config program main) (run.state 0)
+      → (time : ℕ)
+      → IsPossible (trace_of (run.state time)) × HeldBeforeExit IsPossible (run.state time)
+  had_traces run starts zero = ((_, _, starts,
+        same_steps program (as_loaded config program).statics (steps_to run 0), refl),
+      no_exit_at_start _ (source_of config program main).main _ (run.state 0) starts.1)
+  had_traces run starts (suc time) =
+      let earlier = had_traces run starts time in
+      ((_, _, starts,
+          same_steps program (as_loaded config program).statics (steps_to run (suc time)), refl),
+        before_exit _ (run.step time) earlier.0 earlier.1)
+
+  abbrev IsShown : Snapshot → Type 0
+  IsShown seen =
+      (run : Run program) × (time : ℕ) × StartsIn (source_of config program main) (run.state 0)
+      × Explains (source_of config program main) run time seen
+
+  shows_a_trace : (seen : Snapshot)
+      → IsShown seen
+      → (trace : List Event) × IsPossible trace × (calls_in trace ≡ seen.trace)
+  shows_a_trace _ (run, time, starts, explains) =
+      let had = had_traces run starts time in was_a_trace IsPossible explains.0 had.0 had.1
+
+  mod _ {Allowed : Builtin → Type 0}
+      (within : DoesOnly
+        (as_loaded config program)
+        (source_of config program main).main
+        Allowed) where
+    shown_requests :
+        (seen : Snapshot) → IsShown seen → ∥ RequestsOnly program.system_calls Allowed seen.trace ∥₁
+    shown_requests seen shown =
+        let (trace, is_possible, same) = shows_a_trace seen shown in
+        ∥∥₁_map (within.requests trace is_possible) λ asks.
+          subst (RequestsOnly program.system_calls Allowed) same
+            (among_calls program.system_calls Allowed trace asks)
+
+    shown_panic : {first last : State} {status : Status} {shown : List Event}
+        → StartsIn (source_of config program main) first
+        → Shows last status shown
+        → Steps program first last
+        → status ≡ Status.panicked
+        → ∥ Allowed (abort user_abort) ∥₁
+    shown_panic {first} starts (has_aborted {kind = user_abort}) steps _ =
+        within.panics _ (first, starts, same_steps program (as_loaded config program).statics steps)
+    shown_panic _ _ _ never = absurd (cc only never)
+
+  shows_only : (limit : Option (Builtin → Type 0))
+      → program.system_calls ≡ linux_calls
+      → ((first : State)
+          → StartsIn (source_of config program main) first
+          → KeepsWithin (as_loaded config program) (source_of config program main).main limit)
+      → (seen : Snapshot) → ∥ IsShown seen ∥₁
+      → ShowsOnly limit seen
+  shows_only none _ _ _ _ = tt
+  shows_only (some _) on_linux keeps seen shown = λ may passes.
+      (∥∥₁_elim shown ∥∥₁_prop λ it.
+          subst (λ table. ∥ RequestsOnly table (λ operation. may operation ≡ true) seen.trace ∥₁)
+            on_linux (shown_requests (keeps _ it.2 may passes) seen it),
+        λ same. is_true _ (
+          ∥∥₁_elim shown ∥∥₁_prop λ (run, time, starts, explains).
+            shown_panic (keeps _ starts may passes) starts explains.0 (steps_to run time) same))
+
+abbrev Grants : HangingCalls → Assumptions → Type 0
+Grants may_hang assumed =
+    (name : String) (arguments : List ℕ)
+    → assumed.returns name arguments ≡ true
+    → may_hang name arguments ≡ false
+
+is_excused : (may_hang : HangingCalls) (assumed : Assumptions)
+    → Grants may_hang assumed
+    → (thread : Thread) → in_calls may_hang thread ≡ true
+    → may_block assumed thread ≡ true
+is_excused _ _ grants (at_node (op (inl (on_world (await_reply call))) _) _) hangs =
+    grind_qf only (hangs, grants call.request.name call.request.arguments)
+is_excused _ _ _ _ never = never
+
+mod _ {κ μ} (config : RuntimeConfig) (program : Program) (main : FunctionId) {claim : Claim {κ, μ}}
+    (correct : (first : State)
+      → StartsIn (source_of config program main) first
+      → IsCorrect (as_loaded config program) main claim) where
+  abbrev source : Source
+  source = source_of config program main
+
+  abbrev loaded : Program
+  loaded = as_loaded config program
+
+  ends_well : (first last : State)
+      → StartsIn source first
+      → Steps program first last
+      → ∥ EndsWell claim last ∥₁
+  ends_well first (halted outcome trace) starts steps =
+      (correct first starts).ends_well outcome trace
+        (first, starts, same_steps program loaded.statics steps)
+  ends_well _ _ _ _ = ∣ tt ∣₁
+
+  pub is_safe : IsSafe source
+  is_safe outcome trace (first, starts, steps) =
+      ∥∥₁_map (ends_well first (halted outcome trace) starts steps) (can_show claim outcome trace)
+
+  abbrev Facts : Snapshot → Type (κ ⊔ μ)
+  Facts seen =
+      ¬ (seen.status ≡ Status.crashed)
+      × claim.always seen.trace
+      × Ensures claim seen.status seen.trace
+
+  from_mir : (seen : Snapshot) → IsShown config program main seen → ∥ Facts seen ∥₁
+  from_mir seen shown =
+      let (run, time, starts, explains) = shown in
+      let last = run.state time in
+      ∥∥₁_elim (ends_well (run.state 0) last starts (steps_to run time)) ∥∥₁_prop λ ending.
+        let (trace, is_possible, same) = shows_a_trace config program main seen shown in
+        ∥∥₁_map ((correct _ starts).always trace is_possible) λ holds.
+          (λ crashes. subst (λ status. Means status last) crashes (shows_means explains.0),
+            subst claim.always same holds, as_shown claim explains.0 ending)
+
+  keeps_claim :
+      (seen : Snapshot) → ∥ Facts seen ∥₁ → ShowsOnly claim.limit seen → KeepsClaim claim seen
+  keeps_claim seen facts within = record {
+    has_not_crashed = λ same. ∥∥₁_elim facts ⊥_prop λ it. it.0 same;
+    may_panic = λ same.
+        is_true _
+          (∥∥₁_map facts λ it. (subst (λ status. Ensures claim status seen.trace) same it.2).lower);
+    always = ∥∥₁_map facts λ it. it.1;
+    ensures =
+        λ _ same. ∥∥₁_map facts λ it. subst (λ status. Ensures claim status seen.trace) same it.2;
+    limit = within;
+  }
+
+  must_halt : (assumed : Assumptions)
+      → claim.total ≡ some assumed
+      → (may_hang : HangingCalls) → Grants may_hang assumed
+      → {behavior : Behavior} (why : Explanation source may_hang behavior) (since : ℕ)
+      → ((time : ℕ)
+          → since ≤ time
+          → count assumed.finitely_many (calls_of (behavior time).trace)
+            ≡ count assumed.finitely_many (calls_of (behavior since).trace))
+      → ¬ ((time : ℕ) → IsRunning (why.run.state time))
+  must_halt assumed is_total may_hang grants {behavior} why since settled endless =
+      let test = assumed.finitely_many in
+      let so_far = λ (time : ℕ). count_in test (trace_of (why.run.state time)) in
+      let grows = only_grows so_far λ time. count_grows test (why.run.step time) in
+      let shown : (time : ℕ)
+          → so_far (why.clock time) ≡ count test (calls_of (behavior time).trace) =
+        λ time. ap (count test) (calls_shown (why.explains time).0 (endless (why.clock time))) in
+      on_fair_runs (correct _ why.starts) assumed is_total (same_run program loaded.statics why.run)
+        why.starts
+        (still_fair program loaded.statics _ why.run (
+          fair_with_more (in_calls may_hang) (may_block assumed)
+            (is_excused may_hang assumed grants) why.run why.is_fair))
+        (why.clock since)
+        (λ time order.
+          let (caught_up, beyond) = why.never_stops time in
+          let later = max since caught_up in
+          omega (grows (why.clock since) time order,
+            grows time (why.clock later)
+              (omega (beyond, only_grows why.clock why.never_goes_back caught_up later omega)),
+            shown later, shown since, settled later omega))
+        (never_halts why.run endless)
+
+  runs_well :
+      {host : UserConfig} {may_hang : HangingCalls} {start : Process} (allocator : Allocator)
+      → program.system_calls ≡ linux_calls
+      → RunsAs source host may_hang start (linux_with allocator)
+      → RunsWell source claim host may_hang start (linux_with allocator)
+  runs_well {may_hang} _ on_linux runs = record {
+    is_defined = runs.is_defined;
+    keeps_to_subset = runs.keeps_to_subset;
+    has_rights = runs.has_rights;
+    waits_for_return = runs.waits_for_return;
+    follows_table = runs.follows_table;
+    keeps = λ now reached.
+        let shown = runs.is_explained now reached in
+        keeps_claim (snapshot now) (∥∥₁_elim shown ∥∥₁_prop (from_mir (snapshot now))) (
+          shows_only config program main claim.limit on_linux
+            (λ first starts. (correct first starts).keeps_limit) (snapshot now) shown);
+    is_explained = runs.is_explained;
+    has_cause = runs.is_allowed;
+    ends = λ assumed is_total grants run is_fair since settled endless.
+        let unkilled = λ (time : ℕ). is_unkilled (run.state time) (endless time) in
+        ∥∥₁_elim (runs.is_allowed run is_fair unkilled) ⊥_prop λ why.
+          must_halt assumed is_total may_hang grants why since settled (
+            keeps_termination why
+              λ time. is_unfinished (run.state time) (endless time) (never_crashes why time));
+  }
+
+pub when_launched {κ μ} : {program : Program} {main : FunctionId} {claim : Inputs → Claim {κ, μ}}
+    → IsCorrectForAllInputs linux_loader program main claim
+    → (file : File) (launch : Launch) → loadable file launch ≡ true
+    → (locals_size : ℕ) (config : RuntimeConfig) (first : State)
+    → StartsIn (launched launch locals_size (source_of config program main)) first
+    → IsCorrect
+        (as_loaded (config_at launch locals_size config) program)
+        main
+        (claim (inputs_of launch))
+when_launched is_correct file launch loads _ _ first begins =
+    is_correct.given (inputs_of launch)
+      (record { is_given = inputs_are_possible file launch loads; starts = (first, begins) })
+
+pub correct_meets_claim {κ μ} :
+    {config : RuntimeConfig} {program : Program} {main : FunctionId} {claim : Inputs → Claim {κ, μ}}
+    → IsCorrectForAllInputs linux_loader program main claim
+    → (file : File) → IsCompiledFrom config program main file
+    → MeetsClaim config program main claim file
+correct_meets_claim {config} {program} {main} is_correct file compiled = record {
+  loads = compiled.is_executable.loads;
+  no_writable_code = compiled.is_executable.no_writable_code;
+  locals_size = compiled.is_executable.locals_size;
+  locals_need_it = compiled.is_executable.locals_need_it;
+  runs = λ host launch may_hang start is_host starts allocator.
+      let given = config_at launch compiled.is_executable.locals_size config in
+      let correct =
+        when_launched is_correct file launch starts.machine.1.loads
+          compiled.is_executable.locals_size config in
+      runs_well given program main correct allocator compiled.is_for_linux.1 (
+        compiled.is_executable.runs host launch may_hang start (is_safe given program main correct)
+          is_host starts allocator);
+}
+
+pub executable_meets_claim {κ μ} :
+    {config : RuntimeConfig} {limits : CompilationConfig} {crates : List CrateCode}
+    {main : FunctionId} {claim : Inputs → Claim {κ, μ}}
+    → IsVerified x86_64 limits linux_calls linux_loader crates main claim
+    → (file : File) → IsCompiledFrom config (link x86_64 limits linux_calls crates) main file
+    → MeetsClaim config (link x86_64 limits linux_calls crates) main claim file
+executable_meets_claim verified = correct_meets_claim verified.correct
+
+-- Under any scheduler, what has been seen so far is a trace of MIR that follows the table of
+-- descriptors. So a theorem about such traces is one about the executable.
+pub shows_mir_by_the_table {κ μ} :
+    {config : RuntimeConfig} {limits : CompilationConfig} {crates : List CrateCode}
+    {main : FunctionId} {claim : Inputs → Claim {κ, μ}} {file : File}
+    → let program = link x86_64 limits linux_calls crates in
+      (meets : MeetsClaim config program main claim file) (host : Host) (launch : Launch)
+      (may_hang : HangingCalls) (start now : Process)
+      → IsHost (launched launch meets.locals_size (source_of config program main)) host launch
+      → IsStart host may_hang file launch start
+      → Reachable x86Isa host.config linux (outside may_hang) start now
+      → ∥ IsSeenOf linux_loader program main
+          (inputs_of launch)
+          (is_open start.machine.kernel)
+          (snapshot now).trace ∥₁
+shows_mir_by_the_table {config} {limits} {crates} {main} {claim} {file} meets host launch may_hang
+      start now is_host starts reached =
+    let program = link x86_64 limits linux_calls crates in
+    let runs = usually_runs_well (meets.runs host launch may_hang start is_host starts) in
+    ∥∥₁_map (runs.is_explained now reached) λ shown.
+      let (trace, is_possible, is_seen) =
+        shows_a_trace (config_at launch meets.locals_size config) program main (snapshot now)
+          shown in
+      record {
+        starts = record {
+          is_given = inputs_are_possible file launch starts.machine.1.loads;
+          starts = (shown.0.state 0, shown.2);
+        };
+        trace = trace;
+        is_possible = is_possible;
+        follows_table = with_refusals (runs.follows_table now reached) trace is_seen;
+        is_seen = is_seen;
+      }

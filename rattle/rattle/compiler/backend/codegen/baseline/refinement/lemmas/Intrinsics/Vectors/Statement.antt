@@ -1,0 +1,570 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A statement on vectors.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use Fragment, Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Internal.Frame use is_lent, local_ty
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use IsVector
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use lane_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use
+    Build, ByLanes, LaneCode, Making, Stores, VectorCode
+from Rattle.x64_refinement.specs.Internal.Long use is_long_operand
+from Rattle.x64_refinement.specs.Internal.Value use Transmute
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, along, at_fault, passed, the_context,
+    the_declarations, unless_fault
+from Rattle.x64_refinement.specs.Lemmas.Changes use IsInside, Performs, with_locals, with_value
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Moving use run_transmute
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Buffers use lane_depth
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Building use
+    AreOwn, FillsBuffer, GoesOn, YieldsLane, finishing_own, loop_fills, run_making
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Choosing use
+    all_ones_yields, bools_yield, each_lane_yields, indices_yield, select_yields, set_lane_yields
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Copying use run_get_lane, run_keep_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Eights.Statements use eights_perform
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Lending use
+    at_lent, at_unlent, lending, lent_aim, lent_scope, ready_after_lending, ready_to_lend
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Loading use lane_layout, loads_yield
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.LongFolds use run_fold_pairs
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Reading use seen, seen_vector
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Sha256.Statements use
+    rounds_performs, schedule_performs
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    array_of_vector, array_size, vector_layout, vector_of_array
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shuffles use
+    shuffle_by_yields, shuffle_fills, swizzle_yields
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Storing use run_stores, storing
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Totals use
+    is_on, run_fold_words, run_to_bitmask
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Types use
+    VectorType, has_spares, held_as_vector, vector_type
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, Kept, Ready, Scope, held_repr, kept, lent_facts, own_type
+from Rattle.x64_refinement.specs.Lemmas.Operands use has_encoding
+from Rattle.x64_refinement.specs.Lemmas.Places.Loads use choosing_nans, choosing_zero, operand_holds
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use by_option
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use by_choice
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found, holds_unit
+from RattleDenotation.Context use Action, concrete, type_layout
+from RattleDenotation.Denotation use
+    Flow, choose_nans, finish_with, or_fault, run_action, run_actions, run_statement
+from RattleDenotation.Expressions use Locals, gives_in, holds_of, read, update
+from RattleDenotation.Vectors use
+    Plan, as_index, as_vector, becomes_bytes, bitmask, build, fold_from, for_lanes, just, plan_for,
+    stores
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use binary_mode
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Local, Mask, Operand, Ty, VectorOp, constant, copy, local_types, simd, u64
+from RattleLanguage.Types use array_of, simd_of
+from RattleLanguage.Value use Value, aggregate, has_nan, int, unit
+from RattleLists.Cases use same_some
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use leb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev made_a_vector : Value → Option Plan
+made_a_vector = elim [
+  | aggregate (array_of lane count) _ values ↦ just (aggregate (simd_of lane count) 0 values)
+  | _ ↦ none
+]
+
+abbrev made_an_array : Value → Option Plan
+made_an_array = elim [
+  | aggregate (simd_of lane count) _ values ↦ just (aggregate (array_of lane count) 0 values)
+  | _ ↦ none
+]
+
+one_action : (action : Option Action) (next : Value → Computation)
+    → (run_actions [ action ] >>= λ values. next (get_or values 0 unit))
+      ≡ (run_action action >>= next)
+one_action action next =
+    bind_assoc _ _ _
+    ∙ ap (λ k. run_action action >>= k)
+        (fun_ext λ value. bind_assoc _ _ _ ∙ pure-bind [] _ ∙ pure-bind [ value ] _)
+
+with_unit :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {k : Kept}
+    → Ready scope scope.bottom locals shared k
+    → (target : Local) → CanHold this target unit
+    → ¬ (is_lent this.plan target ≡ true)
+    → Ready scope scope.bottom (update locals target unit) shared k
+with_unit {this} {scope} {locals} {shared} ready target can_hold unlent = record {
+  frame =
+      with_value locals target unit
+        (with_locals ready.frame _
+          λ local value is_set. ready.frame.has_values local value (grind_qf only is_set))
+        (record {
+          can_hold = can_hold;
+          holds = λ _.
+              holds_unit (the_declarations this) this.host.is_linked.is_for_x86
+                (DescribedIn this shared.tables) shared.memory _;
+          is_out = λ _.
+              holds_unit (the_declarations this) this.host.is_linked.is_for_x86
+                (DescribedIn this shared.tables) shared.memory _;
+          is_away = λ lent. absurd (unlent lent);
+          is_extended = λ is_scalar _. absurd (
+              cc only (
+                subst (λ repr. HasRepr this repr unit) is_scalar
+                  (held_repr scope target unit can_hold)));
+        });
+  has_rsp = ready.has_rsp;
+  has_rbp = ready.has_rbp;
+  keeps_others = ready.keeps_others;
+}
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (locals : Locals) (lends : this.lends ≡ true)
+    (are_free : scope.rooms ≡ none) (are_own : AreOwn this locals)
+    (is_running : IsInside this aim.frames) (h : Heap) (s : Core) (rest : Flow → Computation)
+    (ready : Ready scope scope.bottom locals h.shared (kept s))
+    (goes_on : GoesOn aim scope to rest) where
+  abbrev assigning : Value → Computation
+  assigning value =
+      finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest
+
+  abbrev carrying : Plan → Computation
+  carrying plan = run_actions plan.lanes >>= λ lanes. assigning (plan.result lanes)
+
+  abbrev planned : VectorOp → (nans : ℕ) → Option Plan
+  planned operation nans =
+      bind (get_elem? (local_types this.plan.f) target)
+        λ ty. plan_for (the_context this) locals ty nans operation
+
+  abbrev running : VectorOp → (nans : ℕ) → Computation
+  running operation nans = or_fault (planned operation nans) >>= carrying
+
+  abbrev Runs : VectorOp → Type 0
+  Runs operation =
+      At aim
+        (choose_nans (bind (becomes_bytes operation) (read (the_context this) locals))
+          >>= running operation)
+        h from s
+
+  opened : (operation : VectorOp)
+      → Runs operation
+      → At aim
+          (run_statement
+              (the_context this)
+              (local_types this.plan.f)
+              (Mir.vector target operation)
+              locals
+            >>= rest)
+          h from s
+  opened operation = along (
+      bind_assoc _ _ rest
+      ∙ ap
+          (λ k. choose_nans (bind (becomes_bytes operation) (read (the_context this) locals)) >>= k)
+          (fun_ext λ nans.
+            bind_assoc _ _ rest
+            ∙ ap (λ k. or_fault (planned operation nans) >>= k)
+                (fun_ext λ (plan : Plan). bind_assoc (run_actions plan.lanes) _ rest)))
+
+  with_plan : (operation : VectorOp) (nans : ℕ) (now : Heap)
+      → ((ty : Ty) (plan : Plan)
+          → local_ty this.plan target ≡ ty
+          → plan_for (the_context this) locals ty nans operation ≡ some plan
+          → At aim (carrying plan) now from s)
+      → At aim (running operation nans) now from s
+  with_plan operation nans _ next = unless_fault (planned operation nans) λ plan found.
+      let (ty, is_listed, is_plan) =
+        bind_found (get_elem? (local_types this.plan.f) target) _ found in
+      next ty plan (own_type this.plan target ty is_listed) is_plan
+
+  -- No NaN needs bits.
+  abbrev Carries : VectorOp → Type 0
+  Carries operation =
+      (ty : Ty) (plan : Plan)
+      → local_ty this.plan target ≡ ty
+      → plan_for (the_context this) locals ty 0 operation ≡ some plan
+      → At aim (carrying plan) h from s
+
+  at_once : (operation : VectorOp)
+      → Carries operation
+      → At aim (choose_nans none >>= running operation) h from s
+  at_once operation carries = along (pure-bind 0 _) (with_plan operation 0 h carries)
+
+  giving : (value : Value) (plan : Plan) (now : Heap)
+      → just value ≡ some plan
+      → (CanHold this target value
+          → ((t : Core)
+              → Ready scope scope.bottom (update locals target value) now.shared (kept t)
+              → At aim (rest (Flow.normally (update locals target value))) now to t)
+          → At aim (rest (Flow.normally (update locals target value))) now from s)
+      → At aim (carrying plan) now from s
+  giving value _ now is_plan next = rw (← (same_some is_plan)) (
+      along (pure-bind _ _) (
+        finishing_own locals target value rest are_own
+          λ can_hold now_own. next can_hold λ t is_ready. goes_on _ now t is_ready now_own))
+
+  -- ## Making a vector
+
+  makes :
+      (ty : Ty) (plan : Plan) (lanes : Fragment)
+      (action : (lane_type : Ty) (count lane : ℕ) → Option Action)
+      → Making this.plan scope.depth target lanes at from to
+      → local_ty this.plan target ≡ ty
+      → build (the_context this) locals ty 0 action ≡ some plan
+      → ((it : VectorType this target) (start end : ℕ)
+          → lanes at start end
+          → FillsBuffer at aim scope locals it lends are_own is_running
+              (action it.lane it.count)
+              rest start end)
+      → At aim (carrying plan) h from s
+  makes ty plan lanes action code is_type is_plan fills =
+      let it = vector_type this scope.places target code.fact in
+      let is_whole = ap (concrete (the_context this)) (sym is_type) ∙ it.is_whole in
+      rw (← (same_some (rw is_whole at is_plan))) (
+        run_making at aim scope locals it lends are_own is_running (action it.lane it.count) rest
+          lanes from to h s code are_free (fills it) ready goes_on)
+
+  builds :
+      (operation : VectorOp) (ty : Ty) (plan : Plan)
+      (action : (lane_type : Ty) (count lane : ℕ) → Option Action)
+      → Build this.plan scope.depth target operation at from to
+      → local_ty this.plan target ≡ ty
+      → build (the_context this) locals ty 0 action ≡ some plan
+      → ((it : VectorType this target) (lane start end : ℕ)
+          → LaneCode this.plan scope.depth
+              (lane_depth scope it)
+              (lane_repr this.plan target)
+              operation at start end
+          → YieldsLane at aim scope locals it lends are_own is_running
+              (action it.lane it.count)
+              rest lane start end)
+      → At aim (carrying plan) h from s
+  builds _ ty plan action code is_type is_plan yields =
+      makes ty plan _ action code is_type is_plan λ it start end lanes.
+        loop_fills at aim scope locals it lends are_own is_running (action it.lane it.count) rest _
+          start end lanes (yields it)
+
+  -- ## Bytes
+
+  stores_lanes :
+      (operation : VectorOp) (is_scattered : Bool) (mask : Mask) (pointer source : Operand)
+      → Stores this.plan scope.depth is_scattered mask pointer source at from to
+      → ((ty : Ty) (nans : ℕ)
+          → plan_for (the_context this) locals ty nans operation
+            ≡ stores (the_context this) locals ty nans is_scattered mask pointer source)
+      → At aim (choose_nans (read (the_context this) locals source) >>= running operation) h from s
+  stores_lanes _ _ _ _ (constant _ _) never _ = absurd never
+  stores_lanes operation is_scattered mask pointer (copy source) code is_store =
+      let faults = λ (has_none : planned operation 0 ≡ none).
+        choosing_zero {aim = aim} {h = h} {pc = from} {s = s} (locals source) (running operation)
+          (rw has_none (along (fault-bind carrying) at_fault)) in
+      by_option (get_elem? (local_types this.plan.f) target) (λ is_missing. faults (rw is_missing))
+        λ ty is_listed.
+          by_option (locals source) (λ is_unset. faults (rw (is_listed, is_store ty 0, is_unset)))
+            λ whole is_read.
+              let (it, same) = seen ready.frame source whole code.fact is_read in
+              rw it.is_read (
+                run_stores at aim scope locals lends are_own is_running it ty is_scattered mask
+                  pointer (assigning unit) from to h s (running operation) code are_free
+                  (λ nans.
+                    let plan : Plan = record {
+                      lanes = for_lanes it.type.count (
+                          storing at aim scope locals lends are_own is_running it ty is_scattered
+                            mask pointer (assigning unit) nans);
+                      result = λ _. unit;
+                    } in
+                    let is_plan : planned operation nans ≡ some plan = rw (is_listed,
+                      is_store ty nans, it.is_read, held_as_vector it.type it.whole it.held,
+                      lane_layout it.type, it.held.is_counted) in
+                    ap (λ found. or_fault found >>= carrying) is_plan ∙ pure-bind plan carrying)
+                  ready
+                  λ after t still. finishing_own locals target unit rest are_own λ can_hold now_own.
+                    goes_on _ after t
+                      (with_unit still target can_hold λ lent.
+                        omega only
+                          (has_spares this source code.fact, (lent_facts this.plan target lent).0))
+                      now_own)
+
+  reinterprets : (source : Operand)
+      → Transmute this.plan target source at from to
+      → Runs (Mir.reinterpret source)
+  reinterprets source code =
+      let context = the_context this in
+      let operand = read context locals source in
+      by_option operand
+        (λ is_unset. choosing_zero operand _ (
+          with_plan (Mir.reinterpret source) 0 (passed h)
+            λ _ _ _ never. absurd (cc only (rw is_unset at never))))
+        λ value is_read.
+          let holds =
+            operand_holds ready.frame at code.middle code.rest.middle _ source value code.rest.first
+              is_read in
+          choosing_nans operand holds.nans _ λ nans same_nans.
+            with_plan (Mir.reinterpret source) nans (passed h) λ ty plan _ is_plan.
+              let (vector, _, later) = bind_found (bind operand as_vector) _ is_plan in
+              let old_ty = simd vector.lane_type (length vector.values) in
+              let (old, has_old, after_old) = bind_found (type_layout context old_ty) _ later in
+              let (new, has_new, after_new) = bind_found (type_layout context ty) _ after_old in
+              let (result, respells, last) =
+                bind_found (bind (bind operand (old.encode nans)) new.decode) _ after_new in
+              let (passes, is_just) = cond_found _ (just result) last in
+              let (bytes, is_encoded, decodes) =
+                bind_found (bind operand (old.encode nans)) new.decode respells in
+              let (old_type, _, is_old) = bind_found (concrete context old_ty) _ has_old in
+              let (new_type, _, is_new) = bind_found (concrete context ty) _ has_new in
+              giving result plan (passed h) is_just λ can_hold next.
+                run_transmute at {h = passed h} to ready target source value result nans
+                  (record {
+                    old_type = old_type;
+                    new_type = new_type;
+                    old = old;
+                    new = new;
+                    bytes = bytes;
+                    has_old = is_old;
+                    has_new = is_new;
+                    same_size = grind_qf only passes;
+                    encodes = sym (ap (λ it. bind it (old.encode nans)) is_read) ∙ is_encoded;
+                    decodes = decodes;
+                  })
+                  code is_read holds
+                  (λ has_some.
+                    same_nans (ap (λ (it : Option Value). holds_of it has_nan) is_read ∙ has_some))
+                  can_hold next
+
+  from_array : (source : Operand) (value : Value) (plan : Plan)
+      → Transmute this.plan target source at from to
+      → read (the_context this) locals source ≡ some value
+      → made_a_vector value ≡ some plan
+      → At aim (carrying plan) h from s
+  from_array source (aggregate (array_of lane count) variant values) plan code is_read is_plan =
+      let result = aggregate (simd_of lane count) 0 values in
+      let old = aggregate (array_of lane count) variant values in
+      giving result plan h is_plan λ can_hold next.
+        let (whole, _, has_layout, _) =
+          has_encoding (the_context this) (local_ty this.plan target) result can_hold.is_typed in
+        let (own, _, is_scalar, it) =
+          vector_layout (the_declarations this) lane count whole has_layout in
+        let converts : (actual : ℕ → ℕ)
+            → HoldsIn this h.shared old actual
+            → HoldsIn this h.shared result actual =
+          rw is_scalar (vector_of_array it variant values) in
+        let holds =
+          operand_holds ready.frame at code.middle code.rest.middle _ source old code.rest.first
+            is_read in
+        run_keep_bytes at to ready target result can_hold next source old code is_read
+          (rw is_scalar (array_size it holds.layout (rw is_scalar at holds.has_layout))) converts
+  from_array _ (aggregate _ _ _) _ _ _ never = absurd (cc only never)
+  from_array _ _ _ _ _ never = absurd (cc only never)
+
+  to_array : (source : Operand) (value : Value) (plan : Plan)
+      → Transmute this.plan target source at from to
+      → read (the_context this) locals source ≡ some value
+      → made_an_array value ≡ some plan
+      → At aim (carrying plan) h from s
+  to_array source (aggregate (simd_of lane count) variant values) plan code is_read is_plan =
+      let result = aggregate (array_of lane count) 0 values in
+      let old = aggregate (simd_of lane count) variant values in
+      giving result plan h is_plan λ can_hold next.
+        let (whole, _, has_layout, _) =
+          has_encoding (the_context this) (local_ty this.plan target) result can_hold.is_typed in
+        let holds =
+          operand_holds ready.frame at code.middle code.rest.middle _ source old code.rest.first
+            is_read in
+        let (own, _, is_scalar, it) =
+          vector_layout (the_declarations this) lane count holds.layout holds.has_layout in
+        let converts : (actual : ℕ → ℕ)
+            → HoldsIn this h.shared old actual
+            → HoldsIn this h.shared result actual =
+          rw is_scalar
+            λ actual. array_of_vector it variant values actual whole (rw is_scalar at has_layout) in
+        run_keep_bytes at to ready target result can_hold next source old code is_read
+          (rw is_scalar (sym (array_size it whole (rw is_scalar at has_layout)))) converts
+  to_array _ (aggregate _ _ _) _ _ _ never = absurd (cc only never)
+  to_array _ _ _ _ _ never = absurd (cc only never)
+
+  -- ## Each operation
+
+  runs : (operation : VectorOp)
+      → ByLanes this.plan scope.depth target operation at from to
+      → ((state words : Operand) → ¬ (operation ≡ Mir.sha256_rounds state words))
+      → ((words : Operand) → ¬ (operation ≡ Mir.sha256_schedule words))
+      → Runs operation
+  runs (Mir.each_lane rvalue) code _ _ =
+      let operation = Mir.each_lane rvalue in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          each_lane_yields at aim _ locals _ it.count lane start end here ty 0 it.lane
+            (lane_repr this.plan target) rvalue way
+  runs (Mir.all_ones_if test) code _ _ =
+      let operation = Mir.all_ones_if test in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          all_ones_yields at aim _ locals _ it.count lane start end here ty 0 it.lane
+            (lane_repr this.plan target) test way
+  runs Mir.lane_indices code _ _ =
+      let operation = Mir.lane_indices in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          indices_yield at aim _ locals _ it.count lane start end here ty 0 it.lane
+            (lane_repr this.plan target) way
+  runs (VectorOp.select mask on_true on_false) code _ _ =
+      let operation = VectorOp.select mask on_true on_false in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          select_yields at aim _ locals _ it.count lane start end here ty 0 it.lane
+            (lane_repr this.plan target) mask on_true on_false way
+  runs (Mir.set_lane source position new) code _ _ =
+      let operation = Mir.set_lane source position new in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          set_lane_yields at aim _ locals _ it.count lane start end here ty 0 it.lane
+            (lane_repr this.plan target) source position new way
+  runs (Mir.to_bools mask) code _ _ =
+      let operation = Mir.to_bools mask in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          bools_yield at aim _ locals _ it.count lane start end here ty 0 it.lane
+            (lane_repr this.plan target) mask way
+  runs (Mir.shuffle_by first second indices) code _ _ =
+      let operation = Mir.shuffle_by first second indices in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          shuffle_by_yields at aim _ locals start end _ it.count lane here first second indices way
+  runs (Mir.swizzle block table indices) code _ _ =
+      let operation = Mir.swizzle block table indices in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          swizzle_yields at aim _ locals start end _ it.count lane here block table indices way
+  runs (Mir.masked_load mask pointer fallback) code _ _ =
+      let operation = Mir.masked_load mask pointer fallback in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          loads_yield at aim _ locals _ lane start end it ty 0 false mask pointer fallback here way
+  runs (Mir.gather mask pointers fallback) code _ _ =
+      let operation = Mir.gather mask pointers fallback in
+      at_once operation λ ty plan is_type is_plan.
+        builds operation ty plan _ code is_type is_plan λ it lane start end way _ _ here.
+          loads_yield at aim _ locals _ lane start end it ty 0 true mask pointers fallback here way
+  runs (Mir.shuffle first second indices) code _ _ =
+      at_once (Mir.shuffle first second indices) λ ty plan is_type is_plan.
+        makes ty plan _ _ code is_type is_plan λ it start end.
+          shuffle_fills at aim scope locals it lends are_own is_running rest first second indices
+            end start
+  runs (Mir.masked_store mask pointer source) code _ _ =
+      stores_lanes (Mir.masked_store mask pointer source) false mask pointer source code λ _ _. refl
+  runs (Mir.scatter mask pointers source) code _ _ =
+      stores_lanes (Mir.scatter mask pointers source) true mask pointers source code λ _ _. refl
+  runs (Mir.reinterpret source) code _ _ = reinterprets source code
+  runs (Mir.from_array source) code _ _ = at_once (Mir.from_array source) λ _ plan _ is_plan.
+      let (value, is_read, is_it) = bind_found (read (the_context this) locals source) _ is_plan in
+      from_array source value plan code is_read is_it
+  runs (Mir.to_array source) code _ _ = at_once (Mir.to_array source) λ _ plan _ is_plan.
+      let (value, is_read, is_it) = bind_found (read (the_context this) locals source) _ is_plan in
+      to_array source value plan code is_read is_it
+  runs (Mir.get_lane (constant _ _) _) never _ _ = absurd never
+  runs (Mir.get_lane (copy source) position) code _ _ =
+      at_once (Mir.get_lane (copy source) position) λ _ plan _ is_plan.
+        let (vector, is_vector, later) = bind_found (bind (locals source) as_vector) _ is_plan in
+        let (index, is_index, last) =
+          bind_found (bind (read (the_context this) locals position) as_index) _ later in
+        let (value, is_there, is_just) = bind_found (get_elem? vector.values index) just last in
+        let (it, are_lanes, _) = seen_vector ready.frame source vector code.fact is_vector in
+        giving value plan h is_just λ can_hold next.
+          run_get_lane at to ready target value can_hold next it position index code.code is_index
+            (rw are_lanes at is_there)
+  runs (Mir.fold _ start (constant _ _)) code _ _ =
+      by_choice (is_long_operand this.plan start) _ _ at from to code (λ _ never. absurd never)
+        λ _ never. absurd never
+  runs (Mir.fold operator start (copy source)) code _ _ =
+      at_once (Mir.fold operator start (copy source)) λ _ plan _ is_plan.
+        let folding : Value → Option Plan = λ total. some (record {
+          lanes = [ gives_in (binary_mode operator) total ];
+          result = λ values. get_or values 0 unit;
+        }) in
+        let (vector, is_vector, later) =
+          bind_found (bind (locals source) as_vector)
+            (λ it.
+              bind (read (the_context this) locals start)
+                λ first. bind (fold_from operator first it.values) folding)
+            is_plan in
+        let (first, is_first, last) = bind_found (read (the_context this) locals start) _ later in
+        let (total, is_total, is_it) =
+          bind_found (fold_from operator first vector.values) folding last in
+        let found = λ (has_lanes : IsVector this.plan source).
+          seen_vector ready.frame source vector has_lanes is_vector in
+        subst (λ own. At aim (carrying own) h from s) (same_some is_it)
+          (along (one_action (gives_in (binary_mode operator) total) assigning) (
+            by_choice (is_long_operand this.plan start) _ _ at from to code
+              (λ is_long pairs.
+                let (it, are_lanes, _) = found pairs.fact in
+                run_fold_pairs at aim scope locals lends are_own is_running target it rest from to h
+                  s ready goes_on operator start pairs first total is_long is_first
+                  (rw are_lanes at is_total))
+              λ _ words.
+                let (it, are_lanes, _) = found words.fact in
+                run_fold_words at aim scope locals lends are_own is_running target it rest from to h
+                  s ready goes_on operator start first total words is_first
+                  (rw are_lanes at is_total)))
+  runs (Mir.to_bitmask (constant _ _)) never _ _ = absurd never
+  runs (Mir.to_bitmask (copy source)) code _ _ =
+      at_once (Mir.to_bitmask (copy source)) λ _ plan _ is_plan.
+        let (active, is_active, last) =
+          bind_found (bind (bind (locals source) as_vector) λ it. traverse is_on it.values) _
+            is_plan in
+        let (vector, is_vector, are_on) = bind_found (bind (locals source) as_vector) _ is_active in
+        let (is_short, is_just) = cond_found (leb (length active) 64) _ last in
+        let (it, are_lanes, _) = seen_vector ready.frame source vector code.fact is_vector in
+        let has_plan : just (int u64 (pos (bitmask active))) ≡ some plan = is_just in
+        rw (← (same_some has_plan)) (
+          along (pure-bind _ _) (
+            run_to_bitmask at aim scope locals lends are_own is_running target it rest from to h s
+              ready goes_on active code (rw are_lanes at are_on) (grind_qf only is_short)))
+  runs (Mir.sha256_rounds state words) _ is_other _ = absurd (is_other state words refl)
+  runs (Mir.sha256_schedule words) _ _ is_other = absurd (is_other words refl)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (keeps_spares : this.lends ≡ false) where
+  by_lending : (operation : VectorOp)
+      → ByLanes this.plan scope.depth target operation at from to
+      → ((state words : Operand) → ¬ (operation ≡ Mir.sha256_rounds state words))
+      → ((words : Operand) → ¬ (operation ≡ Mir.sha256_schedule words))
+      → Performs aim scope from to (Mir.vector target operation)
+  by_lending operation code not_rounds not_schedule locals h s rest budget ready continues =
+      let are_own : AreOwn (lending this) locals = λ local value is_set.
+        (ready.frame.has_values local value is_set).can_hold.is_own keeps_spares in
+      let goes_on : GoesOn (lent_aim aim) (lent_scope scope) to rest =
+        λ changed after t lent now_own. at_unlent (
+          continues changed after t (
+            ready_after_lending keeps_spares lent
+              λ local value is_set. (is_set, now_own local value is_set))) in
+      at_lent (
+        opened at (lent_aim aim) (lent_scope scope) from to target locals refl refl are_own budget.0
+          h s rest (ready_to_lend ready) goes_on operation
+          (runs at (lent_aim aim) (lent_scope scope) from to target locals refl refl are_own
+            budget.0 h s rest (ready_to_lend ready) goes_on operation code not_rounds not_schedule))
+
+  by_lanes : (operation : VectorOp)
+      → ByLanes this.plan scope.depth target operation at from to
+      → Performs aim scope from to (Mir.vector target operation)
+  by_lanes (Mir.sha256_rounds state words) code =
+      rounds_performs at aim scope from to target state words code
+  by_lanes (Mir.sha256_schedule words) code =
+      schedule_performs at aim scope from to target words code
+  by_lanes operation code =
+      by_lending operation code (λ _ _ never. cc only never) λ _ never. cc only never
+
+  pub vector_performs : (operation : VectorOp)
+      → VectorCode this.plan scope.depth target operation at from to
+      → Performs aim scope from to (Mir.vector target operation)
+  vector_performs operation (inl code) = eights_perform at aim scope from to target operation code
+  vector_performs operation (inr code) = by_lanes operation code

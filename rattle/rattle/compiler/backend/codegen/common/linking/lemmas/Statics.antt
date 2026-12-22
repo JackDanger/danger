@@ -1,0 +1,210 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a static or a constant holds once its pointers are filled in.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ◌▹◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Lemmas.Running use symbol_is_low
+from Rattle.assembler.specs.Machine use stored
+from Rattle.link.specs.Memory use bytes_at, initial_bytes
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Object use symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    LocalsEnd, contents-Contents as Kinds, contents-Pointer as Pointer, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Environment use ram_has_bytes, ram_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, address_of, all_entries, constant_is_in_image, final_bytes, is_fixed, item_holds,
+    item_is_inside, items, linked_of, place_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use get_or-zeros
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use entries_at
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use MayHold
+from Rattle.runtime_theory.specs.Lemmas.Runs use ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry as Filling, Space, filled_in
+from Rattle.x64_linking.specs.Lemmas.Holes use by_place, stores_alike
+from Rattle.x64_linking.specs.Lemmas.Loads use is_item
+from Rattle.x64_linking.specs.Lemmas.Tables use image_in
+from Rattle.x64_linking.specs.Objects use Choices, Defines, DefinesDescriptor
+from Rattle.x64_linking.specs.Statics use HoldsStatic
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.StaticDefinitions use HasBytes, with_pointers
+from Rattle.x64_refinement.specs.Internal.Statics use
+    CompiledStatic, IsConstantDescriptor, Reference
+from Rattle.x64_refinement.specs.Lemmas.Statics.Writing use loaded_byte, with_references
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
+use RattleBehavior.Behavior
+from RattleLanguage.Syntax use FunctionId, Static
+from RattleMemory.Result use ◌>>=◌
+from RattleTables.Proofs.Lists use is_inside
+from native.List use get_or, length
+from std.Bool use Bool, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Filling in pointers
+
+fills_with_bytes : (base address : ℕ) (entries : List Filling) (bytes : ℕ → ℕ)
+    → bytes address < 256
+    → filled_in base entries bytes address < 256
+fills_with_bytes _ _ [] _ is_byte = is_byte
+fills_with_bytes base address (first ∷ rest) bytes is_byte =
+    let after = stored 8 (base + first.place) (base + first.target) bytes in
+    fills_with_bytes base address rest after (
+      by_place (base + first.place) address
+        (λ k within is_at. omega only (
+          ap after is_at
+          ∙ word_bytes-stored 8 (base + first.place) (base + first.target) k bytes within))
+        λ outside. omega only (is_byte,
+          (stored_writes 8 (base + first.place) (base + first.target) bytes).keeps address outside))
+
+mod _ (base : ℕ) (offset : Symbol → ℕ) (start : ℕ) where
+  fills_references : (address i : ℕ)
+      → address ≡ base + start + i
+      → (blank : ℕ → ℕ) (pointers : List Pointer) (earlier : List Reference) (bytes : ℕ → ℕ)
+      → bytes address ≡ with_references (λ symbol. base + offset symbol) earlier blank i
+      → filled_in base (entries_at base offset start pointers) bytes address
+        ≡ with_references (λ symbol. base + offset symbol) (with_pointers pointers earlier) blank i
+  fills_references _ _ _ _ [] _ _ same = same
+  fills_references address i is_at blank (it ∷ rest) earlier bytes same =
+      let word : base + (offset it.target + it.addend) ≡ base + offset it.target + it.addend =
+        omega only is_at in
+      fills_references address i is_at blank rest
+        (record { offset = it.offset; target = it.target; addend = it.addend } ∷ earlier) _
+        (ap (λ n. stored 8 (base + (start + it.offset)) n bytes address) word
+          ∙ stores_alike _ it.offset _ address i bytes _ (omega only is_at) same)
+
+  pub first_bytes : (is_writable : Bool) (bytes : ℕ → ℕ) (contents : Contents)
+      → HasBytes is_writable bytes contents
+      → MayHold is_writable contents
+        × ((i : ℕ) → i < size_of contents → get_or (bytes_at offset start contents) i 0 ≡ bytes i)
+  first_bytes _ _ (Kinds.Variable _) each = (tt, each)
+  first_bytes _ _ (Kinds.Constant _) holds = holds
+  first_bytes _ _ (Kinds.Zeroed size _) each = (tt, λ i inside. get_or-zeros size i ∙ each i inside)
+  first_bytes _ _ _ never = absurd never
+
+-- ## The load
+
+mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) where
+  owns :
+      {symbol : Symbol} {contents : Contents} (it : Defines (items mapped) symbol contents)
+      (address : ℕ)
+      → (address_of mapped symbol ≤ address)
+        × (address < address_of mapped symbol + size_of contents)
+      → Owns mapped it.it address
+  owns it address inside = record {
+    is_item = is_item mapped it;
+    is_inside =
+        omega only (inside, ap (address_of mapped) it.has_symbol, ap size_of it.has_contents);
+  }
+
+  is_real : {symbol : Symbol} {contents : Contents}
+      → Defines (items mapped) symbol contents
+      → (0 < address_of mapped symbol) × (address_of mapped symbol + size_of contents < 2 ^ 47)
+  is_real it = omega only (item_is_inside mapped (is_item mapped it),
+      symbol_is_low (linked_of mapped) (Symbols.Marker LocalsEnd), mapped.program.has_bounds.first,
+      mapped.program.has_bounds.is_above_null, ap (address_of mapped) it.has_symbol,
+      ap size_of it.has_contents)
+
+  mod _ (item : Static) (it : CompiledStatic)
+      (holds : HoldsStatic source.program (items mapped) item it) where
+    pub is_written : (i : ℕ)
+        → i < size_of holds.contents
+        → final_bytes mapped holds.is_defined.it ((place_of mapped holds.is_defined.it).start + i)
+          ≡ loaded_byte (address_of mapped) it.written i
+    is_written i inside =
+        let own = holds.is_defined.it in
+        let start = mapped.program.offset (symbol_of own) in
+        let address = (place_of mapped own).start + i in
+        let index : address - (place_of mapped own).start ≡ i = omega only inside in
+        let has_contents = holds.is_defined.has_contents in
+        let at_first : get_or (initial_bytes mapped.program.offset own)
+              (address - (place_of mapped own).start) 0
+            ≡ it.written.bytes i =
+          (λ j. get_or (bytes_at mapped.program.offset start (has_contents j)) (index j) 0)
+          ∙ (first_bytes mapped.program.base mapped.program.offset start item.writable
+                it.written.bytes holds.contents holds.has_bytes).1
+              i inside in
+        let filled : final_bytes mapped own address
+            ≡ with_references (address_of mapped) it.written.references it.written.bytes i =
+          fills_references mapped.program.base mapped.program.offset start address i refl
+            it.written.bytes (pointers_of own.contents) [] _ at_first
+          ∙ ap (λ all. with_references (address_of mapped) all it.written.bytes i)
+              (ap (λ contents. with_pointers (pointers_of contents) []) has_contents
+                ∙ holds.has_pointers) in
+        let is_byte : final_bytes mapped own address < 256 =
+          subst (λ n. n < 256)
+            (item_holds mapped (
+              owns holds.is_defined address
+                (omega only (inside, ap (address_of mapped) holds.is_defined.has_symbol))))
+            (fills_with_bytes mapped.program.base address (all_entries mapped)
+              (ram_of mapped.process) (ram_has_bytes mapped.process address)) in
+        omega only (filled, is_byte)
+
+  pub has_constant_bytes : (space : Space) {symbol : Symbol} (bytes : List ℕ) (align : ℕ)
+      → Defines
+          (items mapped)
+          symbol
+          (Kinds.Constant (record { bytes = bytes; pointers = []; align = align }))
+      → (i : ℕ) → i < length bytes
+      → (image_in choices mapped space).bytes (address_of mapped symbol + i)
+        ≡ some (get_or bytes i 0)
+  has_constant_bytes space {symbol} _ _ is_defined i within =
+      let own = is_defined.it in
+      let base = mapped.program.base in
+      let start = mapped.program.offset (symbol_of own) in
+      let address = address_of mapped symbol + i in
+      let blank : ℕ → ℕ = λ byte.
+        get_or (initial_bytes mapped.program.offset own) (byte - (place_of mapped own).start) 0 in
+      let index : address - (place_of mapped own).start ≡ i =
+        omega only (ap (address_of mapped) is_defined.has_symbol) in
+      constant_is_in_image mapped space (λ _. none) (owns is_defined address (omega only within))
+        (ap is_fixed is_defined.has_contents)
+      ∙ ap some (
+          ap (λ all. filled_in base (entries_at base mapped.program.offset start all) blank address)
+            (ap pointers_of is_defined.has_contents)
+          ∙ λ j.
+              get_or (bytes_at mapped.program.offset start (is_defined.has_contents j)) (index j) 0)
+
+  pub has_descriptor : (space : Space) (id : FunctionId)
+      → DefinesDescriptor (items mapped) id
+      → IsConstantDescriptor
+          (linked_of mapped)
+          (image_in choices mapped space)
+          (address_of mapped (Symbols.Descriptors id))
+          (record { id = id; generic_args = [] })
+  has_descriptor space id it =
+      let is_defined = it.is_defined in
+      let own = is_defined.it in
+      let base = mapped.program.base in
+      let start = mapped.program.offset (symbol_of own) in
+      let is_constant = is_defined.has_contents ∙ it.is_descriptor.is_constant in
+      let blank : ℕ → ℕ = λ address.
+        get_or (initial_bytes mapped.program.offset own) (address - (place_of mapped own).start)
+          0 in
+      let place = base + (start + 0) in
+      let word = base + (mapped.program.offset (Symbols.Thunk id) + 0) in
+      let is_word : word ≡ address_of mapped (Symbols.Thunk id) = omega only in
+      record {
+        is_plain = refl;
+        is_mapped = omega only (is_real is_defined, it.is_descriptor.has_size);
+        has_thunk = λ i within.
+            let address = address_of mapped (Symbols.Descriptors id) + i in
+            let here : address ≡ place + i =
+              omega only (ap (address_of mapped) is_defined.has_symbol) in
+            constant_is_in_image mapped space (λ _. none)
+              (owns is_defined address (omega only (it.is_descriptor.has_size, within)))
+              (ap is_fixed is_constant)
+            ∙ ap some (
+                ap
+                  (λ all.
+                    filled_in base (entries_at base mapped.program.offset start all) blank address)
+                  (ap pointers_of is_constant ∙ it.is_descriptor.has_pointer)
+                ∙ ap (stored 8 place word blank) here
+                ∙ word_bytes-stored 8 place word i blank within
+                ∙ ap (λ n. word_bytes n i) is_word);
+      }

@@ -1,0 +1,484 @@
+// Modified by Anthropic, 2026-12-21
+// Modified by Jack Danger for Danger, 2026
+
+//! Chooses how an enum's variants are told apart. Adapted from rustc's layout of enums.
+
+ghost { from Rattle.layout.specs.Errors use to_maybe };
+ghost {
+  from Rattle.layout.specs.Internal.Bounds use
+    AreFromFields, CanFollow, CanNumber, CanStart, CanStartAfter
+};
+ghost {
+  from Rattle.layout.specs.Internal.Variants use
+    AreArranged, CarriesOut, IsFirstOf, IsPlaced, IsPrepared, as_case, as_plan, beats, cases_in,
+    end_of_variant, first_align_in, fits_beside, fits_between, guest_indices, guests_of,
+    hosted_plan, narrowest_of, tags_in_front
+};
+ghost { from Rattle.layout.specs.Shape use bytes_of, niche_of };
+ghost { from RattleIntegers.Integer use negative_part, positive_part };
+ghost { from RattleLanguage.Bytes use range };
+ghost {
+  from RattleLanguage.Layout.Rules use
+    Case, best_plan, cases_align, discriminants, in_memory, largest, last_best, overlaid_plan,
+    present, round_up, smallest, tag_size, with_no_tag, with_payloads_after, with_tag_in_front,
+    with_tag_in_niche
+};
+ghost { from RattleLanguage.Options use all };
+ghost { from RattleLanguage.Target use x86_64 };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleUsable.Conditions use Each, IsProperNiche, IsTagSize, are_distinct };
+ghost { from std.Option use map as option_map, none, some };
+
+use crate::fields::{fields_end, first_align, round_up};
+use crate::gaps::longest_gap;
+use crate::layout::{NO_NICHE, Niche};
+use crate::shape::Tag;
+use crate::tags::{fits_between, split, tag_number};
+use crate::third_party::enum_layout::niches::take_tags;
+use crate::third_party::enum_layout::plan::{NicheTags, Plan, Tagging, start_beside};
+use crate::variant::Variant;
+use base::{Id, IdVec};
+
+/// Picks the best plan, and moves each variant's fields to where they go. `None` if two variants
+/// would have the same tag in front.
+#[inline]
+pub(crate) fn arrange(variants: &mut IdVec<Variant, Variant>, used: &mut Vec<u64>) -> Option<Plan>
+    requires prepared { Each IsPrepared variants.old }
+    requires placed { Each (IsPlaced 0 none) variants.old }
+    requires fields { AreFromFields (cases_in variants.old) }
+    ensures {
+        let cases = cases_in variants.old in
+        IfSome result λ plan.
+          CarriesOut (best_plan x86_64 cases) variants.old variants.new plan
+          × (1 < length (present cases)
+              → are_distinct (tags_in_front (tag_size x86_64 cases) cases) ≡ true)
+    }
+{
+    if count_present(variants.as_slice()) <= 1 {
+        return Some(with_no_tag(variants.as_slice()));
+    }
+
+    let size = tag_size(variants.as_slice());
+    let in_niche = with_tag_in_niche(variants.as_slice());
+    let plain = put_tag_in_front(variants, size, used)?;
+
+    let Some(other) = in_niche else {
+        return Some(plain);
+    };
+    if !is_better(&other, &plain) {
+        return Some(plain);
+    }
+    follow(variants, &other.tagging);
+    Some(other)
+}
+
+/// The smaller plan wins, or else the one that leaves the larger niche.
+#[inline]
+fn is_better(other: &Plan, plain: &Plan) -> bool
+    ensures { result ≡ beats (as_plan other.now) (as_plan plain.now) }
+{
+    other.size < plain.size || (other.size == plain.size && plain.niche.count < other.niche.count)
+}
+
+fn follow(variants: &mut IdVec<Variant, Variant>, tagging: &Tagging)
+    requires prepared { Each IsPrepared variants.old }
+    requires fits { Each (CanFollow tagging.now) (cases_in variants.old) }
+    ensures { AreArranged tagging.now (cases_in variants.old) variants.old variants.new }
+{
+    let count = variants.len();
+    for index in 0..count {
+        let variant = variants.at_mut(Id::new(index));
+        variant.follow(tagging);
+    }
+}
+
+#[inline]
+fn count_present(variants: &[Variant]) -> usize
+    requires { Each IsPrepared variants.now }
+    ensures { result ≡ length (present (cases_in variants.now)) }
+{
+    let mut count = 0;
+    for variant in variants {
+        if variant.is_absent {
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
+#[inline]
+fn variants_align(variants: &[Variant]) -> u64
+    ensures { result ≡ cases_align x86_64 (cases_in variants.now) }
+{
+    let mut align: u64 = 1;
+    for variant in variants {
+        align = align.max(variant.layout.align);
+    }
+    align
+}
+
+#[inline]
+fn padded(end: u64, align: u64) -> u64
+    requires positive { 0 < align }
+    requires fits { round_up end align < 2 ^ 64 }
+    ensures { result ≡ round_up end align }
+{
+    round_up(end, align).unwrap()
+}
+
+// At most one variant is present, as in a struct.
+
+#[inline]
+fn with_no_tag(variants: &[Variant]) -> Plan
+    requires prepared { Each IsPrepared variants.now }
+    requires fields { AreFromFields (cases_in variants.now) }
+    ensures { as_plan result ≡ with_no_tag x86_64 (cases_in variants.now) }
+{
+    let align = variants_align(variants);
+    let size = padded(largest_size(variants), align);
+    let (sole, gap) = first_present(variants);
+    Plan {
+        size,
+        align,
+        niche: gap,
+        tagging: Tagging::Absent(sole),
+    }
+}
+
+#[inline]
+fn largest_size(variants: &[Variant]) -> u64
+    ensures { result ≡ largest (λ (case : Case). case.size) (cases_in variants.now) }
+{
+    let mut size: u64 = 0;
+    for variant in variants {
+        size = size.max(variant.layout.size);
+    }
+    size
+}
+
+/// Its index and its niche.
+#[inline]
+fn first_present(variants: &[Variant]) -> (Option<u32>, Niche)
+    requires { Each IsPrepared variants.now }
+    ensures { IsFirstOf (present (cases_in variants.now)) result }
+{
+    for variant in variants {
+        if !variant.is_absent {
+            return (Some(variant.index), variant.layout.niche);
+        }
+    }
+    (None, NO_NICHE)
+}
+
+// A tag comes before the fields.
+
+/// The fewest bytes that hold the discriminants, widened over any padding that would follow.
+/// `narrowest` in `types/src/definition.rt` has to agree with this for an enum with no fields.
+#[inline]
+fn tag_size(variants: &[Variant]) -> u64
+    requires { Each IsPrepared variants.now }
+    ensures { result ≡ tag_size x86_64 (cases_in variants.now) }
+{
+    let room = room_for_tag(variants);
+    let (below_zero, above_zero) = discriminant_bounds(variants);
+    let narrowest = narrowest_tag(below_zero, above_zero);
+    if room > 16 {
+        return narrowest;
+    }
+    narrowest.max(room.min(8))
+}
+
+#[inline]
+fn room_for_tag(variants: &[Variant]) -> u64
+    requires { Each IsPrepared variants.now }
+    ensures {
+        result ≡ smallest (λ case. first_align_in (in_memory case)) 32 (cases_in variants.now)
+    }
+{
+    let mut room: u64 = 32;
+    for variant in variants {
+        let align = first_align(&variant.fields, variant.order.as_slice());
+        room = room.min(align);
+    }
+    room
+}
+
+/// How far below zero and how far above the discriminants go.
+#[inline]
+fn discriminant_bounds(variants: &[Variant]) -> (u64, u64)
+    requires { Each IsPrepared variants.now }
+    ensures below {
+        result.0 ≡ largest negative_part (discriminants x86_64 (cases_in variants.now))
+    }
+    ensures above {
+        result.1 ≡ largest positive_part (discriminants x86_64 (cases_in variants.now))
+    }
+{
+    let mut below_zero: u64 = 0;
+    let mut above_zero: u64 = 0;
+    for variant in variants {
+        if !variant.layout.inhabited {
+            continue;
+        }
+        let (below, above) = split(variant.discriminant);
+        below_zero = below_zero.max(below);
+        above_zero = above_zero.max(above);
+    }
+    (below_zero, above_zero)
+}
+
+#[inline]
+fn narrowest_tag(below_zero: u64, above_zero: u64) -> u64
+    ensures { result ≡ narrowest_of (λ size. fits_between size below_zero above_zero) }
+{
+    if fits_between(1, below_zero, above_zero) {
+        return 1;
+    }
+    if fits_between(2, below_zero, above_zero) {
+        return 2;
+    }
+    if fits_between(4, below_zero, above_zero) {
+        return 4;
+    }
+    8
+}
+
+/// `None` if two variants would have the same tag.
+pub(crate) fn put_tag_in_front(
+    variants: &mut IdVec<Variant, Variant>,
+    size: u64,
+    used: &mut Vec<u64>,
+) -> Option<Plan>
+    requires prepared { Each IsPrepared variants.old }
+    requires fields { AreFromFields (cases_in variants.old) }
+    requires size { IsTagSize size }
+    ensures {
+        let cases = cases_in variants.old in
+        IfSome result λ plan.
+          CarriesOut (with_tag_in_front x86_64 cases size) variants.old variants.new plan
+          × (are_distinct (tags_in_front size cases) ≡ true)
+    }
+{
+    used_tags(variants.as_slice(), size, used);
+    let gap = longest_gap(size, used.as_slice())?;
+    let align = size.min(16).max(variants_align(variants.as_slice()));
+
+    let tagging = Tagging::InFront(Tag::new(0, size));
+    follow(variants, &tagging);
+    let end = size.max(variants_end(variants.as_slice()));
+    Some(Plan {
+        size: padded(end, align),
+        align,
+        niche: gap,
+        tagging,
+    })
+}
+
+/// As C's struct of a tag and a union: the tag in front, and every variant at one offset after
+/// it, the tag's size rounded up to the largest variant's alignment. `None` if two variants would
+/// have the same tag.
+pub(crate) fn put_payloads_after(
+    variants: &mut IdVec<Variant, Variant>,
+    size: u64,
+    used: &mut Vec<u64>,
+) -> Option<Plan>
+    requires prepared { Each IsPrepared variants.old }
+    requires fields { AreFromFields (cases_in variants.old) }
+    requires size { IsTagSize size }
+    ensures {
+        let cases = cases_in variants.old in
+        IfSome result λ plan.
+          CarriesOut (with_payloads_after x86_64 cases size) variants.old variants.new plan
+          × (are_distinct (tags_in_front size cases) ≡ true)
+    }
+{
+    used_tags(variants.as_slice(), size, used);
+    let gap = longest_gap(size, used.as_slice())?;
+    let cases_align = variants_align(variants.as_slice());
+    let align = size.min(16).max(cases_align);
+    let start = padded(size, cases_align);
+
+    let tagging = Tagging::Ahead(Tag::new(0, size), start);
+    follow(variants, &tagging);
+    let end = start.max(variants_end(variants.as_slice()));
+    Some(Plan {
+        size: padded(end, align),
+        align,
+        niche: gap,
+        tagging,
+    })
+}
+
+/// As a union: every variant at 0, with no tag and no niche, since any bytes are a value.
+#[inline]
+pub(crate) fn overlay(variants: &[Variant]) -> Plan
+    requires prepared { Each IsPrepared variants.now }
+    requires fields { AreFromFields (cases_in variants.now) }
+    ensures { as_plan result ≡ overlaid_plan x86_64 (cases_in variants.now) }
+{
+    let align = variants_align(variants);
+    let size = padded(largest_size(variants), align);
+    Plan {
+        size,
+        align,
+        niche: NO_NICHE,
+        tagging: Tagging::Absent(None),
+    }
+}
+
+#[inline]
+fn used_tags(variants: &[Variant], size: u64, used: &mut Vec<u64>)
+    requires prepared { Each IsPrepared variants.now }
+    requires size { IsTagSize size }
+    ensures { used.new ≡ tags_in_front size (cases_in variants.now) }
+{
+    used.clear();
+    for variant in variants {
+        if !variant.layout.inhabited {
+            continue;
+        }
+        used.push(tag_number(variant.discriminant, size));
+    }
+}
+
+#[inline]
+fn variants_end(variants: &[Variant]) -> u64
+    requires { Each (λ variant. end_of_variant variant < 2 ^ 64) variants.now }
+    ensures { result ≡ largest end_of_variant variants.now }
+{
+    let mut end: u64 = 0;
+    for variant in variants {
+        end = end.max(fields_end(variant.fields.as_slice()));
+    }
+    end
+}
+
+// The tag is in the largest variant's niche.
+
+#[inline]
+fn with_tag_in_niche(variants: &[Variant]) -> Option<Plan>
+    requires prepared { Each IsPrepared variants.now }
+    requires fields { AreFromFields (cases_in variants.now) }
+    requires several { 1 < length (present (cases_in variants.now)) }
+    ensures fits { IfSome result λ plan. Each (CanFollow plan.tagging) (cases_in variants.now) }
+    ensures plan {
+        to_maybe (option_map as_plan result) ≡ with_tag_in_niche x86_64 (cases_in variants.now)
+    }
+{
+    let host = last_largest(variants);
+    let align = variants_align(variants);
+    let size = padded(host.layout.size, align);
+    let guests = guests_of(variants, host.index);
+    hosted(variants, host.index, size, host.layout.niche, guests, align)
+}
+
+#[inline]
+fn hosted(
+    variants: &[Variant],
+    host: u32,
+    size: u64,
+    gap: Niche,
+    guests: (u32, u64),
+    align: u64,
+) -> Option<Plan>
+    requires proper { IsProperNiche size (niche_of gap) }
+    requires room { Each (CanStartAfter (niche_of gap).bytes) (cases_in variants.now) }
+    ensures tagging {
+        IfSome result λ plan.
+          (plan.size ≡ size)
+          × CanNumber plan.tagging
+          × Each (CanStart plan.tagging) (cases_in variants.now)
+    }
+    ensures plan {
+        to_maybe (option_map as_plan result)
+        ≡ hosted_plan
+            (cases_in variants.now)
+            host size
+            (niche_of gap)
+            (range guests.0 guests.1)
+            align
+    }
+{
+    let (lowest, count) = guests;
+    let tag = Tag::new(gap.offset, gap.size);
+    if count > gap.count {
+        return None;
+    }
+    if !all_fit_beside(variants, host, tag, size) {
+        return None;
+    }
+
+    let (first, left) = take_tags(gap, count);
+    Some(Plan {
+        size,
+        align,
+        niche: left,
+        tagging: Tagging::InNiche(NicheTags {
+            host,
+            lowest,
+            count,
+            tag,
+            first,
+        }),
+    })
+}
+
+#[inline]
+fn last_largest(variants: &[Variant]) -> &Variant
+    requires { 0 < length variants.now }
+    ensures {
+        last_best (λ (case : Case). case.size) (cases_in variants.now) ≡ some (as_case result.now)
+    }
+{
+    let mut best = 0;
+    for index in 1..variants.len() {
+        if variants[index].layout.size < variants[best].layout.size {
+            continue;
+        }
+        best = index;
+    }
+    &variants[best]
+}
+
+/// The lowest variant that is present and isn't the host, and how many there are up to the highest.
+#[inline]
+fn guests_of(variants: &[Variant], host: u32) -> (u32, u64)
+    requires prepared { Each IsPrepared variants.now }
+    requires few { length variants.now < 2 ^ 32 }
+    requires some_guest { 0 < length (guests_of host (cases_in variants.now)) }
+    ensures { range result.0 result.1 ≡ guest_indices host (cases_in variants.now) }
+{
+    let mut lowest = variants.len() as u32;
+    let mut highest: u32 = 0;
+    for variant in variants {
+        if variant.is_absent || variant.index == host {
+            continue;
+        }
+        lowest = lowest.min(variant.index);
+        highest = highest.max(variant.index);
+    }
+    (lowest, highest as u64 + 1 - lowest as u64)
+}
+
+#[inline]
+fn all_fit_beside(variants: &[Variant], host: u32, tag: Tag, size: u64) -> bool
+    requires { Each (CanStartAfter (bytes_of tag)) (cases_in variants.now) }
+    ensures { result ≡ all (fits_beside host (bytes_of tag) size) (cases_in variants.now) }
+{
+    for variant in variants {
+        if !fits_beside(host, tag, size, variant) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn fits_beside(host: u32, tag: Tag, size: u64, variant: &Variant) -> bool
+    requires { CanStartAfter (bytes_of tag) (as_case variant.now) }
+    ensures { result ≡ fits_beside host (bytes_of tag) size (as_case variant.now) }
+{
+    let start = start_beside(host, tag, variant);
+    start <= size && variant.layout.size <= size - start
+}

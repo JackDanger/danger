@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A leaf does the same where more locals have values, unless it faulted.
+
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use aborting, or_fault, run_rvalue
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use Call, Op, call
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Syntax use
+    Operand, Statement, Ty, assign, bulk, call, constant, copy, type_overflow
+from RattleLanguage.Value use Callee, Value
+from RattleMirOptimizer.Proofs.Copying.Statements use callee_tree
+from RattleMirOptimizer.Proofs.Locals.Operands use
+    callee_at_most, callee_by_itself, each_by_itself, more_locals
+from RattleMirOptimizer.Proofs.Locals.Partial use
+    AtMost, at_most_cases, at_most_each, at_most_first, at_most_refl
+from RattleMirOptimizer.Proofs.Locals.Running use run_rvalue-none
+from RattleMirOptimizer.Proofs.Promote.Leaves use value_of
+from RattleMirOptimizer.Proofs.Refinement use aborting-bind
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Same
+from RattleMirOptimizer.Proofs.Renaming use Unless, callee_at, unchanged, was_faulty
+from RattleTrees.Node use fault, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use node, pure, trigger, ◌>>=◌
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_copied : Statement → Bool
+is_copied (assign _ _) = true
+is_copied (bulk _ _ _) = true
+is_copied (call _ _ _) = true
+is_copied _ = false
+
+abbrev Faulty : {A : Type 0} → Code A → Code A → Type 0
+Faulty = Unless (node fault)
+
+after_finding : {A B : Type 0} {less more : Option A} (next : A → Code B)
+    → AtMost less more
+    → Faulty (or_fault less >>= next) (or_fault more >>= next)
+after_finding next h =
+    at_most_cases h (λ a b. Faulty (or_fault a >>= next) (or_fault b >>= next))
+      (λ _. was_faulty (fault-bind next)) λ _. unchanged refl
+
+-- A name faults, is too deep (`some none`) or stands for a callee.
+abbrev outcome : Bool × Option Callee → Option (Option Callee)
+outcome it = cond it.0 (some none) (bind it.1 λ callee. some (some callee))
+
+abbrev or_aborting : Option Callee → Code Callee
+or_aborting (some callee) = pure callee
+or_aborting none = aborting type_overflow
+
+by_outcome : (it : Bool × Option Callee) → callee_tree it ≡ (or_fault (outcome it) >>= or_aborting)
+by_outcome (true, _) = sym (pure-bind none or_aborting)
+by_outcome (false, some callee) = sym (pure-bind (some callee) or_aborting)
+by_outcome (false, none) = sym (fault-bind or_aborting)
+
+mod _ (context : Context) (ty : Option Ty) (fewer more : Locals)
+    (each : (x : RattleLanguage.Syntax.Local) → AtMost (fewer x) (more x)) where
+  reads_itself : (a : Operand) → AtMost (read context fewer a) (read context more a)
+  reads_itself (copy x) = each x
+  reads_itself (constant _ _) = at_most_refl
+
+  reads : (a b : Operand) → Same a b → AtMost (read context fewer a) (read context more b)
+  reads a _ same =
+      subst (λ b. AtMost (read context fewer a) (read context more b)) same (reads_itself a)
+
+  reads_all : (sources : List Operand)
+      → AtMost (traverse (read context fewer) sources) (traverse (read context more) sources)
+  reads_all sources = at_most_each _ _ reads (each_by_itself (λ _. refl) sources)
+
+  abbrev calling : Locals → List Operand → Callee → Code Value
+  calling locals sources callee = or_fault (traverse (read context locals) sources) >>= λ values.
+      or_fault (bind ty (concrete context)) >>= λ result.
+      trigger {E = Op ⊕ Call} (inr (call callee values result))
+
+  calls_alike : (sources : List Operand) (found : Option Callee)
+      → Faulty
+          (or_aborting found >>= calling fewer sources)
+          (or_aborting found >>= calling more sources)
+  calls_alike _ none = unchanged (aborting-bind _ _ ∙ sym (aborting-bind _ _))
+  calls_alike sources (some callee) =
+      subst₂ Faulty (sym (pure-bind callee _)) (sym (pure-bind callee _))
+        (after_finding _ (reads_all sources))
+
+  finds_and_calls : (sources : List Operand) {less most : Option (Option Callee)}
+      → AtMost less most
+      → Faulty
+          (or_fault less >>= or_aborting >>= calling fewer sources)
+          (or_fault most >>= or_aborting >>= calling more sources)
+  finds_and_calls sources h =
+      at_most_cases h
+        (λ a b.
+          Faulty (or_fault a >>= or_aborting >>= calling fewer sources)
+            (or_fault b >>= or_aborting >>= calling more sources))
+        (λ _. was_faulty ((λ i. fault-bind or_aborting i >>= calling fewer sources) ∙ fault-bind _))
+        λ found.
+          subst (λ it. Faulty (it >>= calling fewer sources) (it >>= calling more sources))
+            (sym (pure-bind found or_aborting)) (calls_alike sources found)
+
+  computes_alike : (it : Statement)
+      → is_copied it ≡ true
+      → Faulty (value_of context ty it fewer) (value_of context ty it more)
+  computes_alike (assign _ e) _ =
+      let run = run_rvalue context.declarations.target e in
+      at_most_cases (more_locals context fewer more each e) (λ a b. Faulty (run a) (run b))
+        (λ _. was_faulty (run_rvalue-none context.declarations.target e)) λ _. unchanged refl
+  computes_alike (bulk _ _ sources) _ = after_finding _ (at_most_first _ (reads_all sources))
+  computes_alike (call _ name sources) _ =
+      subst₂ (λ a b. Faulty (a >>= calling fewer sources) (b >>= calling more sources))
+        (sym (by_outcome (callee_at context fewer name)))
+        (sym (by_outcome (callee_at context more name)))
+        (finds_and_calls sources (
+          callee_at_most context fewer more reads (callee_by_itself (λ _. refl) name) (some none)
+            λ callee. some (some callee)))
+  computes_alike _ never = absurd (false≢true never)
+
+  pub runs_alike : (it : Statement)
+      → is_copied it ≡ true
+      → (value_of context ty it fewer ≡ node fault)
+        ⊎ (value_of context ty it fewer ≡ value_of context ty it more)
+  runs_alike it copied = elim (computes_alike it copied) [
+    | was_faulty faults ↦ inl faults
+    | unchanged same ↦ inr same
+  ]

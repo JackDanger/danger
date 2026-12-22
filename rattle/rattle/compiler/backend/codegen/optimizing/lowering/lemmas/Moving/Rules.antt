@@ -1,0 +1,628 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How code that moves values composes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.mid.specs.Graph as MidGraph
+from Rattle.mid.specs.Graph use Code, line_of, plain
+from Rattle.mid.specs.Meaning use Effect, Regs, apply, effect, meaning, operand, state, step
+from Rattle.mid.types use Func, Inst, Operand as Word
+from Rattle.o3_graph.specs.Meaning use func_of
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Held use memory_of
+from Rattle.o3_interface.specs.Lowered use EveryStep, Leads, leads_now
+from Rattle.o3_tracking.specs.Statements use Facts, Ground, IsAtIn
+from Rattle.to_mid.specs.Internal.Code use
+    Before, Fragment, Instructions, IsStart, Nothing, OthersLeadTo, Writes, prefixed
+from Rattle.to_mid.specs.Internal.Moves use
+    Advances, HasScratch, Moves, Nowhere, Spares, Travels, with_bytes, world_at
+from Rattle.to_mid.specs.Internal.Temporaries use
+    AreListed, ComputesWhen, Others, Runs, Sample, World, WrittenParts, after, all_run, count,
+    is_earlier, others_of, result_in, with_register
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use step_leads, steps_on, writes_advance
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use after_keeps, after_spares, steps_once
+from Rattle.to_mid.specs.Lemmas.Building.Writing use before_others, start_of_start, whole_start
+from Rattle.to_mid.types use builder-Builder as Builder, value-Piece as Piece
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from RattleLemmas.Memory use Permission, update
+from native.List use drop, drop_left, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Runs
+
+mod _ (graph : Graph) (ground : Ground) where
+  pub travels_less :
+      {from to : Code} {FirstNeeds : Facts} {First : Regs → Bytes → Facts} (Needs : Facts)
+      (Gives : Regs → Bytes → Facts)
+      → Travels graph ground from to FirstNeeds First
+      → ((regs : Regs) (bytes : Bytes)
+          → AreBytes bytes
+          → Needs regs bytes
+          → FirstNeeds regs bytes
+            × ((new_regs : Regs) (new : Bytes)
+                → First regs bytes new_regs new
+                → Gives regs bytes new_regs new))
+      → Travels graph ground from to Needs Gives
+  travels_less _ _ (inl (same, gives)) implies = inl (same,
+      λ regs bytes are_bytes needs.
+        let it = implies regs bytes are_bytes needs in
+        it.1 regs bytes (gives regs bytes are_bytes it.0))
+  travels_less {to = to} _ Gives (inr steps) implies = inr λ regs bytes are_bytes needs.
+      let it = implies regs bytes are_bytes needs in
+      steps_on {f = meaning (MidGraph.graph (func_of graph))}
+        {Second = IsAtIn ground.base to (Gives regs bytes)}
+        (λ _ new (new_regs, same, given). leads_now (new_regs, same, it.1 new_regs new given)) _
+        (steps regs bytes are_bytes it.0)
+
+  pub travels_leads : {from to : Code} {Needs : Facts} (Gives : Regs → Bytes → Facts)
+      → Travels graph ground from to Needs Gives
+      → (regs : Regs) (bytes : Bytes) → AreBytes bytes
+      → Needs regs bytes
+      → Leads ground.space
+          (meaning (MidGraph.graph (func_of graph)))
+          ground.held
+          (IsAtIn ground.base to (Gives regs bytes))
+          (state from regs ground.base)
+          bytes
+  travels_leads _ (inl (same, gives)) regs bytes are_bytes needs =
+      leads_now
+        (regs, ap (λ code. state code regs ground.base) same, gives regs bytes are_bytes needs)
+  travels_leads {from} _ (inr steps) regs bytes are_bytes needs =
+      step_leads (state from regs ground.base) bytes (steps regs bytes are_bytes needs)
+
+  -- The second part is said for each state in which the first began.
+  travels_then :
+      {from middle to : Code} {Needs : Facts} {First : Regs → Bytes → Facts} {SecondNeeds : Facts}
+      {Second : Regs → Bytes → Facts} (Gives : Regs → Bytes → Facts)
+      → Travels graph ground from middle Needs First
+      → Travels graph ground middle to SecondNeeds Second
+      → ((regs : Regs) (bytes : Bytes) (later_regs : Regs) (later : Bytes)
+          → Needs regs bytes
+          → First regs bytes later_regs later
+          → AreBytes later
+            × SecondNeeds later_regs later
+            × ((new_regs : Regs) (new : Bytes)
+                → Second later_regs later new_regs new
+                → Gives regs bytes new_regs new))
+      → Travels graph ground from to Needs Gives
+  travels_then {to = to} {Needs} {SecondNeeds = SecondNeeds} {Second} Gives (inl (same, first))
+        second joins =
+      subst (λ start. Travels graph ground start to Needs Gives) (sym same)
+        (travels_less Needs Gives second λ regs bytes are_bytes needs.
+          let it = joins regs bytes regs bytes needs (first regs bytes are_bytes needs) in
+          (it.1, it.2))
+  travels_then {middle = middle} {to} Gives (inr steps) second joins =
+      inr λ regs bytes are_bytes needs.
+        steps_on {f = meaning (MidGraph.graph (func_of graph))}
+          {Second = IsAtIn ground.base to (Gives regs bytes)}
+          (λ _ later (later_regs, is_at, first).
+            let it = joins regs bytes later_regs later needs first in
+            rw is_at (
+              travels_leads _
+                (travels_less (λ own now. (own ≡ later_regs) × (now ≡ later))
+                  (λ _ _. Gives regs bytes) second λ _ _ _ same. rw (same.0, same.1) (it.1, it.2))
+                later_regs later it.0 (refl, refl)))
+          _ (steps regs bytes are_bytes needs)
+
+-- ## Sequences
+
+pub advances_then : {a b c : Builder} → Advances a b → Advances b c → Advances a c
+advances_then {a} first second = record {
+  registers = omega only (first.registers, second.registers);
+  pieces = start_of_start a.pieces first.pieces.0 first.pieces.1 second.pieces;
+  depth = omega only (first.depth, second.depth);
+}
+
+abbrev pub SparesIn :
+    (old new : Builder) (writes : List Piece → ℕ → Bool) (May : World → Regs → ℕ → Type 0)
+    → World
+    → Regs
+    → (new_regs : Regs) (new : Bytes) → Type 0
+SparesIn old new writes May world regs =
+    Spares old new world.area world.room (writes world.pieces) (May world regs) regs world.memory.at
+
+pub spares_less :
+    {old new : Builder} {base area : ℕ} {first : ℕ → Bool} {First : ℕ → Type 0} {regs : Regs}
+    {bytes : Bytes} {new_regs : Regs} {new_bytes : Bytes} (writes : ℕ → Bool) (May : ℕ → Type 0)
+    → Spares old new base area first First regs bytes new_regs new_bytes
+    → ((register : ℕ) → writes register ≡ false → first register ≡ false)
+    → ((it : ℕ) → First it → May it)
+    → Spares old new base area writes May regs bytes new_regs new_bytes
+spares_less _ _ spares fewer within = record {
+  registers = λ register kept unwritten. spares.registers register kept (fewer register unwritten);
+  memory = λ it. elim (spares.memory it) [
+    | inl same ↦ inl same
+    | inr (inl scratch) ↦ inr (inl scratch)
+    | inr (inr may) ↦ inr (inr (within it may))
+  ];
+  are_bytes = spares.are_bytes;
+}
+
+pub spares_then :
+    {a b c : Builder} {base area : ℕ} {writes : ℕ → Bool} {May : ℕ → Type 0} {regs : Regs}
+    {bytes : Bytes} {later_regs : Regs} {later : Bytes} {new_regs : Regs} {new : Bytes}
+    → Advances a b
+    → Advances b c
+    → Spares a b base area writes May regs bytes later_regs later
+    → Spares b c base area writes May later_regs later new_regs new
+    → Spares a c base area writes May regs bytes new_regs new
+spares_then sooner afterwards first second = record {
+  registers = λ register kept unwritten.
+      second.registers register (omega only (kept, sooner.registers)) unwritten
+      ∙ first.registers register (omega only (kept, afterwards.registers)) unwritten;
+  memory = λ it. elim (second.memory it) [
+    | inl same ↦ elim (first.memory it) [
+      | inl was ↦ inl (same ∙ was)
+      | inr (inl scratch) ↦ inr (inl (omega only (scratch, afterwards.depth)))
+      | inr (inr may) ↦ inr (inr may)
+    ]
+    | inr (inl scratch) ↦ inr (inl (omega only (scratch, sooner.depth)))
+    | inr (inr may) ↦ inr (inr may)
+  ];
+  are_bytes = second.are_bytes;
+}
+
+pub still_scratch : {ground : Ground} {depth area : ℕ} (deeper : ℕ)
+    → depth ≤ deeper
+    → HasScratch ground depth area
+    → HasScratch ground deeper area
+still_scratch _ grows scratch = record {
+  is_aligned = scratch.is_aligned;
+  is_low = scratch.is_low;
+  is_free = λ offset above. scratch.is_free offset (omega only (grows, above));
+}
+
+pub moves_less :
+    {old new : Builder} {first_writes : List Piece → ℕ → Bool}
+    {FirstMay : World → Regs → ℕ → Type 0} {FirstNeeds : World → Regs → Type 0}
+    {First : World → Regs → Regs → Bytes → Type 0} (writes : List Piece → ℕ → Bool)
+    (May : World → Regs → ℕ → Type 0) (Needs : World → Regs → Type 0)
+    (Gives : World → Regs → Regs → Bytes → Type 0)
+    → Moves old new first_writes FirstMay FirstNeeds First
+    → ((world : World) (regs : Regs)
+        → IsStart new.pieces world.pieces
+        → Needs world regs
+        → FirstNeeds world regs
+          × ((register : ℕ)
+              → writes world.pieces register ≡ false
+              → first_writes world.pieces register ≡ false)
+          × ((it : ℕ) → FirstMay world regs it → May world regs it)
+          × ((new_regs : Regs) (new_bytes : Bytes)
+              → SparesIn old new first_writes FirstMay world regs new_regs new_bytes
+              → First world regs new_regs new_bytes
+              → Gives world regs new_regs new_bytes))
+    → Moves old new writes May Needs Gives
+moves_less writes May _ _ moves implies = record {
+  advances = moves.advances;
+  back = λ graph to before.
+      let (from, earlier, travels) = moves.back graph to before in
+      (from, earlier,
+        λ ground pieces whole scratch.
+          travels_less graph ground _ _ (travels ground pieces whole scratch) λ regs bytes _ needs.
+            let world = world_at graph ground pieces bytes in
+            let (first_needs, writes_less, may_less, gives) = implies world regs whole needs in
+            (first_needs,
+              λ new_regs new (spares, first).
+                (spares_less (writes pieces) (May world regs) spares writes_less may_less,
+                  gives new_regs new spares first)));
+}
+
+-- What the second part needs and gives, from the state in which the first ends.
+pub record Then (a b c : Builder) (writes : List Piece → ℕ → Bool)
+    (SecondMay : World → Regs → ℕ → Type 0) (SecondNeeds : World → Regs → Type 0)
+    (Second : World → Regs → Regs → Bytes → Type 0) (May : ℕ → Type 0)
+    (Gives : Regs → Bytes → Type 0) (later : World) (later_regs : Regs) : Type 0 where
+  pub needs : SecondNeeds later later_regs
+  pub may : (it : ℕ) → SecondMay later later_regs it → May it
+  pub gives : (new_regs : Regs) (new : Bytes)
+      → SparesIn b c writes SecondMay later later_regs new_regs new
+      → Second later later_regs new_regs new
+      → Gives new_regs new
+
+-- The first part has the whole's rights and needs. `moves_less` makes it so.
+pub moves_then :
+    {a b c : Builder} {writes : List Piece → ℕ → Bool} {May : World → Regs → ℕ → Type 0}
+    {Needs : World → Regs → Type 0} {First : World → Regs → Regs → Bytes → Type 0}
+    {SecondMay : World → Regs → ℕ → Type 0} {SecondNeeds : World → Regs → Type 0}
+    {Second : World → Regs → Regs → Bytes → Type 0} (Gives : World → Regs → Regs → Bytes → Type 0)
+    → Moves a b writes May Needs First
+    → Moves b c writes SecondMay SecondNeeds Second
+    → ((world : World) (regs later_regs : Regs) (later : Bytes)
+        → IsStart c.pieces world.pieces
+        → Needs world regs
+        → SparesIn a b writes May world regs later_regs later
+        → First world regs later_regs later
+        → Then a b c writes SecondMay SecondNeeds Second
+            (May world regs)
+            (Gives world regs)
+            (with_bytes world later)
+            later_regs)
+    → Moves a c writes May Needs Gives
+moves_then {b = b} {writes = writes} {May} _ first second joins = record {
+  advances = advances_then first.advances second.advances;
+  back = λ graph to before.
+      let (middle, between, second_travels) = second.back graph to before in
+      let (from, earlier, first_travels) = first.back graph middle between in
+      (from, earlier,
+        λ ground pieces whole scratch.
+          travels_then graph ground _
+            (first_travels ground pieces
+              (start_of_start b.pieces second.advances.pieces.0 second.advances.pieces.1 whole)
+              scratch)
+            (second_travels ground pieces whole
+              (still_scratch b.depth first.advances.depth scratch))
+            λ regs bytes later_regs later needs (spares, given).
+              let world = world_at graph ground pieces bytes in
+              let it = joins world regs later_regs later whole needs spares given in
+              (spares.are_bytes, it.needs,
+                λ new_regs new (again, given_too).
+                  (spares_then first.advances second.advances spares
+                      (spares_less (writes pieces) (May world regs) again (λ _ same. same) it.may),
+                    it.gives new_regs new again given_too)));
+}
+
+-- ## From other contracts
+
+abbrev pub Stays : World → Regs → (new_regs : Regs) (new : Bytes) → Type 0
+Stays world regs new_regs new = (new_regs ≡ regs) × (new ≡ world.memory.at)
+
+pub spares_all :
+    (old new : Builder) (base area : ℕ) (writes : ℕ → Bool) (May : ℕ → Type 0) (regs : Regs)
+    (bytes : Bytes)
+    → AreBytes bytes
+    → Spares old new base area writes May regs bytes regs bytes
+spares_all _ _ _ _ _ _ _ _ are_bytes = record {
+  registers = λ _ _ _. refl;
+  memory = λ _. inl refl;
+  are_bytes = are_bytes;
+}
+
+pub moves_nothing :
+    {old new : Builder} (writes : List Piece → ℕ → Bool) (May : World → Regs → ℕ → Type 0)
+    (Needs : World → Regs → Type 0)
+    → Writes old new Nothing
+    → Moves old new writes May Needs Stays
+moves_nothing {old} {new} _ _ _ written = record {
+  advances = writes_advance written;
+  back = λ graph to before.
+      let (from, earlier, same) = written.back graph to before in
+      (from, earlier,
+        λ ground _ _ _. inl (same,
+          λ regs bytes are_bytes _.
+            (spares_all old new ground.base graph.area _ _ regs bytes are_bytes, (refl, refl))));
+}
+
+abbrev pub Leaves : Regs → Bytes → (Goal : Regs → Bytes → Type 0) → Option Effect → Type 0
+Leaves _ _ _ none = ⊥
+Leaves regs bytes Goal (some Effect.nothing) = Goal regs bytes
+Leaves regs bytes Goal (some (Effect.set to word)) = Goal (update regs to word) bytes
+Leaves regs bytes Goal (some (Effect.havoc to)) =
+    (word : ℕ) → word < 2 ^ 64 → Goal (update regs to word) bytes
+Leaves regs _ Goal (some (Effect.write memory)) = Goal regs memory.at
+
+-- One instruction, which isn't a call.
+pub moves_once :
+    {old new : Builder} (instruction : Inst) (writes : List Piece → ℕ → Bool)
+    (May : World → Regs → ℕ → Type 0) (Needs : World → Regs → Type 0)
+    (Gives : World → Regs → Regs → Bytes → Type 0)
+    → Writes old new (Instructions [ instruction ])
+    → ((func : Func) → line_of func instruction ≡ plain instruction)
+    → ((world : World) (regs : Regs)
+        → AreBytes world.memory.at
+        → Needs world regs
+        → Leaves regs world.memory.at
+            (λ new_regs new_bytes.
+              SparesIn old new writes May world regs new_regs new_bytes
+              × Gives world regs new_regs new_bytes)
+            (effect world.area regs world.memory instruction))
+    → Moves old new writes May Needs Gives
+unfolding step
+moves_once _ _ _ _ _ written is_plain leaves = record {
+  advances = writes_advance written;
+  back = λ graph to before.
+      let (from, earlier, same) = written.back graph to before in
+      (from, earlier,
+        λ ground pieces _ _. inr λ regs bytes are_bytes needs.
+          rw (same, is_plain (func_of graph))
+            (arrives graph ground to regs bytes _ _
+              (leaves (world_at graph ground pieces bytes) regs are_bytes needs)));
+}
+  where
+    arrives :
+        (graph : Graph) (ground : Ground) (to : Code) (regs : Regs) (bytes : Bytes)
+        (Goal : Regs → Bytes → Type 0) (result : Option Effect)
+        → Leaves regs bytes Goal result
+        → EveryStep
+            (Leads ground.space
+              (meaning (MidGraph.graph (func_of graph)))
+              ground.held
+              (IsAtIn ground.base to Goal))
+            (apply to regs ground.base (memory_of ground.space ground.held bytes) result)
+    arrives _ _ _ _ _ _ none never = never
+    arrives _ _ _ regs _ _ (some Effect.nothing) goal = λ _. leads_now (regs, refl, goal)
+    arrives _ _ _ _ _ _ (some (Effect.set _ _)) goal = λ _. leads_now (_, refl, goal)
+    arrives _ _ _ _ _ _ (some (Effect.havoc _)) goal =
+        λ junk. leads_now (_, refl, goal (junk 0 % 2 ^ 64) omega)
+    arrives _ _ _ regs _ _ (some (Effect.write _)) goal = λ _. leads_now (regs, refl, goal)
+
+travels_by :
+    (graph : Graph) (ground : Ground) (pieces : List Piece) (list : List Inst) (to : Code)
+    (next : ℕ)
+    → Travels graph ground
+        (prefixed graph list to)
+        to
+        (λ regs bytes. all_run (world_at graph ground pieces bytes) list next regs ≡ true)
+        λ regs bytes new_regs new.
+          (new_regs ≡ after (world_at graph ground pieces bytes) list next regs) × (new ≡ bytes)
+travels_by _ _ _ [] _ _ = inl (refl, λ _ _ _ _. (refl, refl))
+travels_by graph ground pieces (first ∷ rest) to next = inr λ regs bytes are_bytes runs.
+    let world = world_at graph ground pieces bytes in
+    let later = with_register regs next (result_in world regs first) in
+    rw
+      (steps_once graph world first (prefixed graph rest to) next regs (grind_qf only runs)
+        (grind_qf only runs))
+      λ _.
+        travels_leads graph ground _ (travels_by graph ground pieces rest to (next + 1)) later bytes
+          are_bytes (grind_qf only runs)
+
+-- The registers that existed, and those that come later, hold what they held.
+abbrev pub Keeps : (old new : Builder) (regs last : Regs) → Type 0
+Keeps old new regs last =
+    (register : ℕ) → (register < count old) ⊎ (count new ≤ register) → last register ≡ regs register
+
+-- A word reads the same while the registers that existed are kept.
+pub kept_word : (next : ℕ) (regs other : Regs) (word : Word)
+    → is_earlier next word ≡ true
+    → ((register : ℕ) → register < next → other register ≡ regs register)
+    → operand other word ≡ operand regs word
+kept_word _ _ _ (Word.Reg register) early kept = kept register.id (grind_qf only early)
+kept_word _ _ _ (Word.Imm _) _ _ = refl
+
+mod _ {old new : Builder} {Needs Computed : World → Regs → Type 0}
+    (computes : ComputesWhen old new Needs Computed) where
+  abbrev added : List Inst
+  added = drop (length old.pending) new.pending
+
+  abbrev sample : Bool → World → Regs → Sample
+  sample is_checked world regs = record {
+    start = old;
+    world = world;
+    first = regs;
+    last = after world added (count old) regs;
+    is_checked = is_checked;
+  }
+
+  is_added : (other : List Inst) → new.pending ≡ old.pending ++ other → added ≡ other
+  is_added other has = ap (drop (length old.pending)) has ∙ drop_left old.pending other
+
+  abbrev IsWhole : World → Type 0
+  IsWhole world = IsStart new.pieces world.pieces × IsStart new.graph.symbols world.symbols
+
+  record Ran (is_checked : Bool) (world : World) (regs : Regs) : Type 0 where
+    pieces : IsStart old.pieces world.pieces
+    symbols : IsStart old.graph.symbols world.symbols
+    runs : Runs (sample is_checked world regs) new
+    holds : Computed world (after world added (count old) regs)
+
+  run : (is_checked : Bool) (world : World) (regs : Regs)
+      → IsWhole world
+      → (is_checked ≡ true → Needs world (after world added (count old) regs))
+      → Ran is_checked world regs
+  unfolding AreListed
+  run is_checked world regs whole needs =
+      let (agrees, onward) = computes.out (sample is_checked world regs) (record {
+        each = λ other register has _.
+            ap (λ it. after world it (count old) regs register) (is_added other has.0);
+        lists = whole;
+      }) in
+      let (runs, holds) =
+        onward
+          (record {
+            added = [];
+            has_added = (sym (append-nil old.pending), omega);
+            runs = λ _. refl;
+            rest = refl;
+          })
+          needs in
+      record { pieces = agrees.lists.0; symbols = agrees.lists.1; runs = runs; holds = holds }
+
+  unchecked : (world : World) (regs : Regs) → IsWhole world → Ran false world regs
+  unchecked world regs whole = run false world regs whole λ never. absurd (false≢true never)
+
+  abbrev any_world : World
+  any_world = record {
+    area = 0;
+    room = 0;
+    memory = record {
+      space = record {
+        fixed = λ _. false;
+        heap = λ _. false;
+        floats = record { nan = λ _ _ _. 0; nan3 = λ _ _ _ _. 0; above = λ _ _ _. 0 };
+        symbol = λ _. 0;
+        rom = λ _. false;
+      };
+      at = λ _. 0;
+      world = record { held = λ _. Permission.unmapped };
+    };
+    pieces = new.pieces;
+    symbols = new.graph.symbols;
+  }
+
+  once : Ran false any_world λ _. 0
+  once = unchecked any_world (λ _. 0) (whole_start _, whole_start _)
+
+  counted : count new ≡ count old + length added
+  counted =
+      omega only (once.runs.has_added.1, ap length (is_added once.runs.added once.runs.has_added.0))
+
+  others : (part : Others → ℕ)
+      → part (record (others_of new) { pieces = []; symbols = [] })
+        ≡ part (record (others_of old) { pieces = []; symbols = [] })
+  others part = ap (λ (it : WrittenParts). part it.others) once.runs.rest
+
+  pub computing_advances : Advances old new × (new.depth ≡ old.depth)
+  computing_advances =
+      let depth = others λ it. it.depth in
+      (record { registers = omega only counted; pieces = once.pieces; depth = omega only depth },
+        depth)
+
+  before_computing :
+      (graph : Graph) (to : Code) → Before graph new to → Before graph old (prefixed graph added to)
+  before_computing graph to before =
+      let same = once.runs.rest in
+      let later =
+        subst (λ (it : WrittenParts). OthersLeadTo graph it.others) same
+          (record {
+            results = before.others.results;
+            callees = before.others.callees;
+            is_accepted = before.others.is_accepted;
+            locations = before.others.locations;
+            symbols = (graph.symbols, refl);
+            area = before.others.area;
+            depth = before.others.depth;
+          }) in
+      before_others old new graph added to (ap (λ (it : WrittenParts). it.blocks) same,
+          ap (λ (it : WrittenParts). it.instructions) same,
+          ap (λ (it : WrittenParts). it.operands) same, ap (λ (it : WrittenParts). it.cases) same,
+          ap (λ (it : WrittenParts). it.ended) same, ap (λ (it : WrittenParts). it.block) same)
+        (record {
+          results = later.results;
+          callees = later.callees;
+          is_accepted = later.is_accepted;
+          locations = later.locations;
+          symbols =
+              start_of_start old.graph.symbols once.symbols.0 once.symbols.1 before.others.symbols;
+          area = later.area;
+          depth = later.depth;
+        })
+        (once.runs.has_added.0
+          ∙ ap (λ it. old.pending ++ it) (sym (is_added once.runs.added once.runs.has_added.0)))
+        before
+
+  abbrev pub NeedsLast : World → Regs → Type 0
+  NeedsLast world regs =
+      (last : Regs) → Keeps old new regs last → Computed world last → Needs world last
+
+  abbrev pub GivesLast : World → Regs → (last : Regs) → Bytes → Type 0
+  GivesLast world regs last bytes =
+      (bytes ≡ world.memory.at) × Keeps old new regs last × Computed world last
+
+  abbrev pub Calculates : Fragment
+  Calculates graph from to =
+      (ground : Ground) (pieces : List Piece)
+      → IsStart new.pieces pieces
+      → Travels graph ground from to
+          (λ regs bytes. NeedsLast (world_at graph ground pieces bytes) regs)
+          λ regs bytes. GivesLast (world_at graph ground pieces bytes) regs
+
+  -- What the code needs is said of the last registers, so it may follow from what they hold.
+  pub computed : Writes old new Calculates
+  computed = record {
+    grows = computing_advances.0.registers;
+    keeps = (once.pieces, computing_advances.1);
+    back = λ graph to before. (prefixed graph added to, before_computing graph to before,
+        λ ground pieces whole.
+          travels_less graph ground _ _ (travels_by graph ground pieces added to (count old))
+            λ regs bytes _ needs.
+              let world = world_at graph ground pieces bytes in
+              let last = after world added (count old) regs in
+              let is_whole : IsWhole world = (whole, before.others.symbols) in
+              let keeps : Keeps old new regs last = λ register kept. elim kept [
+                | inl earlier ↦ after_keeps world added (count old) regs register earlier
+                | inr later ↦
+                    after_spares world added (count old) regs register (omega only (later, counted))
+              ] in
+              let holds = (unchecked world regs is_whole).holds in
+              let checked = (run true world regs is_whole λ _. needs last keeps holds).runs in
+              (ap (λ it. all_run world it (count old) regs)
+                    (is_added checked.added checked.has_added.0)
+                  ∙ checked.runs refl,
+                λ _ _ (is_last, same). rw (is_last, same) (refl, keeps, holds)));
+  }
+
+  pub moves_by_computing : (writes : List Piece → ℕ → Bool) (May : World → Regs → ℕ → Type 0)
+      → Moves old new writes May NeedsLast GivesLast
+  moves_by_computing _ _ = record {
+    advances = computing_advances.0;
+    back = λ graph to before.
+        let (from, earlier, travels) = computed.back graph to before in
+        (from, earlier,
+          λ ground pieces whole _.
+            travels_less graph ground _ _ (travels ground pieces whole) λ _ _ are_bytes needs.
+              (needs,
+                λ _ _ given.
+                  (record {
+                    registers = λ register kept _. given.1 register kept;
+                    memory = λ it. inl (ap (λ (now : Bytes). now it) given.0);
+                    are_bytes = rw given.0 are_bytes;
+                  },
+                    given)));
+  }
+
+-- ## Common sequences
+
+-- The code computes what the second part works on.
+pub computes_then :
+    {a b c : Builder} {FirstNeeds Computed : World → Regs → Type 0} {writes : List Piece → ℕ → Bool}
+    {SecondMay : World → Regs → ℕ → Type 0} {SecondNeeds : World → Regs → Type 0}
+    {Second : World → Regs → Regs → Bytes → Type 0} (May : World → Regs → ℕ → Type 0)
+    (Needs : World → Regs → Type 0) (Gives : World → Regs → Regs → Bytes → Type 0)
+    → ComputesWhen a b FirstNeeds Computed
+    → Moves b c writes SecondMay SecondNeeds Second
+    → ((world : World) (regs last : Regs)
+        → IsStart b.pieces world.pieces
+        → Needs world regs
+        → Keeps a b regs last
+        → FirstNeeds world last)
+    → ((world : World) (regs last : Regs)
+        → IsStart c.pieces world.pieces
+        → Needs world regs
+        → Keeps a b regs last
+        → Computed world last
+        → Then a b c writes SecondMay SecondNeeds Second
+            (May world regs)
+            (Gives world regs)
+            world last)
+    → Moves a c writes May Needs Gives
+computes_then {writes = writes} May Needs Gives computes second needs joins =
+    moves_then Gives
+      (moves_less writes May Needs (GivesLast computes) (moves_by_computing computes writes May)
+        λ world regs whole given. (λ last keeps _. needs world regs last whole given keeps,
+          λ _ same. same, λ _ may. may, λ _ _ _ last. last))
+      second
+      λ world regs last _ whole given _ (same, keeps, holds).
+        rw same (joins world regs last whole given keeps holds)
+
+abbrev pub InScratch : (old new : Builder) → World → Regs → ℕ → Type 0
+InScratch old new world _ it =
+    (world.area + old.depth ≤ it) × (it < world.area + new.depth) × (it < world.area + world.room)
+
+pub moves_in_scratch :
+    {old new : Builder} {writes : List Piece → ℕ → Bool} {Needs : World → Regs → Type 0}
+    {Gives : World → Regs → Regs → Bytes → Type 0}
+    → Moves old new writes (InScratch old new) Needs Gives
+    → Moves old new writes Nowhere Needs Gives
+moves_in_scratch moves = record {
+  advances = moves.advances;
+  back = λ graph to before.
+      let (from, earlier, travels) = moves.back graph to before in
+      (from, earlier,
+        λ ground pieces whole scratch.
+          travels_less graph ground _ _ (travels ground pieces whole scratch) λ _ _ _ needs. (needs,
+            λ _ _ (spares, given).
+              (record {
+                registers = spares.registers;
+                memory = λ it. elim (spares.memory it) [
+                  | inl same ↦ inl same
+                  | inr (inl taken) ↦ inr (inl taken)
+                  | inr (inr taken) ↦ inr (inl taken)
+                ];
+                are_bytes = spares.are_bytes;
+              },
+                given)));
+}

@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of a constant: a scalar's are its bits, and anything else is uninitialized.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Places.Leaves use from_some
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use the_value
+from Rattle.x64_refinement.specs.Lemmas.Values use digits-word_bytes
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Expressions use scalar_value
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Bytes use Bytes, digits, from_list
+from RattleLanguage.Floats use forget_nan, is_pattern, some_nan
+from RattleLanguage.Layout use Layout, layout_of, layout_within, scalar_layout
+from RattleLanguage.Layout.Scalars use
+    bool_layout, float_layout, int_layout, is_byte, maybe_nan_layout, maybe_uninit_layout,
+    pattern_bytes, pointer_layout
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use all, bind, only_if, repeat
+from RattleLanguage.Proofs.Floats use nans_are_choices
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use to_bits-from_bits
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, maybe_uninit_of, same_type, scalar
+from RattleLanguage.Value use
+    Value, any_bytes, byte, eqb_IntTy, fits, from_bits, no_provenance, uninit, width
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev HasBits : Layout → (bits : ℕ) → Value → Type 0
+HasBits layout bits value =
+    (image : Bytes) × (layout.encode bits value ≡ some image)
+    × ((i : ℕ) → i < layout.size → image i ≡ byte (word_bytes bits i) no_provenance)
+
+by_digits : (layout : Layout) (bits : ℕ) (value : Value)
+    → layout.encode bits value ≡ some (digits bits no_provenance)
+    → HasBits layout bits value
+by_digits _ bits _ encodes = (_, encodes, λ i _. digits-word_bytes bits no_provenance i)
+
+stores_float : (format : Format) (bits : ℕ)
+    → (float_layout x86_64 format).encode bits (Value.float format bits)
+      ≡ pattern_bytes x86_64 format bits
+stores_float binary32 _ = refl
+stores_float binary64 _ = refl
+
+stores_maybe_nan : (format : Format) (bits : ℕ)
+    → is_pattern format bits ≡ true
+    → (maybe_nan_layout x86_64 format).encode bits (forget_nan format bits)
+      ≡ pattern_bytes x86_64 format bits
+stores_maybe_nan format bits is_small =
+    by_test (nan_bits format bits)
+      (λ is_nan. rw is_nan (
+        of_nan format
+        ∙ ap (pattern_bytes x86_64 format) (nans_are_choices format bits is_small is_nan)))
+      λ is_number. rw is_number (of_number format ∙ rw is_number refl)
+  where
+    of_nan : (own : Format)
+        → (maybe_nan_layout x86_64 own).encode bits (Value.maybe_nan own none)
+          ≡ pattern_bytes x86_64 own (some_nan own bits)
+    of_nan binary32 = refl
+    of_nan binary64 = refl
+
+    of_number : (own : Format)
+        → (maybe_nan_layout x86_64 own).encode bits (Value.maybe_nan own (some bits))
+          ≡ cond (nan_bits own bits) none (pattern_bytes x86_64 own bits)
+    of_number binary32 = refl
+    of_number binary64 = refl
+
+scalar_has_bits : (ty : Ty) (layout : Layout) (bits : ℕ) (value : Value) (plain : Bytes)
+    → scalar_layout x86_64 ty ≡ some layout
+    → constant_value ty bits ≡ some value
+    → layout.encode 0 value ≡ some plain
+    → HasBits layout bits value
+scalar_has_bits Ty.unit _ bits value plain has_layout found =
+    from_some (λ (it : Layout). it.encode 0 value ≡ some plain → HasBits it bits value) has_layout
+      λ _.
+        rw (← (only_if_found (eqb bits 0) _ found).1)
+          (_, refl, λ _ never. absurd (omega only never))
+scalar_has_bits Ty.bool _ bits value plain has_layout found =
+    let (is_small, same) = only_if_found (ltb bits 2) _ found in
+    let is_bits : cond (eqb bits 1) 1 0 ≡ bits = grind_qf only is_small in
+    from_some (λ (it : Layout). it.encode 0 value ≡ some plain → HasBits it bits value) has_layout
+      λ _. rw (← same) (
+        by_digits (bool_layout x86_64) bits (Value.bool (eqb bits 1))
+          (ap (λ n. some (digits n no_provenance)) is_bits))
+scalar_has_bits (Ty.int ty) _ bits value plain has_layout found =
+    let (is_small, same) = only_if_found (ltb bits (2 ^ width ty)) _ found in
+    from_some (λ (it : Layout). it.encode 0 value ≡ some plain → HasBits it bits value) has_layout
+      (rw (← same) λ encodes.
+        let test = eqb_IntTy ty ty && fits ty (from_bits ty bits) in
+        by_digits (int_layout x86_64 ty) bits (Value.int ty (from_bits ty bits)) (
+          rw ((only_if_found test _ encodes).0, to_bits-from_bits ty bits (grind_qf only is_small))
+            refl))
+scalar_has_bits (Ty.float format) _ bits value plain has_layout found =
+    let (is_small, same) = only_if_found (is_pattern format bits) _ found in
+    from_some (λ (it : Layout). it.encode 0 value ≡ some plain → HasBits it bits value) has_layout
+      λ _. rw (← same) (
+        by_digits (float_layout x86_64 format) bits (Value.float format bits)
+          (stores_float format bits ∙ rw is_small refl))
+scalar_has_bits (Ty.maybe_nan format) _ bits value plain has_layout found =
+    let (is_small, same) = only_if_found (is_pattern format bits) _ found in
+    from_some (λ (it : Layout). it.encode 0 value ≡ some plain → HasBits it bits value) has_layout
+      λ _. rw (← same) (
+        by_digits (maybe_nan_layout x86_64 format) bits (forget_nan format bits)
+          (stores_maybe_nan format bits is_small ∙ rw is_small refl))
+scalar_has_bits Ty.raw_pointer _ bits value plain has_layout found =
+    let own = pointer_layout x86_64 0 in
+    from_some (λ (it : Layout). it.encode 0 value ≡ some plain → HasBits it bits value) has_layout
+      (from_some (λ it. own.encode 0 it ≡ some plain → HasBits own bits it) found
+        λ encodes.
+          by_digits own bits (Value.ptr (record { address = bits; provenance = no_provenance }))
+            (rw (only_if_found (leb 0 bits && ltb bits (256 ^ 8)) _ encodes).0 refl))
+scalar_has_bits _ _ _ _ _ _ never = absurd (cc only never)
+
+if_passed : (test : Bool) (found : Option Bytes) (it : Bytes)
+    → cond test found none ≡ some it
+    → found ≡ some it
+if_passed true _ _ same = same
+if_passed false _ _ never = absurd (cc only never)
+
+are_uninit : (count i : ℕ) → from_list (repeat count uninit) i ≡ uninit
+are_uninit zero _ = refl
+are_uninit (suc _) zero = refl
+are_uninit (suc count) (suc i) = are_uninit count i
+
+pub record IsConstant (context : Context) (ty : Ty) (bits : ℕ) (value : Value) : Type 0 where
+  pub type : Concrete
+  pub layout : Layout
+  pub image : Bytes
+  pub has_type : concrete context ty ≡ some type
+  pub has_layout : layout_of context.declarations type ≡ some layout
+  pub encodes : layout.encode bits value ≡ some image
+  pub bytes :
+      ((own : Ty) × (type ≡ scalar own)
+        × ((i : ℕ) → i < layout.size → image i ≡ byte (word_bytes bits i) no_provenance))
+      ⊎ (((own : Ty) → ¬ (type ≡ scalar own)) × ((i : ℕ) → image i ≡ uninit))
+
+pub is_constant : (context : Context) (ty : Ty) (bits : ℕ) (value : Value)
+    → context.declarations.target ≡ x86_64
+    → scalar_value context ty bits ≡ some value
+    → IsConstant context ty bits value
+is_constant context ty bits value is_for_x86 found =
+    let (own, is_own, checked) = bind_found _ (λ it. only_if (has_type context it ty) it) found in
+    let (is_typed, same) = only_if_found (has_type context own ty) own checked in
+    let (type, has_it, gives) = bind_found (concrete context ty) _ is_own in
+    let (plain, encoded) =
+      the_value (bind (type_layout context ty) λ layout. layout.encode 0 own) is_typed in
+    let (layout, has_layout, encodes) = bind_found (type_layout context ty) _ encoded in
+    let is_laid_out : layout_of context.declarations type ≡ some layout =
+      sym (ap (λ it. bind it (layout_of context.declarations)) has_it) ∙ has_layout in
+    rw (← same) (by_type type own layout plain has_it is_laid_out encodes gives)
+  where
+    by_type : (type : Concrete) (own : Value) (layout : Layout) (plain : Bytes)
+        → concrete context ty ≡ some type
+        → layout_of context.declarations type ≡ some layout
+        → layout.encode 0 own ≡ some plain
+        → elim type as (λ _. Option Value) [
+          | scalar known_type ↦ constant_value known_type bits
+          | maybe_uninit_of inner ↦
+              bind
+                (type_layout context ty)
+                λ it. only_if (eqb bits 0) (any_bytes inner (repeat it.size uninit))
+          | _ ↦ none
+        ]
+          ≡ some own
+        → IsConstant context ty bits own
+    by_type (scalar known_type) own layout plain has_it is_laid_out encodes gives =
+        let (image, stores, each) =
+          scalar_has_bits known_type layout bits own plain
+            (ap (λ target. scalar_layout target known_type) (sym is_for_x86) ∙ is_laid_out) gives
+            encodes in
+        record {
+          type = scalar known_type;
+          layout = layout;
+          image = image;
+          has_type = has_it;
+          has_layout = is_laid_out;
+          encodes = stores;
+          bytes = inl (known_type, refl, each);
+        }
+    by_type (maybe_uninit_of inner) own layout plain has_it is_laid_out encodes gives =
+        let (sized, _, checked) = bind_found (type_layout context ty) _ gives in
+        let (is_zero, same) = only_if_found (eqb bits 0) _ checked in
+        let (within, _, is_layout) =
+          bind_found
+            (layout_within context.declarations context.declarations.limits.max_type_depth inner) _
+            is_laid_out in
+        let list = repeat sized.size uninit in
+        let test = eqb (length list) within.size && all is_byte list in
+        let stored : cond (same_type inner inner) (only_if test (from_list list)) none
+            ≡ some plain =
+          ap ((maybe_uninit_layout inner within).encode 0) same
+          ∙ ap (λ (it : Layout). it.encode 0 own) (some-injective _ _ is_layout)
+          ∙ encodes in
+        let is_plain : from_list list ≡ plain =
+          (only_if_found test _ (if_passed (same_type inner inner) _ plain stored)).1 in
+        record {
+          type = maybe_uninit_of inner;
+          layout = layout;
+          image = plain;
+          has_type = has_it;
+          has_layout = is_laid_out;
+          encodes = ap (λ n. layout.encode n own) (grind_qf only is_zero) ∙ encodes;
+          bytes = inr (λ _ never. cc only never,
+              λ i. ap (λ (it : Bytes). it i) (sym is_plain) ∙ are_uninit sized.size i);
+        }
+    by_type _ _ _ _ _ _ _ never = absurd (cc only never)

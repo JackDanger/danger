@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A `fetch` that adds or subtracts.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_interface.specs.Names
+from Rattle.o3_interface.specs.Names use atomic
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Changing use
+    Applies, OnIntegers, operand_size, spells_change
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Layouts use
+    IsAtomic, is_atomic, is_small, of_bool, of_int, of_non_null, of_pointer
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Atomics.Accessing use AreFor
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Atomics.Plain use never_given, one_word, reading
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Operating use
+    AreInputs, Operates, faults, given_more, pointer_input, still_in, unless_none
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use Spells
+from Rattle.o3_rules.specs.Lemmas.Values.Bytes use byte_of_low
+from Rattle.o3_tracking.specs.Activation use Describes, Stands, setting
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Reading.Calling use GetsLow, IsInLine, callee_at
+from Rattle.o3_tracking.specs.Reading.Reader use Reader, Taken
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Fetches use changed_bytes, or_uninit, spells_same
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use to_bits-add, to_bits-sub, to_bits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found, holds_moves
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Intrinsics use atomic_layout, intrinsic_action
+use RattleDenotation.Operations
+from RattleIntegers.Integer use ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Intrinsic, Ordering, Ty, add, can_fetch, sub, u64, u8, wrapping
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, byte, int, no_provenance, ptr, to_bits, width
+from native.Nat use mod-lt, one-le-pow
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Words
+
+abbrev less : (modulus old operand : ℕ) → ℕ
+less modulus old amount = old + amount * (modulus - 1)
+
+is_wrapped : (ty : IntTy) (n c : ℤ)
+    → some (int ty (wrap ty n)) ≡ some (int ty c)
+    → to_bits ty n ≡ to_bits ty c
+is_wrapped ty n c same =
+    let is_it : wrap ty n ≡ c = cc only same in sym (to_bits-wrap ty n) ∙ ap (to_bits ty) is_it
+
+adds_integers : (ty : IntTy) → OnIntegers (add wrapping) ◌+◌ ty
+adds_integers ty a b c _ _ found = sym (to_bits-add ty a b) ∙ is_wrapped ty (a +ℤ b) c found
+
+adds : {own : Concrete} {layout : Layout} → IsAtomic own layout → Applies (add wrapping) ◌+◌ own
+adds of_bool = λ _ _ c never. absurd (none-ne-some c never)
+adds (of_int ty _) = adds_integers ty
+adds of_pointer = adds_integers u64
+adds of_non_null = adds_integers u64
+
+same_difference : (ty : IntTy) (x y : ℕ)
+    → y < 2 ^ width ty
+    → less (256 ^ (width ty / 8)) x y % 2 ^ width ty ≡ (x + (2 ^ width ty - y)) % 2 ^ width ty
+same_difference u8 _ _ small = omega only small
+same_difference _ _ _ small = omega only small
+
+subtracts_integers : (ty : IntTy) → OnIntegers (sub wrapping) (less (256 ^ (width ty / 8))) ty
+subtracts_integers ty a b c _ _ found =
+    same_difference ty _ _ (to_bits-lt ty b)
+    ∙ sym (to_bits-sub ty a b)
+    ∙ is_wrapped ty (a -ℤ b) c found
+
+subtracts : {own : Concrete} {layout : Layout}
+    → IsAtomic own layout
+    → Applies (sub wrapping) (less (256 ^ layout.size)) own
+subtracts of_bool = λ _ _ c never. absurd (none-ne-some c never)
+subtracts (of_int ty _) = subtracts_integers ty
+subtracts of_pointer = subtracts_integers u64
+subtracts of_non_null = subtracts_integers u64
+
+adds_negation : {own : Concrete} {layout : Layout} (old amount negated : ℕ)
+    → IsAtomic own layout
+    → (negated + amount) % 256 ^ layout.size ≡ 0
+    → less (256 ^ layout.size) old (amount % 256 ^ layout.size) % 256 ^ layout.size
+      ≡ (old + negated) % 256 ^ layout.size
+adds_negation _ _ _ (of_int u8 _) cancels = omega only cancels
+adds_negation _ _ _ (of_int _ _) cancels = omega only cancels
+adds_negation _ _ _ _ cancels = omega only cancels
+
+adds_low : {own : Concrete} {layout : Layout} (old amount : ℕ)
+    → IsAtomic own layout
+    → (old + amount % 256 ^ layout.size) % 256 ^ layout.size ≡ (old + amount) % 256 ^ layout.size
+adds_low _ _ (of_int u8 _) = omega only
+adds_low _ _ (of_int _ _) = omega only
+adds_low _ _ _ = omega only
+
+-- ## The rules
+
+mod _ {it : Reader} {taken : Taken} {from to : it.Code} {known : Known} {now : MirState}
+    (order : Ordering) (ty : Ty) (size number : ℕ)
+    (has_size : (layout : Layout) → atomic_layout it.context ty ≡ some layout → layout.size ≡ size)
+    (is_action : (callee_at it number).action ≡ atomic Names.fetch_add size)
+    (address source added found : it.Word)
+    (is_call : IsInLine it taken from to number [ address, added ] (GetsLow it size found)) where
+  adding : (operator : BinaryOp) (word : (size old amount : ℕ) → ℕ) (values : List Value)
+      → ((own : Concrete) (layout : Layout)
+          → IsAtomic own layout
+          → Applies operator (word layout.size) own)
+      → Operates it taken from to known now
+          (run_action (intrinsic_action it.context (Intrinsic.fetch operator order ty) values))
+          (λ regs _.
+            AreInputs it now regs [ address, source ] values
+            × it.IsWhole (it.operand regs added)
+            × ((own : Concrete) (layout : Layout)
+                → IsAtomic own layout
+                → layout.size ≡ size
+                → (old : ℕ)
+                → word layout.size old (it.operand regs source % 256 ^ layout.size)
+                    % 256 ^ layout.size
+                  ≡ (old + it.operand regs added) % 256 ^ layout.size))
+          found
+  adding operator word [ ptr pointer, value ] applies =
+      unless_none (atomic_layout it.context ty) _ λ layout has_layout.
+        unless_none
+          (cond (can_fetch operator)
+            (changed_bytes it.context operator layout value λ _. byte 0 no_provenance) none)
+          _
+          λ _ is_defined.
+            let (_, _, is_for) = is_atomic it.context ty layout (is_for_x86 it) has_layout in
+            let change =
+              λ (old : Bytes). or_uninit (changed_bytes it.context operator layout value old) in
+            given_more
+              (λ regs _ _ (given, whole, is_sum). ((given.0.1, (whole, tt)),
+                λ _ (_, same).
+                  let points_to = pointer_input it now _ pointer given.0 in
+                  let program = (setting it.call).program.declarations in
+                  let on_x86 = it.call.scene.host.is_linked.is_for_x86 in
+                  let (may_fetch, is_changed) = cond_found (can_fetch operator) _ is_defined in
+                  let low = it.operand regs source % 256 ^ layout.size in
+                  let same_size =
+                    operand_size program on_x86 (Describes it.call now) now.memory it.context
+                      operator value _ _ is_for (is_for_x86 it) may_fetch is_changed in
+                  let o = Operations.update change in
+                  subst⁻¹ (AreFor it now order o pointer layout.size Names.fetch_add) same (record {
+                    is_public = points_to.2;
+                    has_address = points_to.1;
+                    same_access = rw points_to.1;
+                    write_alike = λ later old new there memory tables small spells _.
+                        (λ is_new.
+                            subst (λ bytes. Spells it.call later layout.size bytes _)
+                              (some-injective (change old) new is_new)
+                              (spells_same (Stands it.call later) layout.size (change old) _
+                                (there + it.operand regs added)
+                                (is_sum _ layout is_for (has_size layout has_layout) there)
+                                (spells_change program on_x86 (Describes it.call later) later.memory
+                                  it.context operator (word layout.size) value low old there is_for
+                                  (is_for_x86 it) may_fetch (applies _ layout is_for)
+                                  (holds_moves (word_bytes low)
+                                      (still_in it now _ later value memory tables given.1.0.0)
+                                      λ i inside.
+                                        byte_of_low layout.size _ i
+                                          (omega only (inside, same_size)),
+                                    subst⁻¹ (λ count. low < 256 ^ count) same_size
+                                      (mod-lt _
+                                        (omega only (one-le-pow layout.size 256 (omega only)))))
+                                  small spells)),
+                          λ never. absurd (none-ne-some (change old) (sym never)));
+                    answers_words = λ old small. one_word old (is_small old is_for small);
+                  })))
+              (reading is_for order pointer Names.fetch_add number size [ address, added ] found
+                (has_size layout has_layout) is_action (Operations.update change) layout.decode
+                is_call (λ _ _. refl) λ _. refl)
+  adding _ _ _ _ = faults
+
+  -- The code has negated the operand.
+  pub fetch_sub_operates : (values : List Value)
+      → Operates it taken from to known now
+          (run_action
+            (intrinsic_action it.context (Intrinsic.fetch (sub wrapping) order ty) values))
+          (λ regs _.
+            AreInputs it now regs [ address, source ] values
+            × it.IsWhole (it.operand regs added)
+            × ((it.operand regs added + it.operand regs source) % 256 ^ size ≡ 0))
+          found
+  fetch_sub_operates values =
+      given_more
+        (λ _ _ _ given.
+          (given.0, given.1, λ _ _ is_for same old. adds_negation old _ _ is_for (rw same given.2)))
+        (adding (sub wrapping) (λ count. less (256 ^ count)) values λ _ _. subtracts)
+
+pub fetch_add_operates :
+    {it : Reader} {taken : Taken} {from to : it.Code} {known : Known} {now : MirState}
+    (order : Ordering) (ty : Ty) (size number : ℕ) (address source found : it.Word)
+    (values : List Value)
+    → ((layout : Layout) → atomic_layout it.context ty ≡ some layout → layout.size ≡ size)
+    → (callee_at it number).action ≡ atomic Names.fetch_add size
+    → IsInLine it taken from to number [ address, source ] (GetsLow it size found)
+    → Operates it taken from to known now
+        (run_action (intrinsic_action it.context (Intrinsic.fetch (add wrapping) order ty) values))
+        (λ regs _. AreInputs it now regs [ address, source ] values)
+        found
+fetch_add_operates order ty size number address source found [ first, second ] has_size is_action
+      is_call =
+    given_more (λ _ _ _ given. (given, given.1.0.1, λ _ _ is_for _ old. adds_low old _ is_for))
+      (adding order ty size number has_size is_action address source source found is_call
+        (add wrapping) (λ _. ◌+◌) [ first, second ] λ _ _. adds)
+fetch_add_operates _ _ _ _ _ _ _ [] _ _ _ = never_given λ _ _ given. given
+fetch_add_operates _ _ _ _ _ _ _ [ _ ] _ _ _ = never_given λ _ _ given. given.1
+fetch_add_operates _ _ _ _ _ _ _ (_ ∷ _ ∷ _ ∷ _) _ _ _ = never_given λ _ _ given. given.1.1

@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps on a scope's count of running threads.
+mod ScopedCount {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.core.specs.Threads.AtomicWord use a_u32, word_type
+from Rattle.core.specs.Cells.Counting {𝓁} use halved_times
+from Rattle.core.specs.Lemmas.Threads.Counting {𝓁} use
+    all_back, count_down, count_up, counted, new_counter, none_out
+from Rattle.std.crate.proofs.Concurrency.Thread.Latch {𝓁} use four_bytes, has_ledger
+from Rattle.std.specs.Concurrency.Scoped use
+    Pool, counting, fcount, fpermit, fshare, is_closed, part_of, pool_life, pool_token
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, seen, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update, never
+from RattleAssertions.Quantifiers use exists, truth
+from RattleAssertions.Shares use half, whole
+from RattleContracts.AtomicSteps {𝓁} use
+    HasAtomics, atomic_u32, cargo_numbers, represents_a_number, trading, u32_is_atomic, word_waiter
+from RattleContracts.Threads.Keys {𝓁} use key
+from RattleDenotation.Operations use on_world, wait
+from RattleLanguage.Options use only_if
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.History use View
+from RattleOwnership.Alive {𝓁} use alive, atom_alive, dead
+from RattleOwnership.Lifetime use meet, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Proofs.Lifetime use ⊑_parent, ⊑_trans
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token, entire, halved, with_atom
+from RattleOwnership.Word {𝓁} use Cargo, fhistory, fmessages
+from RattleSep.Operations.Blocking {𝓁} use wait_freely
+from RattleSep.Operations.Requests {𝓁} use requesting
+from RattleSep.Script {𝓁} use refute, ◌▸◌
+from RattleSep.State.Messages {𝓁} use HoldNumbers
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, assoc, assoc', assuming, forget, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right
+from RattleSpecs.Proofs.SepFold use may_diverge
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each_beside, there_is
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    basic, begin, by, cases, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen
+from RattleSpecs.Proofs.SepTripleStarting use from_each
+from RattleTriples.Fold use Allows, IsTotal
+from RattleTriples.Memory {𝓁} use obligations
+from RattleTriples.Rule {𝓁} use Claim
+from RattleTriples.Triple {𝓁} use Triple
+from RattleTypes.Alive {𝓁} use
+    alive_join, alive_or_dead, alive_split, atom_ends, atom_join, atom_split, dead_by_atom,
+    dead_shorter
+from RattleTypes.Lifetime use meet_left, ⊑_refl
+from RattleTypes.Rules.Borrows {𝓁} use begin_lifetime, end_lifetime, within
+from RattleTypes.Rules.Inclusion {𝓁} use Fractional
+from RattleTypes.Rules.Words {𝓁} use Handles, acquired, cargo_for, lend_word, word_back, word_lender
+from RattleTypes.Setting {𝓁} use atomic_invariant
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+abbrev pub pool_at : Pointer → Token → (names : ℕ × ℕ × ℕ) → Pool
+pool_at p τ names = record {
+  running = p;
+  outer = halved (with_atom names.0 entire τ);
+  counter = names.1;
+  gate = names.2;
+}
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  share_laws : (it : Pool) → Fractional (fshare it)
+  share_laws it = record {
+    split = λ r. alive_split (part_of r (pool_token it));
+    join = λ r. alive_join (part_of r (pool_token it));
+  }
+
+  -- ---- The gate
+
+  abbrev pub half_gate : Pool → Assertion
+  half_gate it = atom_alive it.gate λ _. half whole
+
+  pub gate_out : (it : Pool) → alive (pool_token it) ⊢ half_gate it ∗ alive it.outer
+  unfolding alive
+  gate_out _ = itself
+
+  gate_in : (it : Pool) → half_gate it ∗ alive it.outer ⊢ alive (pool_token it)
+  unfolding alive
+  gate_in _ = itself
+
+  gate_halves :
+      (it : Pool) → alive (within it.gate it.outer) ⊢ half_gate it ∗ half_gate it ∗ alive it.outer
+  unfolding alive
+  gate_halves it = mono (atom_split it.gate entire) itself ⨾ assoc _ _ _
+
+  abbrev KeepsOpen : Pool → Assertion → Type (𝓁 + 1)
+  KeepsOpen it P = dead [ it.gate ] ∗ P ⊢ never
+
+  by_half : (it : Pool) → KeepsOpen it (half_gate it)
+  unfolding alive
+  by_half it =
+      mono itself alone
+      ⨾ alive_or_dead (record { lifetime = [ it.gate ]; portions = λ _ _. half whole }) ⊑_refl
+
+  by_token : (it : Pool) (τ : Token) → τ.lifetime ⊑ pool_life it → KeepsOpen it (alive τ)
+  unfolding meet
+  by_token it τ shorter =
+      alive_or_dead τ (⊑_trans shorter (meet_left [ it.gate ] it.outer.lifetime))
+
+  -- ---- A pool's life
+
+  abbrev pub count_lender : Pool → Assertion
+  count_lender it = word_lender it.outer.lifetime word_type it.running (counting it)
+
+  -- One token goes in the pool, and one like it stays with the maker.
+  pub pool_begins : ⦃A : HasAtomics⦄ (p : Pointer) (τ : Token)
+      → points word_type whole p (a_u32 0) ∗ alive τ
+        ⇛ exists λ names.
+          let it = pool_at p τ names in mean (fcount it) ∗ count_lender it ∗ alive (pool_token it)
+  pool_begins p τ = by do
+    begin [ "count", "alive" ]
+    update [] [ "keys" ] (new_counter _)
+    γ ← obtain "keys" itself
+    update [ "alive" ] [ "alive" ] (begin_lifetime emp τ)
+    β ← obtain "alive" itself
+    have [ "alive" ] [ "alive", "theirs" ] (alive_split (within β τ))
+    update [ "alive" ] [ "alive" ] (begin_lifetime emp (halved (within β τ)))
+    α ← obtain "alive" itself
+    let it = pool_at p τ (β, γ, α)
+    have [ "alive" ] [ "mine", "gate", "alive" ] (gate_halves it)
+    have [ "gate", "theirs" ] [ "theirs" ] (gate_in it)
+    have [ "theirs", "keys" ] [ "cargo" ] (none_out (fshare it) γ ⨾ on_left (dead [ α ]) ⨾ add_emp)
+    update [ "count", "cargo", "alive" ] [ "word", "lender", "alive" ]
+        (lend_word emp it.outer p (a_u32 0) (counting it) u32_is_atomic)
+    have [ "mine", "alive" ] [ "alive" ] (gate_in it)
+    finish [ "word", "lender", "alive" ] (choosing _ (β, γ, α) itself)
+
+  pub pool_ends : (p : Pointer) (τ : Token) (names : ℕ × ℕ × ℕ)
+      → let it = pool_at p τ names in
+        count_lender it ∗ mean (is_closed it)
+        ⇛ exists (points word_type whole p) ∗ dead (pool_life it) ∗ alive τ
+  pool_ends p τ names = by do
+    let it = pool_at p τ names
+    begin [ "lender", "alive" ]
+    have [ "alive" ] [ "alive" ] (alive_join (within names.0 τ))
+    update [ "alive" ] [ "alive", "dead" ] (end_lifetime names.0 τ)
+    update [ "lender", "dead" ] [ "count", "dead" ]
+        (word_back emp it.outer.lifetime word_type p (counting it))
+    have [ "dead" ] [ "dead" ] (dead_shorter {α = pool_life it} ⊑_parent)
+    finish [ "count", "dead", "alive" ] itself
+
+  -- ---- The steps
+
+  mod _ (it : Pool) where
+    abbrev C : Cargo
+    C = counting it
+
+    still_open : {P : Assertion} (n : ℕ)
+        → KeepsOpen it P
+        → mean (C.passed (a_u32 n)) ∗ P ⊢ counted (fshare it) it.counter n ∗ P
+    still_open n keeps = by do
+      from [ "pool", "gate" ]
+      cases "pool" itself (exact [ "pool", "gate" ] itself)
+      refute [ "pool", "gate" ] keeps
+
+    pub looks : (τ : Token) (v : Value) (w : Option Value)
+        → none ≡ w
+        → Handles C τ true v w emp (alive τ ∗ emp)
+    looks τ v w wrote = trading _ _ _ C true v w none wrote λ W. entailed (mono forget itself)
+
+    abbrev pub entered : Token → (expected : ℕ) → Value → Assertion
+    entered τ old v =
+        alive τ
+        ∗ exists λ (n : (n : ℕ) × (a_u32 n ≡ v)). cond (eqb n.0 old) (mean (fpermit it)) emp
+
+    one_more : {P : Assertion} (n old : ℕ) (W : View) (b : Bool)
+        → eqb n old ≡ b
+        → KeepsOpen it P
+        → acquired C (a_u32 n) W true (only_if b (a_u32 (old + 1))) ∗ P
+          ⊢ cargo_for C (only_if b (a_u32 (old + 1))) ∗ P ∗ cond b (mean (fpermit it)) emp
+    one_more n old W false _ _ = mono forget alone
+    one_more n old W true e keeps = by do
+      from [ "pool", "gate" ]
+      let more : suc n ≡ old + 1 = grind
+      have [ "pool", "gate" ] [ "pool", "gate" ] (mono (second _) itself ⨾ still_open n keeps)
+      have [ "pool" ] [ "pool", "permit" ] (count_up (share_laws it) it.counter n)
+      exact [ "pool", "gate", "permit" ] (
+          mono (along (counted (fshare it) it.counter) more ⨾ on_left (dead [ it.gate ]) ⨾ add_emp)
+            itself)
+
+    -- It takes two tokens, since one is away while the count is open.
+    pub enters : (τ : Token) (old : ℕ) (v : Value) (w : Option Value)
+        → τ.lifetime ⊑ pool_life it
+        → (n : ℕ) × (a_u32 n ≡ v) × (only_if (eqb n old) (a_u32 (old + 1)) ≡ w)
+        → Handles C τ true v w (alive τ) (alive τ ∗ entered τ old v)
+    enters τ old v w shorter (n, is, wrote) =
+        subst (λ u. Handles C τ true u w (alive τ) (alive τ ∗ entered τ old u)) is
+          (trading _ _ _ C true (a_u32 n) w _ wrote λ W. entailed (
+            one_more n old W (eqb n old) refl (by_token it τ shorter)
+            ⨾ mono itself (mono itself (choosing _ (n, refl) itself))))
+
+    abbrev pub token_of : (piece : ℕ) → Token
+    token_of i = part_of (halved_times (suc i)) (pool_token it)
+
+    -- A piece, less its token.
+    abbrev pub stub : (piece : ℕ) → Assertion
+    stub i = key it.counter 0 i
+
+    one_less : (i n : ℕ)
+        → n < 4294967296
+        → (mean (C.passed (a_u32 n)) ∗ stub i) ∗ alive (token_of i)
+          ⊢ cargo_for C (some (a_u32 ((n + 4294967295) % 4294967296))) ∗ emp
+    one_less i n small = by do
+      from [ "all", "alive" ]
+      have [ "all" ] [ "pool", "key" ] itself
+      have [ "pool", "alive" ] [ "pool", "alive" ] (still_open n (by_token it (token_of i) ⊑_refl))
+      have [ "alive", "key" ] [ "permit" ] (choosing _ i itself)
+      have [ "pool", "permit" ] [ "pool" ] (count_down (share_laws it) it.counter n)
+      left ← obtain "pool" itself
+      let fewer = left.1
+      let less : left.0 ≡ (n + 4294967295) % 4294967296 = omega only (fewer, small)
+      exact [ "pool" ] (
+          along (counted (fshare it) it.counter) less ⨾ on_left (dead [ it.gate ]) ⨾ add_emp ⨾ alone)
+
+    pub leaves : (i : ℕ) (v : Value) (w : Option Value)
+        → (n : ℕ) × (a_u32 n ≡ v)
+          × n < 4294967296
+          × (some (a_u32 ((n + 4294967295) % 4294967296)) ≡ w)
+        → Handles C (token_of i) true v w (stub i) emp
+    leaves i v w (n, is, small, wrote) =
+        subst (λ u. Handles C (token_of i) true u w (stub i) emp) is
+          (subst (λ o. Handles C (token_of i) true (a_u32 n) o (stub i) emp) wrote
+            λ W.
+              entailed (mono itself (mono (second _) itself ⨾ assuming _ _ _ (one_less i n small))))
+
+    abbrev pub closing : Value → Assertion
+    closing v = exists λ (n : (n : ℕ) × (a_u32 n ≡ v) × n < 4294967296).
+        cond (eqb n.0 0) (alive it.outer) (half_gate it)
+
+    if_idle : {W : Assertion} (n : ℕ) (b : Bool)
+        → eqb n 0 ≡ b
+        → Update W (counted (fshare it) it.counter n ∗ half_gate it)
+            (mean (C.passed (a_u32 n)) ∗ cond b (alive it.outer) (half_gate it))
+    if_idle n false _ = entailed (mono (on_left _) itself)
+    if_idle n true e = by do
+      begin [ "pool", "mine" ]
+      let none_left : n ≡ 0 = grind
+      have [ "pool" ] [ "gate", "alive" ] (
+          along (counted (fshare it) it.counter) none_left
+          ⨾ all_back (share_laws it) it.counter
+          ⨾ gate_out it)
+      update [ "gate", "mine" ] [ "gate" ] (basic (atom_join it.gate entire ⨾ atom_ends it.gate))
+      finish [ "gate", "alive" ] (mono (dead_by_atom it.gate [] ⨾ on_right _) itself)
+
+    pub closes : (v : Value) (w : Option Value)
+        → (n : ℕ) × (a_u32 n ≡ v) × n < 4294967296 × (some (a_u32 ((n + 0) % 4294967296)) ≡ w)
+        → Handles C it.outer true v w (half_gate it) (alive it.outer ∗ closing v)
+    closes v w (n, is, small, wrote) =
+        let unchanged : n ≡ (n + 0) % 4294967296 = omega only small in
+        subst (λ u. Handles C it.outer true u w (half_gate it) (alive it.outer ∗ closing u)) is
+          (trading _ _ _ C true (a_u32 n) w _ wrote λ W.
+            entailed (mono (second _) itself ⨾ still_open n (by_half it))
+            ▸ if_idle n (eqb n 0) refl
+            ▸ entailed (
+                mono (along (λ k. mean (C.passed (a_u32 k))) unchanged ⨾ add_emp)
+                  (choosing _ (n, refl, small) itself)))
+
+    pub sleeps :
+        {c : Claim} (expected : ℕ)
+        ⦃allowed : Allows c.fold (on_world (wait it.running expected false))⦄
+        → ¬ (IsTotal c.fold)
+        → Triple c
+            (mean (fcount it) ∗ alive it.outer ∗ obligations c.thread [])
+            (requesting (wait it.running expected false))
+            λ _. alive it.outer ∗ obligations c.thread []
+    sleeps {c} expected partly =
+        let p = it.running in
+        let κ = it.outer.lifetime in
+        let asleep = λ (start : View).
+          ((seen start ∗ atomic_invariant κ (fhistory word_type p C start)) ∗ alive it.outer ∗ emp)
+          ∗ obligations c.thread [] in
+        strengthen
+          (for_each_beside _ _
+            λ start. assoc' _ _ _ ⨾ mono (mono itself alone) itself ⨾ there_is asleep start)
+          (from_each λ start.
+            wait_freely
+              (word_waiter {κ = κ} word_type p start (fmessages word_type p C start false) it.outer
+                emp ⊑_refl four_bytes
+                λ messages.
+                  cargo_numbers word_type p C start (represents_a_number atomic_u32) messages false
+                  ⨾ along (λ size. truth (HoldNumbers size messages)) four_bytes)
+              expected has_ledger (may_diverge c.fold partly))

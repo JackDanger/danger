@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The meaning that Mid and Low share. A function is one body over words and flat bytes. What nobody
+-- knows (where its area lies, what a havoc leaves, what a callee answers) is quantified over.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Bits use hid, ones, top
+from RattleIeee.Float use Format
+from RattleLanguage.Options use only_if
+from RattleLemmas.Memory use
+    Permission, allowed, can_read, can_write, load_bytes, readable, store_bytes, unmapped, writable
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width, bits, width_of
+from native.Bool use leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- ---- memory: the addresses that stay the function's, their bytes, and what only a call changes:
+-- how far this thread holds each byte
+abbrev pub Bytes : Type 0
+Bytes = ℕ → ℕ
+
+pub record Around : Type 0 where
+  pub held : ℕ → Permission
+
+-- What a processor chooses, which no run of MIR shows: the pattern of a quiet NaN that an operation
+-- on two patterns gives, and the integer of a width that a float gives which is a NaN or above the
+-- range.
+pub record Floats : Type 0 where
+  pub nan : Format → ℕ → ℕ → ℕ
+  pub nan3 : Format → ℕ → ℕ → ℕ → ℕ
+  pub above : Format → Width → ℕ → ℕ
+
+-- the least pattern of a quiet NaN, and any such pattern
+abbrev pub least_quiet : Format → ℕ
+least_quiet f = ones f * hid f + hid f / 2
+
+abbrev pub QuietNan : Format → ℕ → Type 0
+QuietNan f n = (least_quiet f ≤ n % top f) × (n < 2 ^ bits (width_of f))
+
+-- What no step of a run changes: the function's addresses, the process's `heap`, and the
+-- processor's choices. `symbol` gives the address of each symbol that the function numbers, so each
+-- function has a space of its own. The addresses of `rom` may be read and not written.
+pub record Space : Type 0 where
+  pub fixed : ℕ → Bool
+  pub heap : ℕ → Bool
+  pub floats : Floats
+  pub symbol : ℕ → ℕ
+  pub rom : ℕ → Bool
+
+pub record Mem : Type 0 where
+  pub space : Space
+  pub at : Bytes
+  pub world : Around
+
+-- the addresses that the function may come to hold
+abbrev pub ok : Mem → ℕ → Bool
+ok m x = m.space.fixed x || m.space.heap x
+
+abbrev pub perm_of : Mem → ℕ → Permission
+perm_of m x = cond (ok m x) (cond (m.space.rom x) readable (m.world.held x)) unmapped
+
+abbrev pub refill : Mem → Bytes → Around → Mem
+refill m at w = record { space = m.space; at = at; world = w }
+
+unfoldable pub load : Mem → ℕ → ℕ → Option ℕ
+load m n a = only_if (allowed can_read (perm_of m) n a) (load_bytes m.at n a)
+
+unfoldable pub store : Mem → ℕ → ℕ → ℕ → Option Mem
+store m n a v =
+    only_if (allowed can_write (perm_of m) n a) (refill m (store_bytes m.at n a v) m.world)
+
+abbrev pub AreBytes : Bytes → Type 0
+AreBytes at = (x : ℕ) → at x < 256
+
+abbrev pub AreWords : List ℕ → Type 0
+AreWords ws = (i : ℕ) → get_or ws i 0 < 2 ^ 64
+
+-- ---- runs
+abbrev pub Junk : Type 0
+Junk = ℕ → ℕ
+
+pub data Act (S : Type 0) : Type 0 where
+  stuck : Act S
+  go : (Junk → S) → Mem → Act S
+  call : ℕ → List ℕ → (List ℕ → Junk → S) → Act S
+  ret : List ℕ → Act S
+
+-- `enter base ws` is the state in which a call on ws begins, where the function's area of the stack
+-- starts at base
+pub record Fun : Type 1 where
+  pub S : Type 0
+  pub act : S → Mem → Act S
+  pub area : ℕ
+  pub enter : ℕ → List ℕ → Junk → S
+
+-- ---- a whole call: the area is anywhere that is free and aligned, and holds any bytes
+abbrev pub in_area : ℕ → ℕ → ℕ → Bool
+in_area base n x = leb base x && ltb x (base + n)
+
+abbrev pub grant : Mem → ℕ → ℕ → Bytes → Mem
+grant m base n at = record {
+  space = record {
+    fixed = λ x. m.space.fixed x || in_area base n x;
+    heap = m.space.heap;
+    floats = m.space.floats;
+    symbol = m.space.symbol;
+    rom = m.space.rom;
+  };
+  at = at;
+  world = m.world;
+}
+
+pub record Fresh (m : Mem) (base n : ℕ) (at : Bytes) : Type 0 where
+  pub aligned : 0 < n → base % 16 ≡ 0
+  pub above : 0 < base
+  pub below : base + n < 2 ^ 63
+  pub free : (x : ℕ) → Passes (in_area base n x) → ok m x ≡ false
+  pub apart : (x : ℕ) → base ≤ x → x ≤ base + n → m.space.heap x ≡ false
+  pub mine : (x : ℕ) → Passes (in_area base n x) → m.world.held x ≡ writable
+  pub same : (x : ℕ) → Passes (ok m x) → at x ≡ m.at x
+  pub bytes : AreBytes at
+
+-- ---- runs that may never end. A stretch is the part of a run between two calls.
+abbrev pub IsCallOrReturn : {S : Type 0} → Act S → Type 0
+IsCallOrReturn (call _ _ _) = Unit {0}
+IsCallOrReturn (ret _) = Unit {0}
+IsCallOrReturn _ = ⊥
+
+mod _ (f : Fun) where
+  -- With some junk, the stretch comes to this action in the memory `last`.
+  pub data Comes (action : Act f.S) (last : Mem) : f.S → Mem → Type 0 where
+    comes_now : {s : f.S} → f.act s last ≡ action → Comes action last s last
+    comes_later : {s : f.S} {m : Mem} (k : Junk → f.S) (m' : Mem)
+        → f.act s m ≡ go k m'
+        → (z : Junk) → Comes action last (k z) m'
+        → Comes action last s m
+
+  -- With any junk, the stretch ends.
+  pub data Ends : f.S → Mem → Type 0 where
+    ends_now : {s : f.S} {m : Mem} → IsCallOrReturn (f.act s m) → Ends s m
+    ends_later : {s : f.S} {m : Mem} (k : Junk → f.S) (m' : Mem)
+        → f.act s m ≡ go k m'
+        → ((z : Junk) → Ends (k z) m')
+        → Ends s m
+
+  abbrev pub MayDo : (start : Junk → f.S) → Mem → Act f.S → (last : Mem) → Type 0
+  MayDo start m action last = (z : Junk) × Comes action last (start z) m
+
+  abbrev pub MayGetStuck : (start : Junk → f.S) → Mem → Type 0
+  MayGetStuck start m = (last : Mem) × MayDo start m stuck last
+
+-- No call changes read-only memory.
+abbrev pub LeavesRom : Mem → (after : Bytes) → Type 0
+LeavesRom m after = (x : ℕ) → Passes (m.space.rom x) → after x ≡ m.at x
+
+-- R relates the source f and the target f' where a stretch starts.
+mod _ (f f' : Fun) (R : (Junk → f.S) → f'.S → Mem → Type 0) (start : Junk → f.S) (m : Mem) where
+  abbrev pub MayDoLikewise : Act f'.S → (last : Mem) → Type 0
+  MayDoLikewise stuck _ = ⊥
+  MayDoLikewise (go _ _) _ = Unit {0}
+  MayDoLikewise (call g ws k') last =
+      (k : List ℕ → Junk → f.S) × MayDo f start m (call g ws k) last
+      × ((rs : List ℕ) (at : Bytes) (w : Around) (z' : Junk)
+          → AreWords rs
+          → AreBytes at
+          → LeavesRom last at
+          → R (k rs) (k' rs z') (refill last at w))
+  MayDoLikewise (ret rs) last = MayDo f start m (ret rs) last
+
+  -- The source's stretch accounts for what the target does from t in the memory n.
+  pub record Explains (t : f'.S) (n : Mem) : Type 0 where
+    pub actions : (action : Act f'.S) (last : Mem)
+        → Comes f' action last t n
+        → MayGetStuck f start m ⊎ MayDoLikewise action last
+    pub ends : ((z : Junk) → Ends f (start z) m) → Ends f' t n
+
+-- `Given` is assumed of the caller's memory.
+pub record Refinement (Given : Mem → Type 0) (f f' : Fun) : Type 1 where
+  pub area : f'.area ≡ f.area
+  pub R : (Junk → f.S) → f'.S → Mem → Type 0
+  pub entry : (base : ℕ) (ws : List ℕ) (m : Mem) (at : Bytes) (z' : Junk)
+      → Given m
+      → AreWords ws
+      → Fresh m base f.area at
+      → R (f.enter base ws) (f'.enter base ws z') (grant m base f.area at)
+  pub onward : (start : Junk → f.S) (t : f'.S) (m : Mem) → R start t m → Explains f f' R start m t m
+
+-- What every pass is proved to give. Unless the source may get stuck, the target makes only calls
+-- and returns that the source may, and goes on forever only if the source may.
+infix 26 ◌⊑◌
+unfoldable pub ◌⊑◌ : Fun → Fun → Type 1
+f ⊑ f' = Refinement (λ _. Unit {0}) f f'
+
+-- the same, on the processor whose choices are φ: what selection gives
+unfoldable pub RefinesOn : Floats → Fun → Fun → Type 1
+RefinesOn φ = Refinement λ m. m.space.floats ≡ φ

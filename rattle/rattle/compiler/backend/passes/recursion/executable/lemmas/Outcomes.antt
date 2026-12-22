@@ -1,0 +1,121 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pass's contract, from each function to the whole program.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use code_of, function_entry, program_of
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as Stored
+from Rattle.recurred.specs.Recurred use IsPassedOver, IsReplaced, OutcomesSuffice
+from Rattle.recursion_outcome.specs.Outcome use IsOutcome
+from RattleGuarantees.Crates use CrateCode, all_code, with_id
+from RattleLanguage.Syntax use Function
+from RattleMirOptimizer.Foreign use no_code_is_tame
+from RattleMirOptimizer.Operands use EachBy, both_empty, both_next
+from RattleRecursion.Recurred use IsTurned
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, true
+from std.List use List, map, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, Option as Maybe, none as None, some, some as Some
+from std.Path use ap, refl, subst, ◌≡◌
+
+abbrev Entry : Type 0
+Entry = ℕ × Function
+
+record Kept (old new : Entry) : Type 0 where
+  same_id : new.0 ≡ old.0
+  function : (new.1 ≡ old.1) ⊎ IsTurned old.0 old.1 new.1
+
+abbrev Found : (id : ℕ) (old new : Option Function) → Type 0
+Found id old new =
+    (new ≡ old)
+    ⊎ ((f : Function) × (g : Function) × (old ≡ some f) × (new ≡ some g) × IsTurned id f g)
+
+kept_entry :
+    (old new : Named Stored) → IsReplaced old new → Kept (function_entry old) (function_entry new)
+kept_entry old new it = record {
+  same_id = it.same_id;
+  function = by_outcome it.outcome it.is_outcome it.is_used;
+}
+  where
+    by_outcome : (outcome : Maybe Stored)
+        → IsOutcome old.id old.item outcome
+        → new.item ≡ elim outcome [ Some g ↦ g | None ↦ old.item ]
+        → (function_of new.item ≡ function_of old.item)
+          ⊎ IsTurned old.id (function_of old.item) (function_of new.item)
+    by_outcome None _ p = inl (ap function_of p)
+    by_outcome (Some _) turned p =
+        inr (coe 1 0 (i. IsTurned old.id (function_of old.item) (function_of (p i))) turned)
+
+kept_entries : {old new : List (Named Stored)}
+    → EachBy IsReplaced old new
+    → EachBy Kept (map function_entry old) (map function_entry new)
+kept_entries both_empty = both_empty
+kept_entries (both_next {a} {b} first rest) = both_next (kept_entry a b first) (kept_entries rest)
+
+kept_both :
+    {a b c d : List Entry} → EachBy Kept a b → EachBy Kept c d → EachBy Kept (a ++ c) (b ++ d)
+kept_both both_empty second = second
+kept_both (both_next first rest) second = both_next first (kept_both rest second)
+
+kept_in_all : {old new : List Crate}
+    → EachBy IsPassedOver old new
+    → EachBy Kept (all_code (map code_of old)).functions (all_code (map code_of new)).functions
+kept_in_all both_empty = both_empty
+kept_in_all (both_next first rest) = kept_both (kept_entries first.1) (kept_in_all rest)
+
+found : {old new : List Entry}
+    → EachBy Kept old new
+    → (id : ℕ) → Found id (with_id old id) (with_id new id)
+found both_empty _ = inl refl
+found (both_next {a} {b} {old} {new} first rest) id =
+    rw first.same_id (by_test (eqb a.0 id) refl (found rest id))
+  where
+    by_test : (test : Bool)
+        → eqb a.0 id ≡ test
+        → Found id (with_id old id) (with_id new id)
+        → Found id
+            (elim test as (λ _. Option Function) [ true ↦ some a.1 | false ↦ with_id old id ])
+            (elim test as (λ _. Option Function) [ true ↦ some b.1 | false ↦ with_id new id ])
+    by_test false _ later = later
+    by_test true p _ = elim first.function [
+      | inl same ↦ inl (ap some same)
+      | inr turned ↦ inr (a.1, b.1, refl, refl,
+          subst (λ i. IsTurned i a.1 b.1) ((eqb-eq-true_iff a.0 id).0 p) turned)
+    ]
+
+abbrev with_entries : CrateCode → List Entry → CrateCode
+with_entries code entries = record code { functions = entries }
+
+same_declarations : {old new : List Crate}
+    → EachBy IsPassedOver old new
+    → all_code (map code_of new)
+      ≡ with_entries (all_code (map code_of old)) (all_code (map code_of new)).functions
+same_declarations both_empty = refl
+same_declarations (both_next {b} first rest) = λ i.
+    let own = code_of (record b { declarations = first.0 i }) in
+    let others = same_declarations rest i in
+    record {
+      types = own.types ++ others.types;
+      impls = own.impls ++ others.impls;
+      functions = own.functions ++ others.functions;
+      statics = own.statics ++ others.statics;
+      thread_locals = own.thread_locals ++ others.thread_locals;
+    }
+
+pub outcomes_suffice : OutcomesSuffice
+outcomes_suffice limits old new each = record {
+  same_rest = λ i.
+      let code = same_declarations each i in
+      record (program_of limits (map code_of new)) {
+        declarations.types = with_id code.types;
+        declarations.impls = with_id code.impls;
+        declarations.thread_locals = with_id code.thread_locals;
+        statics = code.statics;
+      };
+  loops = record { each = found (kept_in_all each); is_tame = no_code_is_tame };
+}

@@ -1,0 +1,285 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The passes from Mid to Mid.
+
+ghost { from Rattle.equation_func.specs.Views use StateOk };
+ghost { from Rattle.mid.specs.Graph use graph };
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost { from Rattle.mid.specs.Meaning use meaning };
+ghost { from Rattle.o3_passes.specs.Internal use Extends, IsExpandedFrom, LoadsFrom };
+ghost { from Rattle.o3_passes.specs.Ready use MiddleReady };
+ghost { from Rattle.simplify.specs.Bounds.Lent use ScratchSized };
+ghost { from Rattle.wide_run.specs.Run use ◌⊑◌ };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::options::Options;
+use crate::pass::{Pass, check};
+use crate::switches;
+use crate::tables::{Middle, first};
+use equation_func::Tables as Equations;
+use expand::composed;
+use ids::{Class, FnId, Run};
+use mid::{Func, LaneSet};
+use simplify::pool::{self, Wanted};
+
+/// The function's own number among its callees.
+pub const ITSELF: FnId = FnId { id: 0 };
+
+/// What unrolling may add to a function, in instructions.
+const UNROLL_GROWTH: u32 = 16000;
+
+/// The most words that constants add to the pool, since finding one takes linear time.
+const MOST_POOLED: usize = 256;
+
+/// Leaves the result in `middle.spare`, and gives the constant pool that it loads from.
+pub fn optimize<level l>(
+    function: &mut Func,
+    options: Options,
+    middle: &mut Middle,
+    equations: &mut Equations,
+) -> Result<Vec<u64>, Pass>
+where
+    l >= 1,
+    logic l
+    requires { Sized function.old × MiddleReady middle.old × StateOk equations.old.state }
+    ensures ready { MiddleReady middle.new × StateOk equations.new.state }
+    ensures sized { Sized function.new }
+    ensures expanded {
+        IfOk result
+          λ pool. IsExpandedFrom (graph function.old) pool (graph middle.new.spare.old)
+    }
+{
+    let set = x64_select::lane_set();
+    compose_lanes(function, middle.spare, &set);
+    middle.simplify.seek_tables(true);
+    simplify_function(function, options, middle, equations, set);
+    let columns = look_up_twice(function, options, middle, equations);
+    let constants = load_constants(function, middle.spare, middle.simplify, columns);
+    let expanded = expand::expand(function, middle.spare, &set);
+    middle.last = expanded;
+    check(Pass::Expand, expanded)?;
+    Ok(constants)
+}
+
+/// Spells the operations on lanes that the machine lacks. What finds no room stays, for selection
+/// to refuse.
+fn compose_lanes<level l>(function: &mut Func, spare: &mut Func, set: &LaneSet)
+where
+    l >= 1,
+    logic l
+    requires { Sized function.old × Sized spare.old }
+    ensures sized { Sized function.new × Sized spare.new }
+    ensures refines { meaning (graph function.old) ⊑ meaning (graph function.new) }
+{
+    for _ in 0..composed::ROUNDS {
+        if !compose_once(function, spare, set) {
+            return;
+        }
+    }
+}
+
+/// Gives whether the function changed.
+fn compose_once<level l>(function: &mut Func, spare: &mut Func, set: &LaneSet) -> bool
+where
+    l >= 1,
+    logic l
+    requires { Sized function.old × Sized spare.old }
+    ensures sized { Sized function.new × Sized spare.new }
+    ensures refines { meaning (graph function.old) ⊑ meaning (graph function.new) }
+{
+    if !composed::is_wanted(function, set) || !mid_func::shape::fits(function) {
+        return false;
+    }
+    if !composed::compose(function, spare, set) || !mid_func::shape::fits(spare) {
+        return false;
+    }
+    simplify::edit::replace_with(function, spare);
+    true
+}
+
+/// Where `simplify` stopped early for a table, its later steps may lay more switches bare.
+fn look_up_twice<level l>(
+    function: &mut Func,
+    options: Options,
+    middle: &mut Middle,
+    equations: &mut Equations,
+) -> Vec<u64>
+where
+    l >= 1,
+    logic l
+    requires { Sized function.old × MiddleReady middle.old × StateOk equations.old.state }
+    ensures ready { Sized function.new × MiddleReady middle.new × StateOk equations.new.state }
+    ensures loads { LoadsFrom result (graph function.old) (graph function.new) }
+{
+    let has_stopped = middle.simplify.found_tables();
+    let early = look_up(function, options, middle, equations, Vec::new());
+    if !has_stopped {
+        return early;
+    }
+    look_up(function, options, middle, equations, early)
+}
+
+/// Turns switches into loads, and simplifies what that or an early stop leaves.
+fn look_up<level l>(
+    function: &mut Func,
+    options: Options,
+    middle: &mut Middle,
+    equations: &mut Equations,
+    pool: Vec<u64>,
+) -> Vec<u64>
+where
+    l >= 1,
+    logic l
+    requires { Sized function.old × MiddleReady middle.old × StateOk equations.old.state }
+    ensures ready { Sized function.new × MiddleReady middle.new × StateOk equations.new.state }
+    ensures loads {
+        Extends pool result
+        × LoadsFrom result (graph function.old) (graph function.new)
+    }
+{
+    let has_stopped = middle.simplify.found_tables();
+    middle.simplify.seek_tables(false);
+    let blocks = function.nblocks;
+    let words = switches::look_up(function, middle.spare, pool);
+    if (function.nblocks == blocks || has_halves(function)) && !has_stopped {
+        return words;
+    }
+    simplify_function(function, options, middle, equations, x64_select::lane_set());
+    words
+}
+
+/// `simplify` would part the halves of a vector register, which it pairs last.
+fn has_halves(function: &Func) -> bool
+    requires { Sized function.now }
+{
+    for r in 0..function.nregs {
+        if matches!(function.classes[r], Class::Low) {
+            return true;
+        }
+    }
+    false
+}
+
+fn simplify_function<level l>(
+    function: &mut Func,
+    options: Options,
+    middle: &mut Middle,
+    equations: &mut Equations,
+    set: LaneSet,
+)
+where
+    l >= 1,
+    logic l
+    requires { Sized function.old × MiddleReady middle.old × StateOk equations.old.state }
+    ensures ready { Sized function.new × MiddleReady middle.new × StateOk equations.new.state }
+    ensures refines { meaning (graph function.old) ⊑ meaning (graph function.new) }
+{
+    if !options.simplifies {
+        simplify::drop_blanks(function, middle.simplify);
+        return;
+    }
+
+    simplify::simplify(
+        function,
+        middle.spare,
+        middle.saved,
+        middle.simplify,
+        equations,
+        effort(options),
+        set,
+    );
+    if middle.skipped.count == 0 {
+        middle.skipped = middle.simplify.skipped();
+    }
+}
+
+fn effort(options: Options) -> simplify::Effort {
+    simplify::Effort {
+        unrolls: options.unrolls,
+        vectorizes: options.vectorizes,
+        parts_exits: options.splits_live_ranges,
+        unroll_growth: UNROLL_GROWTH,
+    }
+}
+
+/// Has the function load its floats and vectors from a pool, which begins with the columns.
+fn load_constants<level l>(
+    function: &mut Func,
+    spare: &mut Func,
+    scratch: &mut simplify::Scratch,
+    columns: Vec<u64>,
+) -> Vec<u64>
+where
+    l >= 1,
+    logic l
+    requires { Sized function.old × Sized spare.old × ScratchSized scratch.old }
+    ensures sized { Sized spare.new × ScratchSized scratch.new }
+    ensures still { Sized function.new }
+    ensures extends { Extends columns result }
+    ensures loads { LoadsFrom result (graph function.old) (graph function.new) }
+{
+    let constants = constants_of(function, columns);
+    if constants.is_empty() || !mid_func::shape::fits(function) {
+        return constants;
+    }
+
+    pool::write(function, spare, &constants, scratch);
+    if !mid_func::shape::fits(spare) {
+        return constants;
+    }
+    simplify::edit::replace_with(function, spare);
+    constants
+}
+
+fn constants_of(function: &Func, mut constants: Vec<u64>) -> Vec<u64>
+    requires { Sized function.now }
+    ensures { Extends constants result }
+{
+    let most = constants.len().saturating_add(MOST_POOLED);
+    for block in first(&function.blocks, function.nblocks) {
+        add_constants(&mut constants, function, block.insts, most);
+    }
+    constants
+}
+
+fn add_constants(constants: &mut Vec<u64>, function: &Func, rows: Run, most: usize)
+    requires { Sized function.now }
+    ensures { Extends constants.old constants.new }
+{
+    for row in 0..rows.len {
+        add_constant(constants, pool::wants(function, rows, row), most);
+    }
+}
+
+fn add_constant(constants: &mut Vec<u64>, wanted: Wanted, most: usize)
+    ensures { Extends constants.old constants.new }
+{
+    if constants.len() >= most {
+        return;
+    }
+
+    match wanted {
+        Wanted::Nothing => {}
+        Wanted::One { word } => {
+            if pool::find_one(constants, word).is_none() {
+                constants.push(word);
+            }
+        }
+        Wanted::Two { low, high, .. } => {
+            if pool::find_two(constants, low, high).is_none() {
+                add_pair(constants, low, high);
+            }
+        }
+    }
+}
+
+fn add_pair(constants: &mut Vec<u64>, low: u64, high: u64)
+    ensures { Extends constants.old constants.new }
+{
+    if constants.len() % 2 == 1 {
+        constants.push(0);
+    }
+    constants.push(low);
+    constants.push(high);
+}

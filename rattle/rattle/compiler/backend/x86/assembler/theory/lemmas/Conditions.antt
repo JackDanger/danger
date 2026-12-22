@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- x86's flags answer each condition as ours do.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use
+    Flags, bit, borrowed, carried, compared, compared_floats, flip_sign, float_in, is_known, test,
+    unknown_flags
+from Rattle.assembler.types use
+    Above, AboveOrEqual, Below, BelowOrEqual, Equal, Greater, GreaterOrEqual, Less, LessOrEqual,
+    NotEqual, instruction-Condition as Condition, instruction-Precision as Precision
+pub from Rattle.assembler_theory.specs.Chip use Agrees
+from Rattle.assembler_theory.specs.Lemmas.Floats use
+    float_in-eq, lane, lane-lt, value_in, x86_format
+use Rattle.assembler_theory.specs.Names as X
+from Rattle.assembler_theory.specs.Translation use to_cond
+from Rattle.x64.specs.Flags use Flags as Status
+from Rattle.x64.specs.Floats use compare_flags
+from Rattle.x64.specs.Values use alu_flags, holds
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_is, taken
+from Rattle.x64_theory.specs.Lemmas.Conds use answer, holds_is
+from Rattle.x64_theory.specs.Lemmas.Floats use compare_flags_is
+use RattleIeee.Compare
+use RattleIeee.Float as Ieee
+from RattleLemmas.Widths use w64
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is
+from native.Bool use ltb
+from std.Bool use Bool, false, not, or-false, true, ◌||◌
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub holds-eq : {status : Status} {flags : Flags} (c : Condition)
+    → Agrees status flags
+    → is_known c flags ≡ true
+    → holds (to_cond c) status ≡ some (test c flags)
+holds-eq {status} c agrees known = holds_is (to_cond c) status ∙ agrees.answers c known
+
+pub agrees_unknown : {status : Status} → Agrees status unknown_flags
+agrees_unknown = record { answers = λ c known. absurd (grind_qf only known) }
+
+pub agrees_carried :
+    (status : Status) (carry : Bool) → status.cf ≡ some carry → Agrees status (carried carry)
+agrees_carried status carry has_carry = record { answers = by_condition }
+  where
+    by_condition : (c : Condition)
+        → is_known c (carried carry) ≡ true
+        → answer (to_cond c) status ≡ some (test c (carried carry))
+    by_condition Below _ = has_carry
+    by_condition AboveOrEqual _ = rw has_carry
+    by_condition _ known = absurd (cc only known)
+
+pub agrees_borrowed : (a b borrow : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → borrow ≤ 1
+    → Agrees
+        (taken w64 a b (b + borrow))
+        (borrowed (ltb a (b + borrow)) (ltb (flip_sign a) (flip_sign b + borrow)))
+agrees_borrowed a b borrow a_is_word b_is_word is_bit = record { answers = by_condition }
+  where
+    by_condition : (c : Condition)
+        → let flags = borrowed (ltb a (b + borrow)) (ltb (flip_sign a) (flip_sign b + borrow)) in
+          is_known c flags ≡ true
+          → answer (to_cond c) (taken w64 a b (b + borrow)) ≡ some (test c flags)
+    by_condition Below _ = refl
+    by_condition AboveOrEqual _ = refl
+    by_condition Less _ = grind_qf
+    by_condition GreaterOrEqual _ = grind_qf
+    by_condition _ known = absurd (cc only known)
+
+pub agrees_exchanged :
+    (status : Status) (same : Bool) → status.zf ≡ some same → Agrees status (Flags.exchanged same)
+agrees_exchanged status same has_zero = record { answers = by_condition }
+  where
+    by_condition : (c : Condition)
+        → is_known c (Flags.exchanged same) ≡ true
+        → answer (to_cond c) status ≡ some (test c (Flags.exchanged same))
+    by_condition Condition.Equal _ = has_zero
+    by_condition Condition.NotEqual _ = rw has_zero
+    by_condition _ known = absurd (cc only known)
+
+pub agrees_compared :
+    (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → Agrees (alu_flags X.AluOp.Cmp 0 w64 a b) (compared a b)
+agrees_compared a b a_is_word b_is_word =
+    subst⁻¹ (λ status. Agrees status (compared a b))
+      (alu_flags_is X.AluOp.Cmp false w64 a b a_is_word b_is_word)
+      (record { answers = by_condition })
+  where
+    by_condition : (c : Condition)
+        → is_known c (compared a b) ≡ true
+        → answer (to_cond c) (taken w64 a b b) ≡ some (test c (compared a b))
+    by_condition Below _ = refl
+    by_condition _ known = grind_qf
+
+-- Exactly one of these holds.
+abbrev IsOrder : (unordered less equal greater : Bool) → Type 0
+IsOrder unordered less equal greater = bit unordered + bit less + bit equal + bit greater ≡ 1
+
+abbrev Orders : (x y : Ieee.Float) → Type 0
+Orders x y =
+    IsOrder (Ieee.is_nan x || Ieee.is_nan y) (Compare.lt x y) (Compare.eq x y) (Compare.lt y x)
+    × (Compare.eq y x ≡ Compare.eq x y)
+
+order_finite : (s t : Bool) (a b : ℕ)
+    → IsOrder false (Compare.below s a t b) (Compare.level s a t b) (Compare.below t b s a)
+      × (Compare.level t b s a ≡ Compare.level s a t b)
+order_finite false false a b = grind_qf
+order_finite true false a b = grind_qf
+order_finite _ _ a b = grind_qf
+
+order_floats : (x y : Ieee.Float) → Orders x y
+order_floats (Ieee.fin s m e) (Ieee.fin t n d) =
+    order_finite s t (m * Ieee.up e * Ieee.down d) (n * Ieee.up d * Ieee.down e)
+order_floats (Ieee.nan _ _ _) (Ieee.nan _ _ _) = (refl, refl)
+order_floats (Ieee.inf _) (Ieee.nan _ _ _) = (refl, refl)
+order_floats _ _ = grind_qf
+
+abbrev after_comparing : (unordered less equal : Bool) → Status
+after_comparing unordered less equal = record {
+  cf = some (unordered || less);
+  pf = some unordered;
+  zf = some (unordered || equal);
+  sf = some false;
+  of = some false;
+}
+
+by_order : (unordered less equal greater same : Bool)
+    → IsOrder unordered less equal greater × (same ≡ equal)
+    → (unordered || less ≡ not (greater || same))
+      × (not (unordered || less) ≡ greater || same)
+      × ((unordered || less) || (unordered || equal) ≡ not greater)
+      × (not ((unordered || less) || (unordered || equal)) ≡ greater)
+by_order unordered less equal greater same order = grind_qf
+
+or_assoc : (a b c : Bool) → (a || b) || c ≡ a || b || c
+or_assoc true _ _ = refl
+or_assoc false _ _ = refl
+
+answers_floats : (x y : Ieee.Float) (c : Condition)
+    → answer
+        (to_cond c)
+        (after_comparing (Ieee.is_nan x || Ieee.is_nan y) (Compare.lt x y) (Compare.eq x y))
+      ≡ some (test c (compared_floats x y))
+answers_floats x y Below =
+    ap some
+      (by_order (Ieee.is_nan x || Ieee.is_nan y) (Compare.lt x y) (Compare.eq x y) (Compare.lt y x)
+        (Compare.eq y x) (order_floats x y)).0
+answers_floats x y AboveOrEqual =
+    ap some
+      (by_order (Ieee.is_nan x || Ieee.is_nan y) (Compare.lt x y) (Compare.eq x y) (Compare.lt y x)
+        (Compare.eq y x) (order_floats x y)).1
+answers_floats x y BelowOrEqual =
+    ap some
+      (by_order (Ieee.is_nan x || Ieee.is_nan y) (Compare.lt x y) (Compare.eq x y) (Compare.lt y x)
+        (Compare.eq y x) (order_floats x y)).2
+answers_floats x y Above =
+    ap some
+      (by_order (Ieee.is_nan x || Ieee.is_nan y) (Compare.lt x y) (Compare.eq x y) (Compare.lt y x)
+        (Compare.eq y x) (order_floats x y)).3
+answers_floats x y Equal = ap some (or_assoc (Ieee.is_nan x) (Ieee.is_nan y) (Compare.eq x y))
+answers_floats x y NotEqual =
+    ap (λ b. some (not b)) (or_assoc (Ieee.is_nan x) (Ieee.is_nan y) (Compare.eq x y))
+answers_floats x y LessOrEqual =
+    ap some (or-false _ ∙ or_assoc (Ieee.is_nan x) (Ieee.is_nan y) (Compare.eq x y))
+answers_floats x y Greater =
+    ap (λ b. some (not b)) (or-false _ ∙ or_assoc (Ieee.is_nan x) (Ieee.is_nan y) (Compare.eq x y))
+answers_floats x y _ = refl
+
+pub agrees_floats : (p : Precision) (a b : ℕ)
+    → Agrees
+        (compare_flags (x86_format p) (lane p a) (lane p b))
+        (compared_floats (float_in p (a % 2 ^ 64)) (float_in p (b % 2 ^ 64)))
+agrees_floats p a b =
+    let x = value_in p a in
+    let y = value_in p b in
+    let is_nan = λ (v : ℕ). nan_bits_is (x86_format p) (lane p v) in
+    let status =
+      compare_flags_is (x86_format p) (lane p a) (lane p b) (lane-lt p a) (lane-lt p b) ∙ λ i.
+      after_comparing (is_nan a i || is_nan b i) (Compare.lt x y) (Compare.eq x y) in
+    record {
+      answers = λ c _. ap (answer (to_cond c)) status ∙ answers_floats x y c ∙ λ i.
+          some (test c (compared_floats (sym (float_in-eq p a) i) (sym (float_in-eq p b) i)));
+    }

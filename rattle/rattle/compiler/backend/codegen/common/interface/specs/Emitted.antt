@@ -1,0 +1,96 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the back end proves: the machine code does what the last function of Low does.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Rattle.o3_interface.specs.Boundary use
+    AfterCall, AtCall, AtReturn, HasOpened, HasStopped, IsAtEntry, IsReadyFor, Overflows,
+    entry_words
+from Rattle.o3_interface.specs.Frame use
+    AreMapped, AvoidsSpills, CpuOf, Frame, GrantsFrame, GrantsSpills, IsSane, IsWithin, Scene,
+    Shows, space
+from Rattle.o3_interface.specs.Held use Held, memory_of
+from Rattle.o3_interface.specs.Names use is_jump
+from Rattle.wide_run.specs.Run use Act, AreWords, Bytes, Fun, Junk, call, go, ret, stuck
+from RattleFunction.Processor use plain
+from std.Bool use Bool, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+mod _ (scene : Scene) (readable writable : ℕ → Bool) where
+  -- The code gets to the goal by ordinary instructions, which are counted.
+  pub data Runs (Goal : (count : ℕ) → CpuOf scene → Type 0) : ℕ → CpuOf scene → Type 0 where
+    arrives : {count : ℕ} {cpu : CpuOf scene} → Goal count cpu → Runs Goal count cpu
+    assumes : {count : ℕ} {cpu : CpuOf scene}
+        → (IsSane scene.host.setting cpu.bytes → AreMapped readable writable → Runs Goal count cpu)
+        → Runs Goal count cpu
+    executes : {count : ℕ} {cpu : CpuOf scene}
+        → scene.host.chip.MayRun scene.host.setting.image (plain readable writable) cpu
+        → ((later : CpuOf scene)
+            → scene.host.chip.Step scene.host.setting.image (plain readable writable) cpu later
+            → Runs Goal (suc count) later)
+        → Runs Goal count cpu
+
+mod _ {scene : Scene} (frame : Frame scene) (f : Fun) where
+  -- It touches only the frame's own bytes.
+  abbrev pub RunsInFrame : (Goal : ℕ → CpuOf scene → Type 0) → CpuOf scene → Type 0
+  RunsInFrame Goal cpu =
+      (readable writable : ℕ → Bool)
+      → GrantsSpills frame readable writable
+      → Runs scene readable writable Goal 0 cpu
+
+  -- A step may take no instruction, but then the rank falls.
+  mod _ (Holds : (rank : ℕ) → f.S → Bytes → CpuOf scene → Type 0) (rank : ℕ) where
+    abbrev pub HoldsNext : (next : Junk → f.S) → Bytes → (count : ℕ) → CpuOf scene → Type 0
+    HoldsNext next bytes count cpu =
+        (junk : Junk) × (new_rank : ℕ) × ((0 < count) ⊎ (new_rank < rank))
+        × Holds new_rank (next junk) bytes cpu
+
+    abbrev pub Performs : Held → Bytes → CpuOf scene → Act f.S → Type 0
+    Performs _ _ _ stuck = Unit
+    Performs held _ cpu (go next after) =
+        (readable writable : ℕ → Bool)
+        → IsWithin frame held readable writable
+        → GrantsSpills frame readable writable
+        → Runs scene readable writable (HoldsNext next after.at) 0 cpu
+    Performs _ bytes cpu (call number words next) =
+        let callee = scene.names.callee number in
+        (readable writable : ℕ → Bool)
+        → GrantsSpills frame readable writable
+        → IsReadyFor frame callee words callee.action readable bytes
+        → Runs scene readable writable
+            (λ count before.
+              HasStopped frame callee words bytes before
+              ⊎ (AtCall frame callee words bytes before
+                  × (is_jump callee.action ≡ true → 0 < count)
+                  × ((results : List ℕ) (after : CpuOf scene)
+                      → AreWords results
+                      → AfterCall frame callee words before results after
+                      → RunsInFrame (λ more. HoldsNext (next results) after.bytes (count + more))
+                          after)))
+            0 cpu
+    Performs _ bytes cpu (ret words) = RunsInFrame (λ _. AtReturn frame words bytes) cpu
+
+  pub record Emitted : Type 1 where
+    pub Holds : (rank : ℕ) → f.S → Bytes → CpuOf scene → Type 0
+    pub shows : (rank : ℕ) (s : f.S) (bytes : Bytes) (cpu : CpuOf scene)
+        → Holds rank s bytes cpu
+        → Shows frame bytes cpu
+    -- The prologue may also write to the area.
+    pub opens : (readable writable : ℕ → Bool)
+        → IsAtEntry frame
+        → GrantsFrame frame readable writable
+        → Runs scene readable writable
+            (λ _ cpu.
+              Overflows frame cpu
+              ⊎ (HasOpened frame cpu
+                  × (rank : ℕ) × (junk : Junk) × Holds rank
+                      (f.enter frame.base (entry_words frame) junk)
+                      cpu.bytes cpu))
+            0 frame.start
+    pub performs : (rank : ℕ) (held : Held) (s : f.S) (bytes : Bytes) (cpu : CpuOf scene)
+        → AvoidsSpills frame held
+        → Holds rank s bytes cpu
+        → Performs Holds rank held bytes cpu (f.act s (memory_of (space frame) held bytes))

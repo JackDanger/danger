@@ -1,0 +1,263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR loads or stores, and then Mid catches up.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.o3_interface.specs.Held use memory_of, ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+from Rattle.o3_rules.specs.Lemmas.Following use by_computing
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use HasStepped, HasStored, assuming
+from Rattle.o3_rules.specs.Lemmas.Open.Lending use each_is_hidden
+use Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Memory as Reading
+pub from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Memory use
+    at_load, at_store, finds_after_load
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+use Rattle.o3_rules.specs.Lemmas.Reading.Within
+from Rattle.o3_rules.specs.Lemmas.Writing use
+    Changes, home_is_own, home_or_spot, in_block, in_caller, in_home, in_padding, in_spot,
+    kept_is_own, read_in_spot, read_is_seen, same_at_home, same_loan, settled_after_growing,
+    shows_after_scratch, still_at_home
+from Rattle.o3_tracking.specs.Activation use Public, Stands, setting
+pub from Rattle.o3_tracking.specs.Builtins.Memory use Allows, MayRead, MayWrite
+from Rattle.o3_tracking.specs.Homes use address_of
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, base, size_of, this
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden
+from Rattle.o3_tracking.specs.Statements use Computes, Facts, IsLater, ground_at, reader_of
+from Rattle.o3_tracking.specs.Within use Finds, Leaves, Taken
+from Rattle.wide_run.specs.Run use Bytes, perm_of
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Value use Pointer
+from RattleLemmas.Memory use can_read
+from RattleMachine.Thread use Computation, Thread
+from RattleTables.View use Extends
+from RattleTrees.Node use op
+from RattleTrees.Tree use node
+from std.Bool use cond, false, true
+from std.Logic use inl, inr
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## What Mid may access
+
+mod _ (it : Run) where
+  pub reads_held : (now : MirState) (address : ℕ)
+      → can_read (held_at it.call.frame now address) ≡ true
+      → let ground = ground_at it now in
+        can_read (perm_of (memory_of ground.space ground.held λ _. 0) address) ≡ true
+  reads_held = Reading.reads_held (this it)
+
+  pub still_reads : (now later : MirState) (start size : ℕ)
+      → held_at it.call.frame now ≼ held_at it.call.frame later
+      → MayRead (ground_at it now) start size
+      → MayRead (ground_at it later) start size
+  still_reads = Reading.still_reads (this it)
+
+  abbrev pub AreHeld : MirState → (start size : ℕ) → Type 0
+  AreHeld = Reading.AreHeld (this it)
+
+  pub still_held : (now later : MirState) (start size : ℕ)
+      → held_at it.call.frame now ≼ held_at it.call.frame later
+      → AreHeld now start size
+      → AreHeld later start size
+  still_held = Reading.still_held (this it)
+
+  abbrev pub AreShared : MirState → (start size : ℕ) → Type 0
+  AreShared = Reading.AreShared (this it)
+
+  abbrev pub HasLoaded : MirState → (start size : ℕ) (loaded : Mir.Bytes) → Type 0
+  HasLoaded = Reading.HasLoaded (this it)
+
+  pub still_loaded : {now later : MirState} {start size : ℕ} {loaded : Mir.Bytes} {next : Thread}
+      → HasStepped (this it) now later next
+      → HasLoaded now start size loaded
+      → HasLoaded later start size loaded
+  still_loaded = Reading.still_loaded (this it)
+
+  -- Mid runs by itself. It changes only what the statement hasn't taken, and what `May` names.
+  abbrev pub Alters :
+      Taken
+      → (from to : Code) → Known
+      → MirState
+      → (May : ℕ → Type 0) (Needs : Facts) (Gives : Regs → Bytes → Facts) → Type 1
+  Alters taken from to known now May Needs Gives =
+      (scope : Scope) (any_bytes : Bytes) (First Then : Facts)
+      → (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area)
+      → IsSettled it scope known now
+      → IsWellFormed (setting it.call) now.memory any_bytes
+      → ((regs : Regs) (bytes : Bytes) → First regs bytes → Needs regs bytes)
+      → ((regs : Regs) (bytes : Bytes) (new_regs : Regs) (new : Bytes)
+          → First regs bytes
+          → Changes it scope (λ _. false) May regs bytes new_regs new
+          → Leaves it scope taken now regs bytes now new_regs new
+          → Gives regs bytes new_regs new
+          → Then new_regs new)
+      → Computes it now from to First Then
+
+-- ## After a store
+
+mod _ (it : Run) (scope : Scope) {known : Known} {now later : MirState} {any_bytes : Bytes}
+    {to : Pointer} {size : ℕ} {stored : Mir.Bytes} {thread : Thread}
+    (valid : IsWellFormed (setting it.call) now.memory any_bytes)
+    (settled : IsSettled it scope known now)
+    (has_stored : HasStored (this it) known.slots now to size stored thread later) where
+  same_tables : Extends now.tables.view later.tables.view
+  same_tables = Reading.same_tables (this it) has_stored
+
+  pub settled_after_store :
+      AreHidden known.loans → IsSettled it scope known later × IsLater it known now known later
+  settled_after_store hidden =
+      settled_after_growing it scope valid settled later has_stored.is_laid_out has_stored.frames
+        has_stored.grows same_tables has_stored.same_private (inl hidden)
+
+  pub may_write_stored : MayWrite (ground_at it later) to.address size
+  may_write_stored = Reading.may_write_stored (this it) has_stored
+
+  spares_hidden : (address : ℕ)
+      → is_private (setting it.call) now.memory address ≡ true
+      → in_range (range to.address size) address ≡ false
+  spares_hidden = Reading.spares_hidden (this it) has_stored
+
+  pub shows_after_store : (regs new_regs : Regs) (bytes new : Bytes)
+      → AreHidden known.loans
+      → Shows it known now regs bytes
+      → Changes it scope
+          (λ _. false)
+          (λ address. in_range (range to.address size) address ≡ true)
+          regs bytes new_regs new
+      → ((i : ℕ) → i < size → Stands (this it) now (stored i) (new (to.address + i)))
+      → Shows it known later new_regs new
+  shows_after_store regs new_regs bytes new hidden shows changes stand =
+      let before : Bytes =
+        λ address. cond (in_range (range to.address size) address) (bytes address) (new address) in
+      let elsewhere : (address : ℕ)
+          → in_range (range to.address size) address ≡ false
+          → new address ≡ before address =
+        λ address outside. rw outside in
+      let spared : Changes it scope (λ _. false) (λ _. ⊥) regs bytes new_regs before = record {
+        registers = changes.registers;
+        memory = λ address.
+            by_test (in_range (range to.address size) address) (λ inside. inl (rw inside))
+              λ outside. rw outside (elim (changes.memory address) [
+                | inl same ↦ inl same
+                | inr (inl scratch, small) ↦ inr (inl scratch, small)
+                | inr (inr inside, _) ↦ absurd (grind_qf only (inside, outside))
+              ]);
+      } in
+      let kept = shows_after_scratch it scope valid settled shows spared in
+      let small : (address : ℕ) → new address < 256 = λ address. elim (changes.memory address) [
+        | inl same ↦ rw same (shows.0.are_bytes address)
+        | inr (_, is_small) ↦ is_small
+      ] in
+      (has_stored.agrees before new kept.0 (λ i inside. (stand i inside, small _)) elsewhere,
+        record {
+          values = λ local value found.
+              same_at_home (Stands (this it) later) (base it) it.pin new_regs new_regs before new
+                (it.plan.home local) (size_of it local) (known.images local) (λ _ _. refl)
+                (λ address inside. elsewhere address (
+                  spares_hidden address (elim (home_or_spot it local address inside) [
+                    | inl is_home ↦
+                        (home_is_own it scope valid settled local address is_home).is_hidden
+                    | inr is_read ↦
+                        settled.spots_are_hidden local address
+                          (read_in_spot it local address is_read)
+                          (inr (read_is_seen it local address is_read))
+                  ])))
+                (still_at_home it now later new_regs before (it.plan.home local) (size_of it local)
+                  (known.images local) has_stored.grows same_tables
+                  (kept.1.values local value found));
+          pins = kept.1.pins;
+          keeps = λ address n is_kept.
+              elsewhere address (
+                spares_hidden address
+                  (kept_is_own it scope valid settled address n is_kept).is_hidden)
+              ∙ kept.1.keeps address n is_kept;
+          lent = λ loan listed.
+              same_loan it scope valid settled loan listed has_stored.grows same_tables
+                (λ _ _. refl)
+                (λ address borrowed. elsewhere address (
+                  spares_hidden address (elim borrowed [
+                    | in_block is_it _ ↦
+                        absurd
+                          (cc only (rw is_it at (each_is_hidden known.loans loan hidden listed)))
+                    | in_caller _ _ is_hidden ↦ is_hidden.0
+                    | in_home lender _ is_home ↦
+                        (home_is_own it scope valid settled lender address is_home.0).is_hidden
+                    | in_spot _ _ is_hidden ↦ is_hidden
+                  ])))
+                (kept.1.lent loan listed);
+        })
+
+  pub leaves_after_store : {taken : Taken} {regs new_regs : Regs} {bytes new : Bytes}
+      → Leaves it scope taken later regs bytes later new_regs new
+      → Leaves it scope taken now regs bytes later new_regs new
+  leaves_after_store = Reading.leaves_after_store (reader_of it) scope known has_stored
+
+-- ## The rules
+
+pub leaves_all :
+    (it : Run) (scope : Scope) (taken : Taken) (now later : MirState) (regs : Regs) (bytes : Bytes)
+    → later.memory ≡ now.memory
+    → later.tables ≡ now.tables
+    → Leaves it scope taken now regs bytes later regs bytes
+leaves_all it = Within.leaves_all (reader_of it)
+
+mod _ {it : Run} {taken : Taken} {known : Known} {now : MirState} {Given : Facts} where
+  -- Mid writes what MIR has stored.
+  pub finds_by_storing :
+      {from to : Code} (Gives : Facts) (target : Pointer) (size align : ℕ) (stored : Mir.Bytes)
+      (next : Unit {0} → Computation)
+      → AreHidden known.loans
+      → ((regs : Regs) (bytes : Bytes) → Given regs bytes → Public (this it) now target.provenance)
+      → ((later : MirState)
+          → held_at it.call.frame now ≼ held_at it.call.frame later
+          → MayWrite (ground_at it later) target.address size
+          → AreShared it later target.address size
+          → Alters it taken from to known later
+              (λ address. in_range (range target.address size) address ≡ true)
+              (λ regs bytes. Shows it known now regs bytes × Given regs bytes)
+              λ _ _ new_regs new.
+                ((i : ℕ) → i < size → Stands (this it) now (stored i) (new (target.address + i)))
+                × Gives new_regs new)
+      → Finds it taken from to known now
+          (node (op (inl (on_memory (store target size align stored))) next))
+          Given next
+          (λ _ _. Unit)
+          λ _ _. Gives
+  finds_by_storing _ target size align stored next hidden shown alters points scope Extra fits lasts
+        settled given rest =
+      record {
+        goes = λ is_running. assuming (this it) settled.is_laid_out λ _ valid.
+            (at_store {it = reader_of it} target size align stored next settled.is_laid_out
+                (λ regs bytes shows. shown regs bytes (given regs bytes shows))
+                λ later has_stored.
+                  let still = settled_after_store it scope valid settled has_stored hidden in
+                  record {
+                    goes = λ is_onward.
+                        assuming (this it) still.0.is_laid_out λ any_bytes still_valid.
+                          (by_computing
+                              (alters later has_stored.holds_more
+                                (may_write_stored it scope valid settled has_stored)
+                                (λ i inside.
+                                  has_stored.same_private _ ∙ (has_stored.writes i inside).2)
+                                scope any_bytes _ _ fits still.0 still_valid
+                                (λ regs bytes shows. (shows.0, given regs bytes shows))
+                                λ regs bytes new_regs new shows changes leaves gives.
+                                  ((shows_after_store it scope valid settled has_stored regs
+                                        new_regs bytes new hidden shows.0 changes gives.0,
+                                      lasts now regs bytes later new_regs new
+                                        (leaves_after_store it scope valid settled has_stored
+                                          leaves)
+                                        shows.1),
+                                    gives.1))
+                              (rest tt later still.1 still.0 tt)).goes
+                            is_onward;
+                  }).goes
+              is_running;
+      }

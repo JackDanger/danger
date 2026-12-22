@@ -1,0 +1,294 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A running function as data. Unlike its tree it computes, and a loop comes back to the same term.
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    Flow, aborting, after_block, after_iteration, and_then, check_result, context_of, goes_on,
+    normally, or_fault, reserving, returned_value, run_body, run_function, run_statement
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Room, call, for_frame, for_tables, reserve
+from RattleDenotation.Program use Program, enter, tree_for
+from RattleDenotation.Tables use builds_tables, late_method
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use
+    Body, Function, Statement, block, local_types, loop, seq, skip, type_overflow
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleMachineTests.Script use
+    Script, choose_script, op_script, ret_script, scripted_statement, tree_of
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, node-bind, pure-bind, root-node
+from RattleTrees.Tree use
+    Node, Tree, choose, fin, iterate, map_children, node, op, pure, ret, root, step, ◌>>=◌, ◌⊕◌
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IfSome : {A : Type 0} → (A → Type 0) → Option A → Type 0
+IfSome P (some a) = P a
+IfSome P none = Unit {0}
+
+pub binding : {A B : Type 0} (P : B → Type 0) (o : Option A) (k : A → Option B)
+    → ((a : A) → o ≡ some a → IfSome P (k a))
+    → IfSome P (bind o k)
+binding P (some a) k h = h a refl
+binding P none k h = tt
+
+pub if_some_then :
+    {A : Type 0} (P Q : A → Type 0) (o : Option A) → ((a : A) → P a → Q a) → IfSome P o → IfSome Q o
+if_some_then P Q (some a) f h = f a h
+if_some_then P Q none f h = tt
+
+abbrev pub prepend : Option Value → Locals → Locals
+prepend v rest zero = v
+prepend v rest (suc x) = rest x
+
+-- The same locals, in a form that doesn't show how the first n were assigned.
+abbrev pub tidy : (n : ℕ) → Locals → Locals
+tidy zero l = l
+tidy (suc n) l = prepend (l 0) (tidy n λ x. l (suc x))
+
+tidy_same : (n : ℕ) (l : Locals) (x : ℕ) → tidy n l x ≡ l x
+tidy_same zero l x = refl
+tidy_same (suc n) l zero = refl
+tidy_same (suc n) l (suc x) = tidy_same n (λ y. l (suc y)) x
+
+pub data Frame : Type 0 where
+  before in_loop : Body → Frame
+  in_block : Frame
+
+pub record Activation : Type 0 where
+  pub context : Context
+  pub function : Function
+  -- What is left of the current statement.
+  pub script : Script Flow
+  pub frames : List Frame
+
+abbrev pub after_reserving : (needed : Bool) → Room → Script Flow → Script Flow
+after_reserving true room script = op_script (inl (reserve room)) λ _. script
+after_reserving false _ script = script
+
+mod _ (context : Context) (f : Function) where
+  abbrev pub iteration : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  iteration body l = run_body context (local_types f) body l >>= λ flow. pure (after_iteration flow)
+
+  abbrev pub resume : List Frame → Flow → Computation
+  resume [] flow = or_fault (returned_value context f.result flow)
+  resume (before body ∷ frames) flow =
+      and_then (run_body context (local_types f) body) flow >>= resume frames
+  resume (in_loop body ∷ frames) flow =
+      again (iteration body) (after_iteration flow) >>= resume frames
+  resume (in_block ∷ frames) flow = resume frames (after_block flow)
+
+  abbrev pub rest_of : Script Flow × List Frame → Computation
+  rest_of c = tree_of c.0 >>= resume c.1
+
+  -- A loop may lie in blocks and loops, but not in a switch or a scope with storage.
+  abbrev pub begin : Statement → Locals → List Frame → Script Flow × List Frame
+  begin (loop body) l frames = (ret_script (normally l), before body ∷ in_loop body ∷ frames)
+  begin (block body) l frames = (ret_script (normally l), before body ∷ in_block ∷ frames)
+  begin s l frames = ((scripted_statement context (local_types f) s l).script, frames)
+
+  abbrev pub round_ends : Body → List Frame → Locals ⊎ Flow → Script Flow × List Frame
+  round_ends body frames (inl l) =
+      (choose_script (fin 0) λ _. ret_script (normally (tidy (length (local_types f)) l)),
+        before body ∷ in_loop body ∷ frames)
+  round_ends body frames (inr flow) = (ret_script flow, frames)
+
+  abbrev pub unwind : Frame → Flow → List Frame → Script Flow × List Frame
+  unwind (before (seq s rest)) (normally l) frames =
+      let c = begin s l (before rest ∷ frames) in
+      (after_reserving (is_some (late_method s)) for_tables c.0, c.1)
+  unwind (before _) flow frames = (ret_script flow, frames)
+  unwind (in_loop body) flow frames = round_ends body frames (after_iteration flow)
+  unwind in_block flow frames = (ret_script (after_block flow), frames)
+
+  loop_begins : (body : Body) (l : Locals) (frames : List Frame)
+      → rest_of (ret_script (normally l), before body ∷ in_loop body ∷ frames)
+        ≡ (iterate (iteration body) l >>= resume frames)
+  loop_begins body l frames =
+      let run = run_body context (local_types f) body l in
+      let later = λ (r : Locals ⊎ Flow). again (iteration body) r >>= resume frames in
+      pure-bind (normally l) _
+      ∙ sym (
+          ap (λ (t : Tree (Op ⊕ Call) Flow). t >>= resume frames)
+            (iterate_unfold (iteration body) l)
+          ∙ bind_assoc (iteration body l) (again (iteration body)) (resume frames)
+          ∙ bind_assoc run (λ flow. pure (after_iteration flow)) later
+          ∙ λ i. run >>= λ flow. pure-bind (after_iteration flow) later i)
+
+  begins : (s : Statement) (l : Locals) (frames : List Frame)
+      → rest_of (begin s l frames) ≡ (run_statement context (local_types f) s l >>= resume frames)
+  begins (loop body) l frames = loop_begins body l frames
+  begins (block body) l frames =
+      let run = run_body context (local_types f) body l in
+      pure-bind (normally l) _
+      ∙ sym (
+          bind_assoc run (λ flow. pure (after_block flow)) (resume frames) ∙ λ i.
+          run >>= λ flow. pure-bind (after_block flow) (resume frames) i)
+  begins s l frames =
+      ap (λ (t : Tree (Op ⊕ Call) Flow). t >>= resume frames)
+        ((scripted_statement context (local_types f) s l).denotes tt)
+
+  round_ended : (body : Body) (frames : List Frame) (r : Locals ⊎ Flow)
+      → rest_of (round_ends body frames r) ≡ (again (iteration body) r >>= resume frames)
+  round_ended body frames (inl l) =
+      node-bind _ _
+      ∙ ap step (
+          loop_begins body _ frames ∙ λ i.
+          iterate (iteration body) (λ x. tidy_same (length (local_types f)) l x i)
+          >>= resume frames)
+      ∙ sym (node-bind _ _)
+  round_ended body frames (inr flow) = refl
+
+  reserves_first :
+      (needed : Bool) (room : Room) (c : Script Flow × List Frame) (t : Tree (Op ⊕ Call) Flow)
+      (k : Flow → Computation)
+      → rest_of c ≡ (t >>= k)
+      → rest_of (after_reserving needed room c.0, c.1) ≡ (reserving needed room t >>= k)
+  reserves_first true room c t k e =
+      node-bind _ _ ∙ (λ i. node (op (inl (reserve room)) λ _. e i)) ∙ sym (node-bind _ _)
+  reserves_first false _ _ _ _ e = e
+
+  unwinds : (frame : Frame) (flow : Flow) (frames : List Frame)
+      → rest_of (unwind frame flow frames) ≡ resume (frame ∷ frames) flow
+  unwinds (before (seq s rest)) (normally l) frames =
+      reserves_first (is_some (late_method s)) for_tables (begin s l (before rest ∷ frames))
+        (run_statement context (local_types f) s l) (resume (before rest ∷ frames))
+        (begins s l (before rest ∷ frames))
+      ∙ sym (bind_assoc _ _ _)
+  unwinds (before skip) (normally l) frames = refl
+  unwinds (before _) flow frames = refl
+  unwinds (in_loop body) flow frames = round_ended body frames (after_iteration flow)
+  unwinds in_block flow frames = pure-bind _ _
+
+  abbrev pub activation : Script Flow → List Frame → Activation
+  activation script frames = record {
+    context = context;
+    function = f;
+    script = script;
+    frames = frames;
+  }
+
+  abbrev pub next_node :
+      (fuel : ℕ) → Script Flow → List Frame → Option (Node (Op ⊕ Call) Value Activation)
+  next_node zero _ _ = none
+  next_node (suc fuel) (ret_script flow) [] =
+      bind (returned_value context f.result flow) λ v. some (ret v)
+  next_node (suc fuel) (ret_script flow) (frame ∷ frames) =
+      let c = unwind frame flow frames in next_node fuel c.0 c.1
+  next_node (suc fuel) (choose_script arity next) frames =
+      some (choose arity λ x. activation (next x) frames)
+  next_node (suc fuel) (op_script o next) frames = some (op o λ x. activation (next x) frames)
+  next_node (suc fuel) _ _ = none
+
+abbrev pub tree_at : Activation → Computation
+tree_at a = rest_of a.context a.function (a.script, a.frames)
+
+abbrev pub node_at : Activation → Option (Node (Op ⊕ Call) Value Activation)
+node_at a = next_node a.context a.function 100 a.script a.frames
+
+abbrev pub IsRoot : Computation → Node (Op ⊕ Call) Value Activation → Type 0
+IsRoot t n = map_children tree_at n ≡ root t
+
+pub next_is_root :
+    (context : Context) (f : Function) (fuel : ℕ) (script : Script Flow) (frames : List Frame)
+    → IfSome (IsRoot (rest_of context f (script, frames))) (next_node context f fuel script frames)
+next_is_root context f zero _ _ = tt
+next_is_root context f (suc fuel) (ret_script flow) [] =
+    binding (IsRoot (rest_of context f (ret_script flow, [])))
+      (returned_value context f.result flow) (λ v. some (ret v))
+      λ v e.
+        sym (ap root (pure-bind flow (resume context f []) ∙ ap or_fault e) ∙ root-node (ret v))
+next_is_root context f (suc fuel) (ret_script flow) (frame ∷ frames) =
+    let c = unwind context f frame flow frames in
+    subst (λ t. IfSome (IsRoot t) (next_node context f fuel c.0 c.1))
+      (unwinds context f frame flow frames
+        ∙ sym (pure-bind flow (resume context f (frame ∷ frames))))
+      (next_is_root context f fuel c.0 c.1)
+next_is_root context f (suc fuel) (choose_script arity next) frames = sym (
+    ap root (node-bind (choose arity λ x. tree_of (next x)) (resume context f frames))
+    ∙ root-node (choose arity λ x. rest_of context f (next x, frames)))
+next_is_root context f (suc fuel) (op_script o next) frames = sym (
+    ap root (node-bind (op o λ x. tree_of (next x)) (resume context f frames))
+    ∙ root-node (op o λ x. rest_of context f (next x, frames)))
+next_is_root context f (suc fuel) _ _ = tt
+
+-- ---- Calls
+
+abbrev pub begin_in : Context → Function → List Value → Option (Unit {0}) → Option Activation
+begin_in context f arguments checked = bind checked λ _.
+    bind (only_if (have_types context arguments f.parameters) (get_elem? arguments))
+      λ l. some (activation context f (ret_script (normally l)) [ before f.body ])
+
+abbrev pub after_prologue : Program → Function → Invocation → Option Activation
+after_prologue program f (call callee arguments result) =
+    bind (context_of program.declarations f callee.generic_args) λ context.
+      cond (goes_on context f arguments result)
+        (begin_in context f arguments (check_result context f result)) none
+
+abbrev pub with_room : (needed : Bool) → Room → Option Activation → Option Activation
+with_room needed room found =
+    bind found λ a. some (record a { script = after_reserving needed room a.script })
+
+abbrev pub entry_of : Program → Invocation → Option Activation
+entry_of program (call callee arguments result) = bind (program.functions callee.id) λ f.
+    with_room true for_frame (
+      with_room (builds_tables f) for_tables
+        (after_prologue program f (call callee arguments result)))
+
+abbrev Denotes : Computation → Option Activation → Type 0
+Denotes t = IfSome λ a. tree_at a ≡ t
+
+or_faults : {A : Type 0} (o : Option A) (k : A → Computation) (l : A → Option Activation)
+    → ((a : A) → Denotes (k a) (l a))
+    → Denotes (or_fault o >>= k) (bind o l)
+or_faults (some a) k l h = subst (λ t. Denotes t (l a)) (sym (pure-bind a k)) (h a)
+or_faults none k l h = tt
+
+makes_room : (needed : Bool) (room : Room) (t : Computation) (found : Option Activation)
+    → Denotes t found
+    → Denotes (reserving needed room t) (with_room needed room found)
+makes_room _ _ _ none _ = tt
+makes_room true room t (some a) e = node-bind _ _ ∙ λ i. node (op (inl (reserve room)) λ _. e i)
+makes_room false _ _ (some _) e = e
+
+pub enters : (program : Program) (i : Invocation)
+    → IfSome (λ a. tree_at a ≡ enter program i) (entry_of program i)
+enters program (call callee arguments result) =
+    let i = call callee arguments result in
+    let with_context = λ (f : Function) (context : Context).
+      cond (goes_on context f arguments result)
+        (begin_in context f arguments (check_result context f result)) none in
+    let with_function = λ (f : Function).
+      with_room true for_frame
+        (with_room (builds_tables f) for_tables (after_prologue program f i)) in
+    binding (λ a. tree_at a ≡ enter program i) (program.functions callee.id) with_function
+      λ f found.
+        subst (λ o. Denotes (tree_for program o i) (with_function f)) (sym found)
+          (makes_room true for_frame _
+            (with_room (builds_tables f) for_tables (after_prologue program f i))
+            (makes_room (builds_tables f) for_tables _ (after_prologue program f i) (
+              or_faults (context_of program.declarations f callee.generic_args) _ (with_context f)
+                λ context.
+                  let checked = check_result context f result in
+                  let typed =
+                    only_if (have_types context arguments f.parameters) (get_elem? arguments) in
+                  let start = λ (l : Locals).
+                    some (activation context f (ret_script (normally l)) [ before f.body ]) in
+                  elim (goes_on context f arguments result)
+                    as (λ b.
+                      Denotes
+                        (cond b (or_fault checked >>= λ _. run_function context f arguments)
+                          (aborting type_overflow))
+                        (cond b (begin_in context f arguments checked) none)) [
+                          | false ↦ tt
+                          | true ↦
+                              or_faults checked _ (λ _. bind typed start)
+                                λ _. or_faults typed _ start λ l. pure-bind (normally l) _
+                        ])))

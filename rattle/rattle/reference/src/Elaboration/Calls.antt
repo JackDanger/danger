@@ -1,0 +1,157 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls, and `await`.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from Rattle.body.specs.Types use Access, owning, owning_pinned, shared, unique
+from Rattle.syntax.specs.Ast use Ast
+from RattleReference.Elaboration.Builder use
+    Build, DropScope, Steps, a_scope, all_items, as_body, compute, emit, end_of_body, entry_of,
+    in_table, last_draft, new_local, pack, store
+from RattleReference.Elaboration.Fields use code_place
+from RattleReference.Elaboration.Jumps use leave, variables_in
+from RattleReference.Elaboration.Places use Place, contents, moving, project, type_at, use_for
+from RattleReference.Elaboration.Temporaries use
+    Elaborator, as_operand, as_operands, as_place, ordinary
+from RattleReference.Elaboration.Uses use borrow, borrow_type, copy_or_move
+from RattleReference.Names.Items use
+    Id, Item, Items, Parameter, a_function, an_impl, item, lang, members, no_item
+from RattleReference.Names.Queries use
+    call_traits, callable_traits, is_alias, is_among, lang_bound, trait_of
+from RattleReference.Prelude use
+    List, Option, String, [], done, false, filter, filter_map, find, flat_map, get, get_or,
+    is_empty, is_some, length, lift, map, modify, none, numbered, only_if, pure, some, true,
+    try_filter, try_map, undecided, unwrap_or, when, without, zip, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌,
+    ◌+◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+use RattleReference.Traits.Solving
+from RattleReference.Types use
+    Ty, array_ty, has_head, inner_tuples, of_dyn, of_named, parts, shape, slice_ty, tuple_of, unit
+from RattleReference.Typing.Tree use Expr, type_of
+
+abbrev pub callee_of : Id → (arguments : List Ty) → Build Code.Callee
+callee_of id arguments =
+    get >>= λ now. in_table (Code.indirect 0) λ env owner. now.encoder.callee env owner id arguments
+
+abbrev pub emit_call : Ty → Code.Callee → List Variable → Build Variable
+emit_call τ target values =
+    new_local τ >>= λ x. emit (Code.call x target (map Code.move values)) >> pure x
+
+abbrev pub only_method : (trait : String) → Build Item
+only_method trait = all_items >>= λ items.
+    pure (get_or (without is_alias (members items (lang items trait))) 0 no_item)
+
+abbrev pub call_trait : Ty → (trait : String) (arguments : List Ty) → List Variable → Build Variable
+call_trait τ trait arguments values = do
+  emit_call τ (← callee_of (← only_method trait).id arguments) values
+
+-- A `&` or a `&mut` to all of an array, a slice or a `str`.
+abbrev pub borrow_elements : Access → Place → Build (Ty × Variable)
+borrow_elements access place = all_items >>= λ items. elim (type_at place) [
+  | array_ty element count ↦ do
+    let τ = borrow_type items access (project place contents (slice_ty element))
+    pure (τ, (← compute τ (Code.to_slice (Code.move (← borrow access place)) (← entry_of count))))
+  | _ ↦ do pure (borrow_type items access place, (← borrow access place))
+]
+
+abbrev pub call_subslice : (range slice : Ty × Variable) → Build Variable
+call_subslice range slice = do
+  target ← callee_of (lang (← all_items) "checked_subslice") [ range.0, slice.0 ]
+  emit_call slice.0 target [ range.1, slice.1 ]
+
+-- A `pin` parameter is passed by address, and so is `self` in `drop` and a `dyn`'s `call_once`.
+abbrev pub passed_by_address : Items → (function : Id) → List (Option Access)
+passed_by_address items id =
+    let parent = item items (item items id).parent in
+    let trait : Item = elim parent.kind [
+      | an_impl it ↦ trait_of items (unwrap_or it.implements unit)
+      | _ ↦ parent
+    ] in
+    let access : ℕ × Parameter → Option Access = λ (n, parameter). elim parameter.pattern [
+      | Ast.binding false (record { is_pinned = true; .. }) _ ↦ some owning_pinned
+      | _ ↦ only_if (n == 0 && is_among [ "drop", "dyn_fn_once" ] trait) owning
+    ] in
+    elim (item items id).kind [ a_function it ↦ map access (numbered it.parameters) | _ ↦ [] ]
+
+abbrev pass : Option Access → Place → Build Variable
+pass (some access) place = borrow access place
+pass none place = copy_or_move place
+
+-- A `dyn` that has `FnOnce` only as a supertrait lacks the shim here.
+abbrev check_sized : (trait : Id) (self : Ty) → Steps
+check_sized trait self = do
+  when (has_head of_dyn self && trait == lang (← all_items) "fn_once")
+      (undecided "a `dyn` inherits `FnOnce`")
+
+mod _ ⦃inner : Elaborator⦄ where
+  -- A `pin` argument stays where it is, and a `Box<dyn FnOnce()>` already has an address.
+  abbrev pub call_item : Ty → Id → List Ty → List Expr → DropScope → Build Variable
+  call_item τ id arguments operands scope = do
+    items ← all_items
+    check_sized (item items id).parent (get_or arguments 0 unit)
+    let is_boxed =
+        has_head of_dyn (get_or arguments 0 unit)
+        && (item items id).parent == lang items "dyn_fn_once"
+    let accesses = map (λ it. if is_boxed then none else it) (passed_by_address items id)
+    waiting ← try_map (zip accesses operands) λ (access, operand). elim access [
+      | some owning_pinned ↦ as_place ordinary moving operand
+      | _ ↦ as_operand scope ordinary operand
+    ]
+    values ← try_map (zip accesses waiting) λ (access, place). pass access place
+    emit_call τ (← callee_of id arguments) values
+
+  abbrev pub call_pointer : Ty → (pointer : Expr) → List Expr → DropScope → Build Variable
+  call_pointer τ pointer operands scope = do
+    waiting ← as_operand scope ordinary pointer
+    values ← as_operands scope ordinary operands
+    emit_call τ (Code.indirect (← copy_or_move waiting)) values
+
+  -- A closure is called by the first of `Fn`, `FnMut` and `FnOnce` that it has.
+  abbrev pub call_overloaded :
+      Ty → (trait : Option Id) → Expr → List Expr → DropScope → Build Variable
+  call_overloaded τ chosen target operands scope = do
+    let env = (← get).env
+    let σ = type_of target
+    let tuple = tuple_of (map type_of operands)
+    possible ←
+        try_filter call_traits λ it. lift (Solving.holds env (lang_bound env.items it [ σ, tuple ]))
+    let traits : List String = elim chosen [
+      | some id ↦ filter (λ it. lang env.items it == id) callable_traits
+      | none ↦ possible
+    ]
+    let trait = get_or traits 0 "fn_once"
+    let is = λ (name : String). lang env.items name == lang env.items trait
+    let object : Option Ty = if is_empty possible then find (has_head of_dyn) (parts σ) else none
+    let borrowed : Access → Build Place = λ access. do
+      place ← as_place ordinary (use_for access) target
+      let lent : Place = if is_some object then project place contents σ else place
+      borrow access lent >>= store scope (borrow_type env.items access lent)
+    waiting ←
+        if is "fn" then borrowed shared
+        else if is "fn_mut" then borrowed unique
+        else as_operand scope ordinary target
+    arguments ← as_operands scope ordinary operands >>= pack tuple (inner_tuples tuple)
+    check_sized (lang env.items trait) (unwrap_or object σ)
+    self ← copy_or_move waiting
+    call_trait τ trait [ unwrap_or object σ, tuple ] [ self, arguments ]
+
+abbrev pub poll_ty : Ty → Build Ty
+poll_ty τ = do pure (shape (of_named (lang (← all_items) "poll")) [ τ ])
+
+-- It keeps every variable of the scopes around it. Canceling it cleans up as a `return` would.
+abbrev pub suspend : Ty → (future : Place) → Build Variable
+suspend τ future = do
+  now ← get
+  let scopes : List DropScope =
+      filter_map (elim [ a_scope _ it ↦ some it | _ ↦ none ]) now.enclosing
+  draft ← last_draft
+  let kept = flat_map (λ scope. map (λ it. it.0) (variables_in scope draft.variables)) scopes
+  modify λ it. record it { output.awaits = it.output.awaits ++ [ kept ] }
+  x ← new_local τ
+  polled ← poll_ty τ >>= new_local
+  witness ← entry_of (lang_bound now.env.items "future" [ type_at future ])
+  let state = length now.output.awaits + 1
+  on_cancel ← as_body (leave end_of_body >> done)
+  emit (Code.await x (Code.root_of (← code_place future)) polled witness state kept on_cancel)
+  pure x

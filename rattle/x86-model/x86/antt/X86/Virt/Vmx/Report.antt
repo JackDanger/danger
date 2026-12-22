@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What an exit tells the host about an instruction. SDM 3C 30.2.1 and 30.2.5, APX 3.1.4.4.1.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up, Size16Up-bytes, eqSize16Up}
+use X86.Config.Choice.{Choice}
+use X86.Config.Vmx.{VmcsFields}
+use X86.Init.{
+  List, Nat, Option, [], addBits, addNat, divNat, eqNat, mulNat, none, some, subNat, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.General.PortInstr.{Port-bytes}
+use X86.Insn.ReadWrite.{Address-inReg, Address-width, HighByte-gpr, linearStart}
+use X86.Msr.Masks.{anyWithin, bitsBelow}
+use X86.Msr.VmxSupport
+use X86.Sem.Fault.{ud}
+use X86.Sem.Sem.{Sem, anyBits, cpu, pure, regs, showsIf, ◌>>=◌, ◌>>◌}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Regs
+use X86.State.Regs.{Gpr, Gpr-number, Seg, Seg-number}
+use X86.State.Virt.{VmExit}
+use X86.State.Vmcs
+use X86.State.Vmcs.{extendedInfo, instructionInfo}
+use X86.State.VmxControl.{Vmcs-has, VmxControl}
+use X86.State.VmxExit
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Syntax.General.{RegMem16}
+use X86.Syntax.Operand.{AddrOrigin, Address, Index, Reg, RegMem, Scale-shift}
+use X86.Syntax.Operand.RegMem.{mem, reg}
+use X86.Virt.Common.{Virt-vmExit}
+use X86.Virt.Intercept.{Virt-PortUse}
+use X86.Virt.Rights.{Segment-usable}
+use X86.Virt.Vmx.Format.{VmxGuest-setGuest}
+
+-- Where a fact goes in the instruction information, and in the wider field that APX adds.
+pub record InfoField : Type 0 where
+  pub start : Nat
+  pub bits : Nat
+  pub wideStart : Nat
+  pub wideBits : Nat
+
+unfoldable pub InfoField-scale : InfoField
+InfoField-scale = record { start = 0; bits = 2; wideStart = 0; wideBits = 2 }
+
+unfoldable pub InfoField-reg1 : InfoField
+InfoField-reg1 = record { start = 3; bits = 4; wideStart = 16; wideBits = 5 }
+
+unfoldable pub InfoField-addressSize : InfoField
+InfoField-addressSize = record { start = 7; bits = 3; wideStart = 2; wideBits = 2 }
+
+unfoldable pub InfoField-isRegister : InfoField
+InfoField-isRegister = record { start = 10; bits = 1; wideStart = 4; wideBits = 1 }
+
+unfoldable pub InfoField-operandSize : InfoField
+InfoField-operandSize = record { start = 11; bits = 2; wideStart = 5; wideBits = 2 }
+
+unfoldable pub InfoField-tableSize : InfoField
+InfoField-tableSize = record { start = 11; bits = 1; wideStart = 5; wideBits = 1 }
+
+unfoldable pub InfoField-segment : InfoField
+InfoField-segment = record { start = 15; bits = 3; wideStart = 7; wideBits = 3 }
+
+unfoldable pub InfoField-index : InfoField
+InfoField-index = record { start = 18; bits = 4; wideStart = 24; wideBits = 5 }
+
+unfoldable pub InfoField-noIndex : InfoField
+InfoField-noIndex = record { start = 22; bits = 1; wideStart = 10; wideBits = 1 }
+
+unfoldable pub InfoField-base : InfoField
+InfoField-base = record { start = 23; bits = 4; wideStart = 32; wideBits = 5 }
+
+unfoldable pub InfoField-noBase : InfoField
+InfoField-noBase = record { start = 27; bits = 1; wideStart = 11; wideBits = 1 }
+
+unfoldable pub InfoField-reg2 : InfoField
+InfoField-reg2 = record { start = 28; bits = 4; wideStart = 40; wideBits = 5 }
+
+unfoldable pub InfoField-identity : InfoField
+InfoField-identity = record { start = 28; bits = 2; wideStart = 40; wideBits = 2 }
+
+-- Bits that no entry sets are undefined.
+abbrev pub OperandInfo : Type 0
+OperandInfo = List (InfoField × Nat)
+
+unfoldable pub OperandInfo-sizeNumber : (size : Size16Up) → Nat
+OperandInfo-sizeNumber size = Size16Up-bytes size / 4
+
+unfoldable pub OperandInfo-register : (field : InfoField) (g : Gpr) → OperandInfo
+OperandInfo-register field g = [ (field, Gpr-number g) ]
+
+unfoldable pub OperandInfo-base : Option Gpr → OperandInfo
+OperandInfo-base (some g) = (InfoField-noBase, 0) ∷ OperandInfo-register InfoField-base g
+OperandInfo-base none = [ (InfoField-noBase, 1) ]
+
+unfoldable pub OperandInfo-index : Option Index → OperandInfo
+OperandInfo-index (some i) =
+    (InfoField-noIndex, 0)
+    ∷ (InfoField-scale, Scale-shift i.scale)
+    ∷ OperandInfo-register InfoField-index i.reg
+OperandInfo-index none = [ (InfoField-noIndex, 1) ]
+
+unfoldable pub OperandInfo-origin : AddrOrigin → OperandInfo
+OperandInfo-origin AddrOrigin.rip = OperandInfo-base none ++ OperandInfo-index none
+OperandInfo-origin (AddrOrigin.regs b i) = OperandInfo-base b ++ OperandInfo-index i
+
+unfoldable pub OperandInfo-fields : (xs : OperandInfo) → Sem VmcsFields
+OperandInfo-fields xs = do
+  let narrow : Bits 64 → Bits 64 =
+      λ old. List.foldl (λ v x. Bits.splice v x.0.start (Bits.ofNat x.0.bits x.1)) old xs
+  let wide : Bits 64 → Bits 64 =
+      λ old. List.foldl (λ v x. Bits.splice v x.0.wideStart (Bits.ofNat x.0.wideBits x.1)) old xs
+  let first : Nat × Bits 64 = (instructionInfo, narrow (← anyWithin (bitsBelow 32)))
+  if List.isEmpty xs then pure [] else do
+    if VmxSupport.hasField (← cpu).vmx extendedInfo
+        then do pure [ first, (extendedInfo, wide (← anyBits 64)) ]
+        else pure [ first ]
+
+pub record ExitReport : Type 0 where
+  pub qualification : Bits 64
+  pub linear : Option (Bits 64)
+  pub info : OperandInfo
+  -- Other fields of the VMCS.
+  pub details : VmcsFields
+
+unfoldable pub ExitReport-value : (v : Bits 64) → ExitReport
+ExitReport-value v = record { qualification = v; linear = none; info = []; details = [] }
+
+unfoldable pub ExitReport-nothing : ExitReport
+ExitReport-nothing = ExitReport-value (0 # 64)
+
+unfoldable pub ExitReport-adding : (x : ExitReport) (info : OperandInfo) → ExitReport
+ExitReport-adding x info = record x { info = info ++ x.info }
+
+unfoldable pub ExitReport-displacement : (a : Address) → Sem (Bits 64)
+ExitReport-displacement a = do
+  above ←
+      if (← showsIf Choice.vmxReportsFree (Address-width a != 64))
+      then anyBits 64
+      else pure (0 # 64)
+  elim a.origin [
+    | AddrOrigin.rip ↦ do
+      pure (Bits.splice above 0 (Bits.zext (Address-width a) (a.disp + (← regs).rip)))
+    | AddrOrigin.regs _ _ ↦ pure (Bits.splice above 0 (Bits.zext (Address-width a) a.disp))
+  ]
+
+unfoldable pub ExitReport-memory : (a : Address) → Sem ExitReport
+ExitReport-memory a = do
+  pure (
+      ExitReport-adding (ExitReport-value (← ExitReport-displacement a)) (
+        [
+          (InfoField-isRegister, 0),
+          (InfoField-addressSize, OperandInfo-sizeNumber a.addressSize),
+          (InfoField-segment, Seg-number a.seg),
+        ]
+        ++ OperandInfo-origin a.origin))
+
+unfoldable pub ExitReport-register : (g : Gpr) → ExitReport
+ExitReport-register g =
+    ExitReport-adding ExitReport-nothing
+      ((InfoField-isRegister, 1) ∷ OperandInfo-register InfoField-reg1 g)
+
+unfoldable pub ExitReport-operand : {sz : Size} → RegMem sz → Sem ExitReport
+ExitReport-operand (reg (Reg.low g)) = pure (ExitReport-register g)
+ExitReport-operand (reg (Reg.high h)) = pure (ExitReport-register (HighByte-gpr h))
+ExitReport-operand (mem a) = ExitReport-memory a
+
+unfoldable pub ExitReport-wordDest : RegMem16 → Sem ExitReport
+ExitReport-wordDest (RegMem16.reg _ g) = pure (ExitReport-register g)
+ExitReport-wordDest (RegMem16.mem a) = ExitReport-memory a
+
+unfoldable pub ExitReport-second : (g : Gpr) (first : Sem ExitReport) → Sem ExitReport
+ExitReport-second g first = do
+  pure (ExitReport-adding (← first) (OperandInfo-register InfoField-reg2 g))
+
+-- SGDT, SIDT, LGDT and LIDT are numbered from 0, as are SLDT, STR, LLDT and LTR.
+unfoldable pub ExitReport-numbered : (n : Nat) (first : Sem ExitReport) → Sem ExitReport
+ExitReport-numbered n first = do pure (ExitReport-adding (← first) [ (InfoField-identity, n) ])
+
+unfoldable pub ExitReport-table : (n : Nat) (size : Size16Up) (a : Address) → Sem ExitReport
+ExitReport-table n size a = do
+  pure (
+      ExitReport-adding (← ExitReport-numbered n (ExitReport-memory a)) (
+        if size == Size16Up.b64
+        then []
+        else [ (InfoField-tableSize, OperandInfo-sizeNumber size) ]))
+
+-- MOV with CRn or DRn. `direction` is 0 for a write and 1 for a read.
+unfoldable pub ExitReport-move : (number direction : Nat) (g : Gpr) → ExitReport
+ExitReport-move number direction g =
+    ExitReport-value
+      (Bits.ofNat 64 (number + 16 * direction) ||| Bits.ofNat 64 (Gpr-number g) <<< 8)
+
+unfoldable pub ExitReport-page : (a : Address) → Sem ExitReport
+ExitReport-page a = do
+  r ← regs
+  if Segment-usable (Regs.segment r a.seg) || Regs-in64BitMode r
+      then do pure (ExitReport-value (← linearStart a))
+      else do pure (ExitReport-value (← anyWithin (bitsBelow 32)))
+
+unfoldable pub ExitReport-port : (u : Virt-PortUse) → ExitReport
+ExitReport-port u =
+    let how = Bits.ofFlags 16 [ (3, u.input), (4, u.string), (5, u.repeated), (6, u.immediate) ] in
+    ExitReport-value
+      (Bits.zext 64 (u.port.number +++ (how ||| Bits.ofNat 16 (Port-bytes u.port - 1))))
+
+-- Bit 54 of IA32_VMX_BASIC promises the information. SDM 3D A.1.
+unfoldable pub ExitReport-string :
+    (x : ExitReport) (seg : Seg) (pointer : Gpr) (size : Size16Up) (info : OperandInfo)
+    → Sem ExitReport
+ExitReport-string x seg pointer size info = do
+  la ← linearStart (Address-inReg seg pointer size)
+  r ← regs
+  let unusable = ! Segment-usable (Regs.segment r seg)
+  hidden ←
+      if Regs-in64BitMode r then showsIf Choice.unusableHidesAddress unusable else pure unusable
+  let told = VmxSupport.reportsStringPorts (← cpu).vmx
+  pure (record x {
+    linear = if hidden then none else some la;
+    info = if told then (InfoField-addressSize, OperandInfo-sizeNumber size) ∷ info else [];
+  })
+
+-- Exit in place of the instruction.
+unfoldable pub VmxGuest-exitWith : {α : Type 0} (code : Nat) (x : ExitReport) → Sem α
+VmxGuest-exitWith code x = do
+  Virt-vmExit (VmExit.vmx (record (VmxExit.qualified code x.qualification) {
+    linear = x.linear;
+    nextRip = some (← regs).rip;
+    details = (← OperandInfo-fields x.info) ++ x.details;
+  }))
+
+unfoldable pub VmxGuest-exitAfter : (first : Sem Unit) (code : Nat) (x : Sem ExitReport) → Sem Unit
+VmxGuest-exitAfter first code x = do first; VmxGuest-exitWith code (← x)
+
+-- With the switch on, the faults of `first` and then the exit.
+unfoldable pub VmxGuest-runUnless :
+    (g : VmxGuest) (m : Sem Unit) (c : VmxControl) (first : Sem Unit) (code : Nat)
+    (x : Sem ExitReport)
+    → Sem Unit
+VmxGuest-runUnless g m c first code x =
+    if Vmcs-has g.vmcs c then VmxGuest-exitAfter first code x else m
+
+unfoldable pub VmxGuest-needing : (g : VmxGuest) (c : VmxControl) (m : Sem Unit) → Sem Unit
+VmxGuest-needing g c m = if Vmcs-has g.vmcs c then m else ud
+
+unfoldable pub VmxGuest-setField : (g : VmxGuest) (field : Nat) (v : Bits 64) → Sem Unit
+VmxGuest-setField g field v = VmxGuest-setGuest (record g { vmcs = Vmcs.set g.vmcs field v })

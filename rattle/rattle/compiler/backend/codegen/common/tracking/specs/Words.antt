@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The calling convention, said of a call's words and not of registers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use register_number, xmm_number
+from Rattle.o3_interface.specs.Frame use top
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_interface.specs.Names as Names
+from Rattle.o3_interface.specs.Names use Place, gives_up, in_register, in_xmm, on_stack, stack_words
+from Rattle.o3_tracking.specs.Activation use Activation, IsOwn, Stands, setting
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    HasDescriptor, Holds, Passing, Signature, Slot, Taken, after_argument, after_arguments,
+    by_address, bytes_from, float_register, float_slot, in_float, in_many_words, in_two_words,
+    in_word, next_slot, next_word, none_taken, not_passed, padded, result_register, stack_slot,
+    take_next, type_of, type_size, word_bytes, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use R10, R11, Rax, Rdx, Xmm0
+from Rattle.x64_refinement.specs.Linking use callee_of, result_of, signature_in
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, call
+from RattleFunction.Agreement use is_private
+from RattleFunction.Operations use IsRoutine, at_builtin, resumed, routine_result
+from RattleFunction.Processor use Routine, function
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleTrees.Node use op
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub place_for_slot : Slot → Place
+place_for_slot (word_slot index) = in_register (word_register index)
+place_for_slot (float_slot index) = in_xmm (float_register index)
+place_for_slot (stack_slot index) = on_stack index
+
+abbrev pub is_same_place : Place → Place → Bool
+is_same_place (in_register a) (in_register b) = eqb (register_number a) (register_number b)
+is_same_place (in_xmm a) (in_xmm b) = eqb (xmm_number a) (xmm_number b)
+is_same_place (on_stack a) (on_stack b) = eqb a b
+is_same_place _ _ = false
+
+abbrev pub word_in : List Place → (words : List ℕ) → Place → Option ℕ
+word_in (first ∷ places) (word ∷ words) place =
+    cond (is_same_place first place) (some word) (word_in places words place)
+word_in _ _ _ = none
+
+-- The sender has to put a word in each place. The receiver learns only of those that it names.
+abbrev pub Use : Type 1
+Use = Place → (ℕ → Type 0) → Type 0
+
+abbrev pub Sent : List Place → List ℕ → Use
+Sent places words place Then = (n : ℕ) × (word_in places words place ≡ some n) × Then n
+
+abbrev pub Received : List Place → List ℕ → Use
+Received places words place Then = (n : ℕ) → word_in places words place ≡ some n → Then n
+
+-- The words of `left` registers for results, from `first` on. Nobody sets those after `count`.
+abbrev pub WithResults :
+    Use → (Unused : (ℕ → Type 0) → Type 0) (first count left : ℕ) → (List ℕ → Type 0) → Type 0
+WithResults _ _ _ _ zero Then = Then []
+WithResults With Unused first zero (suc left) Then =
+    Unused λ word. WithResults With Unused (suc first) zero left λ rest. Then (word ∷ rest)
+WithResults With Unused first (suc count) (suc left) Then =
+    With (in_register (result_register first))
+      λ word. WithResults With Unused (suc first) count left λ rest. Then (word ∷ rest)
+
+abbrev pub many_bytes : (words : List ℕ) → ℕ → ℕ
+many_bytes words index = word_bytes (get_or words (index / 8) (get_or words 6 0)) (index % 8)
+
+abbrev pub Every : (ℕ → Type 0) → Type 0
+Every Then = (n : ℕ) → Then n
+
+abbrev pub Some : (ℕ → Type 0) → Type 0
+Some Then = (n : ℕ) × Then n
+
+mod _ (this : Activation) (now : MirState) (bytes : Bytes) where
+  abbrev pub Has : Value → (actual : ℕ → ℕ) → Type 0
+  Has = Holds (setting this).program.declarations (Stands this now)
+
+  abbrev pub room_at : Concrete → (address : ℕ) → Range
+  room_at ty address = range address (padded (type_size (setting this).program.declarations ty))
+
+  -- A callee leaves these bytes alone, unless they are lent to it.
+  pub record IsAboveCallee (part : Range) : Type 0 where
+    pub is_above :
+        ((0 < this.scene.area) × (is_inside part (range this.frame.base this.scene.area) ≡ true))
+        ⊎ ((top this.frame ≤ part.start) × (end_of part ≤ end_of (setting this).stack))
+    pub each : (address : ℕ)
+        → in_range part address ≡ true
+        → is_private (setting this) now.memory address ≡ true
+
+  mod _ (With : Use) where
+    abbrev pub IsArgument : Passing → Value → Taken → Type 0
+    IsArgument not_passed _ _ = Unit
+    IsArgument in_two_words value taken = With (place_for_slot (next_word taken)) λ low.
+        With (place_for_slot (next_word (take_next in_word taken)))
+          λ high. Has value (word_bytes (low + 2 ^ 64 * high))
+    IsArgument by_address value taken = With (place_for_slot (next_word taken)) λ address.
+        IsAboveCallee (room_at (type_of value) address) × Has value (bytes_from address bytes)
+    IsArgument passing value taken =
+        With (place_for_slot (next_slot passing taken)) λ word. Has value (word_bytes word)
+
+    abbrev pub AreArguments : List Passing → List Value → Taken → Type 0
+    AreArguments (passing ∷ others) (value ∷ rest) taken =
+        IsArgument passing value taken × AreArguments others rest (after_argument passing taken)
+    AreArguments _ _ _ = Unit
+
+    -- A result that goes by address is at `address`. One of no bytes is in a word that nobody sets.
+    abbrev pub IsResult :
+        (Unused : (ℕ → Type 0) → Type 0) → Passing → (address : ℕ) → Value → Type 0
+    IsResult _ by_address address value = Has value (bytes_from address bytes)
+    IsResult _ in_float _ value = With (in_xmm Xmm0) λ word. Has value (word_bytes word)
+    IsResult _ in_two_words _ value =
+        With (in_register Rax)
+          λ low. With (in_register Rdx) λ high. Has value (word_bytes (low + 2 ^ 64 * high))
+    IsResult Unused (in_many_words count) _ value =
+        WithResults With Unused 0 count 7 λ words. Has value (many_bytes words)
+    IsResult _ in_word _ value = With (in_register Rax) λ word. Has value (word_bytes word)
+    IsResult Unused not_passed _ value = Unused λ word. Has value (word_bytes word)
+
+  mod _ (routine : Routine) (arguments : List Value) (With : Use) where
+    abbrev pub the_signature : Signature
+    the_signature = signature_in this.scene.host.linking (setting this) routine arguments
+
+    pub record Passes (result_address : ℕ) : Type 0 where
+      pub has_arguments : AreArguments With the_signature.parameters arguments none_taken
+      pub has_descriptor :
+          0 < length (callee_of routine).generic_args
+          → With (in_register R10) (HasDescriptor now.tables.view (callee_of routine))
+      pub has_result_place :
+          the_signature.result ≡ by_address
+          → With (in_register R11) λ address.
+            (address ≡ result_address) × IsAboveCallee (room_at (result_of routine) address)
+
+  abbrev pub is_lent : Routine → List Value → (result_address address : ℕ) → Bool
+  is_lent routine arguments result_address address =
+      elim (signature_in this.scene.host.linking (setting this) routine arguments).result [
+        | by_address ↦ in_range (room_at (result_of routine) result_address) address
+        | _ ↦ false
+      ]
+
+  -- A byte of the area that the caller gives up to this callee.
+  abbrev pub is_given_up : Names.Callee → (address : ℕ) → Bool
+  is_given_up row address =
+      gives_up row
+      && in_range (range this.frame.base this.scene.area) address
+      && is_private (setting this) now.memory address
+
+  abbrev pub may_change : Names.Callee → Routine → List Value → (result_address address : ℕ) → Bool
+  may_change row routine arguments result_address address =
+      is_lent routine arguments result_address address || is_given_up row address
+
+  pub record Sends (routine : Routine) (arguments : List Value) (places : List Place)
+      (words : List ℕ) (result_address : ℕ) : Type 0 where
+    pub passes : Passes routine arguments (Sent places words) result_address
+    pub stack_count :
+        (after_arguments
+          (the_signature routine arguments (Sent places words)).parameters
+          none_taken).stack
+        ≡ stack_words places
+    pub lends_its_own : (address : ℕ)
+        → is_lent routine arguments result_address address ≡ true
+        → IsOwn this now address
+
+abbrev pub AreDirect : List Passing → Type 0
+AreDirect [] = Unit
+AreDirect (first ∷ rest) = ¬ (first ≡ by_address) × AreDirect rest
+
+-- Neither an argument nor the result goes by address.
+abbrev pub IsDirect : Signature → Type 0
+IsDirect signature = AreDirect signature.parameters × ¬ (signature.result ≡ by_address)
+
+-- What MIR asks of a function or of one of the linker's routines.
+pub data Asks (thread : Thread) : Routine → (arguments : List Value) → Type 0 where
+  for_call :
+      {callee : Callee} {arguments : List Value} {ty : Concrete} (way : ℕ) (next : Caller)
+      (callers : List Caller)
+      → thread ≡ at_node (op (inr (call callee arguments ty)) next) callers
+      → Asks thread (function callee ty way) arguments
+  for_builtin :
+      {routine : Routine} {arguments : List Value} (o : Builtin)
+      (next : BuiltinAnswer o → Computation) (callers : List Caller)
+      → thread ≡ at_builtin o next callers
+      → IsRoutine o routine arguments
+      → Asks thread routine arguments
+
+abbrev pub Continues : {thread : Thread} {routine : Routine} {arguments : List Value}
+    → Asks thread routine arguments
+    → (result : Value) (later : Thread) → Type 0
+Continues (for_call _ next callers _) result later = later ≡ resumed (next result) callers
+Continues (for_builtin o next callers _ _) result later =
+    (answer : BuiltinAnswer o) × (result ≡ routine_result o answer)
+    × (later ≡ resumed (next answer) callers)

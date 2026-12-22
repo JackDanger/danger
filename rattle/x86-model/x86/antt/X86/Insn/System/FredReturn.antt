@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- ERETS and ERETU return from an event delivered with FRED. Neither serializes. SDM 3A 8.4,
+-- 2A ERETS and ERETU.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size}
+use X86.Base.Table
+use X86.Config.Config.{CpuModel-canonical}
+use X86.Config.Quirk.{Quirk}
+use X86.Delivery.FredDelivery.{Regs-fredSsp, setFred}
+use X86.Init.{
+  Bool, Nat, addBits, eqBits, eqNat, false, modNat, mulNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌,
+  ◌&&◌, ◌*◌, ◌+◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌,
+}
+use X86.Insn.System.FarTransfer.{returnCode}
+use X86.Sem.Breakpoint.{singleStepTrap}
+use X86.Sem.BusLock.{parLocking}
+use X86.Sem.ControlFlow.{setSsp, waitUnlessSuppressed}
+use X86.Sem.Fault.{gpIf, stuckUnless}
+use X86.Sem.Registers.{setGpr, setRflags}
+use X86.Sem.SegmentLoad.{loadStack, setCode, setSegment, swapGs}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, cpu, modifyRegs, par, pure, quirk, raiseIf, regs, startRegs, when, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.ShadowFrame.{popShadowFrame}
+use X86.Sem.Stack.{jump, stackWord}
+use X86.State.Control.{Flags-ofBits, Flags-toBits, SystemFlags-ofBits, SystemFlags-toBits}
+use X86.State.Fred
+use X86.State.Fred.{StackLevel}
+use X86.State.Interrupt.ControlFault.{farReturn}
+use X86.State.Interrupt.Exception.{controlProtection}
+use X86.State.Mode.{Regs-addressWidth, Regs-shadowActive, Regs-sspTooHigh}
+use X86.State.Regs.{Gpr, InterruptShadow, Seg, eqInterruptShadow}
+use X86.State.Segment
+use X86.State.Segment.{Selector, Selector-ofBits, Selector-plus, Selector-toBits, ring0, ring3}
+
+-- `cs` and `ss` carry more bits above the selectors.
+pub record EventFrame : Type 0 where
+  pub rip : Bits 64
+  pub cs : Bits 64
+  pub rflags : Bits 64
+  pub rsp : Bits 64
+  pub ss : Bits 64
+
+unfoldable pub EventFrame-level : (f : EventFrame) → StackLevel
+EventFrame-level f = Bits.slice f.cs 16 2
+
+unfoldable pub EventFrame-awaitsEndbranch : (f : EventFrame) → Bool
+EventFrame-awaitsEndbranch f = Bits.bit f.cs 18
+
+unfoldable pub EventFrame-followsSti : (f : EventFrame) → Bool
+EventFrame-followsSti f = Bits.bit f.ss 16
+
+unfoldable pub EventFrame-endsCall : (f : EventFrame) → Bool
+EventFrame-endsCall f = Bits.bit f.ss 17
+
+unfoldable pub EventFrame-endsNmi : (f : EventFrame) → Bool
+EventFrame-endsNmi f = Bits.bit f.ss 18
+
+-- Word `i` above the error code.
+unfoldable pub EventFrame-word : (i : Nat) (valid : Bits 64 → Bool) → Sem (Bits 64)
+EventFrame-word i valid = do x ← stackWord Size.b64 (8 * i); gpIf (! valid x); pure x
+
+unfoldable pub EventFrame-validFlags : (x : Bits 64) → Bool
+EventFrame-validFlags x =
+    Flags-toBits (Flags-ofBits x)
+      ||| SystemFlags-toBits (record (SystemFlags-ofBits x) { vm = false })
+    == x
+
+-- Each word may be checked before the others are read.
+unfoldable pub EventFrame-read : (rip cs rflags ss : Bits 64 → Bool) → Sem EventFrame
+EventFrame-read rip cs rflags ss = do
+  stuckUnless (← quirk Quirk.fredDocumented)
+  let flags = EventFrame-word 3 λ x. EventFrame-validFlags x && rflags x
+  let stack =
+      par (EventFrame-word 4 λ _. true)
+        (EventFrame-word 5 λ x. Bits.slice x 19 13 == 0 # 13 && ss x)
+  ((rip, cs), (rflags, (rsp, ss))) ←
+      par (par (EventFrame-word 1 rip) (EventFrame-word 2 cs)) (par flags stack)
+  pure (record { rip = rip; cs = cs; rflags = rflags; rsp = rsp; ss = ss })
+
+-- The single-step trap of a system call or INT n comes after the return.
+unfoldable pub EventFrame-finish : (f : EventFrame) → Sem Unit
+EventFrame-finish f = do
+  setRflags f.rflags
+  modifyRegs λ r. record r { nmiBlocked = r.nmiBlocked && ! EventFrame-endsNmi f }
+  when (EventFrame-endsCall f && (← regs).systemFlags.tf) singleStepTrap
+
+-- A return to a lower level must leave this level's shadow stack empty.
+unfoldable pub resumeShadow : (f : EventFrame) → Sem Unit
+resumeShadow f = do
+  r ← regs
+  let level = r.fred.config.level
+  raiseIf (Bits.toNat r.ssp % 8 != 0) (controlProtection farReturn)
+  ssp ← popShadowFrame r (Bits.slice f.cs 16 48)
+  gpIf (! CpuModel-canonical (← cpu) ssp)
+  raiseIf (Bits.ult (EventFrame-level f) level && Regs-fredSsp r level != r.ssp + 24 # 64)
+      (controlProtection farReturn)
+  setSsp ssp
+
+unfoldable pub execErets : Sem Unit
+execErets = do
+  r ← startRegs
+  f ←
+      EventFrame-read (Segmentation.canonical r)
+        (λ x. x >>> 19 == 0 # 64 && Bits.slice x 0 16 == Selector-toBits r.cs.selector) (λ _. true)
+        λ x. Bits.slice x 0 16 == Selector-toBits r.ss.selector
+  jump f.rip
+  when (Regs-shadowActive r) (resumeShadow f)
+  setGpr Gpr.rsp f.rsp
+  when (Bits.ult (EventFrame-level f) r.fred.config.level)
+      (modifyRegs (setFred λ x. Fred.atLevel x (EventFrame-level f)))
+  when (EventFrame-awaitsEndbranch f) waitUnlessSuppressed
+  when
+      (EventFrame-followsSti f
+        && (SystemFlags-ofBits f.rflags).ie
+        && r.interruptShadow != InterruptShadow.sti)
+      (modifyRegs λ s. record s { interruptShadow = InterruptShadow.sti })
+  EventFrame-finish f
+
+-- The selectors SYSRET would load need no descriptors.
+unfoldable pub loadUserSegments : (cs ss : Selector) → Sem Unit
+loadUserSegments cs ss = do
+  r ← regs
+  let usual : Selector → Bits 13 → Bool =
+      λ s k. Selector-toBits s == Selector-toBits (Selector-plus r.star.user k)
+  if usual ss (1 # 13) && (usual cs (0 # 13) || usual cs (2 # 13))
+      then do
+        setCode
+            (if usual cs (0 # 13) then Segment.flatCode32 cs ring3 else Segment.flatCode64 cs ring3)
+            ring3
+        setSegment Seg.ss (Segment.flatData ss ring3)
+      else do
+        modifyRegs λ s. record s { cpl = ring3 }
+        (code, stack) ← parLocking (returnCode cs) (loadStack ss)
+        setCode code ring3
+        setSegment Seg.ss stack
+
+unfoldable pub execEretu : Sem Unit
+execEretu = do
+  old ← regs
+  gpIf (old.fred.config.level != 0 # 2)
+  f ←
+      EventFrame-read (λ _. true) (λ x. x >>> 16 == 0 # 64 && Bits.slice x 0 2 == ring3)
+        (λ x. (SystemFlags-ofBits x).iopl == ring0) λ x. Bits.slice x 0 2 == ring3
+  loadUserSegments (Selector-ofBits (Bits.slice f.cs 0 16)) (Selector-ofBits (Bits.slice f.ss 0 16))
+  r ← regs
+  jump (Size32Up-wrap (Regs-addressWidth r) f.rip)
+  when (Regs-shadowActive r) (setSsp (Table.get r.cet.plSsp ring3))
+  gpIf (Regs-sspTooHigh (← regs))
+  raiseIf (Regs-shadowActive old && old.ssp != Regs-fredSsp old (0 # 2))
+      (controlProtection farReturn)
+  setGpr Gpr.rsp (Size32Up-wrap (Regs-addressWidth r) f.rsp)
+  swapGs
+  EventFrame-finish f

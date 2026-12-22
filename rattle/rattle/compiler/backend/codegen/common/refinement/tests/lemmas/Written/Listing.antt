@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions of code that is written out as bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Draft, Fragment, Is, IsPlaced, IsValid, Placement, RefersToSymbol, draft, field_for
+from Rattle.assembler.specs.Encoding use InRange, encode, relative, relative_opcode
+from Rattle.assembler.specs.Lemmas.Joins use appends_code, valid_with_code, with_code
+from Rattle.assembler.specs.Lemmas.Running use symbol_is_low
+from Rattle.assembler.specs.Lemmas.Symbols use field_is_last, lead, refers
+from Rattle.assembler.specs.Loaded use IsLoaded
+from Rattle.o3_interface.specs.Compiled use IsJoinOf
+from Rattle.object.specs.Code use AreInside, Code, is_near, little_endian, width
+from Rattle.object.specs.Lemmas.Relocate use length-little_endian
+from Rattle.object.types use relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Instructions use Instruction, Jump, RelativeOp
+from native.List use length, length-append
+from native.Nat use add-zero, add_assoc
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ◌≡◌
+
+-- ## Two pieces of code
+
+abbrev IsWhole : Code → Type 0
+IsWhole code = AreInside code.relocations (length code.bytes)
+
+abbrev as_draft : Code → Draft
+as_draft code = draft code.bytes code.relocations [] []
+
+is_valid : (code : Code) → IsWhole code → IsValid (as_draft code)
+is_valid _ whole = record {
+  relocations = whole;
+  jumps = λ _ _ is_index. absurd omega;
+  labels = λ _ _ found. absurd cc;
+}
+
+abbrev joined : (first second : Code) → Code
+joined first second = (with_code (as_draft first) second).code
+
+pub joins : (first second : Code)
+    → IsWhole first × IsWhole second
+    → length (joined first second).bytes < 2 ^ 31
+    → IsJoinOf first second (joined first second)
+joins first second are_whole is_short linked address loaded =
+    let at : Placement = record {
+      image = linked;
+      base = address;
+      offset = λ _. 0;
+      has_label = λ _. omega only loaded.is_inside;
+    } in
+    let placed : IsPlaced at (with_code (as_draft first) second) = record {
+      is_loaded = loaded;
+      labels_agree = λ _ _ found. absurd cc;
+      is_short = is_short;
+    } in
+    let appends = appends_code second (is_valid first are_whole.0) are_whole.1 in
+    ((appends.keeps at placed).is_loaded, appends.adds at placed)
+
+-- ## Lines
+
+pub data Line : Type 0 where
+  does : Instruction → Line
+  names : RelativeOp → Symbol → Line
+
+abbrev reference : RelativeOp → Symbol → Relocation Symbol
+reference op it = record { offset = lead op; field = field_for op; target = it }
+
+abbrev code_for : Line → Code
+code_for (does i) = record { bytes = encode i; relocations = [] }
+code_for (names op it) = record { bytes = relative op 0; relocations = [ reference op it ] }
+
+abbrev code_of : List Line → Code
+code_of [] = record { bytes = []; relocations = [] }
+code_of (first ∷ rest) = joined (code_for first) (code_of rest)
+
+abbrev Means : Line → Fragment
+Means (does i) at from to = InRange i → Is i at from to
+Means (names op it) at from to = RefersToSymbol op it at from to
+
+ends_with_field : (op : RelativeOp) → length (relative op 0) ≡ lead op + width (field_for op)
+ends_with_field op = omega only (field_is_last op,
+    length-append (relative_opcode op) (little_endian 4 0), length-little_endian 4 0)
+
+field_is_near : (op : RelativeOp) → is_near (field_for op) ≡ true
+field_is_near Jump = refl
+field_is_near _ = refl
+
+line_is_whole : (line : Line) → IsWhole (code_for line)
+line_is_whole (does _) _ _ is_index = absurd omega
+line_is_whole (names op _) zero _ _ = omega only (ends_with_field op)
+line_is_whole (names _ _) (suc _) _ is_index = absurd omega
+
+is_whole : (lines : List Line) → IsWhole (code_of lines)
+is_whole [] = λ _ _ is_index. absurd omega
+is_whole (first ∷ rest) =
+    (valid_with_code (code_of rest) (is_valid (code_for first) (line_is_whole first))
+      (is_whole rest)).relocations
+
+mod _ (at : Placement) where
+  means : (line : Line) (from to : ℕ)
+      → to ≡ from + length (code_for line).bytes
+      → IsLoaded at.image from (code_for line)
+      → Means line at from to
+  means (does _) _ _ ends loaded =
+      λ in_range. record { has_text = loaded.has_text; ends = ends; in_range = in_range }
+  means (names op it) from to ends loaded =
+      refers at (at.image.address it) (symbol_is_low at.image it) op
+        (loaded.detours (from + lead op)) from to (from + lead op)
+        (omega only (ends, ends_with_field op, loaded.is_inside)) loaded.has_text
+        (loaded.reaches 0 (reference op it) (omega only) (field_is_near op))
+
+  mod _ (base : ℕ) where
+    abbrev AreFrom : (offset : ℕ) → List Line → Type 0
+    AreFrom _ [] = Unit
+    AreFrom offset (first ∷ rest) =
+        let next = offset + length (code_for first).bytes in
+        Means first at (base + offset) (base + next) × AreFrom next rest
+
+    are_from : (offset : ℕ) (lines : List Line)
+        → length (code_of lines).bytes < 2 ^ 31
+        → IsLoaded at.image (base + offset) (code_of lines)
+        → AreFrom offset lines
+    are_from _ [] _ _ = tt
+    are_from offset (first ∷ rest) is_short loaded =
+        let next = add_assoc base offset (length (code_for first).bytes) in
+        let (own, later) =
+          joins (code_for first) (code_of rest) (line_is_whole first, is_whole rest) is_short
+            at.image _ loaded in
+        (means first _ _ (sym next) own,
+          are_from (offset + length (code_for first).bytes) rest
+            (omega only (is_short, length-append (code_for first).bytes (code_of rest).bytes))
+            (rw next at later))
+
+    pub are_listed : (lines : List Line)
+        → length (code_of lines).bytes < 2 ^ 31
+        → IsLoaded at.image base (code_of lines)
+        → AreFrom 0 lines
+    are_listed lines is_short loaded = are_from 0 lines is_short (rw add-zero loaded)

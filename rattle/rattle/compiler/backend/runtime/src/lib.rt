@@ -1,0 +1,371 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a program needs in order to run on x86-64 Linux with no libc: a way to start, and a routine
+//! for each MIR operation that calls the kernel.
+//!
+//! A routine is called like any function. It uses at most 16 bytes of stack, or a page more to read a
+//! clock. That much is reserved below the stack's limit, so it never overflows.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.assembler.specs.Assembler use Appends, Fragment, Is, Meets };
+ghost { from Rattle.assembler.specs.Labels use SettlesWithin };
+ghost { from Rattle.assembler.types use Ud2 };
+ghost { from Rattle.runtime.specs.Launch use StartCode };
+ghost {
+  from Rattle.runtime.specs.Object use
+    CountsReserve, HasAllowedCalls, HasEndBySignal, HasReport, IsRoutineOf, IsRuntimeWith, IsSettings, breakpoint,
+    call_named as call_named_, ignore_action, routine_for, wanted_by, wants_clock
+};
+ghost { from Rattle.runtime.specs.Routines use AreFew, ClearsIfOdd, FillsTables };
+ghost { from Rattle.runtime.specs.Vdso use CallCode };
+ghost { use RattleBehavior.Budget as budget };
+ghost { from RattleLinux.SystemCalls use allowed };
+ghost { from std.List use map };
+
+mod calls;
+mod config;
+mod files;
+mod fills;
+mod futex;
+mod inputs;
+mod launch;
+mod library;
+mod linux;
+mod pages;
+mod report;
+mod slots;
+mod thread;
+mod vdso;
+mod wanted;
+
+use assembler::{Address, Assembler, Instruction, Register, Source, Width};
+use base::{ItemId, Name};
+pub use config::RuntimeConfig;
+pub use fills::{Fills, Hole};
+pub use launch::MAX_STACK_BYTES;
+pub use library::set_up_library;
+use object::{Batch, Code, Contents, Declaration, Definition, Object, Runtime, Symbol};
+pub use pages::map_stack;
+pub use thread::{
+    enter_region, find_region_size, find_stack_end, find_thread_pointer, load_stack_size,
+};
+pub use wanted::Calls;
+
+/// Who starts a program.
+#[derive(Clone, Copy)]
+pub enum Starter {
+    Linux,
+    Libc,
+}
+
+/// An object that calls `main` and exits with its result. The caller checks that `main` is a
+/// function that isn't generic, takes nothing and returns a `u8`. Each stack keeps `reserve` bytes
+/// below its limit.
+pub fn object(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    defaults: RuntimeConfig,
+    reserve: u32,
+) -> Object
+    requires fits { reserve < 2 ^ 31 }
+    requires few { AreFew fills.now.ids fills.now.holes }
+    ensures {
+        CountsReserve defaults reserve
+        → IsRuntimeWith fills.now.ids fills.now.holes
+            (wanted_by calls.now)
+            main.symbol defaults reserve result
+    }
+{
+    let (stack, tables) = (defaults.stack_size(), table_bytes(defaults.table_space()));
+    let start = thread::start(
+        calls.has_clock(),
+        main.symbol(),
+        stack,
+        tables,
+        reserve as i32,
+        fills,
+    );
+    with_start(main, calls, fills, start, tables, reserve)
+}
+
+/// The same for a link with no theorem, whose program libc may start. It also has `UNPROVED_CALLS`.
+pub fn unproved_object(
+    main: Declaration,
+    starter: Starter,
+    calls: &Calls,
+    fills: &Fills,
+    defaults: RuntimeConfig,
+    reserve: u32,
+) -> Object
+    requires fits { reserve < 2 ^ 31 }
+    requires few { AreFew fills.now.ids fills.now.holes }
+{
+    let (stack, tables) = (defaults.stack_size(), table_bytes(defaults.table_space()));
+    let start = match starter {
+        Starter::Linux => thread::start(
+            calls.has_clock(),
+            main.symbol(),
+            stack,
+            tables,
+            reserve as i32,
+            fills,
+        ),
+        Starter::Libc => thread::start_hosted(
+            calls.has_clock(),
+            main.symbol(),
+            stack,
+            tables,
+            reserve as i32,
+            fills,
+        ),
+    };
+    let imported = imports(main.clone(), fills);
+    let mut batches = with_start(main, calls, fills, start, tables, reserve).into_batches();
+    batches.push(Batch::new(unproved_calls(calls)));
+    Object::from_batches(batches, imported)
+}
+
+/// At least a page. The linker refuses a size that is too large.
+fn table_bytes(asked: u64) -> u64
+    ensures { (4096 ≤ result) × (result ≤ 2 ^ 47) }
+{
+    asked.max(4096).min(pages::ADDRESS_SPACE_BYTES)
+}
+
+fn with_start(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    start: Code,
+    tables: u64,
+    reserve: u32,
+) -> Object
+    requires { (reserve < 2 ^ 31) × (4096 ≤ tables) × (tables ≤ 2 ^ 47) }
+    ensures {
+        (defaults : budget.RuntimeConfig)
+        → Meets start (
+            StartCode
+              (wants_clock (wanted_by calls.now))
+              main.symbol defaults.stack_size tables
+              (pos reserve)
+              (FillsTables fills.now.ids fills.now.holes))
+        → CountsReserve defaults reserve
+        → IsRuntimeWith fills.now.ids fills.now.holes
+            (wanted_by calls.now)
+            main.symbol defaults reserve result
+    }
+{
+    let mut definitions = vec![
+        routine(Runtime::Start, "_start", start),
+        routine(Runtime::Overflow, "_overflow", breakpoint()),
+        routine(Runtime::MapPages, "_map_pages", pages::map(reserve as i32)),
+        routine(Runtime::UnmapPages, "_unmap_pages", pages::unmap()),
+        routine(Runtime::Spawn, "_spawn", thread::spawn(reserve as i32)),
+        routine(Runtime::Wait, "_wait", futex::wait()),
+        routine(Runtime::Wake, "_wake", futex::wake()),
+        routine(Runtime::IgnoreAction, "_ignore_action", ignore_action()),
+        routine(Runtime::Panic, "_panic", ud2()),
+        routine(Runtime::RemapPages, "_remap_pages", pages::remap()),
+        routine(Runtime::SystemCall(ItemId::root("map_file")), "_map_file", files::map()),
+        routine(Runtime::SystemCall(ItemId::root("advise_file")), "_advise_file", files::advise()),
+        settings(tables),
+        inputs::bounds(),
+    ];
+    definitions.append(&mut report_if_wanted(calls));
+    definitions.append(&mut end_by_signal_if_wanted(calls));
+    definitions.append(&mut last_os_error_if_wanted(calls));
+    definitions.append(&mut system_calls(calls::CALLS, calls));
+    Object::new(definitions, imports(main, fills))
+}
+
+/// Those that a program may make.
+pub fn system_call_names() -> Vec<String> {
+    names_of(calls::CALLS)
+}
+
+fn names_of(calls: &[(&str, u16, u8)]) -> Vec<String> {
+    let mut names = Vec::with_capacity(calls.len());
+    for call in calls {
+        names.push(String::from(call.0));
+    }
+    names
+}
+
+fn imports(main: Declaration, fills: &Fills) -> Vec<Declaration> {
+    let mut all = fills.imports.clone();
+    all.push(main);
+    all
+}
+
+fn routine<level l>(symbol: Runtime, name: &str, code: Code) -> Definition
+where
+    l >= 1,
+    logic l
+    ensures { (fragment : Fragment) → Meets code fragment → IsRoutineOf symbol fragment result }
+{
+    let declaration = Declaration::new(Symbol::Runtime(symbol), Name::new(name), Vec::new());
+    Definition::new(declaration, Contents::Code(code))
+}
+
+fn settings(tables: u64) -> Definition
+    requires { tables ≤ 2 ^ 47 }
+    ensures { IsSettings tables result }
+{
+    let symbol = Symbol::Runtime(Runtime::Settings);
+    let declaration = Declaration::new(symbol, Name::new("_settings"), Vec::new());
+    Definition::new(declaration, Contents::Zeroed(slots::END as u64 + tables, 8))
+}
+
+/// `ud2` kills the process with SIGILL, even if that signal is blocked or ignored.
+fn ud2() -> Code
+    ensures { Meets result (Is Ud2) }
+{
+    let mut asm = Assembler::new();
+    asm.emit(Instruction::Ud2);
+    asm.finish_short()
+}
+
+/// `int3` kills the process with SIGTRAP, so an overflow can't be mistaken for a panic. A `ud2`
+/// follows it, in case a debugger goes on.
+fn breakpoint() -> Code
+    ensures { result ≡ breakpoint }
+{
+    Code::new(vec![0xcc, 0x0f, 0x0b], Vec::new())
+}
+
+/// A `struct sigaction` whose handler is `SIG_IGN`. It lies among the code, which never changes.
+fn ignore_action() -> Code
+    ensures { result ≡ ignore_action }
+{
+    let mut bytes = vec![1];
+    bytes.resize(32, 0);
+    Code::new(bytes, Vec::new())
+}
+
+fn report_if_wanted(wanted: &Calls) -> Vec<Definition>
+    ensures { HasReport (wanted_by wanted.now) result }
+{
+    let id = ItemId::root("report");
+    if !wanted.has(id) {
+        return Vec::new();
+    }
+    vec![routine(Runtime::SystemCall(id), "_report", report::code())]
+}
+
+fn end_by_signal_if_wanted(wanted: &Calls) -> Vec<Definition>
+    ensures { HasEndBySignal (wanted_by wanted.now) result }
+{
+    let id = ItemId::root("end_by_signal");
+    if !wanted.has(id) {
+        return Vec::new();
+    }
+    vec![routine(Runtime::SystemCall(id), "_end_by_signal", files::end_by_signal())]
+}
+
+fn last_os_error_if_wanted(wanted: &Calls) -> Vec<Definition> {
+    let id = ItemId::root("last_os_error");
+    if !wanted.has(id) {
+        return Vec::new();
+    }
+    vec![routine(Runtime::SystemCall(id), "_last_os_error", files::last_os_error())]
+}
+
+fn system_calls(calls: &[(&str, u16, u8)], wanted: &Calls) -> Vec<Definition>
+    requires { map (λ call. (call.0.now, call.1, call.2)) calls.now ≡ map routine_for allowed }
+    ensures { HasAllowedCalls (wanted_by wanted.now) result }
+{
+    let mut definitions = Vec::new();
+    for call in calls {
+        if wanted.has(ItemId::root(call.0)) {
+            definitions.push(system_call(call.0, call.1, call.2));
+        }
+    }
+    definitions
+}
+
+fn unproved_calls(wanted: &Calls) -> Vec<Definition> {
+    let mut definitions = Vec::new();
+    for call in calls::UNPROVED_CALLS {
+        if wanted.has(ItemId::root(call.0)) {
+            definitions.push(system_call(call.0, call.1, call.2));
+        }
+    }
+    let ftz = ItemId::root("set_flush_to_zero");
+    if wanted.has(ftz) {
+        definitions.push(routine(
+            Runtime::SystemCall(ftz),
+            "_set_flush_to_zero",
+            set_flush_to_zero(),
+        ));
+    }
+    definitions
+}
+
+/// `fn(enable: usize) -> isize`: toggles MXCSR FTZ (bit 15) and DAZ (bit 6) on the calling thread
+/// and returns the previous MXCSR value. Only emitted in unproved builds.
+fn set_flush_to_zero() -> Code {
+    Code::new(
+        vec![
+            0x48, 0x83, 0xec, 0x08, // sub rsp, 8
+            0x0f, 0xae, 0x1c, 0x24, // stmxcsr [rsp]
+            0x8b, 0x04, 0x24, // mov eax, [rsp]
+            0x89, 0xc1, // mov ecx, eax
+            0x48, 0x85, 0xff, // test rdi, rdi
+            0x74, 0x08, // jz .disable
+            0x81, 0xc9, 0x40, 0x80, 0x00, 0x00, // or ecx, 0x8040 (FTZ | DAZ)
+            0xeb, 0x06, // jmp .store
+            0x81, 0xe1, 0xbf, 0x7f, 0xff, 0xff, // .disable: and ecx, ~0x8040
+            0x89, 0x0c, 0x24, // .store: mov [rsp], ecx
+            0x0f, 0xae, 0x14, 0x24, // ldmxcsr [rsp]
+            0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+            0xc3, // ret
+        ],
+        Vec::new(),
+    )
+}
+
+fn system_call(name: &str, number: u16, narrow: u8) -> Definition
+    ensures { IsRoutineOf (call_named_ name.now) (CallCode number narrow) result }
+{
+    let mut asm = Assembler::new();
+
+    if number == linux::SYS_CLOCK_GETTIME {
+        vdso::try_clock(&mut asm);
+    }
+
+    // A seccomp filter sees the upper half of a `u32`'s register, which a caller may leave dirty.
+    clear_if_odd(&mut asm, narrow, Register::Rdi);
+    clear_if_odd(&mut asm, narrow / 2, Register::Rsi);
+    clear_if_odd(&mut asm, narrow / 4, Register::Rdx);
+    clear_if_odd(&mut asm, narrow / 8, Register::Rcx);
+    clear_if_odd(&mut asm, narrow / 16, Register::R8);
+    clear_if_odd(&mut asm, narrow / 32, Register::R9);
+
+    // The kernel takes its fourth argument in another register than a function does.
+    asm.emit(Instruction::Mov(Register::R10, Source::Reg(Register::Rcx)));
+    linux::call(&mut asm, number);
+    asm.emit(Instruction::Ret);
+
+    let symbol = Runtime::SystemCall(ItemId::root(name));
+    routine(symbol, &format!("_{name}"), asm.finish_short())
+}
+
+fn clear_if_odd(asm: &mut Assembler, bits: u8, register: Register)
+    ensures appends { Appends asm.old asm.new (ClearsIfOdd bits register) }
+    ensures settles { SettlesWithin asm.old asm.new 16 }
+{
+    if bits % 2 == 1 {
+        asm.emit(Instruction::ZeroExtend(register, Width::Bits32));
+    }
+}
+
+fn at(base: Register, offset: i32) -> Address
+    ensures { result ≡ record { base = base; offset = offset } }
+{
+    Address { base, offset }
+}

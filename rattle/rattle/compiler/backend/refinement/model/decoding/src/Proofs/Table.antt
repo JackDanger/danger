@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A reader for every line of the model's opcode maps, which `hlevel` puts together from the rules.
+--
+-- When the model gains a kind of operand, add it to `composites` if it is only a sequence of
+-- others. If it matches on a value, give it a rule.
+
+from RattleX86Decoding.Proofs.Lines use
+    Table, monad_rules, next_line, next_row, no_lines, no_rows, read_vendor
+from RattleX86Decoding.Proofs.Masks use read_below_eight, read_mask_reg, read_mask_rm
+from RattleX86Decoding.Proofs.Operands use
+    checked_rm_number, opcode_number, read_address, read_address_size, read_distance, read_gpr,
+    read_gpr_beside_vector, read_modrm, read_number, read_signed, read_signed_byte,
+    read_sized_register, read_unsigned, read_vector_reg, read_vector_rm, reg_number, rm_number,
+    vvvv_number
+from RattleX86Decoding.Proofs.Readers use read_bind, read_consume, read_pure, unsupported
+from RattleX86Decoding.Readers use Reader
+from X86.Base.Size use Size, Size16Up, Size32Up
+use X86.Decode.DecodeM
+from X86.Decode.DecodeM use DecodeM, DecodeState
+use X86.Decode.Field
+use X86.Decode.GeneralField
+from X86.Decode.Parser use Parser
+use X86.Decode.SimdField
+use X86.Decode.SystemField
+from X86.Init use Option, none, some
+from X86.Proofs.Encode.Select use opcodeRows
+from X86.Proofs.Encode.Terms.Tables use tables
+from X86.Syntax.General use Sign
+from X86.Syntax.Operand use Cond, Encoding, Rounding, TwoOperands
+from X86.Syntax.Simd use IeeePrecision, Precision
+
+unfoldable pub composites : Unit {0}
+unfolding DecodeM.invalid DecodeM.unmodelled DecodeM.mayReject DecodeM.head DecodeM.dialect
+    DecodeM.in64BitMode DecodeM.changeHead DecodeM.hasEmbeddedRounding DecodeM.require
+    DecodeM.mayRejectUnless DecodeM.reservedIf DecodeM.amdMayIgnore DecodeM.operand64 DecodeM.opSize
+    DecodeM.opSizeOrByte DecodeM.opSize32or64 DecodeM.tableOpSize DecodeM.stackOpSize
+    DecodeM.branchOpSize DecodeM.lengthCode DecodeM.length DecodeM.vexLength DecodeM.segFor
+    DecodeM.dataSeg DecodeM.regOrMem DecodeM.skipOperand Field.reachable Field.opSize16or32
+    Field.reg Field.regGpr Field.rmGpr Field.opcodeGpr Field.vvvvGpr Field.rmReg Field.opcodeReg
+    Field.rm Field.rmSource Field.regMem16 Field.gprMem Field.imm8 Field.controlByte Field.regSource
+    Field.immSource Field.fullImm Field.byteImm Field.lock Field.rmwDest Field.rmOperands
+    Field.rmwOperands Field.ignoringOperand Field.cond Field.apxBit Field.nd Field.nf
+    Field.flagEffect Field.ndd Field.gprDest Field.nddOperands Field.vec Field.vvvvVec Field.is4
+    Field.vecMem Field.threeBits Field.mmxReg Field.mmxRm Field.mmxMem Field.maskReg Field.vvvvMask
+    Field.maskField Field.mergeMask Field.masking Field.memOrBroadcast Field.vecSource
+    Field.embedded Field.er Field.sae Field.ignoredEr Field.noEr Field.floatSource Field.floatScalar
+    Field.encoding Field.form Field.unary Field.packed Field.unmasked Field.scalarSource
+    Field.scalar Field.vecDest Field.maskOperands Field.merged Field.mergeInto Field.isMmx
+    Field.orMmx GeneralField.movbeStore GeneralField.exchanged GeneralField.registerPair
+    GeneralField.dfv GeneralField.multiplyBy GeneralField.bitIndex GeneralField.setOrSetzu
+    GeneralField.tracking GeneralField.farConstant GeneralField.rep GeneralField.times
+    GeneralField.portSize GeneralField.loadableSeg GeneralField.segReg SimdField.scalarForm
+    SimdField.imm6 SimdField.neededMask SimdField.shifted SimdField.intPredicate
+    SimdField.signedPredicate SimdField.unsignedPredicate SimdField.maskPair SimdField.strControl
+    SimdField.shiftedUnmasked SimdField.gprToMask SimdField.intoMask SimdField.floatPredicate
+    SimdField.checkComxLength SimdField.getmantOp SimdField.selection SimdField.rangeOp
+    SimdField.minmaxOp SimdField.bf16Sae SimdField.sha1Stage SimdField.tileReg SimdField.tileRm
+    SimdField.vvvvTile SimdField.rowInReg SimdField.rowInImm SystemField.stackPos
+    SystemField.x87Opcode SystemField.x87Layout SystemField.zeroUpper SystemField.controlNumber
+    SystemField.controlReg SystemField.debugReg SystemField.checkMsrImmW SystemField.modeSize
+composites = tt
+
+-- ## What the simulation gives up on
+
+-- This includes rejecting the instruction.
+abbrev pub no_parse : {A : Type 0} (parser : Parser A) → Reader (DecodeM.parse parser)
+no_parse _ = unsupported _
+
+abbrev pub no_change : (change : DecodeState → DecodeState) → Reader (DecodeM.change change)
+no_change _ = unsupported _
+
+abbrev no_promoted_move :
+    (condition : Cond) (size : Size16Up) → Reader (GeneralField.promotedMove condition size)
+no_promoted_move _ _ = unsupported _
+
+-- ## The rules
+
+pub ruleset simple_rules = (monad_rules, read_vendor, read_consume, read_modrm, read_address,
+    read_number, read_gpr, read_sized_register, reg_number, rm_number, checked_rm_number,
+    vvvv_number, opcode_number, read_gpr_beside_vector, read_vector_reg, read_vector_rm,
+    read_below_eight, read_mask_reg, read_mask_rm, read_unsigned, read_signed, read_signed_byte,
+    read_distance, read_address_size, no_parse, no_change)
+
+mod _ where
+  unfolding composites
+
+  read_or_invalid : {A : Type 0} (value : Option A) → Reader (DecodeM.orInvalid value)
+  unfolding DecodeM.orInvalid
+  read_or_invalid none = unsupported _
+  read_or_invalid (some value) = read_pure value
+
+  read_by_encoding : {A : Type 0} (legacy vex evex : DecodeM A)
+      → Reader legacy
+      → Reader vex
+      → Reader evex
+      → Reader (Field.byEncoding legacy vex evex)
+  unfolding Field.byEncoding
+  read_by_encoding {A} legacy vex evex for_legacy for_vex for_evex =
+      read_bind _ _ (hlevel monad_rules) λ head. for_encoding head.encoding
+    where
+      for_encoding : (encoding : Encoding)
+          → Reader {A = A} (elim encoding [
+            | Encoding.legacy ↦ legacy
+            | Encoding.vex ↦ vex
+            | Encoding.evex ↦ evex
+          ])
+      for_encoding Encoding.legacy = for_legacy
+      for_encoding Encoding.vex = for_vex
+      for_encoding Encoding.evex = for_evex
+
+  read_in_place : {size : Size} (operands : TwoOperands size) → Reader (Field.inPlace operands)
+  unfolding Field.inPlace
+  read_in_place (TwoOperands.reg _ _) = read_pure _
+  read_in_place (TwoOperands.mem _ _) = hlevel simple_rules
+
+  read_grid : (precision : Precision) → Reader (SimdField.grid precision)
+  unfolding SimdField.grid
+  read_grid Precision.bfloat16 = unsupported _
+  read_grid _ = hlevel simple_rules
+
+  read_rounding :
+      (size : Size32Up) (to : IeeePrecision) → Reader (SimdField.fromGprRounding size to)
+  unfolding SimdField.fromGprRounding
+  read_rounding Size32Up.b32 IeeePrecision.double = hlevel simple_rules
+  read_rounding _ _ = hlevel simple_rules
+
+  read_from_integer : (sign : Sign) (to : IeeePrecision) → Reader (SimdField.convertFromGpr sign to)
+  unfolding SimdField.convertFromGpr
+  read_from_integer _ to = read_bind _ _ (hlevel simple_rules) λ size.
+      read_bind _ _ (read_rounding size to) (elim [
+        | Rounding.mxcsr ↦ hlevel (simple_rules, read_or_invalid, read_by_encoding)
+        | _ ↦ unsupported _
+      ])
+
+  read_to_halves : Reader SimdField.convertToHalves
+  unfolding SimdField.convertToHalves
+  read_to_halves = read_bind _ _ (hlevel simple_rules) (elim [
+    | Rounding.mxcsr ↦ hlevel (simple_rules, read_or_invalid, read_by_encoding)
+    | _ ↦ unsupported _
+  ])
+
+pub table : Table opcodeRows
+unfolding composites tables
+table = hlevel (no_rows, next_row, no_lines, next_line, simple_rules, read_or_invalid,
+    read_by_encoding, read_in_place, read_grid, read_signed Size.b8, read_signed Size.b16,
+    read_signed Size.b32, read_signed_byte Size.b16, read_from_integer, read_to_halves,
+    unsupported DecodeM.vsib, unsupported SimdField.evexTileRm, unsupported DecodeM.moffs,
+    unsupported SimdField.tileAddress, no_promoted_move)
+
+-- With this unfolded, these readers run.
+unfoldable pub table_readers : Unit {0}
+unfolding table read_or_invalid read_by_encoding read_in_place read_grid read_rounding
+    read_from_integer read_to_halves
+table_readers = tt

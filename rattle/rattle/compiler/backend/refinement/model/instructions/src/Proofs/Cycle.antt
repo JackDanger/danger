@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for a whole cycle: fetching an instruction, and running it.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleLemmas.Processor use Core, State
+from RattleX86Execution.Environment use
+    CanFaultAfterStores, CanPage, Environment, IsPaging, OnlyPages, SavingWp, Wp, context_of
+from RattleX86Execution.Proofs.Representation use Represents_is_user
+from RattleX86Execution.Proofs.Rules use
+    CanFault_of_stores, Wp-Yields, Wp-bind, Wp_of_same_tree, Wp_weaken
+from RattleX86Execution.Proofs.Saving use saving_wp-bind
+from RattleX86Execution.Proofs.Trees use
+    TreeWp-ask, TreeWp-bind, TreeWp-raise, TreeWp-ret, TreeWp_weaken
+from RattleX86Execution.Representation use
+    ExecutesRestartably, MayLeaveFlags, Meaning, Represents, View, without_memory
+from RattleX86Execution.Trees use TreeWp, saving_wp
+from RattleX86Execution.User use IsEnabled, IsUserState
+from RattleX86Instructions.Cycle use
+    IsAt, TreeLeadsTo, after_fetch, arrives, fetches, pages, translates
+from RattleX86Instructions.Proofs.Checks use Yields-singleStep, run_untracked
+from RattleX86Instructions.Proofs.Fetching use LeadsTo-instructionCycle, fixed_part-after_fetch
+from RattleX86Instructions.Proofs.Vectors.Units use CanEnter_of_enabled
+from RattleX86Instructions.Vectors use enables_unit
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat
+from X86.Cycle use instructionCycle, singleStep
+from X86.Init use false, some, true, ◌≡◌
+from X86.Insn.ExecUnit use Instr-unit
+from X86.Insn.Instr use dispatch, run
+from X86.Machine.Prog use Prog
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>=◌, ◌>>◌
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Encoding
+from std.Path use ◌∙◌
+
+-- ## Skipping the fetch
+
+mod _ {env : Environment} {memory : Contents} (can_page : CanPage env memory) {A : Type 0}
+    {rest : Prog A} where
+  pub TreeWp-TreeLeadsTo : {Then : A → Contents → Type 0} {tree : Prog A}
+      → TreeLeadsTo env memory rest tree
+      → TreeWp env.space (λ fault last. IsPaging env last fault) rest memory Then
+      → TreeWp env.space (λ fault last. IsPaging env last fault) tree memory Then
+  TreeWp-TreeLeadsTo (arrives same) holds = rw same holds
+  TreeWp-TreeLeadsTo (pages permitted may_page) _ =
+      TreeWp-raise (IsPaging.paged_out permitted (can_page.out may_page))
+  TreeWp-TreeLeadsTo (translates allowed later) holds =
+      TreeWp-ask allowed λ found fits. TreeWp-TreeLeadsTo (later found fits) holds
+  TreeWp-TreeLeadsTo (fetches allowed later) holds =
+      TreeWp-ask allowed λ _ same. rw (← same) (TreeWp-TreeLeadsTo later holds)
+
+  mod _ (Faults : Exception → Regs → Contents → Type 0) (saved : Regs)
+      (only_pages : OnlyPages env Faults saved) (Then : A → Regs → Contents → Type 0)
+      (holds : saving_wp env.space Faults Then rest saved memory) where
+    saving_wp-TreeLeadsTo : {tree : Prog A}
+        → TreeLeadsTo env memory rest tree
+        → saving_wp env.space Faults Then tree saved memory
+    saving_wp-TreeLeadsTo (arrives same) = rw same holds
+    saving_wp-TreeLeadsTo (pages permitted may_page) =
+        only_pages.1 _ memory (IsPaging.paged_out permitted (can_page.out may_page))
+    saving_wp-TreeLeadsTo (translates allowed later) =
+        (allowed, λ found fits. saving_wp-TreeLeadsTo (later found fits))
+    saving_wp-TreeLeadsTo (fetches allowed later) =
+        (allowed, λ _ same. rw (← same) (saving_wp-TreeLeadsTo later))
+
+-- ## Cycles
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} {instruction : Instr} {end : ℕ} where
+  pub Wp-instructionCycle :
+      {view : View} {encoding : Encoding} {meaning : Meaning view.isa} {core : Core view.isa}
+      {pc : ℕ} {after : State view.isa}
+      (executes : ExecutesRestartably view encoding meaning instruction)
+      → enables_unit encoding (Instr-unit instruction) ≡ true
+      → IsEnabled env.start encoding
+      → Represents view env core pc regs memory
+      → CanFaultAfterStores env (executes.overwrites.is_written (without_memory core)) memory
+      → MayLeaveFlags view env (view.forget executes.is_lost core.flags)
+      → IsAt env regs memory instruction end
+      → meaning end core ≡ some after
+      → after.pc < 2 ^ 47
+      → Wp env instructionCycle regs memory λ _. Represents view env after.core after.pc
+  unfolding dispatch
+  Wp-instructionCycle {view} {encoding} {core} {after} executes has_unit is_enabled represents
+        can_fault may_leave is_at succeeds is_low =
+      let is_user = Represents_is_user represents in
+      let (next, is_end, leads) = LeadsTo-instructionCycle is_user is_at in
+      let fetched : Represents view env core end (after_fetch regs next) memory =
+        assumption (fixed_part-after_fetch is_user next ∙ represents.same_fixed) in
+      let runs : Wp env (run instruction) (after_fetch regs next) memory
+          (λ _. Represents view env after.core after.pc) =
+        Wp_of_same_tree {other = dispatch instruction}
+          (run_untracked {context = context_of env} env.is_user instruction (after_fetch regs next))
+          (Wp-bind (
+            CanEnter_of_enabled encoding _ has_unit fetched is_enabled _ (
+              executes.out env is_enabled core end _ memory after fetched can_fault may_leave
+                succeeds is_low))) in
+      let retires : Wp env (do run instruction; singleStep instruction regs) (after_fetch regs next)
+          memory (λ _. Represents view env after.core after.pc) =
+        Wp-bind (
+          Wp_weaken runs λ _ _ _ last.
+            Wp-Yields
+              (Yields-singleStep instruction is_user (Represents_is_user last).no_single_step)
+              last) in
+      record {
+        out = TreeWp-TreeLeadsTo (CanFault_of_stores can_fault).can_page leads.out retires.out;
+      }
+
+  pub SavingWp-instructionCycle :
+      {Faults : Exception → Regs → Contents → Type 0} {saved : Regs}
+      {Then : Unit → Regs → Regs → Contents → Type 0}
+      → IsUserState regs
+      → CanPage env memory
+      → IsAt env regs memory instruction end
+      → OnlyPages env Faults saved
+      → ((next : Bits 64)
+          → toNat next ≡ end
+          → SavingWp env Faults
+              (run instruction)
+              saved
+              (after_fetch regs next)
+              memory
+              λ _ left after last. (after.systemFlags.tf ≡ false) × Then tt left after last)
+      → SavingWp env Faults instructionCycle saved regs memory Then
+  unfolding ◌>>=◌
+  SavingWp-instructionCycle {Faults} {saved} {Then} is_user can_page is_at only_pages runs =
+      let (next, is_end, leads) = LeadsTo-instructionCycle is_user is_at in
+      let Retired = λ (it : Unit {0} × Regs) (left : Regs). Then tt left it.1 in
+      let retires =
+        saving_wp-bind env.space Faults
+          (λ (it : Unit {0} × Regs) left last. (it.1.systemFlags.tf ≡ false) × Retired it left last)
+          Retired (λ it. singleStep instruction regs (context_of env) it.1)
+          (λ it _ _ ran.
+            rw
+              (Yields-singleStep {context = context_of env} {regs = it.1} instruction is_user
+                ran.0).out
+              ran.1)
+          (run instruction (context_of env) (after_fetch regs next)) saved memory
+          (runs next is_end).out in
+      record {
+        out = saving_wp-TreeLeadsTo can_page Faults saved only_pages Retired retires leads.out;
+      }
+
+-- ## The tree that the machine runs
+
+mod _ {env : Environment} {action : Sem Unit} {memory : Contents} where
+  unfolding Sem.run
+
+  pub TreeWp-run : {Then : Regs → Contents → Type 0}
+      → Wp env action env.start memory (λ _. Then)
+      → TreeWp env.space
+          (λ fault last. IsPaging env last fault)
+          (Sem.run action env.cpu env.start)
+          memory Then
+  TreeWp-run holds = TreeWp-bind (TreeWp_weaken holds.out λ _ _. TreeWp-ret)
+
+  pub saving_wp-run :
+      {Faults : Exception → Regs → Contents → Type 0} {saved : Regs}
+      {Then : Regs → Regs → Contents → Type 0}
+      → SavingWp env Faults action saved env.start memory (λ _ left after. Then after left)
+      → saving_wp env.space Faults Then (Sem.run action env.cpu env.start) saved memory
+  saving_wp-run {Faults} {saved} {Then} holds =
+      saving_wp-bind env.space Faults (λ it. Then it.1) Then (λ it. Prog.ret it.1)
+        (λ _ _ _ ended. ended) (action (context_of env) env.start) saved memory holds.out

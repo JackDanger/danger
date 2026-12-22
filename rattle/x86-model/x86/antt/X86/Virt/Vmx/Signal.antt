@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Signals that reach a processor in VMX non-root operation. SDM 3C 28.2 and 32.6.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Delivery.FredDelivery.{Fred-eventData}
+use X86.Init.{[], eqBits, false, none, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌||◌, ◌∷◌}
+use X86.Machine.Accept.{Regs-masks}
+use X86.Machine.ApicRules.{Apic-deliverable, Apic-dispatch}
+use X86.Machine.Guest.Arrival.{Arrival}
+use X86.Machine.Guest.Arrival.Arrival.{
+  doorbell, init, interrupt, nmi, owed, preemption, sipi, user, virtualNmi,
+}
+use X86.Machine.Guest.VmxRoute.{VmxGuest-notifies}
+use X86.Machine.Prog.Unmodelled.{system}
+use X86.Machine.Request.Req.{readApic}
+use X86.Sem.Registers.{writeApic}
+use X86.Sem.Sem.{Sem, anyOf, ask, pure, regs, stuck, unlessShown, when, ◌>>=◌, ◌>>◌}
+use X86.State.Apic.{Apic}
+use X86.State.Interrupt.{Interrupt, vector as Interrupt-vector}
+use X86.State.Interrupt.Interrupt.{external, nmi}
+use X86.State.Vmcs
+use X86.State.Vmcs.{notificationVector}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxExit
+use X86.State.VmxExit.{VmxExit}
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.Option
+use X86.Virt.Common.{ActivityState, Virt-resume}
+use X86.Virt.Vmx.Apic.{VmxGuest-changingApic, VmxGuest-takePosted}
+use X86.Virt.Vmx.Event.{VmxGuest-signalWord}
+use X86.Virt.Vmx.Format.{VmxGuest-setGuest}
+use X86.Virt.Vmx.Timer.{VmxGuest-awoken}
+
+unfoldable pub VmxGuest-notification : (g : VmxGuest) → Bits 8
+VmxGuest-notification g = Bits.zext 8 (Vmcs.get g.vmcs notificationVector)
+
+unfoldable pub VmxGuest-withoutNotification : (g : VmxGuest) (a : Apic) → Apic
+VmxGuest-withoutNotification g a =
+    if ! VmxGuest-notifies g (VmxGuest-notification g)
+    then a
+    else record a { irr = Bits.setBit a.irr (Bits.toNat (VmxGuest-notification g)) false }
+
+-- Take an interrupt from the APIC or an external controller. The notification vector stays
+-- pending for its own arrival, and hides lower vectors only if an ExtINT is pending.
+unfoldable pub VmxGuest-acknowledge : (g : VmxGuest) → Sem Interrupt
+VmxGuest-acknowledge g = do
+  a ← ask readApic
+  r ← regs
+  let earlier = if Option.isSome a.extIntPending then a else VmxGuest-withoutNotification g a
+  let offered =
+      Option.filter (λ v. ! Regs-masks r v && ! VmxGuest-notifies g v) (Apic-deliverable earlier)
+  let fromApic =
+      Option.isSome offered || (Option.any (Regs-masks r) (Apic-deliverable a) && a.priorityRaced)
+  direct ← if fromApic then anyOf none [ a.extIntPending ] else pure a.extIntPending
+  let vector = Option.getD (Option.or direct offered) a.spuriousVector
+  writeApic λ b.
+      if Option.isSome direct then record b { extIntPending = none }
+      else if Option.isSome offered then Apic-dispatch b vector
+      else record b { priorityRaced = false }
+  pure (external vector)
+
+-- The notification of posted interrupts does not exit, and does not end HLT.
+unfoldable pub VmxGuest-processPosted : (g : VmxGuest) {α : Type 0} (began : ActivityState) → Sem α
+VmxGuest-processPosted g began = do
+  awake ← VmxGuest-awoken g
+  VmxGuest-setGuest (← VmxGuest-changingApic awake (VmxGuest-takePosted awake))
+  Virt-resume began
+
+-- An ExtINT or a spurious interrupt may have the notification's vector.
+unfoldable pub VmxGuest-exitingInterrupt : (g : VmxGuest) (began : ActivityState) → Sem Interrupt
+VmxGuest-exitingInterrupt g began = do
+  e ← VmxGuest-acknowledge g
+  when (VmxGuest-notifies g (Interrupt-vector e)) (VmxGuest-processPosted g began)
+  pure e
+
+unfoldable pub VmxGuest-exitOnArrival :
+    (g : VmxGuest) (began : ActivityState) → Arrival → Sem VmxExit
+VmxGuest-exitOnArrival g began init = do
+  writeApic λ a. record a { initPending = false }
+  pure (VmxExit.plain VmxExit.init)
+VmxGuest-exitOnArrival g began sipi = do
+  let page = (← ask readApic).sipiVector
+  when (Option.isNone page) (Virt-resume began)
+  writeApic λ a. record a { sipiVector = none }
+  unlessShown Choice.parkedInitKept (writeApic λ a. record a { initPending = false })
+  pure (record (VmxExit.plain VmxExit.sipi) { qualification = Option.map (Bits.zext 64) page })
+VmxGuest-exitOnArrival g began nmi = do
+  let sources = (← ask readApic).nmiSources
+  writeApic λ a.
+      let later = a.nmiSources &&& ~~~ sources in
+      record a { nmiPending = later != 0 # 16; nmiSources = later }
+  pure (record (VmxExit.qualified VmxExit.exception (← Fred-eventData (nmi sources))) {
+    event = (← VmxGuest-signalWord g (nmi sources));
+  })
+VmxGuest-exitOnArrival g began user = stuck system
+VmxGuest-exitOnArrival g began virtualNmi = stuck system
+VmxGuest-exitOnArrival g began owed = stuck system
+VmxGuest-exitOnArrival g began preemption = stuck system
+VmxGuest-exitOnArrival g began doorbell = do
+  writeApic λ x. Apic-dispatch x (VmxGuest-notification g)
+  VmxGuest-processPosted g began
+VmxGuest-exitOnArrival g began interrupt = do
+  event ←
+      if Vmcs-has g.vmcs VmxControl.acknowledge
+      then do VmxGuest-signalWord g (← VmxGuest-exitingInterrupt g began)
+      else pure none
+  pure (record (VmxExit.plain VmxExit.interrupt) { event = event })

@@ -1,0 +1,453 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `ending` finds is what the code after a call returns.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Action, Context, as_bool, gives, has_type
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, finish_with, normally, or_fault,
+    returned_value, returning, run_action, run_body
+from RattleDenotation.Expressions use Locals, evaluate, gives_in, read, read_as, update
+from RattleLanguage.Operators use binary_mode, binary_value
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Local, Operand, Rvalue, Statement, Ty, add, assign, binary, bit_xor, block,
+    constant, copy, exit, label, mul, operand, return, skip, strict, unreachable, wrapping, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Agreement use accepts, finish_with-accepts
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleMirOptimizer.Proofs.Renaming use Kept, kept_found, unchanged
+from RattleRecursion.Owed use
+    Ending, Held, Holds, Join, Operation, Owed, after_call, earlier, elsewhere, ending,
+    exclusive_or, held_by, holding, in_both, is_first_test, is_form_of, is_same_type, is_truth,
+    join_of, joined, joins, just_result, product, push, result, returned, sum, type_of
+from RattleRecursion.Proofs.Gatherer use is_plain, run_plain
+from RattleRecursion.Proofs.Joins use form_swaps, form_wraps
+from RattleRecursion.Proofs.Locals use both_hold, same_type_lem
+from RattleRecursion.Proofs.Setup use
+    Case, Comes, Describes, IsResult, LeadsTo, amount, total, types, value_of
+from RattleTrees.Node use fault, ret
+from RattleTrees.Proofs.Tree use again, fault-bind, node-root, pure-bind, root-node
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+faults_on : {A B : Type 0} (code : Code A) (next : A → Code B)
+    → root code ≡ fault
+    → root (code >>= next) ≡ fault
+faults_on code next p =
+    ap root ((λ i. (sym (node-root code) ∙ ap node p) i >>= next) ∙ fault-bind next)
+    ∙ root-node fault
+
+if_found : {A : Type 0} (test : Bool) (it : Option A) (a : A)
+    → cond test it none ≡ some a
+    → (test ≡ true) × (it ≡ some a)
+if_found true _ _ p = (refl, p)
+if_found false _ a never = absurd (none-ne-some a never)
+
+gives_plainly : (operation : Operation) (operator : BinaryOp) (value : Value)
+    → is_form_of operation operator ≡ true
+    → gives_in (binary_mode operator) value ≡ gives value
+gives_plainly sum (add strict) _ _ = refl
+gives_plainly sum (add wrapping) _ _ = refl
+gives_plainly product (mul strict) _ _ = refl
+gives_plainly product (mul wrapping) _ _ = refl
+gives_plainly exclusive_or bit_xor _ _ = refl
+gives_plainly _ _ _ never = absurd (false≢true never)
+
+only_unit :
+    (context : Context) (value : Value) → has_type context value Ty.unit ≡ true → value ≡ Value.unit
+only_unit _ Value.unit _ = refl
+only_unit _ _ never = absurd (false≢true never)
+
+is_bool : (value : Value) (b : Bool) → as_bool value ≡ some b → value ≡ Value.bool b
+is_bool (Value.bool own) b p = ap Value.bool (some-injective own b p)
+is_bool _ b never = absurd (none-ne-some b never)
+
+reads_truth : (context : Context) (locals : Locals) (tested : Option Bool) (ty : Ty) (bits : ℕ)
+    → is_truth tested ty bits ≡ true
+    → (b : Bool) × (tested ≡ some b)
+      × (read context locals (constant ty bits) ≡ some (Value.bool b))
+reads_truth context locals (some true) Ty.bool bits p =
+    (true, refl, λ i. read context locals (constant Ty.bool ((eqb-eq-true_iff bits 1).0 p i)))
+reads_truth context locals (some false) Ty.bool bits p =
+    (false, refl, λ i. read context locals (constant Ty.bool ((eqb-eq-true_iff bits 0).0 p i)))
+reads_truth _ _ _ _ _ never = absurd (false≢true never)
+
+both_just :
+    (a b : Option Owed) (owed : Owed) → in_both a b ≡ some owed → (a ≡ some owed) × (b ≡ some owed)
+both_just (some just_result) (some just_result) _ p = (p, p)
+both_just _ _ owed never = absurd (none-ne-some owed never)
+
+tests_result : (it : Held) (first : Bool)
+    → elim it as (λ _. Bool) [ result ↦ first | _ ↦ false ] ≡ true
+    → it ≡ result
+tests_result result _ _ = refl
+tests_result _ _ never = absurd (false≢true never)
+
+mod _ (c : Case) (before : Locals) (answer : Value) where
+  describes_operand : (holds : Holds) (locals : Locals)
+      → Describes c before answer holds locals
+      → (it : Operand)
+      → Kept (read c.context locals it) (value_of c before answer (held_by holds it))
+  describes_operand _ _ h (copy x) = h.0 x
+  describes_operand holds locals h (constant ty bits) = by_test (is_truth holds.tested ty bits) refl
+    where
+      by_test : (b : Bool)
+          → is_truth holds.tested ty bits ≡ b
+          → Kept
+              (read c.context locals (constant ty bits))
+              (value_of c before answer (cond b result (earlier (constant ty bits))))
+      by_test true p =
+          let (b, tested, is) = reads_truth c.context locals holds.tested ty bits p in
+          unchanged (is ∙ λ i. some (sym (h.1 b tested) i))
+      by_test false _ = unchanged refl
+
+  describes_update : (holds : Holds) (locals : Locals) (x : Local) (it : Held) (value : Value)
+      → value_of c before answer it ≡ some value
+      → Describes c before answer holds locals
+      → Describes c before answer (holding holds x it) (update locals x value)
+  describes_update holds locals x it value p h = (λ y. by_test y (eqb y x), h.1)
+    where
+      by_test : (y : Local) (b : Bool)
+          → Kept
+              (cond b (some value) (locals y))
+              (value_of c before answer (cond b it (holds.at y)))
+      by_test _ true = unchanged (sym p)
+      by_test y false = h.0 y
+
+  joins_held : (it : Join) (operator : BinaryOp) (left right held : Held) (a b value : Value)
+      → c.join ≡ some it
+      → is_form_of it.operation operator ≡ true
+      → has_type c.context a (type_of it.word) ≡ true
+      → value_of c before answer left ≡ some a
+      → value_of c before answer right ≡ some b
+      → binary_value operator a b ≡ some value
+      → join_of left right ≡ some held
+      → value_of c before answer held ≡ some value
+  joins_held it operator result (earlier other) held a b value is form typed p q found same =
+      ap (value_of c before answer) (sym (some-injective (joined other) held same))
+      ∙ (λ i. bind (q i) λ x. total (is i) x (some-injective answer a p i))
+      ∙ form_swaps c.context it.word it.operation operator a b value form typed found
+  joins_held it operator (earlier other) result held a b value is form typed p q found same =
+      ap (value_of c before answer) (sym (some-injective (joined other) held same))
+      ∙ (λ i. bind (p i) λ x. total (is i) x (some-injective answer b q i))
+      ∙ form_wraps c.context it.word it.operation operator a b value form typed found
+  joins_held _ _ _ _ held _ _ _ _ _ _ _ _ _ never = absurd (none-ne-some held never)
+
+  joins_operands :
+      (join : Option Join) (operator : BinaryOp) (ty : Ty) (left right : Operand) (holds : Holds)
+      (locals : Locals) (held : Held) (action : Action)
+      → c.join ≡ join
+      → Describes c before answer holds locals
+      → joins join operator ty ≡ true
+      → join_of (held_by holds left) (held_by holds right) ≡ some held
+      → evaluate c.context locals (binary operator ty left right) ≡ some action
+      → (value : Value) × (action ≡ ret value) × (value_of c before answer held ≡ some value)
+  joins_operands none _ _ _ _ _ _ _ _ _ _ never _ _ = absurd (false≢true never)
+  joins_operands (some it) operator ty left right holds locals held action is h may same found =
+      let (form, same_type) =
+        both_hold (is_form_of it.operation operator) (is_same_type ty (type_of it.word)) may in
+      let (a, read_left, later) = bind_found (read_as c.context locals ty left) _ found in
+      let (b, read_right, last) = bind_found (read c.context locals right) _ later in
+      let (value, computed, given) = bind_found (binary_value operator a b) _ last in
+      let (own, is_own, checked) = bind_found (read c.context locals left) _ read_left in
+      let (typed, equal) = only_if_found (has_type c.context own ty) own checked in
+      (value,
+        sym (
+          some-injective (ret value) action
+            (sym (gives_plainly it.operation operator value form) ∙ given)),
+        joins_held it operator (held_by holds left) (held_by holds right) held a b value is form
+          ((λ i.
+              has_type c.context (sym equal i)
+                (sym (same_type_lem ty (type_of it.word) same_type) i))
+            ∙ typed)
+          (kept_found (describes_operand holds locals h left) (is_own ∙ λ i. some (equal i)))
+          (kept_found (describes_operand holds locals h right) read_right) computed same)
+
+mod _ (c : Case) (before : Locals) (answer : Value) (is_result : IsResult c answer)
+    (owed : Owed) where
+  abbrev run : Body → Locals → Code Flow
+  run = run_body c.context (types c)
+
+  abbrev Arrives : (next : Ending) (exits : ℕ → Ending) → Code Flow → Type 0
+  Arrives = Comes c before answer owed
+
+  returns_owed : (held : Held) (value : Value)
+      → returned c.f.result held ≡ some owed
+      → value_of c before answer held ≡ some value
+      → IsResult c value
+      → amount c before answer owed ≡ some value
+  returns_owed result _ p q _ =
+      ap (amount c before answer) (sym (some-injective just_result owed p)) ∙ q
+  returns_owed (joined other) _ p q _ =
+      ap (amount c before answer) (sym (some-injective (Owed.joined_with other) owed p)) ∙ q
+  returns_owed (earlier _) value p _ typed =
+      let (is_unit, same) = only_if_found (is_same_type c.f.result Ty.unit) just_result p in
+      let unit_type = same_type_lem c.f.result Ty.unit is_unit in
+      let as_unit = λ (it : Value) (q : IsResult c it).
+        only_unit c.context it (sym (ap (has_type c.context it) unit_type) ∙ q) in
+      ap (amount c before answer) (sym same) ∙ λ i.
+      some ((as_unit answer is_result ∙ sym (as_unit value typed)) i)
+
+  mod _ (next : Ending) (exits : ℕ → Ending) where
+    arrives_at :
+        {code other : Code Flow} → code ≡ other → Arrives next exits other → Arrives next exits code
+    arrives_at p = subst (Arrives next exits) (sym p)
+
+    faulting : {code : Code Flow} → code ≡ node fault → Arrives next exits code
+    faulting p = inl (ap root p ∙ root-node fault)
+
+    -- What follows a flow arrives, if the flow leads there.
+    arrives_after :
+        (inner : Ending) (inner_exits : ℕ → Ending) (code : Code Flow) (rest : Flow → Code Flow)
+        → ((flow : Flow)
+            → LeadsTo c before answer owed inner inner_exits flow
+            → Arrives next exits (rest flow))
+        → Arrives inner inner_exits code
+        → Arrives next exits (code >>= rest)
+    arrives_after _ _ code rest _ (inl p) = inl (faults_on code rest p)
+    arrives_after _ _ _ rest later (inr (flow, p, leads)) =
+        arrives_at ((λ i. p i >>= rest) ∙ pure-bind flow rest) (later flow leads)
+
+    abbrev Follows : Body → Type 0
+    Follows rest =
+        (holds : Holds) (locals : Locals)
+        → ending c.join c.f.result next exits rest holds ≡ some owed
+        → Describes c before answer holds locals
+        → Arrives next exits (run rest locals)
+
+    then_rest : (rest : Body)
+        → Follows rest
+        → (code : Code Flow) → Arrives (ending c.join c.f.result next exits rest) exits code
+        → Arrives next exits (code >>= and_then (run rest))
+    then_rest rest later code =
+        arrives_after (ending c.join c.f.result next exits rest) exits code (and_then (run rest))
+          (elim [
+            | normally locals ↦ λ it. later it.0 locals it.1 it.2
+            | exiting depth locals ↦ λ it. inr (exiting depth locals, refl, it)
+            | returning value ↦ λ it. inr (returning value, refl, it)
+          ])
+
+    written : (x : Local) (value : Value) (rest : Body) (locals : Locals)
+        → Arrives next exits (run rest (update locals x value))
+        → Arrives next exits
+            (finish_with c.context (types c) locals x value >>= and_then (run rest))
+    written x value rest locals later =
+        arrives_at
+          (λ i. finish_with-accepts c.context (types c) locals x value i >>= and_then (run rest))
+          (by_test (accepts c.context (types c) x value))
+      where
+        by_test : (b : Bool)
+            → Arrives next exits (
+                cond b (pure (normally (update locals x value))) (node fault)
+                >>= and_then (run rest))
+        by_test true = arrives_at (pure-bind _ (and_then (run rest))) later
+        by_test false = faulting (fault-bind (and_then (run rest)))
+
+    evaluated : (x : Local) (e : Rvalue) (rest : Body) (locals : Locals)
+        → is_plain e ≡ true
+        → ((action : Action)
+            → evaluate c.context locals e ≡ some action
+            → (value : Value) × (action ≡ ret value)
+              × Arrives next exits (run rest (update locals x value)))
+        → Arrives next exits (run (assign x e ⨾ rest) locals)
+    evaluated x e rest locals plain later =
+        arrives_at (run_plain c.context (types c) x e rest locals plain) (by_action _ refl)
+      where
+        by_action : (found : Option Action)
+            → evaluate c.context locals e ≡ found
+            → Arrives next exits (
+                run_action found
+                >>= finish_with c.context (types c) locals x
+                >>= and_then (run rest))
+        by_action none _ = faulting (
+            (λ i. fault-bind (finish_with c.context (types c) locals x) i >>= and_then (run rest))
+            ∙ fault-bind (and_then (run rest)))
+        by_action (some action) p =
+            let finish = finish_with c.context (types c) locals x in
+            let (value, is, arrives) = later action p in
+            arrives_at
+              (ap (λ it. it >>= and_then (run rest))
+                ((λ i. run_action (some (is i)) >>= finish) ∙ pure-bind value finish))
+              (written x value rest locals arrives)
+
+    pub comes_out_of_block : (code : Code Flow)
+        → Comes c before answer owed next (push next exits) code
+        → Comes c before answer owed next exits (code >>= λ flow. pure (after_block flow))
+    comes_out_of_block code =
+        arrives_after next (push next exits) code (λ flow. pure (after_block flow))
+          (elim [
+            | normally locals ↦ λ it. inr (normally locals, refl, it)
+            | exiting zero locals ↦ λ it. inr (normally locals, refl, it)
+            | exiting (suc depth) locals ↦ λ it. inr (exiting depth locals, refl, it)
+            | returning value ↦ λ it. inr (returning value, refl, it)
+          ])
+
+    pub comes_out_of_loop : (round : Locals → Code (Locals ⊎ Flow)) (code : Code Flow)
+        → Comes c before answer owed elsewhere (push elsewhere exits) code
+        → Comes c before answer owed next exits
+            (code >>= λ flow. again round (after_iteration flow))
+    comes_out_of_loop round code =
+        arrives_after elsewhere (push elsewhere exits) code
+          (λ flow. again round (after_iteration flow))
+          (elim [
+            | normally _ ↦ λ never. absurd (none-ne-some owed never.1)
+            | exiting zero _ ↦ λ never. absurd (none-ne-some owed never.1)
+            | exiting (suc depth) locals ↦ λ it. inr (exiting depth locals, refl, it)
+            | returning value ↦ λ it. inr (returning value, refl, it)
+          ])
+
+    branches : (test : Operand) (on_true on_false : Body) (holds : Holds) (locals : Locals)
+        → is_first_test holds test ≡ true
+        → Describes c before answer holds locals
+        → ((b : Bool)
+            → Describes c before answer (record holds { tested = some b }) locals
+            → Arrives next exits (cond b (run on_true locals) (run on_false locals)))
+        → Arrives next exits (
+            or_fault (bind (read c.context locals test) as_bool) >>= λ b.
+            cond b (run on_true locals) (run on_false locals))
+    branches test on_true on_false holds locals first h arms = by_test _ refl
+      where
+        taking : Bool → Code Flow
+        taking b = cond b (run on_true locals) (run on_false locals)
+
+        by_test : (found : Option Bool)
+            → bind (read c.context locals test) as_bool ≡ found
+            → Arrives next exits (or_fault found >>= taking)
+        by_test none _ = faulting (fault-bind taking)
+        by_test (some b) p =
+            let (value, is_read, is) = bind_found (read c.context locals test) as_bool p in
+            let held = tests_result (held_by holds test) (not (is_some holds.tested)) first in
+            let same = some-injective answer value (
+              sym (ap (value_of c before answer) held)
+              ∙ kept_found (describes_operand c before answer holds locals h test) is_read) in
+            arrives_at (pure-bind b taking) (
+              arms b
+                (h.0, λ it q. same ∙ is_bool value b is ∙ ap Value.bool (some-injective b it q)))
+
+    returns_held : (source : Operand) (rest : Body) (holds : Holds) (locals : Locals)
+        → returned c.f.result (held_by holds source) ≡ some owed
+        → Describes c before answer holds locals
+        → Arrives next exits (run (return source ⨾ rest) locals)
+    returns_held source rest holds locals p h = by_value _ refl
+      where
+        by_value : (found : Option Value)
+            → read c.context locals source ≡ found
+            → Arrives next exits
+                (or_fault (bind found λ value. some (returning value)) >>= and_then (run rest))
+        by_value none _ = faulting (fault-bind (and_then (run rest)))
+        by_value (some value) q = inr (returning value, pure-bind (returning value) _,
+            returns_owed (held_by holds source) value p
+              (kept_found (describes_operand c before answer holds locals h source) q))
+
+  pub ending_comes :
+      (body : Body) (next : Ending) (exits : ℕ → Ending) (holds : Holds) (locals : Locals)
+      → ending c.join c.f.result next exits body holds ≡ some owed
+      → Describes c before answer holds locals
+      → Comes c before answer owed next exits (run_body c.context (types c) body locals)
+  ending_comes skip _ _ holds locals p h = inr (normally locals, refl, (holds, p, h))
+  ending_comes (assign x (operand source) ⨾ rest) next exits holds locals p h =
+      evaluated next exits x (operand source) rest locals refl λ action found.
+        let (value, is_read, given) = bind_found (read c.context locals source) gives found in
+        (value, sym (some-injective (ret value) action given),
+          ending_comes rest next exits (holding holds x (held_by holds source))
+            (update locals x value) p
+            (describes_update c before answer holds locals x (held_by holds source) value
+              (kept_found (describes_operand c before answer holds locals h source) is_read) h))
+  ending_comes (assign x (binary operator ty left right) ⨾ rest) next exits holds locals p h =
+      let (held, may, later) = bind_found _ _ p in
+      let (is_join, same) =
+        if_found (joins c.join operator ty) (join_of (held_by holds left) (held_by holds right))
+          held may in
+      evaluated next exits x (binary operator ty left right) rest locals refl λ action found.
+        let (value, is, held_value) =
+          joins_operands c before answer c.join operator ty left right holds locals held action refl
+            h is_join same found in
+        (value, is,
+          ending_comes rest next exits (holding holds x held) (update locals x value) later
+            (describes_update c before answer holds locals x held value held_value h))
+  ending_comes (block inner ⨾ rest) next exits holds locals p h =
+      let after = ending c.join c.f.result next exits rest in
+      then_rest next exits rest (ending_comes rest next exits) _ (
+        comes_out_of_block after exits (run inner locals)
+          (ending_comes inner after (push after exits) holds locals p h))
+  ending_comes (Statement.cond test on_true on_false ⨾ rest) next exits holds locals p h =
+      let after = ending c.join c.f.result next exits rest in
+      let (first, both) = if_found (is_first_test holds test) _ owed p in
+      let (if_true, if_false) = both_just _ _ owed both in
+      then_rest next exits rest (ending_comes rest next exits) _ (
+        branches after exits test on_true on_false holds locals first h (elim [
+          | true ↦
+              ending_comes on_true after exits (record holds { tested = some true }) locals if_true
+          | false ↦
+              ending_comes on_false after exits (record holds { tested = some false }) locals
+                if_false
+        ]))
+  ending_comes (label _ ⨾ rest) next exits holds locals p h =
+      arrives_at next exits (pure-bind (normally locals) (and_then (run rest)))
+        (ending_comes rest next exits holds locals p h)
+  ending_comes (exit depth ⨾ rest) _ _ holds locals p h =
+      inr (exiting depth locals, pure-bind (exiting depth locals) (and_then (run rest)), (holds, p,
+        h))
+  ending_comes (return source ⨾ rest) next exits holds locals p h =
+      returns_held next exits source rest holds locals p h
+  ending_comes (unreachable ⨾ rest) next exits _ _ _ _ =
+      faulting next exits (fault-bind (and_then (run rest)))
+  ending_comes _ _ _ _ _ never _ = absurd (none-ne-some owed never)
+
+  mod _ (next : Ending) (exits : ℕ → Ending) where
+    pub comes_after_call : (destination : Local) (rest : Body)
+        → ending c.join c.f.result next exits rest (after_call destination) ≡ some owed
+        → Comes c before answer owed next exits (
+            finish_with c.context (types c) before destination answer
+            >>= and_then (run_body c.context (types c) rest))
+    comes_after_call destination rest p =
+        let untouched : Holds = record { at = λ local. earlier (copy local); tested = none } in
+        written next exits destination answer rest before (
+          ending_comes rest next exits (after_call destination) (update before destination answer) p
+            (describes_update c before answer untouched before destination result answer refl
+              (λ _. unchanged refl, λ it never. absurd (none-ne-some it never))))
+
+    pub comes_then : (rest : Body) (code : Code Flow)
+        → Comes c before answer owed (ending c.join c.f.result next exits rest) exits code
+        → Comes c before answer owed next exits
+            (code >>= and_then (run_body c.context (types c) rest))
+    comes_then rest = then_rest next exits rest (ending_comes rest next exits)
+
+  pub comes_to_return : (code : Code Flow)
+      → Comes c before answer owed elsewhere (λ _. elsewhere) code
+      → let whole = code >>= λ flow. or_fault (returned_value c.context c.f.result flow) in
+        (root whole ≡ fault)
+        ⊎ ((value : Value) × (whole ≡ pure value)
+            × IsResult c value
+            × (amount c before answer owed ≡ some value))
+  comes_to_return code (inl p) = inl (faults_on code _ p)
+  comes_to_return _ (inr (normally _, _, never)) = absurd (none-ne-some owed never.1)
+  comes_to_return _ (inr (exiting _ _, _, never)) = absurd (none-ne-some owed never.1)
+  comes_to_return code (inr (returning value, p, leads)) =
+      by_type (has_type c.context value c.f.result) refl
+    where
+      finish : Flow → Code Value
+      finish flow = or_fault (returned_value c.context c.f.result flow)
+
+      by_type : (b : Bool)
+          → has_type c.context value c.f.result ≡ b
+          → (root (code >>= finish) ≡ fault)
+            ⊎ ((last : Value) × ((code >>= finish) ≡ pure last)
+                × IsResult c last
+                × (amount c before answer owed ≡ some last))
+      by_type true q = inr (value,
+          (λ i. p i >>= finish) ∙ pure-bind (returning value) finish ∙ λ i.
+            or_fault (only_if (q i) value),
+          q, leads q)
+      by_type false q = inl (
+          ap root (
+            (λ i. p i >>= finish) ∙ pure-bind (returning value) finish ∙ λ i.
+            or_fault (only_if (q i) value))
+          ∙ root-node fault)

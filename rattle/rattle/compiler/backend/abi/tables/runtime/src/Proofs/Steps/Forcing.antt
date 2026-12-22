@@ -1,0 +1,462 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Following the steps for terms, and resolving the parts that they need.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use has_type
+from RattleLanguage.Options use all, bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use
+    Concrete, GenericArgs, concrete_type, from_args, instance_of, next_arg, no_args, to_args
+from RattleTableRuntime.Contents use Plays, Stands, depth_limit, lists_for, lists_of, step_word
+from RattleTableRuntime.Keys use head_for
+from RattleTableRuntime.Language use force_terms
+from RattleTableRuntime.Meaning use Caller, Memory
+from RattleTableRuntime.Proofs.Rules use Returns, Since, counts, enter, since
+from RattleTableRuntime.Proofs.Steps.Applying use found_value
+from RattleTableRuntime.Proofs.Steps.Constructing use fetches_value
+from RattleTableRuntime.Proofs.Steps.Decoding use as_numbers, decode, first_opcode, same_inside
+from RattleTableRuntime.Proofs.Steps.Frames use
+    HasFrame, Keeps, MayUse, keeps_all, keeps_both, keeps_less, still_framed, unchanged
+from RattleTableRuntime.Proofs.Steps.Lists use
+    Agrees, CanPut, IsStepSlot, after_action, agrees, either_way
+from RattleTableRuntime.Proofs.Steps.Recipes use
+    TypeAt, counts_of, has_arguments, to_args-from_args, type_header_at, type_words_at, unit_fits
+from RattleTableRuntime.Proofs.Steps.Resolving use KeepsOthers, ended, resolve_spec
+from RattleTableRuntime.Proofs.Steps.Running use Cursor, from_depth, run_terms_spec, then_steps
+from RattleTableRuntime.Proofs.Steps.Witnesses use IsRow, as_row, slot_position, terms_within
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Scratch use function_frame, item_frame, part_ring, type_ring
+from RattleTables.Encoding use Entry, HasEntries, HasSteps, past
+from RattleTables.Format use argument_step, end_step, layout_slots
+from RattleTables.Metadata use all_fields
+from RattleTables.Proofs.Lists use inspect, traverse_at, value_in, with_nothing_after
+from RattleTables.Proofs.View use same_view
+from RattleTables.Recipe use AreDestinations, Row, is_enum, slots_owner
+from RattleTables.Steps use
+    Found, HaveValues, Progress, Source, Step, a_plain_type, a_scalar, a_value, after_steps,
+    assigned, assigns, copies_by, destinations, from_argument, from_register, from_slot, is_term,
+    lays_out, no_progress, result_of, value_at
+from RattleTables.Table use IsIn, Table, fields_of, or_zero, type_item, value_table
+from RattleTables.View use Extends, Represents, View
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (caller : Caller) where
+  -- What the steps in a frame leave alone.
+  pub record KeepsAround (frame : ℕ) (before after : ℕ → ℕ) : Type 0 where
+    pub frames : Keeps function_frame frame before after
+    pub ring : Keeps type_ring part_ring before after
+
+  mod _ (table : Table) (frame address recipe : ℕ) (after : List Entry) where
+    pub record Forced (Last : Progress → Type 0) (steps : List Step) (first : Progress)
+        (before : Memory) (at : ℕ) (memory : Memory) : Type 0 where
+      pub rest : List Step
+      pub now : Progress
+      pub framed :
+          HasFrame caller.executable memory.tables.view memory.scratch_word frame address recipe
+            table now
+      pub cursor : Cursor caller table recipe after Last rest now at
+      pub passes :
+          after_steps caller.executable.program.declarations
+            (depth_limit caller.executable)
+            table steps first
+          ≡ after_steps caller.executable.program.declarations
+              (depth_limit caller.executable)
+              table rest now
+      pub same_layouts : now.laid_out ≡ first.laid_out
+      pub still_terms : all is_term steps ≡ true → all is_term rest ≡ true
+      pub kept : KeepsAround frame before.scratch_word memory.scratch_word
+
+    -- The frame has the values of a row's sources.
+    pub record RowEnd (sources : List Source) (wanted : Option (List Concrete)) (before : Memory)
+        (at : ℕ) (memory : Memory) : Type 0 where
+      pub now : Progress
+      pub values : List Concrete
+      pub framed :
+          HasFrame caller.executable memory.tables.view memory.scratch_word frame address recipe
+            table now
+      pub has_values :
+          traverse
+            (value_at caller.executable.program.declarations
+              (depth_limit caller.executable)
+              table now)
+            sources
+          ≡ some values
+      pub are_wanted : wanted ≡ some values
+      pub listed : HasEntries caller.executable recipe after (past at 1)
+      pub at_fits : at < 2 ^ 47
+      pub kept : KeepsAround frame before.scratch_word memory.scratch_word
+
+    mod _ {room : ℕ} (before : Memory) (has_room : 12 ≤ room) (may_run_out : caller.MayRunOut)
+        (is_outer : frame ≤ item_frame) (may_use : MayUse caller frame)
+        (is_cache : IsCache caller.is_linked before.tables) where
+      pub force_terms_spec :
+          {Last : Progress → Type 0} {steps : List Step} {first : Progress} {at : ℕ}
+          → HasFrame caller.executable before.tables.view before.scratch_word frame address recipe
+              table first
+          → Cursor caller table recipe after Last steps first at
+          → (after_steps caller.executable.program.declarations
+                  (depth_limit caller.executable)
+                  table steps first
+                ≡ none
+              → caller.MayAbort)
+          → Returns caller room force_terms [ frame, at ] before λ result memory.
+            (it : Forced Last steps first before result memory) × ((first_opcode it.rest ≡ end_step)
+              ⊎ argument_step < first_opcode it.rest)
+      force_terms_spec {Last} {steps} {first} {at} framed cursor may_abort _ goes_on =
+          enter caller (omega only has_room) (refl,
+            λ turn junk.
+              counts 0x4000_0000_0000_0000
+                (λ _.
+                  (own : ℕ) × ℕ
+                  × (memory : Memory) × Since caller.is_linked before.tables.view memory
+                  × Forced Last steps first before own memory)
+                (λ _ it. ([ frame, it.0, turn, it.1 ], it.2)) (at, junk, before,
+                  unchanged caller before is_cache,
+                  record {
+                    rest = steps;
+                    now = first;
+                    framed = framed;
+                    cursor = cursor;
+                    passes = refl;
+                    same_layouts = refl;
+                    still_terms = λ terms. terms;
+                    kept = record { frames = keeps_all refl; ring = keeps_all refl };
+                  })
+                (λ _ _ _ next. next)
+                (λ _ state _ _ again.
+                  let it = state.4 in
+                  run_terms_spec caller table frame address recipe after Last it.rest it.now state.2
+                    (omega only has_room) may_run_out may_use
+                    (λ never. may_abort (it.passes ∙ never (depth_limit caller.executable))) state.0
+                    state.3.is_cache it.framed it.cursor _
+                    λ next memory later stopped.
+                      let walked = stopped.walked in
+                      let step =
+                        decode caller.executable recipe stopped.rest after next
+                          walked.cursor.listed in
+                      let forced : (last : Memory)
+                          → Extends memory.tables.view last.tables.view
+                          → KeepsOthers caller memory.scratch_word last.scratch_word
+                          → Forced Last steps first before next last =
+                        λ _ grows kept. record {
+                          rest = stopped.rest;
+                          now = walked.now;
+                          framed =
+                              still_framed caller.executable walked.framed grows
+                                (keeps_less kept.frames framed.fits.0 (omega only is_outer));
+                          cursor = walked.cursor;
+                          passes =
+                              it.passes
+                              ∙ walked.passes (depth_limit caller.executable)
+                              ∙ grind_qf only walked.is_shallow;
+                          same_layouts = walked.same_layouts ∙ it.same_layouts;
+                          still_terms = λ terms. walked.still_terms (it.still_terms terms);
+                          kept = record {
+                            frames = keeps_both it.kept.frames (
+                                keeps_both walked.below
+                                  (keeps_less kept.frames omega (omega only is_outer)));
+                            ring = keeps_both it.kept.ring (
+                                keeps_both (keeps_less walked.above (omega only is_outer) omega)
+                                  kept.ring);
+                          };
+                        } in
+                      (step.head, step.has_head, (omega,
+                        (λ no_part.
+                          goes_on next memory (since caller.is_linked state.3 later)
+                            (forced memory (same_view _)
+                                (record { frames = keeps_all refl; ring = keeps_all refl }),
+                              elim stopped.otherwise [
+                                | inl ends ↦ inl ends
+                                | inr (inl wrong) ↦ absurd (no_part (step.has_opcode ∙ wrong))
+                                | inr (inr other) ↦ inr other
+                              ]),
+                        λ is_part.
+                          let child = stopped.if_part (sym step.has_opcode ∙ is_part) in
+                          fetches_value caller memory (omega only has_room) may_run_out
+                            later.is_cache walked.framed _ child.source child.witness child.listed.0
+                            child.has_witness
+                            λ own is_table. (child.index, child.listed.1,
+                              resolve_spec caller memory (omega only has_room) may_run_out own
+                                child.index child.witness
+                                (λ lacks. may_abort (
+                                  it.passes
+                                  ∙ walked.passes (depth_limit caller.executable)
+                                  ∙ ap (from_depth walked.needed (depth_limit caller.executable))
+                                      (child.needs (depth_limit caller.executable) lacks)
+                                  ∙ grind_qf))
+                                later.is_cache is_table _
+                                λ result last since_then resolved. again (next, result, last,
+                                  since caller.is_linked state.3
+                                    (since caller.is_linked later since_then),
+                                  forced last since_then.extends resolved.3))))))
+                λ _. may_run_out)
+
+      pub force_row :
+          {steps : List Step} {sources : List Source} {values : ℕ → Option (List Concrete)} (at : ℕ)
+          → HasFrame caller.executable before.tables.view before.scratch_word frame address recipe
+              table no_progress
+          → IsRow caller table steps sources values
+          → HasSteps caller.executable recipe steps after at
+          → (values (depth_limit caller.executable) ≡ none → caller.MayAbort)
+          → Returns caller room force_terms
+              [ frame, at ]
+              before
+              (RowEnd sources (values (depth_limit caller.executable)) before)
+      force_row {steps} {sources} {values} at framed row listed may_abort Then goes_on =
+          let by_last : (last : Option Progress)
+              → after_steps caller.executable.program.declarations (depth_limit caller.executable)
+                  table steps no_progress
+                ≡ last
+              → values (depth_limit caller.executable)
+                ≡ bind last λ now.
+                  traverse
+                    (value_at caller.executable.program.declarations (depth_limit caller.executable)
+                      table now)
+                    sources =
+            λ _ same.
+              sym (row.gives (depth_limit caller.executable))
+              ∙ ap
+                  (λ own. bind own λ now.
+                    traverse
+                      (value_at caller.executable.program.declarations
+                        (depth_limit caller.executable) table now)
+                      sources)
+                  same in
+          let cursor : Cursor caller table recipe after
+              (λ last.
+                HaveValues caller.executable.program.declarations (depth_limit caller.executable)
+                  table last sources)
+              steps no_progress at =
+            record { listed = listed; can_follow = row.can_follow; agrees = row.agrees } in
+          force_terms_spec framed cursor (λ fails. may_abort (by_last none fails)) Then
+            λ result memory later it.
+              let end = ended caller it.0.rest it.0.cursor (it.0.still_terms row.are_terms) it.1 in
+              let own =
+                value_in
+                  (traverse
+                    (value_at caller.executable.program.declarations (depth_limit caller.executable)
+                      table it.0.now)
+                    sources)
+                  end.last in
+              goes_on result memory later (record {
+                now = it.0.now;
+                values = own.0;
+                framed = it.0.framed;
+                has_values = own.1;
+                are_wanted =
+                    by_last (some it.0.now)
+                      (it.0.passes ∙ end.gives (depth_limit caller.executable))
+                    ∙ own.1;
+                listed = end.listed;
+                kept = it.0.kept;
+                at_fits =
+                    omega only
+                      (unit_fits caller.is_linked _ _
+                        (decode caller.executable recipe it.0.rest after result
+                          it.0.cursor.listed).has_head).1;
+              })
+
+  -- ## A type's rows
+
+  mod _ {id recipe : ℕ} (it : TypeAt caller.is_linked id recipe) where
+    abbrev pub types_within : GenericArgs → List Ty → (depth : ℕ) → Option (List Concrete)
+    types_within arguments types depth =
+        traverse
+          (concrete_type caller.executable.program.declarations.target (
+            terms_within caller.executable.program.declarations it.definition.generics
+              (from_args arguments) depth))
+          types
+
+    pub has_its_arguments : (arguments : GenericArgs)
+        → head_for caller.executable (value_table (instance_of id arguments)) ≡ some recipe
+        → length (from_args arguments) ≡ it.definition.generics.parameter_count
+    has_its_arguments arguments has_head =
+        let own =
+          has_arguments caller.is_linked (type_item id) (length (from_args arguments)) recipe
+            has_head in
+        sym own.1
+        ∙ (counts_of caller.is_linked (type_item id) recipe own.0).0
+        ∙ ap or_zero (type_header_at caller.is_linked it).1
+
+    pub owns_its_slots : (arguments : GenericArgs)
+        → 0 < length (from_args arguments)
+        → slots_owner id (from_args arguments) ≡ value_table (instance_of id arguments)
+    owns_its_slots no_args wrong = absurd (omega only wrong)
+    owns_its_slots (next_arg first rest) _ =
+        λ i. value_table (instance_of id (to_args-from_args (next_arg first rest) i))
+
+    pub shared_row : (arguments : GenericArgs)
+        → head_for caller.executable (value_table (instance_of id arguments)) ≡ some recipe
+        → IsRow caller
+            (value_table (instance_of id arguments))
+            it.shared
+            (map (λ (row : Row). row.result) it.fields)
+            (types_within arguments (all_fields it.definition.variants))
+    shared_row arguments has_head =
+        let table = value_table (instance_of id arguments) in
+        let own =
+          has_arguments caller.is_linked (type_item id) (length (from_args arguments)) recipe
+            has_head in
+        let is_generic : 0 < it.definition.generics.parameter_count =
+          omega only (own.2, has_its_arguments arguments has_head) in
+        let right = it.is_recipe.if_generic is_generic in
+        let low = layout_slots + length it.fields + cond (is_enum it.definition) 2 0 in
+        let lists : lists_for caller.is_linked table ≡ [ it.shared ] = ap lists_of it.contents in
+        as_row caller (slots_owner id) it.definition.generics (from_args arguments) _
+          (owns_its_slots arguments own.2) (has_its_arguments arguments has_head) it.shared _
+          (all_fields it.definition.variants) it.is_recipe.computes
+          (agrees caller.is_linked table low it.word_count
+            (λ index after inside. record {
+              has_position =
+                  slot_position caller (type_item id) recipe _ table own.0 has_head refl
+                    (type_words_at caller.is_linked it) index inside;
+              has_role = grind_qf only (it.is_declared, it.is_recipe.are_few.0, after);
+              if_global = λ wrong. absurd (cc only wrong);
+            })
+            it.shared (subst⁻¹ (IsIn it.shared) lists (inl refl))
+            (subst⁻¹ (λ steps. AreDestinations low it.word_count (destinations steps))
+              (ap (λ (each : List (List Step)). all_fields each) lists
+                ∙ with_nothing_after it.shared)
+              right.1)
+            (inl it.is_recipe.computes.0))
+
+    pub plain_row :
+        it.definition.generics.parameter_count ≡ 0
+        → caller.executable.recipe_address (type_item id) ≡ some recipe
+        → head_for caller.executable (fields_of id) ≡ some recipe
+        → IsRow caller
+            (fields_of id)
+            it.shared
+            (map (λ (row : Row). row.result) it.fields)
+            (types_within no_args (all_fields it.definition.variants))
+    plain_row is_plain has_recipe has_head =
+        let lists : lists_for caller.is_linked (fields_of id) ≡ [ it.shared ] =
+          ap lists_of it.contents in
+        as_row caller (slots_owner id) it.definition.generics [] _ refl (sym is_plain) it.shared _
+          (all_fields it.definition.variants) it.is_recipe.computes
+          (agrees caller.is_linked (fields_of id) 0 it.word_count
+            (λ index _ inside. record {
+              has_position =
+                  slot_position caller (type_item id) recipe _ (fields_of id) has_recipe has_head
+                    refl (type_words_at caller.is_linked it) index inside;
+              has_role = refl;
+              if_global = λ wrong. absurd (cc only wrong);
+            })
+            it.shared (subst⁻¹ (IsIn it.shared) lists (inl refl))
+            (subst⁻¹ (λ steps. AreDestinations 0 it.word_count (destinations steps))
+              (ap (λ (each : List (List Step)). all_fields each) lists
+                ∙ with_nothing_after it.shared)
+              (it.is_recipe.if_plain is_plain))
+            (inl it.is_recipe.computes.0))
+
+  -- ## A slot that a row's result is in
+
+  mod _ (table : Table) where
+    abbrev AllPut : Progress → Type 0
+    AllPut now =
+        (index : ℕ) (found : Found)
+        → now.slot index ≡ some found
+        → CanPut caller.is_linked table (from_slot index) found
+
+    puts_one : (now : Progress) (found : Found) (destination : Source)
+        → AllPut now
+        → CanPut caller.is_linked table destination found
+        → AllPut (assigned destination found now)
+    puts_one _ found (from_slot own) before can_put = λ index other holds.
+        elim (either_way (eqb index own)) [
+          | inl same ↦
+              subst (λ it. CanPut caller.is_linked table (from_slot it) other)
+                (as_numbers own index (grind_qf only same))
+                (subst (CanPut caller.is_linked table (from_slot own))
+                  (let equal : found ≡ other = grind_qf only (same, holds) in equal) can_put)
+          | inr differs ↦ before index other (grind_qf only (differs, holds))
+        ]
+    puts_one _ _ (from_register _) before _ = before
+    puts_one _ _ (from_argument _) before _ = before
+    puts_one _ _ (a_scalar _) before _ = before
+    puts_one _ _ (a_plain_type _) before _ = before
+
+    puts_all : (steps : List Step) (now last : Progress)
+        → AllPut now
+        → Agrees caller.is_linked table steps now
+        → all is_term steps ≡ true
+        → after_steps caller.executable.program.declarations
+            (depth_limit caller.executable)
+            table steps now
+          ≡ some last
+        → AllPut last
+    puts_all [] _ _ before _ _ same = subst AllPut (same_inside same) before
+    puts_all (lays_out _ ∷ _) _ _ _ _ wrong _ = absurd (cc only wrong)
+    puts_all (assigns destination action ∷ rest) now last before fine terms ends =
+        elim (inspect (
+          result_of caller.executable.program.declarations (depth_limit caller.executable) table now
+            action)) [
+              | inl lacks ↦ absurd (
+                  none-ne-some _ (
+                    ap
+                      (then_steps caller table (depth_limit caller.executable) now destination
+                        action rest)
+                      (sym lacks)
+                    ∙ ends))
+              | inr it ↦
+                  puts_all rest (after_action caller.is_linked table now destination action it.0)
+                    last
+                    (puts_one
+                      (record now {
+                        copies =
+                            copies_by caller.executable.program.declarations
+                              (depth_limit caller.executable) table now action it.0
+                            ++ now.copies;
+                      })
+                      it.0 destination before (fine it.0 it.1).0)
+                    (fine it.0 it.1).2 (grind_qf only terms)
+                    (ap
+                        (then_steps caller table (depth_limit caller.executable) now destination
+                          action rest)
+                        (sym it.1)
+                      ∙ ends)
+            ]
+
+    -- So `reads_word` gives zero, or that value's table.
+    pub result_in_slot :
+        {steps : List Step} {sources : List Source} {values : ℕ → Option (List Concrete)}
+        → IsRow caller table steps sources values
+        → (found : List Concrete) → values (depth_limit caller.executable) ≡ some found
+        → (position index : ℕ) → get_elem? sources position ≡ some (from_slot index)
+        → (value : Concrete) × (get_elem? found position ≡ some value)
+          × IsStepSlot caller.is_linked table index
+          × ((view : View) (address n : ℕ)
+              → Plays caller.is_linked view table address n (step_word index)
+              → Represents view n value)
+    result_in_slot {steps} {sources} row found has_values position index is_there =
+        let last =
+          bind_found
+            (after_steps caller.executable.program.declarations (depth_limit caller.executable)
+              table steps no_progress)
+            (λ now.
+              traverse
+                (value_at caller.executable.program.declarations (depth_limit caller.executable)
+                  table now)
+                sources)
+            (row.gives (depth_limit caller.executable) ∙ has_values) in
+        let own =
+          traverse_at
+            (value_at caller.executable.program.declarations (depth_limit caller.executable) table
+              last.0)
+            sources found last.2 position is_there in
+        let it =
+          puts_all steps no_progress last.0 (λ _ _ wrong. absurd (none-ne-some _ wrong)) row.agrees
+            row.are_terms last.1 index (a_value own.0)
+            (found_value (last.0.slot index) own.0 own.1) in
+        (own.0, own.2, it.0,
+          λ view _ n right.
+            subst (Stands caller.executable view n) (same_inside (sym right.1 ∙ it.1)) right.2)

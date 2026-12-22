@@ -1,0 +1,222 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Slots that are read from `head` to their end, and then from their start.
+//! An index counts from the head, and a position from the start.
+
+use crate::slot::{self, Slot};
+
+#[inline]
+pub(super) fn position(capacity: usize, head: usize, index: usize) -> usize
+    requires { head ≤ capacity × index ≤ capacity }
+    ensures { result ≡ specs.ring.position capacity head index }
+{
+    let before_end = capacity - head;
+    if index < before_end { head + index } else { index - before_end }
+}
+
+#[inline]
+pub(super) fn next(capacity: usize, head: usize) -> usize
+    requires { head < capacity }
+    ensures { result ≡ specs.ring.position capacity head 1 }
+{
+    let after = head + 1;
+    if after == capacity { 0 } else { after }
+}
+
+#[inline]
+pub(super) fn previous(capacity: usize, head: usize) -> usize
+    requires { head < capacity }
+    ensures { result ≡ specs.ring.position capacity head (capacity - 1) }
+{
+    if head == 0 { capacity - 1 } else { head - 1 }
+}
+
+/// Unlike `min`, this branches, which is faster here.
+#[inline]
+pub(super) fn least(one: usize, other: usize) -> usize
+    ensures { result ≤ one × result ≤ other × (result < one → other ≤ result) }
+{
+    if one < other { one } else { other }
+}
+
+/// The first `len` values: those before the end of the slots, and then the rest.
+#[inline]
+pub(super) fn halves<T>(slots: &[Slot<T>], head: usize, len: usize) -> (&[T], &[T])
+    requires fits { specs.ring.Fits slots.now head len }
+    requires full { specs.ring.AreFull slots.now head 0 len }
+    ensures { result.0.now ++ result.1.now ≡ specs.ring.elements slots.now head len }
+{
+    let (wrapped, ahead) = slots.split_at(head);
+    let count = least(len, ahead.len());
+    let front = slot::values(ahead.split_at(count).0);
+    let back = slot::values(wrapped.split_at(len - count).0);
+    (front, back)
+}
+
+#[inline]
+pub(super) fn halves_mut<T>(slots: &mut [Slot<T>], head: usize, len: usize) -> (&mut [T], &mut [T])
+    requires fits { specs.ring.Fits slots.old head len }
+    requires full { specs.ring.AreFull slots.old head 0 len }
+    ensures full {
+        (start i : ℕ) → specs.ring.slot slots.new start i ≡ Some None
+        → specs.ring.slot slots.old start i ≡ Some None
+    }
+    ensures before { result.0.old ++ result.1.old ≡ specs.ring.elements slots.old head len }
+    ensures after { specs.ring.elements slots.new head len ≡ result.0.new ++ result.1.new }
+    ensures keeps {
+        (i : ℕ) → len ≤ i → i < length slots.old
+        → specs.ring.slot slots.new head i ≡ specs.ring.slot slots.old head i
+    }
+    ensures unwrapped { head + len ≤ length slots.old → result.1.old ≡ [] }
+{
+    let (wrapped, ahead) = slots.split_at_mut(head);
+    let count = least(len, ahead.len());
+    let front = slot::values_mut(ahead.split_at_mut(count).0);
+    let back = slot::values_mut(wrapped.split_at_mut(len - count).0);
+    (front, back)
+}
+
+// ---- Each of these moves `count` slots in at most three pieces, since each range wraps at most once.
+
+pub(super) fn move_down<T>(slots: &mut [Slot<T>], head: usize, from: usize, to: usize, count: usize)
+    requires { to ≤ from × specs.ring.Fits slots.old head (from + count) }
+    ensures gains { specs.ring.Gains slots.old head slots.new head from to count }
+    ensures keeps { specs.ring.Keeps slots.old slots.new head from to count }
+{
+    let capacity = slots.len();
+    let mut moved = 0;
+    while moved < count {
+        let source = position(capacity, head, from + moved);
+        let target = position(capacity, head, to + moved);
+        let piece = least(count - moved, least(capacity - source, capacity - target));
+        slot::move_within(slots, source, target, piece);
+        moved += piece;
+    }
+}
+
+pub(super) fn move_up<T>(slots: &mut [Slot<T>], head: usize, from: usize, to: usize, count: usize)
+    requires { from ≤ to × specs.ring.Fits slots.old head (to + count) }
+    ensures gains { specs.ring.Gains slots.old head slots.new head from to count }
+    ensures keeps { specs.ring.Keeps slots.old slots.new head from to count }
+{
+    let capacity = slots.len();
+    let mut left = count;
+    while left > 0 {
+        let source_end = position(capacity, head, from + left - 1) + 1;
+        let target_end = position(capacity, head, to + left - 1) + 1;
+        let piece = least(left, least(source_end, target_end));
+        slot::move_within(slots, source_end - piece, target_end - piece, piece);
+        left -= piece;
+    }
+}
+
+/// Moves the first `count` slots of another ring to the index `to`, and returns the index after them.
+pub(super) fn move_in<T>(
+    slots: &mut [Slot<T>],
+    head: usize,
+    to: usize,
+    other: &mut [Slot<T>],
+    other_head: usize,
+    count: usize,
+) -> usize
+    requires { specs.ring.Fits slots.old head (to + count) × specs.ring.Fits other.old other_head count }
+    ensures end { result ≡ to + count }
+    ensures gains { specs.ring.Gains other.old other_head slots.new head 0 to count }
+    ensures keeps { specs.ring.Keeps slots.old slots.new head to to count }
+    ensures leaves { specs.ring.Keeps other.old other.new other_head 0 0 count }
+{
+    let (capacity, other_capacity) = (slots.len(), other.len());
+    let mut moved = 0;
+    while moved < count {
+        let source = position(other_capacity, other_head, moved);
+        let target = position(capacity, head, to + moved);
+        let piece = least(count - moved, least(other_capacity - source, capacity - target));
+        move_piece(slots, target, other, source, piece);
+        moved += piece;
+    }
+    to + count
+}
+
+/// These are positions, and neither range wraps.
+#[inline]
+fn move_piece<T>(slots: &mut [Slot<T>], to: usize, other: &mut [Slot<T>], from: usize, count: usize)
+    requires { to + count ≤ length slots.old × from + count ≤ length other.old }
+    ensures gains { specs.slot.Gains other.old slots.new from to count }
+    ensures keeps {
+        (at : ℕ) → specs.slot.IsOutside at to count
+        → specs.slot.get_elem? slots.new at ≡ specs.slot.get_elem? slots.old at
+    }
+    ensures leaves {
+        (at : ℕ) → specs.slot.IsOutside at from count
+        → specs.slot.get_elem? other.new at ≡ specs.slot.get_elem? other.old at
+    }
+{
+    slot::move_from(part(slots, to, count), part(other, from, count));
+}
+
+#[inline]
+pub(super) fn part<T>(slots: &mut [Slot<T>], start: usize, count: usize) -> &mut [Slot<T>]
+    requires { start + count ≤ length slots.old }
+    ensures before { result.old ≡ take count (drop start slots.old) }
+    ensures after { slots.new ≡ take start slots.old ++ (result.new ++ drop count (drop start slots.old)) }
+{
+    slots.split_at_mut(start).1.split_at_mut(count).0
+}
+
+// ---- Undoing the wrap
+
+/// Moves the values so that they don't wrap around, and returns the new head.
+pub(super) fn straighten<T>(slots: &mut [Slot<T>], head: usize, len: usize) -> usize
+    requires fits { specs.ring.Fits slots.old head len }
+    requires full { specs.ring.AreFull slots.old head 0 len }
+    ensures fits { result ≤ length slots.old - 1 × result + len ≤ length slots.old }
+    ensures full { specs.ring.AreFull slots.new result 0 len }
+    ensures same { specs.ring.elements slots.new result len ≡ specs.ring.elements slots.old head len }
+{
+    let (front, free) = (slots.len() - head, slots.len() - len);
+    if len <= front {
+        return head;
+    }
+    let back = len - front;
+    if front <= free {
+        slot::move_within(slots, 0, front, back);
+        slot::move_within(slots, head, 0, front);
+        return 0;
+    }
+
+    // The front half joins the back one, which then goes after it.
+    slot::move_within(slots, head, back, front);
+    if back <= free {
+        slot::move_within(slots, 0, len, back);
+        return back;
+    }
+    rotate(slots, len, back);
+    0
+}
+
+/// Moves the values so that the head is 0.
+pub(super) fn to_start<T>(slots: &mut [Slot<T>], head: usize, len: usize)
+    requires fits { specs.ring.Fits slots.old head len }
+    requires full { specs.ring.AreFull slots.old head 0 len }
+    ensures full { specs.slot.AreFull (take len slots.new) }
+    ensures same { specs.ring.elements slots.new 0 len ≡ specs.ring.elements slots.old head len }
+{
+    let head = straighten(slots, head, len);
+    if head == 0 {
+        return;
+    }
+    slot::move_within(slots, head, 0, len);
+}
+
+/// Moves the first `count` values after the others.
+fn rotate<T>(slots: &mut [Slot<T>], len: usize, count: usize)
+    requires fits { count ≤ len × len ≤ length slots.old }
+    requires full { specs.ring.AreFull slots.old 0 0 len }
+    ensures full { specs.ring.AreFull slots.new 0 0 len }
+    ensures turns {
+        let old = specs.ring.elements slots.old 0 len in
+        specs.ring.elements slots.new 0 len ≡ drop count old ++ take count old
+    }
+{
+    halves_mut(slots, 0, len).0.rotate_left(count);
+}

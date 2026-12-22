@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for an operator on floats computes its result.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit, float_operation, test_floats
+from Rattle.x64_refinement.specs.Instructions use
+    Above, AboveOrEqual, FloatOp, Parity, Rax, Rcx, Register, TiesEven, TowardNegative,
+    TowardPositive, TowardZero
+from Rattle.x64_refinement.specs.Internal.Frame use a_float
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    CopySign, FloatArithmetic, FloatOperator, FloatUnary, nan_pattern, sign_pattern
+from Rattle.x64_refinement.specs.Lemmas.Activation use Activation, Aim, At, Heap, PublicIn, go
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use
+    run_absolute, run_arithmetic, run_compare_floats, run_copy_sign, run_equal, run_negate,
+    run_test_floats, run_unequal
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatExtremes use
+    extreme-seen, greatest-seen, least-seen, run_by_order, run_take_right_if
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatRemainder use rem-seen, run_remainder
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use
+    IsPattern, nan_bits-is_nan, of_bits-signed_pattern, sign-of_bits, signed_pattern
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTies use run_ties_away
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use
+    IsResult, canonicalize-of_bits, eq-seen, float_type, le-seen, lt-seen, operation-seen,
+    represents_exactly, represents_result, seen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithValue, WithWord, as_word
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use nan_bits, of_bits
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, canonicalize, inf, is_nan, is_sign_negative,
+    neg as negated, with_sign
+from RattleLanguage.Floats use float_result, float_value
+from RattleLanguage.Operators use float_binary, float_unary
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use
+    BinaryOp, Mode, UnaryOp, abs, add, canonical, copy_sign, div, eq, ge, gt, le, lt, mul, ne, neg,
+    sqrt, sub, to_whole
+from RattleLanguage.Value use Provenance, Value
+from RattleMachine.Thread use Computation
+from native.Bool use leb
+from std.Bool use Bool, cond, false, not, true
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+negated-with_sign : (x : Float) → negated x ≡ with_sign (not (is_sign_negative x)) x
+negated-with_sign (inf _) = refl
+negated-with_sign _ = refl
+
+-- Of what a `maybe_nan` forgets, these operators show nothing.
+signs_ignore : (forgets : Bool) (x : Float) (format : Format) (sign : Bool)
+    → (float_value (float_type format forgets) (with_sign sign x)
+        ≡ float_value (float_type format forgets) (with_sign sign (seen forgets x)))
+      × (float_value (float_type format forgets) (negated x)
+          ≡ float_value (float_type format forgets) (negated (seen forgets x)))
+      × (canonicalize x ≡ canonicalize (seen forgets x))
+      × (test_floats Parity x x ≡ is_nan (seen forgets x))
+signs_ignore false (inf _) _ _ = (refl, refl, refl, refl)
+signs_ignore true (inf _) _ _ = (refl, refl, refl, refl)
+signs_ignore _ _ _ _ = (refl, refl, refl, refl)
+
+mod _ (Public : Provenance → Type 0) where
+  represents_signed : (format : Format) (forgets sign : Bool) (word : ℕ)
+      → Represents Public
+          (signed_pattern format sign word)
+          (float_value (float_type format forgets) (with_sign sign (of_bits format word)))
+  represents_signed format forgets sign word =
+      let (is_small, same) = of_bits-signed_pattern format sign word in
+      subst
+        (λ x.
+          Represents Public (signed_pattern format sign word)
+            (float_value (float_type format forgets) x))
+        same (represents_exactly Public format _ forgets is_small)
+
+  represents_canonical : (format : Format) (word : ℕ) (b : Bool)
+      → nan_bits format word ≡ b
+      → IsPattern format word
+      → Represents Public
+          (cond b (nan_pattern format) word)
+          (float_value (float_type format false) (canonicalize (of_bits format word)))
+  represents_canonical format word b same is_small =
+      subst⁻¹
+        (λ x.
+          Represents Public (cond b (nan_pattern format) word)
+            (float_value (float_type format false) x))
+        (canonicalize-of_bits format word b same)
+        (elim b
+          as (λ c.
+            Represents Public (cond c (nan_pattern format) word) (
+              float_value (float_type format false) (cond c canonical_nan (of_bits format word)))) [
+                | true ↦
+                    elim format
+                      as (λ f.
+                        Represents Public (nan_pattern f)
+                          (float_value (float_type f false) canonical_nan)) [
+                            | binary32 ↦ (refl, refl)
+                            | binary64 ↦ (refl, refl)
+                          ]
+                | false ↦ represents_exactly Public format word false is_small
+              ])
+
+mod _ {linked : Linked} {this : Activation linked} {aim : Aim this} {tree : Computation} {h : Heap}
+    (to : ℕ) (s : Core) (result : Value) (rest : WithValue aim tree h to s result) where
+  giving : (word : ℕ) (value : Value)
+      → some value ≡ some result
+      → Represents (PublicIn this h.shared) word value
+      → WithWord aim tree h to s word
+  giving word value same represents =
+      as_word s word result
+        (subst (Represents (PublicIn this h.shared) word) (only_if_found true value same).1
+          represents)
+        rest
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format) (result : Value)
+    (rest : WithValue aim tree h to s result) (has_left : IsPattern format (s.register Rax)) where
+  run_operation : (o : FloatOp) (right : Register) (mode : Mode) (forgets a b : Bool)
+      → FloatArithmetic format o right at from to
+      → IsPattern format (s.register right)
+      → float_result mode (float_type format forgets) (
+          float_operation o format
+            (seen a (of_bits format (s.register Rax)))
+            (seen b (of_bits format (s.register right))))
+        ≡ some result
+      → At aim tree h from s
+  run_operation o right mode forgets a b code has_right gives =
+      run_arithmetic at to format o right code has_left has_right λ word has.
+        as_word s word result
+          (represents_result _ format word _ mode forgets result has (
+            ap (float_result mode (float_type format forgets)) (
+              sym (
+                operation-seen o format a b (of_bits format (s.register Rax))
+                  (of_bits format (s.register right))))
+            ∙ gives))
+          rest
+
+  pub run_unary_on_float : (forgets : Bool) (operator : UnaryOp)
+      → FloatUnary format operator at from to
+      → float_unary operator
+          (float_type format forgets)
+          (seen forgets (of_bits format (s.register Rax)))
+        ≡ some result
+      → At aim tree h from s
+  run_unary_on_float forgets neg code gives =
+      let word = s.register Rax in
+      let x = of_bits format word in
+      let sign = not (leb (sign_pattern format) word) in
+      run_negate at to format code has_left (
+        giving to s result rest _ _
+          (ap some (
+              ap (float_value (float_type format forgets)) (
+                ap (λ b. with_sign (not b) x) (sym (sign-of_bits format word))
+                ∙ sym (negated-with_sign x))
+              ∙ (signs_ignore forgets x format sign).1)
+            ∙ gives)
+          (represents_signed _ format forgets sign word))
+  run_unary_on_float forgets (abs Mode.strict) code gives = run_absolute at to format code (
+      giving to s result rest _ _
+        (ap some (signs_ignore forgets (of_bits format (s.register Rax)) format false).0 ∙ gives)
+        (represents_signed _ format forgets false (s.register Rax)))
+  run_unary_on_float _ (abs _) _ gives = absurd (cc only gives)
+  run_unary_on_float forgets UnaryOp.is_nan code gives =
+      run_test_floats at to format Rax Parity Rax code has_left has_left (
+        giving to s result rest _ _ gives
+          (ap bit (signs_ignore forgets (of_bits format (s.register Rax)) format false).3))
+  run_unary_on_float forgets canonical code gives =
+      let word = s.register Rax in
+      let x = of_bits format word in
+      run_load_word at code.middle Rcx (nan_pattern format) code.first
+        (elim format as (λ f. nan_pattern f < 2 ^ 64) [
+          | binary32 ↦ omega only
+          | binary64 ↦ omega only
+        ])
+        (run_compare_floats at code.rest.middle format Rax Rax code.rest.first has_left has_left
+          λ _. go code.rest.rest refl tt refl (
+            giving to s result rest _ _
+              (ap (λ y. some (float_value (float_type format false) y))
+                  (signs_ignore forgets x format false).2
+                ∙ gives)
+              (represents_canonical (PublicIn this h.shared) format word (test_floats Parity x x)
+                (nan_bits-is_nan format word ∙ sym (signs_ignore false x format false).3) has_left)
+              _ refl refl))
+  run_unary_on_float forgets (sqrt mode) code gives =
+      run_operation FloatOp.Sqrt Rax mode forgets forgets forgets code has_left gives
+  run_unary_on_float forgets (to_whole mode Arithmetic.toward_zero) code gives =
+      run_operation (FloatOp.Round TowardZero) Rax mode forgets forgets forgets code has_left gives
+  run_unary_on_float forgets (to_whole mode Arithmetic.toward_negative) code gives =
+      run_operation (FloatOp.Round TowardNegative) Rax mode forgets forgets forgets code has_left
+        gives
+  run_unary_on_float forgets (to_whole mode Arithmetic.toward_positive) code gives =
+      run_operation (FloatOp.Round TowardPositive) Rax mode forgets forgets forgets code has_left
+        gives
+  run_unary_on_float forgets (to_whole mode Arithmetic.ties_even) code gives =
+      run_operation (FloatOp.Round TiesEven) Rax mode forgets forgets forgets code has_left gives
+  run_unary_on_float forgets (to_whole mode Arithmetic.ties_away) code gives =
+      run_ties_away at to format code has_left λ word has.
+        as_word s word result
+          (represents_result _ format word _ mode forgets result has
+            (ap (float_result mode (float_type format forgets)) (ignores forgets _) ∙ gives))
+          rest
+    where
+      ignores : (b : Bool) (x : Float)
+          → Arithmetic.to_whole Arithmetic.ties_away format x
+            ≡ Arithmetic.to_whole Arithmetic.ties_away format (seen b x)
+      ignores true (inf _) = refl
+      ignores _ _ = refl
+  run_unary_on_float _ _ code _ = absurd code
+
+  pub run_sign_from : (other : Format) (forgets : Bool)
+      → CopySign format (a_float other) at from to
+      → IsPattern other (s.register Rcx)
+      → some (
+          float_value (float_type format forgets) (
+            with_sign
+              (is_sign_negative (of_bits other (s.register Rcx)))
+              (seen forgets (of_bits format (s.register Rax)))))
+        ≡ some result
+      → At aim tree h from s
+  run_sign_from other forgets code has_right gives =
+      let x = of_bits format (s.register Rax) in
+      let sign = leb (sign_pattern other) (s.register Rcx) in
+      run_copy_sign at to format other code has_right (
+        giving to s result rest _ _
+          (ap some (
+              (signs_ignore forgets x format sign).0
+              ∙ ap (λ b. float_value (float_type format forgets) (with_sign b (seen forgets x)))
+                  (sym (sign-of_bits other (s.register Rcx))))
+            ∙ gives)
+          (represents_signed _ format forgets sign (s.register Rax)))
+
+  pub run_binary_on_floats : (forgets a b : Bool) (operator : BinaryOp)
+      → FloatOperator format (a_float format) operator at from to
+      → IsPattern format (s.register Rcx)
+      → float_binary operator
+          (float_type format forgets)
+          (seen a (of_bits format (s.register Rax)))
+          (seen b (of_bits format (s.register Rcx)))
+        ≡ some result
+      → At aim tree h from s
+  run_binary_on_floats forgets a b operator code has_right gives = by_operator operator code gives
+    where
+      x : Float
+      x = of_bits format (s.register Rax)
+
+      y : Float
+      y = of_bits format (s.register Rcx)
+
+      as_result : (mode : Mode) (word : ℕ) (found wanted : Float)
+          → IsResult format word found
+          → canonicalize wanted ≡ canonicalize found
+          → float_result mode (float_type format forgets) wanted ≡ some result
+          → WithWord aim tree h to s word
+      as_result mode word _ wanted has is_alike same =
+          as_word s word result
+            (represents_result (PublicIn this h.shared) format word wanted mode forgets result
+              (record { is_small = has.is_small; is = has.is ∙ sym is_alike }) same)
+            rest
+
+      by_operator : (o : BinaryOp)
+          → FloatOperator format (a_float format) o at from to
+          → float_binary o (float_type format forgets) (seen a x) (seen b y) ≡ some result
+          → At aim tree h from s
+      by_operator (add mode) own same =
+          run_operation FloatOp.Add Rcx mode forgets a b own has_right same
+      by_operator (sub mode) own same =
+          run_operation FloatOp.Sub Rcx mode forgets a b own has_right same
+      by_operator (mul mode) own same =
+          run_operation FloatOp.Mul Rcx mode forgets a b own has_right same
+      by_operator (div mode) own same =
+          run_operation FloatOp.Div Rcx mode forgets a b own has_right same
+      by_operator (BinaryOp.rem mode) own same =
+          run_remainder at to format own has_left has_right λ word has.
+            as_word s word result
+              (represents_result (PublicIn this h.shared) format word _ mode forgets result has (
+                ap (float_result mode (float_type format forgets)) (sym (rem-seen format a b x y))
+                ∙ same))
+              rest
+      by_operator (BinaryOp.min mode) own same =
+          run_take_right_if at to format has_left has_right Rax Rcx own has_left has_right
+            λ word has. as_result mode word _ _ has (least-seen a b x y) same
+      by_operator (BinaryOp.max mode) own same =
+          run_take_right_if at to format has_left has_right Rcx Rax own has_right has_left
+            λ word has. as_result mode word _ _ has (greatest-seen a b x y) same
+      by_operator (BinaryOp.minimum mode) own same =
+          run_by_order at to format has_left has_right true own λ word has.
+            as_result mode word _ _ has (ap canonicalize (extreme-seen true a b x y)) same
+      by_operator (BinaryOp.maximum mode) own same =
+          run_by_order at to format has_left has_right false own λ word has.
+            as_result mode word _ _ has (ap canonicalize (extreme-seen false a b x y)) same
+      by_operator eq own same =
+          run_equal at to format has_left has_right own
+            (giving to s result rest _ _ same (ap bit (sym (eq-seen a b x y))))
+      by_operator ne own same =
+          run_unequal at to format has_left has_right own
+            (giving to s result rest _ _ same (ap (λ c. bit (not c)) (sym (eq-seen a b x y))))
+      by_operator lt own same =
+          run_test_floats at to format Rcx Above Rax own has_right has_left
+            (giving to s result rest _ _ same (ap bit (sym (lt-seen a b x y))))
+      by_operator le own same =
+          run_test_floats at to format Rcx AboveOrEqual Rax own has_right has_left
+            (giving to s result rest _ _ same (ap bit (sym (le-seen a b x y))))
+      by_operator gt own same =
+          run_test_floats at to format Rax Above Rcx own has_left has_right
+            (giving to s result rest _ _ same (ap bit (sym (lt-seen b a y x))))
+      by_operator ge own same =
+          run_test_floats at to format Rax AboveOrEqual Rcx own has_left has_right
+            (giving to s result rest _ _ same (ap bit (sym (le-seen b a y x))))
+      by_operator copy_sign _ same = absurd (cc only same)
+      by_operator _ own _ = absurd own

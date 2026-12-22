@@ -1,0 +1,637 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What each position of one of the body's own types is like.
+
+mod building;
+pub mod finding;
+mod roles;
+
+ghost { from Rattle.borrowck.specs.Faults use IsRefused };
+ghost { from Rattle.borrowck.specs.Ids.Rows use len };
+ghost {
+  from Rattle.borrowck.specs.Ids.Tables use
+    Grows, HasOrigin, ImpliesNothing, IsAmong, IsHolder, IsPosition, IsRegion, IsShape
+};
+ghost { from Rattle.borrowck.specs.Internal.Known.Scopes use Serves };
+ghost { from Rattle.types.specs.Table use Has, node_at };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::context::Scope;
+use crate::ids::{EvidenceId, ImpliedId, LocalId, OriginId, PositionId, RegionId, key};
+use crate::origins::Holder;
+use crate::range::{IdRange, successor};
+use crate::regions::terms::Task;
+use crate::regions::{Region, Regions, Relations, Shortcuts};
+use crate::tables::Tables;
+use base::{Id, SmallVec};
+use finding::{Part, plain_shape};
+use limits::LIFETIMES_TO_SKIP_FLOWS;
+use roles::{Role, Shared};
+use stack::Stack;
+use types::{DropUse, Head, Lifetime, Ty, Variance};
+
+#[derive(Clone, Copy)]
+pub struct Position {
+    /// What is always here: a bound lifetime, or a type parameter's origin.
+    fixed: Option<Region>,
+    role: Role,
+    /// How many function types and bounds are around it.
+    binders: u32,
+    /// For a reference's lifetime, how many positions it points to, or 0 if any is `Applied`.
+    pointee: u32,
+}
+
+/// In a well-formed type, the position `longer` outlives `shorter`, as `'b` does `'a` in `&'a &'b u8`.
+/// If the two are the same, it outlives `'static`.
+#[derive(Clone, Copy)]
+pub struct Implied {
+    pub longer: RegionId,
+    pub shorter: RegionId,
+    /// This many positions after `longer` outlive `shorter` too. Other rows say that they outlive `longer`.
+    behind: u32,
+    /// Whether it applies though `longer` isn't held, as a returned `impl Trait`'s own bounds do.
+    is_own: bool,
+}
+
+impl Implied {
+    pub fn has_more(self) -> bool {
+        self.behind > 0
+    }
+
+    /// The bound on the first of the positions behind `longer`.
+    #[inline]
+    pub fn next(self, positions: u32) -> Option<Implied>
+        requires { IsAmong positions self }
+        ensures { IfSome result (IsAmong positions) }
+    {
+        let longer = self.longer.index() + 1;
+        if self.behind == 0 || longer >= positions {
+            return None;
+        }
+        Some(Implied {
+            longer: Id::new(longer),
+            shorter: self.shorter,
+            behind: self.behind - 1,
+            is_own: self.is_own,
+        })
+    }
+
+    /// The same bound with its positions counted from the other end.
+    #[inline]
+    pub fn from_other_end(self, positions: u32) -> Implied
+        requires { IsAmong positions self }
+        ensures among { IsAmong positions result }
+        ensures value {
+            (result.longer + self.longer + 1 ≡ positions)
+            × (result.shorter + self.shorter + 1 ≡ positions)
+        }
+    {
+        Implied {
+            longer: Id::new(positions - 1 - self.longer.index()),
+            shorter: Id::new(positions - 1 - self.shorter.index()),
+            behind: self.behind,
+            is_own: self.is_own,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Shape {
+    /// They are kept from the last to the first, so that they may begin with those of its last part.
+    positions: IdRange<key::Position>,
+    /// These may begin with the rows of its last part.
+    pub implied: IdRange<key::Implied>,
+    pub has_lifetimes: bool,
+    has_applied: bool,
+    shared: Shared,
+}
+
+/// A part of a type, and how many of the type's positions come before it.
+#[derive(Clone, Copy)]
+pub struct Placed {
+    shape: Shape,
+    offset: u32,
+}
+
+impl Shape {
+    #[inline]
+    fn closed() -> Self
+        ensures positions { result.positions.end ≡ 0 }
+        ensures implied { ImpliesNothing result }
+    {
+        Shape::without_bounds(IdRange::empty(), false, false)
+    }
+
+    #[inline]
+    fn without_bounds(
+        positions: IdRange<key::Position>,
+        has_lifetimes: bool,
+        has_applied: bool,
+    ) -> Self
+        ensures positions { result.positions ≡ positions }
+        ensures implied { ImpliesNothing result }
+    {
+        Shape {
+            positions,
+            implied: IdRange::empty(),
+            has_lifetimes,
+            has_applied,
+            shared: Shared::none(),
+        }
+    }
+
+    #[inline]
+    pub fn len(self) -> u32
+        ensures { result ≡ len self.positions }
+    {
+        self.positions.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Entry {
+    Unknown,
+    Type(Shape),
+    /// A witness that has no lifetime to infer, and so is checked once.
+    Witness(EvidenceId),
+    /// One that has some, as it was last read inside the outermost witness, for these regions.
+    Recent(EvidenceId, Regions),
+}
+
+impl Tables {
+    /// A position in its role in this shape, counted from the first.
+    #[inline]
+    fn position_of(&self, shape: Shape, offset: u32) -> Position
+        requires shape { IsShape self.now shape }
+        requires offset { offset < len shape.positions }
+        ensures { IsPosition self.now result }
+    {
+        let row = shape.len() - 1 - offset;
+        shape
+            .shared
+            .apply(row, self.position(shape.positions.at(row)))
+    }
+
+    /// A copy in which these origins stand for what the outermost `for<..>` binds.
+    fn open_at(&mut self, shape: Shape, closed: Regions, origins: IdRange<key::Origin>) -> Regions
+        requires shape { IsShape self.old shape }
+        requires closed { (closed.end ≤ self.old.regions) × (len closed ≡ len shape.positions) }
+        requires origins { origins.end ≤ self.old.origins }
+        ensures grows { Grows self.old self.new }
+        ensures valid { result.end ≤ self.new.regions }
+        ensures len { len result ≡ len closed }
+    {
+        let start = self.next_region();
+        for offset in 0..shape.len() {
+            let binders = self.position_in(shape.positions, offset).binders;
+            let region = match self.region(closed.at(offset)) {
+                Region::Bound { depth, index }
+                    if Some(depth) == binders.checked_sub(1) && index < origins.len() =>
+                    Region::Origin(origins.at(index)),
+                other => other,
+            };
+            self.push_region(region);
+        }
+        self.regions_since(start)
+    }
+
+    /// Each bound of a shape, with those that a row has behind it.
+    pub fn all_implied(&self, shape: Shape) -> Vec<Implied>
+        requires { IsShape self.now shape }
+        ensures { All (IsAmong (len shape.positions)) result }
+    {
+        let mut all = Vec::new();
+        for index in 0..shape.implied.len() {
+            let mut next = Some(self.implied(shape, index));
+            while let Some(bound) = next {
+                all.push(bound);
+                next = bound.next(shape.len());
+            }
+        }
+        all
+    }
+}
+
+fn pointee_len(head: Head, parts: &[Shape]) -> u32 {
+    match (head, parts) {
+        (Head::Reference(_), [pointee]) if !pointee.has_applied => pointee.len(),
+        _ => 0,
+    }
+}
+
+impl Relations {
+    #[inline(always)]
+    pub fn shape(&mut self, scope: &Scope<'_>, ty: Ty) -> Shape
+        requires serves { Serves scope.now self.old.tables }
+        requires ty { Has scope.now.table.now ty }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { IsShape self.new.tables result }
+    {
+        match self.known_shape(scope, ty) {
+            Some(shape) => shape,
+            None => self.new_shape(scope, ty),
+        }
+    }
+
+    #[inline(never)]
+    fn new_shape(&mut self, scope: &Scope<'_>, ty: Ty) -> Shape
+        requires serves { Serves scope.now self.old.tables }
+        requires ty { Has scope.now.table.now ty }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { IsShape self.new.tables result }
+    {
+        match plain_shape(self, scope, ty) {
+            Some(shape) => shape,
+            None => self.run(scope, Task::Shape(ty)).shape(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn known_shape(&self, scope: &Scope<'_>, ty: Ty) -> Option<Shape>
+        requires { Has scope.now.table.now ty }
+        ensures { IfSome result (IsShape self.now.tables) }
+    {
+        if let Entry::Type(shape) = self.tables.entry(ty) {
+            return Some(shape);
+        }
+        match scope.table.head_at(ty) {
+            Head::Scalar(_) | Head::Impl(_) | Head::BuiltIn(_) | Head::DynTable => Some(
+                Shape::closed(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Those of an entry's regions that belong to one of its parts.
+    pub fn part_regions(
+        &mut self,
+        scope: &Scope<'_>,
+        ty: Ty,
+        regions: Regions,
+        index: usize,
+    ) -> Regions
+        requires serves { Serves scope.now self.old.tables }
+        requires ty { Has scope.now.table.now ty }
+        requires regions { regions.end ≤ self.old.tables.regions }
+        requires index { index < length (node_at scope.now.table.now ty).children }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+    {
+        let part = Part::new(self, scope, ty, regions, index);
+        self.run(scope, Task::PartRegions(part)).regions()
+    }
+
+    /// Gives an origin to each lifetime that a function type or a bound binds.
+    pub fn open(
+        &mut self,
+        scope: &Scope<'_>,
+        ty: Ty,
+        regions: Regions,
+        holder: Holder,
+    ) -> (Regions, IdRange<key::Origin>)
+        requires serves { Serves scope.now self.old.tables }
+        requires regions { regions.end ≤ self.old.tables.regions }
+        requires holder { IsHolder self.old.tables holder }
+        requires ty { Has scope.now.table.now ty }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid {
+            (result.0.end ≤ self.new.tables.regions) × (result.1.end ≤ self.new.tables.origins)
+        }
+        ensures real { (len result.0 ≡ len regions) ⊎ IsRefused self.new.tables }
+    {
+        let shape = self.shape(scope, ty);
+        self.open_shape(scope.table.head_at(ty), shape, regions, holder)
+    }
+
+    pub fn open_shape(
+        &mut self,
+        head: Head,
+        shape: Shape,
+        regions: Regions,
+        holder: Holder,
+    ) -> (Regions, IdRange<key::Origin>)
+        requires shape { IsShape self.old.tables shape }
+        requires regions { regions.end ≤ self.old.tables.regions }
+        requires holder { IsHolder self.old.tables holder }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid {
+            (result.0.end ≤ self.new.tables.regions) × (result.1.end ≤ self.new.tables.origins)
+        }
+        ensures real { (len result.0 ≡ len regions) ⊎ IsRefused self.new.tables }
+    {
+        let origins = self.tables.add_origins(binder_count(head), holder);
+        let closed = self.fitted(shape, regions);
+        self.unheld.note_copy(closed, self.tables.next_region());
+        (self.tables.open_at(shape, closed, origins), origins)
+    }
+}
+
+/// Splits an entry's own lifetimes off its regions.
+#[inline]
+pub fn take_lifetimes(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    ty: Ty,
+    regions: &mut Regions,
+) -> Regions
+    requires ty { Has scope.now.table.now ty }
+    requires regions { regions.old.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures rest { regions.new.end ≡ regions.old.end }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+    ensures len { len result ≡ length (node_at scope.now.table.now ty).lifetimes }
+{
+    relations.cut(regions, scope.table.lifetimes_at(ty).len() as u32)
+}
+
+/// The type with a new origin for each free lifetime, which `local` holds if there is one.
+#[inline]
+pub fn fresh(relations: &mut Relations, shape: Shape, local: Option<LocalId>) -> Regions
+    requires shape { IsShape relations.old.tables shape }
+    requires local { IfSome local (λ it. (it < relations.old.tables.locals)) }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    let start = relations.tables.next_region();
+    for offset in 0..shape.len() {
+        let position = relations.tables.position_of(shape, offset);
+        let region = fresh_region(relations, position, local);
+        let added = relations.tables.push_region(region);
+        relations.unheld.note(added, position.role.is_held);
+    }
+    relations.tables.regions_since(start)
+}
+
+#[inline]
+fn fresh_region(relations: &mut Relations, position: Position, local: Option<LocalId>) -> Region
+    requires position { IsPosition relations.old.tables position }
+    requires local { IfSome local (λ it. (it < relations.old.tables.locals)) }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IsRegion relations.new.tables result }
+{
+    if let Some(region) = position.fixed {
+        return region;
+    }
+    let Some(id) = local else {
+        return Region::Origin(relations.tables.add_origin(Holder::Statement));
+    };
+    let origin = relations.tables.add_origin(Holder::Local {
+        local: id,
+        // In a function type, `keep_assumed_bounds` may hold it fixed.
+        is_covariant: position.role.variance == Variance::Covariant && position.binders == 0,
+        is_used_by_drop: position.role.drop_use != DropUse::Ignores,
+    });
+    relations
+        .unheld
+        .note_origin(origin, position.role.is_replaced);
+    Region::Origin(origin)
+}
+
+/// A value with the regions `from` is used at `to`.
+#[inline]
+pub fn subtype(relations: &mut Relations, shape: Shape, from: Regions, to: Regions)
+    requires shape { IsShape relations.old.tables shape }
+    requires from { from.end ≤ relations.old.tables.regions }
+    requires to { to.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures real {
+        IsTrue shape.has_lifetimes
+        → 0 < len from
+        → ((len from ≡ len shape.positions) × (len to ≡ len shape.positions))
+          ⊎ IsRefused relations.new.tables
+    }
+{
+    subtype_under(relations, shape, from, to, 0)
+}
+
+/// A proof can vary a lifetime that is under at most this many binders.
+#[inline]
+pub fn subtype_under(
+    relations: &mut Relations,
+    shape: Shape,
+    from: Regions,
+    to: Regions,
+    binders: u32,
+)
+    requires shape { IsShape relations.old.tables shape }
+    requires from { from.end ≤ relations.old.tables.regions }
+    requires to { to.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures real {
+        IsTrue shape.has_lifetimes
+        → 0 < len from
+        → ((len from ≡ len shape.positions) × (len to ≡ len shape.positions))
+          ⊎ IsRefused relations.new.tables
+    }
+{
+    if !shape.has_lifetimes || from.is_empty() {
+        return;
+    }
+    if from.len() != shape.len() || to.len() != shape.len() {
+        return relations.tables.refuse();
+    }
+    let mut varies_in_code = false;
+    for offset in 0..shape.len() {
+        let position = relations.tables.position_of(shape, offset);
+        relations.relate(from.at(offset), to.at(offset), position.role.variance);
+        if position.binders > binders {
+            relations
+                .tables
+                .push_in_code(from.at(offset), to.at(offset));
+            let (source, target) = (
+                relations.tables.region(from.at(offset)),
+                relations.tables.region(to.at(offset)),
+            );
+            varies_in_code |= source != target && position.role.variance != Variance::Invariant;
+        }
+    }
+    if varies_in_code {
+        keep_assumed_bounds(relations, shape, from, to);
+    }
+}
+
+/// The code behind a `for<'a> fn(&'a T)` may assume that `T` outlives `'a`. A call shows that only of
+/// the pointer's own `T`, so that can't change.
+#[cold]
+fn keep_assumed_bounds(relations: &mut Relations, shape: Shape, from: Regions, to: Regions)
+    requires shape { IsShape relations.old.tables shape }
+    requires from { (from.end ≤ relations.old.tables.regions) × (len from ≡ len shape.positions) }
+    requires to { (to.end ≤ relations.old.tables.regions) × (len to ≡ len shape.positions) }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let bounds = relations.tables.all_implied(shape);
+    for index in 0..bounds.len() {
+        let (longer, shorter) = (bounds[index].longer.index(), bounds[index].shorter.index());
+        if let Region::Bound { .. } = relations.tables.region(to.at(shorter))
+            && let Region::Origin(_) = relations.tables.region(to.at(longer))
+        {
+            relations.relate(from.at(longer), to.at(longer), Variance::Invariant);
+        }
+    }
+}
+
+pub fn relate_types(
+    relations: &mut Relations,
+    shape: Shape,
+    left: Regions,
+    right: Regions,
+    variance: Variance,
+)
+    requires shape { IsShape relations.old.tables shape }
+    requires left { left.end ≤ relations.old.tables.regions }
+    requires right { right.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if variance != Variance::Contravariant {
+        subtype(relations, shape, left, right);
+    }
+    if variance != Variance::Covariant {
+        subtype(relations, shape, right, left);
+    }
+}
+
+/// What the position `longer` outlives, by one of a shape's implied bounds.
+#[inline]
+pub fn shorter_region(relations: &Relations, regions: Regions, longer: u32, shorter: u32) -> Region
+    requires regions { regions.end ≤ relations.now.tables.regions }
+    requires shorter { shorter < len regions }
+    ensures { IsRegion relations.now.tables result }
+{
+    if longer == shorter {
+        return Region::Origin(relations.tables.static_origin());
+    }
+    relations.tables.region(regions.at(shorter))
+}
+
+/// The two origins of one of a shape's implied bounds, unless one is under a `for<..>` or isn't held.
+#[inline]
+pub fn implied_origins(
+    relations: &mut Relations,
+    shape: Shape,
+    bound: Implied,
+    regions: Regions,
+) -> Option<(OriginId, OriginId)>
+    requires bound { IsAmong (len shape.positions) bound }
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid {
+        IfSome result
+          (λ it. HasOrigin relations.new.tables it.0 × HasOrigin relations.new.tables it.1)
+    }
+{
+    let mut rest = relations.fitted(shape, regions);
+    let target = shorter_region(relations, rest, bound.longer.index(), bound.shorter.index());
+    rest.split_front(bound.longer.index());
+    match target {
+        Region::Origin(origin) if bound.is_own => Some((relations.pop_longer(&mut rest)?, origin)),
+        Region::Origin(origin) => Some((relations.pop_held(&mut rest)?, origin)),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn require_well_formed(relations: &mut Relations, shape: Shape, regions: Regions)
+    requires shape { IsShape relations.old.tables shape }
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    for index in 0..shape.implied.len() {
+        let row = relations.tables.implied(shape, index);
+        require_bound(relations, shape, row, regions);
+        if can_skip_behind(relations, row, regions) {
+            relations.shortcuts = Shortcuts::Taken;
+        } else if row.has_more() {
+            require_behind(relations, shape, row, regions);
+        }
+    }
+}
+
+/// A `drop` assumes that its argument's type is well formed, as any function does.
+#[inline]
+pub fn require_droppable(relations: &mut Relations, shape: Shape, given: Regions)
+    requires shape { IsShape relations.old.tables shape }
+    requires given { given.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if !shape.implied.is_empty() {
+        let wanted = fresh(relations, shape, None);
+        subtype(relations, shape, given, wanted);
+        require_well_formed(relations, shape, wanted);
+    }
+}
+
+/// Whether the positions behind the longer one need only flow into it. Searches go on through an
+/// inferred origin, and known bounds chain through a caller's. Only many positions are worth skipping.
+#[inline]
+fn can_skip_behind(relations: &Relations, row: Implied, regions: Regions) -> bool
+    requires { regions.end ≤ relations.now.tables.regions }
+{
+    let (tables, position) = (&relations.tables, row.longer.index());
+    if row.behind > LIFETIMES_TO_SKIP_FLOWS
+        && !matches!(relations.shortcuts, Shortcuts::Forbidden)
+        && position < regions.len()
+        && let Region::Origin(origin) = tables.region(regions.at(position))
+    {
+        return !matches!(tables.holder(origin), Holder::Placeholder);
+    }
+    false
+}
+
+#[inline]
+fn require_bound(relations: &mut Relations, shape: Shape, bound: Implied, regions: Regions)
+    requires bound { IsAmong (len shape.positions) bound }
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if let Some((longer, shorter)) = implied_origins(relations, shape, bound, regions) {
+        relations.flow(longer, shorter);
+    }
+}
+
+fn require_behind(relations: &mut Relations, shape: Shape, row: Implied, regions: Regions)
+    requires row { IsAmong (len shape.positions) row }
+    requires regions { regions.end ≤ relations.old.tables.regions }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    let mut next = row.next(shape.len());
+    while let Some(bound) = next {
+        require_bound(relations, shape, bound, regions);
+        next = bound.next(shape.len());
+    }
+}
+
+/// Those of each family on the way to an associated type: the lifetimes from the last, and the types
+/// from the first.
+fn add_family_arguments(
+    scope: &Scope<'_>,
+    ty: Ty,
+    lifetimes: &mut SmallVec<Lifetime>,
+    types: &mut SmallVec<Ty>,
+)
+    requires ty { Has scope.now.table.now ty }
+    requires types { All (Has scope.now.table.now) types.old }
+    ensures { All (Has scope.now.table.now) types.new }
+{
+    let (table, mut next, mut passed) = (scope.table, ty, Stack::new());
+    while let (Head::Part(_) | Head::Apply(_), [witness, ..]) = (
+        table.head_at(next),
+        table.children_at(next),
+    ) {
+        lifetimes.extend_from_slice(table.lifetimes_at(next));
+        passed.push(next);
+        next = *witness;
+    }
+    while let Some(applied) = passed.pop() {
+        types.extend_from_slice(&table.children_at(applied)[1..]);
+    }
+}
+
+pub fn binder_count(head: Head) -> u32 {
+    match head {
+        Head::Function { binds, .. } | Head::Bound { binds, .. } => binds,
+        _ => 0,
+    }
+}

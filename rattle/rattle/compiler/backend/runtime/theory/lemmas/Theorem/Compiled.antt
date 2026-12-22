@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the theorem needs of a compiled program that has tables.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.assembler.specs.Follows use Follows, HasCode
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.base.specs.Item use item_id
+from Rattle.runtime.specs.Routines use Hole
+from Rattle.runtime_theory.specs.Built use HasDescriptors
+from Rattle.runtime_theory.specs.Lemmas.Memory.Holes use HoleFits, entry_for
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use Mapped, image_of, linked_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Space use IsSpace
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each
+from Rattle.runtime_theory.specs.Lemmas.Start use Space
+from Rattle.runtime_theory.specs.Lemmas.Startup use AreStarted
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use build_with, image_with
+pub from Rattle.runtime_theory.specs.Lemmas.Theorem.Backend use HasStatics, no_space
+from Rattle.x64_refinement.specs.Convention use Signature
+from Rattle.x64_refinement.specs.Internal.Startup use IsStartup
+from Rattle.x64_refinement.specs.Internal.TableRuntime use HasTableRuntime
+use Rattle.x64_refinement.specs.Linking as Backend
+from Rattle.x64_refinement.specs.Linking use Linking, abi_of, interface_of
+use Rattle.x86_processor.specs.Instruction as Processor
+use RattleBehavior.Behavior
+from RattleFunction.Cache use Cache, Updates
+from RattleFunction.Function use Implements
+from RattleFunction.Processor use Image, in_cache
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Provenance
+from RattleLemmas.Text use codes
+from RattleLinux.SystemCalls use linux_calls
+from RattleTables.Executable use Executable
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn as IsListed
+from RattleThreads.Build use Build, Region, setting_of
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- Only the tables depend on where the process's pages are.
+pub record Linkings : Type 1 where
+  pub declared : FunctionId → Signature
+  pub executable : Space → Executable
+  pub IsConstant : Space → Provenance → Type 0
+  pub system_call_id : (name : String) → ℕ
+  pub has_thunk : FunctionId → Bool
+
+-- Nothing uses the tables until the process has its pages.
+abbrev pub no_growth : Backend.Growth
+no_growth = record {
+  first = record {
+    view = record { word = λ _. none; table_at = λ _. none };
+    used = 0;
+    announced = 0;
+    mark = λ _. none;
+    block_at = λ _. none;
+  };
+  Update = λ _ _. ⊥;
+  extends = λ _ _ never. absurd never;
+  bytes = λ _ _. 0;
+  is_fixed = λ _ _. false;
+  stays_fixed = λ _ _ _ never. absurd never;
+}
+
+abbrev pub linking_at : Mapped → Linkings → Space → Backend.Growth → Linking
+linking_at mapped it space growth = record {
+  declared = it.declared;
+  executable = record (it.executable space) { copies = mapped.instances };
+  growth = growth;
+  IsConstant = it.IsConstant space;
+  system_call_id = it.system_call_id;
+  has_thunk = it.has_thunk;
+}
+
+mod _ (source : Behavior.Source) (host : Processor.Host) (mapped : Mapped) where
+  mod _ (space : Space) (linking : Linking) where
+    abbrev pub image_for : Image
+    image_for = image_with source host mapped space (interface_of linking)
+
+    abbrev pub build_for : Build (processor_of (x86_chip host) (abi_of (x86_chip host) linking))
+    build_for = build_with source host mapped space (interface_of linking)
+
+    abbrev pub tables_for : Cache (abi_of (x86_chip host) linking).Tables
+    tables_for = (abi_of (x86_chip host) linking).cache source.program image_for
+
+  -- What is left for the backend and the driver to show.
+  pub record IsCompiled (ids : List ℕ) (holes : List Hole) : Type 1 where
+    pub linkings : Linkings
+    pub growth : (space : Space) → IsSpace mapped space → Backend.Growth
+    pub is_for_x86 : source.program.declarations.target ≡ x86_64
+    pub has_calls : source.program.system_calls ≡ linux_calls
+    -- Compiled code names its system calls as the runtime does.
+    pub names_calls : (name : String) → linkings.system_call_id name ≡ item_id [ codes name ]
+    -- The table cache starts as zeros, and a new thread can read its function's descriptor.
+    pub starts_zeroed : (space : Space) (is_space : IsSpace mapped space) (address : ℕ)
+        → let tables =
+            tables_for space (linking_at mapped linkings space (growth space is_space)) in
+          in_cache (image_of mapped space λ _. none) address ≡ true
+          → tables.bytes tables.empty address ≡ 0
+    pub has_descriptors : (space : Space) (is_space : IsSpace mapped space)
+        → let linking = linking_at mapped linkings space (growth space is_space) in
+          HasDescriptors
+            (x86_chip host)
+            (interface_of linking)
+            (linked_of mapped)
+            (build_for space linking)
+    -- The start code can start these items, and then fill these holes.
+    pub has_table_runtime :
+        (space : Space) (is_space : IsSpace mapped space) (region : Region)
+        (follows : Follows (x86_chip host))
+        → let linking = linking_at mapped linkings space (growth space is_space) in
+          (has_code : HasCode (image_for space linking) (linked_of mapped))
+          → HasTableRuntime
+              (linked_of mapped)
+              (x86_chip host)
+              follows linking
+              (setting_of (build_for space linking) region)
+              has_code
+    pub can_start : (space : Space) (is_space : IsSpace mapped space) (id : ℕ)
+        → IsListed id ids
+        → IsStartup
+            (linking_at mapped linkings space (growth space is_space)).executable
+            (linked_of mapped)
+            id
+    pub holes_fit : (space : Space) → Each (HoleFits mapped) holes
+    -- MIR has a first memory, even if the start gives up before there are tables.
+    pub are_distinct : AreDistinct source.program.statics
+    pub are_typed : HasStatics source host mapped (λ _. ⊥) [] ⊥
+    pub has_statics : (space : Space) (is_space : IsSpace mapped space) (tables : Tables)
+        → let linking = linking_at mapped linkings space (growth space is_space) in
+          let cache = tables_for space linking in
+          Updates cache (λ _. true) cache.empty tables
+          → AreStarted linking.executable (linked_of mapped) tables.view ids
+          → HasStatics source host mapped
+              (cache.Describes tables)
+              (map (entry_for mapped (cache.bytes tables)) holes)
+              Unit
+    -- This is of every function in the program, even one that nothing calls.
+    pub implements :
+        (space : Space) (is_space : IsSpace mapped space) (region : Region) (f : FunctionId)
+        → let linking = linking_at mapped linkings space (growth space is_space) in
+          Implements
+            (processor_of (x86_chip host) (abi_of (x86_chip host) linking))
+            (setting_of (build_for space linking) region)
+            f

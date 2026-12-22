@@ -1,0 +1,282 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for an operation on many bytes does what MIR does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.types use Inst, Operand as Word, Work
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Held use memory_of
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Bulk use
+    Copies, bulk_rule, compare_transfers, copy_transfers, fill_transfers, separate_copy_transfers
+use Rattle.o3_rules.specs.Lemmas.Builtins.Memory
+from Rattle.o3_rules.specs.Lemmas.Builtins.Memory use AreShared
+from Rattle.o3_rules.specs.Lemmas.Open.Lending use closed_is_apart
+from Rattle.o3_rules.specs.Lemmas.Values.Giving use IsWordHome, sets_by_move
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_typed
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use typed_size
+from Rattle.o3_rules.specs.Lemmas.Within use finds_given
+from Rattle.o3_rules.specs.Lemmas.Writing use scratch_is_own, shows_after_write
+from Rattle.o3_tracking.specs.Activation use setting
+from Rattle.o3_tracking.specs.Builtins.Bulk use IsAnswer
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, base, size_in, size_of, types
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf
+from Rattle.o3_tracking.specs.Statements use Facts, ground_at
+from Rattle.o3_tracking.specs.Within use Sets, Taken
+from Rattle.to_mid.specs.Internal.Builtins.Acting use Acts, Hosts, taken_by
+from Rattle.to_mid.specs.Internal.Builtins.Intrinsics use AreWordOperands
+from Rattle.to_mid.specs.Internal.Builtins.Loops use
+    ComparesBytes, CopiesBytes, FillsBytes, Transfers
+from Rattle.to_mid.specs.Internal.Code use Fragment, Instructions
+from Rattle.to_mid.specs.Internal.Moves use Allows
+from Rattle.to_mid.specs.Internal.Statements use
+    Emits, Fits, IsReady, LowersStatement, register_of, word_for
+from Rattle.to_mid.specs.Lemmas.Building.Acting use
+    acts_alters, acts_by_writing, acts_so, is_more, ◌▸▸◌
+from Rattle.to_mid.specs.Lemmas.Building.Hosting use acts_achieve
+from Rattle.to_mid.specs.Lemmas.Building.Writing use no_code
+from Rattle.to_mid.specs.Lemmas.Statements.Admitted use lowers_plainly, word_home
+from Rattle.to_mid.specs.Lemmas.Values.Exact use are_exactly_in
+from Rattle.to_mid.types use builder-Builder as Builder, function-Lowering as Lowering
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use has_type
+from RattleFunction.Agreement use IsWellFormed
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Proofs.Options use index_in_bounds
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BulkOp, compare_bytes, copy_bytes, copy_nonoverlapping, fill_bytes, i8
+from RattleLanguage.Value use Value
+from RattleLemmas.Memory use Permission, can_read, can_write
+from RattleTables.Proofs.Lists use element_at
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub is_allowed :
+    (can : Permission → Bool) (it : Run) (now : MirState) (bytes : Bytes) (start size : ℕ)
+    → start < 2 ^ 64
+    → let ground = ground_at it now in
+      Memory.Allows can ground start size
+      → Allows can (memory_of ground.space ground.held bytes) start size × size < 2 ^ 63
+is_allowed _ _ _ _ _ zero is_word may = ((omega only is_word, λ i inside. (may i inside).0), omega)
+is_allowed _ _ _ _ _ (suc last) _ may =
+    let low = (may last omega).1 in ((omega only low, λ i inside. (may i inside).0), omega only low)
+
+-- MIR's pointers don't reach the statement's temporaries.
+spares_temporaries :
+    {it : Run} {graph : Graph} {old new : Builder} {known : Known} (now : MirState) (start size : ℕ)
+    → Hosts it graph old new
+    → old.depth ≤ new.depth
+    → AreShared it now start size
+    → (scope : Scope) (any_bytes : Bytes) (address : ℕ) → IsSettled it scope known now
+    → IsWellFormed (setting it.call) now.memory any_bytes
+    → in_range (range start size) address ≡ true
+    → ¬ ((base it + scope.depth ≤ address) × address < base it + old.depth)
+spares_temporaries {it} _ start size hosts grows shared scope _ address settled valid inside taken =
+    let place : (address - start < size) × (start + (address - start) ≡ address) =
+      grind_qf only inside in
+    let own =
+      scratch_is_own it scope valid settled address
+        (omega only (taken, grows, hosts.has_depth, hosts.has_area)) in
+    grind_qf only (rw place.1 at (shared _ place.0), own.is_hidden)
+
+mod _ {old new : Builder} (words : List Word) (first second count : Word)
+    (are_first : (get_elem? words 0 ≡ some first)
+      × (get_elem? words 1 ≡ some second)
+      × (get_elem? words 2 ≡ some count)) where
+  copies : (work : Work)
+      → CopiesBytes old new work first second count
+      → Acts old new λ it _ from to.
+        (known : Known) → Copies it (taken_by old) from to known first second count work
+  copies _ (_, moves) =
+      acts_so _ (acts_alters moves)
+        λ it _ _ _ hosts alters known now start origin size suited may_read may_write shared.
+          alters known now _ _ _
+            (λ _ bytes (set, are_bytes).
+              let writes = is_allowed can_write it now bytes start size set.start_fits may_write in
+              let reads = is_allowed can_read it now bytes origin size set.other_fits may_read in
+              (are_bytes,
+                rw (set.has_start, set.has_other, set.has_size)
+                  (writes.0, reads.0, suited reads.0.0, reads.1),
+                λ _ inside. rw (set.has_start, set.has_size) at inside))
+            (spares_temporaries now start size hosts moves.advances.depth shared)
+            λ _ _ _ _ (set, _) _ gave. rw (set.has_start, set.has_other, set.has_size) at gave
+
+  pub copy_is_transfer :
+      CopiesBytes old new Work.Move first second count
+      → Transfers old new copy_bytes words (Word.Imm 0)
+  copy_is_transfer code = record {
+    acts = acts_so _ (copies Work.Move code) λ it _ from to _ copied known now values.
+        copy_transfers it _ from to known now first second count words are_first values
+          (copied known);
+  }
+
+  pub separate_copy_is_transfer :
+      CopiesBytes old new Work.Up first second count
+      → Transfers old new copy_nonoverlapping words (Word.Imm 0)
+  separate_copy_is_transfer code = record {
+    acts = acts_so _ (copies Work.Up code) λ it _ from to _ copied known now values.
+        separate_copy_transfers it _ from to known now first second count words are_first values
+          (copied known);
+  }
+
+  pub fill_is_transfer :
+      FillsBytes old new first second count → Transfers old new fill_bytes words (Word.Imm 0)
+  fill_is_transfer moves = record {
+    acts = acts_so _ (acts_alters moves) λ it _ from to hosts alters known now values.
+        fill_transfers it _ from to known now first second count words are_first values
+          λ later start n size is_byte may_write shared.
+            alters known later _ _ _
+              (λ _ bytes (set, are_bytes). (are_bytes,
+                rw (set.has_start, set.has_other, set.has_size) (is_byte,
+                    (is_allowed can_write it later bytes start size set.start_fits may_write).0),
+                λ _ inside. rw (set.has_start, set.has_size) at inside))
+              (spares_temporaries later start size hosts moves.advances.depth shared)
+              λ _ _ _ _ (set, _) _ gave. rw (set.has_start, set.has_other, set.has_size) at gave;
+  }
+
+  pub compare_is_transfer : (result : Word)
+      → ComparesBytes old new first second count result
+      → Transfers old new compare_bytes words result
+  compare_is_transfer result (_, moves) = record {
+    acts = acts_so _ (acts_alters moves) λ it _ from to _ alters known now values.
+        compare_transfers it _ from to known now first second count words are_first result
+          (λ later left right size reads_left reads_right.
+            alters known later _ _ _
+              (λ _ bytes (set, are_bytes). (are_bytes,
+                rw (set.has_start, set.has_other, set.has_size)
+                  ((is_allowed can_read it later bytes left size set.start_fits reads_left).0,
+                    (is_allowed can_read it later bytes right size set.other_fits reads_right).0),
+                λ _ never. never))
+              (λ _ _ _ _ _ never. absurd never)
+              λ _ _ _ _ (set, _) _ gave. rw (set.has_start, set.has_other, set.has_size) at gave)
+          values;
+  }
+
+-- ## The statement
+
+mod _ {pass : Lowering} {it : Run} {graph : Graph} (ready : IsReady pass)
+    (fits : Fits it graph pass) (target : ℕ) (closed : it.plan.is_open target ≡ false) where
+  pub home_is_short : (ty : Mir.Ty) (value : Value)
+      → get_elem? (types it) target ≡ some ty
+      → has_type it.context value ty ≡ true
+      → value_size it.context.declarations value ≤ 8
+      → IsWordHome it target target
+  home_is_short ty value exists is_typed is_small =
+      let (home, found) = element_at pass.homes target (
+        omega only
+          (index_in_bounds (types it) target ty exists, ready.has_homes, fits.has_count)) in
+      let size : value_size it.context.declarations value ≡ size_of it target =
+        typed_size it.context ty value is_typed ∙ ap (size_in it.context) (sym exists) in
+      word_home fits target
+        (home, found, omega only (size, is_small, (fits.has_homes target home closed found).0))
+        closed
+
+  sets_unit : (taken : Taken) (code : Code) (known : Known) (now : MirState) (Given : Facts)
+      → Sets it taken code code known now Given target Value.unit
+  sets_unit _ _ _ _ _ scope ty _ _ settled exists is_typed valid =
+      let (image, is_image, _, _, _) = image_of_typed it.context Value.unit ty is_typed in
+      elim (home_is_short ty Value.unit exists is_typed omega ty Value.unit exists is_typed tt) [
+        | inl (_, never) ↦ absurd (cc only never)
+        | inr (is_empty, no_bytes, _) ↦ (image, is_image,
+            inl (refl,
+              λ _ _ (shows, _).
+                shows_after_write it scope valid settled shows target Value.unit image
+                  (closed_is_apart it target settled closed)
+                  (record { registers = λ _ _ _. refl; memory = λ _. inl refl }) (λ _ _ _ _. refl)
+                  (rw (is_empty, no_bytes) (tt, λ _ never. absurd (omega only never)))))
+      ]
+
+  sets_ordering : (taken : Taken) (to : Code) (known : Known) (now : MirState) (word : Word) (n : ℤ)
+      → Sets it taken
+          (Mid.plain (Inst.Move (register_of target) word) ∷ to.0, to.1)
+          to known now
+          (λ regs _. IsNumberOf (operand regs word) (Value.int i8 n))
+          target
+          (Value.int i8 n)
+  sets_ordering taken to known now word n scope ty any_bytes deep settled exists is_typed =
+      sets_by_move it taken known now to target target word (Value.int i8 n) _ _ refl
+        (home_is_short ty (Value.int i8 n) exists is_typed omega) (λ _ _ _ given _. (given, tt))
+        scope ty any_bytes deep settled exists is_typed
+
+mod _ (old : Lowering) (out : Builder) (local : ℕ) (op : BulkOp) (sources : List Operand)
+    (result : Word) (are_words : AreWordOperands old sources)
+    (transfers : Transfers old.out out op (map word_for sources) result) where
+  abbrev middle : Lowering
+  middle = record old { out = out }
+
+  transfer_is_lowered : (new : Lowering) {Written : Fragment}
+      → Emits middle new Written
+      → ((it : Run) (graph : Graph) (from to : Code) (known : Known) (now : MirState)
+            (value : Value)
+          → IsReady old
+          → Fits it graph old
+          → it.plan.is_open local ≡ false
+          → Written graph from to
+          → IsAnswer op value
+          → Sets it
+              (taken_by out)
+              from to known now
+              (λ regs _. IsNumberOf (operand regs result) value)
+              local value)
+      → LowersStatement old new (Mir.bulk local op (map operand_of sources))
+  transfer_is_lowered new (same, writes) sets = lowers_plainly old new _ λ ready may_write. (same,
+      acts_achieve old new _ ready same (transfers.acts ▸▸ acts_by_writing writes)
+        λ it graph _ to fits _ hosts (between, yields, (written, _)) _ admits quiet.
+          let closed = admits.is_closed in
+          bulk_rule (taken_by out) local op (map operand_of sources) result (omega only)
+            (is_more hosts old.out out (transfers.acts.advances.registers,
+              transfers.acts.advances.depth, omega only writes.keeps.1))
+            (may_write local refl) (quiet refl)
+            (λ known now values settled found. record {
+              finds = λ next hidden.
+                  finds_given _
+                    (λ regs bytes shows _.
+                      (are_exactly_in fits settled sources values (grind_qf only closed) found
+                          are_words).1
+                        regs bytes shows)
+                    ((yields known now values).finds next hidden);
+            })
+            λ known now value.
+              sets it graph between to known now value ready fits (grind_qf only closed) written)
+
+mod _ (old : Lowering) (out : Builder) (local : ℕ) (sources : List Operand) (result : Word)
+    (are_words : AreWordOperands old sources) where
+  pub compare_is_lowered : (new : Lowering)
+      → Transfers old.out out compare_bytes (map word_for sources) result
+      → Emits (record old { out = out }) new (Instructions [ Inst.Move (register_of local) result ])
+      → LowersStatement old new (Mir.bulk local compare_bytes (map operand_of sources))
+  compare_is_lowered new transfers emits =
+      transfer_is_lowered old out local compare_bytes sources result are_words transfers new emits
+        λ _ _ _ to known now _ ready fits closed written (n, is_ordering).
+          rw (written, is_ordering)
+            (sets_ordering ready fits local closed (taken_by out) to known now result n)
+
+  pub effect_is_lowered : (op : BulkOp)
+      → ¬ (op ≡ compare_bytes)
+      → Transfers old.out out op (map word_for sources) result
+      → LowersStatement old (record old { out = out }) (Mir.bulk local op (map operand_of sources))
+  effect_is_lowered op differs transfers =
+      transfer_is_lowered old out local op sources result are_words transfers _ (refl, no_code out)
+        λ _ _ _ to known now value ready fits closed written answer.
+          rw (written, gives_unit op value differs answer)
+            (sets_unit ready fits local closed (taken_by out) to known now _)
+    where
+      gives_unit : (own : BulkOp) (value : Value)
+          → ¬ (own ≡ compare_bytes)
+          → IsAnswer own value
+          → value ≡ Value.unit
+      gives_unit compare_bytes _ never _ = absurd (never refl)
+      gives_unit _ _ _ is_unit = is_unit

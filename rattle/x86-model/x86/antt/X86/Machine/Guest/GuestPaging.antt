@@ -1,0 +1,268 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The paging rules for guests.
+use X86.Base.Address.{PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.Choice.{
+  earlyWalkFault, nestedFaultKeepsPage, refusingEntryMarked, spuriousPageFault,
+}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, Option, eqBits, false, mulNat, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌*◌, ◌==◌,
+  ◌||◌, ◌∈◌, ◌≡◌,
+}
+use X86.Machine.Guest.GuestTlb
+use X86.Machine.Guest.GuestTlb.{GuestTlb}
+use X86.Machine.Guest.GuestWalk.{
+  GuestAccess-ofTable, Lookup-site, MemEvent-moved, NestedAccess, Paging-usesEpt,
+  Translation-isPageFault, Translation-reachesPage, Walk-lacksFlag,
+}
+use X86.Machine.Guest.NestedEntry.{
+  GuestAccessKind-isPage, GuestAccessKind-isTable, NestedOwner-setAccessed, NestedOwner-setDirty,
+  Paging-apicPage, Paging-onApicAccessPage, PhysFrame-holdsNested,
+}
+use X86.Machine.Guest.NestedWalk
+use X86.Machine.Guest.NestedWalk.{NestedWalk}
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.PageEntry.{PageEntry, PageLevel, eqPageLevel}
+use X86.Machine.Tlb
+use X86.Machine.Tlb.{Tlb}
+use X86.Machine.Walk
+use X86.Machine.Walk.{Page, PhysFrame, Walk, WalkResult, writeBackType}
+use X86.State.GuestSpace.{GuestUse, eqGuestUse}
+use X86.State.Paging.{Paging}
+use X86.State.Translation.{
+  Access, Access-isFetch, Access-stores, GuestAccess, GuestAccessKind, Lookup, NestedFaultCause,
+  PageFaultCause, Translation, eqGuestAccessKind,
+}
+use X86.State.Translation.Lookup.{linear}
+use X86.Std.List
+use X86.Std.Option
+
+unfoldable pub GuestTlb-allowedBut : (x : GuestAccess) (cause : NestedFaultCause) → Translation
+GuestTlb-allowedBut x cause = Translation.pageFault (PageFaultCause.nested (record {
+  target = x;
+  cause = cause;
+  shadow = false;
+  suppressVe = none;
+  readable = true;
+  writable = true;
+  executable = true;
+  user = true;
+}))
+
+-- The answer without a second table. A large page may miss the APIC-access page, and no table may
+-- lie on it. SDM 3C 32.4.5 and 32.4.6.2.
+unfoldable pub GuestTlb-unnestedAddress :
+    (isRam : PAddr → Bool) (r : Paging) (x : GuestAccess) → Translation
+GuestTlb-unnestedAddress isRam r x =
+    if Paging-onApicAccessPage r x.address && x.purpose != GuestAccessKind.largePage
+    then GuestTlb-allowedBut x (
+        if GuestAccessKind-isPage x.purpose
+        then NestedFaultCause.apicPage
+        else NestedFaultCause.misplaced)
+    else if ! r.cr0.cd && x.type == writeBackType && isRam x.address then Translation.ok x.address
+    else Translation.unmodelled
+
+unfoldable pub GuestTlb-largeOnApic : (r : Paging) (g : GuestTlb) (x : GuestAccess) → Bool
+GuestTlb-largeOnApic r g x =
+    (x.purpose == GuestAccessKind.largePage && Paging-onApicAccessPage r x.address)
+    || List.any (GuestTlb.lookup g r x.address) λ w.
+      w.level != PageLevel.pt
+      && Option.isSome (NestedWalk.serves w x)
+      && NestedWalk.endsOn w (Paging-apicPage r) x.address
+
+-- A page found earlier lacks a flag, and the path now leads through a table whose address is too
+-- wide for EPT: not even the root covers it.
+unfoldable pub GuestTlb-marksBeyond :
+    (r : Paging) (g : GuestTlb) (site : GuestUse) (x : GuestAccess) → Bool
+GuestTlb-marksBeyond r g site x =
+    Paging-usesEpt r
+    && GuestAccessKind-isTable x.purpose
+    && List.isEmpty (GuestTlb.lookup g r x.address)
+    && Option.any
+        (λ page.
+          List.any (Tlb.lookup (GuestTlb.walks g r) r (Bits.ofNat 64 (page * pageBytes)))
+            Walk-lacksFlag)
+        site.linear
+
+-- Answers of the second table.
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (g : GuestTlb)
+    (site : GuestUse) (x : GuestAccess) where
+  pub data GuestTlb-Resolve : Option MemEvent → Translation → Type 0 where
+    unnested : (off : NestedWalk.root r ≡ none)
+        → GuestTlb-Resolve none (GuestTlb-unnestedAddress isRam r x)
+    beyond :
+        (root : NestedWalk) (on : NestedWalk.root r ≡ some root)
+        (wide : NestedWalk.covers root x.address ≡ false)
+        → GuestTlb-Resolve none (NestedWalk.beyond x)
+    misplacedTable :
+        (w : NestedWalk) (table : PhysFrame) (held : w ∈ GuestTlb.lookup g r x.address)
+        (reached : w.result ≡ WalkResult.table table)
+        (outside : PhysFrame-holdsNested table isRam r ≡ false)
+        → GuestTlb-Resolve none (NestedWalk.fault w x NestedFaultCause.misplaced)
+    hit :
+        (w : NestedWalk) (page : Page) (held : w ∈ GuestTlb.lookup g r x.address)
+        (serves : NestedWalk.serves w x ≡ some page)
+        (kept : (! List.contains w.settled site || Profile.allows p nestedFaultKeepsPage) ≡ true)
+        → GuestTlb-Resolve none (NestedWalk.address w page isRam r x)
+    fault :
+        (w : NestedWalk) (table : PhysFrame) (e : PageEntry) (cause : NestedFaultCause)
+        (held : w ∈ GuestTlb.lookup g r x.address) (reached : w.result ≡ WalkResult.table table)
+        (refused : GuestTlb.faultCause g r (NestedWalk.next w cpu r x.address e) x site
+          ≡ some cause)
+        → GuestTlb-Resolve
+            (some (Tlb.read (! site.code) (NestedWalk.entry w table x.address) e))
+            (NestedWalk.fault (NestedWalk.next w cpu r x.address e) x cause)
+    stale :
+        (w : NestedWalk) (cause : NestedFaultCause)
+        (allowed : ((NestedWalk.failed w && site.code)
+            || (! NestedWalk.failed w && Profile.allows p spuriousPageFault))
+          ≡ true)
+        (held : w ∈ GuestTlb.lookup g r x.address)
+        (refused : NestedWalk.faultCause w x site ≡ some cause)
+        → GuestTlb-Resolve none (NestedWalk.fault w x cause)
+    logFull :
+        (w : NestedWalk) (held : w ∈ GuestTlb.lookup g r x.address)
+        (full : (GuestTlb.logFull g r && NestedWalk.lacksFlag w x) ≡ true)
+        → GuestTlb-Resolve none (NestedWalk.fault w x NestedFaultCause.logFull)
+    -- A large page may also reach the APIC-access page. SDM 3C 32.4.5.
+    largeApic : (reaches : GuestTlb-largeOnApic r g x ≡ true)
+        → GuestTlb-Resolve none (GuestTlb-allowedBut x NestedFaultCause.apicPage)
+    -- The walk that sets flags may cut a table's address that is too wide for EPT, which is not
+    -- modelled.
+    wideTable : (marks : GuestTlb-marksBeyond r g site x ≡ true)
+        → GuestTlb-Resolve none Translation.unmodelled
+
+-- Answers to a lookup: a fault in the guest's own tables, or an answer of the second table.
+-- SDM 3C 31.3.3.3, APM 2 15.25.6.
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (g : GuestTlb) where
+  pub data GuestTlb-Translate : Lookup → Option MemEvent → Translation → GuestTlb → Type 0 where
+    pageFault :
+        {la : Bits 64} {acc : Access} {e e' : Option MemEvent} {cause : PageFaultCause} {t : Tlb}
+        (first : Tlb.Translate p cpu isRam r la acc
+          (GuestTlb.walks g r)
+          e
+          (Translation.pageFault cause)
+          t)
+        (placed : e' ∈ GuestTlb.placesOf g r (GuestTlb.nestedAccesses g cpu r (linear la acc)) e)
+        → GuestTlb-Translate
+            (linear la acc)
+            e'
+            (Translation.pageFault cause)
+            (GuestTlb.setWalks g r t)
+    nested :
+        {q : Lookup} {e : Option MemEvent} {a : Translation} (x : NestedAccess)
+        (needed : x ∈ GuestTlb.nestedAccesses g cpu r q)
+        (second : GuestTlb-Resolve p cpu isRam r g (Lookup-site q r x.target.address) x.target e a)
+        (ends : (x.final || ! Translation-reachesPage a) ≡ true)
+        → GuestTlb-Translate q e a g
+    -- The second table refuses the write of a flag to the guest's table.
+    markRefused :
+        {la : Bits 64} {acc : Access} (w : Walk) (table : PhysFrame) (e : PageEntry)
+        (v : NestedWalk) (page : Page) (a : PAddr) (cause : NestedFaultCause)
+        (held : w ∈ Tlb.lookup (GuestTlb.walks g r) r la)
+        (reached : w.result ≡ WalkResult.table table)
+        (must : GuestTlb.mustWrite g cpu r la acc w e ≡ true)
+        (entry : a ≡ Walk.entryAddress w table la) (through : v ∈ GuestTlb.lookup g r a)
+        (reads : NestedWalk.serves v (GuestAccess-ofTable r a false writeBackType) ≡ some page)
+        (refused : NestedWalk.faultCause v
+            (GuestAccess-ofTable r a true writeBackType)
+            (Lookup-site (linear la acc) r a)
+          ≡ some cause)
+        → GuestTlb-Translate
+            (linear la acc)
+            (some (
+              MemEvent-moved
+                (NestedWalk.target v page)
+                (Tlb.read (! Access-isFetch acc) (Walk.entry w table la) e)))
+            (NestedWalk.fault v (GuestAccess-ofTable r a true writeBackType) cause)
+            g
+
+-- Marking a page of the second table dirty, in a step before the write. `apart` is the race of
+-- SDM 3A 5.8, first note (3C 31.3.5 has the same flags); the write does not go through.
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (g : GuestTlb) (x : GuestAccess) where
+  pub data GuestTlb-SetNestedDirty : MemEvent → GuestTlb → Type 0 where
+    mark :
+        (w : NestedWalk) (table : PhysFrame) (page : Page) (e : PageEntry)
+        (held : w ∈ GuestTlb.lookup g r x.address) (reached : w.result ≡ WalkResult.table table)
+        (above : GuestTlb.marksBelow g r w ≡ true) (write : Access-stores x.access ≡ true)
+        (leaf : (NestedWalk.next w cpu r x.address e).result ≡ WalkResult.page page)
+        (clean : page.dirty ≡ false)
+        (allows : NestedWalk.setsDirty (NestedWalk.next w cpu r x.address e) x ≡ true)
+        → GuestTlb-SetNestedDirty
+            (Tlb.markEvent
+              (NestedWalk.entry w table x.address)
+              e
+              λ y. NestedOwner-setDirty y w.owner)
+            (GuestTlb.add
+              (GuestTlb.logging g r x page)
+              (NestedWalk.dirtied (NestedWalk.next w cpu r x.address e) page))
+    apart :
+        (old w : NestedWalk) (table : PhysFrame) (page now : Page) (e : PageEntry)
+        (allowed : Profile.allows p refusingEntryMarked ≡ true)
+        (oldHeld : old ∈ GuestTlb.lookup g r x.address)
+        (oldReached : old.result ≡ WalkResult.page page) (allows : NestedWalk.allows old x ≡ true)
+        (unmarked : (page.dirty && old.permissions.accessed) ≡ false)
+        (held : w ∈ GuestTlb.lookup g r x.address) (reached : w.result ≡ WalkResult.table table)
+        (above : GuestTlb.marksBelow g r w ≡ true) (write : Access-stores x.access ≡ true)
+        (leaf : (NestedWalk.next w cpu r x.address e).result ≡ WalkResult.page now)
+        → GuestTlb-SetNestedDirty
+            (Tlb.markEvent
+              (NestedWalk.entry w table x.address)
+              e
+              λ y. NestedOwner-setDirty y w.owner)
+            (GuestTlb.logging g r x now)
+
+-- What the walker may do at any time while the guest runs.
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (g : GuestTlb) where
+  pub data GuestTlb-Fill : MemEvent → GuestTlb → Type 0 where
+    guest :
+        {e e' : MemEvent} {t : Tlb} (first : Tlb.Fill p cpu r (GuestTlb.walks g r) e t)
+        (placed : e' ∈ GuestTlb.places g r e)
+        → GuestTlb-Fill e' (GuestTlb.setWalks g r t)
+    extend :
+        (w : NestedWalk) (table : PhysFrame) (a : PAddr) (e : PageEntry)
+        (held : w ∈ GuestTlb.lookup g r a) (reached : w.result ≡ WalkResult.table table)
+        (valid : (! NestedWalk.failed (NestedWalk.next w cpu r a e)
+            || Profile.allows p earlyWalkFault)
+          ≡ true)
+        → GuestTlb-Fill
+            (Tlb.read false (NestedWalk.entry w table a) e)
+            (GuestTlb.add g (NestedWalk.next w cpu r a e))
+    setAccessed :
+        (w : NestedWalk) (table : PhysFrame) (a : PAddr) (e : PageEntry)
+        (held : w ∈ GuestTlb.lookup g r a) (reached : w.result ≡ WalkResult.table table)
+        (valid : NestedWalk.failed (NestedWalk.next w cpu r a e) ≡ false)
+        (above : GuestTlb.accessesBelow g r w ≡ true)
+        (clear : (NestedWalk.next w cpu r a e).permissions.accessed ≡ false)
+        → GuestTlb-Fill
+            (Tlb.markEvent (NestedWalk.entry w table a) e λ x. NestedOwner-setAccessed x w.owner)
+            (GuestTlb.add g (NestedWalk.accessed (NestedWalk.next w cpu r a e)))
+    tableDirty :
+        {e : MemEvent} {g' : GuestTlb} (q : Lookup) (x : GuestAccess)
+        (used : x ∈ GuestTlb.uses g cpu r q) (table : GuestAccessKind-isTable x.purpose ≡ true)
+        (dirty : GuestTlb-SetNestedDirty p cpu r g x e g')
+        → GuestTlb-Fill e g'
+
+-- Dirty flags set while a write waits for its translation, in the second table if `nested`.
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (g : GuestTlb) where
+  pub data GuestTlb-SetDirty : Lookup → (nested : Bool) → MemEvent → GuestTlb → Type 0 where
+    guest :
+        {la : Bits 64} {acc : Access} {e e' : MemEvent} {a : Translation} {t : Tlb}
+        (first : Tlb.Translate p cpu (λ _. true) r la acc (GuestTlb.walks g r) (some e) a t)
+        (placed : e' ∈ GuestTlb.places g r e) (passed : Translation-isPageFault a ≡ false)
+        → GuestTlb-SetDirty (linear la acc) false e' (GuestTlb.setWalks g r t)
+    apart :
+        {la : Bits 64} {acc : Access} {e e' : MemEvent} {t : Tlb}
+        (first : Tlb.SetDirty p cpu r la acc (GuestTlb.walks g r) e t)
+        (placed : e' ∈ GuestTlb.places g r e)
+        → GuestTlb-SetDirty (linear la acc) false e' (GuestTlb.setWalks g r t)
+    nested :
+        {q : Lookup} {e : MemEvent} {g' : GuestTlb} (x : GuestAccess)
+        (used : x ∈ GuestTlb.uses g cpu r q) (dirty : GuestTlb-SetNestedDirty p cpu r g x e g')
+        → GuestTlb-SetDirty q true e g'

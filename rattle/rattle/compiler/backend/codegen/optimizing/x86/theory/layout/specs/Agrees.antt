@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it is for the processor to hold a state of Low, where Low's cells lie in the frame, and what a step of code must keep.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wide_low.specs.Meaning use above, core, from_core, get, put_both
+from Rattle.wide_low.types use Loc
+from Rattle.wide_run.specs.Processor use read_only, sp
+from Rattle.wide_run.specs.Run use Mem, ok, refill
+from Rattle.wide_x64_low.specs.Low use Regs
+from Rattle.x64.specs.Exec use exec_op
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use Flags, holds
+from Rattle.x64.types use Coding, Cond, Op-Type as Op
+from Rattle.x64_support.specs.Vectors use is_vector
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use executable, load_bytes, readable, shared, unmapped, writable
+from RattleLemmas.Processor use IsWellFormed, set_high
+from RattleLemmas.Tests use Passes
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- From rsp as it is in the body up lie the outgoing words, the area, the vector cells, the cells and the return address, and above
+-- that the incoming words. `vectors`, `cells` and `top` are distances from rsp; the rest are sizes and counts. Where `lowered` is true, the function
+-- first lowers rsp to a multiple of 64, and what stands at `top` is rsp as it came.
+pub record Layout : Type 0 where
+  pub outgoing : ℕ
+  pub area : ℕ
+  pub vectors : ℕ
+  pub nvectors : ℕ
+  pub cells : ℕ
+  pub ncells : ℕ
+  pub top : ℕ
+  pub incoming : ℕ
+  pub span : ℕ
+  pub lowered : Bool
+
+-- the most that rsp at a callee's entry stands below rsp at this function's entry
+abbrev pub extent : Layout → ℕ
+extent F = F.top + 8 + cond F.lowered 64 0
+
+-- the bytes of a vector register above 128 bits that the function uses: none or 16
+abbrev pub spare : Layout → ℕ
+spare F = F.span - 16
+
+-- what a number says of those bytes
+abbrev pub upper : Layout → ℕ → ℕ
+upper F v = v % 256 ^ spare F
+
+-- the function uses the bits above 128
+abbrev pub Wider : Layout → Type 0
+Wider F = F.span ≡ 32
+
+-- the parts do not overlap
+pub record Apart (F : Layout) : Type 0 where
+  pub span : (F.span ≡ 16) ⊎ Wider F
+  pub area : 8 * F.outgoing + F.area ≤ F.vectors
+  pub vectors : F.vectors + F.span * F.nvectors ≤ F.cells
+  pub cells : F.cells + 8 * F.ncells ≤ F.top
+
+-- all of the frame, where s is rsp in the body
+abbrev pub Body : Layout → ℕ → ℕ → Type 0
+Body F s x = (s ≤ x) × (x < s + F.top + 8 + 8 * F.incoming)
+
+abbrev pub Area : Layout → ℕ → ℕ → Type 0
+Area F s x = (s + 8 * F.outgoing ≤ x) × (x < s + 8 * F.outgoing + F.area)
+
+-- states with the same permissions have the same read-only bytes
+pub rom_by : (c' c : Core) → c'.perm ≡ c.perm → read_only c' ≡ read_only c
+rom_by c' c e = λ i x. elim (e i x) [
+  | unmapped ↦ false
+  | shared ↦ false
+  | readable ↦ true
+  | writable ↦ false
+  | executable ↦ true
+]
+
+-- a byte of m that a store may change
+abbrev pub Stores : Mem → ℕ → Type 0
+Stores m x = Passes (ok m x) × (m.space.rom x ≡ false)
+
+-- The processor holds the registers ρ and the memory m, with each cell and stack word in the frame. A register number past the
+-- frame's cells is free. Of the frame, only the area can be in m, so only the area's permissions can differ from writable.
+pub record Agrees (F : Layout) (ρ : Regs) (m : Mem) (c : Core) : Type 0 where
+  pub fits : IsWellFormed c
+  pub gprs : (r : ℕ) → r < 32 → c.gpr r ≡ ρ.gpr r
+  pub xmms : (x : ℕ) → x < 32 → c.vec x ≡ ρ.vec x
+  pub highs : (x : ℕ) → x < 32 → upper F (c.high x) ≡ upper F (ρ.high x)
+  pub flags : c.flags ≡ ρ.flags
+  pub masks : c.mask ≡ ρ.mask
+  pub cells : (k : ℕ) → k < F.ncells → ρ.gpr (32 + k) ≡ load_bytes c.mem 8 (sp c + F.cells + 8 * k)
+  pub vectors : (k : ℕ)
+      → k < F.nvectors
+      → ρ.vec (32 + k) ≡ load_bytes c.mem 16 (sp c + F.vectors + F.span * k)
+  pub uppers : (k : ℕ)
+      → k < F.nvectors
+      → upper F (ρ.high (32 + k)) ≡ load_bytes c.mem (spare F) (sp c + F.vectors + F.span * k + 16)
+  pub ins : (k : ℕ) → k < F.incoming → ρ.ins k ≡ load_bytes c.mem 8 (sp c + F.top + 8 + 8 * k)
+  pub outs : (k : ℕ) → k < F.outgoing → ρ.outs k ≡ load_bytes c.mem 8 (sp c + 8 * k)
+  pub usable : (x : ℕ) → Passes (ok m x) → c.mem x ≡ m.at x
+  pub held : m.world.held ≡ c.perm
+  pub rom : m.space.rom ≡ read_only c
+  pub frame : (x : ℕ) → Body F (sp c) x → ¬ (Area F (sp c) x) → c.perm x ≡ writable
+  pub hidden : (x : ℕ) → Body F (sp c) x → ¬ (Area F (sp c) x) → ok m x ≡ false
+  pub high : sp c + F.top + 8 + 8 * F.incoming < 2 ^ 63
+
+-- From c to c' the processor keeps to ρ and m, leaves rsp, and writes no other byte than those of m and of the frame, but for the return address.
+pub record Continues (F : Layout) (ρ : Regs) (m : Mem) (c c' : Core) : Type 0 where
+  pub agrees : Agrees F ρ m c'
+  pub rsp : sp c' ≡ sp c
+  pub outside : (x : ℕ) → ¬ Stores m x → ¬ (Body F (sp c) x) → c'.mem x ≡ c.mem x
+  pub back : (k : ℕ) → k < 8 → c'.mem (sp c + F.top + k) ≡ c.mem (sp c + F.top + k)
+
+-- ---- what the code of one instruction does. Each way of compiling an instruction is a lemma that shows one of these.
+
+-- The operation o' does on the processor what o does in Low.
+abbrev pub Same : Layout → Op → Op → Type 0
+Same F o o' =
+    (ρ : Regs) (m : Mem) (c d : Core)
+    → Agrees F ρ m c
+    → exec_op o (core ρ m) ≡ some d
+    → (c' : Core) × (exec_op o' c ≡ some c')
+      × Continues F (from_core ρ d) (refill m d.mem m.world) c c'
+
+-- The operation o' moves s to d.
+abbrev pub Moves : Layout → Loc → Loc → Op → Type 0
+Moves F d s o' =
+    (ρ : Regs) (m : Mem) (c : Core)
+    → Agrees F ρ m c
+    → (c' : Core) × (exec_op o' c ≡ some c')
+      × Continues F (put_both ρ d (get ρ s) (above ρ s)) m c c'
+
+-- where the function uses the bits above 128, an operation without VEX names no vector register
+abbrev pub Holds : Coding → Op → Type 0
+Holds Coding.Plain o = Passes (not (is_vector o))
+Holds Coding.Vex o = Unit {0}
+
+abbrev pub Coded : Layout → Coding → Op → Type 0
+Coded F k o = Wider F → Holds k o
+
+-- what the processor makes of an operation under a coding: without VEX it leaves the bits above 128
+abbrev pub ran_op : Coding → Op → Core → Option Core
+ran_op Coding.Plain o c = exec_op o c >>= λ d. some (set_high d c.high)
+ran_op Coding.Vex o c = exec_op o c
+
+-- The operation o', so coded, does on the processor what o does in Low.
+abbrev pub Ran : Layout → Coding → Op → Op → Type 0
+Ran F k o o' =
+    (ρ : Regs) (m : Mem) (c d : Core)
+    → Agrees F ρ m c
+    → exec_op o (core ρ m) ≡ some d
+    → (c' : Core) × (ran_op k o' c ≡ some c')
+      × Continues F (from_core ρ d) (refill m d.mem m.world) c c'
+
+-- The operation o', so coded, moves s to d.
+abbrev pub RanMove : Layout → Coding → Loc → Loc → Op → Type 0
+RanMove F k d s o' =
+    (ρ : Regs) (m : Mem) (c : Core)
+    → Agrees F ρ m c
+    → (c' : Core) × (ran_op k o' c ≡ some c')
+      × Continues F (put_both ρ d (get ρ s) (above ρ s)) m c c'
+
+-- k holds where c does not, on flags for which c has an answer
+abbrev pub Opposite : Cond → Cond → Type 0
+Opposite c k =
+    (f : Flags) (t : std.Bool.Bool) → holds c f ≡ some t → holds k f ≡ some (std.Bool.not t)

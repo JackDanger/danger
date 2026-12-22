@@ -1,0 +1,244 @@
+-- Showing that every fair run gets somewhere, by a rank that one thread's next step lowers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleBehavior.Proofs.Behavior use IsRunning
+from RattleBehaviorTests.Next use AfterStep, Holds, after_step, it_says
+from RattleBehaviorTests.OneCall use success
+from RattleDenotation.Operations use RequestAnswer, on_world
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all
+from RattleMachine.Fairness use IsFair, MayHang, Run, is_runnable, missed_writes, mover, passed_over
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, aborted, calls_platform, cleans_up, ending, exhausts, halted,
+    halts, is_asleep, misuses_platform, moves, pauses, performs, returned, running, schedules,
+    spawn_fails, spawns, violates, wakes_up
+from RattleMachine.Thread use Thread, at_node, chooses
+from RattleMachine.World use RequestChoice, World, perform
+from RattleMemory.Memory use ThreadId
+from RattleTrees.Node use op
+from RattleTrees.Tree use root
+from native.Bool use eqb, ltb
+from native.List use get_elem?, set
+from std.Bool use Bool, false, false≢true, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- This holds until `main` returns 0 or the program aborts.
+abbrev pub UntilEnd : (List Thread → World → Type 0) → State → Type 0
+UntilEnd P (running threads world) = P threads world
+UntilEnd _ (halted (returned value) _) = success ≡ value
+UntilEnd _ (halted (aborted _) _) = Unit
+UntilEnd _ _ = ⊥
+
+pub until_end_more : (First Second : List Thread → World → Type 0) (state : State)
+    → ((threads : List Thread) (world : World) → First threads world → Second threads world)
+    → UntilEnd First state
+    → UntilEnd Second state
+until_end_more _ _ (running threads world) then holds = then threads world holds
+until_end_more _ _ (halted (returned _) _) _ holds = holds
+until_end_more _ _ _ _ holds = holds
+
+pub while_running : (P : List Thread → World → Type 0) (state : State)
+    → IsRunning state
+    → UntilEnd P state
+    → (threads : List Thread) × (world : World) × (running threads world ≡ state) × P threads world
+while_running _ (running threads world) _ holds = (threads, world, refl, holds)
+while_running _ (halted _ _) never _ = absurd never
+
+mod _ (program : Program) (may_miss : Message → Bool) where
+  -- `AfterStep`, for steps that pass over only such writes.
+  abbrev pub AfterFairStep :
+      (Then : List Thread → World → Type 0) → List Thread → World → ThreadId → Thread → Type 0
+  AfterFairStep Then threads world me (at_node (op (inl (on_world request)) next) callers) =
+      (choice : RequestChoice request)
+      → Holds
+          (λ (result : RequestAnswer request × World).
+            all may_miss (passed_over world request choice) ≡ true
+            → Then (set threads me (at_node (root (next result.0)) callers)) result.1)
+          (perform program.declarations.target me request choice world)
+  AfterFairStep Then threads world me thread =
+      AfterStep program (UntilEnd Then) threads world me thread
+
+  mod _ (Then : List Thread → World → Type 0) (threads : List Thread) (world : World)
+      (me : ThreadId) where
+    at_ending : (thread : Thread) (outcome : Outcome)
+        → ending me thread ≡ some outcome
+        → AfterFairStep Then threads world me thread
+        → AfterStep program (UntilEnd Then) threads world me thread
+    at_ending (at_node (op (inl (on_world _)) _) _) outcome never _ =
+        absurd (none-ne-some outcome never)
+    at_ending _ _ _ holds = holds
+
+    after_own_step :
+        {thread : Thread} {after : State} (move : StepBy program threads world me thread after)
+        (found : get_elem? threads me ≡ some thread) (is_awake : is_asleep world me ≡ false)
+        → all may_miss (missed_writes (schedules threads world me thread found is_awake move))
+          ≡ true
+        → AfterFairStep Then threads world me thread
+        → UntilEnd Then after
+    after_own_step (performs _ _ _ choice _ _ went) _ _ is_fair holds =
+        it_says _ (holds choice) went is_fair
+    after_own_step (violates _ _ _ choice went) _ _ _ holds = it_says _ (holds choice) went
+    after_own_step (moves (chooses _ _ _ _)) _ _ _ never = absurd never
+    after_own_step (moves _) _ _ _ holds = holds
+    after_own_step (halts thread outcome ends) _ _ _ holds =
+        after_step program (UntilEnd Then) threads world me (halts thread outcome ends)
+          (at_ending thread outcome ends holds) λ _. tt
+    after_own_step (calls_platform name operands next callers junk it after went) _ _ _ holds =
+        after_step program (UntilEnd Then) threads world me
+          (calls_platform name operands next callers junk it after went) holds λ _. tt
+    after_own_step (misuses_platform _ _ _ _ junk went) _ _ _ holds = it_says _ (holds junk) went
+    after_own_step (exhausts _ _) _ _ _ _ = tt
+    after_own_step (cleans_up _ id o found) _ _ _ holds =
+        absurd (none-ne-some o (holds.1 id ∙ found))
+    after_own_step (spawns _ _ _) _ _ _ holds = holds.0
+    after_own_step (spawn_fails _ _ _) _ _ _ holds = holds.1
+
+  abbrev pub EachThread :
+      (Then : ThreadId → List Thread → World → Type 0) → List Thread → World → Type 0
+  EachThread Then threads world =
+      ((id : ThreadId) → is_asleep world id ≡ false)
+      × ((me : ThreadId) → elim (get_elem? threads me) [
+        | some thread ↦ AfterFairStep (Then me) threads world me thread
+        | none ↦ Unit
+      ])
+
+  pub after_fair_step :
+      (Then : ThreadId → List Thread → World → Type 0) {now after : State}
+      (step : Step program now after)
+      → all may_miss (missed_writes step) ≡ true
+      → UntilEnd (EachThread Then) now
+      → ((now ≡ after) × (none ≡ mover step))
+        ⊎ ((moved : ThreadId × Thread) × (some moved ≡ mover step) × UntilEnd (Then moved.0) after)
+  after_fair_step _ (pauses _) _ _ = inl (refl, refl)
+  after_fair_step _ (wakes_up _ _ id asleep) _ holds =
+      absurd (false≢true (sym (holds.0 id) ∙ asleep))
+  after_fair_step Then (schedules threads world me thread found is_awake move) is_fair holds =
+      inr ((me, thread), refl,
+        after_own_step (Then me) threads world me move found is_awake is_fair (
+          subst
+            (λ (it : Option Thread). elim it [
+              | some own ↦ AfterFairStep (Then me) threads world me own
+              | none ↦ Unit
+            ])
+            found (holds.1 me)))
+
+mod _ (Ranked : (rank : ℕ) (helper : ThreadId) → List Thread → World → Type 0)
+    (Goal : List Thread → World → Type 0) where
+  -- What a step by thread `me` may do.
+  pub data Advances (rank : ℕ) (helper me : ThreadId) (threads : List Thread) (world : World)
+      : Type 0 where
+    arrives : Goal threads world → Advances rank helper me threads world
+    gets_closer : {lower : ℕ} {other : ThreadId}
+        → Ranked lower other threads world
+        → ltb lower rank ≡ true
+        → Advances rank helper me threads world
+    marks_time :
+        Ranked rank helper threads world
+        → eqb me helper ≡ false
+        → Advances rank helper me threads world
+
+  mod _ {program : Program} (may_hang : MayHang) (run : Run program) (is_fair : IsFair may_hang run)
+      (endless : (time : ℕ) → IsRunning (run.state time)) (may_miss : Message → Bool) (settled : ℕ)
+      (misses_little : (time : ℕ)
+        → settled ≤ time
+        → all may_miss (missed_writes (run.step time)) ≡ true)
+      (advances : (rank : ℕ) (helper : ThreadId) (threads : List Thread) (world : World)
+        → Ranked rank helper threads world
+        → (is_runnable may_hang (running threads world) helper ≡ true)
+          × EachThread program may_miss (Advances rank helper) threads world) where
+    abbrev Closer : (rank : ℕ) → Type 0
+    Closer rank =
+        (time : ℕ) × (UntilEnd Goal (run.state time)
+          ⊎ ((lower : ℕ) × (helper : ThreadId) × lower < rank
+              × settled ≤ time
+              × UntilEnd (Ranked lower helper) (run.state time)))
+
+    one_step : (rank : ℕ) (helper : ThreadId) (time : ℕ)
+        → settled ≤ time
+        → UntilEnd (Ranked rank helper) (run.state time)
+        → Closer rank
+          ⊎ (UntilEnd (Ranked rank helper) (run.state (suc time))
+              × ((thread : Thread) → ¬ (mover (run.step time) ≡ some (helper, thread))))
+    one_step rank helper time is_late holds =
+        elim (after_fair_step program may_miss (Advances rank helper) (run.step time)
+          (misses_little time is_late)
+          (until_end_more (Ranked rank helper) (EachThread program may_miss (Advances rank helper))
+            (run.state time) (λ threads world it. (advances rank helper threads world it).1)
+            holds)) [
+              | inl (same, is_pause) ↦ inr (subst (UntilEnd (Ranked rank helper)) same holds,
+                  λ thread moved. none-ne-some (helper, thread) (is_pause ∙ moved))
+              | inr (moved, is_mover, after) ↦
+                  let (threads, world, same, change) =
+                    while_running (Advances rank helper moved.0) (run.state (suc time))
+                      (endless (suc time)) after in
+                  elim change [
+                    | arrives goal ↦ inl (suc time, inl (subst (UntilEnd Goal) same goal))
+                    | gets_closer {lower} {other} it is_lower ↦ inl (suc time,
+                        inr (lower, other, grind_qf only is_lower, omega only is_late,
+                          subst (UntilEnd (Ranked lower other)) same it))
+                    | marks_time it is_other ↦ inr (subst (UntilEnd (Ranked rank helper)) same it,
+                        λ thread also. grind_qf only (is_other,
+                          ap (λ (pair : ThreadId × Thread). pair.0)
+                            (some-injective moved (helper, thread) (is_mover ∙ also))))
+                  ]
+            ]
+
+    since : (rank : ℕ) (helper : ThreadId) (now : ℕ)
+        → settled ≤ now
+        → UntilEnd (Ranked rank helper) (run.state now)
+        → (later : ℕ) → now ≤ later
+        → Closer rank ⊎ UntilEnd (Ranked rank helper) (run.state later)
+    since rank helper now _ holds zero order =
+        let same : now ≡ 0 = omega only order in
+        inr (subst (λ time. UntilEnd (Ranked rank helper) (run.state time)) same holds)
+    since rank helper now is_late holds (suc later) order =
+        let cases : (now ≡ suc later) ⊎ (now ≤ later) = omega only order in
+        elim cases [
+          | inl same ↦
+              inr (subst (λ time. UntilEnd (Ranked rank helper) (run.state time)) same holds)
+          | inr earlier ↦ elim (since rank helper now is_late holds later earlier) [
+            | inl closer ↦ inl closer
+            | inr still ↦ elim (one_step rank helper later (omega only (is_late, earlier)) still) [
+              | inl closer ↦ inl closer
+              | inr after ↦ inr after.0
+            ]
+          ]
+        ]
+
+    has_to_help : (rank : ℕ) (helper : ThreadId) (now : ℕ)
+        → settled ≤ now
+        → UntilEnd (Ranked rank helper) (run.state now)
+        → Closer rank
+    has_to_help rank helper now is_late holds =
+        let (later, order, turn) = is_fair.to_threads helper now in
+        elim (since rank helper now is_late holds later order) [
+          | inl closer ↦ closer
+          | inr still ↦
+              let (threads, world, same, it) =
+                while_running (Ranked rank helper) (run.state later) (endless later) still in
+              let moved = turn (
+                ap (λ state. is_runnable may_hang state helper) (sym same)
+                ∙ (advances rank helper threads world it).0) in
+              elim (one_step rank helper later (omega only (is_late, order)) still) [
+                | inl closer ↦ closer
+                | inr after ↦ absurd (after.1 moved.0 moved.1)
+              ]
+        ]
+
+    pub eventually : (bound rank : ℕ) (helper : ThreadId) (now : ℕ)
+        → rank < bound
+        → settled ≤ now
+        → UntilEnd (Ranked rank helper) (run.state now)
+        → (time : ℕ) × UntilEnd Goal (run.state time)
+    eventually zero _ _ _ never _ _ = absurd (omega only never)
+    eventually (suc bound) rank helper now is_below is_late holds =
+        let (time, closer) = has_to_help rank helper now is_late holds in
+        elim closer [
+          | inl goal ↦ (time, goal)
+          | inr (lower, other, is_lower, also_late, it) ↦
+              eventually bound lower other time (omega only (is_lower, is_below)) also_late it
+        ]

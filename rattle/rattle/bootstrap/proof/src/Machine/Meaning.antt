@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What words and commands mean.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Machine use
+    bit, bit_count, byte_count, flip_sign, load as read, negate, signed_shr, stored, wrap
+from RattleLanguage.Bytes use in_range, range
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from RattleMini.Item use Item, Places
+from RattleMini.Words use
+    Binary, Command, Half, Unary, Word, above, add, address_of, and, below, binary, branch, choose,
+    compare_bytes, copy, count_ones, divide, fill_bytes, high, is_below, is_equal, is_less,
+    leading_zeros, load, long_quotient, long_remainder, low, move_bytes, multiply, multiply_high,
+    number, or, remainder, shift_left, shift_right, shift_right_signed, sign_extend_from, skip,
+    spread, store, store_long, subtract, thread_pointer, trailing_zeros, unary, xor, zero_extend,
+    ◌⨾◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, true
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- What stays the same while a function runs.
+pub record Frame : Type 0 where
+  pub pointer : ℕ  -- `rbp`
+  pub image : ℕ  -- the address of the executable's first byte
+  pub thread : ℕ  -- `r14`
+  pub places : Places
+
+pub record Rights : Type 0 where
+  pub may_read : (address : ℕ) → Bool
+  pub may_write : (address : ℕ) → Bool
+
+abbrev pub AllIn : (test : ℕ → Bool) (start size : ℕ) → Type 0
+AllIn test start size =
+    (address : ℕ) → start ≤ address → address < start + size → test address ≡ true
+
+abbrev pub apply_unary : Unary → ℕ → ℕ
+apply_unary (zero_extend w) a = a % 2 ^ bit_count w
+apply_unary (sign_extend_from w) a = sign_extend (bit_count w) a
+apply_unary leading_zeros a = count_leading_zeros 64 a
+apply_unary trailing_zeros a = count_trailing_zeros 64 a
+apply_unary count_ones a = count_low_ones 64 a
+
+abbrev pub apply : Binary → ℕ → ℕ → ℕ
+apply add a b = wrap (a + b)
+apply subtract a b = wrap (a + negate b)
+apply multiply a b = wrap (a * b)
+apply multiply_high a b = a * b / 2 ^ 64
+apply divide a b = a / b
+apply remainder a b = a % b
+apply and a b = bit_and a b
+apply or a b = bit_or a b
+apply xor a b = bit_xor a b
+apply shift_left a b = wrap (a * 2 ^ (b % 64))
+apply shift_right a b = a / 2 ^ (b % 64)
+apply shift_right_signed a b = signed_shr a (b % 64)
+apply is_equal a b = bit (eqb a b)
+apply is_below a b = bit (ltb a b)
+apply is_less a b = bit (ltb (flip_sign a) (flip_sign b))
+
+abbrev pub CanApply : Binary → (b : ℕ) → Type 0
+CanApply divide b = 0 < b
+CanApply remainder b = 0 < b
+CanApply _ _ = Unit
+
+abbrev pub joined : (low_word high_word : ℕ) → ℕ
+joined low_word high_word = low_word + 2 ^ 64 * high_word
+
+abbrev pub half_of : Half → ℕ → ℕ
+half_of low n = n % 2 ^ 64
+half_of high n = n / 2 ^ 64
+
+unfoldable pub compared : (count left right : ℕ) (bytes : ℕ → ℕ) → ℕ
+compared zero _ _ _ = 0
+compared (suc count) left right bytes =
+    cond (ltb (bytes left) (bytes right)) (2 ^ 64 - 1)
+      (cond (ltb (bytes right) (bytes left)) 1 (compared count (left + 1) (right + 1) bytes))
+
+-- The bytes once `new i` is in the byte `i` of this place.
+abbrev pub written : (to size : ℕ) (new bytes : ℕ → ℕ) → ℕ → ℕ
+written to size new bytes address =
+    cond (in_range (range to size) address) (new (address - to)) (bytes address)
+
+mod _ (frame : Frame) where
+  abbrev pub address_for : Item → ℕ
+  address_for item = elim (frame.places item) [ some offset ↦ frame.image + offset | none ↦ 0 ]
+
+  unfoldable pub value : (bytes : ℕ → ℕ) → Word → ℕ
+  value _ (number n) = wrap n
+  value _ (below offset) = frame.pointer - offset
+  value _ (above offset) = frame.pointer + offset
+  value _ (address_of item) = address_for item
+  value _ thread_pointer = frame.thread
+  value bytes (load w address) = read (byte_count w) (value bytes address) bytes
+  value bytes (unary op a) = apply_unary op (value bytes a)
+  value bytes (binary op a b) = apply op (value bytes a) (value bytes b)
+  value bytes (choose test a b) = cond (eqb (value bytes test) 0) (value bytes b) (value bytes a)
+  value bytes (long_quotient half a b c d) =
+      half_of half (joined (value bytes a) (value bytes b) / joined (value bytes c) (value bytes d))
+  value bytes (long_remainder half a b c d) =
+      half_of half (joined (value bytes a) (value bytes b) % joined (value bytes c) (value bytes d))
+  value bytes (compare_bytes left right count) =
+      compared (value bytes count) (value bytes left) (value bytes right) bytes
+
+  unfoldable pub after : Command → (bytes : ℕ → ℕ) → ℕ → ℕ
+  after skip bytes = bytes
+  after (first ⨾ rest) bytes = after rest (after first bytes)
+  after (branch test a b) bytes = cond (eqb (value bytes test) 0) (after b bytes) (after a bytes)
+  after (store w to a) bytes = stored (byte_count w) (value bytes to) (value bytes a) bytes
+  after (store_long to a b) bytes =
+      stored 16 (value bytes to) (joined (value bytes a) (value bytes b)) bytes
+  after (copy size to from) bytes =
+      written (value bytes to) size (λ i. bytes (value bytes from + i)) bytes
+  after (move_bytes to from count) bytes =
+      written (value bytes to) (value bytes count) (λ i. bytes (value bytes from + i)) bytes
+  after (fill_bytes to byte count) bytes =
+      written (value bytes to) (value bytes count) (λ _. value bytes byte % 256) bytes
+  after (spread to size count) bytes =
+      written (value bytes to) (size * count) (λ i. bytes (value bytes to + i % size)) bytes
+
+  mod _ (rights : Rights) where
+    -- Computing the word doesn't trap, and reads only what it may.
+    unfoldable pub CanCompute : (bytes : ℕ → ℕ) → Word → Type 0
+    CanCompute _ (below offset) = offset ≤ frame.pointer
+    CanCompute _ (above offset) = frame.pointer + offset < 2 ^ 64
+    CanCompute bytes (load w address) =
+        CanCompute bytes address × AllIn rights.may_read (value bytes address) (byte_count w)
+    CanCompute bytes (unary _ a) = CanCompute bytes a
+    CanCompute bytes (binary op a b) =
+        CanCompute bytes a × CanCompute bytes b × CanApply op (value bytes b)
+    CanCompute bytes (choose test a b) =
+        CanCompute bytes test
+        × (¬ (value bytes test ≡ 0) → CanCompute bytes a)
+        × (value bytes test ≡ 0 → CanCompute bytes b)
+    CanCompute bytes (long_quotient _ a b c d) =
+        CanCompute bytes a
+        × CanCompute bytes b
+        × CanCompute bytes c
+        × CanCompute bytes d
+        × 0 < joined (value bytes c) (value bytes d)
+    CanCompute bytes (long_remainder _ a b c d) =
+        CanCompute bytes a
+        × CanCompute bytes b
+        × CanCompute bytes c
+        × CanCompute bytes d
+        × 0 < joined (value bytes c) (value bytes d)
+    CanCompute bytes (compare_bytes left right count) =
+        CanCompute bytes left
+        × CanCompute bytes right
+        × CanCompute bytes count
+        × AllIn rights.may_read (value bytes left) (value bytes count)
+        × AllIn rights.may_read (value bytes right) (value bytes count)
+    CanCompute _ _ = Unit
+
+    unfoldable pub CanRun : (bytes : ℕ → ℕ) → Command → Type 0
+    CanRun _ skip = Unit
+    CanRun bytes (first ⨾ rest) = CanRun bytes first × CanRun (after first bytes) rest
+    CanRun bytes (branch test a b) =
+        CanCompute bytes test
+        × (¬ (value bytes test ≡ 0) → CanRun bytes a)
+        × (value bytes test ≡ 0 → CanRun bytes b)
+    CanRun bytes (store w to a) =
+        CanCompute bytes to
+        × CanCompute bytes a
+        × AllIn rights.may_write (value bytes to) (byte_count w)
+    CanRun bytes (store_long to a b) =
+        CanCompute bytes to
+        × CanCompute bytes a
+        × CanCompute bytes b
+        × AllIn rights.may_write (value bytes to) 16
+    CanRun bytes (copy size to from) =
+        CanCompute bytes to
+        × CanCompute bytes from
+        × AllIn rights.may_write (value bytes to) size
+        × AllIn rights.may_read (value bytes from) size
+        × ((value bytes to ≡ value bytes from)
+            ⊎ (value bytes to + size ≤ value bytes from)
+            ⊎ (value bytes from + size ≤ value bytes to))
+    CanRun bytes (move_bytes to from count) =
+        CanCompute bytes to
+        × CanCompute bytes from
+        × CanCompute bytes count
+        × AllIn rights.may_write (value bytes to) (value bytes count)
+        × AllIn rights.may_read (value bytes from) (value bytes count)
+    CanRun bytes (fill_bytes to byte count) =
+        CanCompute bytes to
+        × CanCompute bytes byte
+        × CanCompute bytes count
+        × AllIn rights.may_write (value bytes to) (value bytes count)
+    CanRun bytes (spread to size count) =
+        CanCompute bytes to
+        × 0 < size
+        × 0 < count
+        × AllIn rights.may_write (value bytes to) (size * count)
+        × AllIn rights.may_read (value bytes to) (size * count)

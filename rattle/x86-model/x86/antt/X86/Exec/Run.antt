@@ -1,0 +1,399 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Running a machine. A schedule proposes actions, best first, and the first legal one is taken.
+-- `scheduleBy` turns a stream of `Pick`s into a schedule. It leaves out devices, `readAhead`, early
+-- dirty flags, fetches that use or keep prefetched bytes, `outsideRam`, `largeApic`, `wideTable`,
+-- `logFull`, guest walks that no access waits for, skipped or split shootdowns, lost startup
+-- signals and ignored INITs.
+use X86.Base.Address.{ByteUpdate, Bytes-loc, Contents, Contents-read, PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Config
+use X86.Config.Config.{Config}
+use X86.Config.Profile
+use X86.Config.Profile.{Policy-pick}
+use X86.Exec.GuestPaging.{DirtyOracle, GuestDirtyOracle}
+use X86.Exec.GuestPaging.GuestFillOracle.{extend, guest, setAccessed}
+use X86.Exec.Interp
+use X86.Exec.Interp.{Action, Oracle}
+use X86.Exec.Interp.Action.{processor, propagate, repeatStore, shootdown, tick, timer}
+use X86.Exec.Interp.ProcessorAction.{
+  evict, evictLinear, evictNested, execute, guestSetDirty, guestWalk, interrupt, lease, prefetch,
+  receive, walk,
+}
+use X86.Exec.Paging.{
+  AcceptOracle, Tlb-consult, TranslateOracle, WalkResult-page?, WalkResult-table?, guardThen,
+}
+use X86.Exec.Paging.AcceptOracle.{diverted, earlier, extInt, init, nmi, sipi, user, vector}
+use X86.Exec.Paging.FillOracle.{extend, setAccessed}
+use X86.Exec.Paging.TranslateOracle.{cached, fault, markRefused, nested, noWalk, placed, setDirty}
+use X86.Init.{
+  Bool, Fin, List, Nat, Option, [], addNat, divNat, eqFin, eqNat, false, modNat, none, some, suc,
+  true, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌+++◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.ApicRules.{Apic-deliverable}
+use X86.Machine.Guest.Arrival
+use X86.Machine.Guest.GuestTlb
+use X86.Machine.Guest.GuestWalk.{NestedAccess, Walk-unmarked}
+use X86.Machine.Guest.NestedWalk
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory
+use X86.Machine.Memory.{MemEvent, RmwKind}
+use X86.Machine.Memory.Agent.{processor}
+use X86.Machine.Outcome.{Machine-outcome, Outcome, eqOutcome}
+use X86.Machine.PageEntry.{PageEntry}
+use X86.Machine.Processor
+use X86.Machine.Processor.{Isa, Status}
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Request.{PlatformReq, Req}
+use X86.Machine.Request.Req.{any, platform, translate, translatePhysical}
+use X86.Machine.Tlb
+use X86.Machine.Walk
+use X86.Machine.Walk.{Walk}
+use X86.State.Apic.{PreemptionTimer, TimerKind, eqPreemptionTimer, priorityClass}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging
+use X86.State.Translation.{Access, GuestAccess, Lookup, Lookup-linear?}
+use X86.State.Virt
+use X86.Std.List
+use X86.Std.Option
+
+abbrev pub Schedule : (n : Nat) → Type 0
+Schedule n = (step : Nat) → X86Machine n → List (Action n)
+
+-- What the scheduler decides in one step.
+pub record Pick : Type 0 where
+  pub processor : Nat
+  -- Try this background action first.
+  pub background : Option Nat
+  -- Answers `any`, `choice`, `random` and port input, and aims other actions.
+  pub value : Nat
+
+-- Take up to `fuel` steps, numbered from `step`. Stop early at a final outcome, or if no proposed
+-- action is legal.
+unfoldable pub Interp-run :
+    {n : Nat} (isa : Isa) (cfg : Config n) (schedule : Schedule n) (step fuel : Nat)
+    → X86Machine n
+    → X86Machine n
+Interp-run isa cfg schedule step zero s = s
+Interp-run isa cfg schedule step (suc fuel) s = elim (Machine-outcome s != Outcome.running) [
+  | true ↦ s
+  | false ↦ elim (List.findSome? (Interp.next isa cfg s) (schedule step s)) [
+    | some y ↦ Interp-run isa cfg schedule (step + 1) fuel y.1
+    | none ↦ s
+  ]
+]
+
+unfoldable pub Interp-oracle : (number : Nat) (flag : Bool) → Oracle
+Interp-oracle number flag = record {
+  number = number;
+  flag = flag;
+  code = none;
+  register = none;
+  entry = 0 # 64;
+  lookup = noWalk;
+}
+
+unfoldable pub Interp-lookUp :
+    {n : Nat} (i : Fin n) (e : PageEntry) (choice : TranslateOracle) → Action n
+Interp-lookUp i e choice =
+    processor i (execute (record (Interp-oracle 0 false) { entry = e; lookup = choice })) 0
+
+-- The held tables for `la`, by position, each with the address of its entry.
+unfoldable pub Interp-tables :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (la : Bits 64) → List (Walk × Nat × PAddr)
+Interp-tables s i la =
+    let c = Table.get s.processors i in
+    List.filterMap
+      (λ x.
+        Option.map (λ table. (x.0, x.1, Walk.entryAddress x.0 table la))
+          (WalkResult-table? x.0.result))
+      (List.zipIdx (Tlb.lookup c.tlb (Regs-paging c.regs) la))
+
+unfoldable pub Interp-entry : (memory : Contents) (a : PAddr) → PageEntry
+Interp-entry memory a = Contents-read memory 64 (List.range' a 8)
+
+unfoldable pub Interp-deeper : (x y : Walk × Nat × PAddr) → Walk × Nat × PAddr
+Interp-deeper x y = if Walk.shift y.0 <ᵇ Walk.shift x.0 then y else x
+
+-- Continue from the lowest table reached through marked entries.
+unfoldable pub Interp-walkOn :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (la : Bits 64) → List (Action n)
+Interp-walkOn s i la = elim (List.filter (λ x. x.0.permissions.accessed) (Interp-tables s i la)) [
+  | [] ↦ []
+  | first ∷ rest ↦
+      let x = List.foldl Interp-deeper first rest in
+      let e = Interp-entry (Memory.view s.mem (processor i)) x.2 in
+      [ Interp-lookUp i e (setDirty x.1), Interp-lookUp i e (fault x.1), propagate (processor i) 0,
+        processor i (walk e (setAccessed x.1 la)) 0, processor i (walk e (extend x.1 la)) 0 ]
+]
+
+unfoldable pub Interp-lowest : {α : Type 0} (shift : α → Nat) (xs : List α) → List α
+Interp-lowest shift xs = List.filter (λ x. List.all xs λ y. shift x ≤ᵇ shift y) xs
+
+-- Answer need `j` of a guest, or continue in the second table.
+unfoldable pub Interp-resolveOn :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (x : GuestAccess) (j : Nat) → List (Action n)
+Interp-resolveOn s i x j =
+    let c = Table.get s.processors i in
+    let held = List.zipIdx (GuestTlb.lookup c.guestTlb (Regs-paging c.regs) x.address) in
+    let tables =
+      List.filter
+        (λ y.
+          y.0.permissions.accessed
+          && Option.isSome (WalkResult-table? y.0.result)
+          && List.isEmpty y.0.settled)
+        held in
+    Interp-lookUp i (0 # 64) (nested j noWalk)
+      ∷ List.map (λ y. Interp-lookUp i (0 # 64) (nested j (cached y.1))) held
+    ++ List.flatMap
+        (λ y.
+          List.flatMap
+            (λ table.
+              let e =
+                Interp-entry (Memory.view s.mem (processor i))
+                  (List.headD (NestedWalk.entry y.0 table x.address) 0) in
+              [ Interp-lookUp i e (nested j (fault y.1)), propagate (processor i) 0,
+                processor i (guestSetDirty e (GuestDirtyOracle.nested j (DirtyOracle.mark y.1))) 0,
+                processor i (guestWalk e (setAccessed y.1 x.address)) 0,
+                processor i (guestWalk e (extend y.1 x.address)) 0 ])
+            (List.ofOption (WalkResult-table? y.0.result)))
+        (Interp-lowest (λ y. NestedWalk.shift y.0) tables)
+
+-- Where a guest's table entry is, if a held walk says so.
+unfoldable pub Interp-served :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (x : GuestAccess) → Option PAddr
+Interp-served s i x =
+    let c = Table.get s.processors i in
+    if Option.isNone (Paging.nested (Regs-paging c.regs))
+    then some x.address
+    else List.findSome?
+        (λ w. Option.map (λ y. NestedWalk.target w y x.address) (NestedWalk.serves w x))
+        (GuestTlb.lookup c.guestTlb (Regs-paging c.regs) x.address)
+
+unfoldable pub Interp-guestWalkOn :
+    {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) (needs : List (NestedAccess × Nat))
+    (la : Bits 64) (acc : Access)
+    → List (Action n)
+Interp-guestWalkOn cfg s i needs la acc =
+    let c = Table.get s.processors i in
+    let held =
+      List.zipIdx
+        (Tlb.lookup (GuestTlb.walks c.guestTlb (Regs-paging c.regs)) (Regs-paging c.regs) la) in
+    let tables =
+      List.filter (λ y. y.0.permissions.accessed && Option.isSome (WalkResult-table? y.0.result))
+        held in
+    List.map (λ y. Interp-lookUp i (0 # 64) (placed (cached y.1) 0)) held
+    ++ List.flatMap
+        (λ y.
+          List.flatMap
+            (λ table.
+              List.flatMap
+                (λ x.
+                  (List.flatMap
+                    (λ a.
+                      let e = Interp-entry (Memory.view s.mem (processor i)) a in
+                      [ processor i (guestSetDirty e (GuestDirtyOracle.guest (setDirty y.1) 0)) 0,
+                        Interp-lookUp i e (placed (fault y.1) 0), propagate (processor i) 0,
+                        processor i (guestWalk e (guest (setAccessed y.1 la) 0)) 0,
+                        if Walk-unmarked (Walk.next y.0 (cfg.cpu i) (Regs-paging c.regs) la e)
+                            (Regs-paging c.regs) acc
+                          then Interp-lookUp i e (markRefused y.1 1)
+                          else processor i (guestWalk e (guest (extend y.1 la) 0)) 0 ])
+                    (List.ofOption (Interp-served s i x.0.target)))
+                  ++ Interp-resolveOn s i x.0.target x.1)
+                (List.filter (λ x. x.0.target.address == Walk.entryAddress y.0 table la) needs))
+            (List.ofOption (WalkResult-table? y.0.result)))
+        (Interp-lowest (λ x. Walk.shift x.0) tables)
+
+-- A page that may stay clean is marked first.
+unfoldable pub Interp-guestLookUp :
+    {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) (q : Lookup) → List (Action n)
+Interp-guestLookUp cfg s i q =
+    let c = Table.get s.processors i in
+    let needs =
+      List.zipIdx (GuestTlb.nestedAccesses c.guestTlb (cfg.cpu i) (Regs-paging c.regs) q) in
+    let marked =
+      ! (Regs-paging c.regs).cr0.pg
+      || Option.all
+          (λ x.
+            List.any
+              (Tlb.lookup (GuestTlb.walks c.guestTlb (Regs-paging c.regs)) (Regs-paging c.regs) x.0)
+              λ w.
+                Option.isSome (WalkResult-page? w.result)
+                && ! Walk-unmarked w (Regs-paging c.regs) x.1)
+          (Lookup-linear? q) in
+    List.flatMap (λ x. Interp-resolveOn s i x.0.target x.1)
+      (List.filter (λ x. x.0.final && marked) needs)
+    ++ List.flatMap (λ x. Interp-guestWalkOn cfg s i needs x.0 x.1)
+        (List.ofOption (Lookup-linear? q))
+
+unfoldable pub Interp-oneOf : {α : Type 0} (xs : List α) (k : Nat) → Option α
+Interp-oneOf xs k = List.get? xs (k % List.length xs)
+
+-- An odd `value` draws `value / 2`; an even one finds no random number ready.
+unfoldable pub Interp-draw : (value : Nat) → Option (Bits 64)
+Interp-draw value = guardThen (value % 2 == 1) (Bits.ofNat 64 (value / 2))
+
+module _ {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) (value : Nat) where
+  unfoldable pub Interp-respond : Req → List (Action n)
+  Interp-respond (any bound) =
+      [ processor i (execute (Interp-oracle (value % (bound + 1)) false)) 0 ]
+  Interp-respond (Req.choice d) =
+      [ processor i (execute (Interp-oracle 0 (Policy-pick (cfg.profile d) (value % 2 == 1)))) 0 ]
+  Interp-respond (translate la acc) =
+      let c = Table.get s.processors i in
+      if Virt.inGuest c.regs.virt
+      then Interp-guestLookUp cfg s i (Lookup.linear la acc)
+      else let usable =
+          List.filter
+            (λ x. Option.isSome (
+              Tlb-consult cfg.profile (cfg.cpu i) (Config.isRam cfg) (Regs-paging c.regs) la acc
+                c.tlb x.0))
+            (List.zipIdx (Tlb.lookup c.tlb (Regs-paging c.regs) la)) in
+        elim (Interp-oneOf usable value) [
+          | some x ↦ [ Interp-lookUp i (0 # 64) (cached x.1) ]
+          | none ↦ Interp-lookUp i (0 # 64) noWalk ∷ Interp-walkOn s i la
+        ]
+  Interp-respond (translatePhysical a kind) = Interp-guestLookUp cfg s i (Lookup.physical a kind)
+  Interp-respond (platform PlatformReq.random) =
+      [ processor i (execute (record (Interp-oracle 0 false) { register = Interp-draw value })) 0 ]
+  Interp-respond q =
+      [ processor i (execute (Interp.complete cfg s i (Interp-oracle value false) q)) 0 ]
+
+unfoldable pub Interp-receives : {n : Nat} (s : X86Machine n) (i : Fin n) → List (Action n)
+Interp-receives s i =
+    List.map (λ x. processor i (receive x.0.1) x.1)
+      (List.filter (λ x. x.0.0 == i) (List.zipIdx s.platform.inFlight))
+
+unfoldable pub Interp-shootdowns :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (keepCode : Bool) → List (Action n)
+Interp-shootdowns s i keepCode =
+    List.map (λ x. shootdown x.1 keepCode)
+      (List.filter (λ x. x.0.target == i) (List.zipIdx s.platform.shootdowns))
+
+-- One time in four take a shootdown, or drain a store that holds it up.
+unfoldable pub Interp-shootdownSometimes :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (value : Nat) → List (Action n)
+Interp-shootdownSometimes s i value =
+    if value % 4 != 0 || List.isEmpty (Interp-shootdowns s i false)
+    then []
+    else Interp-shootdowns s i false ++ [ propagate (processor i) 0 ]
+
+-- Keep the buffer and the held walks to about 16 entries.
+unfoldable pub Interp-makeRoom : {n : Nat} (s : X86Machine n) (i : Fin n) → List (Action n)
+Interp-makeRoom s i =
+    (if 16 <ᵇ List.length (Table.get s.mem.buffer (processor i))
+      then [ propagate (processor i) 0 ]
+      else [])
+    ++ [ processor i (evict 16) 0 ]
+
+unfoldable pub Interp-interrupt : {n : Nat} (i : Fin n) (a : AcceptOracle) → Action n
+Interp-interrupt i a = processor i (interrupt a) 0
+
+-- Some vector in the class of the highest request.
+unfoldable pub Interp-rival : {n : Nat} (s : X86Machine n) (i : Fin n) (value : Nat) → Bits 8
+Interp-rival s i value =
+    priorityClass (Option.getD (Apic-deliverable (Table.get s.processors i).apic) (0 # 8))
+    +++ Bits.ofNat 4 value
+
+-- The events to try, most urgent first.
+unfoldable pub Interp-events :
+    {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) (value : Nat) → List AcceptOracle
+Interp-events cfg s i value =
+    let rivals : List (Bits 8) =
+      if Profile.allows cfg.profile Choice.earlierVectorFirst
+      then [ Interp-rival s i value ]
+      else [] in
+    [ init, sipi, nmi, extInt ] ++ List.map earlier rivals ++ [ vector, user ]
+
+-- What only a guest needs between instructions.
+unfoldable pub Interp-tendGuest : {n : Nat} (s : X86Machine n) (i : Fin n) → List (Action n)
+Interp-tendGuest s i =
+    if ! Virt.inGuest (Table.get s.processors i).regs.virt
+    then []
+    else [ processor i (evictLinear 16) 0, processor i (evictNested 32) 0 ]
+      ++ List.map (λ x. Interp-interrupt i (diverted x)) Arrival.all
+
+unfoldable pub Interp-chooseTimer :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (value : Nat) → Action n
+Interp-chooseTimer s i value =
+    let running = (Table.get s.processors i).apic.preemptionTimer != PreemptionTimer.stopped in
+    timer i (if running && value % 4 <ᵇ 2 then TimerKind.preemption else TimerKind.apic)
+
+-- Move processor `i` forward, or else its buffer, its messages or its clock.
+unfoldable pub Interp-progress :
+    {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) (value : Nat) → List (Action n)
+Interp-progress {n} cfg s i value =
+    let work : List (Action n) = elim (Table.get s.processors i).status [
+      | Status.running _ (Prog.ask q _) ↦ Interp-respond cfg s i value q
+      | _ ↦
+          Interp-makeRoom s i
+          ++ Interp-shootdownSometimes s i value
+          ++ List.map (Interp-interrupt i) (Interp-events cfg s i value)
+          ++ Interp-tendGuest s i
+          ++ [ processor i (execute (Interp-oracle 0 false)) 0 ]
+    ] in
+    work
+    ++ propagate (processor i) 0 ∷ Interp-receives s i
+    ++ [ if value % 2 == 0 then tick i else Interp-chooseTimer s i value ]
+
+unfoldable pub Interp-walks :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (memory : Contents) (la : Bits 64) → List (Action n)
+Interp-walks s i memory la =
+    List.flatMap
+      (λ x.
+        let e = Interp-entry memory x.2 in
+        [ processor i (walk e (extend x.1 la)) 0, processor i (walk e (setAccessed x.1 la)) 0 ])
+      (List.ofOption (Interp-oneOf (Interp-tables s i la) (Bits.toNat la)))
+
+-- Look at one lease, or write a byte of it.
+unfoldable pub Interp-leaseUses :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (value : Nat) → List (Action n)
+Interp-leaseUses s i value =
+    List.flatMap
+      (λ x.
+        let now =
+          List.map (λ a. (a, Table.get (Memory.view s.mem (processor i)) a)) (Bytes-loc x.seen) in
+        let a = x.start + value / 256 % x.size in
+        let change : ByteUpdate = record {
+          addr = a;
+          old = Table.get s.mem.contents a;
+          new = Bits.ofNat 8 value;
+        } in
+        [ processor i (lease (MemEvent.load now)) 0,
+          processor i (lease (MemEvent.rmw RmwKind.implicit [ change ])) 0 ])
+      (List.ofOption (Interp-oneOf (Processor.leases (Table.get s.processors i)) value))
+
+-- Steps around processor `i` that may come before its `progress`. At most 64 bytes are
+-- prefetched.
+unfoldable pub Interp-background :
+    {n : Nat} (s : X86Machine n) (i : Fin n) (value : Nat) → List (Action n)
+Interp-background s i value =
+    let slot = value % List.length (Table.get s.mem.buffer (processor i)) in
+    let la = Bits.ofNat 64 value in
+    [ propagate (processor i) 0, propagate (processor i) slot, repeatStore (processor i) slot,
+      processor i (evict (value % List.length (Table.get s.processors i).tlb)) 0,
+      processor i (execute (Interp-oracle 0 false)) 0, tick i, Interp-chooseTimer s i value ]
+    ++ Interp-receives s i
+    ++ Interp-shootdowns s i (value % 2 == 1)
+    ++ Interp-leaseUses s i value
+    ++ Interp-walks s i (Memory.view s.mem (processor i)) la
+    ++ Interp-walks s i s.mem.contents la
+    ++ (if List.length (Table.get s.mem.prefetched (processor i)) <ᵇ 64
+        then [ processor i (prefetch value) 0 ]
+        else [])
+
+unfoldable pub Interp-scheduleBy : {n : Nat} (cfg : Config n) (picks : Nat → Pick) → Schedule n
+Interp-scheduleBy {n} cfg picks = λ step s.
+    let pick = picks step in
+    elim (Interp-oneOf (List.finRange n) pick.processor) [
+      | none ↦ []
+      | some i ↦
+          List.ofOption
+            (Option.bind pick.background λ k. Interp-oneOf (Interp-background s i pick.value) k)
+          ++ Interp-progress cfg s i pick.value
+    ]

@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The invariant, with the buffers and the lists of messages as relations.
+--
+-- A store is named by when it is due to land.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleFunction.Processor use Encoding
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Value use BlockId, uninit
+from RattleMachine.History use Access, Location, Message, View, collide, conflict
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Proofs.Landing.Facts use Has, covers_parts, share_a_byte
+from RattleThreads.Proofs.Landing.Ledger use atomic_at, covers
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A release store that is still buffered, and still among its location's messages.
+pub record Release : Type 0 where
+  pub due : ℕ
+  pub thread : ThreadId
+  pub message : Message
+
+-- Who knows of which accesses.
+pub record Knowledge : Type 0 where
+  pub accesses : List Access
+  pub views : ThreadId → View
+  pub landed : View  -- what any thread may come to see
+  pub released : (due : ℕ) → View  -- what is added to that when a store lands
+
+pub record Scene : Type 1 where
+  pub known : Knowledge
+  pub ram : ℕ → ℕ
+  pub Puts : ThreadId → (due address value : ℕ) → Type 0
+  pub Firm : ThreadId → (due stamp : ℕ) → Type 0  -- the stores that aren't loose
+  pub Listed : Location → Release → Type 0
+  pub Settled : Location → Message → Type 0  -- its latest message that isn't listed
+  pub flat : ℕ → ℕ
+  pub Place : ℕ → BlockId → Type 0
+  pub Held : ThreadId → Access → Type 0
+  pub Means : Encoding
+
+-- The value of the last of some stores, or the first value if there are none.
+abbrev pub Final : (Stores : (due value : ℕ) → Type 0) (first last : ℕ) → Type 0
+Final Stores first last =
+    ((due : ℕ) × Stores due last × ((other value : ℕ) → Stores other value → other ≤ due))
+    ⊎ (((due value : ℕ) → ¬ (Stores due value)) × (first ≡ last))
+
+mod _ {Stores : (due value : ℕ) → Type 0} {first last : ℕ} where
+  pub final_of_same : (Others : (due value : ℕ) → Type 0)
+      → Final Stores first last
+      → ((due value : ℕ) → Stores due value → Others due value)
+      → ((due value : ℕ) → Others due value → Stores due value)
+      → Final Others first last
+  final_of_same _ (inl (due, puts, is_last)) to from =
+      inl (due, to _ _ puts, λ other value it. is_last other value (from _ _ it))
+  final_of_same _ (inr (never, same)) _ from =
+      inr (λ due value it. never due value (from _ _ it), same)
+
+  pub final_of_equal : {a b : ℕ} → a ≡ first → b ≡ last → Final Stores first last → Final Stores a b
+  final_of_equal {b} one two holds =
+      subst⁻¹ (λ it. Final Stores it b) one (subst⁻¹ (Final Stores first) two holds)
+
+  pub final_is_unique : {other : ℕ}
+      → Final Stores first last
+      → Final Stores first other
+      → ((due a b : ℕ) → Stores due a → Stores due b → a ≡ b)
+      → last ≡ other
+  final_is_unique {other} (inl (a, puts_a, last_a)) (inl (b, puts_b, last_b)) unique =
+      let same : b ≡ a = omega (last_a _ _ puts_b, last_b _ _ puts_a) in
+      unique a _ _ puts_a (subst (λ it. Stores it other) same puts_b)
+  final_is_unique (inl (_, puts, _)) (inr (never, _)) _ = absurd (never _ _ puts)
+  final_is_unique (inr (never, _)) (inl (_, puts, _)) _ = absurd (never _ _ puts)
+  final_is_unique (inr (_, one)) (inr (_, two)) _ = sym one ∙ two
+
+-- No other thread can see this access before the store that is due then has landed.
+pub record Unseen (known : Knowledge) (id : ThreadId) (number due : ℕ) : Type 0 where
+  pub not_landed : ¬ (known.landed number ≡ true)
+  pub by_others : (other : ThreadId) → known.views other number ≡ true → other ≡ id
+  pub till_due : (other : ℕ) → known.released other number ≡ true → due ≤ other
+
+pub record IsBounded (known : Knowledge) : Type 0 where
+  pub views :
+      (id : ThreadId) (number : ℕ) → known.views id number ≡ true → number < length known.accesses
+  pub landed : (number : ℕ) → known.landed number ≡ true → number < length known.accesses
+  pub released :
+      (due number : ℕ) → known.released due number ≡ true → number < length known.accesses
+
+-- Until then, another thread that made this access would race.
+abbrev pub Bars : Knowledge → ThreadId → (due : ℕ) → Access → Type 0
+Bars known id due new =
+    (number : ℕ) × (old : Access) × (get_elem? known.accesses number ≡ some old)
+    × (conflict old new ≡ true)
+    × Unseen known id number due
+
+abbrev pub IsSecret : Knowledge → ThreadId → Access → Type 0
+IsSecret known id it =
+    (number : ℕ) × (get_elem? known.accesses number ≡ some it)
+    × ((due : ℕ) → Unseen known id number due)
+
+abbrev pub IsTrimmed : Location → Bytes → Type 0
+IsTrimmed location bytes = (i : ℕ) → location.addresses.size ≤ i → bytes i ≡ uninit
+
+abbrev pub AnyPuts : (Puts : ThreadId → ℕ → ℕ → ℕ → Type 0) (address due value : ℕ) → Type 0
+AnyPuts Puts address due value = (id : ThreadId) × Puts id due address value
+
+abbrev pub UnlistedPuts :
+    (Puts : ThreadId → ℕ → ℕ → ℕ → Type 0) (Listed : Release → Type 0) (address due value : ℕ)
+    → Type 0
+UnlistedPuts Puts Listed address due value =
+    AnyPuts Puts address due value × ((it : Release) → Listed it → ¬ (it.due ≡ due))
+
+mod _ (scene : Scene) where
+  abbrev pub IsListedAt : Location → ThreadId → (due : ℕ) → Type 0
+  IsListedAt location id due =
+      (it : Release) × scene.Listed location it × (it.thread ≡ id) × (it.due ≡ due)
+
+  abbrev pub HasWritten : ThreadId → BlockId → (address : ℕ) → Type 0
+  HasWritten id block address =
+      (it : Access) × scene.Held id it
+      × (it.writes ≡ true)
+      × (covers it.location block address ≡ true)
+
+  pub record IsSettled (location : Location) (message : Message) : Type 0 where
+    pub placed : (address : ℕ) → Has location address → scene.Place address location.block
+    pub value : (address : ℕ)
+        → Has location address
+        → (n : ℕ) × Final
+            (UnlistedPuts scene.Puts (scene.Listed location) address)
+            (scene.ram address)
+            n
+          × scene.Means (message.bytes (address - location.addresses.start)) n
+    pub view : (number : ℕ) → message.view number ≡ true → scene.known.landed number ≡ true
+    pub trimmed : IsTrimmed location message.bytes
+    pub not_held : (id : ThreadId) (it : Access)
+        → scene.Held id it
+        → it.writes ≡ true
+        → ¬ (collide it.location location ≡ true)
+
+  pub record IsListed (location : Location) (it : Release) : Type 0 where
+    pub settled : (message : Message) × scene.Settled location message
+    pub has_bytes : 0 < location.addresses.size
+    pub value : (address : ℕ)
+        → Has location address
+        → (n : ℕ) × scene.Puts it.thread it.due address n
+          × scene.Means (it.message.bytes (address - location.addresses.start)) n
+    -- The location's other stores land first.
+    pub is_late : (id : ThreadId) (due address n : ℕ)
+        → Has location address
+        → scene.Puts id due address n
+        → due < it.due ⊎ IsListedAt location id due
+    pub access : get_elem? scene.known.accesses it.message.access ≡ some (atomic_at location true)
+    pub unseen : Unseen scene.known it.thread it.message.access it.due
+    pub view : (number : ℕ)
+        → it.message.view number ≡ true
+        → (scene.known.views it.thread number ≡ true) × (scene.known.released it.due number ≡ true)
+    pub firm : (stamp : ℕ) × scene.Firm it.thread it.due stamp × stamp ≤ it.message.access
+    pub shape : IsTrimmed location it.message.bytes × (it.message.is_update ≡ false)
+
+  pub record IsCoherent : Type 0 where
+    pub bounded : IsBounded scene.known
+    pub one_place :
+        (address : ℕ) (a b : BlockId) → scene.Place address a → scene.Place address b → a ≡ b
+    pub flat :
+        (address : ℕ) → Final (AnyPuts scene.Puts address) (scene.ram address) (scene.flat address)
+    pub guarded : (id : ThreadId) (due address n : ℕ) (new : Access)
+        → scene.Puts id due address n
+        → scene.Place address new.location.block
+        → Has new.location address
+        → Bars scene.known id due new ⊎ ((new.is_atomic ≡ true) × IsListedAt new.location id due)
+    pub loose_alone : (id other : ThreadId) (due theirs address a b : ℕ)
+        → scene.Puts id due address a
+        → scene.Puts other theirs address b
+        → (other ≡ id) ⊎ ((stamp : ℕ) × scene.Firm id due stamp)
+    pub held : (id : ThreadId) (it : Access)
+        → scene.Held id it
+        → (it.is_atomic ≡ false) × IsSecret scene.known id it
+    pub held_apart : (id other : ThreadId) (a b : Access)
+        → scene.Held id a
+        → scene.Held other b
+        → conflict a b ≡ true
+        → id ≡ other
+    pub held_calm : (id other : ThreadId) (it : Access) (due address n : ℕ)
+        → scene.Held id it
+        → scene.Place address it.location.block
+        → Has it.location address
+        → scene.Puts other due address n
+        → other ≡ id
+    pub settled : (location : Location) (message : Message)
+        → scene.Settled location message
+        → IsSettled location message
+    pub listed :
+        (location : Location) (it : Release) → scene.Listed location it → IsListed location it
+
+-- A byte that some thread holds a write to has no messages.
+pub written_is_unsettled : {scene : Scene} {location : Location} {message : Message}
+    → IsSettled scene location message
+    → (id : ThreadId) (address : ℕ) → Has location address
+    → ¬ (HasWritten scene id location.block address)
+written_is_unsettled {location} settled id address inside (it, held, writes, covering) =
+    let parts = covers_parts it.location location.block address covering in
+    settled.not_held id it held writes
+      (share_a_byte it.location location address parts.0 parts.1 inside)

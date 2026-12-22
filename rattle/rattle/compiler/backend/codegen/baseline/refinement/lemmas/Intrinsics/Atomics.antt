@@ -1,0 +1,355 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The atomic intrinsics and the fence.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load-one
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    Core, byte_count, compute, effective, load, negate, set_register, stored, wrap
+from Rattle.x64_refinement.specs.Instructions use Bits8, Locked, LockedOp, Rax, Rdi, Rsi, Width
+from Rattle.x64_refinement.specs.Internal.Codegen use as_scalar, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Scalar, all_types, depth_after, locals_depth, repr_of, tables_home
+from Rattle.x64_refinement.specs.Internal.Intrinsic use AtWidth, LockedUpdate
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, Aim, At, DescribedIn, Heap, PublicIn, Shared, along, assuming, frame_base,
+    go, still_represents, the_context, the_declarations, unless_fault
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    Operates, Poised, if_found, no_action, no_answer, performing
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Fetches use
+    changed_bytes, fetch_word, low_bytes-add, low_bytes-extend, or_uninit, spells_change,
+    spells_same
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Locked use
+    HasOperands, atomic_instruction, has_answer, run_atomic, with_frame
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Spelling use
+    IsAtomicLayout, is_atomic_layout, spelled_number
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use
+    MatchesAtomic, afresh, go_atomic, is_hidden
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsOwn, Ready, arguments_top, bounds, kept
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, extend
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Intrinsics use atomic_layout, atomically, intrinsic_action
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Request, atomic_load, atomic_store, compare_exchange, on_world, swap
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Operations use is_fence
+from RattleFunction.Processor use updates
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Moves use from_done
+from RattleLanguage.Bytes use Bytes, range, read_digits, read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.Layout.Shapes use is_number
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Mode, Ordering, Ty, acquire_release, can_fetch, seq_cst
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Byte, Pointer, Value, no_provenance, ptr, unit
+from RattleMachine.Thread use Computation, Thread
+from RattleMachine.World use atomic_answer
+from RattleMemory.Memory use Memory
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+has_header : (plan : Plan) (count : ℕ) → 16 ≤ depth_after plan count
+unfolding depth_after
+has_header _ zero = omega
+has_header plan (suc count) = omega only (has_header plan count)
+
+negates : (word : ℕ) → word < 2 ^ 64 → negate (word + 0) ≡ wrap (word * (2 ^ 64 - 1)) + 0
+negates _ is_word = omega only is_word
+
+low_bytes-wrap : (w : Width) (word : ℕ) → wrap word % 256 ^ byte_count w ≡ word % 256 ^ byte_count w
+low_bytes-wrap Bits8 _ = omega only
+low_bytes-wrap _ _ = omega only
+
+adds_nothing : (address : ℕ) (bytes : ℕ → ℕ)
+    → bytes address < 256
+    → stored 1 address (load 1 address bytes + 0) bytes ≡ bytes
+unfolding stored
+adds_nothing address bytes is_byte = fun_ext λ a.
+    by_test (eqb a address)
+      (λ same.
+        let is_here : a ≡ address = grind_qf only same in
+        let is_kept : (load 1 address bytes + 0) % 256 ≡ bytes address =
+          omega only (is_byte, load-one address bytes) in
+        ap (λ b. cond b ((load 1 address bytes + 0) % 256) (bytes a)) same
+        ∙ is_kept
+        ∙ ap bytes (sym is_here))
+      (ap λ b. cond b ((load 1 address bytes + 0) % 256) (bytes a))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  -- An operation that gives the old value.
+  reading :
+      (order : Ordering) (o : AtomicOp) (pointer : Pointer) (layout : Layout) (w : Width)
+      (result : AtomicAnswer o → Option Value)
+      → IsAtomicLayout this layout w
+      → (has_answer o ≡ true) × ((old : Bytes) → layout.decode old ≡ result (atomic_answer o old))
+      → Is (atomic_instruction order o w) at from to
+      → Represents (PublicIn this h.shared) (s.register Rdi) (ptr pointer)
+      → ((later : Shared)
+          → Advances this h.shared later
+          → HasOperands
+              (Encodes (DescribedIn this later.tables) later.memory)
+              (byte_count w)
+              s.register order o)
+      → At aim
+          (run_action (atomically (the_context this) order layout pointer o result) >>= next)
+          h from s
+  reading order o pointer layout w result facts decodes code has_pointer has_operands =
+      performing next (on_world (Request.atomic order o pointer layout.size)) result (
+        run_atomic at h to poised.ready order o pointer layout.size w _ facts.has_size code
+          has_pointer has_operands
+          λ old after t ready spells. unless_fault (result (atomic_answer o old)) λ value found.
+            poised.takes_answer value after t ready
+              (facts.decodes after.shared _ value old (spells decodes.0) (decodes.1 old ∙ found)))
+
+  storing : (order : Ordering) (new : Bytes) (pointer : Pointer) (layout : Layout) (w : Width)
+      → IsAtomicLayout this layout w
+      → Is (atomic_instruction order (atomic_store new) w) at from to
+      → Represents (PublicIn this h.shared) (s.register Rdi) (ptr pointer)
+      → ((later : Shared)
+          → Advances this h.shared later
+          → HasOperands
+              (Encodes (DescribedIn this later.tables) later.memory)
+              (byte_count w)
+              s.register order
+              (atomic_store new))
+      → At aim
+          (run_action
+              (atomically (the_context this) order layout pointer (atomic_store new) λ _. some unit)
+            >>= next)
+          h from s
+  storing order new pointer layout w facts code has_pointer has_operands =
+      performing next (on_world (Request.atomic order (atomic_store new) pointer layout.size))
+        (λ _. some unit)
+        (run_atomic at h to poised.ready order (atomic_store new) pointer layout.size w _
+          facts.has_size code has_pointer has_operands
+          λ _ after t ready _.
+            along (pure-bind unit next)
+              (poised.takes_answer unit after t ready (no_answer this after.shared _)))
+
+pub with_register :
+    {linked : Linked} {this : Activation linked} {aim : Aim this} {h : Heap} {to : ℕ} {s : Core}
+    {next : Value → Computation}
+    → Poised aim h s to next
+    → (t : Core) → kept s ≡ kept t
+    → Poised aim h t to next
+with_register {h} poised t same = record {
+  scope = poised.scope;
+  locals = poised.locals;
+  ready = subst (Ready poised.scope poised.scope.bottom poised.locals h.shared) same poised.ready;
+  takes_answer = poised.takes_answer;
+}
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  -- `LockedUpdate` starts by copying the second operand to `rax`.
+  copied : Poised aim h (set_register Rax (s.register Rsi) s) to next
+  copied = with_register poised _ refl
+
+  -- A `fetch` whose operator adds `rsi`.
+  adding : (operator : BinaryOp)
+      → can_fetch operator ≡ true
+      → (order : Ordering) (ty : Ty) (pointer : Pointer) (value : Value) (y : ℕ)
+      → AtWidth this.plan ty (λ w. LockedUpdate LockedOp.Add w Rax) at from to
+      → Represents (PublicIn this h.shared) (s.register Rdi) (ptr pointer)
+      → Represents (PublicIn this h.shared) y value
+      → ((kind : Scalar) (x : ℕ)
+          → fetch_word kind x y operator ≡ extend kind (wrap (x + s.register Rsi + 0)))
+      → At aim
+          (run_action (
+              intrinsic_action
+                (the_context this)
+                (Intrinsic.fetch operator order ty)
+                [ ptr pointer, value ])
+            >>= next)
+          h from s
+  adding operator may_fetch order ty pointer value y code has_pointer has_value adds =
+      if_found next (atomic_layout (the_context this) ty) _ λ layout found.
+        if_found next
+          (cond (can_fetch operator)
+            (changed_bytes (the_context this) operator layout value λ _. Byte.byte 0 no_provenance)
+            none)
+          _
+          λ _ _.
+            let kind = as_scalar (repr_of this.plan.shapes ty) in
+            let w = scalar_width kind in
+            let change = λ (old : Bytes).
+              or_uninit (changed_bytes (the_context this) operator layout value old) in
+            go code.code.first tt tt refl (
+              reading at _ copied order (AtomicOp.update change) pointer layout w layout.decode
+                (is_atomic_layout this ty layout kind found code.fact) (refl, λ _. refl)
+                code.code.rest has_pointer
+                λ later advances old word spells _.
+                  let Stands = Encodes (DescribedIn this later.tables) later.memory in
+                  let x = extend kind (wrap word) in
+                  let total = wrap (x + s.register Rsi + 0) in
+                  spells_same Stands (byte_count w) (change old) (fetch_word kind x y operator)
+                    (word + s.register Rsi)
+                    (low_bytes-add w x word (s.register Rsi) (fetch_word kind x y operator)
+                      (low_bytes-extend kind (wrap word) ∙ low_bytes-wrap w word)
+                      (ap (λ n. n % 256 ^ byte_count w) (adds kind x)
+                        ∙ low_bytes-extend kind total))
+                    (spells_change this operator may_fetch kind later y value
+                      (still_represents advances y value has_value) ty layout found code.fact old
+                      (wrap word) (omega only)
+                      (spells_same Stands (byte_count w) old word (wrap word)
+                        (sym (low_bytes-wrap w word)) spells)))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  pub atomic_load_operates : (order : Ordering) (ty : Ty) (values : List Value)
+      → Operates at aim h from to s next (Intrinsic.atomic_load order ty) values
+  atomic_load_operates order ty [ ptr pointer ] code given =
+      if_found next (atomic_layout (the_context this) ty) _ λ layout found.
+        reading at from poised order atomic_load pointer layout _ layout.decode
+          (is_atomic_layout this ty layout _ found code.fact) (refl, λ _. refl) code.code
+          given.0.represents λ _ _. tt
+  atomic_load_operates _ _ _ _ _ = no_action next
+
+  pub atomic_store_operates : (order : Ordering) (ty : Ty) (values : List Value)
+      → Operates at aim h from to s next (Intrinsic.atomic_store order ty) values
+  atomic_store_operates acquire_release ty [ ptr pointer, value ] code given =
+      if_found next (atomic_layout (the_context this) ty) _ λ layout found.
+        if_found next (layout.encode 0 value) _ λ new is_new.
+          let it = is_atomic_layout this ty layout _ found code.fact in
+          storing at from poised acquire_release new pointer layout _ it code.code
+            given.0.represents
+            λ later advances.
+              it.encodes later _ value new (still_represents advances _ value given.1.0.represents)
+                is_new
+  atomic_store_operates seq_cst ty [ ptr pointer, value ] code given =
+      if_found next (atomic_layout (the_context this) ty) _ λ layout found.
+        if_found next (layout.encode 0 value) _ λ new is_new.
+          let it = is_atomic_layout this ty layout _ found code.fact in
+          go code.code.first tt tt refl (
+            storing at _ (copied at from poised) seq_cst new pointer layout _ it code.code.rest
+              given.0.represents
+              λ later advances.
+                it.encodes later _ value new
+                  (still_represents advances _ value given.1.0.represents) is_new)
+  atomic_store_operates _ _ _ _ _ = no_action next
+
+  pub swap_operates : (order : Ordering) (ty : Ty) (values : List Value)
+      → Operates at aim h from to s next (Intrinsic.swap order ty) values
+  swap_operates order ty [ ptr pointer, value ] code given =
+      if_found next (atomic_layout (the_context this) ty) _ λ layout found.
+        if_found next (layout.encode 0 value) _ λ new is_new.
+          let it = is_atomic_layout this ty layout _ found code.fact in
+          go code.code.first tt tt refl (
+            reading at _ (copied at from poised) order (swap new) pointer layout _ layout.decode it
+              (refl, λ _. refl) code.code.rest given.0.represents
+              λ later advances.
+                it.encodes later _ value new
+                  (still_represents advances _ value given.1.0.represents) is_new)
+  swap_operates _ _ _ _ _ = no_action next
+
+  pub compare_exchange_operates : (order : Ordering) (ty : Ty) (values : List Value)
+      → Operates at aim h from to s next (Intrinsic.compare_exchange order ty) values
+  compare_exchange_operates order ty [ ptr pointer, old_value, new_value ] code given =
+      if_found next (atomic_layout (the_context this) ty) _ λ layout found.
+        if_found next
+          (bind (layout.encode 0 old_value)
+            (read_number (the_declarations this).target.endianness layout.size))
+          _
+          λ expected is_expected. if_found next (layout.encode 0 new_value) _ λ new is_new.
+            let w = scalar_width (as_scalar (repr_of this.plan.shapes ty)) in
+            let it = is_atomic_layout this ty layout _ found code.fact in
+            let (old, is_old, is_number) = bind_found (layout.encode 0 old_value) _ is_expected in
+            let has_expected =
+              spelled_number (DescribedIn this h.shared.tables) h.shared.memory (byte_count w) old
+                (s.register Rsi) expected
+                (it.encodes h.shared _ old_value old given.1.0.represents is_old)
+                (ap (λ size. read_digits size old) (sym it.has_size)
+                  ∙ ap (λ (target : Target). read_number target.endianness layout.size old)
+                      (sym this.host.is_linked.is_for_x86)
+                  ∙ is_number) in
+            go code.code.first tt tt refl (
+              reading at _ (copied at from poised) order (compare_exchange expected new) pointer
+                layout w layout.decode it (refl, λ _. refl) code.code.rest given.0.represents
+                λ later advances. (has_expected,
+                  it.encodes later _ new_value new
+                    (still_represents advances _ new_value given.1.1.0.represents) is_new))
+  compare_exchange_operates _ _ _ _ _ = no_action next
+
+  pub fetch_add_operates : (order : Ordering) (ty : Ty) (values : List Value)
+      → Operates at aim h from to s next
+          (Intrinsic.fetch (BinaryOp.add Mode.wrapping) order ty)
+          values
+  fetch_add_operates order ty [ ptr pointer, value ] code given =
+      adding at from poised (BinaryOp.add Mode.wrapping) refl order ty pointer value
+        (s.register Rsi) code given.0.represents given.1.0.represents λ _ _. refl
+  fetch_add_operates _ _ _ _ _ = no_action next
+
+  pub fetch_sub_operates : (mode : Mode) (order : Ordering) (ty : Ty) (values : List Value)
+      → Operates at aim h from to s next (Intrinsic.fetch (BinaryOp.sub mode) order ty) values
+  fetch_sub_operates Mode.wrapping order ty [ ptr pointer, value ] code given =
+      assuming {aim = aim} {h = h} {s = s} λ _ words.
+        let negated = wrap (s.register Rsi * (2 ^ 64 - 1)) in
+        let same : negate (s.register Rsi + 0) ≡ negated + 0 =
+          negates (s.register Rsi) (words.register Rsi) in
+        go code.first tt tt refl (
+          adding at _ (with_register poised (compute Rsi negated s) refl)
+            (BinaryOp.sub Mode.wrapping) refl order ty pointer value (s.register Rsi) code.rest
+            given.0.represents given.1.0.represents
+            λ kind x.
+              let sums : wrap (x + negate (s.register Rsi + 0)) ≡ wrap (x + negated + 0) =
+                omega only same in
+              ap (extend kind) sums)
+  fetch_sub_operates _ _ ty [ ptr _, _ ] _ _ =
+      if_found next (atomic_layout (the_context this) ty) _ λ _ _. no_action next
+  fetch_sub_operates _ _ _ _ _ _ = no_action next
+
+  -- It adds zero to a byte of the frame.
+  pub fence_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.fence values
+  fence_operates [] code _ = assuming {aim = aim} {h = h} {s = s} λ well_formed _.
+      go code.first tt tt refl
+        let t = set_register Rax 0 s in
+          let address = effective tables_home t in
+          let places = poised.scope.places in
+          let limits : ((frame_base this ≤ address + locals_depth this.plan)
+                × (address < arguments_top this))
+              × IsUserAddress (address + 1) =
+            omega only (bounds this, places.is_ordered, places.has_locals,
+              has_header this.plan (length (all_types this.plan)), poised.ready.has_rbp) in
+          let is_own : IsOwn poised.scope address = inl limits.0 in
+          performing next (on_world Request.fence) (λ _. some unit)
+            (go_atomic h {s = t} poised.ready.frame code.rest _ (updates (range address 1)) tt
+              (is_fence (is_unreachable poised.ready.frame well_formed address (inl is_own))) refl
+              λ before bytes thread memory _ frame is_sound performed.
+                subst
+                  (λ (pair : Thread × Memory).
+                    MatchesAtomic aim poised.scope poised.locals
+                      (Locked LockedOp.Add Bits8 tables_home Rax) to (updates (range address 1))
+                      (record t { bytes = bytes }) pair.0 (record before { memory = pair.1 }))
+                  (from_done _ _ performed)
+                  (record {
+                    can_execute = tt;
+                    is_allowed = (refl, omega, limits.1);
+                    is_hidden = is_hidden frame is_sound;
+                    frame = λ _.
+                        subst⁻¹ (IsFrame poised.scope poised.locals before)
+                          (adds_nothing address bytes (is_sound.has_bytes address)) frame;
+                    goes_on = λ result after last _ _ last_frame.
+                        (along (pure-bind unit next) (
+                          poised.takes_answer unit (afresh after)
+                            (record (compute Rax result t) { bytes = last })
+                            (with_frame poised.ready last_frame) (no_answer this after _))).from;
+                  }))
+  fence_operates _ _ _ = no_action next

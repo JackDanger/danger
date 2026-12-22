@@ -1,0 +1,450 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the steps of a rule compose: lines that write outside the scope leave the facts true.
+pub mod Composing
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.ids.types use Label
+from Rattle.machine.specs.Sizes use width
+from Rattle.mid.specs.Graph use Line, call, plain
+from Rattle.mid.specs.Meaning use Effect, Regs, effect, havoc, nothing, operand, set, write
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg
+from Rattle.mid_flow.types use dom-Dom as Dom
+from Rattle.simplify.specs.Lemmas.Walking.Blocks.Knowing use op_Reg
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Table use Tells, fact_of, row
+from Rattle.simplify.specs.Walk.Told use
+    Defined, Extended, Fixed, Gave, Gets, Has, Knows, Landed, Speaks, Stepped, Told, ToldAt, Word,
+    among, out_of, widen, written_by
+from Rattle.simplify.specs.Walk.Values use Narrowed, known_at, writer_at
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-state-Dest as Dest, walk-state-Walk as Walk,
+    walk-tables-value_table-Table as Table, walk-tables-values-Values as Values
+from Rattle.simplify_theory.specs.Lemmas.Uses use All-map, effect_writes
+from Rattle.simplify_theory.specs.Uses use All, inputs, output
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use known, mask_of
+from Rattle.walk_theory.specs.Facts use
+    AllHold, Fact, Holds, Meets, Names, Sound, current, is, within
+from Rattle.walk_theory.specs.Leaves use After, Next, Under
+from Rattle.walk_theory.specs.Lemmas.Frames use Holds-target
+from Rattle.walk_theory.specs.Lemmas.Walks use All-split, all_both, all_join
+from Rattle.walk_theory.specs.Lemmas.Words use line_word
+from Rattle.walk_theory.specs.Walked use NotIn, Wordy, writes
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update-lt, update_other
+from RattleLemmas.Tests use Passes
+from native.Decide use ℕ_discrete as dec_eq
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- no line writes a register of the scope
+abbrev pub Apart : (ℕ → Bool) → List Line → Type 0
+Apart sc ys = All (λ l. All (λ r. ¬ Passes (sc r)) (writes l)) ys
+
+-- the registers of the scope hold what they did
+abbrev pub Agrees : (ℕ → Bool) → Regs → Regs → Type 0
+Agrees sc ρ τ = (x : ℕ) → Passes (sc x) → τ x ≡ ρ x
+
+out_of_list : (Q : ℕ → Type 0) (o : Option ℕ) (d : ℕ)
+    → some d ≡ o
+    → All Q (elim o [ none ↦ [] | some x ↦ [ x ] ])
+    → Q d
+out_of_list Q none d e h = absurd (none-ne-some d (sym e))
+out_of_list Q (some x) d e h = subst Q (sym (some-injective d x e)) h.0
+
+mod _ (area : ℕ) (m : Mem) where
+  Next-map : (o : Option Effect) (ρ : Regs) (k k' : Regs → Type 0)
+      → ((τ : Regs) → k τ → k' τ)
+      → Next o ρ k
+      → Next o ρ k'
+  Next-map none ρ k k' f a = a
+  Next-map (some nothing) ρ k k' f a = f ρ a
+  Next-map (some (set d v)) ρ k k' f a = f (update ρ d v) a
+  Next-map (some (havoc d)) ρ k k' f a = λ n. f (update ρ d (n % 2 ^ 64)) (a n)
+  Next-map (some (write n)) ρ k k' f a = a
+
+  pub after_then : (ys zs : List Line) (ρ : Regs) (K L : Regs → Type 0)
+      → After area m ys ρ K
+      → ((τ : Regs) → K τ → After area m zs τ L)
+      → After area m (ys ++ zs) ρ L
+  after_then [] zs ρ K L a f = f ρ a
+  after_then (call g args rs ∷ ys) zs ρ K L a f = a
+  after_then (plain i ∷ ys) zs ρ K L a f =
+      Next-map (effect area ρ m i) ρ (λ τ. After area m ys τ K) (λ τ. After area m (ys ++ zs) τ L)
+        (λ τ b. after_then ys zs τ K L b f) a
+
+  pub After-map : (ys : List Line) (ρ : Regs) (K L : Regs → Type 0)
+      → ((τ : Regs) → K τ → L τ)
+      → After area m ys ρ K
+      → After area m ys ρ L
+  After-map [] ρ K L f a = f ρ a
+  After-map (call g args rs ∷ ys) ρ K L f a = a
+  After-map (plain i ∷ ys) ρ K L f a =
+      Next-map (effect area ρ m i) ρ (λ τ. After area m ys τ K) (λ τ. After area m ys τ L)
+        (λ τ b. After-map ys τ K L f b) a
+
+  -- what stays true of a state through lines that write outside the scope
+  abbrev pub Fine : Regs → Names → (ℕ → Bool) → List Fact → Regs → Regs → Type 0
+  Fine ρ ε sc fs ρ₀ σ = Sound area σ m × AllHold area ρ σ ε m fs × Agrees sc ρ₀ σ
+
+  pub After-frame :
+      (ρ : Regs) (ε : Names) (sc : ℕ → Bool) (fs : List Fact) (ρ₀ : Regs) (ys : List Line)
+      (τ : Regs) (K : Regs → Type 0)
+      → All (Speaks sc) fs
+      → All Wordy ys
+      → Apart sc ys
+      → Fine ρ ε sc fs ρ₀ τ
+      → After area m ys τ K
+      → After area m ys τ λ σ. K σ × Fine ρ ε sc fs ρ₀ σ
+  After-frame ρ ε sc fs ρ₀ [] τ K speaks wordy apart fine a = (a, fine)
+  After-frame ρ ε sc fs ρ₀ (call g args rs ∷ ys) τ K speaks wordy apart fine a = a
+  After-frame ρ ε sc fs ρ₀ (plain i ∷ ys) τ K speaks wordy apart fine a =
+      on (effect area τ m i) refl a
+        λ σ f b. After-frame ρ ε sc fs ρ₀ ys σ K speaks wordy.1 apart.1 f b
+    where
+      moved : (d v : ℕ) → ¬ Passes (sc d) → v < 2 ^ 64 → Fine ρ ε sc fs ρ₀ (update τ d v)
+      moved d v out word = ((update-lt τ d v (2 ^ 64) fine.0.0 word, fine.0.1),
+          all_both (Speaks sc) (Holds area ρ τ ε m) (Holds area ρ (update τ d v) ε m) fs
+            (λ f s h. Holds-target area ρ τ ε m d v f (s d out) h) speaks fine.1,
+          λ x t.
+            update_other τ d v x (λ e. out (subst (λ (n : ℕ). Passes (sc n)) e t)) ∙ fine.2 x t)
+
+      on : (o : Option Effect)
+          → effect area τ m i ≡ o
+          → Next o τ (λ σ. After area m ys σ K)
+          → ((σ : Regs)
+              → Fine ρ ε sc fs ρ₀ σ
+              → After area m ys σ K
+              → After area m ys σ λ σ'. K σ' × Fine ρ ε sc fs ρ₀ σ')
+          → Next o τ λ σ. After area m ys σ λ σ'. K σ' × Fine ρ ε sc fs ρ₀ σ'
+      on none e b ih = b
+      on (some nothing) e b ih = ih τ fine b
+      on (some (set d v)) e b ih =
+          let out : ¬ Passes (sc d) =
+            out_of_list (λ r. ¬ Passes (sc r)) (output i) d (effect_writes area τ m i (set d v) e)
+              apart.0 in
+          ih (update τ d v)
+            (moved d v out (line_word area τ m i d v (fine.0.0, fine.0.1.0) wordy.0 e)) b
+      on (some (havoc d)) e b ih = λ n.
+          let out : ¬ Passes (sc d) =
+            out_of_list (λ r. ¬ Passes (sc r)) (output i) d (effect_writes area τ m i (havoc d) e)
+              apart.0 in
+          ih (update τ d (n % 2 ^ 64)) (moved d (n % 2 ^ 64) out omega) (b n)
+      on (some (write n)) e b ih = b
+
+-- where the second word follows from the first, at any state that agrees
+abbrev pub Linked : (ℕ → Bool) → List Fact → List Fact → Word → Operand → Word → Word → Type 0
+Linked sc fs gs p o q r =
+    (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Under fs area ρ ρ' ε m
+    → (v : ℕ) → r area ρ' m ≡ some v
+    → (v₁ : ℕ) × (p area ρ' m ≡ some v₁)
+      × ((τ : Regs)
+          → Agrees sc ρ' τ
+          → operand τ o ≡ v₁
+          → AllHold area ρ τ ε m gs
+          → q area τ m ≡ some v)
+
+-- two rules in turn
+pub Gets-then :
+    (sc sc' : ℕ → Bool) (c : Fact) (fs gs hs : List Fact) (ys zs : List Line) (o o' : Operand)
+    (p q r : Word)
+    → Speaks sc c
+    → All (Speaks sc) fs
+    → All Wordy ys
+    → Apart sc ys
+    → All (Speaks sc') gs
+    → All Wordy zs
+    → Apart sc' zs
+    → Gets (c ∷ fs) p ys o gs
+    → Gets (c ∷ gs ++ fs) q zs o' hs
+    → Linked sc (c ∷ fs) gs p o q r
+    → Gets (c ∷ fs) r (ys ++ zs) o' (hs ++ gs)
+Gets-then sc sc' c fs gs hs ys zs o o' p q r spc speaks wy ap speaks' wz az first second link area ρ
+      ρ' ε m under v e =
+    let (v₁, e₁, go) = link area ρ ρ' ε m under v e in
+    let fine₀ : Fine area m ρ ε sc (c ∷ fs) ρ' ρ' = (under.0, under.1, λ x t. refl) in
+    after_then area m ys zs ρ' _ _
+      (After-frame area m ρ ε sc (c ∷ fs) ρ' ys ρ' _ (spc, speaks) wy ap fine₀
+        (first area ρ ρ' ε m under v₁ e₁))
+      λ τ h.
+        let got = h.0 in
+        let fine = h.1 in
+        let all_facts : AllHold area ρ τ ε m (c ∷ gs ++ fs) =
+          (fine.1.0, all_join (Holds area ρ τ ε m) gs fs got.1 fine.1.1) in
+        let next = second area ρ τ ε m (fine.0, all_facts) v (go τ fine.2 got.0 got.1) in
+        let fine₁ : Fine area m ρ ε sc' gs τ τ = (fine.0, got.1, λ x t. refl) in
+        After-map area m zs τ _ _ (λ σ b. (b.0.0, all_join (Holds area ρ σ ε m) hs gs b.0.1 b.1.1))
+          (After-frame area m ρ ε sc' gs τ zs τ _ speaks' wz az fine₁ next)
+
+-- ---- more facts, a wider scope
+abbrev pub Inside : (ℕ → Bool) → (ℕ → Bool) → Type 0
+Inside sc sc' = (x : ℕ) → Passes (sc x) → Passes (sc' x)
+
+pub Tells-more : (fs gs : List Fact) (x : Fact) → Tells fs x → Tells (gs ++ fs) x
+Tells-more fs gs x t area ρ ρ' ε m under =
+    t area ρ ρ' ε m (under.0, (All-split (Holds area ρ ρ' ε m) gs fs under.1).1)
+
+pub Speaks-more : (sc sc' : ℕ → Bool) → Inside sc sc' → (f : Fact) → Speaks sc f → Speaks sc' f
+Speaks-more sc sc' inside f s r out = s r λ t. out (inside r t)
+
+pub Has-more : (sc sc' : ℕ → Bool) → Inside sc sc' → (o : Operand) → Has sc o → Has sc' o
+Has-more sc sc' inside (Operand.Reg d) h = inside d.id h
+Has-more sc sc' inside (Operand.Imm n) h = h
+
+pub Defined-more : (fs gs : List Fact) (sc sc' : ℕ → Bool) (r : ℕ) (i : Inst)
+    → Inside sc sc'
+    → Defined fs sc r i
+    → Defined (gs ++ fs) sc' r i
+Defined-more fs gs sc sc' r i inside h = record {
+  shown = λ l. (Tells-more fs gs (is r i) (h.shown l).0,
+      All-map (Has sc) (Has sc') (inputs i) (Has-more sc sc' inside) (h.shown l).1);
+  fits = λ w d a e.
+      Tells-more fs gs (within (Operand.Reg record { id = r }) (known 0 (mask_of (width w)) 0))
+        (h.fits w d a e);
+}
+
+imm_Reg : (n : ℕ) (d : Reg) → ¬ (Operand.Imm n ≡ Operand.Reg d)
+imm_Reg n d e =
+    true≢false (ap (λ (o : Operand). elim o [ Operand.Reg x ↦ false | Operand.Imm k ↦ true ]) e)
+
+-- an operand of the scope names nothing out of it
+pub Has-speaks : (sc : ℕ → Bool) (o : Operand) → Has sc o → (r : ℕ) → ¬ Passes (sc r) → NotIn r o
+Has-speaks sc (Operand.Reg d) h r out = λ e. out (subst (λ (n : ℕ). Passes (sc n)) e h)
+Has-speaks sc (Operand.Imm n) h r out = tt
+
+pub Reg-Has :
+    (sc : ℕ → Bool) (x : Reg) (o : Operand) → Operand.Reg x ≡ o → Has sc o → Passes (sc x.id)
+Reg-Has sc x o e h = subst (Has sc) (sym e) h
+
+-- what narrowing tells
+pub Narrowed-knows : (v v' : Values) (k : Known) (o : Operand)
+    → Narrowed v v' o k
+    → (r : ℕ) (ρ : Regs) → Meets (k_of (known_at v r)) (ρ r)
+    → Meets (k_of k) (operand ρ o)
+    → Meets (k_of (known_at v' r)) (ρ r)
+Narrowed-knows v v' k (Operand.Imm z) n r ρ was now_k =
+    rw (n.stays r λ d e. absurd (imm_Reg z d e)) was
+Narrowed-knows v v' k (Operand.Reg d) n r ρ was now_k = elim (dec_eq d.id r) [
+  | yes e ↦
+      let q : Meets (k_of (known_at v' d.id)) (ρ d.id) =
+        n.narrows d refl (ρ d.id) (rw e was) now_k in
+      rw (sym e) q
+  | no q ↦ rw (n.stays r λ d' e'. let same_d = op_Reg d d' e' in rw (sym same_d) q) was
+]
+
+pub Knows-Narrowed :
+    (fs : List Fact) (sc : ℕ → Bool) (out : Func) (v v' : Values) (o : Operand) (k : Known)
+    → Knows fs sc out v
+    → Narrowed v v' o k
+    → Has sc o
+    → Knows (within o (k_of k) ∷ fs) sc out v'
+Knows-Narrowed fs sc out v v' o k h n has =
+    let writer_same : (r : ℕ) → writer_at v' r ≡ writer_at v r = λ r. rw n.same.writer refl in
+    record {
+      regs = h.regs;
+      speaks = (Has-speaks sc o has, h.speaks);
+      stable = (tt, h.stable);
+      known = λ r t area ρ ρ' ε m under.
+          Narrowed-knows v v' k o n r ρ' (h.known r t area ρ ρ' ε m (under.0, under.1.1)) under.1.0;
+      written = λ r row t e. h.written r row t (sym (writer_same r) ∙ e);
+      defs = λ r row t e.
+          Defined-more fs [ within o (k_of k) ] sc sc r _ (λ x y. y)
+            (h.defs r row t (sym (writer_same r) ∙ e));
+    }
+
+-- ---- a scope by another name
+pub Knows-scope : (fs : List Fact) (sc sc' : ℕ → Bool) (out : Func) (v : Values)
+    → Inside sc sc'
+    → Inside sc' sc
+    → Knows fs sc out v
+    → Knows fs sc' out v
+Knows-scope fs sc sc' out v there back h = record {
+  regs = λ r t. h.regs r (back r t);
+  speaks = All-map (Speaks sc) (Speaks sc') fs (Speaks-more sc sc' there) h.speaks;
+  stable = h.stable;
+  known = λ r t. h.known r (back r t);
+  written = λ r row t e. h.written r row (back r t) e;
+  defs = λ r row t e. Defined-more fs [] sc sc' r _ there (h.defs r row (back r t) e);
+}
+
+pub Told-scope :
+    (fs : List Fact) (sc sc' : ℕ → Bool) (out : Func) (v : Values) (t : Table) (d : Dom) (b : Label)
+    → Inside sc sc'
+    → Inside sc' sc
+    → Told fs sc out v t d b
+    → Told fs sc' out v t d b
+Told-scope fs sc sc' out v t d b there back h = record {
+  knows = Knows-scope fs sc sc' out v there back h.knows;
+  rows = h.rows;
+  spoken = λ i l a.
+      (Speaks-more sc sc' there (fact_of (row t i).key (row t i).value) (h.spoken i l a).0,
+        Has-more sc sc' there (row t i).value (h.spoken i l a).1);
+  logged = λ i l. there _ (h.logged i l);
+  loads = h.loads;
+}
+
+-- ---- the scope that lines widen
+pub cond_l : (b c : Bool) → Passes b → Passes (cond b true c)
+cond_l true c t = tt
+cond_l false c t = absurd t
+
+pub cond_r : (b c : Bool) → Passes c → Passes (cond b true c)
+cond_r true c t = tt
+cond_r false c t = t
+
+pub cond_either : (b c : Bool) → Passes (cond b true c) → Passes b ⊎ Passes c
+cond_either true c t = inl tt
+cond_either false c t = inr t
+
+pub widen-Inside : (sc : ℕ → Bool) (ys : List Line) → Inside sc (widen sc ys)
+widen-Inside sc ys x t = cond_l (sc x) (written_by ys x) t
+
+pub widen_none : (sc : ℕ → Bool) → Inside (widen sc []) sc
+widen_none sc x t = elim (cond_either (sc x) false t) [ inl a ↦ a | inr b ↦ absurd b ]
+
+written_l :
+    (ys zs : List Line) (x : ℕ) → Passes (written_by ys x) → Passes (written_by (ys ++ zs) x)
+written_l [] zs x t = absurd t
+written_l (l ∷ ys) zs x t = elim (cond_either (among x (writes l)) (written_by ys x) t) [
+  | inl a ↦ cond_l (among x (writes l)) (written_by (ys ++ zs) x) a
+  | inr b ↦ cond_r (among x (writes l)) (written_by (ys ++ zs) x) (written_l ys zs x b)
+]
+
+written_r :
+    (ys zs : List Line) (x : ℕ) → Passes (written_by zs x) → Passes (written_by (ys ++ zs) x)
+written_r [] zs x t = t
+written_r (l ∷ ys) zs x t =
+    cond_r (among x (writes l)) (written_by (ys ++ zs) x) (written_r ys zs x t)
+
+pub written_either : (ys zs : List Line) (x : ℕ)
+    → Passes (written_by (ys ++ zs) x)
+    → Passes (written_by ys x) ⊎ Passes (written_by zs x)
+written_either [] zs x t = inr t
+written_either (l ∷ ys) zs x t =
+    elim (cond_either (among x (writes l)) (written_by (ys ++ zs) x) t) [
+      | inl a ↦ inl (cond_l (among x (writes l)) (written_by ys x) a)
+      | inr b ↦ elim (written_either ys zs x b) [
+        | inl c ↦ inl (cond_r (among x (writes l)) (written_by ys x) c)
+        | inr d ↦ inr d
+      ]
+    ]
+
+-- the scope widened twice
+pub widen_twice :
+    (sc : ℕ → Bool) (ys zs : List Line) → Inside (widen (widen sc ys) zs) (widen sc (ys ++ zs))
+widen_twice sc ys zs x t = elim (cond_either (widen sc ys x) (written_by zs x) t) [
+  | inl a ↦ elim (cond_either (sc x) (written_by ys x) a) [
+    | inl b ↦ cond_l (sc x) (written_by (ys ++ zs) x) b
+    | inr c ↦ cond_r (sc x) (written_by (ys ++ zs) x) (written_l ys zs x c)
+  ]
+  | inr d ↦ cond_r (sc x) (written_by (ys ++ zs) x) (written_r ys zs x d)
+]
+
+pub widen_once :
+    (sc : ℕ → Bool) (ys zs : List Line) → Inside (widen sc (ys ++ zs)) (widen (widen sc ys) zs)
+widen_once sc ys zs x t = elim (cond_either (sc x) (written_by (ys ++ zs) x) t) [
+  | inl a ↦ cond_l (widen sc ys x) (written_by zs x) (cond_l (sc x) (written_by ys x) a)
+  | inr b ↦ elim (written_either ys zs x b) [
+    | inl c ↦ cond_l (widen sc ys x) (written_by zs x) (cond_r (sc x) (written_by ys x) c)
+    | inr d ↦ cond_r (widen sc ys x) (written_by zs x) d
+  ]
+]
+
+-- ---- a step that writes nothing
+pub Fixed-self : (w : Walk) → Fixed w w
+Fixed-self w = record {
+  source = refl;
+  analyses = refl;
+  stage = refl;
+  block = refl;
+  version = refl;
+  versions = refl;
+  out_name = refl;
+  roles_name = refl;
+  t_name = refl;
+  phis = refl;
+  edges = refl;
+  threading = refl;
+  depths = refl;
+}
+
+pub Extended-self : (f : Func) → Extended f f
+Extended-self f = record {
+  rows = omega;
+  kept = λ i l. refl;
+  classes = λ r l. refl;
+  blocks = refl;
+  nblocks = refl;
+  operands = refl;
+  noperands = refl;
+  results = refl;
+  nresults = refl;
+  cases = refl;
+  ncases = refl;
+  params = refl;
+}
+
+pub Stepped-self : (w : Walk) → Stepped w w
+Stepped-self w = record {
+  fixed = Fixed-self w;
+  nlog = omega;
+  log = λ i l. refl;
+  entries = omega;
+  kept = λ i l. refl;
+  added = λ i a b. absurd omega;
+  regs = omega;
+  area = refl;
+  names = λ e r l. refl;
+  roles = λ e r l. refl;
+  whole = λ e. e;
+  grown = λ e. Extended-self (out_of w);
+}
+
+pub Landed-none : (dest : Dest) (r : Operand) → Landed (written_by []) dest r
+Landed-none (Dest.Reg d) r = λ t. absurd t
+Landed-none Dest.Fresh r = tt
+
+-- an operand of the scope reads the same at a later state
+pub Agrees-Has : (sc : ℕ → Bool) (ρ τ : Regs) (o : Operand)
+    → Has sc o
+    → Agrees sc ρ τ
+    → operand τ o ≡ operand ρ o
+Agrees-Has sc ρ τ (Operand.Reg d) h a = a d.id h
+Agrees-Has sc ρ τ (Operand.Imm n) h a = refl
+
+pub imm_not-Reg : (n : ℕ) (d : Reg) → ¬ (Operand.Imm n ≡ Operand.Reg d)
+imm_not-Reg n d e =
+    true≢false (ap (λ (o : Operand). elim o [ Operand.Imm x ↦ true | Operand.Reg y ↦ false ]) e)
+
+-- a rule that only reads: it gives an operand that holds the word already
+unfoldable pub Gave-read :
+    (fs : List Fact) (sc : ℕ → Bool) (w : Walk) (dest : Dest) (p : Word) (r : Operand)
+    → ToldAt fs sc w
+    → Has sc r
+    → Gets (current w.version.nth ∷ fs) p [] r []
+    → Gave fs sc w w dest p r
+Gave-read fs sc w dest p r told has gets = record {
+  lines = [];
+  facts = [];
+  appended = (omega, λ i l. absurd omega);
+  wordy = tt;
+  new = tt;
+  once = tt;
+  gets = gets;
+  stable = tt;
+  told = Told-scope fs sc (widen sc []) _ _ _ _ _ (widen-Inside sc []) (widen_none sc) told;
+  result = Has-more sc (widen sc []) (widen-Inside sc []) r has;
+  landed = Landed-none dest r;
+  history = λ h H. (h, H, λ i x l t. refl);
+  stays = λ x t. (refl, refl);
+  clean = λ x n. (refl, refl, refl);
+  homes = λ x t. absurd t;
+  roles = λ x l t. absurd t;
+  named = tt;
+  sourceless = tt;
+}

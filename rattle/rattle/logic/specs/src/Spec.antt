@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's contract is one spec, which is any predicate on its run. `requires` and `ensures` are
+-- sugar for `partial`, and each triple that is read off a spec is a rule for callers.
+
+mod Spec {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
+from RattleAssertions.Quantifiers use exists, given
+from RattleDenotation.Operations use Op, call
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleOwnership.Formula {𝓁} use Row
+from RattleOwnership.Needs use Needs
+from RattleOwnership.Setting {𝓁} use Setting, the_base, the_declarations, the_machine
+from RattleOwnership.Stage use BothAtMost, Extent, below, up_to
+from RattleOwnership.Stored.Setting {𝓁} use the_program
+from RattleSpecs.Accounts use Account, Thread, account_of
+from RattleSpecs.Contract {𝓁} use Meets, the_logic
+from RattleSpecs.Forms.Needs use AllFrom
+from RattleSpecs.Termination use interp_calls
+from RattleTrees.Tree use Tree
+from RattleTriples.Fold use Fold, partial_fold, total_fold
+from RattleTriples.Measure use Measure
+from RattleTriples.Memory {𝓁} use Granted
+from RattleTriples.Permissions use Permissions
+from RattleTriples.Rule {𝓁} use Code
+from RattleTriples.Triple {𝓁} use Triple
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub partially : Needs
+partially = record { fold = partial_fold; waits_below = 0; alive = below 0 }
+
+-- Its callees have smaller measures.
+abbrev pub totally : Measure → Needs
+totally m = record partially { fold = total_fold m }
+
+-- The setting has the table of rows and the program, so a spec takes neither as an argument.
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  pub record Run (Out : Type 0) : Type (𝓁 + 2) where
+    -- Its calls are left open.
+    pub tree : Code Value
+    pub entry : Assertion
+    -- With the thread's account as the call leaves it.
+    pub exit : Account → Value → Out → Assertion
+    pub thread : Thread
+
+  abbrev pub Spec : Type 0 → Type (𝓁 + 3)
+  Spec Out = Run Out → Type (𝓁 + 2)
+
+  abbrev pub close : {Out : Type 0} → Run Out → Tree Op Value
+  close run = interp_calls the_program run.tree
+
+  abbrev pub leaves : {Out : Type 0} → Run Out → (Out → Assertion) → Value → Assertion
+  leaves run post v = exists λ o. run.exit (account_of run.thread) v o ∗ post o
+
+  abbrev pub leaves_with :
+      {Out : Type 0} → Run Out → (Out → Account → Assertion) → Value → Assertion
+  leaves_with {Out} run post v = exists λ (z : Out × Account). run.exit z.1 v z.0 ∗ post z.0 z.1
+
+  -- The underlying triple, whose postcondition says what becomes of the thread's account.
+  abbrev pub changes :
+      {Out : Type 0} → Fold → Assertion → Run Out → (Out → Account → Assertion) → Type (𝓁 + 2)
+  changes fold pre run post =
+      Triple (record { thread = run.thread.id; fold = fold }) (run.entry ∗ pre) run.tree
+        (leaves_with run post)
+
+  -- The case that leaves the account as it was (`contracts/src/Proofs/Spec.antt`).
+  -- The fold says which triple this is, such as partial or total.
+  abbrev pub triple : {Out : Type 0} → Fold → Assertion → Run Out → (Out → Assertion) → Type (𝓁 + 2)
+  triple fold pre run post =
+      Triple (record { thread = run.thread.id; fold = fold }) (run.entry ∗ pre) run.tree
+        (leaves run post)
+
+  -- A lock level is an ordinary precondition: the thread owes no wake-up below it, or none at all
+  -- if the code is partial.
+  abbrev pub owing_from : Option Measure → (level : ℕ) → Thread → Assertion → Assertion
+  owing_from none _ t pre = given (t.owes ≡ []) pre
+  owing_from (some _) zero _ pre = pre
+  owing_from (some _) (suc level) t pre = given (AllFrom (suc level) t.owes) pre
+
+  abbrev pub finding : (stages exit_level : Extent) → Thread → Assertion → Assertion
+  finding (up_to zero) (up_to zero) _ pre = pre
+  finding stages exit_level t pre = given (BothAtMost stages exit_level t.alive) pre
+
+  abbrev pub of_thread : Needs → Thread → Assertion → Assertion
+  of_thread needs t pre = 
+      owing_from needs.fold.measure needs.waits_below t
+        (finding needs.alive.stages needs.alive.exit_level t pre)
+
+  abbrev pub AreGranted : Option Permissions → Type 𝓁
+  AreGranted (some p) = Granted p
+  AreGranted none = Unit {𝓁}
+
+-- ---- What a crate exports
+
+-- A function's runs, and its spec. It is stated for any table of rows and any program.
+pub record Export : Type (𝓁 + 3) where
+  pub In : Type 𝓁
+  pub Out : Type 0
+  pub arguments : In → List Value
+  pub result : Concrete
+  pub thread : In → Thread
+  pub entry : ⦃R : Resources⦄ ⦃S : Setting⦄ → In → Assertion
+  pub exit : ⦃R : Resources⦄ ⦃S : Setting⦄ → In → Account → Value → Out → Assertion
+  pub spec : ⦃R : Resources⦄ ⦃S : Setting⦄ → In → Spec Out
+
+abbrev pub Trees : Type 0
+Trees = (arguments : List Value) (result : Concrete) → Code Value
+
+abbrev pub trees_in : Program → Callee → Trees
+trees_in program f arguments result = enter program (call f arguments result)
+
+abbrev pub HasSpec : ⦃R : Resources⦄ ⦃S : Setting⦄ → Trees → Export → Type (𝓁 + 2)
+HasSpec ⦃R⦄ ⦃S⦄ tree x =
+    (a : x.In)
+    → x.spec ⦃R = R⦄ ⦃S = S⦄ a (record {
+      tree = tree (x.arguments a) x.result;
+      entry = x.entry ⦃R = R⦄ ⦃S = S⦄ a;
+      exit = x.exit ⦃R = R⦄ ⦃S = S⦄ a;
+      thread = x.thread a;
+    })
+
+abbrev pub GivesRow : Export → Row → Type (𝓁 + 2)
+GivesRow x row =
+    (R : Resources) (S : Setting ⦃R = R⦄) (tree : Trees)
+    → HasSpec ⦃R = R⦄ ⦃S = S⦄ tree x
+    → Meets ⦃R = R⦄ ⦃S = S⦄ tree row
+
+abbrev pub FollowsFromRow : Export → Row → Type (𝓁 + 2)
+FollowsFromRow x row =
+    (R : Resources) (S : Setting ⦃R = R⦄) (tree : Trees)
+    → Meets ⦃R = R⦄ ⦃S = S⦄ tree row
+    → HasSpec ⦃R = R⦄ ⦃S = S⦄ tree x
+
+abbrev pub OnlyRows : (Has : Callee → Type (𝓁 + 1))
+    → ((f : Callee) → Has f → Export)
+    → (Callee → Row → Type (𝓁 + 1))
+    → Type (𝓁 + 2)
+OnlyRows Has export Declares =
+    (f : Callee) (it : Has f) → (row : Row) × Declares f row × FollowsFromRow (export f it) row
+
+abbrev pub HoldOf : Program → List (Program → Type (𝓁 + 1)) → Type (𝓁 + 1)
+HoldOf program [] = Unit {𝓁 + 1}
+HoldOf program (holds ∷ rest) = holds program × HoldOf program rest
+
+-- Some functions' specs, and what is read off them. Nothing can be listed unless a spec implies it.
+pub record Specs : Type (𝓁 + 3) where
+  -- A generic function has a spec for each meaning of its generic arguments.
+  pub Has : Callee → Type (𝓁 + 1)
+  pub export : (f : Callee) → Has f → Export
+  -- The rules for callers.
+  pub Declares : Callee → Row → Type (𝓁 + 1)
+  pub rows_follow :
+      (f : Callee) (row : Row) → Declares f row → (it : Has f) × GivesRow (export f it) row
+  -- What the specs say without the logic, such as that a closed tree terminates.
+  pub predicates : List (Program → Type (𝓁 + 1))
+  pub predicates_follow : (R : Resources) (S : Setting ⦃R = R⦄)
+      → let program = the_program ⦃R = R⦄ ⦃S = the_base ⦃R = R⦄ ⦃S = S⦄⦄ in
+        ((f : Callee) (it : Has f) → HasSpec ⦃R = R⦄ ⦃S = S⦄ (trees_in program f) (export f it))
+        → HoldOf program predicates
+  -- If each spec says no more than one of its rows, a crate's proof may just prove those.
+  pub only_rows : Option (OnlyRows Has export Declares)

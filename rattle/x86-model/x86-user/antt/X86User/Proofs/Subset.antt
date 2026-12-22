@@ -1,0 +1,538 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `SubsetSuffices`. A `Defined` process with fewer instructions follows one with more.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Lts
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, divNat, eqBits, eqNat, id, mulNat, refl, suc, zero, !◌, ◌!=◌, ◌#◌, ◌&&◌,
+  ◌*◌, ◌/◌, ◌==◌, ◌||◌, ◌≡◌,
+}
+use X86.Machine.Memory.{Memory}
+use X86.Machine.Processor.{Isa}
+use X86.Machine.Prog.{Prog}
+use X86.Machine.Prog.Prog.{ask}
+use X86.Machine.Request.{Req, Req-Ans}
+use X86.Proofs.Basics.{add_one, by_cases, eq_of_beq}
+use X86.Proofs.Subset.{Isa-Below, Prog-Below, Prog-refl, isaWithin_below}
+use X86.Proofs.Subset.Prog-Below.{ask, stuck}
+use X86.State.Regs.{Regs, UserRegs}
+use X86.Std.List
+use X86User.EqUpToRest.{Closed-EqUpToRest, Thread-EqUpToRest}
+use X86User.Machine.AddressSpace.{AddressSpace, Buffer}
+use X86User.Machine.Closed
+use X86User.Machine.Closed.{Closed}
+use X86User.Machine.Interface.{Event, Interface}
+use X86User.Machine.Kernel
+use X86User.Machine.Kernel.{Kernel}
+use X86User.Machine.KernelProg.{KernelProg, KernelReq, KernelReq-Ans}
+use X86User.Machine.Modelled.{Closed-Modelled, Thread-Modelled}
+use X86User.Machine.Pins.{
+  Pin-isLooseInput, Thread-accesses, Thread-contest, Thread-contested, Thread-pinned,
+  Thread-pinnedForWrite, Thread-updates, UserMachine-accepts, UserMachine-contests,
+  UserMachine-disturbed, UserMachine-input, UserMachine-nonzero, UserMachine-peek,
+  UserMachine-pinnedForWrite, UserMachine-racesWith, UserMachine-yields,
+}
+use X86User.Machine.Properties.{
+  Closed-Fair, Closed-Simulates, Closed-blocked, Defined, Reachable, Run,
+}
+use X86User.Machine.Step.{
+  Activity, KernelAnswer, KernelStep, Step, UserAnswer, UserMachine-afterExec,
+  UserMachine-afterFork, UserMachine-copyingTo, UserStep,
+}
+use X86User.Machine.Step.KernelAnswer.{
+  choose, drain, drainOther, exec, flushCode, fork, forkOutside, getModify, load, noFork, noReply,
+  noSpawn, notify, peek, pin, pinLoose, pinRead, receive, rmw, scanNonzero, send, spawn, store,
+  unpin, wake,
+}
+use X86User.Machine.Step.Step.{
+  act, contest, forget, kernel, memory, prefetch, reread, stutter, user,
+}
+use X86User.Machine.Step.UserAnswer.{
+  changeTlb, choice, fence, fetch, load, persist, readMsr, rmw, store, translate, unpromised,
+}
+use X86User.Machine.Step.UserStep.{
+  commit, delayedFault, fault, interrupt, pageFault, sample, signal, start, syscall,
+}
+use X86User.Machine.UserConfig.{UserConfig}
+use X86User.Machine.UserMachine
+use X86User.Machine.UserMachine.{
+  Pins, Thread, Thread-isAbsent, Thread-isRunning, Threads, Threads-get, Threads-set, UserMachine,
+}
+use X86User.Machine.World.{World}
+use X86User.Proofs.Basics.{length_map}
+use X86User.Proofs.Lent.{Threads-get_contest}
+use X86User.Proofs.Threads.{
+  Threads-flatMap_congr, Threads-get_set_other, Threads-get_set_same, Threads-length_set,
+}
+use X86User.Theorems
+use std.Logic.{⊎_map}
+use std.Path.{ap, fun_ext, subst, sym, ◌∙◌}
+
+-- While it is modelled, `S` follows each step of `T`, at the state `near s x` for some good `x`.
+pub record Mimics {I : Interface} {κ ω X : Type 0} (S T : Isa) (h : UserConfig) (K : Kernel I κ)
+    (W : World I ω) (near : Closed I κ ω → X → Closed I κ ω) (Good : Closed I κ ω → X → Type 0)
+    : Type 0 where
+  pub same : (s : Closed I κ ω) → (x : X) × (near s x ≡ s) × Good s x
+  pub step : (s t : Closed I κ ω) (l : Closed.Label) (x : X)
+      → Good s x
+      → Closed-Modelled K W (near s x)
+      → Closed.Step T h K W s l t
+      → (y : X) × Closed.Step S h K W (near s x) l (near t y) × Good t y
+  pub covered :
+      (s : Closed I κ ω) (x : X) → Good s x → Closed-Modelled K W (near s x) → Closed-Modelled K W s
+  pub fair : (g : Nat → Closed I κ ω) (label : Nat → Closed.Label) (x : Nat → X)
+      → ((k : Nat) → Good (g k) (x k))
+      → Closed-Fair K W g label
+      → Closed-Fair K W (λ k. near (g k) (x k)) label
+
+module _ {I : Interface} {κ ω X : Type 0} {S T : Isa} {h : UserConfig} {K : Kernel I κ}
+    {W : World I ω} {near : Closed I κ ω → X → Closed I κ ω} {Good : Closed I κ ω → X → Type 0}
+    (m : Mimics S T h K W near Good) (s : Closed I κ ω) (safe : Defined S h K W s) where
+  abbrev Met : Closed I κ ω → Type 0
+  Met t = (x : X) × Reachable S h K W s (near t x) × Good t x
+
+  begins : (t : Closed I κ ω) → t ≡ s → (z : Met t) × (near t z.0 ≡ s)
+  begins t e =
+      let (x, back, good) = m.same t in
+      ((x, subst (Reachable S h K W s) (sym (back ∙ e)) Lts.Reachable.start, good), back ∙ e)
+
+  next : (t u : Closed I κ ω) (l : Closed.Label) (z : Met t)
+      → Closed.Step T h K W t l u
+      → (z' : Met u) × Closed.Step S h K W (near t z.0) l (near u z'.0)
+  next t u l (x, path, good) z =
+      let (y, taken, below) = m.step t u l x good (safe _ path) z in
+      ((y, Lts.Reachable.step path taken, below), taken)
+
+  reaches : {t : Closed I κ ω} → Reachable T h K W s t → Met t
+  reaches Lts.Reachable.start = (begins s refl).0
+  reaches (Lts.Reachable.step path z) = (next _ _ _ (reaches path) z).0
+
+  module _ (r : Run T h K W s) where
+    step_suc : (t : Nat) → Closed.Step T h K W (r.state t) (r.label t) (r.state (suc t))
+    step_suc t = rw (← add_one t) (r.step t)
+
+    abbrev met : (t : Nat) → Met (r.state t)
+    met zero = (begins _ r.first).0
+    met (suc t) = (next _ _ _ (met t) (step_suc t)).0
+
+    abbrev followed : Run S h K W s
+    followed = record {
+      run = record {
+        state = λ t. near (r.state t) (met t).0;
+        label = r.label;
+        step = λ t. rw (add_one t) (next _ _ _ (met t) (step_suc t)).1;
+      };
+      first = (begins _ r.first).1;
+    }
+
+  pub Mimics-follows : (R : Closed I κ ω → Closed I κ ω → Type 0)
+      → ((t : Closed I κ ω) (x : X) → Good t x → R (near t x) t)
+      → Defined T h K W s × Closed-Simulates S h K W s T R
+  Mimics-follows R alike =
+      (λ t path. let (x, way, good) = reaches path in m.covered t x good (safe _ way),
+        record {
+          reachable =
+              λ t path. let (x, way, good) = reaches path in (near t x, way, alike t x good);
+          runs = λ r. (followed r, refl, λ t. alike _ _ (met r t).2,
+              m.fair r.state r.label (λ t. (met r t).0) λ t. (met r t).2);
+        })
+
+pub data Under {I : Interface} {κ : Type 0} : Thread I κ → Thread I κ → Type 0 where
+  same : (t : Thread I κ) → Under t t
+  running : {r : Regs} {d : Bool} {t u : Prog Regs} (rest : Prog-Below t u)
+      → Under (Thread.running r d t) (Thread.running r d u)
+
+-- A modelled thread is not stuck, so it starts as the larger one does.
+abbrev Starts : {I : Interface} {κ : Type 0} → Thread I κ → Thread I κ → Type 0
+Starts t (Thread.running r d (ask q k)) =
+    (j : Req-Ans q → Prog Regs) × (t ≡ Thread.running r d (ask q j))
+    × ((a : Req-Ans q) → Prog-Below (j a) (k a))
+Starts t u = t ≡ u
+
+module _ {I : Interface} {κ : Type 0} where
+  pub Under-pins : {t u : Thread I κ} → Under t u → Thread-pinned t ≡ Thread-pinned u
+  unfolding Thread-pinned
+  Under-pins (same _) = refl
+  Under-pins (running _) = refl
+
+  Under-absent : {t u : Thread I κ} → Under t u → Thread-isAbsent t ≡ Thread-isAbsent u
+  unfolding Thread-isAbsent
+  Under-absent (same _) = refl
+  Under-absent (running _) = refl
+
+  Under-runs : {t u : Thread I κ} → Under t u → Thread-isRunning t ≡ Thread-isRunning u
+  unfolding Thread-isRunning
+  Under-runs (same _) = refl
+  Under-runs (running _) = refl
+
+  Under-lent : {t u : Thread I κ} → Under t u → Thread-pinnedForWrite t ≡ Thread-pinnedForWrite u
+  unfolding Thread-pinnedForWrite Thread-pinned
+  Under-lent (same _) = refl
+  Under-lent (running _) = refl
+
+  Under-contested : {t u : Thread I κ} → Under t u → Thread-contested t ≡ Thread-contested u
+  unfolding Thread-contested
+  Under-contested (same _) = refl
+  Under-contested (running _) = refl
+
+  Under-contest : (loc : List Nat) {t u : Thread I κ}
+      → Under t u
+      → Under (Thread-contest loc t) (Thread-contest loc u)
+  unfolding Thread-contest
+  Under-contest loc (same _) = same _
+  Under-contest loc (running rest) = running rest
+
+  pub Under-alike : {t u : Thread I κ} → Under t u → Thread-EqUpToRest t u
+  Under-alike (same t) = Thread-EqUpToRest.same t
+  Under-alike (running _) = Thread-EqUpToRest.running _ _ _ _
+
+  module _ (K : Kernel I κ) (x : κ) (i : Nat) where
+    Under-starts : {t u : Thread I κ} → Under t u → Thread-Modelled K x i t → Starts t u
+    Under-starts (same (Thread.running _ _ (ask q k))) live = (k, refl, λ a. Prog-refl (k a))
+    Under-starts (same (Thread.running _ _ _)) live = refl
+    Under-starts (same _) live = refl
+    Under-starts (running (stuck _ _)) live = absurd live
+    Under-starts (running (ask q rest)) live = (_, refl, rest)
+    Under-starts (running _) live = refl
+
+    Under-covered :
+        {t u : Thread I κ} → Under t u → Thread-Modelled K x i t → Thread-Modelled K x i u
+    Under-covered (same _) live = live
+    Under-covered (running (stuck _ _)) live = absurd live
+    Under-covered (running _) live = live
+
+    pub Under-uses : {t u : Thread I κ}
+        → Under t u
+        → Thread-Modelled K x i t
+        → (space : AddressSpace) → Thread-accesses space t ≡ Thread-accesses space u
+    unfolding Thread-accesses
+    Under-uses (same _) live space = refl
+    Under-uses (running (stuck _ _)) live space = absurd live
+    Under-uses (running (ask (Req.fetch _) _)) live space = refl
+    Under-uses (running (ask _ _)) live space = refl
+    Under-uses (running _) live space = refl
+
+    pub Under-updates : {t u : Thread I κ}
+        → Under t u
+        → Thread-Modelled K x i t
+        → (space : AddressSpace) (seen : X86.Base.Address.Contents)
+        → Thread-updates space seen t ≡ Thread-updates space seen u
+    unfolding Thread-updates
+    Under-updates (same _) live space seen = refl
+    Under-updates (running (stuck _ _)) live space seen = absurd live
+    Under-updates (running (ask (Req.fetch _) _)) live space seen = refl
+    Under-updates (running (ask _ _)) live space seen = refl
+    Under-updates (running _) live space seen = refl
+
+module _ {I : Interface} {κ : Type 0} where
+  abbrev pub AllUnder : (x y : Threads I κ) → Type 0
+  AllUnder x y =
+      (List.length x ≡ List.length y) × ((i : Nat) → Under (Threads-get x i) (Threads-get y i))
+
+  pub AllUnder-set : (x y : Threads I κ) (i : Nat) {t u : Thread I κ}
+      → AllUnder x y
+      → Under t u
+      → AllUnder (Threads-set x i t) (Threads-set y i u)
+  AllUnder-set x y i {t} {u} b z = (rw (Threads-length_set x i t, Threads-length_set y i u, b.0),
+      λ j.
+        by_cases (j == i)
+          (λ e. rw (eq_of_beq j i e, Threads-get_set_same x i t, Threads-get_set_same y i u) z)
+          λ e. rw (Threads-get_set_other x i j t e, Threads-get_set_other y i j u e) (b.1 j))
+
+  abbrev pub having : UserMachine I κ → Threads I κ → UserMachine I κ
+  having s x = record s { threads = x }
+
+  abbrev pub behind : {ω : Type 0} → Closed I κ ω → Threads I κ → Closed I κ ω
+  behind s x = record s { machine = having s.machine x }
+
+pub lent : {I : Interface} {κ : Type 0} (s : UserMachine I κ) (x : Threads I κ)
+    → AllUnder x s.threads
+    → UserMachine-pinnedForWrite (having s x) ≡ UserMachine-pinnedForWrite s
+unfolding UserMachine-pinnedForWrite
+lent s x b = Threads-flatMap_congr _ x s.threads b.0 λ i. Under-lent (b.1 i)
+
+module _ {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (x : Threads I κ)
+    (b : AllUnder x s.threads) where
+  drains : (j : Nat) → UserMachine.drained (having s x) j ≡ UserMachine.drained s j
+  unfolding UserMachine.drained
+  drains j = rw (Under-runs (b.1 j))
+
+  yields : UserMachine-yields (having s x) ≡ UserMachine-yields s
+  unfolding UserMachine-yields
+  yields = fun_ext λ y. rw b.0 (
+      ap (λ f. Pin-isLooseInput y || (y.loose && List.all (List.range (List.length s.threads)) f))
+        (fun_ext λ j. rw (Under-absent (b.1 j))))
+
+  peeks : (i : Nat) (y : Buffer) → UserMachine-peek K (having s x) i y ≡ UserMachine-peek K s i y
+  unfolding UserMachine-peek UserMachine.space UserMachine.reach
+  peeks i y = rw (lent s x b)
+
+  scans : (i : Nat) → UserMachine-nonzero (having s x) i ≡ UserMachine-nonzero s i
+  unfolding UserMachine-nonzero
+  scans i =
+      ap
+        (λ held frame.
+          let seen =
+            List.filter (λ a. Table.get (UserMachine.memView s i) a != 0 # 8)
+              (List.range' (frame * pageBytes) pageBytes) in
+          ! List.isEmpty seen
+          && ! List.all seen (List.contains (List.filter (λ a. a / pageBytes == frame) held)))
+        (lent s x b)
+
+  set : (i : Nat) {t u : Thread I κ}
+      → Under t u
+      → AllUnder (Threads-set x i t) (Threads-set s.threads i u)
+  set i = AllUnder-set x s.threads i b
+
+  input : (i : Nat) → UserMachine-input (having s x) i ≡ UserMachine-input s i
+  unfolding UserMachine-input UserMachine.setThread
+  input i = fun_ext λ junk.
+      fun_ext
+        λ pins. rw (lent (UserMachine.setThread s i Thread.absent) _ (set i (same Thread.absent)))
+
+  disturbed : (i : Nat) → UserMachine-disturbed (having s x) i ≡ UserMachine-disturbed s i
+  unfolding UserMachine-disturbed
+  disturbed i = go (b.1 i) refl refl
+    where
+      go : {t u : Thread I κ}
+          → Under t u
+          → Threads-get x i ≡ t
+          → Threads-get s.threads i ≡ u
+          → UserMachine-disturbed (having s x) i ≡ UserMachine-disturbed s i
+      go (same _) here there = rw (here, there)
+      go (running _) here there = rw (here, there)
+
+  module _ {h : UserConfig} where
+    answer : {i : Nat} {r : Regs} {q : Req} {a : Req-Ans q} {r' : Regs} {m : Memory Nat}
+        → UserAnswer h K s i r q a r' m
+        → UserAnswer h K (having s x) i r q a r' m
+    unfolding UserMachine.space UserMachine.reach UserMachine.seenBy
+    answer (UserAnswer.any y) = UserAnswer.any y
+    answer (choice y) = choice y
+    answer translate = translate
+    answer (unpromised y) = unpromised y
+    answer (fetch y) = fetch y
+    answer (load free any y) = load free (λ a m. rw (lent s x b) (any a m)) y
+    answer (store y) = store y
+    answer (rmw old y known) = rmw old y (rw (lent s x b) known)
+    answer (fence y) = fence y
+    answer persist = persist
+    answer changeTlb = changeTlb
+    answer (readMsr y) = readMsr y
+
+    kernelAnswer :
+        {i : Nat} {q : KernelReq I κ} {a : KernelReq-Ans q} {e : Option (Event I)}
+        {t : UserMachine I κ}
+        → KernelAnswer h K s i q a e t
+        → (y : Threads I κ) × KernelAnswer h K (having s x) i q a e (having t y)
+          × AllUnder y t.threads
+    unfolding UserMachine.space UserMachine.reach UserMachine.seenBy UserMachine.setThread
+        UserMachine-afterFork UserMachine-afterExec
+    kernelAnswer (choose y) = (x, choose y, b)
+    kernelAnswer getModify = (x, getModify, b)
+    kernelAnswer pinRead = (x, pinRead, b)
+    kernelAnswer pin = (x, pin, b)
+    kernelAnswer (pinLoose junk) = (x, rw (sym (input _)) (pinLoose junk), b)
+    kernelAnswer unpin = (x, unpin, b)
+    kernelAnswer (load y) = (x, load y, b)
+    kernelAnswer (store y) = (x, store y, b)
+    kernelAnswer (rmw y) = (x, rmw y, b)
+    kernelAnswer (drain y) = (x, drain y, b)
+    kernelAnswer (drainOther y) = (x, drainOther (drains _ ∙ y), b)
+    kernelAnswer (flushCode y) = (x, flushCode y, b)
+    kernelAnswer (wake y) = (x, wake y, b)
+    kernelAnswer (spawn {j} y) =
+        (_, spawn (record { next = y.next ∙ sym b.0; admitted = y.admitted }), set j (same _))
+    kernelAnswer (noSpawn y) = (x, noSpawn (rw b.0 y), b)
+    kernelAnswer (fork {j} junk inModel y pinned) = (_,
+        fork junk inModel (record { next = y.next ∙ sym b.0; admitted = y.admitted })
+          (rw (lent s x b) pinned),
+        set j (same _))
+    kernelAnswer (noFork inModel y) = (x, noFork inModel (rw b.0 y), b)
+    kernelAnswer (forkOutside y) = (x, forkOutside y, b)
+    kernelAnswer (exec y loads drained) = (x, exec y loads drained, b)
+    kernelAnswer scanNonzero = (x, rw (sym (scans _)) scanNonzero, b)
+    kernelAnswer peek = (x, rw (sym (peeks _ _)) peek, b)
+    kernelAnswer notify = (x, notify, b)
+    kernelAnswer send = (x, send, b)
+    kernelAnswer (receive y) = (x, receive y, b)
+    kernelAnswer (noReply y) = (x, noReply y, b)
+
+    work :
+        {i : Nat} {pins : Pins} {rest : KernelProg I κ UserRegs} {e : Option (Event I)}
+        {t : UserMachine I κ}
+        → KernelStep h K s i pins rest e t
+        → (y : Threads I κ) × KernelStep h K (having s x) i pins rest e (having t y)
+          × AllUnder y t.threads
+    unfolding UserMachine.space UserMachine.reach UserMachine.seenBy UserMachine.setThread
+        UserMachine-copyingTo
+    work {i} KernelStep.resume = (_, KernelStep.resume, set i (same _))
+    work {i} (KernelStep.endThread y z) = (_, KernelStep.endThread y z, set i (same _))
+    work {i} (KernelStep.endAll y) = (_, KernelStep.endAll y, (refl, λ _. same _))
+    work {i} (KernelStep.answer {t} a) =
+        let (y, taken, below) = kernelAnswer a in
+        (_, KernelStep.answer taken, AllUnder-set y t.threads i below (same _))
+    work {i} (KernelStep.copyOut pieces target copy ok) = (_,
+        KernelStep.copyOut pieces target copy (rw (Under-lent (b.1 i), Under-contested (b.1 i)) ok),
+        set i (same _))
+
+module _ {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (x : Threads I κ)
+    (b : AllUnder x s.threads)
+    (live : (i : Nat) → Thread-Modelled K (K.viewOf i s.kernel) i (Threads-get x i)) where
+  starts : (i : Nat) {u : Thread I κ} → Threads-get s.threads i ≡ u → Starts (Threads-get x i) u
+  starts i e = subst (Starts (Threads-get x i)) e (Under-starts K _ _ (b.1 i) (live i))
+
+  admits : UserMachine-accepts K (having s x) ≡ UserMachine-accepts K s
+  unfolding UserMachine-accepts
+  admits = fun_ext λ a. rw (lent s x b)
+
+  races : (j : Nat) → UserMachine-racesWith K (having s x) j ≡ UserMachine-racesWith K s j
+  unfolding UserMachine-racesWith UserMachine.space UserMachine.reach UserMachine.seenBy
+  races j = fun_ext λ junk. fun_ext λ a. rw (yields K s x b,
+      Under-uses K _ _ (b.1 j) (live j) (Kernel.reach K (K.viewOf j s.kernel)),
+      Under-updates K _ _ (b.1 j) (live j) (Kernel.reach K (K.viewOf j s.kernel)))
+
+  contests : (j : Nat) → UserMachine-contests K (having s x) j ≡ UserMachine-contests K s j
+  unfolding UserMachine-contests UserMachine.space UserMachine.reach UserMachine.seenBy
+  contests j = fun_ext λ a. fun_ext λ y. rw (Under-lent (b.1 j),
+      Under-updates K _ _ (b.1 j) (live j) (Kernel.reach K (K.viewOf j s.kernel)))
+
+  module _ {h : UserConfig} where
+    pub step :
+        {small large : Isa} (isas : Isa-Below small large) {l : Activity × Option (Event I)}
+        {t : UserMachine I κ}
+        → Step large h K s l t
+        → (y : Threads I κ) × Step small h K (having s x) l (having t y) × AllUnder y t.threads
+    unfolding UserMachine.space UserMachine.reach UserMachine.seenBy UserMachine.setThread
+    step isas (user {i} e (start j mode settled)) =
+        (_, user (starts i e) (start j mode settled), set K s x b i (running (isas.at _ _ _)))
+    step isas (user {i} e (UserStep.answer a)) = (_,
+        user (starts i e).1 (UserStep.answer (answer K (UserMachine.seenBy K s i) x b a)),
+        set K s x b i (running ((starts i e).2 _)))
+    step isas (user {i} e (sample a)) =
+        (_, user (starts i e).1 (sample a), set K s x b i (running ((starts i e).2 _)))
+    step isas (user {i} e (pageFault cause)) =
+        (_, user (starts i e).1 (pageFault cause), set K s x b i (running ((starts i e).2 _)))
+    step isas (user {i} e (commit mode)) =
+        (_, user (starts i e) (commit mode), set K s x b i (same _))
+    step isas (user {i} e (syscall mode)) =
+        (_, user (starts i e) (syscall mode), set K s x b i (same _))
+    step isas (user {i} e fault) = (_, user (starts i e) fault, set K s x b i (same _))
+    step isas (user {i} e delayedFault) =
+        (_, user (starts i e) delayedFault, set K s x b i (same _))
+    step isas (user {i} e interrupt) = (_, user (starts i e) interrupt, set K s x b i (same _))
+    step isas (user {i} e (signal due)) =
+        (_, user (starts i e) (signal due), set K s x b i (same _))
+    step isas (act once going ok hit) = (_, act once going (rw admits ok) hit,
+        (length_map _ x ∙ b.0 ∙ sym (length_map _ s.threads),
+        λ i.
+          rw (Threads-get_contest x _ i, Threads-get_contest s.threads _ i)
+            (Under-contest _ (b.1 i))))
+    step isas (contest {i} {j} a other race) = (_,
+        contest {j = j} a other (rw (Under-pins (b.1 i), contests j) race),
+        set K s x b i (Under-contest _ (b.1 i)))
+    step isas (reread i junk y) = (x,
+        rw (sym (input K s x b i), sym (Under-pins (b.1 i)))
+          (reread i junk (disturbed K s x b i ∙ y)),
+        b)
+    step isas (kernel {i} e w free) =
+        let (y, taken, below) = work K (UserMachine.seenBy K s i) x b w in
+        (y, kernel (starts i e) taken free, below)
+    step isas (memory y) = (x, memory y, b)
+    step isas (prefetch i la y code) = (x, prefetch i la y code, b)
+    step isas (forget i) = (x, forget i, b)
+    step isas stutter = (x, stutter, b)
+
+module _ {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω) (s : Closed I κ ω) where
+  module _ (x : Threads I κ) (b : AllUnder x s.threads) where
+    pub waits : (i : Nat) → Closed-blocked K W (behind s x) i ≡ Closed-blocked K W s i
+    unfolding Closed-blocked UserMachine.seenBy
+    waits i = go (b.1 i) refl refl
+      where
+        go : {t u : Thread I κ}
+            → Under t u
+            → Threads-get x i ≡ t
+            → Threads-get s.threads i ≡ u
+            → Closed-blocked K W (behind s x) i ≡ Closed-blocked K W s i
+        go (same _) here there = rw (here, there)
+        go (running _) here there = rw (here, there)
+
+    module _ (live : Closed-Modelled K W (behind s x)) where
+      pub covered : Closed-Modelled K W s
+      unfolding UserMachine.space UserMachine.reach UserMachine.seenBy
+      covered =
+          let each = live.machine.threads in
+          let admitted = admits K s.machine x b each in
+          record {
+            machine = record {
+              threads = λ i. Under-covered K _ _ (b.1 i) (each i);
+              raceFree = λ i j junk other.
+                  rw (Under-pins (b.1 i), races K s.machine x b each j) at
+                    (live.machine.raceFree i j junk other);
+            };
+            worldRaceFree = λ i task a w moves ok.
+                rw (Under-pins (b.1 i), yields K s.machine x b) at
+                  (live.worldRaceFree i task a w moves (rw admitted ok));
+            defined = live.defined;
+            describes =
+                λ i _ _ _ _ _ e. live.describes i _ _ _ _ _ (starts K s.machine x b each i e);
+            describesChange =
+                λ i q y e. live.describesChange i q y (disturbed K s.machine x b i ∙ e);
+            promises = record {
+              replies = λ i _ _ _ _ _ e.
+                  live.promises.replies i _ _ _ _ _ (starts K s.machine x b each i e);
+              samples = λ i _ _ y _ e.
+                  live.promises.samples i _ _ y _ (starts K s.machine x b each i e).1;
+              acts = λ task going owed. rw admitted at (live.promises.acts task going owed);
+            };
+          }
+
+      closedStep :
+          {h : UserConfig} {small large : Isa} (isas : Isa-Below small large) {l : Closed.Label}
+          {t : Closed I κ ω}
+          → Closed.Step large h K W s l t
+          → (y : Threads I κ) × Closed.Step small h K W (behind s x) l (behind t y)
+            × AllUnder y t.threads
+      unfolding UserMachine.seenBy
+      closedStep isas (Closed.Step.ofMachine z) =
+          let (y, taken, below) = step K s.machine x b live.machine.threads isas z in
+          (y, Closed.Step.ofMachine taken, below)
+      closedStep isas (Closed.Step.ofWorld going z) = (x, Closed.Step.ofWorld going z, b)
+      closedStep isas (Closed.Step.sync z heard) =
+          let (y, taken, below) = step K s.machine x b live.machine.threads isas z in
+          (y, Closed.Step.sync taken heard, below)
+
+fair :
+    {I : Interface} {κ ω : Type 0} (K : Kernel I κ) (W : World I ω) (g : Nat → Closed I κ ω)
+    (label : Nat → Closed.Label) (x : Nat → Threads I κ)
+    → ((k : Nat) → AllUnder (x k) (g k).threads)
+    → Closed-Fair K W g label
+    → Closed-Fair K W (λ k. behind (g k) (x k)) label
+unfolding UserMachine.seenBy
+fair K W g label x b z = record {
+  runs = λ i t.
+      let (u, late, y) = z.runs i t in
+      (u, late, ⊎_map id (λ e. waits K W (g u) (x u) (b u) i ∙ e) y);
+  drains = z.drains;
+  moves = z.moves;
+  delivers = λ i t.
+      let (u, late, y) = z.delivers i t in
+      (u, late, ⊎_map id (⊎_map id λ e. waits K W (g u) (x u) (b u) i ∙ e) y);
+}
+
+mimics :
+    {I : Interface} {κ ω : Type 0} {small large : Isa} (isas : Isa-Below small large)
+    (h : UserConfig) (K : Kernel I κ) (W : World I ω)
+    → Mimics small large h K W behind λ s x. AllUnder x s.threads
+mimics isas h K W = record {
+  same = λ s. (s.threads, refl, (refl, λ _. same _));
+  step = λ s t l x b live z. closedStep K W s x b live isas z;
+  covered = λ s x b live. covered K W s x b live;
+  fair = fair K W;
+}
+
+pub subsetSuffices : Theorems.SubsetSuffices
+subsetSuffices I κ ω small large h K W s sub safe =
+    Mimics-follows (mimics (isaWithin_below small large sub) h K W) s safe Closed-EqUpToRest
+      λ t x b. (refl, (refl, b.0, λ i. Under-alike (b.1 i)))

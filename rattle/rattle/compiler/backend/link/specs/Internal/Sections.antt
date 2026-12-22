@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where each section is, and how much of it an item takes.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.link.specs.Link use footprint, slot_size
+from Rattle.link.specs.Types.SectionSizes use Sizes
+from Rattle.link.specs.Types.SectionWidest use Widest
+from Rattle.link.types use
+    Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals, section-Section as Section,
+    section-Site as Site
+from Rattle.object.specs.Contents use align_of, pointers_of, size_of
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use Cache, Code, Constant, ThreadLocal, Variable, Zeroed
+from RattleLemmas.Lists use sum_by
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub section_of : Contents → Section
+section_of (Code _) = Text
+section_of (Constant value) = cond (eqb (length value.pointers) 0) Rodata Data
+section_of (Variable _) = Data
+section_of (Zeroed _ _) = Bss
+section_of (Cache _ _) = Tables
+section_of (ThreadLocal _ _) = ThreadLocals
+
+abbrev pub same_section : Section → Section → Bool
+same_section Pointers Pointers = true
+same_section Rodata Rodata = true
+same_section Text Text = true
+same_section Data Data = true
+same_section Bss Bss = true
+same_section Tables Tables = true
+same_section ThreadLocals ThreadLocals = true
+same_section _ _ = false
+
+abbrev pub room_in : Section → Contents → ℕ
+room_in Pointers contents = 24 * length (pointers_of contents)
+room_in section contents = cond (same_section section (section_of contents)) (slot_size contents) 0
+
+abbrev pub room_for_all : Section → List Definition → ℕ
+room_for_all section definitions = sum_by (λ it. room_in section it.contents) definitions
+
+abbrev pub in_pages : (size : ℕ) → ℕ
+in_pages size = (size / 4096 + 1) * 4096
+
+unfoldable pub padding_at : (address align : ℕ) → ℕ
+padding_at address align = (align - address % align) % align
+
+unfoldable pub moved : Widest → (slot : ℕ) → ℕ
+moved widest slot =
+    let spare = widest.align - 4096 in
+    cond (ltb slot widest.slot) (slot + (widest.room - spare))
+      (cond (eqb slot widest.slot) 0 (slot - spare))
+
+-- A thread local's slot is before the widest one's, or is that one, or is after it.
+abbrev pub IsBeside : Widest → (slot : ℕ) → Contents → Type 0
+IsBeside widest slot contents =
+    (align_of contents ≤ widest.align)
+    × ((slot + slot_size contents ≤ widest.slot)
+        ⊎ ((slot ≡ widest.slot) × (size_of contents + widest.align ≤ widest.room + 1))
+        ⊎ (widest.slot + widest.room ≤ slot))
+
+mod _ (sizes : Sizes) where
+  abbrev pub size_in : Section → ℕ
+  size_in Pointers = sizes.pointers
+  size_in Rodata = sizes.rodata
+  size_in Text = sizes.text
+  size_in Data = sizes.variables
+  size_in Bss = sizes.bss
+  size_in Tables = sizes.tables
+  size_in ThreadLocals = sizes.thread_locals
+
+  abbrev pub start_of : Section → ℕ
+  start_of section =
+      let pointers : ℕ = 4096 in
+      let rodata = pointers + in_pages sizes.pointers in
+      let text = rodata + in_pages sizes.rodata in
+      let variables = text + in_pages sizes.text in
+      let bss = variables + in_pages sizes.variables in
+      let tables = bss + in_pages sizes.bss in
+      let thread_locals = tables + in_pages sizes.tables in
+      elim section [
+        | Pointers ↦ pointers
+        | Rodata ↦ rodata
+        | Text ↦ text
+        | Data ↦ variables
+        | Bss ↦ bss
+        | Tables ↦ tables
+        | ThreadLocals ↦ thread_locals
+      ]
+
+  abbrev pub end_of : Section → ℕ
+  end_of section = start_of section + size_in section
+
+  abbrev pub locals_end : ℕ
+  locals_end = start_of ThreadLocals + in_pages sizes.thread_locals
+
+  abbrev pub first_local : ℕ
+  first_local = start_of ThreadLocals + padding_at (start_of ThreadLocals) sizes.widest.align
+
+  abbrev pub slot_address : Section → (slot : ℕ) → ℕ
+  slot_address ThreadLocals slot = first_local + moved sizes.widest slot
+  slot_address section slot = start_of section + slot
+
+  abbrev pub site_at : Contents → (slot : ℕ) → Site
+  site_at contents slot =
+      let start = slot_address (section_of contents) slot in
+      let padding = padding_at start (align_of contents) in
+      record { address = start + padding; padding = padding }
+
+  abbrev pub total : ℕ
+  total =
+      sizes.pointers + sizes.rodata + sizes.text + sizes.variables + sizes.bss + sizes.tables
+      + sizes.thread_locals
+
+  abbrev pub padded_total : ℕ
+  padded_total = total + 8 * 4096
+
+  abbrev pub IsEmpty : Type 0
+  IsEmpty = (total ≡ 0) × (sizes.align ≡ 4096)
+
+pub record Grows (old : Sizes) (added : Contents) (new : Sizes) : Type 0 where
+  pub each : (section : Section) → size_in new section ≡ size_in old section + room_in section added
+  pub in_total : total new ≡ total old + footprint added
+  pub aligns : new.align ≡ max old.align (align_of added)
+  pub widens :
+      (old.widest.align ≤ new.widest.align)
+      × (((new.widest.align ≡ old.widest.align)
+            × (new.widest.slot ≡ old.widest.slot)
+            × (new.widest.room ≡ old.widest.room))
+          ⊎ (new.widest.slot ≡ old.thread_locals))
+  pub is_beside : section_of added ≡ ThreadLocals → IsBeside new.widest old.thread_locals added

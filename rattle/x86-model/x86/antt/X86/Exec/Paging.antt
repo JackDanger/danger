@@ -1,0 +1,211 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Executable versions of the paging and interrupt rules. An oracle names the rule and the
+-- positions, among the walks usable for the address, of those it uses; `e` is the entry read.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.Choice.{earlierVectorFirst, earlyWalkFault, spuriousPageFault}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, Nat, Option, eqBits, false, none, some, !◌, if◌then◌else◌, ◌&&&◌, ◌&&◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Accept.{
+  Accepted, Regs-diverts, Regs-masks, Regs-takes, Regs-takesInterrupts, Regs-takesNmi,
+  Regs-takesUser,
+}
+use X86.Machine.ApicRules.{
+  Apic-afterInit, Apic-afterNmi, Apic-deliverable, Apic-dispatch, Apic-raced,
+}
+use X86.Machine.Guest.Arrival.{Arrival}
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry, PageLevel, eqPageLevel}
+use X86.Machine.Tlb
+use X86.Machine.Tlb.{Tlb}
+use X86.Machine.Walk
+use X86.Machine.Walk.{Page, PhysFrame, Walk, Walk-failed, WalkResult}
+use X86.State.Apic.{Apic, priorityClass}
+use X86.State.Interrupt.{Interrupt}
+use X86.State.Interrupt.Interrupt.{external}
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{Access, Access-isFetch, Access-needsDirty, Translation}
+use X86.State.Translation.Translation.{pageFault, unmodelled}
+use X86.State.Uintr
+use X86.State.Virt
+use X86.Std.List
+use X86.Std.Option
+use X86.Std.Option.{pure, ◌>>=◌}
+
+pub data FillOracle : Type 0 where
+  extend : (table : Nat) (la : Bits 64) → FillOracle
+  setAccessed : (table : Nat) (la : Bits 64) → FillOracle
+
+pub data TranslateOracle : Type 0 where
+  noWalk : TranslateOracle
+  cached : (walk : Nat) → TranslateOracle
+  setDirty : (table : Nat) → TranslateOracle
+  fault : (table : Nat) → TranslateOracle
+  outsideRam : (table : Nat) (other : Bits 64) → TranslateOracle
+  -- In a guest: a page fault and where its read lands, or an answer of the second table.
+  placed : (first : TranslateOracle) (place : Nat) → TranslateOracle
+  nested : (need : Nat) (second : TranslateOracle) → TranslateOracle
+  markRefused : (table through : Nat) → TranslateOracle
+  logFull : (walk : Nat) → TranslateOracle
+  largeApic : TranslateOracle
+  wideTable : TranslateOracle
+
+unfoldable pub guardThen : {α : Type 0} (b : Bool) (a : α) → Option α
+guardThen b a = if b then some a else none
+
+unfoldable pub WalkResult-table? : WalkResult → Option PhysFrame
+WalkResult-table? (WalkResult.table frame) = some frame
+WalkResult-table? _ = none
+
+unfoldable pub WalkResult-page? : WalkResult → Option Page
+WalkResult-page? (WalkResult.page leaf) = some leaf
+WalkResult-page? _ = none
+
+unfoldable pub Tlb-fill : (p : Profile) (cpu : CpuModel) (r : Paging) (t : Tlb) (e : PageEntry)
+    → FillOracle
+    → Option (MemEvent × Tlb)
+Tlb-fill p cpu r t e (extend k la) = do
+  w ← List.get? (Tlb.lookup t r la) k
+  table ← WalkResult-table? w.result
+  guardThen
+      (! Walk-failed (Walk.next w cpu r la e)
+        || (Profile.allows p earlyWalkFault || w.level == PageLevel.paePdpt))
+      (Tlb.read false (Walk.entry w table la) e, Walk.next w cpu r la e ∷ t)
+Tlb-fill p cpu r t e (setAccessed k la) = do
+  w ← List.get? (Tlb.lookup t r la) k
+  table ← WalkResult-table? w.result
+  guardThen
+      (! Walk-failed (Walk.next w cpu r la e)
+        && w.permissions.accessed
+        && ! (Walk.next w cpu r la e).permissions.accessed)
+      (Tlb.markEvent (Walk.entry w table la) e PageEntry.setAccessed,
+        Walk.next w cpu r la (PageEntry.setAccessed e) ∷ t)
+
+unfoldable pub Tlb-consult :
+    (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (la : Bits 64) (acc : Access)
+    (t : Tlb) (w : Walk)
+    → Option (Translation × Tlb)
+Tlb-consult p cpu isRam r la acc t w = elim (Walk.faultCause w r acc) [
+  | some cause ↦
+      guardThen
+        (if Walk-failed w
+          then Access-isFetch acc || Walk.pinned w r
+          else Profile.allows p spuriousPageFault && Walk.keeps w (Walk.part r la acc))
+        (pageFault cause, Tlb.noteFault t r la acc)
+  | none ↦ elim w.result [
+    | WalkResult.page page ↦
+        guardThen
+          (Walk.keeps w (Walk.part r la acc)
+            && Walk.permits w r acc
+            && (page.dirty || ! Access-needsDirty acc || Tlb.staysClean cpu page))
+          (Walk.address w page isRam la, t)
+    | WalkResult.table table ↦ guardThen (! (table.writeBack && isRam table.base)) (unmodelled, t)
+    | WalkResult.failed _ ↦ none
+  ]
+]
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (la : Bits 64)
+    (acc : Access) (t : Tlb) (e : PageEntry) where
+  unfoldable pub Tlb-translate : TranslateOracle → Option (Option MemEvent × Translation × Tlb)
+  Tlb-translate noWalk = guardThen (! r.cr0.pg) (none, Tlb.unpagedAddress isRam r la, t)
+  Tlb-translate (cached k) = do
+    w ← List.get? (Tlb.lookup t r la) k
+    y ← Tlb-consult p cpu isRam r la acc t w
+    pure (none, y.0, y.1)
+  Tlb-translate (setDirty k) = do
+    w ← List.get? (Tlb.lookup t r la) k
+    table ← WalkResult-table? w.result
+    page ← WalkResult-page? (Walk.next w cpu r la (PageEntry.setDirty e)).result
+    guardThen
+        (Access-needsDirty acc
+          && ! PageEntry.dirty e
+          && Walk.permits (Walk.next w cpu r la (PageEntry.setDirty e)) r acc)
+        (some (Tlb.markEvent (Walk.entry w table la) e PageEntry.setDirty),
+          Walk.address (Walk.next w cpu r la (PageEntry.setDirty e)) page isRam la,
+          Walk.next w cpu r la (PageEntry.setDirty e) ∷ t)
+  Tlb-translate (fault k) = do
+    w ← List.get? (Tlb.lookup t r la) k
+    table ← WalkResult-table? w.result
+    cause ← Walk.faultCause (Walk.next w cpu r la e) r acc
+    pure (some (Tlb.read (! Access-isFetch acc) (Walk.entry w table la) e), pageFault cause,
+        Tlb.noteFault t r la acc)
+  Tlb-translate (outsideRam k other) = do
+    w ← List.get? (Tlb.lookup t r other) k
+    table ← WalkResult-table? w.result
+    guardThen (! (table.writeBack && isRam table.base)) (none, unmodelled, t)
+  Tlb-translate (placed _ _) = none
+  Tlb-translate (nested _ _) = none
+  Tlb-translate (markRefused _ _) = none
+  Tlb-translate (logFull _) = none
+  Tlb-translate largeApic = none
+  Tlb-translate wideTable = none
+
+unfoldable pub Tlb-setDirty :
+    (p : Profile) (cpu : CpuModel) (r : Paging) (la : Bits 64) (acc : Access) (t : Tlb)
+    (e : PageEntry) (j k : Nat)
+    → Option (MemEvent × Tlb)
+Tlb-setDirty p cpu r la acc t e j k = do
+  old ← List.get? (Tlb.lookup t r la) j
+  page ← WalkResult-page? old.result
+  w ← List.get? (Tlb.lookup t r la) k
+  table ← WalkResult-table? w.result
+  now ← WalkResult-page? (Walk.next w cpu r la e).result
+  guardThen
+      (Profile.allows p (Tlb.marking (Walk.next w cpu r la (PageEntry.setDirty e)) r acc)
+        && Access-needsDirty acc
+        && Option.isNone (Walk.faultCause old r acc)
+        && Walk.keeps old (Walk.part r la acc)
+        && ! (page.dirty && old.permissions.accessed)
+        && w.permissions.accessed
+        && Tlb.markable cpu r acc e)
+      (Tlb.markEvent (Walk.entry w table la) e PageEntry.setDirty,
+        Tlb.afterSetDirty t old page w.level now)
+
+pub data AcceptOracle : Type 0 where
+  init ignoredInit sipi nmi extInt vector user : AcceptOracle
+  earlier : (vector : Bits 8) → AcceptOracle
+  diverted : (x : Arrival) → AcceptOracle
+
+module _ (p : Profile) (r : Regs) (a : Apic) where
+  unfoldable pub accept : AcceptOracle → Option (Accepted × Apic)
+  accept init =
+      guardThen (Regs-takes r a Arrival.init && a.initPending) (Accepted.init, Apic-afterInit a)
+  accept ignoredInit =
+      guardThen (Regs-takes r a Arrival.init && Virt.isBare r.virt && r.nmiBlocked && a.initPending)
+        (Accepted.ignoredInit, record a { initPending = false })
+  accept sipi = do
+    guardThen (Regs-takes r a Arrival.sipi && ! a.initPending) (Accepted.sipi (← a.sipiVector), a)
+  accept nmi =
+      guardThen (Regs-takesNmi r a && a.nmiPending)
+        (Accepted.deliver (Interrupt.nmi a.nmiSources), Apic-afterNmi a)
+  accept extInt = do
+    vector' ← a.extIntPending
+    guardThen (Regs-takesInterrupts r a)
+        (Accepted.deliver (external vector'), record a { extIntPending = none })
+  accept vector =
+      if Option.all (Regs-masks r) (Apic-deliverable a)
+      then guardThen (Regs-takesInterrupts r a && Apic-raced a)
+          (Accepted.deliver (external a.spuriousVector), record a { priorityRaced = false })
+      else do
+        vector' ← Apic-deliverable a
+        guardThen (Regs-takesInterrupts r a)
+            (Accepted.deliver (external vector'), Apic-dispatch a vector')
+  accept user = guardThen (Regs-takesUser r a && Uintr.pending r.uintr) (Accepted.user, a)
+  accept (earlier vector') = do
+    top ← Apic-deliverable a
+    guardThen
+        (Profile.allows p earlierVectorFirst
+          && Regs-takesInterrupts r a
+          && ! Regs-masks r top
+          && priorityClass vector' == priorityClass top
+          && Bits.bit (a.irr &&& a.offered) (Bits.toNat vector'))
+        (Accepted.deliver (external vector'), Apic-dispatch a vector')
+  accept (diverted x) = guardThen (Regs-diverts r a x) (Accepted.diverted x, a)

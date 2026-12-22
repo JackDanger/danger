@@ -1,0 +1,378 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Most of what holds an id or a type while a body is checked.
+//!
+//! Its invariant is that the ids which index its lists are in range, and a contract sees only
+//! which ids there are.
+//! So the checker's own functions say no more than that their ids are among them.
+
+mod errors;
+mod goals;
+mod items;
+mod nodes;
+mod openings;
+mod scope;
+mod solver;
+mod terms;
+mod waiting;
+mod walk;
+
+ghost {
+  from Rattle.typeck.specs.Closed use
+    Agree, ErrorsBelow, GoalsBelow, HasErrors, KeepsNothing, TreeIsClosed, TreeStaysBelow,
+    WalkBelow, ids_of
+};
+ghost { from Rattle.typeck.specs.Ids use Ids };
+ghost { from Rattle.types.specs.Ranges use count };
+
+use crate::checker::{Waiting, WaitingPattern};
+use crate::node::Number;
+use crate::{Error, Expr, Opening, Tree, Variable};
+use base::{Diagnostics, ItemId, Span};
+use goals::Goals;
+use resolve::{BodyScope, Numbers};
+use std::marker::Model;
+use std::mem::replace;
+use traits::proved::Solver;
+use types::proved::Inference;
+use types::{Head, Scalar, Ty};
+use walk::Walk;
+pub(crate) use walk::{Frame, Hidden, Target};
+
+/// Few bodies have more unfinished forms at once.
+const USUAL_DEPTH: usize = 32;
+
+/// How much a promoted value may take to compute. A borrow that becomes a raw pointer in the same
+/// expression gets at least `Elements`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Computing {
+    Nothing,
+    /// It may name constants.
+    Names,
+    /// It may also take an array's element, if that can't fail.
+    Elements,
+    /// It may also apply operators, which can fail, and hold blocks and struct updates.
+    Operators,
+}
+
+impl Computing {
+    pub(crate) fn has_elements(self) -> bool {
+        matches!(self, Computing::Elements | Computing::Operators)
+    }
+}
+
+/// Which borrows are promoted. A function gets more only if it is refused with fewer.
+#[derive(Clone, Drop)]
+pub struct Promoting {
+    everywhere: Computing,
+    /// Operators are tried in these borrows first, since another may be in dead code that fails to compute.
+    blamed: Vec<Span>,
+}
+
+impl Promoting {
+    pub fn least() -> Self {
+        Promoting::everywhere(Computing::Nothing)
+    }
+
+    pub(crate) fn everywhere(everywhere: Computing) -> Self {
+        Promoting {
+            everywhere,
+            blamed: Vec::new(),
+        }
+    }
+
+    /// What to try once a function is refused for these borrows.
+    pub fn more(&self, blamed: Vec<Span>) -> Option<Self> {
+        let everywhere = self.everywhere;
+        match everywhere {
+            Computing::Nothing => Some(Promoting::everywhere(Computing::Names)),
+            Computing::Names if self.blamed.is_empty() && !blamed.is_empty() => {
+                Some(Promoting { everywhere, blamed })
+            }
+            Computing::Names | Computing::Elements => {
+                Some(Promoting::everywhere(Computing::Operators))
+            }
+            Computing::Operators => None,
+        }
+    }
+
+    pub(crate) fn computing_at(&self, borrow: Span) -> Computing {
+        if self.blamed.contains(&borrow) {
+            Computing::Operators
+        } else {
+            self.everywhere
+        }
+    }
+}
+
+/// The latest tree, and the buffers that checking reuses from one body to the next.
+#[derive(Drop)]
+pub struct Scratch {
+    tree: Tree,
+    kept: Kept<'static>,
+    goals: Goals,
+    /// For a function's borrows.
+    promoting: Promoting,
+    reads: Option<Vec<ItemId>>,
+    numbers: Numbers,
+    /// The latest body's, and those that the next one's solver assumes.
+    openings: Vec<Opening>,
+    assumed: Vec<Opening>,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        Scratch {
+            tree: Tree::new(),
+            kept: Kept::new(),
+            goals: Goals::new(),
+            promoting: Promoting::least(),
+            reads: None,
+            numbers: Vec::new(),
+            openings: Vec::new(),
+            assumed: Vec::new(),
+        }
+    }
+
+    pub fn tree(&self) -> &Tree
+        ensures { result.now ≡ self.now.tree }
+    {
+        &self.tree
+    }
+
+    /// The next body reuses the memory of `other`.
+    pub fn swap_tree(&mut self, other: &mut Tree)
+        ensures taken { other.new ≡ self.old.tree }
+        ensures given { self.new.tree ≡ other.old }
+    {
+        std::mem::swap(&mut self.tree, other);
+    }
+
+    /// What the latest body looked up, if its scope recorded that.
+    pub fn take_reads(&mut self) -> Option<Vec<ItemId>>
+        ensures { self.new.tree ≡ self.old.tree }
+    {
+        self.reads.take()
+    }
+
+    pub(crate) fn promoting(&self) -> &Promoting {
+        &self.promoting
+    }
+
+    /// For the functions that are checked from now on. In a constant, `&LIMITS` always borrows a static.
+    pub fn set_promoting(&mut self, promoting: Promoting) {
+        self.promoting = promoting;
+    }
+
+    /// If the latest body opened a `dyn` that its solver didn't know of, all of its openings. Check it
+    /// again with the same inference, and a solver that assumes their bounds.
+    pub fn more_openings(&self) -> Option<Vec<Opening>> {
+        if self.openings.len() > self.tree.openings.len() {
+            Some(self.openings.clone())
+        } else {
+            None
+        }
+    }
+
+    /// The next body's solver assumes the bounds of these.
+    pub fn set_openings(&mut self, openings: Vec<Opening>) {
+        self.assumed = openings;
+    }
+
+    /// The const arguments of the latest body, if its scope was lent a list of them.
+    pub fn take_numbers(&mut self) -> Numbers
+        ensures { self.new.tree ≡ self.old.tree }
+    {
+        replace(&mut self.numbers, Vec::new())
+    }
+}
+
+/// The parts of the tree that the checker comes back to.
+#[derive(Drop)]
+struct Kept<'src> {
+    /// The variables in scope, outermost first.
+    names: Vec<Variable>,
+    /// Those whose type wasn't known yet.
+    numbers: Vec<Number>,
+    /// Casts too.
+    operators: Vec<Expr>,
+    /// Constants, and shared borrows of values.
+    constants: Vec<Expr>,
+    /// Calls of methods that lookup might have passed over after a guess.
+    contested_calls: Vec<Expr>,
+
+    /// The forms that wait for a part, innermost last. Those from `waiting_count` on were popped.
+    waiting: Vec<Waiting<'src>>,
+    waiting_count: usize,
+    waiting_patterns: Vec<WaitingPattern<'src>>,
+}
+
+impl Kept<'_> {
+    fn new() -> Self {
+        Kept {
+            names: Vec::new(),
+            numbers: Vec::new(),
+            operators: Vec::new(),
+            constants: Vec::new(),
+            contested_calls: Vec::new(),
+            waiting: Vec::new(),
+            waiting_count: 0,
+            waiting_patterns: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self)
+        ensures { KeepsNothing self.new }
+    {
+        self.names.clear();
+        self.numbers.clear();
+        self.operators.clear();
+        self.constants.clear();
+        self.contested_calls.clear();
+        self.waiting.clear();
+        self.waiting_count = 0;
+        self.waiting_patterns.clear();
+    }
+
+    /// Keeps the memory of the lists that borrow nothing.
+    fn for_other_source<'other>(self) -> Kept<'other> {
+        let Kept {
+            names,
+            numbers,
+            operators,
+            constants,
+            contested_calls,
+            ..
+        } = self;
+        Kept {
+            names,
+            numbers,
+            operators,
+            constants,
+            contested_calls,
+            waiting: Vec::new(),
+            waiting_count: 0,
+            waiting_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CommonTypes {
+    unit: Ty,
+    boolean: Ty,
+    never: Ty,
+}
+
+#[derive(Drop)]
+pub(crate) struct Context<'src> {
+    scope: BodyScope<'src>,
+    solver: &'src Solver<'src>,
+    inference: Inference,
+    common: CommonTypes,
+    tree: Tree,
+    kept: Kept<'src>,
+    goals: Goals,
+    walk: Walk,
+    errors: Diagnostics<Error>,
+    /// The tree's, and then any new ones.
+    openings: Vec<Opening>,
+    ghost invariant: {
+        TreeStaysBelow solver.now.items.now (count inference.table) tree kept
+          × Agree scope solver.now inference
+          × GoalsBelow (count inference.table) goals
+          × WalkBelow (count inference.table) common tree.targets walk
+          × ErrorsBelow (count inference.table) errors
+    },
+}
+
+impl<'src> Model for Context<'src> {
+    ghost Value = { Ids };
+
+    ghost Context = {
+        λ scope solver inference common tree kept goals walk errors openings. ids_of solver.now.items.now (count inference.table) tree
+    };
+}
+
+impl<'src> Context<'src> {
+    /// It holds the inference and the scratch's memory until `end`.
+    #[inline(always)]
+    pub(crate) fn new(
+        scope: BodyScope<'src>,
+        solver: &'src traits::Solver<'src>,
+        lent: &mut types::Inference,
+        scratch: &mut Scratch,
+    ) -> Self
+        requires { Agree scope solver.now.inner lent.old.inner }
+        ensures { (result.items ≡ scope.items) × (count lent.old.inner.table ≤ result.terms) }
+    {
+        let mut inference = replace(&mut lent.inner, Inference::new());
+        let common = CommonTypes {
+            unit: inference.leaf(Head::Scalar(Scalar::Unit)),
+            boolean: inference.leaf(Head::Scalar(Scalar::Bool)),
+            never: inference.leaf(Head::Never),
+        };
+
+        let mut kept = replace(&mut scratch.kept, Kept::new()).for_other_source();
+        kept.waiting.reserve(USUAL_DEPTH);
+        kept.clear();
+
+        let openings = replace(&mut scratch.assumed, Vec::new());
+        scratch.tree.openings = openings.clone();
+        scratch.tree.settings = scope.settings();
+        scratch.tree.clear();
+        scratch.goals.clear();
+        Context {
+            scope,
+            solver: solver.proved(),
+            inference,
+            common,
+            tree: replace(&mut scratch.tree, Tree::new()),
+            kept,
+            goals: replace(&mut scratch.goals, Goals::new()),
+            walk: Walk {
+                frame: Frame::new(common.unit, false, 0),
+                becomes_dyn: None,
+            },
+            errors: Diagnostics::new(),
+            openings,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn end(
+        self,
+        lent: &mut types::Inference,
+        scratch: &mut Scratch,
+    ) -> Diagnostics<Error>
+        ensures errors { HasErrors self.items lent.new.inner result }
+        ensures ids {
+            ids_of self.items (count lent.new.inner.table) scratch.new.tree ≡ self
+        }
+        ensures count { self.terms ≡ count lent.new.inner.table }
+        ensures closed {
+            TreeIsClosed self.items (count lent.new.inner.table) scratch.new.tree
+        }
+    {
+        let Context {
+            mut scope,
+            inference,
+            tree,
+            kept,
+            goals,
+            errors,
+            openings,
+            ..
+        } = self;
+        scratch.numbers = scope.take_numbers();
+        scratch.reads = scope.take_reads();
+        scratch.openings = openings;
+
+        lent.inner = inference;
+        scratch.tree = tree;
+        scratch.kept = kept.for_other_source();
+        scratch.goals = goals;
+        errors
+    }
+}

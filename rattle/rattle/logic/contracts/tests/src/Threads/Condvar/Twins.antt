@@ -1,0 +1,94 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A `wait` that returns on a spurious wake-up doesn't give termination. The waiter takes the lock
+-- after each one, and the notifier always finds it held.
+--
+-- One word serves as lock, condition and futex: 0 is free, 1 is locked, and 2 is free and ready.
+--
+--     fn lock() -> u32 { loop { let old = WORD.swap(1); if old != 1 { return old } wait(&WORD, 1) } }
+--     fn unlock(state: u32) { WORD.store(state); wake_all(&WORD) }
+--     fn notifier() { lock(); unlock(2) }
+--     fn main() { spawn(notifier); while lock() != 2 { unlock(0); wait(&WORD, 0) } }
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Support.Endless use IsOrdinary, Lasso, never_ends
+from RattleContractsTests.Support.Targets use little64, target_of
+from RattleContractsTests.Threads.Fifo.Starving use unfair
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Function, Intrinsic, Ty, acquire_release, arm, call, constant, copy, function, function_pointer,
+    int, intrinsic, loop, non_null, otherwise, return, skip, static_pointer, switch, u32, u64, ◌⨾◌
+from RattleMachineTests.Build use first_call, fn, program, ◌≔◌
+from RattleSep.Conclusion use Guarantee, Guarantees
+from RattleTriples.Fold use may_deadlock
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev lock : Function
+lock = fn [] (Ty.int u32) [ non_null, Ty.int u32, Ty.unit ] λ word old done.
+    loop (
+      word ≔ static_pointer 0
+      ⨾ old ≔ intrinsic (Intrinsic.swap acquire_release (Ty.int u32))
+          [ copy word, constant (Ty.int u32) 1 ]
+      ⨾ switch (copy old) (arm [ 1 ] skip (otherwise (return (copy old) ⨾ skip)))
+      ⨾ done ≔ intrinsic Intrinsic.wait [ copy word, constant (Ty.int u32) 1 ]
+      ⨾ skip)
+    ⨾ skip
+
+abbrev unlock : Function
+unlock = fn [ Ty.int u32 ] Ty.unit [ non_null, Ty.unit ] λ state word done.
+    word ≔ static_pointer 0
+    ⨾ done ≔ intrinsic (Intrinsic.atomic_store acquire_release (Ty.int u32))
+        [ copy word, copy state ]
+    ⨾ done ≔ intrinsic Intrinsic.wake [ copy word ]
+    ⨾ return (copy done)
+    ⨾ skip
+
+abbrev notifier : Function
+notifier = fn [ non_null ] Ty.unit [ Ty.int u32, Ty.unit ] λ _ state done.
+    call state (function 1 []) []
+    ⨾ call done (function 2 []) [ constant (Ty.int u32) 2 ]
+    ⨾ return (copy done)
+    ⨾ skip
+
+abbrev main : Function
+main =
+    fn [] Ty.unit [ non_null, non_null, Ty.bool, Ty.int u32, Ty.unit ]
+      λ word entry has_started state done.
+        word ≔ static_pointer 0
+        ⨾ entry ≔ function_pointer (function 3 [])
+        ⨾ has_started ≔ intrinsic Intrinsic.spawn [ copy entry, copy word, constant (int u64) 0 ]
+        ⨾ loop (
+            call state (function 1 []) []
+            ⨾ switch (copy state) (arm [ 2 ] (return (constant Ty.unit 0) ⨾ skip) (otherwise skip))
+            ⨾ call done (function 2 []) [ constant (Ty.int u32) 0 ]
+            ⨾ done ≔ intrinsic Intrinsic.wait [ copy word, constant (Ty.int u32) 0 ]
+            ⨾ skip)
+        ⨾ skip
+
+abbrev pub restless : Program
+restless = record (program (target_of little64) [] [ main, lock, unlock, notifier ]) {
+  statics = (unfair false).statics;
+}
+
+-- `main` locks, the notifier tries, `main` unlocks, the notifier finds no reason to sleep, and
+-- `main` sleeps and wakes.
+abbrev one_round : ℕ × List ℕ
+one_round = (0, [ 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0 ])
+
+starves : Lasso restless (first_call restless [])
+starves = record {
+  count = 2;
+  lead_in = [ 0, 0, 0, 0, 0, 1, 1, 1, 1 ] ++ one_round.0 ∷ one_round.1;
+  cycle = one_round;
+  arrives = refl;
+  repeats = λ _. refl;
+  checks = refl;
+}
+
+pub spurious_returns_never_end {κ} : (g : Guarantee {κ})
+    → IsOrdinary restless g.outside
+    → may_deadlock g.fold ≡ false
+    → ¬ (Guarantees restless (first_call restless []) g)
+spurious_returns_never_end = never_ends starves

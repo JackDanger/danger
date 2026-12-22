@@ -1,0 +1,445 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What a typed body means: this MIR. It reads no lifetime and runs no analysis.
+--
+-- Each statement becomes a few MIR statements, in the same order and with the same nesting.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.body.specs.Erasure use
+    LangItems, erase, erase_arguments, erase_table, is_marker, is_packed, is_slice, term_index
+from Rattle.body.specs.Intrinsics use expand
+from Rattle.body.specs.Moves use empties, fills, is_within, same_place
+from Rattle.body.specs.Syntax use
+    Arms, Body, Callee, Declaration, Function, Note, Operand, Place, Rvalue, Statement, Variable,
+    abort, address, arm, assign, await, binary, block, borrow, borrow_static, branch, call, cast,
+    const_value, constant, construct, copy, deref, drop, dyn_method, element, exit, field, function,
+    in_frame, in_local, indirect, loop, method, move, note, on_stack, operand, operand_type,
+    otherwise, payload, read, reborrow, repeat, replace, return, root_of, scope, seq, skip, switch,
+    take, thread_local, to_pointer, to_slice, to_table, type_of, unary, unpack, unreachable,
+    variable, variant_of, write
+from Rattle.body.specs.Types use
+    Arguments, Ty, Witness, impl, named, owning, owning_pinned, scalar, term_at
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use any, bind, without, ◌>>=◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local
+from native.Bool use eqb, ltb
+from native.List use drop as all_but, get_elem?, length, take as first_few
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- What differs between a plain function and a coroutine.
+pub record Convention : Type 0 where
+  pub first_variable : Local
+  pub frame_field : Variable → Option Mir.Place
+  pub on_note : Note → Option Mir.Body
+  pub on_return : Mir.Operand → Mir.Body
+  pub on_await : (destination future polled : Variable)
+      → Witness
+      → (state : ℕ) (kept : List Variable) → Option Mir.Body
+
+pub data Location : Type 0 where
+  in_variable : Local → Location
+  in_field : Local → (variant index : ℕ) → Location
+  in_memory : Mir.Place → Location
+
+abbrev pub value_at : Location → Mir.Rvalue
+value_at (in_variable local) = Mir.operand (Mir.copy local)
+value_at (in_field local variant index) = Mir.extract (Mir.copy local) variant index
+value_at (in_memory place) = Mir.load place
+
+infix 30 ◌≔◌
+abbrev pub ◌≔◌ : Local → Mir.Rvalue → Mir.Body
+local ≔ value = Mir.seq (Mir.assign local value) Mir.skip
+
+abbrev pub single : Mir.Statement → Mir.Body
+single statement = Mir.seq statement Mir.skip
+
+infixr 20 ◌+++◌
+abbrev pub ◌+++◌ : Mir.Body → Mir.Body → Mir.Body
+first +++ rest = append first rest
+
+abbrev pub in_order : List (Option Mir.Body) → Option Mir.Body
+in_order [] = some Mir.skip
+in_order (first ∷ rest) = bind first λ a. bind (in_order rest) λ b. some (a +++ b)
+
+-- A literal address has no provenance.
+abbrev pub lower_cast : (from to : Mir.Ty) → Mir.Operand → Mir.Rvalue
+lower_cast Mir.raw_pointer Mir.raw_pointer x = Mir.operand x
+lower_cast Mir.raw_pointer _ x = Mir.intrinsic Mir.expose_provenance [ x ]
+lower_cast _ Mir.raw_pointer (Mir.constant _ bits) = Mir.operand (Mir.constant Mir.raw_pointer bits)
+lower_cast _ Mir.raw_pointer x = Mir.intrinsic Mir.with_exposed_provenance [ x ]
+lower_cast from to x = Mir.cast from to x
+
+-- Its flags are cleared first, so that nothing comes between it and the call that takes it.
+abbrev pub is_owning_borrow : Statement → Bool
+is_owning_borrow (assign _ (borrow owning _)) = true
+is_owning_borrow (assign _ (borrow owning_pinned _)) = true
+is_owning_borrow _ = false
+
+mod _ (lang : LangItems) (f : Function) (convention : Convention) where
+  abbrev pub mir_ty : Ty → Mir.Ty
+  mir_ty = erase lang f.table
+
+  abbrev pub term : Ty → Mir.TermIndex
+  term = term_index lang f.table
+
+  abbrev pub known : Arguments → List Mir.GenericArg
+  known arguments = map Mir.known (erase_arguments lang f.table arguments)
+
+  -- Each variable has a local, which points to it if it is in memory. Then each flagged place has its
+  -- flag, and eight scratch locals follow.
+  abbrev pub local_types : List Mir.Ty
+  local_types =
+      map (λ (x : Declaration). elim x.home [ in_local ↦ mir_ty x.ty | _ ↦ Mir.non_null ])
+        f.variables
+      ++ map (λ _. Mir.bool) f.flagged
+      ++ [ Mir.non_null, Mir.non_null, Mir.usize, Mir.int Mir.u32, Mir.unit, Mir.raw_pointer,
+          Mir.non_null, Mir.non_null ]
+
+  abbrev pub local_of : Variable → Local
+  local_of x = convention.first_variable + x
+
+  abbrev pub scratch : ℕ → Local
+  scratch index = local_of (length f.variables + length f.flagged + index)
+
+  abbrev pub cursor_local : Local
+  cursor_local = scratch 0
+
+  abbrev pub table_local : Local
+  table_local = scratch 1
+
+  abbrev pub count_local : Local
+  count_local = scratch 2
+
+  abbrev pub tag_local : Local
+  tag_local = scratch 3
+
+  abbrev pub unit_local : Local
+  unit_local = scratch 4
+
+  abbrev pub raw_local : Local
+  raw_local = scratch 5
+
+  abbrev pub lower_operand : Operand → Mir.Operand
+  lower_operand (copy x) = Mir.copy (local_of x)
+  lower_operand (move x) = Mir.copy (local_of x)
+  lower_operand (constant ty bits) = Mir.constant (mir_ty ty) bits
+
+  -- Places. Each comes with the statements that find it.
+
+  abbrev pub behind : Local → Ty → Location
+  behind pointer ty = in_memory (Mir.deref (Mir.copy pointer) (mir_ty ty))
+
+  abbrev pub follow : (pointer pointee : Ty) → Mir.Body × Location → Option (Mir.Body × Location)
+  follow _ ty (before, in_variable local) = some (before, behind local ty)
+  follow pointer ty (before, source) =
+      let to : Local = elim (mir_ty pointer) [ Mir.raw_pointer ↦ raw_local | _ ↦ cursor_local ] in
+      some (before +++ to ≔ value_at source, behind to ty)
+
+  abbrev pub select : (variant index : ℕ) → Mir.Body × Location → Option (Mir.Body × Location)
+  select variant index (before, in_variable local) = some (before, in_field local variant index)
+  select variant index (before, in_memory whole) =
+      some (before, in_memory (Mir.field_of whole variant index))
+  select _ _ _ = none
+
+  -- A field of a packed struct in memory may be at any address, as may its own parts.
+  abbrev pub select_in : (packed : Bool) → (variant index : ℕ) → Mir.Body × Location
+      → Option (Mir.Body × Location)
+  select_in true variant index (before, in_memory whole) =
+      some (before, in_memory (Mir.unaligned (Mir.field_of whole variant index)))
+  select_in _ variant index found = select variant index found
+
+  abbrev pub in_array : (index : Variable) → Mir.Body × Location → Option (Mir.Body × Location)
+  in_array index (before, in_memory whole) =
+      some (before, in_memory (Mir.element_of whole (Mir.copy (local_of index))))
+  in_array _ _ = none
+
+  -- The subtractions fault unless the index is below the length, since `further` wraps.
+  abbrev pub in_slice : (index : Variable) → Ty → Mir.Body × Location → Option (Mir.Body × Location)
+  in_slice index ty slice = do
+    (before, start) ← select 0 0 slice
+    (_, count) ← select 0 1 slice
+    let subtract = λ (amount : Mir.Operand).
+        count_local ≔ Mir.binary (Mir.sub Mir.strict) Mir.usize (Mir.copy count_local) amount
+    let position = Mir.copy (local_of index)
+    some
+        (before
+            +++ count_local ≔ value_at count
+            +++ cursor_local ≔ value_at start
+            +++ subtract position
+            +++ subtract (Mir.constant Mir.usize 1),
+          in_memory (Mir.further (Mir.deref (Mir.copy cursor_local) (mir_ty ty)) position))
+
+  -- The elements along a path take turns with two locals, so no later step depends on an index.
+  abbrev pub element_local : (base : Place) → Local
+  element_local (variable _) = scratch 6
+  element_local (element base _ _) =
+      cond (eqb (element_local base) (scratch 6)) (scratch 7) (scratch 6)
+  element_local (deref base _) = element_local base
+  element_local (field base _ _) = element_local base
+  element_local (payload base _ _ _) = element_local base
+
+  abbrev pub by_address : Local → Ty → Mir.Body × Location → Option (Mir.Body × Location)
+  by_address to ty (before, in_memory place) =
+      some (before +++ to ≔ Mir.address_of place, behind to ty)
+  by_address _ _ _ = none
+
+  abbrev pub locate : Place → Option (Mir.Body × Location)
+  locate (variable x) = bind (get_elem? f.variables x) λ it. elim it.home [
+    | in_local ↦ some (Mir.skip, in_variable (local_of x))
+    | _ ↦ some (Mir.skip, behind (local_of x) it.ty)
+  ]
+  locate (deref base ty) = bind (type_of f base) λ pointer. bind (locate base) (follow pointer ty)
+  locate (field base index _) = bind (type_of f base) λ whole.
+      bind (locate base) (select_in (is_packed lang f.table whole) 0 index)
+  locate (payload base variant index _) = bind (type_of f base) λ whole.
+      bind (locate base) (select_in (is_packed lang f.table whole) variant index)
+  locate (element base index ty) = bind (type_of f base) λ whole. bind (locate base) λ found.
+      bind (cond (is_slice lang f.table whole) (in_slice index ty found) (in_array index found))
+        (by_address (element_local base) ty)
+
+  abbrev pub with_place : Place → (Location → Option Mir.Body) → Option Mir.Body
+  with_place place act =
+      bind (locate place) λ (before, found). bind (act found) λ after. some (before +++ after)
+
+  abbrev pub load_into : Local → Location → Option Mir.Body
+  load_into local source = some (local ≔ value_at source)
+
+  abbrev pub address_into : Local → Location → Option Mir.Body
+  address_into local (in_memory place) = some (local ≔ Mir.address_of place)
+  address_into _ _ = none
+
+  abbrev pub store : Mir.Operand → Location → Option Mir.Body
+  store value (in_variable local) = some (local ≔ Mir.operand value)
+  store value (in_memory place) = some (single (Mir.store place value))
+  store _ _ = none
+
+  abbrev pub tag_into : Local → Location → Option Mir.Body
+  tag_into to (in_variable local) = some (to ≔ Mir.variant_of (Mir.copy local))
+  tag_into to (in_memory place) = some (to ≔ Mir.variant_at place)
+  tag_into _ _ = none
+
+  abbrev pub switch_on : Place → Mir.Arms → Option Mir.Body
+  switch_on place arms = elim (bind (type_of f place) (term_at f.table)) [
+    | some (scalar _) ↦ some (single (Mir.switch (Mir.copy (local_of (root_of place))) arms))
+    | _ ↦ in_order [ with_place place (tag_into tag_local),
+        some (single (Mir.switch (Mir.copy tag_local) arms)) ]
+  ]
+
+  abbrev pub point_at : Local → Place → Option Mir.Body
+  point_at to place = with_place place (address_into to)
+
+  -- Values and calls
+
+  abbrev pub method_ref :
+      Witness → Mir.TraitId → (index : ℕ) → List Mir.GenericArg → Mir.FunctionRef
+  method_ref witness trait index own =
+      let direct : Option Mir.FunctionRef = elim (term_at f.table witness) [
+        | some (impl id arguments) ↦
+            bind (lang.own_method id index) λ it. some (Mir.function it (known arguments ++ own))
+        | _ ↦ none
+      ] in
+      elim direct [ some it ↦ it | none ↦ Mir.method (Mir.known (term witness)) trait index own ]
+
+  abbrev pub function_ref : Callee → Mir.FunctionRef
+  function_ref (function id arguments) = Mir.function id (known arguments)
+  function_ref (method witness trait index arguments) =
+      method_ref witness trait index (known arguments)
+  function_ref (dyn_method in_part trait index arguments) =
+      let table = Mir.copy table_local in
+      Mir.method (elim in_part [ none ↦ Mir.from_table table | some n ↦ Mir.table_part table n ])
+        trait index (known arguments)
+  function_ref (indirect x) = Mir.indirect (Mir.copy (local_of x))
+
+  abbrev pub plain_call : Local → Callee → List Mir.Operand → Mir.Body
+  plain_call to callee operands = single (Mir.call to (function_ref callee) operands)
+
+  abbrev pub lower_call : Local → Callee → List Mir.Operand → Option Mir.Body
+  lower_call to (function id arguments) operands = elim (lang.intrinsics id) [
+    | some it ↦
+        expand lang.drop cursor_local to it
+          (map (λ ty. (mir_ty ty, term ty)) (without (is_marker lang f.table) arguments.terms))
+          operands
+    | none ↦ some (plain_call to (function id arguments) operands)
+  ]
+  lower_call to (dyn_method in_part trait index arguments) (receiver ∷ others) = some (
+      cursor_local ≔ Mir.extract receiver 0 0
+      +++ table_local ≔ Mir.extract receiver 0 1
+      +++ plain_call to (dyn_method in_part trait index arguments) (Mir.copy cursor_local ∷ others))
+  lower_call to callee operands = some (plain_call to callee operands)
+
+  abbrev pub with_type : Operand → (Mir.Ty → Mir.Operand → Mir.Body) → Option Mir.Body
+  with_type a build = bind (operand_type f a) λ ty. some (build (mir_ty ty) (lower_operand a))
+
+  abbrev pub copy_words : Local → Ty → Mir.Body × Location → Option Mir.Body
+  copy_words to ty source = do
+    let second = cond (is_slice lang f.table ty) count_local table_local
+    (before, start) ← select 0 0 source
+    (_, rest) ← select 0 1 source
+    some (
+        before
+        +++ second ≔ value_at rest
+        +++ cursor_local ≔ value_at start
+        +++ to ≔ Mir.construct (mir_ty ty) 0 [ Mir.copy cursor_local, Mir.copy second ])
+
+  -- A method that takes `self` has emptied the box.
+  abbrev pub free_receiver : Callee → List Operand → Mir.Body
+  free_receiver (dyn_method _ _ _ _) (receiver ∷ _) =
+      elim (bind (operand_type f receiver) (term_at f.table)) [
+        | some (named id _) ↦
+            cond (eqb id lang.box_dyn)
+              (single (
+                Mir.call unit_local (Mir.function lang.free_dyn [])
+                  [ Mir.copy cursor_local, Mir.copy table_local ]))
+              Mir.skip
+        | _ ↦ Mir.skip
+      ]
+  free_receiver _ _ = Mir.skip
+
+  abbrev pub lower_rvalue : (to : Local) → Ty → Rvalue → Option Mir.Body
+  lower_rvalue to _ (operand a) = some (to ≔ Mir.operand (lower_operand a))
+  lower_rvalue to _ (read place) = with_place place (load_into to)
+  lower_rvalue to _ (take place) = with_place place (load_into to)
+  lower_rvalue to _ (borrow _ place) = point_at to place
+  lower_rvalue to _ (address place) = point_at to place
+  lower_rvalue to _ (variant_of place) = with_place place (tag_into to)
+  lower_rvalue to _ (const_value it) = some (to ≔ Mir.const_value (term it))
+  lower_rvalue to _ (borrow_static id) = some (to ≔ Mir.static_pointer id)
+  lower_rvalue to _ (thread_local id) = some (to ≔ Mir.thread_local_pointer id)
+  lower_rvalue to _ (unary op a) = with_type a λ ty x. to ≔ Mir.unary op ty x
+  lower_rvalue to _ (binary op a b) = with_type a λ ty x. to ≔ Mir.binary op ty x (lower_operand b)
+  lower_rvalue to ty (cast a) = with_type a λ from x. to ≔ lower_cast from (mir_ty ty) x
+  lower_rvalue to ty (construct variant fields) =
+      some (to ≔ Mir.construct (mir_ty ty) variant (map lower_operand fields))
+  lower_rvalue to ty (repeat a _) =
+      some (to ≔ Mir.intrinsic (Mir.repeat (mir_ty ty)) [ lower_operand a ])
+  lower_rvalue to ty (to_slice a count) = some (
+      count_local ≔ Mir.const_value (term count)
+      +++ to ≔ Mir.construct (mir_ty ty) 0 [ lower_operand a, Mir.copy count_local ])
+  lower_rvalue to ty (reborrow place) = bind (locate place) (copy_words to ty)
+  lower_rvalue to _ (to_table witness _) = some (to ≔ Mir.table_pointer (term witness))
+  lower_rvalue to _ (to_pointer callee) = some (to ≔ Mir.function_pointer (function_ref callee))
+
+  -- Drop flags
+
+  abbrev pub flags_from : Variable → List Place → (Place → Bool) → List Variable
+  flags_from _ [] _ = []
+  flags_from flag (place ∷ rest) test =
+      cond (test place) [ flag ] [] ++ flags_from (flag + 1) rest test
+
+  -- The flags of the flagged places that pass the test, numbered as further variables.
+  abbrev pub flags : (Place → Bool) → List Variable
+  flags = flags_from (length f.variables) f.flagged
+
+  abbrev pub flags_of : List Variable → List Variable
+  flags_of xs = flags λ place. any (eqb (root_of place)) xs
+
+  abbrev pub set_flags : (bits : ℕ) → List Variable → Option Mir.Body
+  set_flags bits xs =
+      in_order (map (λ x. some (local_of x ≔ Mir.operand (Mir.constant Mir.bool bits))) xs)
+
+  -- A parameter's flags start as if it had just been written.
+  abbrev pub start_flags : Option Mir.Body
+  start_flags =
+      let start = λ (place : Place).
+        set_flags (cond (is_within (same_place (variable (root_of place))) place) 1 0)
+          (flags (same_place place)) in
+      in_order
+        (map start (without (λ place. not (ltb (root_of place) f.parameter_count)) f.flagged))
+
+  abbrev pub if_full : Place → Mir.Body → Option Mir.Body
+  if_full place body = some (elim (flags (same_place place)) [
+    | [] ↦ body
+    | flag ∷ _ ↦ single (Mir.Statement.cond (Mir.copy (local_of flag)) body Mir.skip)
+  ])
+
+  abbrev pub call_drop : Place → Witness → Option Mir.Body
+  call_drop place witness = bind (point_at cursor_local place) λ before. some (
+      before
+      +++ single
+          (Mir.call unit_local (method_ref witness lang.drop 0 []) [ Mir.copy cursor_local ]))
+
+  -- Scopes
+
+  abbrev pub enter : Variable → Mir.Body → Option Mir.Body
+  enter x body = bind (get_elem? f.variables x) λ it. elim it.home [
+    | in_local ↦ some body
+    | on_stack ↦ some (single (Mir.with_storage (local_of x) (mir_ty it.ty) body))
+    | in_frame ↦
+        bind (convention.frame_field x) λ slot. some (local_of x ≔ Mir.address_of slot +++ body)
+  ]
+
+  abbrev pub enter_all : List Variable → Mir.Body → Option Mir.Body
+  enter_all [] body = some body
+  enter_all (x ∷ rest) body = bind (enter_all rest body) (enter x)
+
+  -- Statements
+
+  abbrev mutual
+    pub lower_statement : Statement → Option Mir.Body
+    lower_statement (assign x value) =
+        bind (type_of f (variable x)) λ ty. lower_rvalue (local_of x) ty value
+    lower_statement (call x callee operands) =
+        in_order [ lower_call (local_of x) callee (map lower_operand operands),
+          some (free_receiver callee operands) ]
+    lower_statement (write place value) = with_place place (store (lower_operand value))
+    lower_statement (unpack _ _) = some Mir.skip
+    lower_statement (replace place value witness) = bind (type_of f place) λ ty.
+        in_order [ call_drop place witness, store (lower_operand value) (behind cursor_local ty) ]
+    lower_statement (drop place witness) = bind (call_drop place witness) (if_full place)
+    lower_statement (scope xs body) =
+        bind (in_order [ set_flags 0 (flags_of xs), lower_body body ]) (enter_all xs)
+    lower_statement (branch condition on_true on_false) = do
+      first ← lower_body on_true
+      second ← lower_body on_false
+      some (single (Mir.Statement.cond (lower_operand condition) first second))
+    lower_statement (switch place arms) = bind (lower_arms arms) (switch_on place)
+    lower_statement (block body) = bind (lower_body body) λ inner. some (single (Mir.block inner))
+    lower_statement (loop body) = bind (lower_body body) λ inner. some (single (Mir.loop inner))
+    lower_statement (exit depth) = some (single (Mir.exit depth))
+    lower_statement (return value) = some (convention.on_return (lower_operand value))
+    lower_statement abort = some (single (Mir.abort Mir.user_abort))
+    lower_statement unreachable = some (single Mir.unreachable)
+    lower_statement (await x future polled witness state kept _) =
+        convention.on_await x future polled witness state kept
+    lower_statement (note it) = convention.on_note it
+
+    pub lower_body : Body → Option Mir.Body
+    lower_body skip = some Mir.skip
+    lower_body (seq _ first rest) =
+        let own = lower_statement first in
+        let clear = set_flags 0 (flags (empties first)) in
+        in_order (
+          cond (is_owning_borrow first) [ clear, own ] [ own, clear ]
+          ++ [ set_flags 1 (flags (fills first)), lower_body rest ])
+
+    pub lower_arms : Arms → Option Mir.Arms
+    lower_arms (otherwise body) = bind (lower_body body) λ last. some (Mir.otherwise last)
+    lower_arms (arm keys body rest) = do
+      first ← lower_body body
+      others ← lower_arms rest
+      some (Mir.arm keys first others)
+
+abbrev pub plain : Convention
+plain = record {
+  first_variable = 0;
+  frame_field = λ _. none;
+  on_note = λ _. some Mir.skip;
+  on_return = λ value. single (Mir.return value);
+  on_await = λ _ _ _ _ _ _. none;
+}
+
+abbrev pub lower_function : LangItems → Function → Option Mir.Function
+lower_function lang f =
+    bind (in_order [ start_flags lang f plain, lower_body lang f plain f.body ]) λ body.
+      some (record {
+        generics = erase_table lang f.table;
+        parameters = first_few f.parameter_count (local_types lang f plain);
+        result = erase lang f.table f.result;
+        variables = all_but f.parameter_count (local_types lang f plain);
+        body = body;
+      })

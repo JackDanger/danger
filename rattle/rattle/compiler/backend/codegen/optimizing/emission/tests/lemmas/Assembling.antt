@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An assembler for lines with no jump to a label, which meets `Relocated`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.o3_bytes.specs.Lines use
+    Line, Referent, byte_of, item_of, pool, pool_byte, pool_header, referent_of, symbol
+from Rattle.o3_bytes.specs.Relocated use Relocated, Waits, reference
+from Rattle.object.specs.Code use Code, distance
+from Rattle.object.types use relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.x64_asm.specs.Behaves use ItemRuns
+from Rattle.x64_asm.types use Item
+from Rattle.x64_assemble_theory.specs.Assembled use Lie, Piece, Written
+from native.Bool use all_below, leb, ltb, of_all_below
+from native.Decide use dec_lt
+from native.List use get_elem?, get_or, length, length-map
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists from functions
+
+unfoldable pub listed : (count : ℕ) → (ℕ → ℕ) → List ℕ
+listed zero _ = []
+listed (suc count) f = let first = f 0 in first ∷ listed count λ i. f (suc i)
+
+length-listed : (count : ℕ) (f : ℕ → ℕ) → length (listed count f) ≡ count
+unfolding listed
+length-listed zero _ = refl
+length-listed (suc count) f = ap suc (length-listed count λ i. f (suc i))
+
+get_or-listed : (count : ℕ) (f : ℕ → ℕ) (i : ℕ) → i < count → get_or (listed count f) i 0 ≡ f i
+unfolding listed
+get_or-listed zero _ _ inside = absurd omega
+get_or-listed (suc _) _ zero _ = refl
+get_or-listed (suc count) f (suc i) inside = get_or-listed count (λ k. f (suc k)) i omega
+
+past_end : (bytes : List ℕ) (i : ℕ) → length bytes ≤ i → get_or bytes i 0 ≡ 0
+past_end [] _ _ = refl
+past_end (_ ∷ _) zero outside = absurd omega
+past_end (_ ∷ rest) (suc i) outside = past_end rest i omega
+
+-- ## Where the lines lie
+
+abbrev pub item_bytes : Item → List ℕ
+item_bytes (Item.Inst it) = bytes_of it
+item_bytes _ = []
+
+unfoldable pub size : Line → ℕ
+size line = length (item_bytes (item_of line))
+
+unfoldable pub start_of : (at : ℕ) → List Line → (index : ℕ) → ℕ
+start_of at [] _ = at
+start_of at (_ ∷ _) zero = at
+start_of at (line ∷ rest) (suc index) = start_of (at + size line) rest index
+
+abbrev pub end_of : (at : ℕ) → List Line → ℕ
+end_of at lines = start_of at lines (length lines)
+
+is_between : (at : ℕ) (lines : List Line) (index : ℕ)
+    → (at ≤ start_of at lines index) × (start_of at lines index ≤ end_of at lines)
+unfolding start_of
+is_between _ [] _ = omega
+is_between at (line ∷ rest) zero = omega only (is_between (at + size line) rest 0)
+is_between at (line ∷ rest) (suc index) = omega only (is_between (at + size line) rest index)
+
+start-zero : (at : ℕ) (lines : List Line) → start_of at lines 0 ≡ at
+unfolding start_of
+start-zero _ [] = refl
+start-zero _ (_ ∷ _) = refl
+
+start-suc : (at : ℕ) (lines : List Line) (index : ℕ) (line : Line)
+    → get_elem? lines index ≡ some line
+    → start_of at lines (suc index) ≡ start_of at lines index + size line
+unfolding start_of
+start-suc _ [] _ _ found = absurd (none-ne-some _ found)
+start-suc at (first ∷ rest) zero _ found =
+    start-zero (at + size first) rest ∙ ap (λ it. at + size it) (some-injective _ _ found)
+start-suc at (first ∷ rest) (suc index) line found =
+    start-suc (at + size first) rest index line found
+
+line_around : (at : ℕ) (lines : List Line) (address : ℕ)
+    → at ≤ address
+    → address < end_of at lines
+    → (index : ℕ) × (line : Line) × (get_elem? lines index ≡ some line)
+      × (start_of at lines index ≤ address)
+      × address < start_of at lines index + size line
+unfolding start_of
+line_around _ [] _ above below = absurd omega
+line_around at (first ∷ rest) address above below = elim (dec_lt address (at + size first)) [
+  | yes inside ↦ (0, first, refl, above, inside)
+  | no later ↦
+      let (index, line, found, from, to) =
+        line_around (at + size first) rest address (omega only later) below in
+      (suc index, line, found, from, to)
+]
+
+-- ## The bytes
+
+mod _ (own : Line → (end index : ℕ) → ℕ) where
+  unfoldable pub byte_in : (at : ℕ) → List Line → (address : ℕ) → ℕ
+  byte_in _ [] _ = 0
+  byte_in at (line ∷ rest) address =
+      let later = byte_in (at + size line) rest address in
+      cond (ltb address (at + size line)) (own line (at + size line) (address - at)) later
+
+  byte_of_line : (at : ℕ) (lines : List Line) (index : ℕ) (line : Line) (k : ℕ)
+      → get_elem? lines index ≡ some line
+      → k < size line
+      → byte_in at lines (start_of at lines index + k)
+        ≡ own line (start_of at lines index + size line) k
+  unfolding byte_in start_of
+  byte_of_line _ [] _ _ _ found _ = absurd (none-ne-some _ found)
+  byte_of_line at (first ∷ _) zero _ k found inside =
+      let same = some-injective _ _ found in
+      let is_inside : ltb (at + k) (at + size first) ≡ true =
+        grind_qf only (inside, ap size same) in
+      let back : at + k - at ≡ k = omega only in rw (is_inside, back, same)
+  byte_of_line at (first ∷ rest) (suc index) line k found inside =
+      let is_later : ltb (start_of (at + size first) rest index + k) (at + size first) ≡ false =
+        grind_qf only (is_between (at + size first) rest index).0 in
+      rw is_later (byte_of_line (at + size first) rest index line k found inside)
+
+abbrev pub draft_byte : Line → (end index : ℕ) → ℕ
+draft_byte line _ index = get_or (item_bytes (item_of line)) index 0
+
+abbrev pub is_pool : Option Referent → Bool
+is_pool (some pool) = true
+is_pool _ = false
+
+-- The last four bytes of a line that names the pool hold the distance to it.
+abbrev pub final_byte : (pool_place : ℕ) → Line → (end index : ℕ) → ℕ
+final_byte pool_place line end index =
+    cond (is_pool (referent_of line) && leb (size line) (index + 4))
+      (byte_of (distance end pool_place) (index + 4 - size line)) (draft_byte line end index)
+
+abbrev pub with_relocation :
+    Option Referent → Line → (end : ℕ) → List (Relocation Symbol) → List (Relocation Symbol)
+with_relocation (some (symbol target)) line end rest = reference line target end ∷ rest
+with_relocation _ _ _ rest = rest
+
+unfoldable pub relocations_of : (at : ℕ) → List Line → List (Relocation Symbol)
+relocations_of _ [] = []
+relocations_of at (line ∷ rest) =
+    with_relocation (referent_of line) line (at + size line) (relocations_of (at + size line) rest)
+
+unfoldable pub assemble : List Line → (constants : List ℕ) → Code
+assemble lines constants =
+    let end = end_of 0 lines in
+    record {
+      bytes = listed (end + 8 * length constants) λ address.
+          cond (ltb address end) (byte_in (final_byte (end - pool_header)) 0 lines address)
+            (pool_byte constants (address - end));
+      relocations = relocations_of 0 lines;
+    }
+
+-- Names for an `unfolding` line: what it takes to assemble given lines.
+unfoldable pub computes : Unit {0}
+unfolding assemble relocations_of byte_in start_of size listed lay_head lay_rm lay_disp little
+computes = tt
+
+-- ## What the lines have to meet
+
+mod _ (label : ℕ → ℕ) where
+  abbrev pub IsSpelled : (at : ℕ) → Item → Type 0
+  IsSpelled _ (Item.Inst it) = Fit it × Encodable it × ItemRuns (Item.Inst it)
+  IsSpelled at (Item.Here it) = label it.id ≡ at
+  IsSpelled _ _ = ⊥
+
+  pub record IsSimple (at : ℕ) (line : Line) : Type 0 where
+    pub is_spelled : IsSpelled at (item_of line)
+    pub has_distance : (referent_of line ≡ none) ⊎ (4 ≤ size line)
+
+  abbrev pub AreSimple : (at : ℕ) → List Line → Type 0
+  AreSimple _ [] = Unit {0}
+  AreSimple at (line ∷ rest) = IsSimple at line × AreSimple (at + size line) rest
+
+  simple_at : (at : ℕ) (lines : List Line) (index : ℕ) (line : Line)
+      → AreSimple at lines
+      → get_elem? lines index ≡ some line
+      → IsSimple (start_of at lines index) line
+  unfolding start_of
+  simple_at _ [] _ _ _ found = absurd (none-ne-some _ found)
+  simple_at at (_ ∷ _) zero _ simple found = subst (IsSimple at) (some-injective _ _ found) simple.0
+  simple_at at (first ∷ rest) (suc index) line simple found =
+      simple_at (at + size first) rest index line simple.1 found
+
+  is_written : (draft : List ℕ) (at : ℕ) (it : Item)
+      → IsSpelled at it
+      → Lie draft at (item_bytes it)
+      → Written draft label at (at + length (item_bytes it)) it × ItemRuns it
+  is_written _ _ (Item.Inst it) spelled lies =
+      ((_, (omega only, inr refl), (spelled.0, spelled.1, lies, refl)), spelled.2)
+  is_written _ _ (Item.Here _) spelled _ = ((spelled, omega only), tt)
+  is_written _ _ _ never _ = absurd never
+
+line_of_item : (lines : List Line) (index : ℕ) (it : Item)
+    → get_elem? (map item_of lines) index ≡ some it
+    → (line : Line) × (get_elem? lines index ≡ some line) × (item_of line ≡ it)
+line_of_item [] _ _ found = absurd (none-ne-some _ found)
+line_of_item (first ∷ _) zero _ found = (first, refl, some-injective _ _ found)
+line_of_item (_ ∷ rest) (suc index) it found = line_of_item rest index it found
+
+-- ## Relocations
+
+still_listed :
+    (referent : Option Referent) (line : Line) (end : ℕ) (rest : List (Relocation Symbol))
+    (it : Relocation Symbol)
+    → (i : ℕ) × (get_elem? rest i ≡ some it)
+    → (i : ℕ) × (get_elem? (with_relocation referent line end rest) i ≡ some it)
+still_listed (some (symbol _)) _ _ _ _ (i, found) = (suc i, found)
+still_listed _ _ _ _ _ found = found
+
+is_listed : (at : ℕ) (lines : List Line) (index : ℕ) (line : Line) (target : Symbol)
+    → get_elem? lines index ≡ some line
+    → referent_of line ≡ some (symbol target)
+    → (i : ℕ) × (get_elem? (relocations_of at lines) i
+        ≡ some (reference line target (start_of at lines index + size line)))
+unfolding relocations_of start_of
+is_listed _ [] _ _ _ found _ = absurd (none-ne-some _ found)
+is_listed _ (_ ∷ _) zero _ _ found refers = (0, rw (some-injective _ _ found, refers))
+is_listed at (first ∷ rest) (suc index) line target found refers =
+    still_listed (referent_of first) first _ _ _
+      (is_listed (at + size first) rest index line target found refers)
+
+first_or_later :
+    (referent : Option Referent) (line : Line) (end : ℕ) (rest : List (Relocation Symbol)) (i : ℕ)
+    (it : Relocation Symbol)
+    → get_elem? (with_relocation referent line end rest) i ≡ some it
+    → ((referent ≡ some (symbol it.target)) × (it ≡ reference line it.target end))
+      ⊎ ((k : ℕ) × (get_elem? rest k ≡ some it))
+first_or_later (some (symbol _)) _ _ _ zero _ found =
+    rw (← some-injective _ _ found) (inl (refl, refl))
+first_or_later (some (symbol _)) _ _ _ (suc i) _ found = inr (i, found)
+first_or_later _ _ _ _ i _ found = inr (i, found)
+
+has_line : (at : ℕ) (lines : List Line) (i : ℕ) (it : Relocation Symbol)
+    → get_elem? (relocations_of at lines) i ≡ some it
+    → (index : ℕ) × (line : Line) × (get_elem? lines index ≡ some line)
+      × (referent_of line ≡ some (symbol it.target))
+      × (it ≡ reference line it.target (start_of at lines index + size line))
+unfolding relocations_of start_of
+has_line _ [] _ _ found = absurd (none-ne-some _ found)
+has_line at (first ∷ rest) i it found =
+    let later = λ (k : ℕ). has_line (at + size first) rest k it in
+    elim (first_or_later (referent_of first) first _ _ i it found) [
+      | inl (refers, same) ↦ (0, first, refl, refers, same)
+      | inr (k, listed_later) ↦
+          let (index, line, is_line, refers, same) = later k listed_later in
+          (suc index, line, is_line, refers, same)
+    ]
+
+-- ## The theorem
+
+mod _ (label : ℕ → ℕ) (lines : List Line) where
+  abbrev pub piece_of : Piece
+  piece_of = record {
+    id = 0;
+    items = map item_of lines;
+    frame = 0;
+    at = 0;
+    end = end_of 0 lines;
+    offset = start_of 0 lines;
+    label = label;
+  }
+
+  abbrev draft : List ℕ
+  draft = listed (end_of 0 lines) (byte_in draft_byte 0 lines)
+
+  ends_inside : (index : ℕ) (line : Line)
+      → get_elem? lines index ≡ some line
+      → start_of 0 lines index + size line ≤ end_of 0 lines
+  ends_inside index line found =
+      omega only (start-suc 0 lines index line found, (is_between 0 lines (suc index)).1)
+
+  mod _ (simple : AreSimple label 0 lines) where
+    item_is_written : (index : ℕ) (it : Item)
+        → get_elem? (map item_of lines) index ≡ some it
+        → Written draft label (start_of 0 lines index) (start_of 0 lines (suc index)) it
+          × ItemRuns it
+    unfolding size
+    item_is_written index it found =
+        let (line, is_line, same) = line_of_item lines index it found in
+        let start = start_of 0 lines index in
+        rw (start-suc 0 lines index line is_line, ← same)
+          (is_written label draft start (item_of line)
+            (simple_at label 0 lines index line simple is_line).is_spelled
+            λ k inside.
+              get_or-listed _ _ (start + k) (omega only (inside, ends_inside index line is_line))
+              ∙ byte_of_line draft_byte 0 lines index line k is_line inside)
+
+    is_long : (index : ℕ) (line : Line) (referent : Referent)
+        → get_elem? lines index ≡ some line
+        → referent_of line ≡ some referent
+        → 4 ≤ size line
+    is_long index line _ found refers =
+        elim (simple_at label 0 lines index line simple found).has_distance [
+          | inl nothing ↦ absurd (none-ne-some _ (sym nothing ∙ refers))
+          | inr long ↦ long
+        ]
+
+    mod _ (constants : List ℕ) where
+      abbrev bytes : List ℕ
+      bytes = (assemble lines constants).bytes
+
+      abbrev final : Line → (end index : ℕ) → ℕ
+      final = final_byte (end_of 0 lines - pool_header)
+
+      text_byte : (index : ℕ) (line : Line) (k : ℕ)
+          → get_elem? lines index ≡ some line
+          → k < size line
+          → get_or bytes (start_of 0 lines index + k) 0
+            ≡ final line (start_of 0 lines index + size line) k
+      unfolding assemble
+      text_byte index line k found inside =
+          let address = start_of 0 lines index + k in
+          let is_text : address < end_of 0 lines =
+            omega only (inside, ends_inside index line found) in
+          let passes : ltb address (end_of 0 lines) ≡ true = grind_qf only is_text in
+          get_or-listed _ _ address (omega only is_text)
+          ∙ (rw passes (byte_of_line final 0 lines index line k found inside))
+
+      reaches_pool : (end i : ℕ)
+          → Waits lines piece_of pool end
+          → i < 4
+          → get_or bytes (end - 4 + i) 0 ≡ byte_of (distance end (end_of 0 lines - pool_header)) i
+      reaches_pool end i (index, line, found, refers, ends) small =
+          let long = is_long index line pool found refers in
+          let start = start_of 0 lines index in
+          let is_end : start + size line ≡ end =
+            omega only (ends, start-suc 0 lines index line found) in
+          let k = size line - 4 + i in
+          let address : end - 4 + i ≡ start + k = omega only (is_end, long) in
+          let is_last : leb (size line) (k + 4) ≡ true = grind_qf only long in
+          let back : k + 4 - size line ≡ i = omega only long in
+          ap (λ it. get_or bytes it 0) address
+          ∙ text_byte index line k found (omega only (long, small))
+          ∙ (rw (refers, is_last, back, is_end))
+
+      is_kept : (referent : Option Referent) (test : Bool)
+          → (referent ≡ some pool → test ≡ false)
+          → is_pool referent && test ≡ false
+      is_kept (some pool) _ fails = fails refl
+      is_kept _ _ _ = refl
+
+      has_draft : (i : ℕ)
+          → 0 + i < end_of 0 lines
+          → ((end : ℕ) → Waits lines piece_of pool end → (i + 4 < end) ⊎ (end ≤ i))
+          → get_or bytes i 0 ≡ get_or draft (0 + i) 0
+      has_draft i inside apart =
+          let (index, line, found, from, to) = line_around 0 lines i omega omega in
+          let start = start_of 0 lines index in
+          let k = i - start in
+          let small : k < size line = omega only (from, to) in
+          let address : start + k ≡ i = omega only from in
+          let kept = is_kept (referent_of line) (leb (size line) (k + 4)) λ refers.
+            grind_qf only (from, to,
+              apart (start + size line)
+                (index, line, found, refers, omega only (start-suc 0 lines index line found))) in
+          let here : 0 + i ≡ start + k = omega only from in
+          ap (λ it. get_or bytes it 0) (sym address)
+          ∙ text_byte index line k found small
+          ∙ (rw kept (sym (byte_of_line draft_byte 0 lines index line k found small)))
+          ∙ sym (get_or-listed _ _ (start + k) (omega only (inside, from)))
+          ∙ ap (λ it. get_or draft it 0) (sym here)
+
+      pub is_relocated :
+          ((it : ℕ) → label it ≤ end_of 0 lines)
+          → (pool_header ≤ end_of 0 lines)
+            ⊎ ((constants ≡ []) × ((end : ℕ) → ¬ Waits lines piece_of pool end))
+          → all_below (length bytes) (λ i. ltb (get_or bytes i 0) 256) ≡ true
+          → ltb (end_of 0 lines) (2 ^ 31) ≡ true
+          → Relocated lines constants (assemble lines constants)
+      unfolding assemble
+      is_relocated labels has_header are_small is_small = record {
+        draft = draft;
+        piece = piece_of;
+        has_items = refl;
+        is_assembled = record {
+          first = start-zero 0 lines;
+          last = ap (start_of 0 lines) (length-map lines item_of);
+          each = λ index it found. (item_is_written index it found).0;
+          inside = is_between 0 lines;
+          labels = labels;
+        };
+        has_labels = λ _. omega only;
+        can_run = λ index it found. (item_is_written index it found).1;
+        pool_start = end_of 0 lines;
+        pool_follows = omega only;
+        has_header = has_header;
+        pool_fits = rw length-listed (omega only);
+        is_small = grind_qf only is_small;
+        has_pool = λ i inside.
+            let end = end_of 0 lines in
+            let fails : ltb (end + i) end ≡ false = grind_qf only in
+            let back : end + i - end ≡ i = omega only in
+            get_or-listed _ _ (end + i) (omega only inside) ∙ (rw (fails, back));
+        reaches_pool = reaches_pool;
+        has_draft = has_draft;
+        are_bytes = λ i. elim (dec_lt i (length bytes)) [
+          | yes inside ↦ grind_qf only (of_all_below _ _ are_small i inside)
+          | no outside ↦ omega only (past_end bytes i (omega only outside))
+        ];
+        lists_each = λ target end (index, line, found, refers, ends).
+            let is_end : end ≡ start_of 0 lines index + size line =
+              omega only (ends, start-suc 0 lines index line found) in
+            rw is_end (is_listed 0 lines index line target found refers);
+        lists_only = λ i it listed_here.
+            let (index, line, found, refers, same) = has_line 0 lines i it listed_here in
+            (start_of 0 lines index + size line,
+              (index, line, found, refers, omega only (start-suc 0 lines index line found)), same);
+      }

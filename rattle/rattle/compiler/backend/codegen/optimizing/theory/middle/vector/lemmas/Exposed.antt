@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A block that is copied keeps the exposed registers, and which registers are exposed.
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.expand_theory.specs.Expanded use
+    Agree, Flows, Stands, Turned, Walk, several, steps, there
+from Rattle.expand_theory.specs.Lemmas.Effects use bound, write_bytes
+from Rattle.expand_theory.specs.Lemmas.Running use Line-kept, walk-line
+from Rattle.lower_theory.specs.Rules use after, straight
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, call, plain
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, State, apply, effect, havoc, nothing, set, state, step, write
+from Rattle.mid.types use Inst, Operand
+from Rattle.simplify_theory.specs.Blocks use mem_after, regs_after
+from Rattle.simplify_theory.specs.Lemmas.Uses use All-map, Same, effect_writes, same_effect
+from Rattle.simplify_theory.specs.Swept use Needed
+from Rattle.simplify_theory.specs.Uses use All, OfReg, end_inputs, inputs, line_inputs, output
+from Rattle.vector_theory.specs.Exposed use
+    among, any_exposes, calm, exposed, exposes, option_is_some, read_any, read_first, sets, sure
+from Rattle.vector_theory.specs.Lemmas.Places.Counters use equal_or-not
+from Rattle.walk_theory.specs.Lemmas.Frames use effect-Every
+from Rattle.wide_run.specs.Run use AreBytes, Mem, store
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, Passes-not, eq_of_Passes-eqb
+from RattleLemmas.Tests use Passes
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub or_left : (a b : Bool) → Passes a → Passes (a || b)
+or_left true b h = tt
+or_left false b h = absurd h
+
+pub or_right : (a b : Bool) → Passes b → Passes (a || b)
+or_right true b h = tt
+or_right false b h = h
+
+pub or_cases : (a b : Bool) → Passes (a || b) → Passes a ⊎ Passes b
+or_cases true b h = inl tt
+or_cases false b h = inr h
+
+pub and_both : (a b : Bool) → Passes a → Passes b → Passes (a && b)
+and_both true b x y = y
+and_both false b x y = absurd x
+
+pub and_parts : (a b : Bool) → Passes (a && b) → Passes a × Passes b
+and_parts true b h = (tt, h)
+and_parts false b h = absurd h
+
+-- ---- among
+pub among-All :
+    (P : ℕ → Type 0) (xs : List Operand) → ((r : ℕ) → Passes (among r xs) → P r) → All (OfReg P) xs
+among-All P [] h = tt
+among-All P (Operand.Reg x ∷ xs) h =
+    (h x.id (or_left _ _ (Passes-eqb_self x.id)), among-All P xs λ r t. h r (or_right _ _ t))
+among-All P (Operand.Imm n ∷ xs) h = (tt, among-All P xs h)
+
+pub All-among :
+    (P : ℕ → Type 0) (xs : List Operand) (r : ℕ) → All (OfReg P) xs → Passes (among r xs) → P r
+All-among P [] r h t = absurd t
+All-among P (Operand.Reg x ∷ xs) r h t = elim (or_cases _ _ t) [
+  | inl here ↦ subst P (eq_of_Passes-eqb _ _ here) h.0
+  | inr later ↦ All-among P xs r h.1 later
+]
+All-among P (Operand.Imm n ∷ xs) r h t = All-among P xs r h.1 t
+
+pub is_some : (o : Option ℕ) (r : ℕ) → Passes (option_is_some o r) → o ≡ some r
+is_some none r h = absurd h
+is_some (some d) r h = ap some (eq_of_Passes-eqb _ _ h)
+
+-- ---- lines that run as one piece
+abbrev pub Sure : Effect → Type 0
+Sure nothing = Unit {0}
+Sure (set d v) = Unit {0}
+Sure (havoc d) = ⊥
+Sure (write m) = Unit {0}
+
+abbrev pub Certain : Option Effect → Type 0
+Certain = λ o'. IfSome o' Sure
+
+pub certain :
+    (area : ℕ) (ρ : Regs) (m : Mem) (i : Inst) → Passes (sure i) → Certain (effect area ρ m i)
+certain area ρ m i h =
+    effect-Every Sure tt (λ d v. tt) area ρ m i
+      (λ d u. absurd (subst (λ (x : Inst). Passes (sure x)) u h)) λ n a v. any (store m n a v)
+  where
+    any : (o : Option Mem) → IfSome o λ m'. Sure (write m')
+    any none = tt
+    any (some x) = tt
+
+mod _ (old : ℕ → Bool) where
+  abbrev pub Alike : List Line → Regs → Regs → Type 0
+  Alike later ρ ρ' = (r : ℕ) → Passes (old r) ⊎ Passes (read_first r later) → ρ r ≡ ρ' r
+
+  earlier : (i : Inst) (later : List Line) (r : ℕ)
+      → output i ≢ some r
+      → Passes (old r) ⊎ Passes (read_first r later)
+      → Passes (old r) ⊎ Passes (read_first r (plain i ∷ later))
+  earlier i later r other (inl o) = inl o
+  earlier i later r other (inr first) =
+      inr (or_right _ _ (and_both _ _ (Passes-not _ λ t. other (is_some _ r t)) first))
+
+  Alike-same : (i : Inst) (later : List Line) (ρ ρ' : Regs)
+      → none ≡ output i
+      → Alike (plain i ∷ later) ρ ρ'
+      → Alike later ρ ρ'
+  Alike-same i later ρ ρ' out alike r how =
+      alike r (earlier i later r (λ e. none-ne-some r (out ∙ e)) how)
+
+  Alike-set : (i : Inst) (later : List Line) (ρ ρ' : Regs) (d v : ℕ)
+      → some d ≡ output i
+      → Alike (plain i ∷ later) ρ ρ'
+      → Alike later (update ρ d v) (update ρ' d v)
+  Alike-set i later ρ ρ' d v out alike r how = elim (equal_or-not r d) [
+    | inl is ↦ rw is (update_same ρ d v ∙ sym (update_same ρ' d v))
+    | inr ne ↦
+        update_other ρ d v r ne
+        ∙ alike r (earlier i later r (λ e. ne (sym (some-injective _ _ (out ∙ e)))) how)
+        ∙ sym (update_other ρ' d v r ne)
+  ]
+
+mod _ (old : ℕ → Bool) (G' : Graph) (area : ℕ) (t₀ : State) (n₀ : Mem) where
+  abbrev Came : Code → Regs → Mem → Type 1
+  Came c ρ' m = (P : State → Mem → Type 0) → Flows G' P (state c ρ' area) m → Flows G' P t₀ n₀
+
+  -- one line on both sides, and K goes on after it
+  one :
+      (i : Inst) (later : List Line) (c : Code) (ρ ρ' : Regs) (m : Mem) (K : Regs → Mem → Type 0)
+      (e : Effect) (z : ℕ)
+      → Certain (some e)
+      → effect area ρ m i ≡ some e
+      → effect area ρ' m i ≡ some e
+      → Alike old (plain i ∷ later) ρ ρ'
+      → AreBytes m.at
+      → Came (plain i ∷ c.0, c.1) ρ' m
+      → ((ρ₁ ρ₁' : Regs) (m₁ : Mem)
+          → Alike old later ρ₁ ρ₁'
+          → AreBytes m₁.at
+          → Came c ρ₁' m₁
+          → K ρ₁ m₁)
+      → K (regs_after ρ z e) (mem_after m e)
+  unfolding step
+  one i later c ρ ρ' m K nothing z ok p q alike small came k =
+      k ρ ρ' m (Alike-same old i later ρ ρ' (effect_writes area ρ m i _ p) alike) small
+        λ P f. came P (steps _ m (ap (apply c ρ' area m) q) λ y. f)
+  one i later c ρ ρ' m K (set d v) z ok p q alike small came k =
+      k _ (update ρ' d v) m (Alike-set old i later ρ ρ' d v (effect_writes area ρ m i _ p) alike)
+        small λ P f. came P (steps _ m (ap (apply c ρ' area m) q) λ y. f)
+  one i later c ρ ρ' m K (havoc d) z ok p q alike small came k = absurd ok
+  one i later c ρ ρ' m K (write w) z ok p q alike small came k =
+      k ρ ρ' w (Alike-same old i later ρ ρ' (effect_writes area ρ m i _ p) alike)
+        (write_bytes area ρ m w i small p)
+        λ P f. came P (steps _ w (ap (apply c ρ' area m) q) λ y. f)
+
+  walking : (c : Code) (is : List Inst) (ρ ρ' : Regs) (m : Mem)
+      → All (λ i. (a : ℕ) (σ : Regs) (n : Mem) → Certain (effect a σ n i)) is
+      → Alike old (map plain is) ρ ρ'
+      → AreBytes m.at
+      → Came (map plain is ++ c.0, c.1) ρ' m
+      → Turned area ρ m is λ ρ₁ m₁. AreBytes m₁.at × Flows G' (Stands old c ρ₁ area m₁) t₀ n₀
+  walking c [] ρ ρ' m ok alike small came =
+      (small, came _ (there (refl, refl, refl, λ r o. alike r (inl o), refl)))
+  walking c (i ∷ is) ρ ρ' m ok alike small came = λ e p z.
+      let held : All (OfReg λ r. ρ r ≡ ρ' r) (inputs i) =
+        among-All (λ r. ρ r ≡ ρ' r) (inputs i) λ r t. alike r (inr (or_left _ _ t)) in
+      let same =
+        All-map (OfReg λ r. ρ r ≡ ρ' r) (Same area ρ ρ') (inputs i)
+          (elim [ Operand.Reg r ↦ λ h. h | Operand.Imm n ↦ λ u. refl ]) held in
+      one i (map plain is) (map plain is ++ c.0, c.1) ρ ρ' m
+        (λ σ n.
+          Turned area σ n is λ ρ₁ m₁. AreBytes m₁.at × Flows G' (Stands old c ρ₁ area m₁) t₀ n₀)
+        e z (subst Certain p (ok.0 area ρ m)) p (sym (same_effect area ρ ρ' m i same) ∙ p) alike
+        small came λ ρ₁ ρ₁' m₁ alike₁ small₁ came₁. walking c is ρ₁ ρ₁' m₁ ok.1 alike₁ small₁ came₁
+
+-- lines that run on one side run on the other, on what they read first
+mod _ (old : ℕ → Bool) (area : ℕ) where
+  one-Alike : (i : Inst) (ls : List Line) (ρ ρ' : Regs) (m : Mem) (r : Regs × Mem) (e : Effect)
+      → effect area ρ m i ≡ some e
+      → after ρ m e ≡ some r
+      → Alike old (plain i ∷ ls) ρ ρ'
+      → (σ : Regs) × Alike old ls r.0 σ × (after ρ' m e ≡ some (σ, r.1))
+  one-Alike i ls ρ ρ' m r nothing p a alike =
+      rw (← some-injective _ _ a)
+        (ρ', Alike-same old i ls ρ ρ' (effect_writes area ρ m i _ p) alike, refl)
+  one-Alike i ls ρ ρ' m r (set d v) p a alike =
+      rw (← some-injective _ _ a)
+        (update ρ' d v, Alike-set old i ls ρ ρ' d v (effect_writes area ρ m i _ p) alike, refl)
+  one-Alike i ls ρ ρ' m r (havoc d) p a alike = absurd (none-ne-some r a)
+  one-Alike i ls ρ ρ' m r (write w) p a alike =
+      rw (← some-injective _ _ a)
+        (ρ', Alike-same old i ls ρ ρ' (effect_writes area ρ m i _ p) alike, refl)
+
+  pub straight-Alike : (ls : List Line) (ρ ρ' ρ₁ : Regs) (m m₁ : Mem)
+      → Alike old ls ρ ρ'
+      → straight area ls ρ m ≡ some (ρ₁, m₁)
+      → (ρ₁' : Regs) × (straight area ls ρ' m ≡ some (ρ₁', m₁)) × Agree old ρ₁ ρ₁'
+  unfolding straight
+  straight-Alike [] ρ ρ' ρ₁ m m₁ alike p =
+      let same = some-injective _ _ p in
+      let regs : ρ ≡ ρ₁ = ap (λ (r : Regs × Mem). r.0) same in
+      let mem : m ≡ m₁ = ap (λ (r : Regs × Mem). r.1) same in
+      (ρ', rw mem refl, λ r o. rw (← regs) (alike r (inl o)))
+  straight-Alike (plain i ∷ ls) ρ ρ' ρ₁ m m₁ alike p =
+      let (r, first, others) = bound (effect area ρ m i >>= after ρ m) _ _ p in
+      let (e, effected, applied) = bound (effect area ρ m i) _ r first in
+      let held : All (OfReg λ x. ρ x ≡ ρ' x) (inputs i) =
+        among-All (λ x. ρ x ≡ ρ' x) (inputs i) λ x t. alike x (inr (or_left _ _ t)) in
+      let same =
+        All-map (OfReg λ x. ρ x ≡ ρ' x) (Same area ρ ρ') (inputs i)
+          (elim [ Operand.Reg x ↦ λ h. h | Operand.Imm n ↦ λ u. refl ]) held in
+      let q : effect area ρ' m i ≡ some e = sym (same_effect area ρ ρ' m i same) ∙ effected in
+      let (σ, alike₁, after₁) = one-Alike i ls ρ ρ' m r e effected applied alike in
+      let (x, ran, agree) = straight-Alike ls r.0 σ ρ₁ r.1 m₁ alike₁ others in
+      (x, rw (q, after₁) ran, agree)
+  straight-Alike (call g args results ∷ ls) ρ ρ' ρ₁ m m₁ alike p = absurd (none-ne-some _ p)
+
+abbrev insts_of : List Line → List Inst
+insts_of [] = []
+insts_of (plain i ∷ ls) = i ∷ insts_of ls
+insts_of (call g args results ∷ ls) = []
+
+calm_lines : (ls : List Line)
+    → Passes (calm ls)
+    → (ls ≡ map plain (insts_of ls))
+      × All (λ i. (a : ℕ) (σ : Regs) (n : Mem) → Certain (effect a σ n i)) (insts_of ls)
+calm_lines [] h = (refl, tt)
+calm_lines (plain i ∷ ls) h =
+    let (first, rest) = and_parts _ _ h in
+    let (is, all) = calm_lines ls rest in
+    (ap (λ (x : List Line). plain i ∷ x) is, (λ a σ n. certain a σ n i first, all))
+calm_lines (call g args results ∷ ls) h = absurd h
+
+mod _ (old : ℕ → Bool) (G G' : Graph) (e : End) (rest : List Line) (c : Code)
+    (walk : Walk old G G' e rest c) where
+  in_one : (is : List Inst)
+      → All (λ i. (a : ℕ) (σ : Regs) (n : Mem) → Certain (effect a σ n i)) is
+      → ((r : ℕ) → Passes (read_first r (map plain is)) → Passes (old r))
+      → Walk old G G' e (map plain is ++ rest) (map plain is ++ c.0, c.1)
+  in_one [] ok fed = walk
+  in_one (i ∷ is) ok fed =
+      several i is c
+        (λ area ρ ρ' m agree small.
+          walking old G' area (state (map plain (i ∷ is) ++ c.0, c.1) ρ' area) m c (i ∷ is) ρ ρ' m
+            ok (λ r how. elim how [ inl o ↦ agree r o | inr first ↦ agree r (fed r first) ]) small
+            λ P f. f)
+        walk
+
+  in-turn : (ls : List Line)
+      → ((r : ℕ) → Passes (read_any r ls) → Passes (old r))
+      → Walk old G G' e (ls ++ rest) (ls ++ c.0, c.1)
+  in-turn [] fed = walk
+  in-turn (x ∷ ls) fed =
+      walk-line old G G' e x (ls ++ rest) (x ∷ (ls ++ c.0), c.1) (ls ++ c.0, c.1)
+        (Line-kept old G x (among-All _ (line_inputs x) λ r t. fed r (or_left _ _ t)) G'
+          (ls ++ c.0, c.1))
+        (in-turn ls λ r t. fed r (or_right _ _ t))
+
+  either : (ls : List Line) (b : Bool)
+      → calm ls ≡ b
+      → ((r : ℕ) → Passes (cond b (read_first r ls) (read_any r ls)) → Passes (old r))
+      → Walk old G G' e (ls ++ rest) (ls ++ c.0, c.1)
+  either ls true is fed =
+      let (same, ok) = calm_lines ls (rw is tt) in
+      subst (λ (x : List Line). Walk old G G' e (x ++ rest) (x ++ c.0, c.1)) (sym same)
+        (in_one (insts_of ls) ok
+          λ r t. fed r (subst (λ (x : List Line). Passes (read_first r x)) (sym same) t))
+  either ls false is fed = in-turn ls fed
+
+  -- the lines of a block, copied
+  pub Walk-kept : (ls : List Line) (end : End)
+      → ((r : ℕ) → Passes (exposes r (ls, end)) → Passes (old r))
+      → Walk old G G' e (ls ++ rest) (ls ++ c.0, c.1)
+  Walk-kept ls end fed = either ls (calm ls) refl λ r t. fed r (or_right _ _ t)
+
+pub end_Needed : (old : ℕ → Bool) (c : Code)
+    → ((r : ℕ) → Passes (exposes r c) → Passes (old r))
+    → Needed old (end_inputs c.1)
+end_Needed old c fed = among-All _ (end_inputs c.1) λ r t. fed r (or_left _ _ t)
+
+-- ---- which registers are exposed
+any_at : (r : ℕ) (cs : List Code) (l : ℕ) (c : Code)
+    → get_elem? cs l ≡ some c
+    → Passes (exposes r c)
+    → Passes (any_exposes r cs)
+any_at r [] l c at t = absurd (none-ne-some c at)
+any_at r (x ∷ cs) zero c at t =
+    or_left _ _ (subst (λ (y : Code). Passes (exposes r y)) (sym (some-injective _ _ at)) t)
+any_at r (x ∷ cs) (suc l) c at t = or_right _ _ (any_at r cs l c at t)
+
+pub exposed_at : (G : Graph) (r l : ℕ) (c : Code)
+    → get_elem? G.blocks l ≡ some c
+    → Passes (exposes r c)
+    → Passes (exposed G r)
+unfolding exposed
+exposed_at G r l c = any_at r G.blocks l c
+
+any_where : (r : ℕ) (cs : List Code)
+    → Passes (any_exposes r cs)
+    → (l : ℕ) × (c : Code) × (get_elem? cs l ≡ some c) × Passes (exposes r c)
+any_where r [] t = absurd t
+any_where r (x ∷ cs) t = elim (or_cases _ _ t) [
+  | inl here ↦ (0, x, refl, here)
+  | inr later ↦ let (l, c, at, u) = any_where r cs later in (suc l, c, at, u)
+]
+
+pub exposed_where : (G : Graph) (r : ℕ)
+    → Passes (exposed G r)
+    → (l : ℕ) × (c : Code) × (get_elem? G.blocks l ≡ some c) × Passes (exposes r c)
+unfolding exposed
+exposed_where G r = any_where r G.blocks
+
+first_any : (r : ℕ) (ls : List Line) → Passes (read_first r ls) → Passes (read_any r ls)
+first_any r [] t = t
+first_any r (x ∷ ls) t =
+    let here = among r (line_inputs x) in
+    elim (or_cases here (not (sets x r) && read_first r ls) t) [
+      | inl so ↦ or_left here (read_any r ls) so
+      | inr later ↦
+          or_right here (read_any r ls)
+            (first_any r ls (and_parts (not (sets x r)) (read_first r ls) later).1)
+    ]
+
+some_read : (r : ℕ) (ls : List Line) (b : Bool)
+    → Passes (cond b (read_first r ls) (read_any r ls))
+    → Passes (read_any r ls)
+some_read r ls true t = first_any r ls t
+some_read r ls false t = t
+
+-- a block exposes only what it reads
+pub exposes_read : (r : ℕ) (c : Code)
+    → Passes (exposes r c)
+    → Passes (among r (end_inputs c.1)) ⊎ Passes (read_any r c.0)
+exposes_read r c t = elim (or_cases _ _ t) [
+  | inl end ↦ inl end
+  | inr lines ↦ inr (some_read r c.0 _ lines)
+]
+
+first_either : (r : ℕ) (ls : List Line) (b : Bool)
+    → Passes (read_first r ls)
+    → Passes (cond b (read_first r ls) (read_any r ls))
+first_either r ls true t = t
+first_either r ls false t = first_any r ls t
+
+pub first_exposes : (r : ℕ) (c : Code) → Passes (read_first r c.0) → Passes (exposes r c)
+first_exposes r c t = or_right (among r (end_inputs c.1)) _ (first_either r c.0 (calm c.0) t)
+
+pub calm-exposes : (r : ℕ) (c : Code)
+    → Passes (calm c.0)
+    → Passes (exposes r c)
+    → Passes (among r (end_inputs c.1)) ⊎ Passes (read_first r c.0)
+calm-exposes r c quiet t = elim (or_cases _ _ t) [
+  | inl end ↦ inl end
+  | inr lines ↦ inr (by (calm c.0) quiet lines)
+]
+  where
+    by : (b : Bool)
+        → Passes b
+        → Passes (cond b (read_first r c.0) (read_any r c.0))
+        → Passes (read_first r c.0)
+    by true u x = x
+    by false u x = absurd u

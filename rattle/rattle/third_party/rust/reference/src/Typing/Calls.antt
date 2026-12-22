@@ -1,0 +1,181 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- Paths and calls.
+
+from RattleReference.Names.Externs use stage_of
+from RattleReference.Names.Items use
+    Id, a_constant, a_function, a_static, attribute, bare, item, lang, own_arguments
+from RattleReference.Names.Queries use callable_traits, parameter_types, result_of
+from RattleReference.Prelude use
+    Bool, List, Option, Text, [], any, attempt, count_from, expect, false, filter, first_some,
+    internal_error, invalid, is_some, length, lift, map, nested, none, not, numbered, pure, require,
+    skip, some, sort_by_key, spells, try_map, undecided, unwrap_or, when, zip, ℕ, if◌then◌else◌,
+    ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits use ParamEnv, resolve
+from RattleReference.Types use
+    Ty, closure_ty, fold, function_ty, head, implements, is_unknown, of_closure, of_function,
+    of_parameter, of_projection, of_reference, shape, substitute, tuple_fields, tuple_of, usize
+from RattleReference.Typing.Literals use is_unsized
+from RattleReference.Typing.Tree use
+    Expr, Operation, apply, binding, by_value, call, call_value, closure, cons, const_parameter,
+    construct, construction, fraction, literal, local, operation, static, to_many, to_pointer,
+    to_raw, type_of, wild, written
+mod Calls (env : ParamEnv) (here : Id) where
+from RattleReference.Names.Lookups env.items here use
+    Meaning, a_constructor, a_const_parameter, a_member, an_item
+from RattleReference.Typing.Coercions env use autoderef, coerce, dyn_behind, owner
+from RattleReference.Typing.Fields env here use positional_fields, variant_of
+from RattleReference.Typing.Members env here use
+    Instance, associated_item, method_of, receiver_of, with_arguments, with_unknowns, with_written
+from RattleReference.Typing.Rules env use
+    Checker, Expectation, Rule, associated, bounds_of, equate, expecting, function_type, has_type,
+    instantiate, known, known_type, needs, new_number, sequence, solver, suppose, unknown
+
+abbrev names_self : Ty → Bool
+names_self = fold λ top below. elim top [
+  | of_parameter number ↦ number == 0
+  | of_projection _ ↦ false
+  | _ ↦ any (λ it. it) below
+]
+
+abbrev signature : Instance → Rule Ty
+signature callee = elim callee.definition.kind [
+  | a_function f ↦ do
+    needs (bounds_of callee.definition.id callee.arguments)
+    let others = skip (if f.has_self then 1 else 0) (parameter_types callee.definition)
+    let at = λ (τ : Ty). instantiate (substitute callee.arguments τ)
+    when (any is_unsized callee.arguments && any names_self (f.result ∷ others))
+        (undecided "a method of a `dyn` names `Self` again")
+    parameters ← sequence ((if f.has_self then [ receiver_of callee ] else []) ++ map at others)
+    result ← at (result_of callee.definition f)
+    pure (function_type callee.definition.is_unsafe parameters result)
+  | _ ↦ invalid "not a function"
+]
+
+pub record Argument : Type 0 where
+  pub is_closure : Bool
+  pub checker : Checker
+
+-- What the parameters would be if the result were as expected. For `Box::new` that may be a `dyn`.
+abbrev expected_inputs : (parameters : List Ty) (result : Ty) → Expectation → Rule (List Ty)
+expected_inputs parameters result (has_type wanted) = do
+  τ ← known wanted
+  σ ← known result
+  inputs ← suppose do
+    elim (if is_unknown σ || is_some (dyn_behind σ) then none else dyn_behind τ) [
+      | some object ↦ equate σ (shape (head σ) [ object ])
+      | none ↦ equate τ σ
+    ]
+    solver (try_map parameters resolve)
+  pure (unwrap_or inputs parameters)
+expected_inputs parameters _ _ = pure parameters
+
+abbrev pass_one : Argument → (parameter input : Ty) → Rule Expr
+pass_one argument parameter input = do
+  value ← argument.checker (expecting input)
+  passed ← coerce (if is_unsized input then parameter else input) value
+  equate (type_of passed) parameter >> pure passed
+
+-- Closures are checked after the other arguments.
+abbrev pass : List Argument → (parameters : List Ty) (result : Ty) → Expectation → Rule (List Expr)
+pass arguments parameters result expected = do
+  require (length arguments == length parameters) "the wrong number of arguments"
+  let types = zip parameters (← expected_inputs parameters result expected)
+  let pass_those = λ (is_due : Argument → Bool).
+      try_map (filter (λ it. is_due it.0.1) (zip (numbered arguments) types))
+        λ ((n, argument), (parameter, input)). do
+          pure {A = ℕ × Expr} (n, (← pass_one argument parameter input))
+  others ← pass_those λ it. not it.is_closure
+  closures ← pass_those λ it. it.is_closure
+  pure (map (λ it. it.1) (sort_by_key (λ it. [ it.0 ]) (others ++ closures)))
+
+-- The `first` operands are already checked, and stand for `skipped` of the parameters.
+abbrev call_with : Operation → Ty → (first : List Expr) (skipped : ℕ) → List Argument → Checker
+call_with how (function_ty _ parameters result) first skipped arguments expected = do
+  others ← pass arguments (skip skipped (tuple_fields parameters)) result expected
+  pure (operation result how (first ++ others))
+call_with _ _ _ _ _ _ = internal_error "a callee has no signature"
+
+abbrev pub call_method : Expr → Text → (own : List Ty) → List Argument → Checker
+call_method value name own arguments expected = do
+  (method, receiver) ← method_of value name
+  with_written own method
+  τ ← signature method
+  call_with (call method.definition.id method.arguments) τ [ receiver ] 1 arguments expected
+
+abbrev by_trait : Id → Ty → List Argument → Rule (Option Id × Ty)
+by_trait trait τ arguments = do
+  parameters ← try_map arguments λ _. unknown
+  result ← associated "Output" (implements trait [ τ, tuple_of parameters ])
+  pure (some trait, function_type false parameters result)
+
+-- The trait by which a type is called, if it needs one, and its signature.
+abbrev callable : Ty → List Argument → Rule (Option (Option Id × Ty))
+callable (closure_ty _ parameters result _) _ =
+    pure (some (none, function_ty false parameters result))
+callable τ arguments = elim (head τ) [
+  | of_function _ ↦ pure (some (none, τ))
+  | of_reference _ ↦ pure none
+  | _ ↦
+      first_some (map (lang env.items) callable_traits)
+        λ trait. attempt (by_trait trait τ arguments)
+]
+
+-- `stage(&raw const NAME)` is a literal.
+abbrev as_stage : Expr → Rule Expr
+as_stage (apply τ _ (cons (apply _ (written to_raw) (cons (apply _ (static id) _) _)) _)) = do
+  pure (literal τ (fraction false (← lift (stage_of env.items (item env.items id))) 1))
+as_stage _ = invalid "only a thread local has a stage"
+
+abbrev pub call_to : (callee : Expr) → List Argument → Checker
+call_to (apply τ (to_pointer id types) _) arguments expected =
+    let is_stage = spells "stage" (unwrap_or (attribute (item env.items id) "intrinsic") []) in
+    call_with (call id types) τ [] 0 arguments expected >>= (if is_stage then as_stage else pure)
+call_to callee arguments expected = do
+  found ← autoderef callee λ place. do
+    elim (← callable (← known_type place) arguments) [
+      | some (trait, τ) ↦ do
+        pure (some (← call_with (call_value trait) τ [ owner place ] 0 arguments expected))
+      | none ↦ pure none
+    ]
+  expect "not a function" found
+
+abbrev item_value : Instance → Rule Expr
+item_value record { definition = named; arguments = types } = elim named.kind [
+  | a_static τ _ ↦ do pure (operation (← instantiate τ) (static named.id) [])
+  | a_constant τ _ ↦ do
+    needs (bounds_of named.id types)
+    pure (operation (← instantiate (substitute types τ)) (call named.id types) [])
+  | _ ↦ do
+    pure (operation (← signature (with_arguments types named)) (to_pointer named.id types) [])
+]
+
+-- `Some` is `|x| Some(x)`.
+abbrev constructor_function : (which : ℕ) → Ty → Rule Expr
+constructor_function which τ = do
+  types ← positional_fields τ which
+  variables ← try_map types λ σ. do pure {A = Ty × ℕ} (σ, (← new_number))
+  let parameters = map (λ (it : Ty × ℕ). binding it.0 it.1 by_value (wild it.0)) variables
+  let body = construction τ which (map (λ (it : Ty × ℕ). local it.0 it.1) variables)
+  let arguments = function_type false types τ ∷ own_arguments (item env.items here)
+  let type = shape (of_closure (nested here (← new_number))) arguments
+  pure (closure type false none (to_many parameters) body)
+
+abbrev pub path_value : Meaning → Rule Expr
+path_value (an_item id types) =
+    with_unknowns (with_arguments types (item env.items id)) >>= item_value
+path_value (a_const_parameter it) = pure (operation usize (const_parameter it) [])
+path_value (a_member τ name own) = do
+  found ← associated_item (← instantiate τ >>= known) name
+  with_written own found >> item_value found
+path_value (a_constructor τ which _) = variant_of τ which >>= λ declared. elim declared.form [
+  | bare ↦ do pure (construction (← instantiate τ) which [])
+  | _ ↦ instantiate τ >>= constructor_function which
+]
+
+abbrev pub call_path : Meaning → List Argument → Checker
+call_path (a_constructor type which is_through_type) arguments expected = do
+  τ ← instantiate type
+  fields ← pass arguments (← positional_fields τ which) τ expected
+  pure (operation τ (construct which (count_from 0 (length fields)) (not is_through_type)) fields)
+call_path other arguments expected = do call_to (← path_value other) arguments expected

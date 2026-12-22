@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The places that values point to.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Code.Lending use Plan, last_use, loan_of, loans_at
+from Rattle.flat.specs.Internal.Code.Reading use Fits, IsReady, Source, frame_in, is_made
+from Rattle.flat.specs.Lemmas.Readers.Code.Folded use
+    lasts_while_used, made_is_inside, scalar_is_own, step_is_under
+from Rattle.flat.specs.Lemmas.Readers.Code.Lending use in_loans
+from Rattle.flat.specs.Types.FromCodeReader use Reader
+from Rattle.flat_rules.specs.Reading.Known use AreLent, Run, locals_in
+from Rattle.o3_tracking.specs.Places use Found, Locates, Overflows
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrangement use field_found
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrays use element_at
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLists.Cases use same_found
+from RattleMirOptimizer.Propagate use type_of_place
+from RattleSpecializer.Code use Constant, Instruction, constant_at
+from RattleSpecializer.Meaning use
+    Frame, IsOperand, IsType, PointsTo, Ready, Steps, aligned_as, at, by_folding, by_pointer,
+    local_of, of_constant, of_position, to_element, to_field, to_further
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub type_of_located : (context : Context) (locals : Locals)
+    → context.declarations.target ≡ x86_64
+    → (place : Mir.Place) (found : Found) → Locates context locals place found
+    → type_of_place context place ≡ some found.1
+type_of_located _ _ _ (Mir.deref _ _) _ located = located.1
+type_of_located context locals for_x86 (Mir.field_of place variant index) _
+      (outer, locates, field) =
+    rw (type_of_located context locals for_x86 place outer locates)
+      (field_found context.declarations outer.1 variant index _ field.is_at).has_type
+type_of_located context locals for_x86 (Mir.element_of place _) found
+      (outer, index, element, count, locates, _, is_array, field) =
+    let same =
+      (element_at context.declarations for_x86 outer.1 element found.1 count index field.offset
+        field.has_layout is_array field.is_at).0 in
+    rw (type_of_located context locals for_x86 place outer locates, same)
+      (elim is_array [ inl array ↦ rw array | inr lanes ↦ rw lanes ])
+type_of_located context locals for_x86 (Mir.further place _) _
+      (outer, _, _, locates, _, _, _, same) =
+    rw same (type_of_located context locals for_x86 place outer locates)
+type_of_located context locals for_x86 (Mir.unaligned place) found locates =
+    type_of_located context locals for_x86 place found locates
+
+mod _ {frame : Frame} where
+  pub is_local : {value : ℕ} {written : Mir.Operand}
+      → value < 2 ^ 31
+      → IsOperand frame value written
+      → ((at frame value).folds ≡ false) × (written ≡ Mir.copy (local_of frame value))
+  is_local _ (of_position _ plain) = (plain, refl)
+  is_local {value} small (of_constant _ _ found _) =
+      let test : ltb value (2 ^ 31) ≡ true = grind_qf only small in
+      absurd (cc only (rw test at found))
+
+  pub is_constant : {value : ℕ} {written : Mir.Operand}
+      → 2 ^ 31 ≤ value
+      → IsOperand frame value written
+      → (own : Constant) × (constant_at frame.store value ≡ some own)
+        × (ty : Mir.Ty) × IsType frame own.ty ty
+        × (written ≡ Mir.constant ty own.bits)
+  is_constant large (of_position small _) = absurd (omega only (large, small))
+  is_constant _ (of_constant own ty found typed) = (own, found, ty, typed, refl)
+
+  pub pointer_or_steps : {value term : ℕ} {place : Mir.Place}
+      → PointsTo frame value term place
+      → ((written : Mir.Operand) × IsOperand frame value written
+          × (ty : Mir.Ty) × (place ≡ Mir.deref written ty))
+        ⊎ ((value < 2 ^ 31) × ((at frame value).folds ≡ true) × Steps frame (at frame value) place)
+  pointer_or_steps (by_pointer {pointer} {ty} is_operand _) = inl (pointer, is_operand, ty, refl)
+  pointer_or_steps (by_folding small folds steps _) = inr (small, folds, steps)
+
+  mod _ (locals : Locals) where
+    mutual
+      pub is_laid_out : {value term : ℕ} {place : Mir.Place}
+          → PointsTo frame value term place
+          → ¬ (Overflows frame.context locals place)
+      is_laid_out (by_pointer _ (_, _, is_own, _, has_layout)) lacks =
+          cc only (rw (same_found is_own lacks.is_concrete, lacks.has_none) at has_layout)
+      is_laid_out (by_folding _ _ steps _) lacks = step_is_laid_out steps lacks
+
+      pub step_is_laid_out : {row : Instruction} {place : Mir.Place}
+          → Steps frame row place
+          → ¬ (Overflows frame.context locals place)
+      step_is_laid_out (to_field _ points) lacks = is_laid_out points lacks
+      step_is_laid_out (to_element _ points _) lacks = is_laid_out points lacks
+      step_is_laid_out (to_further _ points _) lacks = is_laid_out points lacks
+
+    pub located_type : {value term : ℕ} {place : Mir.Place} (found : Found)
+        → (frame.context.declarations.target ≡ x86_64) × (frame.reading.is_open ≡ false)
+        → PointsTo frame value term place
+        → Locates frame.context locals place found
+        → frame.reading.value term ≡ some found.1
+    located_type _ _ (by_pointer _ (_, has, same, _, _)) (_, typed) = has ∙ sym same ∙ typed
+    located_type found (for_x86, _) (by_folding {place} _ _ _ (inl (_, has, _, each))) locates =
+        rw (each found.1 (type_of_located frame.context locals for_x86 place found locates)) has
+    located_type _ (_, closed) (by_folding _ _ _ (inr (never, _, _))) _ =
+        absurd (cc only (closed, never))
+
+-- ## Loans
+
+mod _ {source : Source} {r : Reader} {here : ℕ} (ready : IsReady source r here) where
+  abbrev frame : Frame
+  frame = frame_in source
+
+  mod _ {it : Run} {plan : Plan} (fits : Fits source it plan r here) (before : Ready) (value : ℕ)
+      (made : is_made r value ≡ true) (is_ready : before value ≡ true) where
+    pub usable_is_lent :
+        here ≤ last_use frame value
+        → IsIn (loan_of frame plan value) (loans_at frame plan before here)
+    usable_is_lent used = in_loans frame plan (record {
+      is_inside = made_is_inside ready value made;
+      is_made = (fits.same_values value (ready.made value made).0).0 ∙ made;
+      user = value;
+      user_is_inside = made_is_inside ready value made;
+      is_needed = rw is_ready (grind_qf only);
+      lasts =
+          let (early, is_value) = ready.made value made in
+          rw ((fits.same_values value early).1 made)
+            (lasts_while_used ready value here _ is_value.may_stay used);
+    })
+
+    pub place_is_lent : (place : Mir.Place)
+        → (at frame value).folds ≡ true
+        → Steps frame (at frame value) place
+        → AreLent it (locals_in place) (loans_at frame plan before here)
+    place_is_lent _ folds steps local read =
+        let under =
+          step_is_under ready {fuel = value} local (omega only, made, folds) refl steps read in
+        let (was, scalar) = under.was_made in
+        let (early, is_value) = ready.made under.value was in
+        let (same, owner) = fits.same_values under.value early in
+        (loan_of frame plan under.value,
+          in_loans frame plan (record {
+            is_inside = made_is_inside ready under.value was;
+            is_made = same ∙ was;
+            user = value;
+            user_is_inside = made_is_inside ready value made;
+            is_needed = rw (is_ready, under.is_read) (grind_qf only);
+            lasts = rw (owner was, scalar_is_own ready under.value _ scalar is_value.may_stay);
+          }),
+          rw under.is_it.1 (sym under.is_it.0))
+
+-- A place is where it is, whatever its alignment.
+mod _ (context : Context) (locals : Locals) where
+  pub overflows_either : (kind : Bool) (place : Mir.Place)
+      → Overflows context locals (aligned_as kind place)
+      → Overflows context locals place
+  overflows_either true _ it = it
+  overflows_either false _ it = it
+
+  pub locates_either : (kind : Bool) (place : Mir.Place) (found : Found)
+      → Locates context locals (aligned_as kind place) found
+      → Locates context locals place found
+  locates_either true _ _ it = it
+  locates_either false _ _ it = it

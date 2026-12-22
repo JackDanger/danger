@@ -1,0 +1,504 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Parts to bytes. Each function writes at `at` and answers where it ended.
+
+ghost {
+  from Rattle.parts.specs.Lay use
+    fields, has_rex, high_bits, lay, lay_disp, lay_head, lay_mem, lay_operands, lay_prefix, lay_rm,
+    lay_start, lay_tail, lay_vex, little, mem_numbers, mode_of, numbers, opcode_of, optionally,
+    prefix_bits, rex_bits, rm_numbers, roomy, scale_bits, short
+};
+ghost { from Rattle.parts.specs.Spells use Real, RealMem, RealRm, Wrote };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::forms::{bits32, fits8};
+use machine::{Reg, Scale};
+use parts::{Operands, Parts, Prefix, Trailer};
+use x64::{Mem, Rm};
+
+fn put(out: &mut [u8], at: usize, byte: u8) -> usize
+    requires { at + 1 ≤ length out.old }
+    ensures { Wrote out.old at (byte ∷ []) out.new result }
+{
+    out[at] = byte;
+    at + 1
+}
+
+/// The low `count` bytes, little-endian.
+fn little(out: &mut [u8], at: usize, count: usize, bits: u64) -> usize
+    requires { at + count ≤ length out.old }
+    ensures { Wrote out.old at (little count bits []) out.new result }
+{
+    let mut rest = bits;
+    let mut end = at;
+    while end < at + count {
+        end = put(out, end, (rest & 0xFF) as u8);
+        rest >>= 8;
+    }
+    end
+}
+
+/// ModRM and SIB alike: two bits, and the low three bits of two numbers.
+fn fields(top: u32, middle: u32, low: u32) -> u8
+    requires { top < 4 }
+    ensures { result ≡ fields top middle low }
+{
+    (top << 6 | (middle & 7) << 3 | low & 7) as u8
+}
+
+/// R, X and B of REX: the high bits of the three register numbers.
+fn high_bits(reg: u32, index: u32, base: u32) -> u8
+    requires { (reg < 16) × (index < 16) × (base < 16) }
+    ensures { result ≡ high_bits (reg, index, base) }
+{
+    ((reg >> 3) << 2 | (index >> 3) << 1 | base >> 3) as u8
+}
+
+fn mem_rxb(reg: u32, mem: &Mem) -> u8
+    requires { (reg < 16) × RealMem mem.now }
+    ensures { result ≡ high_bits (mem_numbers reg mem.now) }
+{
+    match *mem {
+        Mem::Base { base, .. } => high_bits(reg, 0, base.n),
+        Mem::Indexed { base, index, .. } => high_bits(reg, index.n, base.n),
+        Mem::Scaled { index, .. } => high_bits(reg, index.n, 0),
+    }
+}
+
+fn rm_rxb(reg: u32, rm: &Rm) -> u8
+    requires { (reg < 16) × RealRm rm.now }
+    ensures { result ≡ high_bits (rm_numbers reg rm.now) }
+{
+    match rm {
+        Rm::Reg { reg: other } => high_bits(reg, 0, other.n),
+        Rm::Mem { mem } => mem_rxb(reg, mem),
+    }
+}
+
+fn rex_rxb(operands: &Operands) -> u8
+    requires { Real operands.now }
+    ensures { result ≡ high_bits (numbers operands.now) }
+{
+    match operands {
+        Operands::None | Operands::Missing | Operands::VexAlone => 0,
+        Operands::InOpcode { reg } => high_bits(0, 0, *reg),
+        Operands::ModRm { reg, rm } | Operands::Vex { reg, rm, .. } => rm_rxb(*reg, rm),
+        Operands::Rip { reg } => high_bits(*reg, 0, 0),
+    }
+}
+
+fn put_prefix(out: &mut [u8], at: usize, prefix: Prefix) -> usize
+    requires { at + 2 ≤ length out.old }
+    ensures { Wrote out.old at (lay_prefix prefix []) out.new result }
+{
+    match prefix {
+        Prefix::Bare => at,
+        Prefix::P66 => put(out, at, 0x66),
+        Prefix::PF2 => put(out, at, 0xF2),
+        Prefix::PF3 => put(out, at, 0xF3),
+        Prefix::Lock => put(out, at, 0xF0),
+        Prefix::ShortLock => {
+            let end = put(out, at, 0xF0);
+            put(out, end, 0x66)
+        }
+    }
+}
+
+fn put_rex(out: &mut [u8], at: usize, force_rex: bool, wide: bool, operands: &Operands) -> usize
+    requires real_operands { Real operands.now }
+    requires room { at + 1 ≤ length out.old }
+    ensures {
+        Wrote out.old at
+          (optionally
+            (has_rex force_rex wide (numbers operands.now))
+            (0x40 + rex_bits wide (numbers operands.now))
+            [])
+          out.new result
+    }
+{
+    let bits = (wide as u8) << 3 | rex_rxb(operands);
+    if force_rex || bits != 0 {
+        put(out, at, 0x40 | bits)
+    } else {
+        at
+    }
+}
+
+/// The opcode, with the register that it holds.
+fn full_opcode(opcode: u16, operands: &Operands) -> u16
+    requires { T (roomy opcode operands.now) }
+    ensures { result ≡ opcode_of opcode operands.now }
+{
+    match *operands {
+        Operands::InOpcode { reg } => opcode + (reg & 7) as u16,
+        _ => opcode,
+    }
+}
+
+fn put_opcode(out: &mut [u8], at: usize, opcode: u16) -> usize
+    requires { at + 3 ≤ length out.old }
+    ensures {
+        Wrote out.old at
+          (optionally
+            (ltb 255 opcode)
+            0x0f
+            (optionally (ltb 0x0fff opcode) (opcode / 256) (opcode % 256 ∷ [])))
+          out.new result
+    }
+{
+    let end = if opcode > 0xFF {
+        put(out, at, 0x0F)
+    } else {
+        at
+    };
+    let end = if opcode > 0x0FFF {
+        put(out, end, (opcode >> 8) as u8)
+    } else {
+        end
+    };
+    put(out, end, (opcode & 0xFF) as u8)
+}
+
+/// The mod bits of ModRM, which say how the displacement is written: 0 not at all, 1 as a byte, 2
+/// in full. `rbp` and `r13` have no form without one. 3 names a register.
+fn mode(base: Reg, disp: i32) -> u32
+    ensures { result ≡ mode_of base.n disp }
+{
+    if disp == 0 && base.n & 7 != 5 {
+        0
+    } else if fits8(disp) {
+        1
+    } else {
+        2
+    }
+}
+
+fn displacement(out: &mut [u8], at: usize, mode: u32, disp: i32) -> usize
+    requires { at + 4 ≤ length out.old }
+    ensures { Wrote out.old at (lay_disp mode disp []) out.new result }
+{
+    match mode {
+        0 => at,
+        1 => little(out, at, 1, bits32(disp) as u64),
+        _ => little(out, at, 4, bits32(disp) as u64),
+    }
+}
+
+fn scale_bits(scale: Scale) -> u32
+    ensures { result ≡ scale_bits scale }
+{
+    scale as u32
+}
+
+/// ModRM's r/m bits that call for a SIB byte, SIB's index bits for no index, and its base bits for no base.
+const SIB: u32 = 4;
+
+const NO_INDEX: u32 = 4;
+
+const NO_BASE: u32 = 5;
+
+fn address(out: &mut [u8], at: usize, reg: u32, mem: &Mem) -> usize
+    requires { at + 6 ≤ length out.old }
+    ensures { Wrote out.old at (lay_mem reg mem.now []) out.new result }
+{
+    match *mem {
+        Mem::Base { base, disp } => {
+            let mode = mode(base, disp);
+            let mut end = put(out, at, fields(mode, reg, base.n));
+            if base.n & 7 == SIB {
+                end = put(out, end, fields(0, NO_INDEX, base.n));
+            }
+            displacement(out, end, mode, disp)
+        }
+        Mem::Indexed {
+            base,
+            index,
+            scale,
+            disp,
+        } => {
+            let mode = mode(base, disp);
+            let end = put(out, at, fields(mode, reg, SIB));
+            let end = put(out, end, fields(scale_bits(scale), index.n, base.n));
+            displacement(out, end, mode, disp)
+        }
+        Mem::Scaled { index, scale, disp } => {
+            let end = put(out, at, fields(0, reg, SIB));
+            let end = put(out, end, fields(scale_bits(scale), index.n, NO_BASE));
+            displacement(out, end, 2, disp)
+        }
+    }
+}
+
+fn modrm(out: &mut [u8], at: usize, reg: u32, rm: &Rm) -> usize
+    requires { at + 6 ≤ length out.old }
+    ensures { Wrote out.old at (lay_rm reg rm.now []) out.new result }
+{
+    match rm {
+        Rm::Reg { reg: other } => put(out, at, fields(3, reg, other.n)),
+        Rm::Mem { mem } => address(out, at, reg, mem),
+    }
+}
+
+fn put_operands(out: &mut [u8], at: usize, operands: &Operands) -> usize
+    requires { at + 6 ≤ length out.old }
+    ensures { Wrote out.old at (lay_operands operands.now []) out.new result }
+{
+    match operands {
+        Operands::None | Operands::InOpcode { .. } | Operands::Missing | Operands::VexAlone => at,
+        Operands::ModRm { reg, rm } | Operands::Vex { reg, rm, .. } => modrm(out, at, *reg, rm),
+        Operands::Rip { reg } => put(out, at, fields(0, *reg, NO_BASE)),
+    }
+}
+
+fn put_tail(out: &mut [u8], at: usize, tail: Trailer) -> usize
+    requires { at + length (lay_tail tail []) ≤ length out.old }
+    ensures { Wrote out.old at (lay_tail tail []) out.new result }
+{
+    match tail {
+        Trailer::None => at,
+        Trailer::One { bits } => put(out, at, bits),
+        Trailer::Two { bits } => little(out, at, 2, bits as u64),
+        Trailer::Four { bits } => little(out, at, 4, bits as u64),
+        Trailer::Eight { bits } => little(out, at, 8, bits),
+    }
+}
+
+/// The two bits by which VEX names a prefix.
+fn prefix_bits(prefix: Prefix) -> u8
+    ensures { result ≡ prefix_bits prefix }
+{
+    match prefix {
+        Prefix::Bare | Prefix::Lock => 0,
+        Prefix::P66 | Prefix::ShortLock => 1,
+        Prefix::PF3 => 2,
+        Prefix::PF2 => 3,
+    }
+}
+
+/// VEX in two bytes or three, and the opcode. R, X, B and `second` are inverted.
+fn put_vex(out: &mut [u8], at: usize, parts: &Parts, second: u32, long: bool) -> usize
+    requires { Real parts.now.operands × (second < 16) × (at + 4 ≤ length out.old) }
+    ensures {
+        Wrote out.old at
+          (lay_vex parts.now.prefix parts.now.rex_w
+            (numbers parts.now.operands)
+            second long parts.now.opcode [])
+          out.new result
+    }
+{
+    let map = (parts.opcode >> 8 & 0x1F) as u8;
+    let high = 7 - rex_rxb(&parts.operands);
+    let last = ((15 - second) as u8) << 3 | (long as u8) << 2 | prefix_bits(parts.prefix);
+    let end = if map == 1 && high & 3 == 3 && !parts.rex_w {
+        let end = put(out, at, 0xC5);
+        put(out, end, (high >> 2) << 7 | last)
+    } else {
+        let end = put(out, at, 0xC4);
+        let end = put(out, end, high << 5 | map);
+        put(out, end, (parts.rex_w as u8) << 7 | last)
+    };
+    put(out, end, (parts.opcode & 0xFF) as u8)
+}
+
+/// All that stands before ModRM.
+fn put_head(out: &mut [u8], at: usize, parts: &Parts) -> usize
+    requires {
+        Real parts.now.operands
+        × T (roomy parts.now.opcode parts.now.operands)
+        × (at + 6 ≤ length out.old)
+    }
+    ensures {
+        Wrote out.old at
+          (lay_start parts.now.prefix parts.now.force_rex parts.now.rex_w parts.now.operands
+            parts.now.opcode [])
+          out.new result
+    }
+{
+    if let Operands::Vex { second, long, .. } = parts.operands {
+        return put_vex(out, at, parts, second, long);
+    }
+    if let Operands::VexAlone = parts.operands {
+        return put_vex(out, at, parts, 0, false);
+    }
+    let end = put_prefix(out, at, parts.prefix);
+    let end = put_rex(out, end, parts.force_rex, parts.rex_w, &parts.operands);
+    put_opcode(out, end, full_opcode(parts.opcode, &parts.operands))
+}
+
+pub fn emit(parts: &Parts, out: &mut [u8], at: usize) -> usize
+    requires real_operands { Real parts.now.operands }
+    requires roomy { T (roomy parts.now.opcode parts.now.operands) }
+    requires short_tail { T (short parts.now.prefix parts.now.operands parts.now.tail) }
+    requires room { at + 15 ≤ length out.old }
+    ensures { Wrote out.old at (lay parts.now []) out.new result }
+{
+    let end = put_head(out, at, parts);
+    let end = put_operands(out, end, &parts.operands);
+    put_tail(out, end, parts.tail)
+}
+
+fn displacement_len(mode: u32) -> usize
+    ensures len { (disp : ℤ) → length (lay_disp mode disp []) ≡ result }
+    ensures small { result ≤ 4 }
+{
+    match mode {
+        0 => 0,
+        1 => 1,
+        _ => 4,
+    }
+}
+
+fn mem_len(mem: &Mem) -> usize
+    ensures len { (reg : ℕ) → length (lay_mem reg mem.now []) ≡ result }
+    ensures small { result ≤ 6 }
+{
+    match *mem {
+        Mem::Base { base, disp } => {
+            let disp_len = displacement_len(mode(base, disp));
+            if base.n & 7 == SIB {
+                2 + disp_len
+            } else {
+                1 + disp_len
+            }
+        }
+        Mem::Indexed { base, disp, .. } => 2 + displacement_len(mode(base, disp)),
+        Mem::Scaled { .. } => 6,
+    }
+}
+
+fn rm_len(rm: &Rm) -> usize
+    ensures len { (reg : ℕ) → length (lay_rm reg rm.now []) ≡ result }
+    ensures small { result ≤ 6 }
+{
+    match rm {
+        Rm::Reg { .. } => 1,
+        Rm::Mem { mem } => mem_len(mem),
+    }
+}
+
+fn operands_len(operands: &Operands) -> usize
+    ensures len { result ≡ length (lay_operands operands.now []) }
+    ensures small { result ≤ 6 }
+{
+    match operands {
+        Operands::None | Operands::InOpcode { .. } | Operands::Missing | Operands::VexAlone => 0,
+        Operands::ModRm { rm, .. } | Operands::Vex { rm, .. } => rm_len(rm),
+        Operands::Rip { .. } => 1,
+    }
+}
+
+fn tail_len(tail: Trailer) -> usize
+    ensures len { result ≡ length (lay_tail tail []) }
+    ensures small { result ≤ 8 }
+{
+    match tail {
+        Trailer::None => 0,
+        Trailer::One { .. } => 1,
+        Trailer::Two { .. } => 2,
+        Trailer::Four { .. } => 4,
+        Trailer::Eight { .. } => 8,
+    }
+}
+
+fn prefix_len(prefix: Prefix) -> usize
+    ensures len { result ≡ length (lay_prefix prefix []) }
+    ensures small { result ≤ 2 }
+{
+    match prefix {
+        Prefix::Bare => 0,
+        Prefix::P66 | Prefix::PF2 | Prefix::PF3 | Prefix::Lock => 1,
+        Prefix::ShortLock => 2,
+    }
+}
+
+fn opcode_len(opcode: u16) -> usize
+    ensures len {
+        result ≡ length (
+          optionally
+            (ltb 255 opcode)
+            0x0f
+            (optionally (ltb 0x0fff opcode) (opcode / 256) (opcode % 256 ∷ [])))
+    }
+    ensures small { result ≤ 3 }
+{
+    if opcode > 0x0FFF {
+        3
+    } else if opcode > 0xFF {
+        2
+    } else {
+        1
+    }
+}
+
+fn has_rex(force_rex: bool, wide: bool, operands: &Operands) -> bool
+    requires { Real operands.now }
+    ensures { result ≡ has_rex force_rex wide (numbers operands.now) }
+{
+    let bits = (wide as u8) << 3 | rex_rxb(operands);
+    force_rex || bits != 0
+}
+
+/// A head that is not VEX's.
+fn plain_len(parts: &Parts) -> usize
+    requires { Real parts.now.operands × T (roomy parts.now.opcode parts.now.operands) }
+    ensures len {
+        result ≡ length (
+          lay_head parts.now.prefix parts.now.force_rex parts.now.rex_w
+            (numbers parts.now.operands)
+            (opcode_of parts.now.opcode parts.now.operands)
+            [])
+    }
+    ensures small { result ≤ 6 }
+{
+    prefix_len(parts.prefix)
+        + has_rex(parts.force_rex, parts.rex_w, &parts.operands) as usize
+        + opcode_len(full_opcode(parts.opcode, &parts.operands))
+}
+
+fn vex_len(parts: &Parts) -> usize
+    requires { Real parts.now.operands }
+    ensures len {
+        (second : ℕ) (long : Bool)
+        → length (
+            lay_vex parts.now.prefix parts.now.rex_w
+              (numbers parts.now.operands)
+              second long parts.now.opcode [])
+          ≡ result
+    }
+    ensures small { result ≤ 5 }
+{
+    let high = 7 - rex_rxb(&parts.operands);
+    if parts.opcode >> 8 & 0x1F == 1 && high & 3 == 3 && !parts.rex_w {
+        3
+    } else {
+        4
+    }
+}
+
+fn head_len(parts: &Parts) -> usize
+    requires { Real parts.now.operands × T (roomy parts.now.opcode parts.now.operands) }
+    ensures len {
+        result ≡ length (
+          lay_start parts.now.prefix parts.now.force_rex parts.now.rex_w parts.now.operands
+            parts.now.opcode [])
+    }
+    ensures small { result ≤ 6 }
+{
+    match parts.operands {
+        Operands::Vex { .. } | Operands::VexAlone => vex_len(parts),
+        Operands::None
+        | Operands::InOpcode { .. }
+        | Operands::ModRm { .. }
+        | Operands::Rip { .. }
+        | Operands::Missing => plain_len(parts),
+    }
+}
+
+/// How many bytes `emit` writes.
+pub fn len(parts: &Parts) -> usize
+    requires { Real parts.now.operands × T (roomy parts.now.opcode parts.now.operands) }
+    ensures { result ≡ length (lay parts.now []) }
+{
+    head_len(parts) + operands_len(&parts.operands) + tail_len(parts.tail)
+}

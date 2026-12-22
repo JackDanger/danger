@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one more read or write does to the calls so far.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.cat.specs use Behind, Copying, HasFailed, IsDone, Lags, has_succeeded, is_copying
+from Rattle.std.specs.System.Io use
+    Exchange, Reads, StartsWith, Writes, bytes_in, bytes_out, bytes_read, count_of, decode,
+    is_transfer
+from Rattle.std.specs.Lemmas.Io use
+    all_and_one_more, append_assoc, append_nothing, count_is, is_a_read, is_a_write, or_true,
+    read_adds_input, read_adds_no_output, take-drop, write_adds_no_input, write_adds_output
+from Rattle.std.types use io-Errno
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from native.List use drop, length, replicate, take
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub as_error : ℕ → Result ℕ io-Errno
+as_error error = Err (record { field-0 = error })
+
+pub drop_shortens : (count : ℕ) (bytes : List ℕ) → length (drop count bytes) ≤ length bytes
+drop_shortens zero _ = omega
+drop_shortens (suc _) [] = omega
+drop_shortens (suc count) (_ ∷ rest) = omega (drop_shortens count rest)
+
+pub take_shortens : (count : ℕ) (bytes : List ℕ) → length (take count bytes) ≤ length bytes
+take_shortens zero _ = omega
+take_shortens (suc _) [] = omega
+take_shortens (suc count) (_ ∷ rest) = omega (take_shortens count rest)
+
+mod _ (io after : List Exchange) where
+  still_copying : (call : Exchange)
+      → io ++ [ call ] ≡ after
+      → is_copying call ≡ true
+      → all is_copying after ≡ all is_copying io
+  still_copying call is_next copies =
+      ap (all is_copying) (sym is_next) ∙ all_and_one_more is_copying io call copies
+
+  still_succeeding : {count : ℕ} (call : Exchange)
+      → io ++ [ call ] ≡ after
+      → call.result ≡ pos count
+      → all has_succeeded after ≡ all has_succeeded io
+  still_succeeding call is_next answered =
+      ap (all has_succeeded) (sym is_next)
+      ∙ all_and_one_more has_succeeded io call
+          λ i. has_succeeded (record call { result = answered i })
+
+  reading_copies : {size : ℕ} (it : Reads 0 size io after) → is_copying it.call ≡ true
+  reading_copies it = ap (◌|| is_transfer "write" 1 it.call) (is_a_read it)
+
+  writing_copies : {bytes : List ℕ} (it : Writes 1 bytes io after) → is_copying it.call ≡ true
+  writing_copies it = ap (is_transfer "read" 0 it.call ||◌) (is_a_write it) ∙ or_true _
+
+  after_read :
+      {size : ℕ} (it : Reads 0 size io after) → Lags io [] → Lags after (bytes_read it.call)
+  after_read it before = (still_copying it.call it.is_next (reading_copies it) ∙ before.0,
+      ap (◌++ bytes_read it.call) (read_adds_no_output it 1 ∙ before.1) ∙ sym (read_adds_input it))
+
+  after_write : {waiting : List ℕ} (it : Writes 1 waiting io after)
+      → Lags io waiting
+      → Lags after (drop (count_of it.call) waiting)
+  after_write {waiting} it before =
+      let count = count_of it.call in
+      (still_copying it.call it.is_next (writing_copies it) ∙ before.0,
+        ap (◌++ drop count waiting) (write_adds_output it)
+          ∙ append_assoc (bytes_out 1 io) _ _
+          ∙ ap (bytes_out 1 io ++◌) (take-drop count waiting)
+          ∙ before.1
+          ∙ sym (write_adds_no_input it 0 ∙ append_nothing (bytes_in 0 io)))
+
+  pub read_copies :
+      (size : ℕ) → Behind io [] × (size ≡ 4096) → Reads 0 size io after → Copying after
+  read_copies size (behind, is_full) it =
+      (bytes_read it.call, after_read it behind.0, omega only (it.has_bytes, it.at_most, is_full))
+
+  pub write_copies : (waiting : List ℕ)
+      → Behind io waiting × (length waiting ≤ 4096)
+      → Writes 1 waiting io after
+      → Copying after
+  write_copies waiting (behind, few) it =
+      let count = count_of it.call in
+      (drop count waiting, after_write it behind.0, omega only (drop_shortens count waiting, few))
+
+  mod _ (result : Result ℕ io-Errno) where
+    abbrev pub Outcome : (IfOk : ℕ → Type 0) → Type 0
+    Outcome IfOk =
+        ((count : ℕ) × (result ≡ Ok count) × IfOk count)
+        ⊎ ((error : io-Errno) × (result ≡ Err error) × HasFailed after)
+
+    by_answer : (IfOk : ℕ → Type 0) (call : Exchange) (answer : ℤ)
+        → io ++ [ call ] ≡ after
+        → is_copying call ≡ true
+        → call.result ≡ answer
+        → result ≡ decode Ok as_error answer
+        → ((count : ℕ) → call.result ≡ pos count → IfOk count)
+        → Outcome IfOk
+    by_answer _ _ (pos count) _ _ answered is if_ok = inl (count, is, if_ok count answered)
+    by_answer _ call (negsuc error) is_next copies answered is _ =
+        inr (_, is, (io, call, is_next, (copies, error, answered)))
+
+    pub was_read : (size : ℕ) (buffer : List ℕ)
+        → Behind io []
+        → (it : Reads 0 size io after) × StartsWith buffer it.call
+          × (result ≡ decode Ok as_error it.call.result)
+        → Outcome λ count. Behind after (take count buffer) × (count ≡ 0 → IsDone after)
+    was_read _ buffer before (it, starts, is) =
+        by_answer _ it.call it.call.result it.is_next (reading_copies it) refl is λ count answered.
+          let behind : Behind after (take count buffer) =
+            subst (Behind after)
+              (sym starts ∙ ap (λ n. take n buffer) (count_is it.call count answered))
+              (after_read it before.0, still_succeeding it.call it.is_next answered ∙ before.1) in
+          (behind,
+            λ is_zero. ((io, it.call, it.is_next, (is_a_read it, answered ∙ ap pos is_zero)),
+              subst (λ n. Behind after (take n buffer)) is_zero behind))
+
+    pub was_written : (waiting : List ℕ)
+        → Behind io waiting
+        → (it : Writes 1 waiting io after) × (result ≡ decode Ok as_error it.call.result)
+        → Outcome λ count. Behind after (drop count waiting)
+    was_written waiting before (it, is) =
+        by_answer _ it.call it.call.result it.is_next (writing_copies it) refl is λ count answered.
+          subst (λ n. Behind after (drop n waiting)) (count_is it.call count answered)
+            (after_write it before.0, still_succeeding it.call it.is_next answered ∙ before.1)
+
+pub empty_if_no_length : (bytes : List ℕ) → length bytes ≡ 0 → bytes ≡ []
+empty_if_no_length [] _ = refl
+empty_if_no_length (_ ∷ _) empty = absurd omega
+
+pub length-replicate : (count byte : ℕ) → length (replicate count byte) ≡ count
+unfolding replicate
+length-replicate zero _ = refl
+length-replicate (suc count) byte = ap suc (length-replicate count byte)
+
+abbrev a_read : (bytes : List ℕ) → Exchange
+a_read bytes = record {
+  request = record { name = "read"; arguments = [ 0, 8192 ]; sent = [] };
+  received = [ bytes ];
+  result = pos (length bytes);
+}
+
+-- `main`'s contract rejects a program that reads and never writes.
+must_write :
+    (bytes : List ℕ) → 4096 < length (bytes_read (a_read bytes)) → Copying [ a_read bytes ] → ⊥
+must_write bytes many (_, behind, few) =
+    absurd
+      (omega only (many, few, ap length (behind.1 ∙ append_nothing (bytes_read (a_read bytes)))))
+
+abbrev after_a_failure : List Exchange
+after_a_failure = [ record (a_read []) { result = negsuc 103 }, a_read [] ]
+
+-- It also rejects status 0 after a failed read, though the next gave 0 and nothing is unwritten.
+must_report : IsDone after_a_failure → ⊥
+must_report (_, behind) = let failed : false ≡ true = behind.1 in absurd (cc only failed)
+
+has_written_all : Lags after_a_failure []
+has_written_all = (refl, refl)

@@ -1,0 +1,229 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Optimizes Mid. `README.md` gives the order of the stages. Each works on SSA form (`ssa`) and is
+//! cleaned up by value numbering (`walk`), dead code elimination and `tidy`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod analyses;
+mod blocks;
+mod branches;
+mod cleanup;
+mod diamonds;
+pub mod edit;
+mod link;
+mod mates;
+mod motion;
+pub mod pool;
+pub mod sink;
+mod ssa;
+mod stages;
+mod steps;
+mod unroll;
+mod values;
+mod walk;
+
+ghost { from Rattle.equation_func.specs.Views use StateOk };
+ghost { from Rattle.mid.specs.Graph use graph };
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost { from Rattle.mid.specs.Meaning use meaning };
+ghost { from Rattle.simplify.specs.Bounds.Lent use SavedSized, ScratchSized };
+ghost { from Rattle.wide_run.specs.Run use ◌⊑◌ };
+
+use branches::{costly, either, ends};
+use check_reshape::Origin;
+use cleanup::{dead, stores, tidy};
+use equation_func::Tables as Equations;
+use mid::{BLOCKS, Func, INSTS, LaneSet};
+use mid_func::shape;
+use motion::{carried, hoist, hoist_check, singles};
+use refusal::Outcome;
+pub use ssa::roles::PHIS;
+use stages::optimize;
+use steps::keep::note_check;
+pub use steps::skipped;
+use steps::skipped::{Check, Skipped};
+pub use steps::vectors::{Saved, outcome_after};
+use values::ranges;
+
+/// How much the pass is to try.
+#[derive(Clone, Copy)]
+pub struct Effort {
+    pub unrolls: bool,
+    pub vectorizes: bool,
+    /// Whether each exit of a loop gets a block of its own.
+    pub parts_exits: bool,
+    /// What unrolling may add to a function, in the units of `measure`.
+    pub unroll_growth: u32,
+}
+
+/// The tables that the pass works in, made once and lent for each function.
+#[derive(Drop)]
+pub struct Scratch {
+    pub analyses: analyses::Analyses,
+    pub roles: ssa::roles::Roles,
+    pub origins: [Origin; BLOCKS],
+    /// How many rounds of threading are to run, if each finds work, for what is left to flatten.
+    pub rounds_due: u32,
+    pub outcome: Outcome,
+    pub skipped: Skipped,
+    /// A step has left tables that are of no function, so none may run until `Saved` goes back.
+    pub stopped: bool,
+    pub ssa: ssa::Tables,
+    pub ssa_check: ssa::check::Tables,
+    pub tidy: tidy::Tables,
+    pub walk: walk::state::Tables,
+    pub lookup: walk::deciding::lookup::Tables,
+    pub dead: dead::Tables,
+    pub hoist: hoist::Tables,
+    pub hoist_check: hoist_check::Tables,
+    pub stores: stores::Tables,
+    pub forgotten: cleanup::forgotten::Tables,
+    pub blank: cleanup::blank::Tables,
+    pub loose: cleanup::loose::Tables,
+    pub ranges: ranges::Ranges,
+    pub unroll: unroll::counted::Tables,
+    pub plans: carried::Plans,
+    pub singles: singles::Tables,
+    pub sink: sink::Tables,
+    pub sink_check: sink::check::Lists,
+    pub vector: vector::Tables,
+    pub idle: loops::idle::Tables,
+    pub packs: sink::packs::Tables,
+    pub merged: sink::merged::Tables,
+    pub classes: cleanup::classes::Tables,
+    pub recurrences: diamonds::recurrences::Recurrences,
+    pub maps: diamonds::maps::Maps,
+    pub threaded: diamonds::Threaded,
+    /// The copies of a loop's blocks, and those of its last turn.
+    pub twins: unroll::peel::Twins,
+    pub last_turn: unroll::peel::Twins,
+    /// For one step at a time.
+    pub marks: analyses::marks::Marks,
+    /// The rows of the copies that are to go word by word.
+    pub parted: [expand::parted::Batches; INSTS],
+    pub either: either::Tables,
+    pub costly: costly::Tables,
+    pub ends: ends::Tables,
+    pub versions: motion::versions::plan::Plan,
+    pub pool: pool::carry::Tables,
+    /// Whether the function went back to what it was before some stage.
+    pub went_back: bool,
+    /// Whether stores of words that may hold anything may still make earlier stores dead.
+    pub keeps_blanks: bool,
+    /// Whether the next round of threading ends by peeling the loops that write no memory.
+    pub peels_still: bool,
+    /// Whether the pass is to stop where a switch only picks numbers, and whether it did.
+    pub seeks_tables: bool,
+    pub found_tables: bool,
+}
+
+impl Scratch {
+    /// Has the next `simplify` stop after its first rounds, if a switch only picks numbers then.
+    pub fn seek_tables(&mut self, seeks: bool)
+        requires { ScratchSized self.old }
+        ensures { ScratchSized self.new }
+    {
+        self.seeks_tables = seeks;
+        self.found_tables = false;
+    }
+
+    /// Whether the last `simplify` stopped there.
+    pub fn found_tables(&self) -> bool {
+        self.found_tables
+    }
+}
+
+impl Scratch {
+    /// What the latest run left out.
+    pub fn skipped(&self) -> Skipped {
+        self.skipped
+    }
+}
+
+/// Optimizes `f` as far as `effort` says, building in `spare`. A step that finds no room for its
+/// result is skipped. If a check fails, or SSA form cannot be built, a stage on loops is undone and
+/// skipped, and elsewhere the pass stops there. `f` is valid in every case, and doesn't depend on
+/// what the tables held. A refusal reports that a check failed, or that the pass stopped.
+pub fn simplify<level l>(
+    f: &mut Func,
+    spare: &mut Func,
+    back: &mut Saved,
+    s: &mut Scratch,
+    eq: &mut Equations,
+    effort: Effort,
+    lanes: LaneSet,
+) -> Outcome
+where
+    l >= 1,
+    logic l
+    requires {
+        Sized f.old
+        × Sized spare.old
+        × ScratchSized s.old
+        × StateOk eq.old.state
+        × SavedSized back.old
+    }
+    ensures sized_state_ok {
+        Sized f.new
+        × Sized spare.new
+        × ScratchSized s.new
+        × StateOk eq.new.state
+        × SavedSized back.new
+    }
+    ensures refines { meaning (graph f.old) ⊑ meaning (graph f.new) }
+{
+    s.walk.forget_hints();
+    s.walk.lanes = lanes;
+    s.unroll.nplans = 0;
+    s.unroll.grown = 0;
+    s.unroll.allowed = effort.unroll_growth;
+    s.unroll.widened = false;
+    s.outcome = Outcome::Ok;
+    s.skipped = skipped::NONE;
+    s.stopped = false;
+    s.went_back = false;
+    s.keeps_blanks = true;
+    s.forgotten.seen = 0;
+    s.lookup.was_tried = false;
+    s.peels_still = effort.unrolls;
+    if note_check(s, Check::WellFormed, shape::fits(f)) {
+        optimize(f, spare, back, s, eq, effort);
+    }
+    s.outcome
+}
+
+/// Runs the one step that drops the stores of words which may hold anything.
+pub fn drop_blanks<level l>(f: &mut Func, s: &mut Scratch)
+where
+    l >= 1,
+    logic l
+    requires { Sized f.old × ScratchSized s.old }
+    ensures sized { Sized f.new × ScratchSized s.new }
+    ensures refines { meaning (graph f.old) ⊑ meaning (graph f.new) }
+{
+    if shape::fits(f) {
+        steps::tidying::drop_blanks(f, s);
+    }
+}
+
+/// Runs the one step that drops idle loops.
+pub fn drop_idle_loops<level l>(f: &mut Func, spare: &mut Func, s: &mut Scratch) -> Outcome
+where
+    l >= 1,
+    logic l
+    requires { Sized f.old × Sized spare.old × ScratchSized s.old }
+    ensures sized { Sized f.new × Sized spare.new × ScratchSized s.new }
+    ensures refines { meaning (graph f.old) ⊑ meaning (graph f.new) }
+{
+    s.outcome = Outcome::Ok;
+    s.skipped = skipped::NONE;
+    s.stopped = false;
+    if note_check(s, Check::WellFormed, shape::fits(f)) {
+        s.analyses.update(f);
+        steps::drop_idle_loops(f, spare, s);
+    }
+    s.outcome
+}

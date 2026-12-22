@@ -1,0 +1,539 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Iterating over a slice.
+//!
+//! A `last` here takes its iterator apart, since only then does a proof see the invariant.
+
+use crate::iter::FusedIterator;
+use crate::iter::counting::excess;
+use crate::marker::Model;
+use crate::mem;
+use crate::slice::parts::{check_size, round_down};
+use crate::slice::patterns::{split_first_mut, split_last_mut};
+use crate::slice::{MutSlice, RefSlice, empty, empty_mut};
+
+impl<'a, T> RefSlice<'a, T> {
+    pub fn iter(self) -> Iter<'a, T>
+        ensures { result ≡ self.now }
+    {
+        Iter { items: self, index: 0 }
+    }
+
+    #[track_caller]
+    pub fn windows(self, size: usize) -> Windows<'a, T>
+        ensures { 0 < size × (result.rest ≡ self.now) × (result.size ≡ size) }
+        panics_only_if { size ≡ 0 }
+    {
+        check_size(size);
+        Windows { rest: self, size }
+    }
+
+    #[track_caller]
+    pub fn chunks(self, size: usize) -> Chunks<'a, T>
+        ensures { 0 < size × (result.rest ≡ self.now) × (result.size ≡ size) }
+        panics_only_if { size ≡ 0 }
+    {
+        check_size(size);
+        Chunks { rest: self, size }
+    }
+}
+
+impl<'a, T> MutSlice<'a, T> {
+    pub fn iter_mut(self) -> IterMut<'a, T>
+        ensures { specs.iter.LendsAll self result }
+    {
+        IterMut { len: self.len(), rest: self }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a [T] {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it.now };
+    ghost sized = { specs.remaining.as_shared };
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut [T] {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+
+    ghost into_iter_gives = { specs.iter.LendsAll };
+
+    fn into_iter(self) -> IterMut<'a, T> {
+        self.iter_mut()
+    }
+}
+
+/// It yields the items from `index` on, which are what a contract sees.
+#[derive_where(Drop)]
+pub struct Iter<'a, T> {
+    items: &'a [T],
+    index: usize,
+}
+
+impl<'a, T> Model for Iter<'a, T> {
+    ghost Value = { List T };
+    ghost Iter = { λ items index. drop index items.now };
+}
+
+impl<'a, T> Iter<'a, T> {
+    pub fn as_slice(&self) -> &'a [T]
+        ensures { result.now ≡ self.now }
+    {
+        split_at_most(self.items, self.index).1
+    }
+
+    pub(crate) fn pass_front(&mut self, count: usize)
+        ensures { self.new ≡ drop count self.old }
+    {
+        *self = split_at_most(self.as_slice(), count).1.iter();
+    }
+}
+
+impl<'a, T> Clone for Iter<'a, T> {
+    ghost is_clone = { specs.clone.Equal };
+
+    fn clone(&self) -> Iter<'a, T> {
+        Iter { items: self.items, index: self.index }
+    }
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirstRef };
+    ghost remaining = { specs.remaining.from_first λ it. it.now };
+
+    fn next(&mut self) -> Option<&'a T> {
+        let items = self.items;
+        let index = self.index;
+        if index >= items.len {
+            return None;
+        }
+        self.index = index + 1;
+        Some(&items[index])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.as_slice().len();
+        (len, Some(len))
+    }
+
+    fn nth(&mut self, index: usize) -> Option<&'a T> {
+        self.pass_front(index);
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn last(mut self) -> Option<&'a T> {
+        self.next_back()
+    }
+}
+
+impl<'a, T> FusedIterator for Iter<'a, T> {}
+
+impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLastRef };
+    ghost remaining_back = { specs.remaining.from_last λ it. it.now };
+
+    fn next_back(&mut self) -> Option<&'a T> {
+        let items = self.items;
+        let len = items.len;
+        if self.index >= len {
+            return None;
+        }
+
+        let last = len - 1;
+        self.items = items.split_at(last).0;
+        Some(&items[last])
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<&'a T> {
+        let items = self.as_slice();
+        *self = split_at_most(items, excess(items.len(), index)).0.iter();
+        self.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Iter<'a, T> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// A contract sees the part of the slice that is left.
+pub struct IterMut<'a, T> {
+    rest: &'a mut [T],
+    len: usize,
+}
+
+impl<'a, T> Model for IterMut<'a, T> {
+    ghost Value = { specs.iter.Lending T };
+    ghost IterMut = { λ rest len. record { rest = rest; len = len } };
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for IterMut<'a, T> {
+    ghost dropped = { λ it. Lift {0, m} (it.rest.new ≡ it.rest.old) };
+
+    #[inline]
+    fn drop(&mut self);
+}
+
+impl<'a, T> Iterator for IterMut<'a, T> {
+    type Item = &'a mut T;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirstMut };
+    ghost remaining = { specs.remaining.lent_from_first };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a mut T> {
+        let all = mem::replace(&mut self.rest, empty_mut());
+        let len = all.len();
+        if len == 0 {
+            return None;
+        }
+
+        let (first, rest) = split_first_mut(all);
+        self.rest = rest;
+        self.len = len - 1;
+        Some(first)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len;
+        (len, Some(len))
+    }
+
+    fn nth(&mut self, index: usize) -> Option<&'a mut T> {
+        self.pass_front(index);
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.into_slice().len()
+    }
+}
+
+impl<'a, T> FusedIterator for IterMut<'a, T> {}
+
+impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted specs.iter.YieldsLastMut };
+    ghost remaining_back = { specs.remaining.lent_from_last };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a mut T> {
+        let all = mem::replace(&mut self.rest, empty_mut());
+        let len = all.len();
+        if len == 0 {
+            return None;
+        }
+
+        let (last, rest) = split_last_mut(all);
+        self.rest = rest;
+        self.len = len - 1;
+        Some(last)
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<&'a mut T> {
+        self.pass_back(index);
+        self.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for IterMut<'a, T> {
+    ghost len_gives = { λ it len. len ≡ it.len };
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl<'a, T> IterMut<'a, T> {
+    pub fn as_slice(&self) -> &[T]
+        ensures { result.now ≡ self.now.rest.old }
+    {
+        &*self.rest
+    }
+
+    pub fn into_slice(self) -> &'a mut [T]
+        ensures { (result.old ≡ self.rest.old) × (result.new ≡ self.rest.new) }
+    {
+        let IterMut { rest, len: _ } = self;
+        rest
+    }
+
+    pub(crate) fn pass_front(&mut self, count: usize)
+        ensures left { self.new.rest.old ≡ drop count self.old.rest.old }
+        ensures kept { self.old.rest.new ≡ take count self.old.rest.old ++ self.new.rest.new }
+        ensures counted { self.new.len ≡ length self.new.rest.old }
+    {
+        self.len = 0;
+        let all = mem::replace(&mut self.rest, empty_mut());
+        let len = all.len();
+        if len <= count {
+            return;
+        }
+
+        let (_passed, rest) = all.split_at_mut(count);
+        self.rest = rest;
+        self.len = len - count;
+    }
+
+    fn pass_back(&mut self, count: usize)
+        ensures left { self.new.rest.old ≡ take (length self.old.rest.old - count) self.old.rest.old }
+        ensures kept {
+            self.old.rest.new ≡ self.new.rest.new ++ drop (length self.old.rest.old - count) self.old.rest.old
+        }
+        ensures counted { self.new.len ≡ length self.new.rest.old }
+    {
+        self.len = 0;
+        let all = mem::replace(&mut self.rest, empty_mut());
+        let len = all.len();
+        if len <= count {
+            return;
+        }
+
+        self.len = len - count;
+        let (rest, _passed) = all.split_at_mut(self.len);
+        self.rest = rest;
+    }
+}
+
+impl<'a, T> Default for Iter<'a, T> {
+    ghost is_default = { λ it. it ≡ [] };
+
+    fn default() -> Iter<'a, T> {
+        empty().iter()
+    }
+}
+
+impl<'a, T> Default for IterMut<'a, T> {
+    ghost is_default = { specs.iter.LendsAll (record { old = []; new = [] }) };
+
+    fn default() -> IterMut<'a, T> {
+        IterMut { rest: empty_mut(), len: 0 }
+    }
+}
+
+#[derive_where(Clone, Drop)]
+pub struct Windows<'a, T> {
+    pub(crate) rest: &'a [T],
+    pub(crate) size: usize,
+
+    ghost is_sized: { 0 < size },
+}
+
+impl<'a, T> Model for Windows<'a, T> {
+    ghost Value = { specs.chunks.Cutting T };
+    ghost Windows = { λ rest size. record { rest = rest.now; size = size } };
+}
+
+impl<'a, T> Iterator for Windows<'a, T> {
+    type Item = &'a [T];
+
+    ghost next_gives = { specs.iter.Lifted specs.chunks.Slides };
+    ghost remaining = { specs.remaining.sliding };
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        let (rest, size) = (self.rest, self.size);
+        if rest.len() < size {
+            return None;
+        }
+        self.rest = rest.split_at(1).1;
+        Some(rest.split_at(size).0)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+
+    fn nth(&mut self, index: usize) -> Option<&'a [T]> {
+        let passed = index.min(window_count(self.rest.len(), self.size));
+        self.rest = self.rest.split_at(passed).1;
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        window_count(self.rest.len(), self.size)
+    }
+
+    fn last(self) -> Option<&'a [T]> {
+        let Windows { rest, size } = self;
+        Windows { rest, size }.next_back()
+    }
+}
+
+impl<'a, T> FusedIterator for Windows<'a, T> {}
+
+impl<'a, T> DoubleEndedIterator for Windows<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted specs.chunks.SlidesBack };
+    ghost remaining_back = { specs.remaining.sliding_back };
+
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let (rest, size) = (self.rest, self.size);
+        let len = rest.len();
+        if len < size {
+            return None;
+        }
+        self.rest = rest.split_at(len - 1).0;
+        Some(rest.split_at(len - size).1)
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<&'a [T]> {
+        let len = self.rest.len();
+        self.rest = self.rest.split_at(len - index.min(window_count(len, self.size))).0;
+        self.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Windows<'a, T> {
+    ghost len_gives = { λ it len. len ≡ length it.rest - (it.size - 1) };
+
+    fn len(&self) -> usize {
+        window_count(self.rest.len(), self.size)
+    }
+}
+
+#[inline]
+fn window_count(len: usize, size: usize) -> usize
+    requires { 0 < size }
+    ensures { result ≡ len - (size - 1) }
+{
+    if len < size { 0 } else { len - (size - 1) }
+}
+
+#[derive_where(Clone, Drop)]
+pub struct Chunks<'a, T> {
+    pub(crate) rest: &'a [T],
+    pub(crate) size: usize,
+
+    ghost is_sized: { 0 < size },
+}
+
+impl<'a, T> Model for Chunks<'a, T> {
+    ghost Value = { specs.chunks.Cutting T };
+    ghost Chunks = { λ rest size. record { rest = rest.now; size = size } };
+}
+
+impl<'a, T> Iterator for Chunks<'a, T> {
+    type Item = &'a [T];
+
+    ghost next_gives = { specs.iter.Lifted specs.chunks.Cuts };
+    ghost remaining = { specs.remaining.cutting };
+
+    fn next(&mut self) -> Option<&'a [T]> {
+        if self.rest.len() == 0 {
+            return None;
+        }
+
+        let (chunk, rest) = split_at_most(self.rest, self.size);
+        self.rest = rest;
+        Some(chunk)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = chunk_count(self.rest.len(), self.size);
+        (len, Some(len))
+    }
+
+    fn nth(&mut self, index: usize) -> Option<&'a [T]> {
+        self.rest = self.rest.split_at(in_chunks(self.rest.len(), self.size, index)).1;
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        chunk_count(self.rest.len(), self.size)
+    }
+
+    fn last(self) -> Option<&'a [T]> {
+        let Chunks { rest, size } = self;
+        Chunks { rest, size }.next_back()
+    }
+}
+
+impl<'a, T> FusedIterator for Chunks<'a, T> {}
+
+impl<'a, T> DoubleEndedIterator for Chunks<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted specs.chunks.CutsBack };
+    ghost remaining_back = { specs.remaining.cutting_back };
+
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let len = self.rest.len();
+        if len == 0 {
+            return None;
+        }
+
+        let (rest, chunk) = split_at_most(self.rest, round_down(len - 1, self.size));
+        self.rest = rest;
+        Some(chunk)
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<&'a [T]> {
+        self.rest = self.rest.split_at(without_chunks(self.rest.len(), self.size, index)).0;
+        self.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Chunks<'a, T> {
+    ghost len_gives = { λ it. specs.chunks.Counts (length it.rest) it.size };
+
+    fn len(&self) -> usize {
+        chunk_count(self.rest.len(), self.size)
+    }
+}
+
+#[inline]
+pub(super) fn chunk_count(len: usize, size: usize) -> usize
+    ensures { 0 < size → result ≡ (len + size - 1) / size }
+{
+    if len == 0 || size == 0 {
+        return 0;
+    }
+    (len - 1) / size + 1
+}
+
+/// How many of `len` items are in so many chunks.
+#[inline]
+pub(super) fn in_chunks(len: usize, size: usize, count: usize) -> usize
+    ensures { result ≡ min (count * size) len }
+{
+    let items = (count as u64).saturating_mul(size as u64);
+    if items < len as u64 { items as usize } else { len }
+}
+
+/// How many of `len` items are left without so many chunks from the end that may have a short one.
+#[inline]
+pub(super) fn without_chunks(len: usize, size: usize, count: usize) -> usize
+    ensures value { result ≡ cond (eqb count 0) len (specs.chunks.last_start len size - (count - 1) * size) }
+    ensures within { result ≤ len }
+{
+    if count == 0 || len == 0 {
+        return len;
+    }
+    let whole = round_down(len - 1, size);
+    whole - in_chunks(whole, size, count - 1)
+}
+
+/// The first `count` items, or all if there are fewer, and then the rest.
+#[inline]
+pub(super) fn split_at_most<'a, T>(items: &'a [T], count: usize) -> (&'a [T], &'a [T])
+    ensures front { result.0.now ≡ take count items.now }
+    ensures rest { result.1.now ≡ drop count items.now }
+{
+    let len = items.len();
+    if len < count {
+        return items.split_at(len);
+    }
+    items.split_at(count)
+}

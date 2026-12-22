@@ -1,0 +1,597 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The stack pointer's two places: what is known at an item, and the code that moves between them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Reg, Size
+from Rattle.o3_emission.specs.Internal.Setup use
+    HasBase, IsKnown, Setup, ShownAt, Stands, address_at, body_rsp, layout, opened_rsp, raised,
+    rsp_at, scene
+from Rattle.o3_emission.specs.Internal.Tracks use Room
+from Rattle.o3_emission.specs.Lemmas.Geometry use
+    is_in_place, opened_is_below, past_negative, top_is, top_is_low, top_is_small
+from Rattle.o3_emission.specs.Lemmas.Positions use
+    AreAt, BehavesAt, IsAlone, in_frame, lowers_rsp, only_line_behaves
+from Rattle.o3_emission.specs.Lemmas.Runs use runs_then
+from Rattle.o3_emission.specs.Lemmas.Single.Instructions use run, takes_address
+from Rattle.o3_emission.specs.Lemmas.Single.Rebasing use rebased_is_same
+from Rattle.o3_emission.specs.Lemmas.Single.Shifting use
+    ReadsOffFrame, WritesOffFrame, means_the_same, updates_swap
+from Rattle.o3_emission.specs.Lemmas.Stepping use GetsTo, HasOperation, runs_effect
+use Rattle.o3_emission.specs.Rewritten as Spec
+from Rattle.o3_emission.specs.Rewritten use
+    MayBeBare, SetsBase, TakesFrame, above, instruction, loading, moving_rsp, operating, raises_rsp,
+    register, spelling, storing, switching
+from Rattle.o3_emission.specs.Stances use
+    IsRebased, Level, Spares, Stance, allows, bare, base_register, either, flows, framed, is_bare,
+    is_raised, sets_base, stacking
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use limit_of
+from Rattle.x64.specs.Exec use exec, meaning
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64.types use Coding, Inst, Op-Type as Op
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Laid use Each, Item_at
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use IsWellFormed, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+from RattleLemmas.Words use displace
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+flows_allow : (from to : Stance) (level : Level)
+    → flows from to ≡ true
+    → allows from level ≡ true
+    → allows to level ≡ true
+flows_allow (stacking _ _) _ _ never _ = absurd (false≢true never)
+flows_allow _ either Level.below _ _ = refl
+flows_allow _ either Level.above _ _ = refl
+flows_allow framed either (Level.between _) _ never = never
+flows_allow bare either (Level.between _) _ never = never
+flows_allow either either (Level.between _) _ never = never
+flows_allow framed framed _ _ allowed = allowed
+flows_allow bare bare _ _ allowed = allowed
+flows_allow _ _ _ never _ = absurd (false≢true never)
+
+flows_keep : (shift in_frame : Op → Op) (next : Stance) (coding : Coding) (own : Op)
+    → flows framed next ≡ true
+    → operating shift in_frame framed next coding own
+      ≡ [ instruction (Inst.Op coding (in_frame own)) ]
+flows_keep _ _ bare _ _ never = absurd (false≢true never)
+flows_keep _ _ (stacking _ _) _ _ never = absurd (false≢true never)
+flows_keep _ _ _ _ _ _ = refl
+
+pub flows_shift : (shift in_frame : Op → Op) (next : Stance) (coding : Coding) (own : Op)
+    → flows bare next ≡ true
+    → raises_rsp own ≡ false
+    → operating shift in_frame bare next coding own ≡ [ instruction (Inst.Op coding (shift own)) ]
+flows_shift _ _ bare _ _ _ keeps = rw keeps refl
+flows_shift _ _ either _ _ _ keeps = rw keeps refl
+flows_shift _ _ _ _ _ never _ = absurd (false≢true never)
+
+pub flows_need_no_switch :
+    (top : ℕ) (from to : Stance) → flows from to ≡ true → switching top from to ≡ []
+flows_need_no_switch _ framed bare never = absurd (false≢true never)
+flows_need_no_switch _ bare framed never = absurd (false≢true never)
+flows_need_no_switch _ framed _ _ = refl
+flows_need_no_switch _ bare _ _ = refl
+flows_need_no_switch _ either _ _ = refl
+flows_need_no_switch _ (stacking _ _) _ _ = refl
+
+only_below : (level : Level) → allows framed level ≡ true → level ≡ Level.below
+only_below Level.below _ = refl
+only_below _ never = absurd (false≢true never)
+
+only_above : (level : Level) → allows bare level ≡ true → level ≡ Level.above
+only_above Level.above _ = refl
+only_above _ never = absurd (false≢true never)
+
+only_between : (is_popping : Bool) (height : ℕ) (level : Level)
+    → allows (stacking is_popping height) level ≡ true
+    → level ≡ Level.between height
+only_between _ _ (Level.between _) same = ap Level.between (sym (eq_of_eqb _ _ same))
+only_between _ _ _ never = absurd (false≢true never)
+
+loading_is_in_frame :
+    (to : Reg) (distance : ℕ) → ¬ Each ReadsOffFrame (meaning (loading to distance)).reads
+unfolding meaning
+loading_is_in_frame _ _ is_off = is_off.0 refl
+
+storing_is_in_frame :
+    (from : Reg) (distance : ℕ) → ¬ Each WritesOffFrame (meaning (storing from distance)).writes
+unfolding meaning
+storing_is_in_frame _ _ is_off = is_off.0 refl
+
+same_exec : (coding : Coding) (old new : Op) (next : ℕ)
+    → meaning new ≡ meaning old
+    → exec (Inst.Op coding new) next ≡ exec (Inst.Op coding old) next
+unfolding exec
+same_exec Coding.Plain _ _ _ same = fun_ext λ _. rw same refl
+same_exec Coding.Vex _ _ _ same = fun_ext λ _. rw same refl
+
+mod _ (it : Setup) where
+  abbrev pub stance : (item : ℕ) → Stance
+  stance item = (it.rewritten.known item).stance
+
+  abbrev pub IsAboveLimit : (item : ℕ) → Type 0
+  IsAboveLimit item =
+      (it.rewritten.known item).is_checked ≡ true → limit_of it.x86.setting ≤ body_rsp it
+
+  abbrev pub Flows : (from to : ℕ) → Type 0
+  Flows =
+      Spec.Flows it.names it.items it.size it.rewritten.is_late it.rewritten.shift it.rewritten.base
+        it.rewritten.known
+
+  abbrev pub MaySwitch : (from to : Stance) → Type 0
+  MaySwitch =
+      Spec.MaySwitch it.names it.items it.size it.rewritten.is_late it.rewritten.shift
+        it.rewritten.base it.rewritten.known
+
+  abbrev pub CanOperate : (i : ℕ) → Stance → Op → Type 0
+  CanOperate =
+      Spec.CanOperate it.names it.items it.size it.rewritten.is_late it.rewritten.shift
+        it.rewritten.base it.rewritten.known
+
+  pub known_flows :
+      {from to : ℕ} {level : Level} → Flows from to → IsKnown it from level → IsKnown it to level
+  known_flows {from} {to} {level} (flowing, checked, _) known = record {
+    is_allowed = flows_allow (stance from) (stance to) level flowing known.is_allowed;
+    may_be_bare = known.may_be_bare;
+    is_above_limit = λ is_checked. known.is_above_limit (checked is_checked);
+  }
+
+  abbrev pub StaysBased : (from to : ℕ) → Type 0
+  StaysBased =
+      Spec.StaysBased it.names it.items it.size it.rewritten.is_late it.rewritten.shift
+        it.rewritten.base it.rewritten.known
+
+  abbrev pub IsSetting : (i : ℕ) → Type 0
+  IsSetting = SetsBase it.items it.rewritten.base
+
+  abbrev pub item_sets : Item → Bool
+  item_sets (Item.Inst (Inst.Op _ own)) = sets_base it.rewritten.base own
+  item_sets _ = false
+
+  pub sets_nothing :
+      (i : ℕ) (own : Item) → Item_at it.items i own → item_sets own ≡ false → ¬ IsSetting i
+  sets_nothing _ _ found other (_, _, there, sets) =
+      false≢true (sym other ∙ ap item_sets (some-injective _ _ (sym found ∙ there)) ∙ sets)
+
+  -- The register may have changed, unless the base is wanted.
+  pub base_stays : {from to old new : ℕ}
+      → StaysBased from to
+      → ¬ IsSetting from
+      → ((it.rewritten.known from).is_based ≡ true
+          → (it.rewritten.known to).is_based ≡ true
+          → new ≡ old)
+      → HasBase it from old
+      → HasBase it to new
+  base_stays staying other same has wanted = elim (staying wanted) [
+    | inr sets ↦ inr sets
+    | inl was ↦ elim (has was) [
+      | inl is_base ↦ inl (same was wanted ∙ is_base)
+      | inr sets ↦ absurd (other sets)
+    ]
+  ]
+
+  pub flows_on : {first second third : ℕ}
+      → Flows first second
+      → ¬ IsSetting second
+      → Flows second third
+      → Flows first third
+  flows_on {first} {second} {third} (one, checked, based) other_item (other, still, later) =
+      (both (stance first) (stance second) (stance third) one other, λ it'. checked (still it'),
+        λ wanted. elim (later wanted) [
+          | inr sets ↦ inr sets
+          | inl middle ↦ elim (based middle) [
+            | inl was ↦ inl was
+            | inr sets ↦ absurd (other_item sets)
+          ]
+        ])
+    where
+      both : (a b c : Stance) → flows a b ≡ true → flows b c ≡ true → flows a c ≡ true
+      both (stacking _ _) _ _ never _ = absurd (false≢true never)
+      both _ (stacking _ _) _ _ never = absurd (false≢true never)
+      both _ _ either _ _ = refl
+      both framed framed framed _ _ = refl
+      both bare bare bare _ _ = refl
+      both _ either _ _ never = absurd (false≢true never)
+      both _ framed bare _ never = absurd (false≢true never)
+      both _ bare framed _ never = absurd (false≢true never)
+      both _ framed (stacking _ _) _ never = absurd (false≢true never)
+      both _ bare (stacking _ _) _ never = absurd (false≢true never)
+      both _ _ _ never _ = absurd (false≢true never)
+
+  pub framed_is_below :
+      {i : ℕ} {level : Level} → IsKnown it i level → stance i ≡ framed → level ≡ Level.below
+  framed_is_below {level = level} known is_framed =
+      only_below level (rw is_framed at known.is_allowed)
+
+  pub bare_is_above :
+      {i : ℕ} {level : Level} → IsKnown it i level → stance i ≡ bare → level ≡ Level.above
+  bare_is_above {level = level} known is_it = only_above level (rw is_it at known.is_allowed)
+
+  pub stacking_is_between : {i height : ℕ} {level : Level} {is_popping : Bool}
+      → IsKnown it i level
+      → stance i ≡ stacking is_popping height
+      → level ≡ Level.between height
+  stacking_is_between {level = level} {is_popping = is_popping} known is_it =
+      only_between is_popping _ level (rw is_it at known.is_allowed)
+
+  abbrev pub is_operation : Item → Bool
+  is_operation (Item.Inst (Inst.Op _ _)) = true
+  is_operation _ = false
+
+  pub is_not_between : (i height : ℕ) (own : Item)
+      → Item_at it.items i own
+      → is_operation own ≡ false
+      → ¬ IsKnown it i (Level.between height)
+  is_not_between i height own found other known = by_stance _ refl
+    where
+      by_stance : (here : Stance) → ¬ (stance i ≡ here)
+      by_stance (stacking is_popping at) is_here =
+          let (_, _, _, there) = it.rewritten.stacks i is_popping at is_here in
+          false≢true (sym other ∙ ap is_operation (some-injective _ _ (sym found ∙ there)))
+      by_stance framed is_here = false≢true (rw is_here at known.is_allowed)
+      by_stance bare is_here = false≢true (rw is_here at known.is_allowed)
+      by_stance either is_here = false≢true (rw is_here at known.is_allowed)
+
+  pub bare_top : MayBeBare it.function it.items it.size → it.size - 8 ≡ (layout it).top
+  bare_top may = omega only (is_in_place it may.0).1
+
+  pub may_be_bare : (i : ℕ) → stance i ≡ bare → MayBeBare it.function it.items it.size
+  may_be_bare i is_it = (it.rewritten.may_be_bare i (ap is_bare is_it)).1
+
+  -- ## The core that the processor shows
+
+  pub raised_rsp : (level : Level) (core : Core) → (raised it level core).gpr rsp ≡ rsp_at it level
+  raised_rsp _ core = update_same core.gpr rsp _
+
+  pub raised_other : (level : Level) (core : Core) (number : ℕ)
+      → ¬ (number ≡ rsp)
+      → (raised it level core).gpr number ≡ core.gpr number
+  raised_other _ core = update_other core.gpr rsp _
+
+  pub stands_low : Room it → (level : Level) → rsp_at it level < 2 ^ 47
+  stands_low room Level.above = omega only (opened_is_below it room, top_is it, top_is_low it room)
+  stands_low room Level.below =
+      omega only (room.has_top, opened_is_below it room, top_is it, top_is_low it room)
+  stands_low room (Level.between _) =
+      omega only (opened_is_below it room, top_is it, top_is_low it room)
+
+  pub raised_fits : (level : Level) (core : Core)
+      → Room it
+      → IsWellFormed core
+      → IsWellFormed (raised it level core)
+  raised_fits level core room fits =
+      IsWellFormed-set_gpr core rsp _ fits (omega only (stands_low room level))
+
+  mod _ {address : ℕ} {cpu : Cpu Registers} (core : Core) where
+    pub shown_alike : (registers : ℕ → ℕ)
+        → ((number : ℕ) → core.gpr number ≡ registers number)
+        → ShownAt it address core cpu
+        → ShownAt it address (record core { gpr = registers }) cpu
+    shown_alike _ same =
+        subst (λ all. ShownAt it address (record core { gpr = all }) cpu) (fun_ext same)
+
+    -- The core has the stack pointer already.
+    has_pointer : (pointer : ℕ)
+        → core.gpr rsp ≡ pointer
+        → (number : ℕ) → core.gpr number ≡ update core.gpr rsp pointer number
+    has_pointer pointer has number = elim (ℕ_discrete number rsp) [
+      | yes same ↦ rw same (has ∙ sym (update_same core.gpr rsp pointer))
+      | no other ↦ sym (update_other core.gpr rsp pointer number other)
+    ]
+
+    pub shown_below :
+        core.gpr rsp ≡ body_rsp it
+        → ShownAt it address core cpu
+        → ShownAt it address (raised it Level.below core) cpu
+    shown_below has = shown_alike _ (has_pointer _ has)
+
+    pub below_is_shown :
+        core.gpr rsp ≡ body_rsp it
+        → ShownAt it address (raised it Level.below core) cpu
+        → ShownAt it address core cpu
+    below_is_shown has =
+        subst (λ all. ShownAt it address (record core { gpr = all }) cpu)
+          (sym (fun_ext (has_pointer _ has)))
+
+  pub shown_past_write :
+      {address : ℕ} {cpu : Cpu Registers} (level : Level) (core : Core) (number word : ℕ)
+      → ¬ (number ≡ rsp)
+      → ShownAt it address (set_gpr (raised it level core) number word) cpu
+      → ShownAt it address (raised it level (set_gpr core number word)) cpu
+  shown_past_write {address} {cpu} _ core number word other =
+      subst (λ all. ShownAt it address (record core { gpr = all }) cpu)
+        (updates_swap core.gpr rsp number _ word λ same. other (sym same))
+
+  -- What layout's theory sees of a core that the processor shows.
+  abbrev pub lowered : Core → Core
+  lowered core = set_gpr core rsp (body_rsp it)
+
+  pub shown_lowered : {address : ℕ} {cpu : Cpu Registers} (level : Level) (core : Core)
+      → core.gpr rsp ≡ rsp_at it level
+      → ShownAt it address core cpu
+      → ShownAt it address (raised it level (lowered core)) cpu
+  shown_lowered level core has = shown_alike core _ λ number. elim (ℕ_discrete number rsp) [
+    | yes same ↦ rw same (has ∙ sym (raised_rsp level (lowered core)))
+    | no other ↦
+        sym (
+          raised_other level (lowered core) number other ∙ update_other core.gpr rsp _ number other)
+  ]
+
+  pub stands_below : {i : ℕ} {core : Core} {cpu : Cpu Registers}
+      → stance i ≡ framed
+      → core.gpr rsp ≡ body_rsp it
+      → Stands it i core cpu
+      → IsKnown it i Level.below × ShownAt it (address_at it i) core cpu
+  stands_below {i} {core} {cpu} is_framed has stands =
+      let below = framed_is_below stands.is_known is_framed in
+      (subst (IsKnown it i) below stands.is_known,
+        below_is_shown core has (
+          subst (λ level. ShownAt it (address_at it i) (raised it level core) cpu) below
+            stands.is_shown))
+
+  -- ## Moving the stack pointer
+
+  mod _ (readable writable : ℕ → Bool) (room : Room it) (core : Core) (fits : IsWellFormed core)
+      (line count : ℕ) (cpu : Cpu Registers) where
+    pub moves_rsp : (from to : Level) (distance : ℤ)
+        → displace (rsp_at it from) distance ≡ rsp_at it to
+        → BehavesAt it line (moving_rsp distance)
+        → ShownAt it (it.address line) (raised it from core) cpu
+        → GetsTo it readable writable (it.address (suc line)) (raised it to core) count cpu
+    moves_rsp from to distance lands behaves shown =
+        let before = raised it from core in
+        let pointer = rsp_at it to in
+        runs_then
+          (runs_effect it readable writable _ _ count before cpu (raised_fits from core room fits)
+            shown
+            (run (Op.Lea Size.S64 (register rsp) (above rsp distance)) (it.address (suc line)))
+            (set_gpr before rsp pointer) behaves.0
+            (takes_address _ _ (register rsp) _ ∙ rw (raised_rsp from core, lands)))
+          λ _ _ _ (moved, there). Runs.arrives (moved,
+            shown_alike (set_gpr before rsp pointer) _
+              (λ number. elim (ℕ_discrete number rsp) [
+                | yes same ↦ rw same (update_same before.gpr rsp pointer ∙ sym (raised_rsp to core))
+                | no other ↦
+                    update_other before.gpr rsp pointer number other
+                    ∙ raised_other from core number other
+                    ∙ sym (raised_other to core number other)
+              ])
+              there)
+
+    mod _ (next : ℕ) (level : Level)
+        (may : is_raised level ≡ true → MayBeBare it.function it.items it.size)
+        (above_limit : IsAboveLimit next) (has_base : HasBase it next (core.gpr base_register))
+        (shown : ShownAt it (it.address line) (raised it level core) cpu) where
+      abbrev Arrives : Type 0
+      Arrives =
+          Runs (scene it) readable writable (λ more later. count ≤ more × Stands it next core later)
+            count cpu
+
+      stays : (from to : Stance)
+          → stance next ≡ to
+          → flows from to ≡ true
+          → allows from level ≡ true
+          → address_at it next ≡ it.address (line + 0)
+          → Arrives
+      stays from to is_next flowing allowed ends =
+          let same : line + 0 ≡ line = omega in
+          Runs.arrives (omega,
+            record {
+              level = level;
+              is_known = record {
+                is_allowed = rw is_next (flows_allow from to level flowing allowed);
+                may_be_bare = may;
+                is_above_limit = above_limit;
+              };
+              has_base = has_base;
+              is_shown = rw (ends, same) shown;
+            })
+
+      pub switches : (from to : Stance)
+          → stance next ≡ to
+          → MaySwitch from to
+          → allows from level ≡ true
+          → AreAt it line (switching (it.size - 8) from to)
+          → address_at it next ≡ it.address (line + length (switching (it.size - 8) from to))
+          → Arrives
+      switches framed bare is_next _ allowed (behaves, _) ends =
+          let below = only_below level allowed in
+          let bares = may_be_bare next is_next in
+          let same : line + 1 ≡ suc line = omega in
+          runs_then
+            (moves_rsp Level.below Level.above _
+              (omega only (bare_top bares, room.has_top, stands_low room Level.above)) behaves
+              (rw below at shown))
+            λ _ _ grows (_, there). Runs.arrives (grows,
+              record {
+                level = Level.above;
+                is_known = record {
+                  is_allowed = rw is_next refl;
+                  may_be_bare = λ _. bares;
+                  is_above_limit = above_limit;
+                };
+                has_base = has_base;
+                is_shown = rw (ends, same) there;
+              })
+      switches bare framed is_next _ allowed (behaves, _) ends =
+          let is_above = only_above level allowed in
+          let top = bare_top (may (ap is_raised is_above)) in
+          let same : line + 1 ≡ suc line = omega in
+          runs_then
+            (moves_rsp Level.above Level.below _
+              (past_negative _ _ (omega only (top, top_is_small it))
+                ∙ omega only (top, room.has_top, stands_low room Level.above))
+              behaves (rw is_above at shown))
+            λ _ _ grows (_, there). Runs.arrives (grows,
+              record {
+                level = Level.below;
+                is_known = record {
+                  is_allowed = rw is_next refl;
+                  may_be_bare = λ never. absurd (false≢true never);
+                  is_above_limit = above_limit;
+                };
+                has_base = has_base;
+                is_shown = rw (ends, same) there;
+              })
+      switches framed framed is_next flowing allowed _ ends =
+          stays framed framed is_next flowing allowed ends
+      switches framed either is_next flowing allowed _ ends =
+          stays framed either is_next flowing allowed ends
+      switches bare bare is_next flowing allowed _ ends =
+          stays bare bare is_next flowing allowed ends
+      switches bare either is_next flowing allowed _ ends =
+          stays bare either is_next flowing allowed ends
+      switches either to is_next flowing allowed _ ends =
+          stays either to is_next flowing allowed ends
+      switches framed (stacking _ _) _ never _ _ _ = absurd (false≢true never)
+      switches bare (stacking _ _) _ never _ _ _ = absurd (false≢true never)
+      switches (stacking _ _) _ _ never _ _ _ = absurd (false≢true never)
+
+  -- ## Operations
+
+  mod _ (i : ℕ) (coding : Coding) (own : Op)
+      (item : Item_at it.items i (Item.Inst (Inst.Op coding own))) where
+    abbrev IsWritten : Op → Type 0
+    IsWritten = HasOperation it (address_at it i) (address_at it (suc i)) coding
+
+    pub is_written : (here : Stance) (written : Op)
+        → stance i ≡ here
+        → operating it.rewritten.shift (in_frame it i) here (stance (suc i)) coding own
+          ≡ [ instruction (Inst.Op coding written) ]
+        → IsAlone it i (Item.Inst (Inst.Op coding own))
+        → IsWritten written
+    is_written _ written is_here lines alone =
+        (only_line_behaves it i _ (instruction (Inst.Op coding written)) item (rw is_here lines)
+          alone).0
+
+    pub can_operate : (here : Stance) → stance i ≡ here → CanOperate i here own
+    can_operate _ is_here =
+        subst (λ here. CanOperate i here own) is_here (it.rewritten.fits i _ item)
+
+    abbrev pub Pops : (distance : ℕ) → Type 0
+    Pops distance =
+        Spec.Pops it.names it.items it.size it.rewritten.is_late it.rewritten.shift
+          it.rewritten.base it.rewritten.known i distance own
+
+    abbrev pub Pushes : (height : ℕ) → Type 0
+    Pushes height =
+        Spec.Pushes it.names it.items it.size it.rewritten.is_late it.rewritten.shift
+          it.rewritten.base it.rewritten.known i height own
+
+    -- Only the instruction that takes the frame is left out of framed code.
+    pub flows_or_pops :
+        stance i ≡ framed
+        → (i ≡ 0 → ¬ TakesFrame it.items it.size)
+        → Flows i (suc i) ⊎ ((distance : ℕ) × Pops distance)
+    flows_or_pops is_framed is_other = elim (can_operate framed is_framed) [
+      | inl flowing ↦ inl flowing
+      | inr (inl (is_first, is_delayed, _, _)) ↦
+          absurd (is_other is_first (may_be_bare 1 is_delayed).0)
+      | inr (inr pops) ↦ inr pops
+    ]
+
+    abbrev pub IsNoPop : Type 0
+    IsNoPop = (to : Reg) (distance : ℕ) → ¬ (to.n ≡ rsp) → ¬ (own ≡ loading to distance)
+
+    pub framed_flows :
+        stance i ≡ framed → (i ≡ 0 → ¬ TakesFrame it.items it.size) → IsNoPop → Flows i (suc i)
+    framed_flows is_framed is_other no_pop = elim (flows_or_pops is_framed is_other) [
+      | inl flowing ↦ flowing
+      | inr (distance, pops) ↦ absurd (no_pop pops.to distance pops.spares_rsp pops.is_load)
+    ]
+
+    pub takes_no_frame :
+        lowers_rsp (Item.Inst (Inst.Op coding own)) ≡ false → i ≡ 0 → ¬ TakesFrame it.items it.size
+    takes_no_frame stays is_first takes =
+        false≢true
+          (sym stays ∙ sym (ap lowers_rsp (some-injective _ _ (sym takes.1 ∙ rw is_first at item))))
+
+    pub framed_is_written :
+        stance i ≡ framed
+        → Flows i (suc i)
+        → IsAlone it i (Item.Inst (Inst.Op coding own))
+        → IsWritten (in_frame it i own)
+    framed_is_written is_framed flowing = is_written framed _ is_framed (
+        flows_keep it.rewritten.shift (in_frame it i) (stance (suc i)) coding own
+          (rw is_framed at flowing.0))
+
+    abbrev pub GoesByBase : Type 0
+    GoesByBase =
+        ((it.rewritten.known i).is_based ≡ true)
+        × ¬ IsSetting i
+        × IsRebased it.rewritten.base own (in_frame it i own)
+
+    pub goes_by : (in_frame it i own ≡ own) ⊎ GoesByBase
+    goes_by = by _ refl _ refl
+      where
+        by : (is_based : Bool)
+            → (it.rewritten.known i).is_based ≡ is_based
+            → (sets : Bool) → sets_base it.rewritten.base own ≡ sets
+            → (in_frame it i own ≡ own) ⊎ GoesByBase
+        by false unbased _ _ = inl (rw unbased refl)
+        by true is_based true sets = inl (rw (is_based, sets) refl)
+        by true is_based false other = elim (it.rewritten.rebases i coding own item is_based) [
+          | inl same ↦ inl (rw (is_based, other) same)
+          | inr rebased ↦ inr (is_based, sets_nothing i _ item other, rw (is_based, other) rebased)
+        ]
+
+    -- It has no operand in the frame, so it is the same in any stance.
+    pub plain_is_written :
+        raises_rsp own ≡ false
+        → lowers_rsp (Item.Inst (Inst.Op coding own)) ≡ false
+        → Each ReadsOffFrame (meaning own).reads × Each WritesOffFrame (meaning own).writes
+        → IsWritten own × Flows i (suc i) × (¬ (stance i ≡ framed) → Spares own)
+    plain_is_written keeps stays is_off = by_stance _ refl
+      where
+        no_pop : IsNoPop
+        no_pop to distance _ is_own = loading_is_in_frame to distance (rw is_own at is_off.0)
+
+        no_push : (height : ℕ) → ¬ Pushes height
+        no_push _ pushes =
+            storing_is_in_frame pushes.from pushes.distance (rw pushes.is_store at is_off.1)
+
+        by_stance : (here : Stance)
+            → stance i ≡ here
+            → IsWritten own × Flows i (suc i) × (¬ (stance i ≡ framed) → Spares own)
+        by_stance framed is_here =
+            let flowing = framed_flows is_here (takes_no_frame stays) no_pop in
+            let same : meaning (in_frame it i own) ≡ meaning own = elim goes_by [
+              | inl kept ↦ ap meaning kept
+              | inr (_, _, rebased) ↦ rebased_is_same _ own _ is_off rebased
+            ] in
+            (rw (← same_exec coding own _ _ same) (framed_is_written is_here flowing (inl stays)),
+              flowing, λ never. absurd (never is_here))
+        by_stance either is_here =
+            let (spares, flowing) = can_operate either is_here in
+            (is_written either own is_here refl (inl stays), flowing, λ _. spares)
+        by_stance bare is_here = elim ((can_operate bare is_here).1 keeps) [
+          | inr pushes ↦ absurd (no_push _ pushes)
+          | inl (alike, flowing) ↦
+              let (same, spares) = means_the_same _ own _ is_off alike in
+              (rw (← same_exec coding own _ _ same) (
+                  is_written bare _ is_here
+                    (flows_shift it.rewritten.shift (in_frame it i) _ coding own
+                      (rw is_here at flowing.0) keeps)
+                    (inl stays)),
+                flowing, λ _. spares)
+        ]
+        by_stance (stacking true height) is_here =
+            let pops = can_operate (stacking true height) is_here in
+            absurd (no_pop pops.to height pops.spares_rsp pops.is_load)
+        by_stance (stacking false height) is_here =
+            absurd (no_push height (can_operate (stacking false height) is_here))

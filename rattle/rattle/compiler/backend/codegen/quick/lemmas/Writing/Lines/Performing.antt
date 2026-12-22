@@ -1,0 +1,675 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each instruction on words does to a core.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanRead, KeepsBut, Reaches, Spares, Symbols, operand_for, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use
+    IsMemory, IsXmm, imm_of, instruction, mem_of, rm_of, vexed, xm_of
+from Rattle.flat.specs.Internal.Writing.Moving use address_in
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use float_register, slot_address, word_register
+from Rattle.flat.types use emit-Place as Place, encode-Rm as Encoded-Rm
+from Rattle.flat_machine.specs.Internal.Selected use register, run
+from Rattle.flat_machine.specs.Internal.Shows use register_word
+from Rattle.flat_machine.specs.Lines use address_of, exchanges, plain
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Size, Width
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64.specs.Bitwise use bits_flags, bits_val, shift_val, three_flags, three_val
+from Rattle.x64.specs.Exec use alu_writes, exec, exec_op, meaning
+use Rattle.x64.specs.Places as Operands
+from Rattle.x64.specs.Places use Dst, Src, imm_val, imm_width, narrow, put, rm
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use
+    Flags, alu_flags, alu_val, carry, extend_val, holds, imul_flags, mul_flags, spread_val,
+    swap_val, undefined
+from Rattle.x64.specs.Wide use divided, high_half, low_half
+from Rattle.x64.types use
+    AluOp, BitsOp, Coding, Cond, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, ShiftOp,
+    ThreeOp, UnaryOp, WideOp
+from Rattle.x64_layout_theory.specs.Lemmas.Reading use load_low
+from Rattle.x64_theory.specs.Lemmas.Keeps use exec_op-Kept
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Instructions use mem, perform, read
+from RattleLemmas.Memory use
+    Permission, allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use IsWellFormed, set_flags, set_gpr, set_high, set_mem
+from RattleLemmas.Proofs.Memory use
+    allowed_at, allowed_of_each, load_bytes-lt, update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from RattleLemmas.Proofs.Tests use ltb_of_lt, not-eqb_of_ne, not-ltb_of_le, true_of_Passes
+from RattleLemmas.Widths use Width as W, bits, bytes, of_bool, of_ℤ, w128, w16, w32, w64, w8
+from RattleLemmas.Words use low_part, truncate
+from RattleLists.Cases use below_or_beyond
+from X86.Syntax.General use Sign
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Operands
+
+-- The instruction reads a number with the word's low bits.
+pub record Finds (core : Core) (w : W) (source : Src) (word : ℕ) : Type 0 where
+  pub found : ℕ
+  pub reads : read core source ≡ some found
+  pub same : truncate w found ≡ truncate w word
+  pub same_low : low_part w found ≡ low_part w word
+
+abbrev pub IsWordOperand : Place → Type 0
+IsWordOperand (Place.Register own) = own < 16
+IsWordOperand (Place.Slot _) = Unit
+IsWordOperand _ = ⊥
+
+abbrev pub IsFloatOperand : Place → Type 0
+IsFloatOperand (Place.Register own) = IsXmm own
+IsFloatOperand (Place.Slot _) = Unit
+IsFloatOperand _ = ⊥
+
+same_part : (w : W) (bytes_at : ℕ → ℕ)
+    → bits w < 65
+    → ((count : ℕ) → count ≤ 8 → bytes_at count ≡ bytes_at 8 % 256 ^ count)
+    → bytes_at 8 < 256 ^ 8
+    → (truncate w (bytes_at (bytes w)) ≡ truncate w (bytes_at 8))
+      × (low_part w (bytes_at (bytes w)) ≡ low_part w (bytes_at 8))
+same_part w8 _ _ part _ = (omega only (part 1 omega), omega only (part 1 omega))
+same_part w16 _ _ part _ = (omega only (part 2 omega), omega only (part 2 omega))
+same_part w32 _ _ part _ = (omega only (part 4 omega), omega only (part 4 omega))
+same_part w64 _ _ _ _ = (refl, refl)
+same_part w128 _ never _ _ = absurd omega
+
+cut_twice : (w : W) → bits w < 65 → (whole : ℕ) → truncate w whole ≡ truncate w (whole % 2 ^ 64)
+cut_twice w128 never _ = absurd omega
+cut_twice _ _ _ = omega
+
+few_bytes : (w : W) → bits w < 65 → bytes w ≤ 8
+few_bytes w128 never = absurd omega
+few_bytes _ _ = omega
+
+pub allows_fewer : (can : Permission → Bool) (rights : ℕ → Permission) (fewer more at : ℕ)
+    → fewer ≤ more
+    → allowed can rights more at ≡ true
+    → allowed can rights fewer at ≡ true
+allows_fewer can rights fewer more at less may = true_of_Passes _ (
+    allowed_of_each can rights fewer at
+      λ index inside. allowed_at can rights more at (rw may tt) index (omega only (less, inside)))
+
+mod _ (core : Core) (w : W) where
+  finds_slot : (offset : ℕ)
+      → bits w < 65
+      → IsWellFormed core
+      → CanRead core (Place.Slot offset)
+      → Finds core w
+          (mem (mem_of (operand_for (Place.Slot offset))) (bytes w))
+          (word_at core (Place.Slot offset))
+  finds_slot offset short fits (small, (low_enough, may)) =
+      let at = core.gpr 4 + offset in
+      let parts =
+        same_part w (λ count. load_bytes core.mem count at) short
+          (λ count few. load_low core.mem fits.2 count 8 at few)
+          (load_bytes-lt core.mem fits.2 8 at) in
+      record {
+        found = load_bytes core.mem (bytes w) at;
+        reads = rw (slot_address core offset small (omega only low_enough),
+            allows_fewer can_read core.perm (bytes w) 8 at (few_bytes w short) may);
+        same = parts.0;
+        same_low = parts.1;
+      }
+
+  pub finds_register : (own : ℕ) → Finds core w (rm w (Rm.Reg (register own))) (core.gpr own)
+  finds_register own = record { found = core.gpr own; reads = refl; same = refl; same_low = refl }
+
+  pub finds_memory : (it : Encoded-Rm)
+      → IsMemory it
+      → allowed can_read core.perm (bytes w) (address_in core it) ≡ true
+      → Finds core w (rm w (rm_of it)) (load_bytes core.mem (bytes w) (address_in core it))
+  finds_memory it is_memory may = record {
+    found = load_bytes core.mem (bytes w) (address_in core it);
+    reads = rw (not-eqb_of_ne it.scale 4 (omega only is_memory.2), may);
+    same = refl;
+    same_low = refl;
+  }
+
+  pub finds_word : (place : Place)
+      → bits w < 65
+      → IsWellFormed core
+      → IsWordOperand place
+      → CanRead core place
+      → Finds core w (rm w (rm_of (operand_for place))) (word_at core place)
+  finds_word (Place.Register own) _ _ small _ =
+      let number : own % 16 ≡ own = omega only small in
+      rw (number, word_register core own small) (finds_register own)
+  finds_word (Place.Slot offset) short fits _ can = finds_slot offset short fits can
+  finds_word _ _ _ never _ = absurd never
+
+  pub finds_float : (place : Place)
+      → bits w < 65
+      → IsWellFormed core
+      → IsFloatOperand place
+      → CanRead core place
+      → (found : ℕ) × (read core (Operands.xm_of w (xm_of (operand_for place))) ≡ some found)
+        × (truncate w found ≡ truncate w (word_at core place))
+  finds_float (Place.Register own) short _ is_float _ =
+      let number : own % 16 % 16 ≡ own % 16 = omega only in
+      (core.vec (own % 16), rw number, rw (float_register core own is_float) (cut_twice w short _))
+  finds_float (Place.Slot offset) short fits _ can =
+      let it = finds_slot offset short fits can in (it.found, it.reads, it.same)
+  finds_float _ _ _ never _ = absurd never
+
+-- ## Outcomes
+
+pub record Sets (to word : ℕ) (old new : Core) : Type 0 where
+  pub spares : Spares [ to ] old new
+  pub has : register_word new to ≡ word
+
+abbrev pub Flagged : Flags → (old new : Core) → Type 0
+Flagged flags old new = Spares [] old new × (new.flags ≡ flags)
+
+abbrev pub Stored : (count at word : ℕ) (old new : Core) → Type 0
+Stored count at word old new = KeepsBut [] old new × (new.mem ≡ store_bytes old.mem count at word)
+
+-- It writes its result and takes no carry.
+abbrev pub IsPlain : AluOp → Type 0
+IsPlain AluOp.Adc = ⊥
+IsPlain AluOp.Sbb = ⊥
+IsPlain AluOp.Cmp = ⊥
+IsPlain _ = Unit
+
+plain_writes : (op : AluOp) → IsPlain op → (to : Dst) → alu_writes op to ≡ [ to ]
+plain_writes AluOp.Cmp never _ = absurd never
+plain_writes _ _ _ = refl
+
+plain_carry : (op : AluOp) → IsPlain op → (flags : Flags) → carry op flags ≡ some 0
+plain_carry AluOp.Adc never _ = absurd never
+plain_carry AluOp.Sbb never _ = absurd never
+plain_carry _ _ _ = refl
+
+update_both : (table : ℕ → ℕ) (first second one other : ℕ)
+    → (first ≡ second → one ≡ other)
+    → update (update table first one) second other first ≡ one
+unfolding update
+update_both _ _ _ _ _ agree = grind_qf
+
+pub still_holds : (old new : Core) (register : ℕ)
+    → (register < 16 → new.gpr register ≡ old.gpr register)
+    → (16 ≤ register → new.vec (register - 16) ≡ old.vec (register - 16))
+    → register_word new register ≡ register_word old register
+still_holds _ _ register words floats = elim (below_or_beyond register 16) [
+  | inl small ↦ rw (ltb_of_lt register 16 small, words small)
+  | inr large ↦ rw (not-ltb_of_le register 16 large, floats large)
+]
+
+mod _ (place : Symbols) (core : Core) (fits : IsWellFormed core) where
+  pub performs : (op : Op) (after : Core) (Then : Core → Type 0)
+      → exec_op op core ≡ some after
+      → (IsWellFormed after → Then (set_high after core.high))
+      → Reaches place [ instruction op ] core Then
+  unfolding run exec
+  performs op after _ ran holds = record {
+    new = set_high after core.high;
+    ran = rw ran;
+    holds = holds (exec_op-Kept op core after fits ran).1;
+  }
+
+  pub performs_vexed : (op : Op) (after : Core) (Then : Core → Type 0)
+      → exec_op op core ≡ some after
+      → (IsWellFormed after → Then after)
+      → Reaches place [ vexed op ] core Then
+  unfolding run exec
+  performs_vexed op after _ ran holds = record {
+    new = after;
+    ran = rw ran;
+    holds = holds (exec_op-Kept op core after fits ran).1;
+  }
+
+  -- `new` is the core with one register set, as far as `Sets` can tell.
+  is_set : (to word : ℕ) (flags : Flags) (high : ℕ → ℕ)
+      → to < 16
+      → let new = set_high (set_gpr (set_flags core flags) to word) high in
+        IsWellFormed new → Sets to word core new
+  is_set to word flags high small still = record {
+    spares =
+        (record {
+          fits = still;
+          rights = refl;
+          registers = λ own _ other.
+              still_holds core (set_gpr core to word) own
+                (λ _. update_other core.gpr to word own λ same. other (inl same)) λ _. refl;
+          vectors = λ _ _ _. refl;
+        },
+          refl);
+    has = rw (ltb_of_lt to 16 small) (update_same core.gpr to word);
+  }
+
+  are_set : (first second one other : ℕ) (flags : Flags)
+      → (first < 16) × (second < 16)
+      → (first ≡ second → one ≡ other)
+      → let new =
+          set_high (set_gpr (set_gpr (set_flags core flags) first one) second other) core.high in
+        IsWellFormed new
+        → Spares [ first, second ] core new
+          × (register_word new first ≡ one)
+          × (register_word new second ≡ other)
+  are_set first second one other _ small agree still =
+      ((record {
+        fits = still;
+        rights = refl;
+        registers = λ own _ apart.
+            still_holds core (set_gpr (set_gpr core first one) second other) own
+              (λ _.
+                update_other _ second other own (λ same. apart (inr (inl same)))
+                ∙ update_other core.gpr first one own λ same. apart (inl same))
+              λ _. refl;
+        vectors = λ _ _ _. refl;
+      },
+          refl),
+        rw (ltb_of_lt first 16 small.0) (update_both core.gpr first second one other agree),
+        rw (ltb_of_lt second 16 small.1) (update_same _ second other))
+
+  pub sets_word : (op : Op) (to word : ℕ) (flags : Flags)
+      → to < 16
+      → exec_op op core ≡ some (set_gpr (set_flags core flags) to word)
+      → Reaches place [ instruction op ] core (Sets to word core)
+  sets_word op to word flags small ran =
+      performs op _ (Sets to word core) ran (is_set to word flags core.high small)
+
+  abbrev pub SetsQuietly : (to word : ℕ) → Core → Type 0
+  SetsQuietly to word new = Sets to word core new × (new.flags ≡ core.flags)
+
+  sets_quietly : (op : Op) (to word : ℕ)
+      → to < 16
+      → exec_op op core ≡ some (set_gpr (set_flags core core.flags) to word)
+      → Reaches place [ instruction op ] core (SetsQuietly to word)
+  sets_quietly op to word small ran =
+      performs op _ (SetsQuietly to word) ran
+        λ still. (is_set to word core.flags core.high small still, refl)
+
+  pub sets_flags : (op : Op) (flags : Flags)
+      → exec_op op core ≡ some (set_flags core flags)
+      → Reaches place [ instruction op ] core (Flagged flags core)
+  sets_flags op flags ran = performs op _ (Flagged flags core) ran λ still.
+      ((record { fits = still; rights = refl; registers = λ _ _ _. refl; vectors = λ _ _ _. refl },
+          refl),
+        refl)
+
+  pub sets_memory : (op : Op) (count at word : ℕ)
+      → exec_op op core ≡ some (set_mem core (store_bytes core.mem count at word))
+      → Reaches place [ instruction op ] core (Stored count at word core)
+  sets_memory op count at word ran = performs op _ (Stored count at word core) ran λ still.
+      (record { fits = still; rights = refl; registers = λ _ _ _. refl; vectors = λ _ _ _. refl },
+        refl)
+
+  mod _ (to : ℕ) (is_word : to < 16) where
+    pub moves : (s : Size) (from : Rm) {word : ℕ}
+        → Finds core (size s) (rm (size s) from) word
+        → Reaches place
+            [ instruction (Op.Mov s (register to) from) ]
+            core
+            (Sets to (low_part (size s) word) core)
+    unfolding perform meaning
+    moves _ _ finds = sets_word _ to _ core.flags is_word (rw (finds.reads, finds.same_low))
+
+    pub takes_constant : (word : ℕ)
+        → Reaches place
+            [ instruction (Op.Const (register to) word) ]
+            core
+            (Sets to (word % 2 ^ 64) core)
+    unfolding perform meaning
+    takes_constant _ = sets_word _ to _ core.flags is_word refl
+
+    pub takes_address : (s : Size) (from : Mem)
+        → Reaches place
+            [ instruction (Op.Lea s (register to) from) ]
+            core
+            (Sets to (low_part (size s) (address core.gpr from)) core)
+    unfolding perform meaning
+    takes_address _ _ = sets_word _ to _ core.flags is_word refl
+
+    pub moves_quietly : (from : Rm) {word : ℕ}
+        → Finds core w64 (rm w64 from) word
+        → Reaches place
+            [ instruction (Op.Mov Size.S64 (register to) from) ]
+            core
+            (SetsQuietly to (low_part w64 word))
+    unfolding perform meaning
+    moves_quietly _ finds = sets_quietly _ to _ is_word (rw (finds.reads, finds.same_low))
+
+    pub takes_constant_quietly : (word : ℕ)
+        → Reaches place
+            [ instruction (Op.Const (register to) word) ]
+            core
+            (SetsQuietly to (word % 2 ^ 64))
+    unfolding perform meaning
+    takes_constant_quietly _ = sets_quietly _ to _ is_word refl
+
+    pub takes_address_quietly : (from : Mem)
+        → Reaches place
+            [ instruction (Op.Lea Size.S64 (register to) from) ]
+            core
+            (SetsQuietly to (low_part w64 (address core.gpr from)))
+    unfolding perform meaning
+    takes_address_quietly _ = sets_quietly _ to _ is_word refl
+
+    pub moves_if : (condition : Cond) (answer : Bool) (from : Rm) {word : ℕ}
+        → holds condition core.flags ≡ some answer
+        → Finds core w64 (rm w64 from) word
+        → Reaches place
+            [ instruction (Op.Cmov condition Size.S64 (register to) from) ]
+            core
+            (Sets to (cond answer word (core.gpr to)) core)
+    unfolding perform meaning
+    moves_if _ true _ known finds =
+        sets_word _ to _ core.flags is_word (rw (finds.reads, known, finds.same_low))
+    moves_if _ false _ known finds = sets_word _ to _ core.flags is_word (rw (finds.reads, known))
+
+    pub takes_symbol : (symbol : Symbol)
+        → place symbol < 2 ^ 47
+        → Reaches place [ address_of to symbol ] core (Sets to (place symbol) core)
+    unfolding run
+    takes_symbol symbol low_enough = record {
+      new = set_gpr core to (place symbol);
+      ran = refl;
+      holds =
+          is_set to _ core.flags core.high is_word
+            (IsWellFormed-set_gpr core to _ fits (omega only low_enough));
+    }
+
+    pub zero_extends : (n : Narrow) (from : Rm) {word : ℕ}
+        → Finds core (narrow n) (rm (narrow n) from) word
+        → Reaches place
+            [ instruction (Op.Movzx n (register to) from) ]
+            core
+            (Sets to (low_part (narrow n) word) core)
+    unfolding perform meaning
+    zero_extends _ _ finds = sets_word _ to _ core.flags is_word (rw (finds.reads, finds.same_low))
+
+    pub sign_extends : (n : Narrow) (from : Rm) {word : ℕ}
+        → Finds core (narrow n) (rm (narrow n) from) word
+        → Reaches place
+            [ instruction (Op.Movsx n Size.S64 (register to) from) ]
+            core
+            (Sets to (extend_val (narrow n) w64 (low_part (narrow n) word)) core)
+    unfolding perform meaning
+    sign_extends _ _ finds = sets_word _ to _ core.flags is_word (rw (finds.reads, finds.same_low))
+
+    pub sign_extends_half : (from : Rm) {word : ℕ}
+        → Finds core w32 (rm w32 from) word
+        → Reaches place
+            [ instruction (Op.Movsxd (register to) from) ]
+            core
+            (Sets to (extend_val w32 w64 (low_part w32 word)) core)
+    unfolding perform meaning
+    sign_extends_half _ finds =
+        sets_word _ to _ core.flags is_word (rw (finds.reads, finds.same_low))
+
+    pub computes : (op : AluOp) (w : Width) (from : Rm) {word : ℕ}
+        → IsPlain op
+        → Finds core (width w) (rm (width w) from) word
+        → let left = core.gpr to in
+          Reaches place [ instruction (Op.Alu op w (register to) from) ] core (
+            Sets to
+              (put
+                (width w)
+                left
+                (alu_val op 0 (width w) (low_part (width w) left) (low_part (width w) word)))
+              core)
+    unfolding perform meaning
+    computes op w _ {word} is_plain finds =
+        let flags =
+          alu_flags op 0 (width w) (low_part (width w) (core.gpr to)) (low_part (width w) word) in
+        sets_word _ to _ flags is_word (
+          rw (finds.reads, finds.same_low, plain_writes op is_plain,
+            plain_carry op is_plain core.flags))
+
+    pub computes_with : (op : AluOp) (constant : Imm)
+        → IsPlain op
+        → let left = core.gpr to in
+          let w = imm_width constant in
+          Reaches place [ instruction (Op.AluImm op (Rm.Reg (register to)) constant) ] core (
+            Sets to
+              (put w left (alu_val op 0 w (low_part w left) (low_part w (imm_val constant))))
+              core)
+    unfolding perform meaning
+    computes_with op constant is_plain =
+        let w = imm_width constant in
+        sets_word _ to _
+          (alu_flags op 0 w (low_part w (core.gpr to)) (low_part w (imm_val constant))) is_word
+          (rw (plain_writes op is_plain, plain_carry op is_plain core.flags))
+
+    pub adds_carry : (answer : Bool)
+        → core.flags.cf ≡ some answer
+        → let left = low_part w64 (core.gpr to) in
+          Reaches place
+            [ instruction (Op.AluImm AluOp.Adc (Rm.Reg (register to)) (imm_of 8 0)) ]
+            core
+            (Sets to (alu_val AluOp.Adc (of_bool answer) w64 left 0) core)
+    unfolding perform meaning
+    adds_carry answer known =
+        sets_word _ to _ (alu_flags AluOp.Adc (of_bool answer) w64 (low_part w64 (core.gpr to)) 0)
+          is_word (rw known)
+
+    pub shifts : (op : ShiftOp) (s : Size) (count : ℕ)
+        → Reaches place [ instruction (Op.Shift op s (Rm.Reg (register to)) count) ] core (
+            Sets to
+              (shift_val op (size s) (low_part (size s) (core.gpr to)) (count % bits (size s)))
+              core)
+    unfolding perform meaning
+    shifts _ _ _ = sets_word _ to _ _ is_word refl
+
+    three_runs : (op : ThreeOp) (s : Size) (from : Rm) (count : ℕ) {word : ℕ}
+        → Finds core (size s) (rm (size s) from) word
+        → let left = low_part (size s) word in
+          let right = low_part (size s) (core.gpr count) in
+          exec_op (Op.Three op s (register to) from (register count)) core
+          ≡ some (
+              set_gpr
+                (set_flags core (three_flags op (size s) left right core.flags))
+                to
+                (three_val op (size s) left right))
+    unfolding perform meaning
+    three_runs _ _ _ _ finds = rw (finds.reads, finds.same_low)
+
+    pub shifts_by : (op : ThreeOp) (s : Size) (from : Rm) (count : ℕ) {word : ℕ}
+        → Finds core (size s) (rm (size s) from) word
+        → Reaches place
+            [ plain (Inst.Op Coding.Plain (Op.Three op s (register to) from (register count))) ]
+            core
+            (Sets to
+              (three_val op (size s) (low_part (size s) word) (low_part (size s) (core.gpr count)))
+              core)
+    unfolding run exec
+    shifts_by op s from count {word} finds =
+        let left = low_part (size s) word in
+        let right = low_part (size s) (core.gpr count) in
+        let result = three_val op (size s) left right in
+        let flags = three_flags op (size s) left right core.flags in
+        let ran = three_runs op s from count finds in
+        record {
+          new = set_gpr (set_flags core flags) to result;
+          ran = rw ran;
+          holds = is_set to result flags core.high is_word (exec_op-Kept _ core _ fits ran).1;
+        }
+
+    pub counts : (op : BitsOp) (s : Size) (from : Rm) {word : ℕ}
+        → Finds core (size s) (rm (size s) from) word
+        → Reaches place
+            [ instruction (Op.Bits op s (register to) from) ]
+            core
+            (Sets to (bits_val op (size s) (low_part (size s) word)) core)
+    unfolding perform meaning
+    counts op s _ {word} finds =
+        sets_word _ to _ (bits_flags op (size s) (low_part (size s) word)) is_word
+          (rw (finds.reads, finds.same_low))
+
+    pub swaps_bytes : (w : Width)
+        → Reaches place
+            [ instruction (Op.Unary UnaryOp.Swap w (Rm.Reg (register to))) ]
+            core
+            (Sets to (put (width w) (core.gpr to) (swap_val (width w) (core.gpr to))) core)
+    unfolding perform meaning
+    swaps_bytes _ = sets_word _ to _ core.flags is_word refl
+
+    pub multiplies : (s : Size) (from : Rm) {word : ℕ}
+        → Finds core (size s) (rm (size s) from) word
+        → Reaches place [ instruction (Op.Imul s (register to) from) ] core (
+            Sets to
+              (low_half Sign.signed
+                (bits (size s))
+                (low_part (size s) (core.gpr to))
+                (low_part (size s) word))
+              core)
+    unfolding perform meaning
+    multiplies s _ {word} finds =
+        sets_word _ to _
+          (imul_flags (size s) (low_part (size s) (core.gpr to)) (low_part (size s) word)) is_word
+          (rw (finds.reads, finds.same_low))
+
+    pub multiplies_by : (s : Size) (from : Rm) (factor : ℤ) {word : ℕ}
+        → Finds core (size s) (rm (size s) from) word
+        → Reaches place [ instruction (Op.ImulImm s (register to) from factor) ] core (
+            Sets to
+              (low_half Sign.signed (bits (size s)) (low_part (size s) word) (of_ℤ (size s) factor))
+              core)
+    unfolding perform meaning
+    multiplies_by s _ factor {word} finds =
+        sets_word _ to _ (imul_flags (size s) (low_part (size s) word) (of_ℤ (size s) factor))
+          is_word (rw (finds.reads, finds.same_low))
+
+    pub sets_byte : (condition : Cond) (answer : Bool)
+        → holds condition core.flags ≡ some answer
+        → Reaches place
+            [ instruction (Op.Set condition (Rm.Reg (register to))) ]
+            core
+            (Sets to (put w8 (core.gpr to) (of_bool answer)) core)
+    unfolding perform meaning
+    sets_byte _ _ known = sets_word _ to _ core.flags is_word (rw known)
+
+    pub compares : (w : Width) (right : Rm) {word : ℕ}
+        → Finds core (width w) (rm (width w) right) word
+        → Reaches place [ instruction (Op.Alu AluOp.Cmp w (register to) right) ] core (
+            Flagged
+              (alu_flags AluOp.Cmp 0
+                (width w)
+                (low_part (width w) (core.gpr to))
+                (low_part (width w) word))
+              core)
+    unfolding perform meaning
+    compares _ _ finds = sets_flags _ _ (rw (finds.reads, finds.same_low))
+
+  pub compares_with : (left : Rm) (constant : Imm) {word : ℕ}
+      → let w = imm_width constant in
+        Finds core w (rm w left) word
+        → Reaches place [ instruction (Op.AluImm AluOp.Cmp left constant) ] core (
+            Flagged
+              (alu_flags AluOp.Cmp 0 w (low_part w word) (low_part w (imm_val constant)))
+              core)
+  unfolding perform meaning
+  compares_with _ _ finds = sets_flags _ _ (rw (finds.reads, finds.same_low))
+
+  pub tests : (w : Width) (own : ℕ)
+      → let word = low_part (width w) (core.gpr own) in
+        Reaches place
+          [ instruction (Op.Test w (Rm.Reg (register own)) (register own)) ]
+          core
+          (Flagged (alu_flags AluOp.And 0 (width w) word word) core)
+  unfolding perform meaning
+  tests _ _ = sets_flags _ _ refl
+
+  pub spreads_sign : (s : Size)
+      → Reaches place
+          [ instruction (Op.Cdq s) ]
+          core
+          (Sets 2 (spread_val (size s) (low_part (size s) (core.gpr 0))) core)
+  unfolding perform meaning
+  spreads_sign _ = sets_word _ 2 _ core.flags omega refl
+
+  abbrev pub SetsBoth : (first second one other : ℕ) → Core → Type 0
+  SetsBoth first second one other new =
+      Spares [ first, second ] core new
+      × (register_word new first ≡ one)
+      × (register_word new second ≡ other)
+
+  sets_both : (op : Op) (one other : ℕ) (flags : Flags)
+      → exec_op op core ≡ some (set_gpr (set_gpr (set_flags core flags) 0 one) 2 other)
+      → Reaches place [ instruction op ] core (SetsBoth 0 2 one other)
+  sets_both op one other flags ran =
+      performs op _ (SetsBoth 0 2 one other) ran
+        (are_set 0 2 one other flags (omega, omega) λ never. absurd omega)
+
+  pub multiplies_wide : (s : Size) (from : Rm) {word : ℕ}
+      → Finds core (size s) (rm (size s) from) word
+      → let left = low_part (size s) (core.gpr 0) in
+        Reaches place [ instruction (Op.Wide WideOp.Mul s from) ] core (
+          SetsBoth 0 2
+            (low_half Sign.unsigned (bits (size s)) left (low_part (size s) word))
+            (high_half Sign.unsigned (bits (size s)) left (low_part (size s) word)))
+  unfolding perform meaning
+  multiplies_wide s _ {word} finds =
+      sets_both _ _ _ (mul_flags (size s) (low_part (size s) (core.gpr 0)) (low_part (size s) word))
+        (rw (finds.reads, finds.same_low))
+
+  pub multiplies_signed : (s : Size) (from : Rm) {word : ℕ}
+      → Finds core (size s) (rm (size s) from) word
+      → let left = low_part (size s) (core.gpr 0) in
+        Reaches place [ instruction (Op.Wide WideOp.Imul s from) ] core (
+          SetsBoth 0 2
+            (low_half Sign.signed (bits (size s)) left (low_part (size s) word))
+            (high_half Sign.signed (bits (size s)) left (low_part (size s) word)))
+  unfolding perform meaning
+  multiplies_signed s _ {word} finds =
+      sets_both _ _ _
+        (imul_flags (size s) (low_part (size s) (core.gpr 0)) (low_part (size s) word))
+        (rw (finds.reads, finds.same_low))
+
+  pub divides : (op : WideOp) (sign : Sign) (s : Size) (from : Rm) {word quotient remainder : ℕ}
+      → ((op ≡ WideOp.Div) × (sign ≡ Sign.unsigned)) ⊎ ((op ≡ WideOp.Idiv) × (sign ≡ Sign.signed))
+      → Finds core (size s) (rm (size s) from) word
+      → divided sign
+          (bits (size s))
+          (low_part (size s) (core.gpr 2))
+          (low_part (size s) (core.gpr 0))
+          (low_part (size s) word)
+        ≡ some (quotient, remainder)
+      → Reaches place [ instruction (Op.Wide op s from) ] core (SetsBoth 0 2 quotient remainder)
+  unfolding perform meaning
+  divides _ _ _ _ (inl (is, has_sign)) finds found =
+      rw is (sets_both _ _ _ undefined (rw (finds.reads, finds.same_low, ← has_sign, found)))
+  divides _ _ _ _ (inr (is, has_sign)) finds found =
+      rw is (sets_both _ _ _ undefined (rw (finds.reads, finds.same_low, ← has_sign, found)))
+
+  pub swaps : (first second : ℕ)
+      → (first < 16) × (second < 16)
+      → Reaches place
+          [ exchanges first second ]
+          core
+          (SetsBoth first second (core.gpr second) (core.gpr first))
+  unfolding run
+  swaps first second small = record {
+    new = set_gpr (set_gpr core first (core.gpr second)) second (core.gpr first);
+    ran = refl;
+    holds =
+        are_set first second _ _ core.flags small (λ same. ap core.gpr (sym same))
+          (IsWellFormed-set_gpr (set_gpr core first (core.gpr second)) second _
+            (IsWellFormed-set_gpr core first _ fits (fits.0 second)) (fits.0 first));
+  }
+
+  pub stores : (w : Width) (to : Mem) (from : ℕ)
+      → allowed can_write core.perm (bytes (width w)) (address core.gpr to) ≡ true
+      → Reaches place
+          [ instruction (Op.Store w to (register from)) ]
+          core
+          (Stored (bytes (width w)) (address core.gpr to) (low_part (width w) (core.gpr from)) core)
+  unfolding perform meaning
+  stores _ _ _ may = sets_memory _ _ _ _ (rw may)
+
+  pub stores_constant : (to : Mem) (constant : Imm)
+      → allowed can_write core.perm (bytes (imm_width constant)) (address core.gpr to) ≡ true
+      → Reaches place
+          [ instruction (Op.StoreImm to constant) ]
+          core
+          (Stored (bytes (imm_width constant)) (address core.gpr to) (imm_val constant) core)
+  unfolding perform meaning
+  stores_constant _ _ may = sets_memory _ _ _ _ (rw may)

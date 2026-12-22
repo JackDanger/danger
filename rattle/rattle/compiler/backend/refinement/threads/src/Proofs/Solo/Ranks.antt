@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Ranks that bound how long a thread can go on before both its code and its MIR have moved.
+--
+-- A move can have infinitely many outcomes, so a bound is a tree and not a number.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleFunction.Agreement use IsPublic
+from RattleFunction.Operations use perform_local
+from RattleFunction.Processor use Access, Cpu, Processor, Rights, Setting, atomic, updates
+from RattleFunction.Simulation use IsValid, State, Synchronizes, TablesGrow, the_cache, with_tables
+from RattleIeee.Round use under
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Value use Provenance
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done
+from RattleThreads.Build use ArePages, Build, IsSlotValue, slot_at, slot_value
+from RattleThreads.Proofs.Forward use IsAccessible, accessible
+from RattleThreads.Stubs use with_found
+from std.Bool use Bool, false, false≢true, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use subst, ◌≡◌
+
+-- A kind of move, with what its outcomes depend on.
+pub data Shape (processor : Processor) : Type 0 where
+  one_way : Shape processor
+  if_valid if_found : Setting → State processor → Shape processor
+  if_stepped : Rights → Cpu processor.Registers → Shape processor
+  if_cached : Setting → State processor → Access → Shape processor
+  if_performed : Memory → (o : MemoryOp) → MemoryChoice o → Shape processor
+  if_reserved : (size : ℕ) → processor.Registers → Shape processor
+  if_resumed : processor.Registers → Shape processor
+  if_locked : (index : ℕ) (counts : ℕ → Bool) → Cpu processor.Registers → Shape processor
+
+mod _ {processor : Processor} (build : Build processor) where
+  abbrev pub Ways : Shape processor → Type 0
+  Ways one_way = Unit
+  Ways (if_valid setting now) = IsValid processor setting now
+  Ways (if_found setting now) =
+      (later : State processor) × (provenance : Provenance) × Synchronizes processor setting now
+        later
+      × IsPublic ((the_cache processor setting).Describes later.tables) later.memory provenance
+  Ways (if_stepped rights cpu) =
+      (after : Cpu processor.Registers) × processor.Step build.host.image rights cpu after
+  Ways (if_cached setting now word) =
+      (tables : processor.Tables) × (after : Cpu processor.Registers) × TablesGrow processor setting
+        now.tables tables
+      × processor.Step build.host.image (atomic word) (with_tables processor setting now tables).cpu
+          after
+  Ways (if_performed memory o choice) =
+      (skipped : ℕ) × (answer : MemoryAnswer o) × (after : Memory) × (perform_local memory o choice
+          skipped
+        ≡ done (answer, after))
+  Ways (if_reserved size before) =
+      (start : ℕ) × (after : processor.Registers) × ArePages build (range start size)
+      × build.host.kernel.Resumes before (pos start) after
+  Ways (if_resumed before) =
+      (result : ℤ) × (after : processor.Registers) × build.host.kernel.Resumes before result after
+  Ways (if_locked index counts cpu) =
+      (found : ℕ → ℕ) × (after : Cpu processor.Registers) × ((address : ℕ) → found address < 256)
+      × IsSlotValue build (slot_value build index found)
+      × (counts (slot_value build index found) ≡ true)
+      × processor.Step build.host.image (atomic (updates (slot_at build index)))
+          (with_found build index found cpu) after
+
+mod _ {Move : Type 0} (Outcome : Move → Type 0) where
+  pub data Bound : Type 0 where
+    least_bound : Bound
+    above : (move : Move) → (Outcome move → Bound) → Bound
+
+  abbrev pub IsUnder : (small large : Bound) → Type 0
+  IsUnder _ least_bound = ⊥
+  IsUnder small (above move parts) =
+      (way : Outcome move) × ((parts way ≡ small) ⊎ IsUnder small (parts way))
+
+  -- Whether one side has moved yet, and then a bound.
+  abbrev pub Rank : Type 0
+  Rank = Bool × Bound
+
+  abbrev pub IsLower : (low high : Rank) → Type 0
+  IsLower low high = ((false ≡ low.0) × (high.0 ≡ true)) ⊎ ((high.0 ≡ low.0) × IsUnder low.1 high.1)
+
+  mod _ (moved : Bool)
+      (earlier : moved ≡ true → (bound : Bound) → IsAccessible IsLower (false, bound)) where
+    from_parts : (bound : Bound)
+        → ((small : Bound) → IsUnder small bound → IsAccessible IsLower (moved, small))
+        → IsAccessible IsLower (moved, bound)
+    from_parts bound parts = accessible λ low. elim [
+      | inl (is_false, is_true) ↦
+          subst (λ it. IsAccessible IsLower (it, low.1)) is_false (earlier is_true low.1)
+      | inr (same, under) ↦ subst (λ it. IsAccessible IsLower (it, low.1)) same (parts low.1 under)
+    ]
+
+    parts_are_accessible :
+        (bound small : Bound) → IsUnder small bound → IsAccessible IsLower (moved, small)
+    parts_are_accessible least_bound _ never = absurd never
+    parts_are_accessible (above _ parts) _ (way, inl same) =
+        subst (λ it. IsAccessible IsLower (moved, it)) same
+          (from_parts (parts way) (parts_are_accessible (parts way)))
+    parts_are_accessible (above _ parts) small (way, inr under) =
+        parts_are_accessible (parts way) small under
+
+    is_accessible : (bound : Bound) → IsAccessible IsLower (moved, bound)
+    is_accessible bound = from_parts bound (parts_are_accessible bound)
+
+  pub ranks_are_well_founded : (rank : Rank) → IsAccessible IsLower rank
+  ranks_are_well_founded rank =
+      is_accessible rank.0 (λ _. is_accessible false λ never. absurd (false≢true never)) rank.1

@@ -1,0 +1,88 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- A parser that asks for one byte at a time, so the machine decides how bytes are fetched.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Config.Choice.{Choice}
+use X86.Init.{Bool, List, Nat, Option, [], divNat, none, some, suc, zero, if◌then◌else◌, ◌/◌, ◌∷◌}
+
+pub data Parser (α : Type 0) : Type 0 where
+  ret : (a : α) → Parser α
+  -- Not an instruction: the processor raises #UD.
+  invalid : Parser α
+  -- Too many bytes: the processor raises #GP.
+  tooLong : Parser α
+  unmodelled : Parser α
+  -- Only processors that show `d` go on; others raise #UD.
+  mayReject : (d : Choice) (rest : Parser α) → Parser α
+  -- Under a manual's reading the processor raises #UD here, fetching no more.
+  reserved : (d : Choice) (rest : Parser α) → Parser α
+  next : (k : Byte → Parser α) → Parser α
+
+unfoldable pub bind : {α β : Type 0} → Parser α → (α → Parser β) → Parser β
+bind (ret a) f = f a
+bind invalid _ = invalid
+bind tooLong _ = tooLong
+bind unmodelled _ = unmodelled
+bind (mayReject d rest) f = mayReject d (bind rest f)
+bind (reserved d rest) f = reserved d (bind rest f)
+bind (next k) f = next λ b. bind (k b) f
+
+abbrev pub pure : {α : Type 0} → α → Parser α
+pure = ret
+
+abbrev pub ◌>>=◌ : {α β : Type 0} → Parser α → (α → Parser β) → Parser β
+◌>>=◌ = bind
+
+abbrev pub ◌>>◌ : {β : Type 0} → Parser Unit → Parser β → Parser β
+◌>>◌ m k = bind m λ _. k
+
+unfoldable pub byte : Parser Byte
+byte = next ret
+
+unfoldable pub bytes : Nat → Parser (List Byte)
+bytes zero = pure []
+bytes (suc n) = do b ← byte; pure (b ∷ (← bytes n))
+
+unfoldable pub unsigned : (bits : Nat) → Parser (Bits 64)
+unsigned bits = do pure (Bits.ofBytes 64 (← bytes (bits / 8)))
+
+unfoldable pub signed : (bits : Nat) → Parser (Bits 64)
+signed bits = do pure (Bits.sext 64 (Bits.ofBytes bits (← bytes (bits / 8))))
+
+unfoldable pub require : (ok : Bool) → Parser Unit
+require ok = if ok then pure tt else invalid
+
+-- Stop the parser when it asks for more than `left` bytes.
+unfoldable pub upTo : {α : Type 0} → Parser α → (left : Nat) → Parser α
+upTo (next _) zero = tooLong
+upTo (next k) (suc left) = next λ b. upTo (k b) left
+upTo (mayReject d rest) left = mayReject d (upTo rest left)
+upTo (reserved d rest) left = reserved d (upTo rest left)
+upTo p _ = p
+
+unfoldable pub accepting : {α : Type 0} → Parser α → Parser α
+accepting (mayReject _ rest) = accepting rest
+accepting (reserved _ rest) = accepting rest
+accepting p = p
+
+-- Feed both parsers the same bytes. If the first rejects them, the second is used under `d`. The
+-- case that the second ends first is not modelled. While both run, the choices in the second are
+-- dropped, which is exact only if the first has the same choices.
+unfoldable pub orLenient : {α : Type 0} (d : Choice) → Parser α → Parser α → Parser α
+orLenient d invalid invalid = invalid
+orLenient d invalid lenient = mayReject d lenient
+orLenient d (mayReject other rest) lenient = mayReject other (orLenient d rest lenient)
+orLenient d (reserved other rest) lenient = reserved other (orLenient d rest lenient)
+orLenient d (next k) lenient = elim (accepting lenient) [
+  | next j ↦ next λ b. orLenient d (k b) (j b)
+  | invalid ↦ next k
+  | _ ↦ unmodelled
+]
+orLenient d strict _ = strict
+
+-- The result of a parser that takes exactly these bytes and meets no choice, or `none`.
+unfoldable pub run : {α : Type 0} → Parser α → List Byte → Option α
+run (ret a) [] = some a
+run (next k) (b ∷ rest) = run (k b) rest
+run _ _ = none

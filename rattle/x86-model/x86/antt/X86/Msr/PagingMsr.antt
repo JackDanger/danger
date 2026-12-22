@@ -1,0 +1,119 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The MSRs that control paging and long mode. SDM 3A 2.2.1, 5.6.2 and 14.12, APM 2 3.1.7.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel, CpuModel-asReported, CpuModel-has}
+use X86.Config.Feature.{
+  Feature, automaticIbrs, enhancedTlbi, fastFxsave, interruptibleWbinvd, mcommit, noLongModeLimits,
+  nx, pks, svm, tce, upperAddressIgnore,
+}
+use X86.Config.Quirk.{CpuModel-hasQuirk}
+use X86.Config.Quirk.Quirk.{extendedEfer}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqBits, eqBool, false, true, !◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌|||◌, ◌||◌,
+  ◌∷◌,
+}
+use X86.Machine.Memory.{Fence}
+use X86.Machine.Request.{Req}
+use X86.Msr.Masks.{CpuModel-bitsFor, dropUnused, high32}
+use X86.Msr.MsrSpec.{MsrSpec}
+use X86.Msr.MsrSwitch
+use X86.Sem.Access.{fence, serialize}
+use X86.Sem.Fault.{gpIf, mayGpIf, orStuck}
+use X86.Sem.Sem.{Sem, ask, cpu, modifyRegs, persist, pure, regs, unlessShownBare, when, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Efer-ofBits, Efer-toBits}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{TlbOp}
+use X86.Std.List
+
+-- Bits that exist only with a feature.
+unfoldable pub Efer-optional : List (Nat × Feature)
+Efer-optional = [
+  (11, nx),
+  (12, svm),
+  (14, fastFxsave),
+  (15, tce),
+  (17, mcommit),
+  (18, interruptibleWbinvd),
+  (20, upperAddressIgnore),
+  (21, automaticIbrs),
+  (24, enhancedTlbi),
+]
+
+-- SCE, LME and LMA.
+unfoldable pub Efer-basic : Bits 64
+Efer-basic = 0x501 # 64
+
+-- Bits 1 to 7.
+unfoldable pub Efer-unused : Bits 64
+Efer-unused = 0xFE # 64
+
+unfoldable pub Efer-implemented : (c : CpuModel) → Bits 64
+Efer-implemented c =
+    let lmsle = CpuModel-hasQuirk c extendedEfer && ! CpuModel-has c noLongModeLimits in
+    Bits.setBit (Efer-basic ||| CpuModel-bitsFor c Efer-optional) 13 lmsle
+
+pub data PagingMsr : Type 0 where
+  efer pat pkrs : PagingMsr
+
+unfoldable pub ofIndex : (index : Bits 32) → Option PagingMsr
+ofIndex index = List.lookup index [ (0x277 # 32, pat), (0x6E1 # 32, pkrs), (0xC0000080 # 32, efer) ]
+
+unfoldable pub implemented : (c : CpuModel) → PagingMsr → Bool
+implemented c pkrs = CpuModel-has c pks
+implemented c _ = true
+
+unfoldable pub read : (r : Regs) → PagingMsr → Bits 64
+read r efer = Efer-toBits r.efer
+read r pat = r.pat
+read r pkrs = Bits.zext 64 r.pkrs
+
+unfoldable pub validPat : (v : Bits 64) → Bool
+validPat v = List.all (Bits.toBytes v) (List.contains [ 0 # 8, 1 # 8, 4 # 8, 5 # 8, 6 # 8, 7 # 8 ])
+
+unfoldable pub changeControls : (change : Regs → Regs) → Sem Unit
+changeControls change = do persist change; ask (Req.changeTlb TlbOp.newControls)
+
+-- LMA cannot be written (SDM 3A 5.1.1), and firmware can lock SVME (APM 2 15.4). On AMD the flush
+-- for NXE waits for older stores.
+unfoldable pub setEfer : (v : Bits 64) → Sem Unit
+setEfer v = do
+  r ← regs
+  c ← cpu
+  kept ← dropUnused v Efer-unused
+  gpIf (! Bits.subsetOf kept (Efer-implemented c))
+  mayGpIf (! Bits.subsetOf kept (Efer-implemented (CpuModel-asReported c)))
+  x ← orStuck (Efer-ofBits kept)
+  when (x.nxe && ! r.efer.nxe) do gpIf (← MsrSwitch.applies MsrSwitch.noExecuteOff)
+  when x.svme do gpIf (← MsrSwitch.applies MsrSwitch.svmDisabled)
+  gpIf (
+      (x.lme != r.efer.lme && r.cr0.pg)
+      || (x.lma != r.efer.lma && CpuModel-hasQuirk c extendedEfer))
+  changeControls λ s. record s { efer = record x { lma = r.efer.lma } }
+  when (x.nxe != r.efer.nxe) (
+      unlessShownBare Choice.controlsKeepTlb do
+        when (CpuModel-hasQuirk c extendedEfer) (fence Fence.drain)
+        ask (Req.changeTlb TlbOp.dropAll))
+
+unfoldable pub write : (reg : PagingMsr) (v : Bits 64) → Sem Unit
+write reg v = elim reg [
+  | efer ↦ setEfer v
+  | pat ↦ do gpIf (! validPat v); changeControls λ r. record r { pat = v }
+  | pkrs ↦ do gpIf (v &&& high32 != 0 # 64); modifyRegs λ r. record r { pkrs = Bits.zext 32 v }
+]
+
+unfoldable pub afterWrite : PagingMsr → Sem Unit
+afterWrite pkrs = pure tt
+afterWrite _ = serialize
+
+unfoldable pub spec : (reg : PagingMsr) → MsrSpec
+spec reg = record {
+  implemented = λ x. implemented x reg;
+  read = λ r. pure (read r reg);
+  write = write reg;
+  needsX2Mode = false;
+  afterWrite = afterWrite reg;
+}

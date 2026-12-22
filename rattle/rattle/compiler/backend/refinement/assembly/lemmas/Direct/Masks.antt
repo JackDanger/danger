@@ -1,0 +1,407 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on masks.
+--
+-- `names_writemask` and `order-eq` are adapted from the optimizing backend's earlier proofs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembly_theory.specs.Direct use
+    comparing, mask_op, of_lanes, of_size, predicate, writemask
+from Rattle.assembly_theory.specs.Lemmas.Direct.Performs use
+    IsRight, Wide, all-eq, all-lt, all_of, by_row, fetching_all, names_mask, names_source,
+    names_vector, reads_all, toNat-lane, toNat-ofLanes
+from Rattle.assembly_theory.specs.Lemmas.Numbers use
+    bits-eq, is_less, number-lt, signed_less-eq, to_w
+from Rattle.assembly_theory.specs.Lemmas.Scalars use sets
+from Rattle.assembly_theory.specs.Lemmas.States use Ends, IsSound, seen
+from Rattle.assembly_theory.specs.Lemmas.Vectors use fills-lt, sets_whole
+use Rattle.x64.specs.State as Backend
+from Rattle.x64.specs.State use isa
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from RattleAssembly.Forms use is_far, is_far_source, is_mask, mask_opcode
+from RattleAssembly.Operands use is_negative, signed_less
+from RattleAssembly.State use
+    Flags, Register, Registers, Size, bits, done, joined, lane, set_mask, size64, size8
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from RattleAssembly.Wide use has_bit, with_bits
+from RattleDenotation.Vectors use bitmask
+from RattleLemmas.Instructions use Destination, MicroOp, Source, gives, perform, reading2
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use at as Core-at, set_mask as Core-set_mask
+from RattleLemmas.Proofs.Integers use ltb_by_signs-eq
+from RattleLemmas.Widths use to_ℤ
+from RattleX86Arithmetic.Proofs.Counting use toNat-gatherBits
+from RattleX86Arithmetic.Proofs.Wide use sle-eq-not-slt, ule-eq-leb, ult-eq-ltb
+from RattleX86Execution.Environment use Environment, Wp
+from RattleX86Execution.Proofs.Representation use
+    Executes_restartably, Represents_of_some, Represents_of_state
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure, Wp_weaken
+from RattleX86Execution.Representation use Represents
+from RattleX86Execution.User use IsEnabled
+from RattleX86Instructions.Proofs.Registers use IsRegister-ofNumber
+from RattleX86Instructions.Proofs.Vectors.Masks use
+    Wp-MaskOp, Wp-kmov_from_gpr, Wp-kmov_to_gpr, Wp-maskToLanes, Wp-signsToMask, Wp-vblendm,
+    Wp-writeMask
+from RattleX86Instructions.Proofs.Vectors.Operations use binary_ran
+from RattleX86Instructions.Proofs.Vectors.Wide use Wp-readSource_wide, Wp-readVec_wide_source
+from RattleX86Instructions.Vectors use IsMask, PerformsVector
+from RattleX86Words.Proofs.Bits use bit-ofNat, msb-eq-leb
+from RattleX86Words.Proofs.Widths use slt-eq-ltb_ℤ
+from RattleX86Words.Proofs.Words use
+    eq-ofNat, toNat-allOnes, toNat-and, toNat-mod, toNat-not, toNat-ofNat_of_lt, toNat-or,
+    toNat-xor, toNat-zero
+from X86.Arith.Packed use IntPredicate-holds, MaskOp-apply, filled, gatherBits, signBits
+from X86.Arith.Shuffle use blendLanes
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits, bit, ofLanes, ofNat, toNat
+use X86.Base.Size as Z
+use X86.Insn.Instr as Model
+use X86.Insn.Simd.SimdCompare
+from X86.Insn.Simd.VecMemory use activeAmong, activeLanes
+from X86.Insn.Simd.VecOperand use readPair, writeBits
+from X86.State.Regs use Regs
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from X86.Std.List use range'
+from X86.Syntax.Instr use Instr
+from X86.Syntax.LaneSize use Lane-bits
+from X86.Syntax.Operand use Encoding, Length
+from X86.Syntax.Simd use IntPredicate
+from X86.Syntax.VecShape use MaskOperands-shape, Shape-lanes, Writemask-reg, merging
+from native.Bits use test_bit_def
+from native.Bool use eqb, ltb
+from native.Nat use pow-add
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+abbrev pub count_of : Size → ℕ
+count_of = V.lane_count V.bits512
+
+abbrev pub at : (width k n : ℕ) → Bits width
+at width k n = Bits.lane (ofNat 512 n) width k
+
+pub at-eq : (size : Size) (k n : ℕ) → n < 2 ^ 512 → toNat (at (bits size) k n) ≡ lane size k n
+at-eq size k n small = toNat-lane size _ k ∙ ap (lane size k) (toNat-ofNat_of_lt 512 n small)
+
+continues : (theirs ours : ℕ → Bool)
+    → ((k : ℕ) → theirs k ≡ ours k)
+    → (count first : ℕ)
+    → with_bits first ours + 2 ^ first * bitmask (map theirs (range' first count))
+      ≡ with_bits (first + count) ours
+unfolding with_bits
+continues _ ours _ zero first = omega ∙ ap (λ n. with_bits n ours) {x = first} omega
+continues theirs ours same (suc count) first =
+    let twice : 2 ^ suc first ≡ 2 ^ first * 2 = ap (λ n. 2 ^ n) omega ∙ pow-add 2 first 1 in
+    rw (same first, twice) grind_qf
+    ∙ continues theirs ours same count (suc first)
+    ∙ ap (λ n. with_bits n ours) omega
+
+pub gathers : (count : ℕ) (theirs ours : ℕ → Bool)
+    → count ≤ 64
+    → ((k : ℕ) → theirs k ≡ ours k)
+    → toNat (gatherBits 64 count theirs) ≡ with_bits count ours
+unfolding with_bits
+gathers count theirs ours few same =
+    toNat-gatherBits 64 count theirs few
+    ∙ omega
+    ∙ continues theirs ours same count 0
+    ∙ ap (λ n. with_bits n ours) omega
+
+less-eq :
+    (size : Size) (x y : Bits (bits size)) → Bits.slt x y ≡ signed_less size (toNat x) (toNat y)
+less-eq size x y =
+    slt-eq-ltb_ℤ (to_w size) (sym (bits-eq size)) x y
+    ∙ sym (ltb_by_signs-eq (to_ℤ (to_w size) (toNat x)) (to_ℤ (to_w size) (toNat y)))
+    ∙ signed_less-eq size _ _ (toNat_lt x) (toNat_lt y)
+
+order-eq : (o : W.Order) (is_signed : Bool) (size : Size) (x y : Bits (bits size))
+    → IntPredicate-holds x y (predicate o is_signed)
+      ≡ W.is_in_order o is_signed size (toNat x) (toNat y)
+unfolding IntPredicate-holds
+order-eq W.same _ _ _ _ = refl
+order-eq W.different _ _ _ _ = refl
+order-eq W.before true size x y = less-eq size x y
+order-eq W.after true size x y = less-eq size y x
+order-eq W.not_after true size x y = sle-eq-not-slt x y ∙ ap not (less-eq size y x)
+order-eq W.not_before true size x y = sle-eq-not-slt y x ∙ ap not (less-eq size x y)
+order-eq W.before false _ x y = ult-eq-ltb x y
+order-eq W.after false _ x y = ult-eq-ltb y x
+order-eq W.not_after false _ x y = ule-eq-leb x y ∙ grind_qf
+order-eq W.not_before false _ x y = ule-eq-leb y x ∙ grind_qf
+
+abbrev tested : IntPredicate → (width a b : ℕ) → Bits 64
+tested test width a b =
+    gatherBits 64 (512 / width) λ k. IntPredicate-holds (at width k a) (at width k b) test
+
+abbrev pub Tests : IntPredicate → Size → (ℕ → ℕ → Bool) → Type 0
+Tests test size ours =
+    (x y : Bits (bits size)) → IntPredicate-holds x y test ≡ ours (toNat x) (toNat y)
+
+abbrev spread_out : (width mask : ℕ) → Bits 512
+spread_out width mask = ofLanes 512 width λ k. filled width (bit (ofNat 64 mask) k)
+
+abbrev blended : (width mask a b : ℕ) → Bits 512
+blended width mask a b = blendLanes width (bit (ofNat 64 mask)) (ofNat 512 a) (ofNat 512 b)
+
+pub record IsWidth (size : Size) : Type 0 where
+  pub in_lanes : Lane-bits (of_lanes size) ≡ bits size
+  pub in_size : Z.bits (of_size size) ≡ bits size
+  pub count : count_of size ≡ 512 / bits size
+  pub few : 512 / bits size ≤ 64
+
+pub is_width : (size : Size) → IsWidth size
+is_width size8 = record { in_lanes = refl; in_size = refl; count = refl; few = omega }
+is_width _ = record { in_lanes = refl; in_size = refl; count = refl; few = omega }
+
+pub bit-eq : (mask k : ℕ) → k < 64 → bit (ofNat 64 mask) k ≡ has_bit mask k
+bit-eq mask k few = rw (bit-ofNat 64 mask k, test_bit_def mask k) (grind_qf only few)
+
+filled-eq :
+    (size : Size) (it : Bool) → toNat (filled (bits size) it) ≡ V.mask size it % 2 ^ bits size
+unfolding filled
+filled-eq size true = sym (toNat-mod _) ∙ ap (◌% 2 ^ bits size) (toNat-allOnes (bits size))
+filled-eq size false = sym (toNat-mod _) ∙ ap (◌% 2 ^ bits size) (toNat-zero (bits size))
+
+mod _ (size : Size) where
+  tested-eq : (test : IntPredicate) (ours : ℕ → ℕ → Bool) (a b : ℕ)
+      → Tests test size ours
+      → a < 2 ^ 512
+      → b < 2 ^ 512
+      → toNat (tested test (Z.bits (of_size size)) a b)
+        ≡ with_bits (count_of size) λ k. ours (lane size k a) (lane size k b)
+  tested-eq test _ a b same first second =
+      ap (λ width. toNat (tested test width a b)) (is_width size).in_size
+      ∙ rw (is_width size).count (
+          gathers _ _ _ (is_width size).few
+            λ k. same _ _ ∙ rw (at-eq size k a first, at-eq size k b second))
+
+  signs-eq : (a : ℕ)
+      → a < 2 ^ 512
+      → toNat (signBits (Z.bits (of_size size)) (ofNat 512 a))
+        ≡ with_bits (count_of size) λ k. is_negative size (lane size k a)
+  unfolding signBits
+  signs-eq a small =
+      ap (λ width. toNat (signBits width (ofNat 512 a))) (is_width size).in_size
+      ∙ rw (is_width size).count (
+          gathers _ _ _ (is_width size).few
+            λ k. msb-eq-leb _ ∙ ap (is_negative size) (at-eq size k a small))
+
+  spread_out-eq : (mask : ℕ)
+      → toNat (spread_out (Z.bits (of_size size)) mask)
+        ≡ joined size (count_of size) λ k. V.mask size (has_bit mask k)
+  spread_out-eq mask =
+      ap (λ width. toNat (spread_out width mask)) (is_width size).in_size
+      ∙ rw (is_width size).count (
+          toNat-ofLanes 512 size _ _
+            λ k is_in. rw (bit-eq mask k (omega (is_width size).few)) (filled-eq size _))
+
+  blended-eq : (v : ℕ → ℕ) (mask a b : ℕ)
+      → v a < 2 ^ 512
+      → v b < 2 ^ 512
+      → toNat (blended (Lane-bits (of_lanes size)) mask (v a) (v b))
+        ≡ joined size
+            (count_of size)
+            λ k. cond (has_bit mask k) (lane size k (v b)) (lane size k (v a))
+  unfolding blendLanes
+  blended-eq v mask a b first second =
+      ap (λ width. toNat (blended width mask (v a) (v b))) (is_width size).in_lanes
+      ∙ rw (is_width size).count (
+          toNat-ofLanes 512 size _ _ λ k is_in.
+            sym (toNat-mod _)
+            ∙ ap (◌% 2 ^ bits size) (
+                rw (bit-eq mask k (omega (is_width size).few)) (
+                  by_cases (has_bit mask k) (λ it. rw it (at-eq size k _ second))
+                    λ it. rw it (at-eq size k _ first))))
+
+combined-eq : (o : V.OnIntegers) (a b : ℕ)
+    → ltb 0 (mask_opcode o) ≡ true
+    → toNat (MaskOp-apply (ofNat 64 a) (ofNat 64 b) (mask_op o))
+      ≡ V.on_integers o size64 (a % 2 ^ 64) (b % 2 ^ 64)
+unfolding MaskOp-apply
+combined-eq V.both_bits _ _ _ = simp (toNat-and, toNat_ofNat)
+combined-eq V.only_second_bits _ _ _ = simp (toNat-and, toNat-not, toNat_ofNat)
+combined-eq V.any_bits _ _ _ = simp (toNat-or, toNat_ofNat)
+combined-eq V.differing_bits _ _ _ = simp (toNat-xor, toNat_ofNat)
+combined-eq _ _ _ never = absurd (cc only never)
+
+-- ## States
+
+pub names_writemask : (n : ℕ) → 0 < n → n < 8 → IsMask n (Writemask-reg (writemask n))
+unfolding Writemask-reg
+names_writemask zero never _ = absurd (omega only never)
+names_writemask (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ never =
+    absurd (omega only never)
+names_writemask _ _ few = record { exists = few; same = refl }
+
+pub sets_mask : {c : Backend.Core} {v : ℕ → ℕ} {f : Flags} {next : ℕ}
+    → IsSound c v f
+    → (to : ℕ) {a b : ℕ} → a % 2 ^ 64 ≡ b
+    → Ends next (Core-at next (Core-set_mask c to a)) (set_mask to b (seen c v f)) c.mem
+unfolding update
+sets_mask ok to same = record {
+  is_next = refl;
+  has_general = λ _. refl;
+  has_vectors = ok.has_vectors;
+  has_masks = λ n is_valid.
+      by_cases (eqb n to) (λ is_it. rw is_it same)
+        λ is_other. rw is_other (ok.has_masks n is_valid);
+  agrees = ok.agrees;
+  has_memory = refl;
+}
+
+-- An instruction that touches no memory.
+pub by_registers :
+    {it : Instr} {theirs : Backend.Core → Backend.Core} (ours : Registers → Registers)
+    → ((E : Environment) (c : Backend.Core) (pc : ℕ) (r : Regs) (m : Contents)
+        → Represents view E c pc r m
+        → IsEnabled E.start Encoding.evex
+        → Wp E (Model.exec it) r m λ _ r' m'. Represents view E (theirs c) pc r' m')
+    → ((c : Backend.Core) (v : ℕ → ℕ) (f : Flags) (next : ℕ)
+        → IsSound c v f
+        → Ends next (Core-at next (theirs c)) (ours (seen c v f)) c.mem)
+    → Wide (λ s. done (ours s)) it
+by_registers {theirs} _ does ends = record {
+  run = λ next c. some (Core-at next (theirs c));
+  row = Executes_restartably (record {
+    out = λ E on c pc r m _ related _ ran _.
+        Wp_weaken (does E c pc r m related on) λ _ _ _. Represents_of_state ran;
+  });
+  matches = ends;
+}
+
+-- ## Each operation
+
+mod _ (test : IntPredicate) (size : Size) (mask a : ℕ) (b : V.Source) where
+  abbrev result : ℕ → ℕ → ℕ
+  result x y = toNat (tested test (Z.bits (of_size size)) x y)
+
+  abbrev testing : MicroOp isa
+  testing =
+      reading2 (Source.whole a 64) (all_of b) [ Destination.to_mask mask ]
+        λ x y f. gives (result x y) f
+
+  compares :
+      is_mask mask ≡ true
+      → is_far a ≡ true
+      → is_far_source b ≡ true
+      → PerformsVector view Encoding.evex testing (Model.exec (comparing size mask a b test))
+  unfolding Model.exec SimdCompare.run readPair writeBits MaskOperands-shape merging activeLanes
+      activeAmong Shape-lanes gatherBits
+  compares has_mask has_a has_b = record {
+    out = λ _ on c _ _ _ _ related can_fault ran.
+        binary_ran (Source.whole a 64) (all_of b) (Destination.to_mask mask) result c ran
+          λ x y reads_a reads_b writes. Wp-bind (Wp-bind (
+              Wp-readVec_wide_source related on omega (reads_all a has_a) reads_a λ left is_x.
+                Wp-bind (
+                  Wp-readSource_wide related on Length.v512 (of_size size) can_fault omega omega
+                    (names_source b has_b) reads_b
+                    λ right is_y.
+                      rw (eq-ofNat left x is_x, eq-ofNat right y is_y)
+                        (Wp-pure _ (
+                          Wp-bind (
+                            Wp-pure _ (
+                              Wp-writeMask related (names_mask mask has_mask) _ (result x y)
+                                (sym (toNat-mod _)) λ _. Represents_of_some writes)))))));
+  }
+
+pub by_test : (test : IntPredicate) (size : Size) (mask a : ℕ) (b : V.Source) (ours : ℕ → ℕ → Bool)
+    → Tests test size ours
+    → is_mask mask && is_far a && is_far_source b ≡ true
+    → Wide
+        (λ s. V.fetch 64 b s λ n. done (
+          set_mask mask
+            (with_bits (count_of size) λ k. ours (lane size k (s.vector a)) (lane size k n))
+            s))
+        (comparing size mask a b test)
+unfolding perform
+by_test test size mask a b ours same is_valid =
+    let has_a : is_far a ≡ true = grind_qf only is_valid in
+    let has_b : is_far_source b ≡ true = grind_qf only is_valid in
+    by_row (testing test size mask a b)
+      (compares test size mask a b (grind_qf only is_valid) has_a has_b)
+      λ c v f next ok. fetching_all c v f next ok _ _ b has_b λ n reads small.
+        rw (reads, all-eq c v f next ok a has_a)
+          (sets_mask ok mask
+            (toNat-mod _ ∙ tested-eq size test ours _ n same (all-lt c v f next ok a has_a) small))
+
+pub compare : (o : W.Order) (is_signed : Bool) (size : Size) (mask a : ℕ) (b : V.Source)
+    → IsRight (W.compare o is_signed size mask a b)
+compare o is_signed size mask a b =
+    by_test _ size mask a b (W.is_in_order o is_signed size) (order-eq o is_signed size)
+
+pub signs : (size : Size) (mask from : ℕ) → IsRight (W.signs size mask from)
+unfolding Model.exec
+signs size mask from is_valid =
+    let has_from : is_far from ≡ true = grind_qf only is_valid in
+    by_registers _
+      (λ _ _ _ _ _ h on.
+        Wp-signsToMask h (names_mask mask (grind_qf only is_valid)) (of_size size) on
+          (names_vector from has_from))
+      λ c v f next ok.
+        rw (all-eq c v f next ok from has_from)
+          (sets_mask ok mask (toNat-mod _ ∙ signs-eq size _ (all-lt c v f next ok from has_from)))
+
+pub spread : (size : Size) (to mask : ℕ) → IsRight (W.spread size to mask)
+unfolding Model.exec
+spread size to mask is_valid =
+    by_registers _
+      (λ _ _ _ _ _ h _.
+        Wp-maskToLanes h (names_mask mask (grind_qf only is_valid)) (of_size size)
+          (names_vector to (grind_qf only is_valid)))
+      λ c v f next ok.
+        sets_whole c v f next ok to (spread_out-eq size (c.mask mask)) (fills-lt size V.bits512 _)
+
+pub blend :
+    (size : Size) (to mask if_clear if_set : ℕ) → IsRight (W.blend size to mask if_clear if_set)
+unfolding Model.exec
+blend size to mask if_clear if_set is_valid =
+    let has_clear : is_far if_clear ≡ true = grind_qf only is_valid in
+    let has_set : is_far if_set ≡ true = grind_qf only is_valid in
+    by_registers _
+      (λ _ _ _ _ _ h on.
+        Wp-vblendm h (of_lanes size) _ on (names_vector to (grind_qf only is_valid))
+          (names_writemask mask (grind_qf only is_valid) (grind_qf only is_valid))
+          (names_vector if_clear has_clear) (names_vector if_set has_set))
+      λ c v f next ok.
+        rw (all-eq c v f next ok if_clear has_clear, all-eq c v f next ok if_set has_set)
+          (sets_whole c v f next ok to
+            (blended-eq size v (c.mask mask) if_clear if_set
+              (all-lt c v f next ok if_clear has_clear) (all-lt c v f next ok if_set has_set))
+            (fills-lt size V.bits512 _))
+
+pub to_mask : (mask : ℕ) (r : Register) → IsRight (W.to_mask mask r)
+unfolding Model.exec
+to_mask mask r is_valid =
+    by_registers _
+      (λ _ _ _ _ _ h _.
+        Wp-kmov_from_gpr h (names_mask mask is_valid) _ (IsRegister-ofNumber (number-lt r)))
+      λ _ _ _ _ ok. sets_mask ok mask (omega only (ok.words r))
+
+pub from_mask : (r : Register) (mask : ℕ) → IsRight (W.from_mask r mask)
+unfolding Model.exec
+from_mask r mask is_valid =
+    by_registers _
+      (λ _ _ _ _ _ h _.
+        Wp-kmov_to_gpr h (names_mask mask is_valid) (IsRegister-ofNumber (number-lt r)))
+      λ c v f next ok. sets c v f next ok r f (ok.has_masks mask (is_less is_valid)) ok.agrees
+
+pub on_masks : (o : V.OnIntegers) (to a b : ℕ) → IsRight (W.on_masks o to a b)
+unfolding Model.exec
+on_masks o to a b is_valid =
+    let has_a : is_mask a ≡ true = grind_qf only is_valid in
+    let has_b : is_mask b ≡ true = grind_qf only is_valid in
+    by_registers _
+      (λ _ _ _ _ _ h _.
+        Wp-MaskOp h (names_mask to (grind_qf only is_valid)) _ (names_mask a has_a)
+          (names_mask b has_b))
+      λ _ _ _ _ ok. sets_mask ok to (
+        toNat-mod _
+        ∙ combined-eq o _ _ (grind_qf only is_valid)
+        ∙ rw (ok.has_masks a (is_less has_a), ok.has_masks b (is_less has_b)))

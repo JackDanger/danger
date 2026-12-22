@@ -1,0 +1,666 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Both sides read and write an array that stays in promoted storage, by the same steps.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌
+from RattleDenotation.Context use Action, Context, as_usize, performs, with_layout
+from RattleDenotation.Denotation use
+    Flow, and_then, choose_nans, finish_with, normally, or_fault, reserving, run_action, run_body,
+    run_statement
+from RattleDenotation.Expressions use
+    Locals, needed_align, offset_by, read, store_action, update, with_field, with_place
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, Call, Op, for_tables, on_memory
+from RattleDenotation.Tables use late_method
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, Range, from_offset, in_range, overwrite, range
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, Shape, read_variant
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Place, Statement, assign, element_of, load, store, u32, variant_at, ◌⨾◌
+from RattleLanguage.Target use int_align
+from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, simd_of
+from RattleLanguage.Value use Pointer, Value, has_nan, int, uninit, unit
+from RattleMemory.Memory use pointer_into
+use RattleMirOptimizer.Promote as Promote
+from RattleMirOptimizer.Promote use
+    Accesses, IsLaidOut, Known, Promotion, Steps, after_store, all_of_it, are_kept, by_load,
+    by_store, by_tag, in_element, in_field, is_kept
+from RattleMirOptimizer.Promote.Parts use Part, Scatters, field_type, stays
+from RattleMirOptimizer.Proofs.Hiding.Known use overwrite_is_known
+from RattleMirOptimizer.Proofs.Hiding.Laws use
+    both_loading, both_storing, by_one_step, hides_at, hides_fault, hides_pure, holding-other,
+    holding-same
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Hides, KnowsValue, Relation, Secrets, both_choose, holding, read_private
+from RattleMirOptimizer.Proofs.Promote.Accesses use
+    accepts_alike, decoded_is_known, encoded_is_known, source_gets, source_is_known, stored,
+    with_no_nans
+from RattleMirOptimizer.Proofs.Promote.Assignments use accepts, finish_with-accepts
+from RattleMirOptimizer.Proofs.Promote.Fields use
+    IsLaid, NamedShape, Within, is_shaped, offset_in, shaped_field_facts, shaped_field_is_found,
+    some_found, value_stored
+from RattleMirOptimizer.Proofs.Promote.Holding use holds_beside, moment
+from RattleMirOptimizer.Proofs.Promote.Layouts use opened_array, opened_vector, shaped_from_opened
+from RattleMirOptimizer.Proofs.Promote.Matching use
+    Focus, Matching, Stored, held_as, matching_changed, matching_update, reads_alike, root_site
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleTrees.Node use choose, fault, op, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev Next : Type 0
+Next = Pointer → Concrete → Option Action
+
+-- ---- Types with fields
+
+has_fields : (declarations : Declarations) (ty : Concrete)
+    → IsLaid declarations ty
+    → NamedShape declarations ty ⊎ (shape_of declarations ty ≡ none)
+has_fields declarations (instance_of id arguments) laid =
+    inl (is_shaped declarations id arguments laid)
+has_fields declarations (array_of element count) laid =
+    let (layout, e) = some_found (layout_of declarations (array_of element count)) laid in
+    inl record {
+      layout = layout;
+      has_layout = e;
+      it = shaped_from_opened declarations (opened_array declarations element count layout e);
+    }
+has_fields declarations (simd_of lane count) laid =
+    let (layout, e) = some_found (layout_of declarations (simd_of lane count)) laid in
+    inl record {
+      layout = layout;
+      has_layout = e;
+      it = shaped_from_opened declarations (opened_vector declarations lane count layout e);
+    }
+has_fields _ _ _ = inr refl
+
+no_row : (types : List (List Concrete)) (i index : ℕ)
+    → get_elem? (get_or types i []) index ≡ none
+    → (bind (get_elem? types i) λ it. get_elem? it index) ≡ none
+no_row [] _ _ _ = refl
+no_row (_ ∷ _) zero _ missing = missing
+no_row (_ ∷ rest) (suc i) index missing = no_row rest i index missing
+
+gives_none : (found : Option Field) → bind {B = Action} found (λ _. none) ≡ none
+gives_none none = refl
+gives_none (some _) = refl
+
+no_field :
+    (context : Context) (locals : Locals) (ty : Concrete) (variant index : ℕ) (next : Next)
+    (pointer : Pointer) (own : NamedShape context.declarations ty)
+    → field_type context.declarations ty variant index ≡ none
+    → with_field context locals variant index next pointer ty ≡ none
+no_field context locals ty variant index next pointer own missing =
+    let row = no_row own.it.types variant index (rw own.it.has_types at missing) in
+    rw (own.has_layout, own.it.has_shape, own.it.has_types, row) (gives_none _)
+
+no_shape :
+    (context : Context) (locals : Locals) (ty : Concrete) (variant index : ℕ) (next : Next)
+    (pointer : Pointer)
+    → IsLaid context.declarations ty
+    → shape_of context.declarations ty ≡ none
+    → with_field context locals variant index next pointer ty ≡ none
+no_shape context locals ty variant index next pointer laid missing =
+    let (layout, e) = some_found (layout_of context.declarations ty) laid in rw (e, missing) refl
+
+-- ---- Steps that both sides take
+
+mod _ {setting : Setting} {Q : Relation Flow Flow} {now : Secrets} where
+  both_pick : (found : Option Value) (f g : ℕ → Code Flow)
+      → ((nans : ℕ) → Hides setting Q now (f nans) (g nans))
+      → Hides setting Q now (choose_nans found >>= f) (choose_nans found >>= g)
+  both_pick found f g each = by_value found
+    where
+      by_test : (b : Bool)
+          → let first : Code ℕ = cond b (node (choose ω pure)) (pure 0) in
+            Hides setting Q now (first >>= f) (first >>= g)
+      by_test false = hides_at (pure-bind 0 f) (pure-bind 0 g) (each 0)
+      by_test true =
+          hides_at (node-bind {E = Op ⊕ Call} (choose ω pure) f)
+            (node-bind {E = Op ⊕ Call} (choose ω pure) g)
+            (by_one_step {w = λ (_ : ℕ). now} {t = λ n. pure n >>= f} {s = λ n. pure n >>= g}
+              (λ n. hides_at (pure-bind n f) (pure-bind n g) (each n)) (root-node _) (root-node _)
+              λ _ related _. both_choose now ω ω _ _ (λ n. n) related)
+
+      by_value : (found : Option Value)
+          → Hides setting Q now (choose_nans found >>= f) (choose_nans found >>= g)
+      by_value none = by_test false
+      by_value (some value) = by_test (has_nan value)
+
+  both_do :
+      (o : Builtin) (k : BuiltinAnswer o → Option Value) (f g : Value → Code Flow)
+      {a b : Option Action}
+      → a ≡ performs o k
+      → b ≡ performs o k
+      → Hides setting Q now
+          (node (op (inl o) λ answer. or_fault (k answer) >>= f))
+          (node (op (inl o) λ answer. or_fault (k answer) >>= g))
+      → Hides setting Q now (run_action a >>= f) (run_action b >>= g)
+  both_do o k f g p q =
+      hides_at
+        (ap (λ it. run_action it >>= f) p
+          ∙ node-bind {E = Op ⊕ Call} (op (inl o) λ answer. or_fault (k answer)) f)
+        (ap (λ it. run_action it >>= g) q
+          ∙ node-bind {E = Op ⊕ Call} (op (inl o) λ answer. or_fault (k answer)) g)
+
+  faulting : (g : Value → Code Flow) {t : Code Flow} {b : Option Action}
+      → b ≡ none
+      → Hides setting Q now t (run_action b >>= g)
+  faulting g e = hides_at refl (ap (λ it. run_action it >>= g) e ∙ fault-bind g) hides_fault
+
+both_written : (part : Range) (bytes a b : Bytes) (i : ℕ)
+    → (in_range part i ≡ false → a i ≡ b i)
+    → overwrite part bytes a i ≡ overwrite part bytes b i
+both_written part bytes a b i same = by_test (in_range part i) refl
+  where
+    by_test :
+        (test : Bool) → in_range part i ≡ test → overwrite part bytes a i ≡ overwrite part bytes b i
+    by_test true p = rw p refl
+    by_test false p = rw p (same p)
+
+mod _ {it : Promotion} (plan : IsLaidOut it) {pointers : List Local} {facts : Known} {own : Secrets}
+    {new old : Locals} (matching : Matching it pointers facts own new old) where
+  abbrev context : Context
+  context = it.frame.context
+
+  abbrev declarations : Declarations
+  declarations = it.frame.context.declarations
+
+  -- Where both sides find a place.
+  record Spot (id : ℕ) (place : Place) : Type 0 where
+    address : ℕ
+    type : Concrete
+    laid : IsLaid declarations type
+    finds : (next : Next) → with_place context old place next ≡ next (pointer_into id address) type
+    finds_too :
+        (next : Next) → with_place context new place next ≡ next (pointer_into id address) type
+
+  both_finish : {setting : Setting} {Q : Relation Flow Flow} (x : Local) (value : Value)
+      → is_kept it x ≡ true
+      → KnowsValue own.known value
+      → ((later : Secrets) (newer older : Locals)
+          → Matching it pointers facts later newer older
+          → Q later (normally newer) (normally older))
+      → Hides setting Q own
+          (finish_with context it.frame.types new x value)
+          (finish_with context it.old_types old x value)
+  both_finish {setting} {Q} x value kept known done =
+      hides_at
+        (finish_with-accepts context it.frame.types new x value ∙ λ i.
+          cond (accepts_alike plan x value kept i) (pure (normally (update new x value)))
+            (node fault))
+        (finish_with-accepts context it.old_types old x value)
+        (by_test (accepts context it.old_types x value) refl)
+    where
+      by_test : (b : Bool)
+          → accepts context it.old_types x value ≡ b
+          → Hides setting Q own
+              (cond b (pure (normally (update new x value))) (node fault))
+              (cond b (pure (normally (update old x value))) (node fault))
+      by_test false _ = hides_fault
+      by_test true typed =
+          hides_pure _ _ (
+            done _ _ _ (matching_update plan matching own x value refl (λ _ p. p) kept typed known))
+
+  -- Both store the operand, with the same bits for its NaNs.
+  both_store_at :
+      {setting : Setting} {Q : Relation Flow Flow} {pointer : Local} {place : Place}
+      (root : Stored it facts own new old pointer) (spot : Spot root.id place) (source : Operand)
+      (f g : Value → Code Flow)
+      → are_kept it [ source ] ≡ true
+      → ((value : Value) → read context old source ≡ some value → KnowsValue own.known value)
+      → ((layout : Layout) (nans : ℕ) (value : Value) (bytes : Bytes)
+          → layout_of declarations spot.type ≡ some layout
+          → read context old source ≡ some value
+          → layout.encode nans value ≡ some bytes
+          → is_some (layout.encode 0 value) ≡ true
+          → let part = range spot.address layout.size in
+            let held =
+              held_as (overwrite part bytes root.contents) (overwrite part bytes root.theirs) in
+            Hides setting Q (record own { own = holding root.id held own.own }) (f unit) (g unit))
+      → Hides setting Q own
+          (choose_nans (read context new source) >>= λ nans.
+            run_action (store_action context new place source nans) >>= f)
+          (choose_nans (read context old source) >>= λ nans.
+            run_action (store_action context old place source nans) >>= g)
+  both_store_at {setting} {Q} {place} root spot source f g kept known next =
+      let (layout, e) = some_found (layout_of declarations spot.type) spot.laid in
+      by_typed layout e (bind (read context old source) (layout.encode 0)) refl
+    where
+      at : Pointer
+      at = pointer_into root.id spot.address
+
+      same : read context new source ≡ read context old source
+      same = (reads_alike plan matching [ source ] kept).0
+
+      writes : Pointer → Layout → Bytes → Option Action
+      writes p layout bytes =
+          performs (on_memory (store p layout.size (needed_align place layout.align) bytes))
+            λ _. some unit
+
+      acts : (locals : Locals) (layout : Layout) (nans : ℕ)
+          → layout_of declarations spot.type ≡ some layout
+          → ((next : Next) → with_place context locals place next ≡ next at spot.type)
+          → store_action context locals place source nans
+            ≡ bind (bind (read context locals source) (layout.encode nans)) (writes at layout)
+      acts locals layout nans e finds =
+          let k = λ (p : Pointer) (own : Layout).
+            bind (bind (read context locals source) (own.encode nans)) (writes p own) in
+          finds (λ p ty. with_layout context ty (k p))
+          ∙ let is : with_layout context spot.type (k at) ≡ k at layout = rw e in is
+
+      Goal : ℕ → Type 1
+      Goal nans =
+          Hides setting Q own (run_action (store_action context new place source nans) >>= f)
+            (run_action (store_action context old place source nans) >>= g)
+
+      by_bytes : (layout : Layout) (nans : ℕ) (value : Value)
+          → layout_of declarations spot.type ≡ some layout
+          → read context old source ≡ some value
+          → is_some (layout.encode 0 value) ≡ true
+          → (found : Option Bytes) → layout.encode nans value ≡ found
+          → Goal nans
+      by_bytes layout nans value e reads _ none p = faulting g (
+          acts old layout nans e spot.finds
+          ∙ ap (λ o. bind (bind o (layout.encode nans)) (writes at layout)) reads
+          ∙ ap (λ o. bind o (writes at layout)) p)
+      by_bytes layout nans value e reads typed (some bytes) p =
+          let align = needed_align place layout.align in
+          let gets =
+            ap (λ o. bind (bind o (layout.encode nans)) (writes at layout)) reads
+            ∙ ap (λ o. bind o (writes at layout)) p in
+          both_do (on_memory (store at layout.size align bytes)) (λ _. some unit) f g
+            (acts new layout nans e spot.finds_too
+              ∙ ap (λ o. bind (bind o (layout.encode nans)) (writes at layout)) same
+              ∙ gets)
+            (acts old layout nans e spot.finds ∙ gets)
+            (both_storing root.id (held_as root.contents root.theirs) spot.address layout.size align
+              bytes (λ _. pure unit >>= f) (λ _. pure unit >>= g) root.has_block
+              (encoded_is_known own declarations spot.type layout e value bytes nans p
+                (known value reads))
+              (hides_at (pure-bind unit f) (pure-bind unit g)
+                (next layout nans value bytes e reads p typed)))
+
+      by_typed : (layout : Layout)
+          → layout_of declarations spot.type ≡ some layout
+          → (found : Option Bytes) → bind (read context old source) (layout.encode 0) ≡ found
+          → Hides setting Q own
+              (choose_nans (read context new source) >>= λ nans.
+                run_action (store_action context new place source nans) >>= f)
+              (choose_nans (read context old source) >>= λ nans.
+                run_action (store_action context old place source nans) >>= g)
+      by_typed layout e none p =
+          with_no_nans (λ nans. run_action (store_action context old place source nans) >>= g)
+            (faulting g (acts old layout 0 e spot.finds ∙ ap (λ o. bind o (writes at layout)) p))
+            (read context old source)
+      by_typed layout e (some _) p =
+          let (value, reads, encodes) = bind_found (read context old source) (layout.encode 0) p in
+          let later = λ (nans : ℕ). run_action (store_action context new place source nans) >>= f in
+          hides_at (ap (λ o. choose_nans o >>= later) same) refl (
+            both_pick (read context old source) later
+              (λ nans. run_action (store_action context old place source nans) >>= g)
+              λ nans.
+                by_bytes layout nans value e reads (ap is_some encodes) (layout.encode nans value)
+                  refl)
+
+  mod _ {pointer : Local} {place : Place} {steps : Steps} {part : Part} {ty : Concrete}
+      (here : Focus it pointers facts own new old pointer place steps part ty) where
+    abbrev spot_of : Spot here.root.id place
+    spot_of = record {
+      address = here.address;
+      type = ty;
+      laid = here.laid;
+      finds = here.finds;
+      finds_too = here.finds_too;
+    }
+
+    pub store_too_hides :
+        {setting : Setting} {Q : Relation Flow Flow} (source : Operand) (code : Body)
+        → are_kept it [ source ] ≡ true
+        → Scatters it.frame part ty it.frame.scratch source code
+        → ((later : Secrets) (newer : Locals)
+            → Matching it pointers (after_store pointer steps facts) later newer old
+            → Q later (normally newer) (normally old))
+        → Hides setting Q own
+            (run_body it.frame.context it.frame.types (store place source ⨾ code) new)
+            (run_statement it.frame.context it.old_types (store place source) old)
+    store_too_hides source code kept scatters done =
+        let rest = and_then (run_body context it.frame.types code) in
+        let ends = λ (_ : Value). let flow : Code Flow = pure (normally new) in flow in
+        let acts = λ (nans : ℕ). run_action (store_action context new place source nans) in
+        hides_at
+          (bind_assoc (choose_nans (read context new source)) (λ nans. acts nans >>= ends) rest
+            ∙ ap (λ (k : ℕ → Code Flow). choose_nans (read context new source) >>= k)
+                (fun_ext λ nans. bind_assoc (acts nans) ends rest))
+          refl
+          (both_store_at here.root spot_of source (λ value. ends value >>= rest)
+            (λ _. pure (normally old)) kept
+            (λ value. source_is_known plan matching here source value kept)
+            λ layout nans value bytes e reads encodes typed.
+              let written = range here.address layout.size in
+              let (after, runs, matches) =
+                stored plan matching here source code layout nans bytes
+                  (overwrite written bytes here.root.theirs) value kept scatters e reads encodes
+                  typed
+                  λ i staying.
+                    both_written written bytes here.root.contents here.root.theirs i
+                      λ _. here.root.shares i staying in
+              hides_at (pure-bind (normally new) rest ∙ runs.path) refl
+                (hides_pure _ _ (done _ after matches)))
+
+  mod _ {pointer : Local} {start : Place} {steps : Steps} {ty : Concrete}
+      (here : Focus it pointers facts own new old pointer start steps stays ty) where
+    abbrev IsInside : {place : Place} → Spot here.root.id place → Type 0
+    IsInside spot =
+        (i : ℕ)
+        → Within declarations spot.type spot.address i
+        → Within declarations ty here.address i
+
+    -- The place is inside the array, or the source faults on its way there.
+    abbrev Lands : Place → Type 0
+    Lands place =
+        ((next : Next) → with_place context old place next ≡ none)
+        ⊎ ((spot : Spot here.root.id place) × IsInside spot)
+
+    -- `deeper` is found as the field of `place` is.
+    into_field : {place deeper : Place} (spot : Spot here.root.id place) (variant index : ℕ)
+        → IsInside spot
+        → let at = pointer_into here.root.id spot.address in
+          ((next : Next)
+            → with_place context old deeper next
+              ≡ with_field context old variant index next at spot.type)
+          → ((next : Next)
+              → with_place context new deeper next
+                ≡ with_field context new variant index next at spot.type)
+          → Lands deeper
+    into_field {deeper} spot variant index inside finds finds_too =
+        elim (has_fields declarations spot.type spot.laid) [
+          | inl named ↦ by_field named (field_type declarations spot.type variant index) refl
+          | inr missing ↦ inl λ next.
+              finds next ∙ no_shape context old spot.type variant index next _ spot.laid missing
+        ]
+      where
+        by_field :
+            NamedShape declarations spot.type
+            → (found : Option Concrete) → field_type declarations spot.type variant index ≡ found
+            → Lands deeper
+        by_field named none p =
+            inl λ next. finds next ∙ no_field context old spot.type variant index next _ named p
+        by_field named (some inner) p =
+            let field = shaped_field_facts declarations named variant index inner p in
+            inr
+              (record {
+                address = spot.address + offset_in declarations spot.type variant index;
+                type = inner;
+                laid = field.0;
+                finds = λ next.
+                    finds next
+                    ∙ shaped_field_is_found declarations named context.environment old variant index
+                        here.root.id spot.address inner next p;
+                finds_too = λ next.
+                    finds_too next
+                    ∙ shaped_field_is_found declarations named context.environment new variant index
+                        here.root.id spot.address inner next p;
+              },
+                λ i within. inside i (field.2 spot.address i within))
+
+    abbrev element : Locals → ℕ → Next → Next
+    element locals index next pointer = elim [
+      | array_of item count ↦ with_field context locals 0 index next pointer (array_of item count)
+      | simd_of lane count ↦ with_field context locals 0 index next pointer (simd_of lane count)
+      | _ ↦ none
+    ]
+
+    element_is : (own : Concrete)
+        → ((locals : Locals) (index : ℕ) (next : Next) (p : Pointer)
+            → element locals index next p own ≡ with_field context locals 0 index next p own)
+          ⊎ ((locals : Locals) (index : ℕ) (next : Next) (p : Pointer)
+              → element locals index next p own ≡ none)
+    element_is (array_of _ _) = inl λ _ _ _ _. refl
+    element_is (simd_of _ _) = inl λ _ _ _ _. refl
+    element_is _ = inr λ _ _ _ _. refl
+
+    gives_nothing :
+        (found : Option ℕ) (k : ℕ → Option Action) → ((n : ℕ) → k n ≡ none) → bind found k ≡ none
+    gives_nothing none _ _ = refl
+    gives_nothing (some n) _ each = each n
+
+    lands : {place : Place} → Promote.Within it start place → Lands place
+    lands all_of_it = inr (spot_of here, λ _ within. within)
+    lands (in_field variant index outer) = elim (lands outer) [
+      | inl faults ↦ inl λ next. faults (with_field context old variant index next)
+      | inr (spot, inside) ↦
+          into_field spot variant index inside
+            (λ next. spot.finds (with_field context old variant index next))
+            λ next. spot.finds_too (with_field context new variant index next)
+    ]
+    lands (in_element {place} index outer kept) = elim (lands outer) [
+      | inl faults ↦ inl λ next.
+          gives_nothing (bind (read context old index) (as_usize context))
+            (λ n. with_place context old place (element old n next))
+            λ n. faults (element old n next)
+      | inr (spot, inside) ↦
+          by_index spot inside (bind (read context old index) (as_usize context)) refl
+    ]
+      where
+        by_index : (spot : Spot here.root.id place)
+            → IsInside spot
+            → (found : Option ℕ) → bind (read context old index) (as_usize context) ≡ found
+            → Lands (element_of place index)
+        by_index _ _ none p =
+            inl λ next. ap (λ o. bind o λ n. with_place context old place (element old n next)) p
+        by_index spot inside (some n) p =
+            let same = (reads_alike plan matching [ index ] kept).0 in
+            let finds = λ (next : Next).
+              ap (λ o. bind o λ m. with_place context old place (element old m next)) p
+              ∙ spot.finds (element old n next) in
+            let finds_too = λ (next : Next).
+              ap (λ o. bind o λ m. with_place context new place (element new m next))
+                (ap (λ o. bind o (as_usize context)) same ∙ p)
+              ∙ spot.finds_too (element new n next) in
+            elim (element_is spot.type) [
+              | inl is ↦
+                  into_field spot 0 n inside (λ next. finds next ∙ is old n next _)
+                    λ next. finds_too next ∙ is new n next _
+              | inr never ↦ inl λ next. finds next ∙ never old n next _
+            ]
+
+    mod _ {setting : Setting} {Q : Relation Flow Flow}
+        (done : (later : Secrets) (newer older : Locals)
+          → Matching it pointers facts later newer older
+          → Q later (normally newer) (normally older)) where
+      -- Both load bytes of the array, and assign what they give.
+      both_read :
+          (x : Local) (address size align : ℕ) (k : Bytes → Option Value) {a b : Option Action}
+          → is_kept it x ≡ true
+          → ((i : ℕ)
+              → in_range (range address size) i ≡ true
+              → Within declarations ty here.address i)
+          → let o : Builtin = on_memory (load (pointer_into here.root.id address) size align) in
+            a ≡ performs o k
+            → b ≡ performs o k
+            → ((value : Value)
+                → k (read_private here.root.contents address size) ≡ some value
+                → KnowsValue own.known value)
+            → Hides setting Q own
+                (run_action a >>= finish_with context it.frame.types new x)
+                (run_action b >>= finish_with context it.old_types old x)
+      both_read x address size align k kept inside p q known =
+          let f = finish_with context it.frame.types new x in
+          let g = finish_with context it.old_types old x in
+          let bytes = read_private here.root.contents address size in
+          both_do (on_memory (load (pointer_into here.root.id address) size align)) k f g p q (
+            both_loading here.root.id (held_as here.root.contents here.root.theirs) address size
+              align (λ answer. or_fault (k answer) >>= f) (λ answer. or_fault (k answer) >>= g)
+              here.root.has_block (λ i within. here.root.shares i (here.lifts i (inside i within)))
+              (source_gets (k bytes) g λ value found.
+                hides_at (ap (λ o. or_fault o >>= f) found ∙ pure-bind value f) refl
+                  (both_finish x value kept (known value found) done)))
+
+      in_layout : (own : Concrete) (layout : Layout) (address i : ℕ)
+          → layout_of declarations own ≡ some layout
+          → in_range (range address layout.size) i ≡ true
+          → Within declarations own address i
+      in_layout own layout address i e inside = rw e (grind_qf only inside, grind_qf only inside)
+
+      loads_at : (x : Local) {place : Place} (spot : Spot here.root.id place)
+          → IsInside spot
+          → is_kept it x ≡ true
+          → Hides setting Q own
+              (run_statement context it.frame.types (assign x (load place)) new)
+              (run_statement context it.old_types (assign x (load place)) old)
+      loads_at x {place} spot inside kept =
+          let (layout, e) = some_found (layout_of declarations spot.type) spot.laid in
+          let at = pointer_into here.root.id spot.address in
+          let k = λ (p : Pointer) (it : Layout).
+            performs (on_memory (load p it.size (needed_align place it.align))) it.decode in
+          let is : with_layout context spot.type (k at) ≡ k at layout = rw e in
+          both_read x spot.address layout.size (needed_align place layout.align) layout.decode kept
+            (λ i within. inside i (in_layout spot.type layout spot.address i e within))
+            (spot.finds_too (λ p ty. with_layout context ty (k p)) ∙ is)
+            (spot.finds (λ p ty. with_layout context ty (k p)) ∙ is)
+            λ value decodes. decoded_is_known own declarations spot.type layout e value _ decodes (
+              overwrite_is_known own.known (range 0 layout.size)
+                (from_offset spot.address here.root.contents) (λ _. uninit)
+                (λ i. here.root.is_known (spot.address + i)) λ _. tt)
+
+      tags_at : (x : Local) {place : Place} (spot : Spot here.root.id place)
+          → IsInside spot
+          → is_kept it x ≡ true
+          → Hides setting Q own
+              (run_statement context it.frame.types (assign x (variant_at place)) new)
+              (run_statement context it.old_types (assign x (variant_at place)) old)
+      tags_at x {place} spot inside kept =
+        elim (has_fields declarations spot.type spot.laid) [
+        | inl named ↦
+            let shape = named.it.shape in
+            let is : asks at spot.type ≡ loads at shape =
+              rw (named.has_layout, named.it.has_shape) refl in
+            both_read x (spot.address + shape.tag.start) shape.tag.size (align shape) (result shape)
+              kept
+              (λ i within.
+                let ends = named.it.is_good.tag_inside in
+                let size = named.it.size in
+                inside i (
+                  in_layout spot.type named.layout spot.address i named.has_layout
+                    (grind_qf only (within, ends, size))))
+              (spot.finds_too asks ∙ is) (spot.finds asks ∙ is)
+              λ value found.
+                let (variant, _, same) =
+                  bind_found
+                    (read_variant shape declarations.target (
+                      read_private here.root.contents (spot.address + shape.tag.start)
+                        shape.tag.size))
+                    (λ variant. some (int u32 (pos variant))) found in
+                subst (KnowsValue own.known) (some-injective _ value same) tt
+        | inr missing ↦
+            let (layout, e) = some_found (layout_of declarations spot.type) spot.laid in
+            let is : asks at spot.type ≡ none = rw (e, missing) refl in
+            faulting (finish_with context it.old_types old x) (spot.finds asks ∙ is)
+      ]
+        where
+          at : Pointer
+          at = pointer_into here.root.id spot.address
+
+          align : Shape → ℕ
+          align shape = needed_align place (
+              max 1 (
+                min (int_align declarations.target shape.tag.size)
+                  declarations.target.pointer_align))
+
+          result : Shape → Bytes → Option Value
+          result shape bytes =
+              bind (read_variant shape declarations.target bytes)
+                λ variant. some (int u32 (pos variant))
+
+          loads : Pointer → Shape → Option Action
+          loads p shape =
+              performs (on_memory (load (offset_by p shape.tag.start) shape.tag.size (align shape)))
+                (result shape)
+
+          asks : Next
+          asks p ty = with_layout context ty λ _. bind (shape_of declarations ty) (loads p)
+
+      stores_at : (source : Operand) {place : Place} (spot : Spot here.root.id place)
+          → IsInside spot
+          → are_kept it [ source ] ≡ true
+          → Hides setting Q own
+              (run_statement context it.frame.types (store place source) new)
+              (run_statement context it.old_types (store place source) old)
+      stores_at source spot inside kept =
+          let root = here.root in
+          both_store_at root spot source (λ _. pure (normally new)) (λ _. pure (normally old)) kept
+            (λ value. source_is_known plan matching here source value kept)
+            λ layout nans value bytes e reads encodes _.
+              let written = range spot.address layout.size in
+              let changed = overwrite written bytes root.contents in
+              let theirs = overwrite written bytes root.theirs in
+              let held = held_as changed theirs in
+              let (_, valid, outside) =
+                value_stored declarations spot.type layout spot.address nans root.contents bytes
+                  value e encodes root.are_bytes in
+              let is_known =
+                encoded_is_known own declarations spot.type layout e value bytes nans encodes
+                  (source_is_known plan matching here source value kept reads) in
+              hides_pure _ _ (
+                done _ _ _ (
+                  matching_changed plan matching here.position pointer root changed theirs
+                    (holding root.id held own.own) new facts here.in_scope
+                    (holding-same root.id held own.own)
+                    (λ i staying.
+                      both_written written bytes root.contents root.theirs i
+                        λ _. root.shares i staying)
+                    (λ id. holding-other root.id id held own.own) (λ _ _ _. refl)
+                    (λ _ _ _ _ known. known) valid
+                    (overwrite_is_known own.known written bytes root.contents is_known
+                      root.is_known)
+                    (holds_beside it.frame root.storage.part (root_site root.storage root.address)
+                      (moment root.contents new (facts pointer)) changed
+                      (plan.fits pointer root.storage root.is_promoted) root.laid
+                      (λ i _ apart. outside i λ within. apart (here.lifts i (inside i within)))
+                      root.holds)))
+
+    pub staying_hides :
+        {setting : Setting} {Q : Relation Flow Flow} {place : Place} (leaf : Statement)
+        → Promote.Within it start place
+        → Accesses it place leaf
+        → ((later : Secrets) (newer older : Locals)
+            → Matching it pointers facts later newer older
+            → Q later (normally newer) (normally older))
+        → Hides setting Q own
+            (reserving
+              (is_some (late_method leaf))
+              for_tables
+              (run_statement it.frame.context it.frame.types leaf new))
+            (reserving
+              (is_some (late_method leaf))
+              for_tables
+              (run_statement it.frame.context it.old_types leaf old))
+    staying_hides _ within (by_load x kept) done = elim (lands within) [
+      | inl faults ↦ faulting (finish_with context it.old_types old x) (faults _)
+      | inr (spot, inside) ↦ loads_at done x spot inside kept
+    ]
+    staying_hides _ within (by_tag x kept) done = elim (lands within) [
+      | inl faults ↦ faulting (finish_with context it.old_types old x) (faults _)
+      | inr (spot, inside) ↦ tags_at done x spot inside kept
+    ]
+    staying_hides {place} _ within (by_store source kept) done = elim (lands within) [
+      | inl faults ↦
+          with_no_nans
+            (λ nans.
+              run_action (store_action context old place source nans) >>= λ _. pure (normally old))
+            (faulting (λ _. pure (normally old)) (faults _)) (read context old source)
+      | inr (spot, inside) ↦ stores_at done source spot inside kept
+    ]

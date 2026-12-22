@@ -1,0 +1,448 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A word of lanes at a time.
+
+from Prim.Native.Nat use bit_xor, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane, per, result
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond, LaneOp, Operand as Word, VectorOp
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-UnaryOp as UnaryOp
+from Rattle.o3_lanes.specs.Lanes use bits_for
+from Rattle.o3_tracking.specs.Operations use all_ones, bytes_in
+from Rattle.o3_words.types use Int
+from Rattle.to_mid.specs.Internal.Existing use Has
+from Rattle.to_mid.specs.Internal.Moves use Assigns, Part
+from Rattle.to_mid.specs.Internal.Statements use setting
+from Rattle.to_mid.specs.Internal.Temporaries use ComputesWhen, World, floats_of
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Internal.Words.Cooking use FitsBlock, HasSide, MakesPart
+from Rattle.to_mid.specs.Internal.Words.Floating use HasFloats, IsForFloats, SuitsFloats, gives
+from Rattle.to_mid.specs.Internal.Words.Resizing use
+    doubles, halved, halving, widened, widening, widens
+from Rattle.to_mid.specs.Internal.Words.Vectors use
+    Bits, CooksLanes, Counts, Inputs, MakesLanes, MakesWords, ShowAll, ShowsRecipe, by_bit, has_bit,
+    in_each, picked, swizzled, width_in
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, operator-long-Long as Long,
+    scalar-Scalar as Scalar, value-Value as Value, vector-Lanes as Lanes, vector-Side as Side,
+    vector-casts-Halving as Halving, vector-lanes-Recipe as Recipe, vector-words-Way as Way
+from Rattle.wide_run.specs.Run use Floats
+from RattleLemmas.Lanes use ones_if, saturate_signed
+from RattleLemmas.Widths use bits, sign_place, w64
+from RattleLemmas.Words use
+    shift_left, shift_right, shift_right_signed, sign_bit, sign_extend, truncate, twice,
+    wrapping_add, wrapping_sub
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option as prelude-Option, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- ## Which way
+
+abbrev pub shift : BinaryOp → Int → prelude-Option VectorOp
+shift (BinaryOp.Shl Mode.Strict) _ = Some VectorOp.Shl
+shift (BinaryOp.Shl Mode.Wrapping) _ = Some VectorOp.Shl
+shift (BinaryOp.Shr Mode.Strict) int = Some (cond int.signed VectorOp.Sar VectorOp.Shr)
+shift (BinaryOp.Shr Mode.Wrapping) int = Some (cond int.signed VectorOp.Sar VectorOp.Shr)
+shift _ _ = None
+
+abbrev pub each_shift : BinaryOp → Int → prelude-Option BinOp
+each_shift (BinaryOp.Shl Mode.Strict) _ = Some BinOp.Shl
+each_shift (BinaryOp.Shl Mode.Wrapping) _ = Some BinOp.Shl
+each_shift (BinaryOp.Shr Mode.Strict) int = Some (cond int.signed BinOp.Sar BinOp.Shr)
+each_shift (BinaryOp.Shr Mode.Wrapping) int = Some (cond int.signed BinOp.Sar BinOp.Shr)
+each_shift _ _ = None
+
+abbrev pub ShiftsByLane : LaneOp → VectorOp → Type 0
+ShiftsByLane (LaneOp.Each BinOp.Shl) by = by ≡ VectorOp.ShlBy
+ShiftsByLane (LaneOp.Each BinOp.Shr) by = by ≡ VectorOp.ShrBy
+ShiftsByLane (LaneOp.Each BinOp.Sar) by = by ≡ VectorOp.SarBy
+ShiftsByLane _ _ = ⊥
+
+abbrev pub direct : BinaryOp → Int → prelude-Option LaneOp
+direct (BinaryOp.Add Mode.Saturating) int =
+    Some (LaneOp.Vector (cond int.signed VectorOp.AddClampedSigned VectorOp.AddClamped))
+direct (BinaryOp.Sub Mode.Saturating) int =
+    Some (LaneOp.Vector (cond int.signed VectorOp.SubClampedSigned VectorOp.SubClamped))
+direct (BinaryOp.Add Mode.Strict) _ = Some (LaneOp.Each BinOp.Add)
+direct (BinaryOp.Add Mode.Wrapping) _ = Some (LaneOp.Each BinOp.Add)
+direct (BinaryOp.Sub Mode.Strict) _ = Some (LaneOp.Each BinOp.Sub)
+direct (BinaryOp.Sub Mode.Wrapping) _ = Some (LaneOp.Each BinOp.Sub)
+direct (BinaryOp.Mul Mode.Strict) _ = Some (LaneOp.Each BinOp.Mul)
+direct (BinaryOp.Mul Mode.Wrapping) _ = Some (LaneOp.Each BinOp.Mul)
+direct BinaryOp.BitAnd _ = Some (LaneOp.Each BinOp.And)
+direct BinaryOp.BitOr _ = Some (LaneOp.Each BinOp.Or)
+direct BinaryOp.BitXor _ = Some (LaneOp.Each BinOp.Xor)
+direct (BinaryOp.Min _) int = Some (LaneOp.Choose (cond int.signed Cond.Slt Cond.Ult))
+direct (BinaryOp.Max _) int = Some (LaneOp.Choose (cond int.signed Cond.Sgt Cond.Ugt))
+direct _ _ = None
+
+abbrev pub IsLineFor : BinaryOp → Int → LaneOp → Type 0
+IsLineFor op int line =
+    (direct op int ≡ Some line)
+    ⊎ ((by : BinOp) × (each_shift op int ≡ Some by) × (line ≡ LaneOp.Each by))
+
+abbrev pub is_lanewise : LaneOp → Bool
+is_lanewise (LaneOp.Each _) = true
+is_lanewise (LaneOp.Test _) = true
+is_lanewise (LaneOp.Choose _) = true
+is_lanewise (LaneOp.Vector VectorOp.AddClamped) = true
+is_lanewise (LaneOp.Vector VectorOp.SubClamped) = true
+is_lanewise (LaneOp.Vector VectorOp.AddClampedSigned) = true
+is_lanewise (LaneOp.Vector VectorOp.SubClampedSigned) = true
+is_lanewise (LaneOp.Vector VectorOp.Magnitude) = true
+is_lanewise _ = false
+
+abbrev pub is_shift : VectorOp → Bool
+is_shift VectorOp.Shl = true
+is_shift VectorOp.Shr = true
+is_shift VectorOp.Sar = true
+is_shift _ = false
+
+abbrev pub FillsWords : Lanes → Type 0
+FillsWords lanes = lanes.count * bytes_in lanes.width % 8 ≡ 0
+
+-- How many lanes of the table each lane chooses from.
+abbrev pub entries : (block : prelude-Option ℕ) → Lanes → ℕ
+entries (Some size) _ = size
+entries None table = table.count
+
+abbrev pub first_word : (block : prelude-Option ℕ) (index : ℕ) → ℕ
+first_word (Some _) index = index
+first_word None _ = 0
+
+abbrev pub IsOfBytes : (block : prelude-Option ℕ) (table by made : Lanes) → Type 0
+IsOfBytes block table by made =
+    (entries block table ≡ 16)
+    × (table.width ≡ Width.W8)
+    × (by.width ≡ Width.W8)
+    × (made.width ≡ Width.W8)
+
+mod _ (made : Lanes) where
+  abbrev pub suits : Side → Type 0
+  suits side = (width_in side ≡ made.width) × Counts made.count side
+
+  abbrev pub SuitsLookup : (block : prelude-Option ℕ) (table : Lanes) (by : Side) → Type 0
+  SuitsLookup block table by =
+      (entries block table ≡ 16)
+      × FitsBlock block table.count made.count
+      × (table.width ≡ Width.W8)
+      × (made.width ≡ Width.W8)
+      × suits by
+
+  abbrev pub Suits : Way → Type 0
+  Suits (Way.Same a) = suits a
+  Suits (Way.Line op a b) = suits a × suits b × (is_lanewise op ≡ true)
+  Suits (Way.Flip a) = suits a
+  Suits (Way.Shift op a _ _ _) = suits a × (is_shift op ≡ true)
+  Suits (Way.Select a b c) = suits a × suits b × suits c
+  Suits (Way.ByBits _ _ a b) = suits a × suits b × (made.count ≤ 64)
+  Suits (Way.Widen _ _ lanes) =
+      (widens lanes.width made.width ≡ true) × (lanes.count ≡ made.count) × FillsWords lanes
+  Suits (Way.Halve _ _ lanes) =
+      (doubles made.width lanes.width ≡ true) × (lanes.count ≡ made.count) × FillsWords lanes
+  Suits (Way.Floats recipe) = SuitsFloats made recipe
+  Suits (Way.Lookup block _ table by) = SuitsLookup block table by
+
+  abbrev Fits : Side → Type 0
+  Fits side = width_in side ≡ made.width
+
+  abbrev pub IsValueWay : Recipe → Way → Type 0
+  IsValueWay (Recipe.Same a) way = (way ≡ Way.Same a) × Fits a
+  IsValueWay (Recipe.Unary UnaryOp.Not (Scalar.Int int) a) way =
+      (way ≡ Way.Flip a) × Fits a × (int.width ≡ made.width)
+  IsValueWay (Recipe.Unary (UnaryOp.Abs Mode.Wrapping) (Scalar.Int int) a) way =
+      (way ≡ Way.Line (LaneOp.Vector VectorOp.Magnitude) a a)
+      × Fits a
+      × (int.width ≡ made.width)
+      × (int.signed ≡ true)
+  IsValueWay (Recipe.Binary op (Scalar.Int int) a b) (Way.Line line first second) =
+      IsLineFor op int line
+      × (first ≡ a)
+      × (second ≡ b)
+      × Fits a
+      × Fits b
+      × (int.width ≡ made.width)
+  IsValueWay (Recipe.Binary op (Scalar.Int int) a b) (Way.Shift by first amount w counted) =
+      (shift op int ≡ Some by)
+      × (first ≡ a)
+      × (b ≡ Side.Scalar amount w)
+      × Fits a
+      × (counted ≡ sign_place (width int.width))
+      × (int.width ≡ made.width)
+  IsValueWay (Recipe.Cast mode (Scalar.Int from) (Scalar.Int to) a) (Way.Widen signs value lanes) =
+      (a ≡ Side.Lanes value lanes)
+      × ((lanes.width ≡ from.width) × (made.width ≡ to.width))
+      × (widens from.width to.width ≡ true)
+      × (widening mode from to ≡ Some signs)
+      × (made.count * bytes_in from.width % 8 ≡ 0)
+  IsValueWay (Recipe.Cast mode (Scalar.Int from) (Scalar.Int to) a) (Way.Halve how value lanes) =
+      (a ≡ Side.Lanes value lanes)
+      × ((lanes.width ≡ from.width) × (made.width ≡ to.width))
+      × (doubles to.width from.width ≡ true)
+      × (halving mode from to ≡ Some how)
+      × FillsWords made
+  IsValueWay _ _ = ⊥
+
+  abbrev pub IsTestWay : Recipe → Way → Type 0
+  IsTestWay (Recipe.Binary op (Scalar.Int int) a b) way =
+      (test : Cond) × (Words.condition op int.signed ≡ Some test)
+      × (way ≡ Way.Line (LaneOp.Test test) a b)
+      × Fits a
+      × Fits b
+      × (int.width ≡ made.width)
+  IsTestWay _ _ = ⊥
+
+-- ## What it gives
+
+abbrev pub on_lane : LaneOp → Width → (x y : ℕ) → ℕ
+on_lane (LaneOp.Each op) w x y = truncate (width w) (bin op (width w) x y)
+on_lane (LaneOp.Test test) w x y = ones_if (width w) (compare test (width w) x y)
+on_lane (LaneOp.Choose test) w x y = cond (compare test (width w) x y) x y
+on_lane (LaneOp.Vector VectorOp.AddClamped) w x y = min (x + y) (2 ^ bits (width w) - 1)
+on_lane (LaneOp.Vector VectorOp.SubClamped) _ x y = x - y
+on_lane (LaneOp.Vector VectorOp.AddClampedSigned) w x y =
+    let wide = twice (width w) in
+    truncate (width w) (
+      saturate_signed (width w)
+        (wrapping_add wide (sign_extend (width w) wide x) (sign_extend (width w) wide y)))
+on_lane (LaneOp.Vector VectorOp.SubClampedSigned) w x y =
+    let wide = twice (width w) in
+    truncate (width w) (
+      saturate_signed (width w)
+        (wrapping_sub wide (sign_extend (width w) wide x) (sign_extend (width w) wide y)))
+on_lane (LaneOp.Vector VectorOp.Magnitude) w _ y =
+    cond (sign_bit (width w) y) (2 ^ bits (width w) - y) y
+on_lane _ _ _ _ = 0
+
+abbrev pub shifted : VectorOp → Width → (x amount : ℕ) → ℕ
+shifted VectorOp.Shl w x amount = truncate (width w) (shift_left (width w) x (truncate w64 amount))
+shifted VectorOp.Shr w x amount = truncate (width w) (shift_right (width w) x (truncate w64 amount))
+shifted VectorOp.Sar w x amount =
+    truncate (width w) (shift_right_signed (width w) x (truncate w64 amount))
+shifted _ _ _ _ = 0
+
+abbrev pub blended : Width → (flag x y : ℕ) → ℕ
+blended w flag x y = cond (compare Cond.Sgt (width w) 0 flag) x y
+
+abbrev pub lane_in : Way → Width → (x y z : ℕ) → ℕ
+lane_in (Way.Same _) _ x _ _ = x
+lane_in (Way.Line op _ _) w x y _ = on_lane op w x y
+lane_in (Way.Flip _) w x _ _ = bit_xor x (2 ^ bits (width w) - 1)
+lane_in (Way.Shift op _ _ _ counted) w x y _ =
+    shifted op w x (Words.binary BinOp.And Size.S32 y counted)
+lane_in (Way.Select _ _ _) w x y z = blended w x y z
+lane_in (Way.Widen signs _ lanes) w x _ _ = widened signs lanes.width w x
+lane_in (Way.Halve how _ _) w x _ _ = halved how w x
+lane_in _ _ _ _ _ = 0
+
+abbrev pub made_by : Floats → Way → Width → Inputs → Bits
+made_by floats (Way.Floats recipe) _ = in_each (gives floats recipe)
+made_by _ (Way.Lookup block _ table _) _ = λ it. swizzled block table.count it.first it.second
+made_by _ (Way.ByBits _ _ _ _) _ = by_bit
+made_by _ way w = in_each (lane_in way w)
+
+abbrev pub ones_by_bit : Width → Bits → Bits
+ones_by_bit w numbers index = ones_if (width w) (has_bit (numbers index) index)
+
+-- The byte at a place of two words, and 0 past them.
+abbrev pub in_sixteen : (low high place : ℕ) → ℕ
+in_sixteen low high place =
+    cond (ltb place 8) (lane Width.W8 low place)
+      (cond (ltb place 16) (lane Width.W8 high (place - 8)) 0)
+
+abbrev pub IsFound : (low high indices word : ℕ) → Type 0
+IsFound low high indices word =
+    (word < 2 ^ 64)
+    × ((i : ℕ) → i < 8 → lane Width.W8 word i ≡ in_sixteen low high (lane Width.W8 indices i))
+
+-- The bytes that a word of places names in a table of two words, joined in either order.
+abbrev pub found_in : Floats → (low high at : ℕ) → ℕ
+found_in floats low high at =
+    result floats (LaneOp.Each BinOp.Or) Width.W64
+      (result floats (LaneOp.Lookup false) Width.W8 low at)
+      (result floats (LaneOp.Lookup true) Width.W8 high at)
+
+abbrev pub found_back : Floats → (low high at : ℕ) → ℕ
+found_back floats low high at =
+    result floats (LaneOp.Each BinOp.Or) Width.W64
+      (result floats (LaneOp.Lookup true) Width.W8 high at)
+      (result floats (LaneOp.Lookup false) Width.W8 low at)
+
+abbrev pub ShowsWay : World → Regs → Way → Inputs → Type 0
+ShowsWay world regs (Way.Same a) = ShowAll world regs a a a
+ShowsWay world regs (Way.Line _ a b) = ShowAll world regs a b a
+ShowsWay world regs (Way.Flip a) = ShowAll world regs a a a
+ShowsWay world regs (Way.Shift _ a amount w _) = ShowAll world regs a (Side.Scalar amount w) a
+ShowsWay world regs (Way.Select a b c) = ShowAll world regs a b c
+ShowsWay world regs (Way.ByBits word w a b) = ShowAll world regs (Side.Scalar word w) a b
+ShowsWay world regs (Way.Widen _ value lanes) =
+    let a = Side.Lanes value lanes in ShowAll world regs a a a
+ShowsWay world regs (Way.Halve _ value lanes) =
+    let a = Side.Lanes value lanes in ShowAll world regs a a a
+ShowsWay world regs (Way.Floats recipe) = ShowsRecipe world regs recipe
+ShowsWay world regs (Way.Lookup _ value lanes by) =
+    ShowAll world regs (Side.Lanes value lanes) by (Side.Lanes value lanes)
+
+-- The lanes of word `index`, as far as the vector goes.
+abbrev pub IsWord : Width → (total index : ℕ) → Bits → (word : ℕ) → Type 0
+IsWord w total index lanes word =
+    (word < 2 ^ 64)
+    × ((i : ℕ) → i < per w → index * per w + i < total → lane w word i ≡ lanes (index * per w + i))
+
+abbrev pub IsPair : Regs → Width → (total index : ℕ) → Bits → Long → Type 0
+IsPair regs w total index lanes it =
+    IsWord w total index lanes (operand regs it.low)
+    × IsWord w total (index + 1) lanes (operand regs it.high)
+
+mod _ (old new : Builder) where
+  abbrev pub Both : LaneOp → Width → (left right it : Long) → Type 0
+  Both op w left right it =
+      ComputesWhen old new (λ _ _. Unit)
+        λ world regs.
+          let of = result (floats_of world) op w in
+          (operand regs it.low ≡ of (operand regs left.low) (operand regs right.low))
+          × (operand regs it.high ≡ of (operand regs left.high) (operand regs right.high))
+
+  abbrev pub Blends : Width → (flags first second it : Long) → Type 0
+  Blends w flags first second it =
+      let IsBlend = λ (flag x y word : ℕ).
+        (word < 2 ^ 64)
+        × ((i : ℕ)
+            → i < per w
+            → lane w word i ≡ blended w (lane w flag i) (lane w x i) (lane w y i)) in
+      ComputesWhen old new (λ _ _. Unit)
+        λ _ regs.
+          IsBlend (operand regs flags.low) (operand regs first.low) (operand regs second.low)
+            (operand regs it.low)
+          × IsBlend (operand regs flags.high) (operand regs first.high) (operand regs second.high)
+              (operand regs it.high)
+
+  abbrev pub SpreadsBits : Width → Word → Long → Type 0
+  SpreadsBits w word it =
+      ComputesWhen old new (λ _ _. Unit)
+        λ _ regs.
+          let Is = λ (half own : ℕ).
+            (i : ℕ) → i < per w → lane w own i ≡ bits_for w half (operand regs word) in
+          operand regs word < 2 ^ 64 → Is 0 (operand regs it.low) × Is 1 (operand regs it.high)
+
+  abbrev pub Joins : Halving → (w wide : Width) (pair : Long) (it : Word) → Type 0
+  Joins how w wide pair it =
+      ComputesWhen old new (λ _ _. Unit)
+        λ _ regs.
+          (total index : ℕ) (lanes : Bits)
+          → IsPair regs wide total (2 * index) lanes pair
+          → IsWord w total index (λ lane. halved how w (lanes lane)) (operand regs it)
+
+  abbrev pub Parts : (signs : Bool) (w : Width) (own : Word) (it : Long) → Type 0
+  Parts signs w own it =
+      ComputesWhen old new (λ _ _. Unit)
+        λ _ regs.
+          (wide : Width) (total index : ℕ) (lanes : Bits)
+          → doubles w wide ≡ true
+          → index % 2 ≡ 0
+          → IsWord w total (index / 2) lanes (operand regs own)
+          → IsPair regs wide total index (λ lane. widened signs w wide (lanes lane)) it
+
+  abbrev pub LooksUp : (table indices it : Long) → Type 0
+  LooksUp table indices it =
+      ComputesWhen old new (λ _ _. Unit)
+        λ _ regs.
+          let Is = IsFound (operand regs table.low) (operand regs table.high) in
+          Is (operand regs indices.low) (operand regs it.low)
+          × Is (operand regs indices.high) (operand regs it.high)
+
+  abbrev pub Finds : (table at it : Long) → Type 0
+  Finds table at it =
+      ComputesWhen old new (λ _ _. Unit)
+        λ world regs.
+          let low = operand regs table.low in
+          let high = operand regs table.high in
+          (operand regs it.low ≡ found_in (floats_of world) low high (operand regs at.low))
+          × (operand regs it.high ≡ found_back (floats_of world) low high (operand regs at.high))
+
+  abbrev pub Repeats : (pair it : Long) → Type 0
+  Repeats pair it =
+      ComputesWhen old new (λ _ _. Unit)
+        λ _ regs.
+          (operand regs it.low ≡ operand regs pair.low)
+          × (operand regs it.high ≡ operand regs pair.high)
+
+-- ## What exists
+
+mod _ (builder : Builder) where
+  abbrev pub HasWay : Way → Type 0
+  HasWay (Way.Same a) = HasSide builder a
+  HasWay (Way.Line _ a b) = HasSide builder a × HasSide builder b
+  HasWay (Way.Flip a) = HasSide builder a
+  HasWay (Way.Shift _ a amount _ _) = HasSide builder a × Has builder amount
+  HasWay (Way.Select a b c) = HasSide builder a × HasSide builder b × HasSide builder c
+  HasWay (Way.ByBits word _ a b) = Has builder word × HasSide builder a × HasSide builder b
+  HasWay (Way.Widen _ value lanes) = HasSide builder (Side.Lanes value lanes)
+  HasWay (Way.Halve _ value lanes) = HasSide builder (Side.Lanes value lanes)
+  HasWay (Way.Floats recipe) = HasFloats builder recipe
+  HasWay (Way.Lookup _ value lanes by) =
+      HasSide builder (Side.Lanes value lanes) × HasSide builder by
+
+abbrev pub SetsParts : (old new : Lowering) (local : ℕ) → List Part → Type 0
+SetsParts old new local parts =
+    (home : Value) × (get_elem? old.homes local ≡ some home)
+    × (setting new ≡ setting old)
+    × Assigns old.out new.out home parts
+
+-- The local has at most a word, and gets this one's low bytes.
+abbrev pub SetsScalar : (old new : Lowering) (local : ℕ) → Word → Type 0
+SetsScalar old new local word =
+    (between : Builder) × (part : Part) × (sets : SetsParts (record old { out = between }) new local
+      [ part ])
+    × (sets.0.size ≤ 8)
+    × MakesPart old.out between 0 sets.0.size word part
+
+-- ## Either way
+
+abbrev pub IsWayTo : Lanes → Recipe → (is_test : Bool) → Way → Type 0
+IsWayTo made recipe true = IsTestWay made recipe
+IsWayTo made recipe false = IsValueWay made recipe
+
+abbrev pub IsWay : Lanes → Recipe → (is_test : Bool) → Way → Type 0
+IsWay made recipe is_test way = IsWayTo made recipe is_test way × FillsWords made
+
+mod _ (old new : Builder) (made : Lanes) (parts : List Part) where
+  abbrev pub TakesWay : Way → Type 0
+  TakesWay way =
+      MakesWords old new made parts (λ world regs. ShowsWay world regs way)
+        λ world. made_by (floats_of world) way made.width
+
+  abbrev pub Cooks : Recipe → (is_test : Bool) → Type 0
+  Cooks recipe is_test =
+      ((way : Way) × IsWay made recipe is_test way × TakesWay way)
+      ⊎ (IsForFloats made recipe is_test × TakesWay (Way.Floats recipe))
+      ⊎ CooksLanes old new made parts recipe is_test
+
+  abbrev pub Swizzles : (block : prelude-Option ℕ) (from by : Value × Lanes) → Type 0
+  Swizzles block from by =
+      let table = Side.Lanes from.0 from.1 in
+      TakesWay (Way.Lookup block from.0 from.1 (Side.Lanes by.0 by.1))
+      ⊎ MakesLanes old new made parts
+          (λ world regs. ShowAll world regs table (Side.Lanes by.0 by.1) table)
+          λ _ it. swizzled block from.1.count it.first it.second
+
+  abbrev pub Chooses : (flags first second : Side) → Type 0
+  Chooses flags first second =
+      ((width_in flags ≡ made.width) × TakesWay (Way.Select flags first second))
+      ⊎ MakesLanes old new made parts (λ world regs. ShowAll world regs flags first second)
+          λ _. in_each (picked (width_in flags))
+
+  abbrev pub ChoosesByBits : Word → Width → (first second : Side) → Type 0
+  ChoosesByBits word w first second =
+      TakesWay (Way.ByBits word w first second)
+      ⊎ MakesLanes old new made parts
+          (λ world regs. ShowAll world regs (Side.Scalar word w) first second) λ _. by_bit

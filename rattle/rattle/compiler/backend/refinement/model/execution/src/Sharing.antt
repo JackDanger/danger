@@ -1,0 +1,94 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One instruction may run several trees at once, and interleave their requests. So each tree is
+-- proved as if the others could change memory between any two of its own requests.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleX86Execution.Environment use AgreesOutside, Environment, IsMapped, IsPaging, place_of
+from RattleX86Execution.Trees use Allows, IsAnswer, memory_after
+from X86.Base.Address use Contents
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Interrupt use Exception
+from std.Bool use Bool
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- How memory may change. Each tree relies on it of the others, and guarantees it to them.
+pub record Rely : Type 1 where
+  pub MayBecome : (old new : Contents) → Type 0
+  pub stays : (memory : Contents) → MayBecome memory memory
+  pub chains : (a b c : Contents) → MayBecome a b → MayBecome b c → MayBecome a c
+
+abbrev pub read_only : Rely
+read_only = record { MayBecome = ◌≡◌; stays = λ _. refl; chains = λ _ _ _. ◌∙◌ }
+
+pub record Becomes (rely : Rely) (old new : Contents) : Type 0 where
+  pub out : rely.MayBecome old new
+
+abbrev pub FromNowOn : Rely → Contents → (Contents → Type 0) → Type 0
+FromNowOn rely now Fact = (later : Contents) → Becomes rely now later → Fact later
+
+pub data SharedWp (env : Environment) (rely : Rely) {A : Type 0} (Then : A → Contents → Type 0)
+    : Prog A → Contents → Type 0 where
+  returns : {result : A} {now : Contents}
+      → FromNowOn rely now (Then result)
+      → SharedWp env rely Then (Prog.ret result) now
+  pages : {fault : Exception} {now : Contents}
+      → FromNowOn rely now (λ later. IsPaging env later fault)
+      → SharedWp env rely Then (Prog.exit (Exit.raise fault)) now
+  asks :
+      {request : Req} {next : Req-Ans request → Prog A} {now : Contents}
+      (allowed : Allows env.space request)
+      (guarantee : (memory : Contents) → Becomes rely memory (memory_after request memory))
+      (rest : (later : Contents)
+        → Becomes rely now later
+        → (answer : Req-Ans request) → IsAnswer env.space later request answer
+        → SharedWp env rely Then (next answer) (memory_after request later))
+      → SharedWp env rely Then (Prog.ask request next) now
+
+-- For a tree of which only the result matters.
+abbrev pub Finds : Environment → Rely → Contents → {A : Type 0} → Prog A → (A → Type 0) → Type 0
+Finds env rely now tree Fact = SharedWp env rely (λ result _. Fact result) tree now
+
+-- What holds of a tree's outcome, once its fault is caught.
+abbrev pub PagesOr :
+    Environment → {A : Type 0} → (A → Contents → Type 0) → Exception ⊎ A → Contents → Type 0
+PagesOr env _ (inl fault) memory = IsPaging env memory fault
+PagesOr _ Then (inr result) memory = Then result memory
+
+-- ## Stores
+
+abbrev pub HasByte : Environment → (bytes : ℕ → ℕ) (address : ℕ) → Contents → Type 0
+HasByte env bytes address memory = toNat (Table.get memory (place_of env address)) ≡ bytes address
+
+-- Only some addresses change, and one that has reached its goal stays there.
+abbrev pub approaching : Environment → (is_written : ℕ → Bool) (goal : ℕ → ℕ) → Rely
+approaching env is_written goal = record {
+  MayBecome = λ old new.
+      AgreesOutside env is_written old new
+      × ((address : ℕ)
+          → IsMapped env address
+          → HasByte env goal address old
+          → HasByte env goal address new);
+  stays = λ _. (record { out = λ _ _ _. refl }, λ _ _ is_right. is_right);
+  chains = λ _ _ _ first second.
+      (record {
+        out =
+            λ it is_mapped other. second.0.out it is_mapped other ∙ first.0.out it is_mapped other;
+      },
+        λ it is_mapped is_right. second.1 it is_mapped (first.1 it is_mapped is_right));
+}
+
+-- The tree brings `size` bytes at the address to their goal.
+abbrev pub StoresAll :
+    Environment
+    → (is_written : ℕ → Bool) (goal : ℕ → ℕ) (address size : ℕ) → Prog Unit
+    → Contents
+    → Type 0
+StoresAll env is_written goal address size =
+    SharedWp env (approaching env is_written goal)
+      λ _ last. (index : ℕ) → index < size → HasByte env goal (address + index) last

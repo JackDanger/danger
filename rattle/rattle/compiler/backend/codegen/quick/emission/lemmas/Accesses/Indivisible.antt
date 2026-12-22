@@ -1,0 +1,138 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction that makes an indivisible access runs under the rights for that access.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.o3_bytes.specs.Behaves use Makes
+from Rattle.x64.specs.Exec use exec, meaning, narrow
+from Rattle.x64.specs.Operand use sn, ss, sz
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, SyncOp
+from Rattle.x86_processor.specs.Instruction use is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    Accesses, by_extension, by_move, by_store, by_update
+from RattleFunction.Processor use Access, Image, atomic, reads, updates, writes
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write
+from RattleLemmas.Processor use at, set_mem
+from RattleLemmas.Proofs.Memory use allowed_of_each
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width as W, bytes
+from X86.Base.Size use Size32Down-size, bytes as Size-bytes
+from std.Bool use Bool, false, true
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev pub range_of : Access → Range
+range_of (reads word) = word
+range_of (writes word) = word
+range_of (updates word) = word
+
+mod _ where
+  unfolding Size-bytes
+
+  size_is : (s : Size) → Size-bytes (ss s) ≡ bytes (size s)
+  size_is Size.S32 = refl
+  size_is Size.S64 = refl
+
+  narrow_is : (n : Narrow) → Size-bytes (Size32Down-size (sn n)) ≡ bytes (narrow n)
+  narrow_is Narrow.N8 = refl
+  narrow_is Narrow.N16 = refl
+
+  pub width_is : (w : Width) → Size-bytes (sz w) ≡ bytes (width w)
+  width_is Width.W8 = refl
+  width_is _ = refl
+
+mod _ (image : Image) (start count : ℕ) where
+  abbrev Allows : (Permission → Bool) → (Range → Access) → Type 0
+  Allows can kind =
+      allowed can (permissions image (atomic (kind (range start count)))) count start ≡ true
+
+  allows : (can : Permission → Bool) (kind : Range → Access)
+      → ((at : ℕ)
+          → in_range (range start count) at ≡ true
+          → Passes (can (permissions image (atomic (kind (range start count))) at)))
+      → Allows can kind
+  allows can _ each =
+      true_of_Passes _ (allowed_of_each can _ count start λ k inside. each _ (grind_qf only inside))
+
+  may_read : Allows can_read reads
+  may_read =
+      allows can_read reads
+        λ at inside. rw (inside, (permission_allows false (is_code image at) true).0) grind_qf
+
+  may_write : Allows can_write writes
+  may_write = allows can_write writes λ _ inside. rw inside tt
+
+  may_update : Allows can_read updates × Allows can_write updates
+  may_update = (allows can_read updates λ _ inside. rw inside tt,
+      allows can_write updates λ _ inside. rw inside tt)
+
+abbrev pub GoesOn : Inst → Core → Type 0
+GoesOn it core = (after : Core) × ((next : ℕ) → exec it next core ≡ some (at next after))
+
+mod _ (core : Core) (m : Mem) (r : Reg) where
+  unfolding exec perform meaning
+
+  abbrev May : (Permission → Bool) → W → Type 0
+  May can w = allowed can core.perm (bytes w) (address core.gpr m) ≡ true
+
+  moves : (s : Size)
+      → May can_read (size s)
+      → GoesOn (Inst.Op Coding.Plain (Op.Mov s r (Rm.Mem m))) core
+  moves _ may = rw may (_, λ _. refl)
+
+  extends : (n : Narrow)
+      → May can_read (narrow n)
+      → GoesOn (Inst.Op Coding.Plain (Op.Movzx n r (Rm.Mem m))) core
+  extends _ may = rw may (_, λ _. refl)
+
+  stores :
+      (w : Width) → May can_write (width w) → GoesOn (Inst.Op Coding.Plain (Op.Store w m r)) core
+  stores _ may = rw may (_, λ _. refl)
+
+  mod _ (w : Width) (aligned : address core.gpr m % bytes (width w) ≡ 0)
+      (may_load : May can_read (width w)) where
+    loads : GoesOn (Inst.Sync SyncOp.Load w m r) core
+    loads = rw (aligned, may_load) (_, λ _. refl)
+
+    updates_by : (o : SyncOp) → May can_write (width w) → GoesOn (Inst.Sync o w m r) core
+    updates_by SyncOp.Load _ = loads
+    updates_by _ may = rw (aligned, may_load, may) (_, λ _. refl)
+
+mod _ (image : Image) (core : Core) where
+  abbrev pub under : Access → Core
+  under access = record core { perm = permissions image (atomic access) }
+
+  accesses_run :
+      (it : Inst) (access : Access) → Accesses core.gpr it access → GoesOn it (under access)
+  accesses_run _ access (by_move {s} {r} {m} _) =
+      moves (under access) m r s (rw (← size_is s) (may_read image _ _))
+  accesses_run _ access (by_extension {n} {r} {m} _) =
+      extends (under access) m r n (rw (← narrow_is n) (may_read image _ _))
+  accesses_run _ access (by_store {w} {r} {m} _) =
+      stores (under access) m r w (rw (← width_is w) (may_write image _ _))
+  accesses_run _ access (by_update {o} {w} {r} {m} _ aligned) =
+      let may = may_update image (address core.gpr m) (Size-bytes (sz w)) in
+      updates_by (under access) m r w (rw (← width_is w) aligned) (rw (← width_is w) may.0) o
+        (rw (← width_is w) may.1)
+
+  pub makes_run : (it : Inst) (access : Access)
+      → Makes core it access
+      → (range_of access).start % (range_of access).size ≡ 0
+      → GoesOn it (under access)
+  makes_run (Inst.Sync SyncOp.Load w m r) access is aligned =
+      loads (under access) m r w (rw is at aligned) (rw is (may_read image _ _))
+  makes_run it access makes _ = accesses_run it access makes
+
+pub makes_with_bytes : (core : Core) (seen : ℕ → ℕ) (it : Inst) (access : Access)
+    → Makes core it access
+    → Makes (set_mem core seen) it access
+makes_with_bytes _ _ (Inst.Sync SyncOp.Load _ _ _) _ makes = makes
+makes_with_bytes _ _ _ _ makes = makes

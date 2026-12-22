@@ -1,0 +1,744 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The start and the end of a function or a closure.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost { from Rattle.elaborate.specs.Internal.Drafting use IsWhole };
+ghost { from Rattle.elaborate.specs.Internal.Ends use place_end, ty_end };
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, Settles };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Fits, HasCaptures };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    CanDeliver, CanLeave, GoesOn, Has, HasCapture, HasClosure, HasExpr, HasNothingOpen, HasPattern,
+    HasRvalue, HasTy, HasValue, IsReady, Keeps, place_count, reopened, scope_count
+};
+ghost { from Rattle.typeck.specs.Ids use Column, size };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::Error;
+use crate::closures::captures::{
+    Capture, Captures, Mode, find_captures, is_argument, kind_for, name_for, need_of_kind,
+    takes_bound_lifetime, usage,
+};
+use crate::context::Context;
+use crate::context::fields::has_pinned_field;
+use crate::context::lang::TraitMethod;
+use crate::draft::{Draft, Ending, ScopeId};
+use crate::op::{Rvalue, Value};
+use crate::place::{Origin, Place, Step, Use};
+use crate::walk::places::need_for;
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use crate::walk::{Delivery, Need, Open, Walk, unnamed};
+use base::checked::to_u32;
+use base::{SmallVec, Span};
+use limits::TUPLE_WIDTH;
+use std::sync::Arc;
+use typeck::{Closure, Expr, ExprKind, Maker, Pattern, PatternKind};
+use types::{Access, Head, LangItem, Ty};
+use walk::{Preorder, Seen};
+
+/// A closure whose body is being drafted.
+#[derive(Clone, Copy)]
+pub(crate) struct InClosure {
+    /// In the function around it.
+    to: Delivery,
+    index: u32,
+    closure: Closure,
+    receiver: Place,
+    /// The walk's values where the closure is written.
+    is_outermost: bool,
+    is_run_time: bool,
+    is_linear_future: bool,
+}
+
+impl<'a> Walk<'a> {
+    /// A parameter that is passed by address has a pattern for what it points to.
+    pub fn function(
+        &mut self,
+        function: Closure,
+        by_address: &[Option<Access>],
+        is_async: bool,
+    ) -> Draft
+        requires known { IsReady self.old × HasClosure self.old function }
+        requires closed { HasNothingOpen self.old }
+        ensures typed { GoesOn self.old self.new × Fits self.new.cx.types result × IsWhole result }
+    {
+        let span = self.tree.span(function.body());
+        self.open.is_async = is_async;
+        if is_async {
+            self.cx.has_all(span, &[LangItem::Poll, LangItem::Overlap]);
+        }
+        let scope = self.open.draft.innermost_scope();
+
+        let (mut parameters, is_drop) = (SmallVec::new(), self.cx.is_drop_method());
+        for &(_, pattern) in self.tree.subpatterns(function.parameters()) {
+            let Some(&passing) = by_address.get(parameters.len()) else {
+                self.cx.wrong_shape();
+                return self.cx.memory.draft();
+            };
+            let (parameter, value) = self.parameter(pattern, passing, is_drop);
+            parameters.push((pattern, parameter, value));
+        }
+
+        let mut todo = Tasks::new(self);
+        todo.push(self, Task::ReturnValue(span, function.body()));
+        for index in (0..parameters.len()).rev() {
+            let (pattern, parameter, value) = parameters.as_slice()[index];
+            todo.push(self, Task::Parameter(scope, pattern, parameter, value));
+        }
+        self.run(todo);
+        self.check_constant(self.tree.ty(function.body()));
+        std::mem::replace(&mut self.open.draft, self.cx.memory.draft())
+    }
+
+    pub(crate) fn start_parameter(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        scope: ScopeId,
+        pattern: Pattern,
+        parameter: Place,
+        value: Place,
+    )
+        requires scope { scope < scope_count self.old }
+        requires places { Has self.old parameter × Has self.old value }
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.release_later(scope, parameter);
+        if !matches!(
+            self.tree.pattern_kind(pattern),
+            PatternKind::Binding(_, None, None)
+        ) {
+            self.bind_parameter(todo, scope, pattern, value);
+        }
+    }
+
+    /// Drafts the closure's body, and then delivers the struct of its captures.
+    pub(crate) fn closure(&mut self, todo: &mut Tasks<'a>, to: Delivery, index: u32)
+        requires known {
+            IsReady self.old
+            × CanDeliver self.old to
+            × (index < size self.old.tree.now.sizes Column.closures)
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        // It may capture any of them.
+        self.open.draft.close_boxes(Ending::Statement(0));
+        let (closure, span) = (self.tree.closure(index), self.tree.span(to.expr));
+        let is_async = self.is_async_block(to);
+        let needed = if is_async {
+            [LangItem::Future, LangItem::Poll, LangItem::Overlap]
+        } else {
+            [LangItem::FnOnce, LangItem::FnMut, LangItem::Fn]
+        };
+        if !self.cx.has_all(span, &needed) {
+            return self.deliver_captures(to, &[]);
+        }
+
+        let inner = Open::new(self.cx.memory.draft());
+        let outer = std::mem::replace(&mut self.open, inner);
+        // Its type is set once the body is drafted.
+        let receiver = self.open.draft.add_parameter(unnamed(span), closure.ty());
+        let it = InClosure {
+            to,
+            index,
+            closure,
+            receiver,
+            is_outermost: self.is_outermost,
+            is_run_time: self.is_run_time,
+            is_linear_future: self.cx.is_linear_future,
+        };
+        self.is_run_time = true;
+        self.open.is_async = is_async;
+        self.cx.is_linear_future = false;
+        todo.enter_closure(self, it, outer);
+        self.closure_body(todo, span, closure, receiver);
+    }
+
+    pub(crate) fn leave_closure(&mut self, it: InClosure, outer: Open)
+        requires { IsReady self.old × CanLeave self.old it outer × HasNothingOpen self.old }
+        ensures { Keeps (reopened self.old outer) self.new }
+    {
+        self.is_outermost = it.is_outermost;
+        self.is_run_time = it.is_run_time;
+        self.cx.is_linear_future = it.is_linear_future;
+        let span = self.tree.span(it.to.expr);
+        let settled = self.settle_captures(span, it.index, it.closure, it.receiver);
+        let Open { draft, lends, .. } = std::mem::replace(&mut self.open, outer);
+        self.open.lends |= lends & (it.closure.maker() != Maker::Any);
+        let Some((shared, captures)) = settled else {
+            return self.deliver_captures(it.to, &[]);
+        };
+        self.cx.types.add_closure(it.index, shared, span, draft);
+        self.deliver_closure(it.to, &captures);
+    }
+
+    fn is_async_block(&self, to: Delivery) -> bool
+        requires known { IsReady self.now × HasExpr self.now to.expr }
+    {
+        matches!(
+            self.cx.types.head(self.tree.ty(to.expr)),
+            Head::AsyncBlock(_)
+        )
+    }
+
+    /// An `async` block's captures are cast to its future, which is written as a call of its function.
+    fn deliver_closure(&mut self, to: Delivery, captures: &[Capture])
+        requires known {
+            IsReady self.old × CanDeliver self.old to × All (HasCapture self.old) captures.now
+        }
+        ensures { Keeps self.old self.new }
+    {
+        if !self.is_async_block(to) {
+            return self.deliver_captures(to, captures);
+        }
+        let (span, closure) = (
+            self.tree.span(to.expr),
+            self.cx.types.child(self.tree.ty(to.expr), 1),
+        );
+        let rvalue = self.gather_captures(span, captures);
+        let value = self.computed(span, closure, rvalue);
+        self.used(value);
+        self.deliver(to, Rvalue::Cast(value));
+    }
+
+    pub(crate) fn deliver_cast(&mut self, to: Delivery, value: Value)
+        requires known { IsReady self.old × CanDeliver self.old to × HasValue self.old value }
+        ensures { Keeps self.old self.new }
+    {
+        if let ExprKind::Cast(operand) = self.tree.kind(to.expr) {
+            let from = self.tree.ty(operand);
+            if let Head::Closure(index) = self.cx.types.head(from) {
+                self.coerce_closure(self.tree.span(operand), index);
+            } else if self.cx.variant_count(from) > 1 {
+                return self.deliver_discriminant(to, operand, value);
+            }
+        }
+        if let Some(narrower) = self.upcast_counted(to.expr, value) {
+            return self.deliver(to, Rvalue::Value(Value::Move(narrower)));
+        }
+        // An upcast may move its operand.
+        self.used(value);
+        self.deliver(to, Rvalue::Cast(value));
+    }
+
+    /// An `Rc` or an `Arc` is upcast as a box is.
+    fn upcast_counted(&mut self, cast: Expr, value: Value) -> Option<Place>
+        requires known { IsReady self.old × HasExpr self.old cast × HasValue self.old value }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (Has self.new) }
+    {
+        let span = self.tree.span(cast);
+        let (words, module) = self.as_a_box(span, value)?;
+        let object = self.cx.types.child(self.tree.ty(cast), 0);
+        let ty = self.cx.lang_type(span, LangItem::BoxDyn, &[], object);
+        let narrower = self.temporary(span, ty);
+        self.assign(span, narrower, Rvalue::Cast(Value::Move(words)));
+        self.call_by_path(span, (module, "from_box"), object, Value::Move(narrower))
+    }
+
+    /// The borrow checker relies on meeting a closure before any pointer to it.
+    fn coerce_closure(&mut self, span: Span, index: u32)
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        match self.cx.types.captures(index).map(|it| it.fields.is_empty()) {
+            None => self.cx.flaw(span, crate::Flaw::UndraftedClosure),
+            Some(false) => self.cx.report(span, Error::PointerWithCaptures),
+            Some(true) if !self.coerced.contains(&index) => self.coerced.push(index),
+            Some(true) => {}
+        }
+    }
+
+    fn deliver_captures(&mut self, to: Delivery, captures: &[Capture])
+        requires known {
+            IsReady self.old × CanDeliver self.old to × All (HasCapture self.old) captures.now
+        }
+        ensures { Keeps self.old self.new }
+    {
+        let rvalue = self.gather_captures(self.tree.span(to.expr), captures);
+        self.deliver(to, rvalue);
+    }
+
+    fn gather_captures(&mut self, span: Span, captures: &[Capture]) -> Rvalue
+        requires known { IsReady self.old × All (HasCapture self.old) captures.now }
+        ensures { Keeps self.old self.new × HasRvalue self.new result }
+    {
+        let mut values = SmallVec::new();
+        for capture in captures {
+            values.push(self.capture(span, capture));
+        }
+        self.construct(0, values.as_slice())
+    }
+
+    /// Gives the parameter, and the place of its value.
+    fn parameter(
+        &mut self,
+        pattern: Pattern,
+        by_address: Option<Access>,
+        is_drop: bool,
+    ) -> (Place, Place)
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result.0 × Has self.new result.1 }
+    {
+        let ty = self.tree.pattern_ty(pattern);
+        let named = match self.tree.pattern_kind(pattern) {
+            PatternKind::Binding(variable, None, None) => Some(variable),
+            _ => None,
+        };
+        let local = match named {
+            Some(variable) => self.local_for(variable).0,
+            None => unnamed(self.tree.pattern_span(pattern)),
+        };
+
+        let passed = match by_address {
+            Some(access) if !self.cx.is_owning(ty) => self.cx.types.reference(access, ty),
+            _ => ty,
+        };
+        let parameter = self.open.draft.add_parameter(local, passed);
+        let value = if passed != ty {
+            self.step(parameter, Step::Deref, ty)
+        } else {
+            parameter
+        };
+        self.check_if_dropped(is_drop, pattern, value);
+        if let Some(variable) = named {
+            self.set_variable(variable, value);
+        }
+        (parameter, value)
+    }
+
+    /// A `drop` may be given a pinned value, so it has to leave each `pin` field where it is.
+    fn check_if_dropped(&mut self, is_drop: bool, pattern: Pattern, value: Place)
+        requires value { Has self.old value }
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        ensures { Keeps self.old self.new }
+    {
+        if !is_drop {
+            return;
+        }
+        let ty = self.tree.pattern_ty(pattern);
+        if matches!(self.cx.definition(ty), Some(it) if has_pinned_field(it)) {
+            self.open.draft.mark(value, Use::Pinned);
+        }
+        let has_fields = matches!(self.cx.types.head(ty), Head::Named(_) | Head::Tuple);
+        if has_fields && self.has_linear_field(ty) {
+            let span = self.tree.pattern_span(pattern);
+            self.cx.report(span, Error::LinearFieldInDrop);
+        }
+    }
+
+    fn bind_parameter(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        scope: ScopeId,
+        pattern: Pattern,
+        value: Place,
+    )
+        requires scope { scope < scope_count self.old }
+        requires value { Has self.old value }
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.require_irrefutable(pattern, true);
+        self.declare_bindings(scope, pattern);
+        then!(self, todo, after self.match_pattern(todo, pattern, value, None), [
+            Task::ReleaseBindingsLater(scope, pattern)
+        ]);
+    }
+
+    /// Its parameters are the closure itself, which is `receiver`, and a tuple of arguments. An `async` block
+    /// has no tuple.
+    fn closure_body(&mut self, todo: &mut Tasks<'a>, span: Span, closure: Closure, receiver: Place)
+        requires known { IsReady self.old × Has self.old receiver × HasClosure self.old closure }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let scope = self.open.draft.innermost_scope();
+        self.release_later(scope, receiver);
+
+        if self.open.is_async {
+            return todo.push(self, Task::ClosureValue(span, closure.body()));
+        }
+
+        let patterns = self.tree.subpatterns(closure.parameters());
+        let arguments = self.tuple_parameter(span, patterns);
+        todo.push(self, Task::ClosureValue(span, closure.body()));
+        for index in (0..patterns.len()).rev() {
+            todo.push(
+                self,
+                Task::ClosureParameter(scope, patterns[index].1, arguments, to_u32(index)),
+            );
+        }
+    }
+
+    pub(crate) fn closure_parameter(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        scope: ScopeId,
+        pattern: Pattern,
+        arguments: Place,
+        index: u32,
+    )
+        requires scope { scope < scope_count self.old }
+        requires arguments { Has self.old arguments }
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let ty = self.tree.pattern_ty(pattern);
+        let value = self.argument_at(arguments, index, ty);
+        self.release_later(scope, value);
+        self.bind_parameter(todo, scope, pattern, value);
+    }
+
+    /// A long tuple's inner tuples are split too, so that each argument is dropped on its own.
+    fn argument_at(&mut self, arguments: Place, position: u32, ty: Ty) -> Place
+        requires { IsReady self.old × Has self.old arguments × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let (mut row, mut index) = (arguments, position);
+        while index >= TUPLE_WIDTH as u32
+            && let Some(rest) = self.cx.types.rest_of_tuple(self.ty_of(row))
+        {
+            row = self.step(row, Step::Field(TUPLE_WIDTH as u32), rest);
+            self.open.draft.mark(row, Use::Split);
+            index -= TUPLE_WIDTH as u32;
+        }
+        self.step(row, Step::Field(index), ty)
+    }
+
+    pub(crate) fn closure_value(&mut self, todo: &mut Tasks<'a>, span: Span, body: Expr)
+        requires known { IsReady self.old × HasExpr self.old body }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.outermost = Some(self.as_written(body));
+        self.return_value(todo, span, body);
+    }
+
+    fn tuple_parameter(&mut self, span: Span, patterns: &[(u32, Pattern)]) -> Place
+        requires known { IsReady self.old × All (λ it. HasPattern self.old it.1) patterns.now }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let mut types = SmallVec::new();
+        for &(_, pattern) in patterns {
+            types.push(self.tree.pattern_ty(pattern));
+        }
+        let tuple = self.cx.tuple(types.as_slice());
+        let arguments = self.open.draft.add_parameter(unnamed(span), tuple);
+        self.open.draft.mark(arguments, Use::Split);
+        arguments
+    }
+
+    /// The borrow checker sees a reference to a constant's temporary, but not a raw pointer.
+    fn check_constant(&mut self, ty: Ty)
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures { Keeps self.old self.new }
+    {
+        if !self.cx.is_function()
+            && let Some(span) = self.open.draft.places().first_addressed()
+            && self.cx.may_hold_raw_pointer(ty)
+        {
+            self.cx.report(span, Error::ConstantKeepsTemporary);
+        }
+    }
+
+    /// Each closure that captures another twice doubles it. One that is refused holds nothing.
+    fn check_size(&mut self, closure: Closure, fields: &mut Vec<(base::Name, Ty)>) -> u32
+        requires known {
+            IsReady self.old
+            × HasClosure self.old closure
+            × (bound fields.old (λ it. ty_end it.1) ≤ self.old.cx.types.terms)
+        }
+        ensures typed {
+            Keeps self.old self.new
+            × (bound fields.new (λ it. ty_end it.1) ≤ self.new.cx.types.terms)
+        }
+    {
+        let mut size = 1;
+        for &signature in self.cx.types.children(closure.ty()) {
+            size = self.cx.add_size(size, signature);
+        }
+        for field in fields.as_slice() {
+            size = self.cx.add_size(size, field.1);
+        }
+        if size <= self.cx.types.limits().max_type_size() {
+            return size;
+        }
+
+        let span = self.tree.span(closure.body());
+        self.cx.report(span, Error::ClosureTooLarge);
+        fields.clear();
+        1
+    }
+
+    /// Makes each captured place a field of the closure, or what one points to.
+    fn settle_captures(
+        &mut self,
+        span: Span,
+        index: u32,
+        closure: Closure,
+        receiver: Place,
+    ) -> Option<(Arc<Captures>, Vec<Capture>)>
+        requires receiver { Has self.old receiver }
+        requires known { IsReady self.old × HasClosure self.old closure }
+        ensures typed {
+            Keeps self.old self.new
+            × IfSome result (λ it.
+              HasCaptures self.new.cx.types (it.0) × All (HasCapture self.new) it.1)
+        }
+    {
+        let expected = match closure.expected() {
+            Some(kind) => need_of_kind(kind),
+            None => Need::Read,
+        };
+        let is_made = closure.maker() != Maker::Any;
+        let (found, captures) = find_captures(
+            &mut self.cx,
+            &self.open.draft,
+            closure.is_move(),
+            is_made,
+        );
+        let need = if self.open.lends { Need::Move } else { found };
+        self.check_lending(closure.maker(), &captures);
+
+        let kind = kind_for(need.max(expected));
+        let method = self.cx.lang_method(span, kind)?;
+        let whole = self.receive(method, receiver, closure.ty());
+        let (mut fields, mut from_macros) = (Vec::with_capacity(captures.len()), Vec::new());
+        for capture in &captures {
+            let mut ty = self.attach_capture(whole, to_u32(fields.len()), capture);
+            let written = capture.of.local.name;
+            if self.holds_closure(ty, index) {
+                self.cx.report(written, Error::ClosureInItself);
+                ty = self.cx.types.unit();
+            }
+            let marked = captured_from_macro(&self.cx, written, &mut from_macros).or(argument_name(
+                is_made,
+                capture,
+                fields.len(),
+            ));
+            let variable = match &marked {
+                Some(it) => it.as_str(),
+                None => self.cx.text(written),
+            };
+            let Some(name) = name_for(&self.cx, variable, capture.ty, &capture.path) else {
+                self.cx.wrong_shape();
+                return None;
+            };
+            fields.push((name, ty));
+        }
+        let size = self.check_size(closure, &mut fields);
+        let name = format!("closure-{}", index as u64 + 1);
+        let path = self.cx.header().path().child(&name);
+        let it = Arc::new(Captures {
+            size,
+            closure: closure.ty(),
+            path,
+            body: self.tree.span(closure.body()),
+            kind,
+            is_async: self.open.is_async,
+            made_at: if is_made { Some(span) } else { None },
+            stops_at_unknowns: closure.expected().is_some()
+                || !takes_bound_lifetime(&self.cx, closure.ty()),
+            is_name: closure.is_name(),
+            lends: self.open.lends,
+            fields,
+            variables: crate::closures::captures::variables_of(&captures),
+        });
+        Some((it, captures))
+    }
+
+    /// An `async` closure gives its future what it captured. That stands in for a loan only if one call is
+    /// made, and if nothing is dropped with the future that the closure would have kept.
+    fn check_lending(&mut self, maker: Maker, captures: &[Capture])
+        requires known { IsReady self.old }
+        requires places { bound captures.now (λ it. place_end it.inside) ≤ place_count self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if maker == Maker::Any {
+            return;
+        }
+        let mut most = Need::Read;
+        for capture in captures {
+            if !is_argument(capture.of) {
+                most = most.max(usage(&self.cx, self.open.draft.places(), capture.inside));
+            }
+        }
+        if most == Need::Move {
+            return;
+        }
+
+        self.open.lends = most == Need::Write;
+        for capture in captures {
+            if !is_argument(capture.of) && matches!(capture.mode, Mode::Value) {
+                self.check_given(maker, capture);
+            }
+        }
+    }
+
+    fn check_given(&mut self, maker: Maker, capture: &Capture)
+        requires { IsReady self.old × Has self.old capture.now.inside }
+        ensures { Keeps self.old self.new }
+    {
+        let ty = self.ty_of(capture.inside);
+        let is_changed = usage(&self.cx, self.open.draft.places(), capture.inside) == Need::Write;
+        let is_copy = self.cx.is_copy(ty);
+        let is_trivial = self.cx.is_trivial(ty);
+        self.open.lends |= !is_copy;
+
+        // A second call would take a copy of the closure, and miss a change.
+        if maker == Maker::Closure && if is_copy { is_changed } else { !is_trivial } {
+            self.cx
+                .report(capture.of.local.name, Error::AsyncClosureOwns);
+        }
+    }
+
+    /// Makes a captured place a field of the closure, or what that points to. It gives the field's type.
+    fn attach_capture(&mut self, closure: Place, index: u32, capture: &Capture) -> Ty
+        requires places { Has self.old closure × Has self.old capture.now.inside }
+        requires known { IsReady self.old × HasCapture self.old capture.now }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { HasTy self.new result }
+    {
+        self.check_mutable(capture);
+        let (inside, field) = (capture.inside, Step::Field(index));
+        let captured = self.ty_of(inside);
+        match capture.mode {
+            Mode::Borrow(access) => {
+                let ty = self.cx.types.reference(access, captured);
+                let reference = self.step(closure, field, ty);
+                self.open.draft.attach(inside, reference, Step::Deref);
+                ty
+            }
+            Mode::Reborrow(Access::Shared) => {
+                let ty = self.lent_type(capture.of.local.span, Need::Read, captured);
+                let shared = self.step(closure, field, ty);
+                self.attach_parts(inside, shared);
+                ty
+            }
+            Mode::Value | Mode::Reborrow(_) => {
+                self.open.draft.attach(inside, closure, field);
+                captured
+            }
+        }
+    }
+
+    /// Moves a pointer's contents, and a slice's length, to another pointer.
+    fn attach_parts(&mut self, from: Place, to: Place)
+        requires { IsReady self.old × Has self.old from × Has self.old to }
+        ensures { Keeps self.old self.new }
+    {
+        let mut next = self.open.draft.places().last_child(from);
+        while let Some(part) = next
+            && let Origin::Inside(_, step) = self.open.draft.places().origin(part)
+        {
+            next = self.open.draft.places().earlier_sibling(part);
+            self.open.draft.attach(part, to, step);
+        }
+    }
+
+    /// This looks into other closures' signatures and captures too.
+    fn holds_closure(&self, ty: Ty, closure: u32) -> bool
+        requires known { IsReady self.now × HasTy self.now ty }
+    {
+        let (mut walk, mut seen) = (Preorder::new(ty), Seen::new());
+        while let Some(part) = walk.next() {
+            if !seen.is_new(self.cx.types.resolve(part)) {
+                continue;
+            }
+            if let Head::Closure(index) = self.cx.types.head(part) {
+                if index == closure {
+                    return true;
+                }
+                if let Some(captures) = self.cx.types.captures(index) {
+                    walk.enter(captures.types().as_slice());
+                }
+            }
+            walk.enter(self.cx.types.children(part));
+        }
+        false
+    }
+
+    /// The borrow checker sees only a field, and not whether its variable was `mut`.
+    fn check_mutable(&mut self, capture: &Capture)
+        requires capture { Has self.old capture.now.inside }
+        requires known { IsReady self.old × HasCapture self.old capture.now }
+        ensures { Keeps self.old self.new }
+    {
+        let local = capture.of.local;
+        if matches!(capture.mode, Mode::Value)
+            && !local.is_mutable
+            && self.open.draft.places().is_changed(capture.inside)
+        {
+            self.cx.report(local.name, Error::ClosureChangesImmutable);
+        }
+    }
+
+    fn receive(&mut self, method: TraitMethod, receiver: Place, closure: Ty) -> Place
+        requires receiver { Has self.old receiver }
+        requires known { IsReady self.old × HasTy self.old closure }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let Some(access) = method.passing() else {
+            return receiver;
+        };
+        let reference = self.cx.types.reference(access, closure);
+        self.open.draft.set_ty(receiver, reference);
+        self.step(receiver, Step::Deref, closure)
+    }
+
+    fn capture(&mut self, span: Span, capture: &Capture) -> Value
+        requires known { IsReady self.old × HasCapture self.old capture.now }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasValue self.new result }
+    {
+        let it = capture.of;
+        let whole = match self.open.draft.variable(it.variable) {
+            Some(own) => own,
+            None => self.mention_outer(it.variable, it.local, capture.ty, it.offset),
+        };
+        let place = self.along(whole, &capture.path);
+        match capture.mode {
+            Mode::Value => self.consume(span, place),
+            Mode::Borrow(access) => self.borrowed(span, access, place),
+            Mode::Reborrow(access) => {
+                if let Some(pointee) = self.cx.types.pointee(self.ty_of(place)) {
+                    let target = self.step(place, Step::Deref, pointee);
+                    return self.borrowed(span, access, target);
+                }
+                let ty = self.lent_type(span, need_for(access), self.ty_of(place));
+                let contents = self.contents(place);
+                self.computed(span, ty, Rvalue::Reborrow(access, contents))
+            }
+        }
+    }
+}
+
+/// For an argument that an `async` closure's future takes.
+fn argument_name(is_made: bool, capture: &Capture, field: usize) -> Option<String> {
+    (is_made && is_argument(capture.of)).then(|| format!("argument-{field}"))
+}
+
+/// Gives `None` unless a macro named the variable.
+fn captured_from_macro(cx: &Context<'_>, name: Span, earlier: &mut Vec<Span>) -> Option<String> {
+    if !cx.is_from_macro(name) {
+        return None;
+    }
+    if !earlier.contains(&name) {
+        earlier.push(name);
+    }
+    let namesakes = earlier.iter().filter(|it| cx.is_namesake(name, **it));
+    Some(cx.name_from_macro(name, namesakes.count()))
+}

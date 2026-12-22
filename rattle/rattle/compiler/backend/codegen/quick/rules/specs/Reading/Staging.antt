@@ -1,0 +1,142 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call's arguments are ready to go out.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.flat_ir.specs.Meaning use number, value, word
+from Rattle.flat_ir.specs.Program use Program, key_of
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Holding use Stands
+from Rattle.flat_rules.specs.Reading.Data use IsUnder, Points, Regs
+from Rattle.flat_rules.specs.Reading.Keys use slot_key
+from Rattle.flat_rules.specs.Reading.Known use IsInside, Run, this
+from Rattle.flat_rules.specs.Reading.Lines use AreAll, AreAt, AreComputed, AreResults
+from Rattle.flat_rules.specs.Reading.Moving use Allowed, Facts, IsNew, Made, nothing
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Activation use IsOwn
+from Rattle.o3_tracking.specs.Words use IsAboveCallee
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Taken, after_argument, by_address, in_many_words, in_two_words, in_word, next_slot,
+    none_taken, not_passed, padded, take_next
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+pub record Argument : Type 0 where
+  pub way : Passing
+  pub size : ℕ
+  pub image : Mir.Bytes
+
+-- `unit` takes a word where another type without bytes takes an address, which will do for both.
+abbrev pub Agrees : (expected way : Passing) (size : ℕ) → Type 0
+Agrees expected way size =
+    (expected ≡ way) ⊎ ((expected ≡ in_word) × (way ≡ by_address) × (size ≡ 0))
+
+abbrev pub AgreeEach : (expected : List Passing) → List Argument → Type 0
+AgreeEach [] [] = Unit
+AgreeEach (first ∷ others) (own ∷ rest) = Agrees first own.way own.size × AgreeEach others rest
+AgreeEach _ _ = ⊥
+
+-- No object that is made from here on has these bytes.
+abbrev pub IsOld : Run → Made → (address size : ℕ) → Type 0
+IsOld it made address size =
+    (i bound object : ℕ)
+    → i < size
+    → IsNew it made bound object
+    → ¬ (IsInside it (range (address + i) 1) object)
+
+mod _ (it : Run) (now : MirState) where
+  -- The operation sends these bytes in the next slot.
+  abbrev pub Carries : Passing → Taken → Op → (count : ℕ) → Mir.Bytes → Facts
+  Carries way taken op count image regs _ =
+      (key_of op ≡ slot_key (next_slot way taken))
+      × (own : Word) × (value it.program it.placement regs.state op.a ≡ some own)
+      × ((i : ℕ) → (i < count) × (i < 8) → Stands (this it) regs.hiding now (image i) (own i))
+
+  -- A hidden object's address never gets out.
+  abbrev pub IsPrivate : (mark : Option ℕ) (address size : ℕ) → Type 0
+  IsPrivate mark address size =
+      (is_some mark ≡ true) ⊎ IsAboveCallee (this it) now (λ _. 0) (range address (padded size))
+
+  abbrev pub Shows : Made → Taken → Op → (size : ℕ) → Mir.Bytes → Facts
+  Shows made taken op size image regs bytes =
+      (key_of op ≡ slot_key (next_slot in_word taken))
+      × (mark : Option ℕ) × (address : ℕ) × Points (this it) it.program it.placement now regs bytes
+          (word it.program it.placement regs.state op.a) mark address
+      × IsUnder (this it) it.program it.placement now regs bytes mark address size image
+      × IsPrivate mark address size
+      × IsOld it made address size
+
+  abbrev pub IsStaged : Made → Passing → (size : ℕ) → Mir.Bytes → Taken → List Op → Facts
+  IsStaged _ not_passed _ _ _ ops _ _ = ops ≡ []
+  IsStaged _ in_two_words size image taken ops regs bytes =
+      (low : Op) × (high : Op) × (ops ≡ [ low, high ])
+      × Carries in_word taken low size image regs bytes
+      × Carries in_word (take_next in_word taken) high (size - 8) (λ i. image (8 + i)) regs bytes
+  IsStaged _ (in_many_words _) _ _ _ _ _ _ = ⊥
+  IsStaged made by_address size image taken ops regs bytes =
+      (op : Op) × (ops ≡ [ op ]) × Shows made taken op size image regs bytes
+  IsStaged _ way size image taken ops regs bytes =
+      (op : Op) × (ops ≡ [ op ]) × Carries way taken op size image regs bytes
+
+  abbrev pub AreStaged : Made → List Argument → Taken → List Op → Facts
+  AreStaged _ [] _ ops _ _ = ops ≡ []
+  AreStaged made (first ∷ rest) taken ops regs bytes =
+      (own : List Op) × (later : List Op) × (ops ≡ own ++ later)
+      × IsStaged made first.way first.size first.image taken own regs bytes
+      × AreStaged made rest (after_argument first.way taken) later regs bytes
+
+  -- The callee may write these bytes.
+  abbrev pub IsLendable : (mark : Option ℕ) (address size : ℕ) → Type 0
+  IsLendable mark address size =
+      (is_some mark ≡ true)
+      ⊎ (IsAboveCallee (this it) now (λ _. 0) (range address (padded size))
+          × ((other : ℕ)
+              → in_range (range address (padded size)) other ≡ true
+              → IsOwn (this it) now other))
+
+  -- `front` has the words that aren't arguments.
+  pub record IsPrepared (arguments : List Argument) (front staged : List Op) (result : Passing)
+      (address size : ℕ) (has_pointer : Bool) (pointer : ℕ) (regs : Regs) (bytes : Bytes)
+      : Type 0 where
+    pub made : Made
+    pub are_staged : AreStaged made arguments none_taken staged regs bytes
+    pub are_computed : AreComputed it front regs
+    pub has_room :
+        result ≡ by_address
+        → (op : Op) × (IsIn op front × (key_of op ≡ 11))
+          × (mark : Option ℕ) × Points
+              (this it)
+              it.program it.placement now regs bytes
+              (word it.program it.placement regs.state op.a)
+              mark address
+          × IsLendable mark address size
+    pub has_pointer_word :
+        has_pointer ≡ true
+        → (op : Op) × (IsIn op front × (key_of op ≡ 10))
+          × (number it.program it.placement regs.state 8 op.a ≡ some pointer)
+
+pub record IsCallAt (program : Program) (from : ℕ) (outgoing : List Op) (call : Op)
+    (incoming : List Op) : Type 0 where
+  pub go_out : AreAt program from outgoing × AreAll Kind.Outgoing outgoing
+  pub calls :
+      (get_elem? program.ops (from + length outgoing) ≡ some call)
+      × (call.kind ≡ Kind.Call)
+      × (eqb call.x 3 ≡ false)
+  pub come_in : AreAt program (suc (from + length outgoing)) incoming × AreResults incoming
+
+abbrev pub room_for : (result : Passing) (address size : ℕ) → Allowed
+room_for result address size = record nothing {
+  Address = λ other. (result ≡ by_address) × (in_range (range address (padded size)) other ≡ true);
+}

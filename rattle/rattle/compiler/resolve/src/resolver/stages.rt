@@ -1,0 +1,279 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The stages after the headers: members, fields, and what follows from them.
+
+ghost { from Rattle.resolve.specs.Inferred use Describes };
+ghost {
+  from Rattle.resolve.specs.Presence use
+    Advances, AreDefined, AreMade, HaveItems, IsLocated, KeepsItems, Replaces
+};
+ghost { from Rattle.types.specs.Closure.Closed use HasTraits, IsClosed };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::collect::{Declared, Kind};
+use crate::resolver::forms::Forms;
+use crate::resolver::{Resolver, copies_of, in_cuts, traits_where};
+use crate::terms::trait_of;
+use crate::{Definitions, Error, inferred, steps};
+use base::ItemId;
+use parallel::{cheap_cuts, cheap_tasks, concat};
+use pool::Pool;
+use types::{Head, Item, LangItem};
+
+impl<'s> Resolver<'s> {
+    pub(super) fn resolve_members(&mut self, pool: &Pool, traits: &[&Declared<'s>])
+        requires located { IsLocated self.old }
+        requires traits { HasTraits self.old.definitions.items }
+        requires defined { HaveItems self.old.definitions.items traits.now }
+        ensures { Advances self.old self.new }
+    {
+        let definitions = &self.definitions;
+        let batches = pool.map(
+            &in_cuts(pool, traits.len()),
+            |cut|
+                requires {
+                    (cut.now.end ≤ length traits.now)
+                    × HaveItems definitions.now.items traits.now
+                    × HasTraits definitions.now.items
+                }
+                ensures { AreMade definitions.now.items result.made }
+            { steps::members(definitions, traits, *cut) },
+        );
+        self.add_all(pool, batches);
+    }
+
+    /// Signatures come after every impl that they could name, so an update in place sees the same.
+    pub(super) fn resolve_functions(&mut self, pool: &Pool, declared: &[(Kind, &Declared<'s>)])
+        requires located { IsLocated self.old }
+        requires defined { AreDefined self.old.definitions.items declared.now }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        // Traits go first, since an `async fn` copies the methods of `Future`.
+        self.resolve_members(pool, &traits_where(declared, false));
+
+        let definitions = &self.definitions;
+        let batches = pool.map(
+            &in_cuts(pool, declared.len()),
+            |cut|
+                requires {
+                    (cut.now.end ≤ length declared.now)
+                    × AreDefined definitions.now.items declared.now
+                    × HasTraits definitions.now.items
+                }
+                ensures { AreMade definitions.now.items result.made }
+            { steps::contents(definitions, declared, *cut) },
+        );
+        self.add_all(pool, batches);
+    }
+
+    /// Also says whether any of them assumed a marker.
+    pub(super) fn resolve_fields(&mut self, pool: &Pool, types: &[&Declared<'s>]) -> bool
+        requires located { IsLocated self.old }
+        requires types { HaveItems self.old.definitions.items types.now }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        let definitions = &self.definitions;
+        let batches = pool.map(
+            &in_cuts(pool, types.len()),
+            |cut|
+                requires {
+                    (cut.now.end ≤ length types.now)
+                    × HaveItems definitions.now.items types.now
+                    × HasTraits definitions.now.items
+                }
+                ensures { AreMade definitions.now.items result.made }
+            { steps::fields(definitions, types, *cut) },
+        );
+
+        // These keep the outlines alive, to be freed in parallel.
+        let outlines = pool.map(&cheap_tasks(pool, types), |task| {
+            copies_of(definitions.items(), task)
+        });
+        let has_assumed = batches.iter().any(|it| it.has_assumed_marker);
+        let short = steps::short_of_bounds(&batches);
+        self.add_all(pool, batches);
+        self.bound_types(&short);
+        parallel::drop_all(pool, outlines);
+        has_assumed
+    }
+
+    pub(super) fn note_impls(&mut self, pool: &Pool, impls: &[&Declared<'s>])
+        requires located { IsLocated self.old }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        let definitions = &self.definitions;
+        for entry in concat(pool.map(&cheap_tasks(pool, impls), |task| {
+            lang_impls(definitions, task)
+        })) {
+            self.note_impl(entry);
+        }
+    }
+
+    fn note_impl(&mut self, entry: &Declared<'s>)
+        requires located { IsLocated self.old }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        match with_impl_noted(&self.definitions, entry) {
+            Some(Ok(item)) => self.definitions.put(item),
+            Some(Err(error)) => self.report(entry.file, Err((entry.item.span(), error))),
+            None => {}
+        }
+    }
+
+    pub(super) fn infer_from_fields(&mut self, pool: &Pool, types: &[&Declared<'s>])
+        requires located { IsLocated self.old }
+        requires types { HaveItems self.old.definitions.items types.now }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        self.check_negative_impls();
+        self.spread_default_only(pool, types);
+        let inferred = inferred::infer(pool, &self.definitions, &self.withheld, types);
+        self.report_all(&inferred.errors);
+        self.report_endless(types, inferred.may_be_endless);
+        self.add_answers(pool, types, inferred.facts.as_slice());
+    }
+
+    pub(super) fn spread_default_only(&mut self, pool: &Pool, types: &[&Declared<'s>])
+        requires located { IsLocated self.old }
+        requires types { HaveItems self.old.definitions.items types.now }
+        ensures { Advances self.old self.new }
+    {
+        if !inferred::any_lacks_default_only(pool, self.definitions.items(), types) {
+            return;
+        }
+        inferred::spread_default_only(&mut self.definitions, types);
+    }
+
+    fn add_answers(&mut self, pool: &Pool, types: &[&Declared<'s>], facts: &[inferred::Facts])
+        requires located { IsLocated self.old }
+        requires facts { All (Describes self.old.definitions.items (length types.now)) facts.now }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        let definitions = &self.definitions;
+        let batches = pool.map(
+            &in_cuts(pool, facts.len()),
+            |cut|
+                requires {
+                    (cut.now.end ≤ length facts.now)
+                    × All (Describes definitions.now.items (length types.now)) facts.now
+                    × HasTraits definitions.now.items
+                }
+                ensures {
+                    All (Replaces definitions.now.items) result.edited
+                    × AreMade definitions.now.items result.made
+                }
+            { steps::answers(definitions, types, facts, *cut) },
+        );
+        self.add_and_replace(pool, batches);
+    }
+
+    /// This searches them all again, so that it finds the same type of each cycle on any number of threads.
+    fn report_endless(&mut self, types: &[&Declared<'s>], may_be_endless: bool)
+        requires { HaveItems self.old.definitions.items types.now }
+        ensures { KeepsItems self.old self.new }
+    {
+        if !may_be_endless {
+            return;
+        }
+
+        let endless = inferred::endless_among(self.definitions.items(), types);
+        for &entry in types {
+            if endless.contains(&entry.path.id()) {
+                self.report(entry.file, Err((entry.item.span(), Error::EndlessType)));
+            }
+        }
+    }
+
+    /// This comes last, since it asks the trait solver.
+    pub(super) fn derive_future_drops(&mut self, pool: &Pool)
+        requires located { IsLocated self.old }
+        requires closed { IsClosed self.old.definitions.items }
+        requires traits { HasTraits self.old.definitions.items }
+        ensures { Advances self.old self.new }
+    {
+        let definitions = &self.definitions;
+        let mut impls = definitions.impls_in_parallel(pool);
+        let all = self.locations.as_slice();
+
+        let known = &impls;
+        let batches = pool.map(
+            &cheap_cuts(pool, all.len()),
+            |cut|
+                requires {
+                    (cut.now.end ≤ length all.now)
+                    × IsClosed definitions.now.items
+                    × HasTraits definitions.now.items
+                }
+                ensures { AreMade definitions.now.items result.made }
+            { steps::future_drops(definitions, known, cut.within(all)) },
+        );
+        let added = steps::items_in(&batches);
+        self.add_all(pool, batches);
+        impls.add_all(&added, pool);
+        self.impls = Some(impls);
+    }
+}
+
+pub(super) fn own_type_and_trait(
+    definitions: &Definitions,
+    item: &Item,
+) -> Option<(ItemId, ItemId, Option<LangItem>)> {
+    let types::ItemKind::Impl(header) = item.kind() else {
+        return None;
+    };
+    let trait_id = trait_of(item.own_table().head_at(header.implements()?))?;
+    match item.own_table().head_at(header.self_ty()) {
+        Head::Named(id) if definitions.is_local(id) => Some((
+            id,
+            trait_id,
+            definitions.items().find(trait_id)?.lang(),
+        )),
+        _ => None,
+    }
+}
+
+/// The impls that a type's definition records.
+fn lang_impls<'d, 's>(
+    definitions: &Definitions,
+    impls: &[&'d Declared<'s>],
+) -> Vec<&'d Declared<'s>> {
+    let mut found = Vec::new();
+    for &entry in impls {
+        if recorded_impl(definitions, entry.path.id()).is_some() {
+            found.push(entry);
+        }
+    }
+    found
+}
+
+/// The type of an impl, if its definition records that impl.
+fn with_impl_noted(definitions: &Definitions, entry: &Declared<'_>) -> Option<Result<Item, Error>>
+    requires { HasTraits definitions.now.items }
+    ensures { IfSome result (λ it. IfOk it (Replaces definitions.now.items)) }
+{
+    let (_id, lang) = recorded_impl(definitions, entry.path.id())?;
+    let header = definitions.items().find(entry.path.id())?;
+    match inferred::with_impl(definitions, lang, header, entry.item) {
+        Ok(item) => Some(Ok(item?)),
+        Err(error) => Some(Err(error)),
+    }
+}
+
+fn recorded_impl(definitions: &Definitions, impl_id: ItemId) -> Option<(ItemId, LangItem)> {
+    let (id, _, of_trait) = own_type_and_trait(definitions, definitions.items().find(impl_id)?)?;
+    let lang = of_trait?;
+    if lang == LangItem::Drop || lang == LangItem::Model || lang == LangItem::Owns {
+        Some((id, lang))
+    } else {
+        None
+    }
+}

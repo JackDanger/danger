@@ -1,0 +1,320 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What all the handles of standard output share, and likewise of standard error.
+
+use core::mem;
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering::{Acquire, Release};
+use crate::io::{self, BAD_DESCRIPTOR, Errno, STANDARD_ERROR, STANDARD_OUTPUT};
+use crate::sync::{Mutex, MutexGuard, futex};
+use crate::third_party::llvm_libc::error_texts::failed_print_text;
+use crate::thread;
+
+const BUFFER_BYTES: usize = 1024;
+const INTERRUPTED: u16 = 4;
+
+/// How often the end of the program yields to another thread's write of the buffer, which may be stuck.
+const YIELDS_TO_A_WRITE: u32 = 1000;
+
+// The states of the buffer.
+const EMPTY: u32 = 0;
+const PENDING: u32 = 1;
+const BEING_WRITTEN: u32 = 2;
+
+/// The error is `None` if Linux took no bytes. An `io::Error` would put its messages in every program.
+pub(crate) type Result<T> = core::result::Result<T, Option<Errno>>;
+
+pub(crate) static OUTPUT: Stream = Stream::new(STANDARD_OUTPUT);
+pub(crate) static ERROR: Stream = Stream::new(STANDARD_ERROR);
+
+access::thread_local! {
+    static HOLDS_OUTPUT: bool = false;
+    static HOLDS_ERROR: bool = false;
+}
+
+pub(crate) struct Stream {
+    file: u32,
+    /// Each call locks this for its own length, and runs none of the program's code meanwhile.
+    state: Mutex<State>,
+    /// It is 1 while a thread may be asleep, waiting for another's holds to end.
+    has_waiters: AtomicU32,
+    is_buffered: AtomicU32,
+    /// It is never `PENDING` during a write, so the end of the program can wait out that state.
+    buffer_state: AtomicU32,
+}
+
+#[derive(Drop)]
+struct State {
+    /// They all belong to one thread.
+    holds: u64,
+    /// From `start` to `end`, it has the beginning of a line.
+    buffer: [u8; BUFFER_BYTES],
+    start: usize,
+    end: usize,
+    ghost in_order: { end ≤ 1024 × (start < end ⊎ ((start ≡ 0) × (end ≡ 0))) },
+}
+
+// ---- A lock that its holder can take again
+
+impl Stream {
+    const fn new(file: u32) -> Stream {
+        Stream {
+            file,
+            state: Mutex::new(State { holds: 0, buffer: [0; BUFFER_BYTES], start: 0, end: 0 }),
+            has_waiters: futex::zero(),
+            is_buffered: futex::zero(),
+            buffer_state: futex::zero(),
+        }
+    }
+
+    /// Keeps other threads out, until as many calls of `release`.
+    #[partial]
+    #[never_panics]
+    pub(crate) fn hold(&self) {
+        let mut guard = self.enter();
+        let state = &mut *guard;
+        state.holds = state.holds.saturating_add(1);
+        self.mark_held(true);
+    }
+
+    #[partial]
+    #[never_panics]
+    pub(crate) fn release(&self) {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        state.holds = state.holds.saturating_sub(1);
+        if state.holds == 0 {
+            self.mark_held(false);
+            if self.has_waiters.swap(0, Release) == 1 {
+                futex::wake_all(&self.has_waiters);
+            }
+        }
+    }
+
+    /// Waits until no other thread holds the stream.
+    #[partial]
+    #[never_panics]
+    fn enter(&self) -> MutexGuard<'_, State> {
+        loop {
+            let state = self.state.lock();
+            if state.holds == 0 || self.is_held_here() {
+                return state;
+            }
+            self.has_waiters.store(1, Release);
+            drop(state);
+            futex::wait(&self.has_waiters, 1);
+        }
+    }
+
+    fn is_held_here(&self) -> bool {
+        let is_held = self.mark_held(false);
+        self.mark_held(is_held);
+        is_held
+    }
+
+    /// Returns this thread's old mark.
+    fn mark_held(&self, is_held: bool) -> bool {
+        if self.file == STANDARD_OUTPUT { HOLDS_OUTPUT.replace(is_held) } else { HOLDS_ERROR.replace(is_held) }
+    }
+}
+
+// ---- Writing by lines
+
+impl Stream {
+    /// Whoever calls this has to call `stop_buffering` before the program ends.
+    pub(crate) fn start_buffering(&self) {
+        self.is_buffered.store(1, Release);
+    }
+
+    /// This ignores an error, and any hold.
+    #[partial]
+    #[unconfined]
+    pub(crate) fn stop_buffering(&self)
+        panics_only_if { ⊥ }
+    {
+        self.is_buffered.store(0, Release);
+        let mut yields = YIELDS_TO_A_WRITE;
+        loop {
+            match self.buffer_state.load(Acquire) {
+                PENDING => {}
+                BEING_WRITTEN if yields > 0 => yields -= 1,
+                _ => return,
+            }
+            if let Ok(mut guard) = self.state.try_lock() {
+                self.write_pending(&mut *guard);
+                return;
+            }
+            thread::yield_now();
+        }
+    }
+
+    /// It buffers what follows the last line only if every line was written.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(super) fn write(&self, bytes: &[u8]) -> Result<usize>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+    {
+        let mut guard = self.enter();
+        let state = &mut *guard;
+        let (due, rest) = self.split(bytes);
+        if due.len() > 0 {
+            self.write_pending(state)?;
+            let count = write_once(self.file, due)?;
+            if count < due.len() {
+                return Ok(count);
+            }
+        }
+        self.keep(state, rest)?;
+        Ok(bytes.len())
+    }
+
+    /// Unlike `write`, this passes on a line's buffered start and its end together.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn write_all(&self, bytes: &[u8]) -> Result<()> {
+        let mut guard = self.enter();
+        let state = &mut *guard;
+        let (mut due, rest) = self.split(bytes);
+        if due.len() > 0 {
+            if state.end > 0 && due.len() < BUFFER_BYTES {
+                self.keep(state, mem::take(&mut due))?;
+            }
+            self.write_pending(state)?;
+            write_directly(self.file, &mut due)?;
+        }
+        self.keep(state, rest)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(super) fn flush(&self) -> Result<()> {
+        let mut guard = self.enter();
+        self.write_pending(&mut *guard)
+    }
+
+    /// The bytes that are due now, and those that can wait.
+    #[partial]
+    #[never_panics]
+    fn split<'a>(&self, bytes: &'a [u8]) -> (&'a [u8], &'a [u8])
+        ensures due { length result.0.now ≤ length bytes.now }
+        ensures fits { length result.1.now < 1024 }
+    {
+        let mut end = bytes.len();
+        if self.is_buffered.load(Acquire) == 1 {
+            while 0 < end && end <= bytes.len() && bytes[end - 1] != b'\n' {
+                end -= 1;
+            }
+        }
+        match bytes.split_at_checked(end) {
+            Some((due, rest)) if rest.len() < BUFFER_BYTES => (due, rest),
+            _ => bytes.split_at(bytes.len()),
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn keep(&self, state: &mut State, bytes: &[u8]) -> Result<()>
+        requires { length bytes.now < 1024 }
+    {
+        if bytes.len() == 0 {
+            return Ok(());
+        }
+        if state.end.saturating_add(bytes.len()) > BUFFER_BYTES {
+            self.write_pending(state)?;
+        }
+
+        let end = state.end.saturating_add(bytes.len());
+        state.buffer.as_mut_slice().get_mut(state.end..end).unwrap().copy_from_slice(bytes);
+        state.end = end;
+        self.buffer_state.store(PENDING, Release);
+        Ok(())
+    }
+
+    /// After an error, what wasn't written is still pending.
+    #[partial]
+    #[unconfined]
+    fn write_pending(&self, state: &mut State) -> Result<()>
+        ensures { result ≡ Ok tt → state.new.end ≡ 0 }
+        panics_only_if { ⊥ }
+    {
+        if state.start >= state.end || state.end > BUFFER_BYTES {
+            return Ok(());
+        }
+        let mut rest = state.buffer.as_slice().split_at(state.end).0.split_at(state.start).1;
+        self.buffer_state.store(BEING_WRITTEN, Release);
+        let outcome = write_directly(self.file, &mut rest);
+        let left = rest.len();
+        if left == 0 {
+            self.buffer_state.store(EMPTY, Release);
+            state.start = 0;
+            state.end = 0;
+        } else {
+            self.buffer_state.store(PENDING, Release);
+            state.start = state.end.saturating_sub(left);
+        }
+        outcome
+    }
+}
+
+/// Takes no lock. The slice becomes what wasn't written.
+#[partial]
+#[unconfined]
+pub(crate) fn write_directly(file: u32, bytes: &mut &[u8]) -> Result<()>
+    ensures { result ≡ Ok tt → length bytes.new.now ≡ 0 }
+    panics_only_if { ⊥ }
+{
+    loop {
+        let rest = *bytes;
+        if rest.len() == 0 {
+            return Ok(());
+        }
+        match write_once(file, rest) {
+            Ok(0) => return Err(None),
+            Ok(count) => *bytes = rest.split_at(count).1,
+            Err(Some(Errno(INTERRUPTED))) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Writing to a closed stream does nothing.
+#[partial]
+#[unconfined]
+fn write_once(file: u32, bytes: &[u8]) -> Result<usize>
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+    panics_only_if { ⊥ }
+{
+    match io::write(file, bytes) {
+        Ok(count) => Ok(count),
+        Err(Errno(BAD_DESCRIPTOR)) => Ok(bytes.len()),
+        Err(errno) => Err(Some(errno)),
+    }
+}
+
+// ---- A print that fails
+
+const DEVICE_FAILED: u16 = 5;
+const WOULD_BLOCK: u16 = 11;
+const NO_SPACE: u16 = 28;
+const BROKEN_PIPE: u16 = 32;
+
+impl Stream {
+    /// It names only the usual causes, since every program that prints has these texts.
+    pub(crate) fn failure_text(&self, errno: Option<Errno>) -> &'static str {
+        if self.file == STANDARD_ERROR {
+            return "failed printing to stderr";
+        }
+        match errno {
+            Some(Errno(DEVICE_FAILED)) => failed_print_text!(EIO),
+            Some(Errno(WOULD_BLOCK)) => failed_print_text!(EAGAIN),
+            Some(Errno(NO_SPACE)) => failed_print_text!(ENOSPC),
+            Some(Errno(BROKEN_PIPE)) => failed_print_text!(EPIPE),
+            _ => "failed printing to stdout",
+        }
+    }
+}

@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The threads and signals of a process that has just been loaded.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌≤◌
+from Rattle.linux.specs.Executable use subscription_at
+from Rattle.linux.specs.Lemmas.Follows.Group use
+    Feels, HasMask, IsGroup, IsPlainTask, calm, listing, stays_default, trap_signo
+from Rattle.linux.specs.Lemmas.Follows.Scene use IsPlain, IsSeating, is_leaving
+from Rattle.linux.specs.Lemmas.Follows.Signals.Held use is_blockable, kill_is_unblockable
+from Rattle.linux.specs.Lemmas.Follows.Signals.Lists use listing_thread
+from Rattle.linux.specs.Lemmas.Follows.Signals.Spawn use few_if_listed
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Machine use Task, absent
+from RattleX86Process.Replies use IsLoose
+from RattleX86Words.Proofs.Bits use bit-or
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, ◌==◌
+from X86.Proofs.Basics use by_cases, or_true
+use X86.Std.List
+from X86User.Abi.Flags use has, isTaskId
+from X86User.Abi.Signal use SA_IMMUTABLE, SIGKILL, SIGPIPE, SIG_DFL, SIG_IGN, Signo
+from X86User.Linux.Execve.Loaded use
+    Launch, Launch-actions, Launch-task, ProcessImage, ProcessImage-state
+from X86User.Linux.Signal.Pending use blockable, sigismember
+from X86User.Linux.State use Boot, KernelTask, KernelTask-new, ProcessState, Sigaction-initial
+from X86User.Proofs.Basics use forall_mem_cons, mem_singleton, of_find?
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub first_seats : (slot : ℕ) → Option ThreadId
+first_seats zero = some 0
+first_seats (suc _) = none
+
+is_first_seat : (slot : ℕ) (id : ThreadId) → first_seats slot ≡ some id → (slot ≡ 0) × (0 ≡ id)
+is_first_seat zero id found = (refl, some-injective 0 id found)
+is_first_seat (suc _) id never = absurd (none-ne-some id never)
+
+no_first_handler : (ignored : Bool)
+    → (Sigaction-initial ignored).handler == SIG_DFL
+        || (Sigaction-initial ignored).handler == SIG_IGN
+      ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+no_first_handler true = refl
+no_first_handler false = refl
+
+no_flags : has (ofNat 64 0) SA_IMMUTABLE ≡ false
+unfolding x86_user-specs-Proofs-Unfold-all
+no_flags = refl
+
+mod _ (loaded : ProcessImage) (boot : Boot) (launch : Launch) where
+  abbrev pub first_group : ProcessState
+  first_group = (ProcessImage-state loaded boot launch).current
+
+  pub first_is_plain : {limit : ℕ}
+      → limit ≡ toNat launch.stackLimit
+      → IsLoose (ProcessImage-state loaded boot launch)
+      → IsPlain launch.seccomp limit (ProcessImage-state loaded boot launch)
+  unfolding ProcessImage-state Launch-task
+  first_is_plain same it = (refl, refl, refl, refl, refl, refl, λ _ _ passes. rw passes, sym same,
+      refl, (it.gives_any_fd, it.may_refuse, it.forgets_ids, it.has_no_parent, it.has_valid_pid))
+
+  abbrev main_task : KernelTask
+  main_task = Launch-task launch boot.settings loaded.pid loaded.altStackFlags
+
+  only_main : (slot : ℕ) (it : KernelTask)
+      → listing first_group.tasks slot ≡ some it
+      → (slot ≡ 0) × (it ≡ main_task)
+  unfolding ProcessImage-state Launch-task KernelTask-new
+  only_main slot it found =
+      let same =
+        mem_singleton
+          (of_find? (λ (entry : KernelTask). entry.thread == slot) [ main_task ] found).0 in
+      (sym (listing_thread first_group.tasks slot it found)
+          ∙ ap (λ (entry : KernelTask). entry.thread) same,
+        same)
+
+  pub first_is_calm : Feels (subscription_at launch) 0 calm first_group
+  unfolding Feels ProcessImage-state Launch-task KernelTask-new
+  first_is_calm = (main_task, refl, refl, refl, (refl, λ _ _. refl))
+
+  is_not_ignored : (signo : Signo)
+      → stays_default (subscription_at launch) signo ≡ true
+      → sigismember (blockable launch.ignored) signo ≡ false
+  is_not_ignored signo usual =
+      by_cases (eqb signo SIGKILL)
+        (λ on.
+          let same : signo ≡ SIGKILL = grind_qf only on in
+          rw same (kill_is_unblockable launch.ignored))
+        λ off.
+          is_blockable launch.ignored signo (grind_qf only off, grind_qf only usual)
+          ∙ unfold sigismember in
+            grind_qf only (usual, off, bit-or launch.blocked launch.ignored (signo - 1))
+
+  pub first_is_group : isTaskId loaded.pid ≡ true → IsGroup (subscription_at launch) first_group
+  unfolding ProcessImage-state Launch-task KernelTask-new Launch-actions Table.get Table.ofFn
+  first_is_group valid = record {
+    is_usual = (refl, refl, refl, refl);
+    are_default = λ signo usual. rw (is_not_ignored signo usual);
+    is_killable = λ it. it;
+    was_sent = λ never. never;
+    orders_once = List.Pairwise.nil;
+    is_single = λ _ _ is_main _ is_too. grind_qf only (is_main, is_too);
+    pipe_can_change = no_flags;
+    has_no_handler =
+        λ is_panic. no_first_handler (sigismember (blockable launch.ignored) (trap_signo is_panic));
+    is_not_replaced = refl;
+    listed = record {
+      each = λ slot it found.
+          let same = only_main slot it found in
+          (subst IsPlainTask (sym same.1) (refl, refl, refl, refl),
+            ap (λ (entry : KernelTask). isTaskId entry.tid) same.1 ∙ valid,
+            ap (λ (who : ℕ). List.contains [ 0 ] who) same.0);
+      has_all = λ it member.
+          subst (λ (entry : KernelTask). listing first_group.tasks entry.thread ≡ some entry)
+            (sym (mem_singleton member)) refl;
+      distinct = λ a b first second left right _.
+          (only_main a first left).0 ∙ sym (only_main b second right).0;
+    };
+    blocks_pipe = sigismember main_task.blocked SIGPIPE;
+    masks =
+        forall_mem_cons {P = HasMask (sigismember main_task.blocked SIGPIPE)} {y = main_task}
+          {xs = []} (refl, (refl, kill_is_unblockable launch.blocked)) λ _ member. elim member [ ];
+    only_known = refl;
+    has_targets = λ _ never. absurd (false≢true never);
+  }
+
+  pub first_seating : {processor : Processor} (tasks : ThreadId → Task processor)
+      → isTaskId loaded.pid ≡ true
+      → ((id : ThreadId) → 1 ≤ id → tasks id ≡ absent)
+      → IsSeating first_seats tasks 1 first_group
+  unfolding ProcessImage-state Launch-task KernelTask-new
+  first_seating tasks valid unborn =
+      let listed : (slot : ℕ) (id : ThreadId)
+          → first_seats slot ≡ some id
+          → is_leaving (tasks id) || is_some (listing first_group.tasks slot) ≡ true =
+        λ slot id found.
+          ap (λ who. is_leaving (tasks id) || is_some (listing first_group.tasks who))
+            (is_first_seat slot id found).0
+          ∙ or_true (is_leaving (tasks id)) in
+      record {
+        own_seat = λ slot id found. omega (is_first_seat slot id found);
+        in_bounds = λ slot id found. omega (is_first_seat slot id found).1;
+        are_threads = elim [ zero ↦ refl | suc _ ↦ grind_qf ];
+        has_thread = λ never. false≢true (ap List.isEmpty never);
+        unborn = unborn;
+        all_seated = λ _. elim [ zero ↦ inr (0, refl) | suc id ↦ inl (unborn (suc id) omega) ];
+        all_listed = λ _. listed;
+        are_few = few_if_listed first_seats tasks first_group (first_is_group valid) listed;
+        has_cause = λ status never. absurd (none-ne-some status never);
+      }

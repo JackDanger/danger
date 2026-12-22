@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Building the map of items, and filtering by it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Lemmas.Lists use map_both, seen_next
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Declaration as Kinds
+from Rattle.pruned.specs.Pruned use AreDistinct, goes, ids_in
+from Rattle.pruning.specs.Walk use
+    Entry, IfAdded, Indexes, IndexesMore, all_entries, always_stays_lem, declaration_entries,
+    entries_in, entry_of, function_entries, ids_of
+from Rattle.pruning.types use walk-Item as Item, walk-SameId as SameId
+from Rattle.std.specs.Collections.Hashed use Map
+from Rattle.std_lemmas.specs.Maps use get
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use without
+from RattleLemmas.Results use IsErr
+from RattleMirOptimizer.Proofs.Lists use in_either, in_left, in_right
+from RattleTables.Table use IsIn, gather
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none as None, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  distinct_with : (list : List A) (last : A)
+      → AreDistinct list
+      → ¬ IsIn last list
+      → AreDistinct (list ++ [ last ])
+  distinct_with [] _ _ _ = (λ never. never, tt)
+  distinct_with (first ∷ rest) last distinct new =
+      (λ found. elim (in_either first rest [ last ] found) [
+        | inl early ↦ distinct.0 early
+        | inr (inl same) ↦ new (inl (sym same))
+        | inr (inr never) ↦ never
+      ],
+        distinct_with rest last distinct.1 λ it. new (inr it))
+
+  repeated : (list : List A) (last : A) → IsIn last list → ¬ AreDistinct (list ++ [ last ])
+  repeated [] _ never _ = never
+  repeated (first ∷ rest) last (inl same) distinct =
+      distinct.0 (in_right first rest [ last ] (inl (sym same)))
+  repeated (_ ∷ rest) last (inr later) distinct = repeated rest last later distinct.1
+
+  distinct_start : (left right : List A) → AreDistinct (left ++ right) → AreDistinct left
+  distinct_start [] _ _ = tt
+  distinct_start (first ∷ rest) right distinct =
+      (λ found. distinct.0 (in_left first rest right found), distinct_start rest right distinct.1)
+
+  pub taken_and_left : (count : ℕ) (list : List A) → take count list ++ drop count list ≡ list
+  taken_and_left zero _ = refl
+  taken_and_left (suc _) [] = refl
+  taken_and_left (suc count) (first ∷ rest) = ap (λ it. first ∷ it) (taken_and_left count rest)
+
+  -- A list, around the element that a loop is at.
+  pub around : (list : List A) (i : ℕ) (it : A)
+      → i < length list
+      → it ≡ get_or list i it
+      → take i list ++ [ it ] ++ drop (i + 1) list ≡ list
+  around list i it inside is =
+      ap (λ seen. seen ++ drop (i + 1) list) (sym (seen_next list i it inside is))
+      ∙ taken_and_left (i + 1) list
+
+  pub without-append : (test : A → Bool) (left right : List A)
+      → without test (left ++ right) ≡ without test left ++ without test right
+  without-append _ [] _ = refl
+  without-append test (first ∷ rest) right = by_test (test first) (without-append test rest right)
+    where
+      by_test : (goes : Bool)
+          → without test (rest ++ right) ≡ without test rest ++ without test right
+          → cond goes (without test (rest ++ right)) (first ∷ without test (rest ++ right))
+            ≡ cond goes (without test rest) (first ∷ without test rest) ++ without test right
+      by_test true later = later
+      by_test false later = ap (λ it. first ∷ it) later
+
+  pub keeps_next : (test : A → Bool) (list : List A) (i : ℕ) (it : A)
+      → i < length list
+      → it ≡ get_or list i it
+      → test it ≡ false
+      → without test (take i list) ++ [ it ] ≡ without test (take (i + 1) list)
+  keeps_next test list i it inside is stays = sym (
+      ap (without test) (seen_next list i it inside is)
+      ∙ without-append test (take i list) [ it ]
+      ∙ ap (λ goes. without test (take i list) ++ cond goes [] [ it ]) stays)
+
+  pub drops_next : (test : A → Bool) (list : List A) (i : ℕ) (it : A)
+      → i < length list
+      → it ≡ get_or list i it
+      → test it ≡ true
+      → without test (take i list) ≡ without test (take (i + 1) list)
+  drops_next test list i it inside is goes = sym (
+      ap (without test) (seen_next list i it inside is)
+      ∙ without-append test (take i list) [ it ]
+      ∙ ap (λ goes. without test (take i list) ++ cond goes [] [ it ]) goes
+      ∙ append-nil (without test (take i list)))
+
+pub gather-append : {A B : Type 0} (each : A → List B) (left right : List A)
+    → gather each (left ++ right) ≡ gather each left ++ gather each right
+gather-append _ [] _ = refl
+gather-append each (first ∷ rest) right =
+    ap (λ it. each first ++ it) (gather-append each rest right)
+    ∙ sym (append_assoc (each first) (gather each rest) (gather each right))
+
+ids_of-append :
+    (left right : List (ℕ × Entry)) → ids_of (left ++ right) ≡ ids_of left ++ ids_of right
+ids_of-append = map_both λ (it : ℕ × Entry). it.0
+
+has_id :
+    (entries : List (ℕ × Entry)) (it : ℕ × Entry) → IsIn it entries → IsIn it.0 (ids_of entries)
+has_id [] _ never = never
+has_id (_ ∷ _) _ (inl same) = inl λ i. (same i).0
+has_id (_ ∷ rest) it (inr later) = inr (has_id rest it later)
+
+function_ids : (items : List (Named Function))
+    → ids_of (function_entries items) ≡ map (λ (item : Named Function). item.id) items
+function_ids [] = refl
+function_ids (first ∷ rest) = ap (λ it. first.id ∷ it) (function_ids rest)
+
+declaration_ids : (items : List (Named Declaration))
+    → ids_of (declaration_entries items) ≡ map (λ (item : Named Declaration). item.id) items
+declaration_ids [] = refl
+declaration_ids (first ∷ rest) = ap (λ it. first.id ∷ it) (declaration_ids rest)
+
+pub all_ids : (crates : List Crate) → ids_of (all_entries crates) ≡ gather ids_in crates
+all_ids [] = refl
+all_ids (first ∷ rest) =
+    ids_of-append (entries_in first) (all_entries rest)
+    ∙ ap (λ it. it ++ ids_of (all_entries rest))
+        (ids_of-append (function_entries first.functions) (declaration_entries first.declarations))
+    ∙ λ i. function_ids first.functions i ++ declaration_ids first.declarations i ++ all_ids rest i
+
+goes_unless_it_stays : (keeps : ℕ → Bool) (it : Named Declaration)
+    → goes keeps it ≡ (not (keeps it.id) && not (always_stays_lem it.item))
+goes_unless_it_stays keeps record { id = id; name = _; item = Kinds.«Type» _ } = grind_qf
+goes_unless_it_stays keeps record { id = id; name = _; item = Kinds.Impl _ } = grind_qf
+goes_unless_it_stays keeps record { id = id; name = _; item = Kinds.Static _ } = grind_qf
+goes_unless_it_stays keeps record { id = id; name = _; item = Kinds.ThreadLocal _ } = grind_qf
+
+pub still_repeated : (early rest : List (ℕ × Entry))
+    → ¬ AreDistinct (ids_of early)
+    → ¬ AreDistinct (ids_of (early ++ rest))
+still_repeated early rest refused distinct = refused (
+    distinct_start (ids_of early) (ids_of rest)
+      (subst AreDistinct (ids_of-append early rest) distinct))
+
+mod _ (keeps : ℕ → Bool) (it : Named Declaration) where
+  pub stays_if_kept : keeps it.id ≡ true → goes keeps it ≡ false
+  stays_if_kept kept = goes_unless_it_stays keeps it ∙ rw kept
+
+  pub stays_always : always_stays_lem it.item ≡ true → goes keeps it ≡ false
+  stays_always stays = let either = goes_unless_it_stays keeps it in grind_qf only (either, stays)
+
+  pub goes_otherwise : keeps it.id ≡ false → always_stays_lem it.item ≡ false → goes keeps it ≡ true
+  goes_otherwise dropped leaves = goes_unless_it_stays keeps it ∙ rw (dropped, leaves)
+
+pub indexes_one : (old new : Map ℕ Item) (id : ℕ) (item : Item)
+    → None ≡ get eqb old id
+    → ((other : ℕ) → get eqb new other ≡ cond (eqb id other) (Some item) (get eqb old other))
+    → IndexesMore old [ (id, entry_of item) ] new (Ok tt)
+indexes_one old new id item missing updates = record {
+  after = λ before it. record {
+    distinct = subst AreDistinct (sym (ids_of-append before [ (id, entry_of item) ])) (
+        distinct_with (ids_of before) id it.distinct
+          λ found. let has = it.has_each id found in grind_qf only (has, missing));
+    has_each = λ other found.
+        let updated = updates other in
+        elim (in_either other (ids_of before) [ id ]
+          (subst (IsIn other) (ids_of-append before [ (id, entry_of item) ]) found)) [
+            | inl early ↦ let has = it.has_each other early in grind_qf only (has, updated)
+            | inr (inl same) ↦ grind_qf only (same, updated)
+            | inr (inr never) ↦ absurd never
+          ];
+    are_listed = λ other found. listed before it other found (eqb id other) refl;
+  };
+}
+  where
+    listed : (before : List (ℕ × Entry))
+        → Indexes old before
+        → (other : ℕ) (found : Item) (test : Bool) → eqb id other ≡ test
+        → get eqb new other ≡ Some found
+        → IsIn (other, entry_of found) (before ++ [ (id, entry_of item) ])
+    listed before _ other found true is has =
+        let updated = updates other in
+        let same_id : other ≡ id = grind_qf only is in
+        let same : found ≡ item = grind_qf only (is, has, updated) in
+        in_right _ before _ (inl λ i. (same_id i, entry_of (same i)))
+    listed before it other found false is has =
+        let updated = updates other in
+        in_left _ before _ (it.are_listed other found (grind_qf only (is, has, updated)))
+
+pub refuses_one : (old new : Map ℕ Item) (id : ℕ) (entry : Entry) (found : Item) (error : SameId)
+    → Some found ≡ get eqb old id
+    → IndexesMore old [ (id, entry) ] new (Err error)
+refuses_one _ _ id entry found _ has = record {
+  after = λ before it distinct.
+      repeated (ids_of before) id (has_id before _ (it.are_listed id found (sym has)))
+        (subst AreDistinct (ids_of-append before [ (id, entry) ]) distinct);
+}
+
+pub indexes_none : {old : Map ℕ Item} → IndexesMore old [] old (Ok tt)
+indexes_none {old} = record {
+  after = λ before it. subst (Indexes old) (sym (append-nil before)) it;
+}
+
+regrouped :
+    (before first second : List (ℕ × Entry)) (new : Map ℕ Item) (result : Result (Unit {0}) SameId)
+    → IfAdded (before ++ first) second new result
+    → IfAdded before (first ++ second) new result
+regrouped before first second new (Ok _) it =
+    subst (Indexes new) (append_assoc before first second) it
+regrouped before first second _ (Err _) it =
+    subst (λ entries. ¬ AreDistinct (ids_of entries)) (append_assoc before first second) it
+
+pub indexes_both :
+    {old middle new : Map ℕ Item} {first second : List (ℕ × Entry)}
+    {result : Result (Unit {0}) SameId}
+    → IndexesMore old first middle (Ok tt)
+    → IndexesMore middle second new result
+    → IndexesMore old (first ++ second) new result
+indexes_both {new} {first} {second} {result} early late = record {
+  after =
+      λ before it. regrouped before first second new result (late.after _ (early.after before it));
+}
+
+pub still_refused :
+    {old new : Map ℕ Item} {early : List (ℕ × Entry)} {error : SameId} (rest : List (ℕ × Entry))
+    (result : Result (Unit {0}) SameId)
+    → IsErr result
+    → IndexesMore old early new (Err error)
+    → IndexesMore old (early ++ rest) new result
+still_refused _ (Ok _) never _ = absurd (false≢true never)
+still_refused {new} {early} rest (Err error) _ it = record {
+  after = λ before indexes.
+      regrouped before early rest new (Err error)
+        (still_repeated (before ++ early) rest (it.after before indexes));
+}

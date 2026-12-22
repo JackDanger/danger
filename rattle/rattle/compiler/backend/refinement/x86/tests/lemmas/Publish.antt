@@ -1,0 +1,721 @@
+-- Eight bytes of x86-64 implement a function that copies a byte and then publishes it atomically.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Reg, Width
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.x64.specs.Exec use exec, meaning, put
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, SyncOp
+from Rattle.x64_performs.specs.Lemmas.Performs use Spelled, view
+from Rattle.x86_processor.specs.Instruction use Host, Registers, grants_read, grants_write, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use
+    CanRun, HasInst, Suits, by_update, core_of, executes, is_special, runs_baseline, shows_its_core
+from Rattle.x86_processor.specs.Lemmas.Rows use Shows
+from Rattle.x86_processor.specs.Processor use Abi, register, x86
+from RattleDenotation.Operations use
+    atomic, atomic_store, call, for_frame, on_memory, on_world, reserve
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, MayBecome, has_byte, is_private
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use
+    BothMoved, CallSite, CallsThen, Implements, IsEntry, IsExit, routine_of
+from RattleFunction.Operations use
+    IsShared, at_builtin, is_atomic, is_writable, perform_atomic, resumed, touched_after
+from RattleFunction.Processor use Cpu, Encoding, Image, Rights, Setting, atomic, program_in, updates
+from RattleFunction.Proofs.Blocks use load_is_possible, store_is_possible, store_writes
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, Start, callers_stay_private, frame_after_others, frame_at_exit, frame_at_start,
+    is_callers, is_spill, no_slots, stays_encoded
+from RattleFunction.Proofs.Moves use
+    frame_after_store, mapped_done, may_follow_shared, public_is_shared, store_keeps_private
+from RattleFunction.Simulation use
+    Executes, Reaches, State, Synchronizes, after_instruction, after_step, arrives, assumes,
+    by_atomic, by_instruction, by_memory, by_step, plain_rights, synchronizes
+from RattleFunctionTests.Goes use HasTree, bind_done, reserving
+from RattleFunctionTests.Rules use loaded_encodes, may_load, may_store, stays_shared
+from RattleFunctionTests.Toy use PointsToCode, no_cache
+from RattleInstances.Program use enter
+from RattleInstances.Thread use reserves
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, in_range, range
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use seq_cst
+from RattleLanguage.Value use Pointer, Value, byte, ptr, unit
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use
+    Permission, allowed, can_read, can_write, load_bytes as load_le, store_bytes as store_le, update
+from RattleLemmas.Processor use at, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use load_bytes_alike, store_bytes_inside, store_bytes_outside
+from RattleLemmas.Widths use w8
+from RattleMachine.Thread use Computation, Thread, at_node
+from RattleMachine.World use access_at
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use done, ◌>>=◌
+from RattleTrees.Node use fault, op, ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node
+from X86.Base.Bits use toNat
+from X86.Base.Size use bytes as size_in_bytes
+use X86.Base.Table
+from X86.State.Regs use Gpr-ofNumber
+from X86.Std.BitVec use toNat_lt
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The function
+
+mod _ (from to flag : Pointer) where
+  abbrev publishes : Bytes → Computation
+  publishes value =
+      node (op (inl (on_world (atomic seq_cst (atomic_store value) flag 1))) λ _. node (ret unit))
+
+  abbrev copies : Bytes → Computation
+  copies value = node (op (inl (on_memory (store to 1 1 value))) λ _. publishes value)
+
+  abbrev loads : Computation
+  loads = node (op (inl (on_memory (load from 1 1))) copies)
+
+abbrev pub publish : (arguments : List Value) → Computation
+publish [ ptr from, ptr to, ptr flag ] = loads from to flag
+publish _ = node fault
+
+abbrev pub machine_code : List ℕ
+machine_code = [
+  0x0f, 0xb6, 0x07,  -- movzx eax, byte [rdi]
+  0x88, 0x06,  -- mov [rsi], al
+  0x86, 0x02,  -- xchg [rdx], al
+  0xc3,  -- ret
+]
+
+abbrev pub HasPointer : Encoding → (word : ℕ) → Pointer → Type 0
+HasPointer encoding word pointer = (word ≡ pointer.address) × encoding (byte 0 pointer.provenance) 0
+
+-- As much of System V as it needs.
+pub record PassesPointers (setting : Setting) (encoding : Encoding) (arguments : List Value)
+    (cpu : Cpu Registers) : Type 0 where
+  pub from : Pointer
+  pub to : Pointer
+  pub flag : Pointer
+  pub are_three : arguments ≡ [ ptr from, ptr to, ptr flag ]
+  pub in_rdi : HasPointer encoding (register cpu 7) from
+  pub in_rsi : HasPointer encoding (register cpu 6) to
+  pub in_rdx : HasPointer encoding (register cpu 2) flag
+  pub on_stack : (i : ℕ) → i < 8 → in_range setting.stack (register cpu 4 + i) ≡ true
+  pub can_return : load_le cpu.bytes 8 (register cpu 4) < 2 ^ 47
+
+abbrev pub abi : Abi
+abi = record {
+  Tables = Unit {0};
+  cache = λ _. no_cache;
+  Passes = λ setting _ encoding _ _. PassesPointers setting encoding;
+  Returns = λ _ _ _ _ start _ cpu.
+      (toNat cpu.registers.rip ≡ load_le start.bytes 8 (register start 4))
+      × (register cpu 4 ≡ (register start 4 + 8) % 2 ^ 64);
+  frame_top = λ _ _ _ start. register start 4 + 8;
+  is_lent = λ _ _ _ _ _. false;
+}
+
+-- ## Its instructions
+
+abbrev rax : Reg
+rax = record { n = 0 }
+
+abbrev through : (base : ℕ) → Mem
+through base = Mem.Base (record { n = base }) (pos 0)
+
+abbrev movzx : Inst
+movzx = Inst.Op Coding.Plain (Op.Movzx Narrow.N8 rax (Rm.Mem (through 7)))
+
+abbrev mov : Inst
+mov = Inst.Op Coding.Plain (Op.Store Width.W8 (through 6) rax)
+
+abbrev xchg : Inst
+xchg = Inst.Sync SyncOp.Swap Width.W8 (through 2) rax
+
+mod _ (next : ℕ) (core : Core) (a : ℕ) where
+  runs_movzx :
+      address core.gpr (through 7) ≡ a
+      → can_read (core.perm a) ≡ true
+      → exec movzx next core ≡ some (at next (set_gpr core 0 (load_le core.mem 1 a % 2 ^ 8)))
+  unfolding exec meaning perform allowed
+  runs_movzx names may = rw (names, may)
+
+  runs_mov :
+      address core.gpr (through 6) ≡ a
+      → can_write (core.perm a) ≡ true
+      → exec mov next core
+        ≡ some (at next (set_mem core (store_le core.mem 1 a (core.gpr 0 % 2 ^ 8))))
+  unfolding exec meaning perform allowed
+  runs_mov names may = rw (names, may)
+
+  runs_xchg :
+      address core.gpr (through 2) ≡ a
+      → can_read (core.perm a) ≡ true
+      → can_write (core.perm a) ≡ true
+      → exec xchg next core
+        ≡ some (
+            at next (
+              set_mem
+                (set_gpr core 0 (put w8 (core.gpr 0) (load_le core.mem 1 a)))
+                (store_le core.mem 1 a (core.gpr 0 % 2 ^ 8))))
+  unfolding exec perform allowed
+  runs_xchg names may_read may_write =
+      let aligned : a % 1 ≡ 0 = omega in simp (names, aligned, may_read, may_write)
+
+  runs_ret :
+      core.gpr 4 ≡ a
+      → allowed can_read core.perm 8 a ≡ true
+      → ltb (load_le core.mem 8 a) (2 ^ 47) ≡ true
+      → exec Inst.Ret next core
+        ≡ some (at (load_le core.mem 8 a) (set_gpr core 4 ((a + 8) % 2 ^ 64)))
+  unfolding exec
+  runs_ret names may is_low = simp (names, may, is_low)
+
+all_allowed : (perm : ℕ → Permission) (size a : ℕ)
+    → ((i : ℕ) → i < size → can_read (perm (a + i)) ≡ true)
+    → allowed can_read perm size a ≡ true
+unfolding allowed
+all_allowed _ zero _ _ = refl
+all_allowed perm (suc size) a each =
+    let readable = λ (b i : ℕ) (inside : i < suc size) (same : b ≡ a + i).
+      ap (λ it. can_read (perm it)) same ∙ each i inside in
+    ap₂ ◌&&◌ (readable a 0 omega omega)
+      (all_allowed perm size (suc a) λ i inside. readable (suc a + i) (suc i) omega omega)
+
+mod _ (image : Image) (rights : Rights) (a : ℕ) where
+  can_read_it :
+      grants_write rights a || grants_read rights a ≡ true
+      → can_read (permissions image rights a) ≡ true
+  can_read_it may =
+      (permission_allows (grants_write rights a) (is_code image a) (grants_read rights a)).0
+      ∙ grind_qf only may
+
+  can_write_it : grants_write rights a ≡ true → can_write (permissions image rights a) ≡ true
+  can_write_it may =
+      (permission_allows (grants_write rights a) (is_code image a) (grants_read rights a)).1 ∙ may
+
+abbrev pub HasCode : Image → (entry : ℕ) → Type 0
+HasCode image entry =
+    entry + 8 < 2 ^ 47
+    × ((j : ℕ)
+        → j < 8
+        → (image.bytes (entry + j) ≡ some (get_or machine_code j 0))
+          × (in_range image.code (entry + j) ≡ true))
+
+abbrev is_at_offset : (offset : ℕ) → List ℕ → Bool
+is_at_offset _ [] = true
+is_at_offset offset (first ∷ rest) =
+    (eqb (get_or machine_code offset 0) first && ltb first 256) && is_at_offset (suc offset) rest
+
+byte_at_offset : (offset : ℕ) (bytes : List ℕ) (j : ℕ)
+    → is_at_offset offset bytes ≡ true
+    → j < length bytes
+    → (get_or machine_code (offset + j) 0 ≡ get_or bytes j 0) × get_or bytes j 0 < 256
+byte_at_offset _ [] _ _ inside = absurd omega
+byte_at_offset offset (first ∷ rest) zero matches _ =
+    let same : offset + 0 ≡ offset = omega in rw same (grind_qf only matches)
+byte_at_offset offset (first ∷ rest) (suc j) matches inside =
+    let same : offset + suc j ≡ suc offset + j = omega in
+    rw same (byte_at_offset (suc offset) rest j (grind_qf only matches) omega)
+
+has_inst : (host : Host) (image : Image) (entry : ℕ)
+    → HasCode image entry
+    → (offset : ℕ) (i : Inst) → Spelled i
+    → CanRun host i
+    → is_special i ≡ false
+    → is_at_offset offset (bytes_of i) ≡ true
+    → offset + length (bytes_of i) ≤ 8
+    → HasInst host image (entry + offset) i (entry + (offset + length (bytes_of i)))
+has_inst _ image entry code offset i spelled can_run stays matches fits = record {
+  bytes = bytes_of i;
+  in_image = λ j inside.
+      let which = byte_at_offset offset (bytes_of i) j matches inside in
+      let same : entry + (offset + j) ≡ entry + offset + j = omega in
+      let found = code.1 (offset + j) omega in
+      (ap image.bytes (sym same) ∙ found.0 ∙ ap some which.0,
+        ap (in_range image.code) (sym same) ∙ found.1, which.1);
+  ends = (omega, omega code.0);
+  encodes = ((encodes i spelled.fit spelled.real).0, spelled);
+  can_run = can_run;
+  is_simple = stays;
+}
+
+-- ## The proof
+
+mod _ (host : Host) (setting : Setting) (site : CallSite) (start : State (x86 host abi))
+    (entered : IsEntry (x86 host abi) setting site start) (entry : ℕ)
+    (code : HasCode setting.image entry) where
+  abbrev given :
+      PassesPointers setting
+        (Encodes (PointsToCode setting.image) start.memory)
+        site.arguments start.cpu
+  given = entered.is_call.passes
+
+  abbrev rsp : ℕ
+  rsp = register start.cpu 4
+
+  abbrev frame : Start setting
+  frame = record {
+    top = rsp + 8;
+    is_lent = λ _. false;
+    memory = start.memory;
+    bytes = start.cpu.bytes;
+    stack_is_free = entered.is_call.stack_is_free;
+  }
+
+  record Keeps (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
+    in_frame : InFrame frame (PointsToCode setting.image) no_slots memory bytes
+    return_address : (i : ℕ)
+        → i < 8
+        → (is_private setting memory (rsp + i) ≡ true)
+          × (bytes (rsp + i) ≡ start.cpu.bytes (rsp + i))
+
+  keeps_after_others : {memory after : Memory} {bytes new_bytes some_bytes : ℕ → ℕ}
+      → Keeps memory bytes
+      → ((a : ℕ) → rsp + 8 ≤ a → is_callers frame a ≡ true → is_private setting memory a ≡ true)
+      → MayBecome setting (λ _. true) memory bytes after new_bytes
+      → Agree (PointsToCode setting.image) after new_bytes
+      → IsWellFormed setting after some_bytes
+      → Keeps after new_bytes
+  keeps_after_others keeps still_private becomes agree well_formed =
+      let in_frame =
+        frame_after_others keeps.in_frame (PointsToCode setting.image) still_private becomes
+          (λ _ _ _. refl) agree in
+      record {
+        in_frame = in_frame;
+        return_address = λ i inside.
+            (is_spill in_frame well_formed (rsp + i) omega (given.on_stack i inside)
+                λ _ _ never. absurd cc,
+              becomes.same_private_bytes (rsp + i) refl (keeps.return_address i inside).0
+                ∙ (keeps.return_address i inside).1);
+      }
+
+  keeps_after_store : {memory : Memory} {bytes : ℕ → ℕ}
+      → Keeps memory bytes
+      → IsWellFormed setting memory bytes
+      → (pointer : Pointer) (value : Bytes) (after : Memory) (word : ℕ) (old new_bytes : ℕ → ℕ)
+      → IsShared memory pointer
+      → store_bytes memory pointer 1 1 value ≡ done after
+      → Encodes (PointsToCode setting.image) memory (value 0) (word % 2 ^ 8)
+      → ((a : ℕ) → bytes a ≡ old a)
+      → ((a : ℕ) → new_bytes a ≡ store_le old 1 pointer.address (word % 2 ^ 8) a)
+      → Keeps after new_bytes
+        × (any (has_byte (pointer.address + 0)) after ≡ true)
+        × Grows setting memory after
+  keeps_after_store {memory} {bytes} keeps well_formed pointer value after word old new_bytes
+        is_shared went is_value was is_new =
+      let elsewhere : (a : ℕ)
+          → in_range (range pointer.address 1) a ≡ false
+          → new_bytes a ≡ bytes a =
+        λ a outside.
+          is_new a
+          ∙ store_bytes_outside old 1 pointer.address _ a (grind_qf only outside)
+          ∙ sym (was a) in
+      let stored =
+        frame_after_store keeps.in_frame well_formed pointer 1 1 value after new_bytes is_shared
+          omega went
+          (λ a inside.
+            let same : a ≡ pointer.address + 0 = grind_qf only inside in
+            let first : 0 ≡ a - pointer.address = omega in
+            let holds : word % 2 ^ 8 ≡ new_bytes a = omega (is_new a,
+              ap (store_le old 1 pointer.address (word % 2 ^ 8)) same,
+              store_bytes_inside old 1 pointer.address (word % 2 ^ 8) 0 omega) in
+            subst (λ (it : ℕ × ℕ). Encodes (PointsToCode setting.image) memory (value it.0) it.1)
+              {x = (0, word % 2 ^ 8)} (λ i. (first i, holds i)) is_value)
+          elsewhere in
+      (record {
+        in_frame = stored.0;
+        return_address = λ i inside.
+            let hidden =
+              store_keeps_private setting memory pointer 1 1 value after omega went (rsp + i)
+              ∙ (keeps.return_address i inside).0 in
+            let differs : ¬ (rsp + i ≡ pointer.address + 0) = λ same.
+              grind_qf only (hidden, ap (λ a. any (has_byte a) after) same ∙ stored.2 0 omega) in
+            (hidden,
+              elsewhere (rsp + i) (grind_qf only differs) ∙ (keeps.return_address i inside).1);
+      },
+        stored.2 0 omega, stored.1)
+
+  has_movzx : HasInst host setting.image (entry + 0) movzx (entry + 3)
+  unfolding lay_head lay_rm lay_disp
+  has_movzx =
+      has_inst host _ entry code 0 movzx (record { fit = assumption; real = grind_qf })
+        (runs_baseline host movzx refl refl) refl refl omega
+
+  has_mov : HasInst host setting.image (entry + 3) mov (entry + 5)
+  unfolding lay_head lay_rm lay_disp
+  has_mov =
+      has_inst host _ entry code 3 mov (record { fit = assumption; real = grind_qf })
+        (runs_baseline host mov refl refl) refl refl omega
+
+  has_xchg : HasInst host setting.image (entry + 5) xchg (entry + 7)
+  unfolding lay_head lay_rm lay_disp
+  has_xchg =
+      has_inst host _ entry code 5 xchg (record { fit = assumption; real = grind_qf })
+        (runs_baseline host xchg refl refl) refl refl omega
+
+  has_ret : HasInst host setting.image (entry + 7) Inst.Ret (entry + 8)
+  unfolding lay_head lay_rm lay_disp
+  has_ret =
+      has_inst host _ entry code 7 Inst.Ret (record { fit = assumption; real = assumption })
+        (runs_baseline host Inst.Ret refl refl) refl refl omega
+
+  abbrev Machine : Type 0
+  Machine = State (x86 host abi)
+
+  with_bytes : {core : Core} {pc : ℕ} {cpu : Cpu Registers}
+      → Shows host view core pc cpu
+      → (bytes : ℕ → ℕ) → Shows host view (set_mem core bytes) pc (record cpu { bytes = bytes })
+  with_bytes shown _ = record {
+    rip = shown.rip;
+    gpr = shown.gpr;
+    flags = shown.flags;
+    vec = shown.vec;
+    mask = shown.mask;
+    bytes = λ _. refl;
+  }
+
+  after_sync : {now later : Machine} (Then : Machine → Type 0)
+      → Synchronizes (x86 host abi) setting now later
+      → ((memory : Memory) (bytes : ℕ → ℕ)
+          → MayBecome setting (λ _. true) now.memory now.cpu.bytes memory bytes
+          → Agree (PointsToCode setting.image) memory bytes
+          → IsWellFormed setting memory bytes
+          → Then (record now { memory = memory; cpu.bytes = bytes; touched = [] }))
+      → Then later
+  after_sync _ (synchronizes becomes _ agree is_valid) rest = rest _ _ becomes agree is_valid.0
+
+  mod _ (Otherwise : Machine → Type 0) where
+    abbrev Ends : Machine → Type 0
+    Ends =
+        Reaches (x86 host abi) setting
+          λ next. IsExit (x86 host abi) setting site start next ⊎ Otherwise next
+
+    at_ret : (now : Machine) (core : Core)
+        → now.thread ≡ resumed (node (ret unit)) site.callers
+        → now.frames ≡ start.frames
+        → Keeps now.memory now.cpu.bytes
+        → Shows host view core (entry + 7) now.cpu
+        → core.gpr 4 ≡ rsp
+        → Ends now
+    unfolding update
+    at_ret now core is_at same_frames keeps shown has_rsp =
+        let rights = plain_rights (x86 host abi) setting now in
+        let target : load_le core.mem 8 rsp ≡ load_le start.cpu.bytes 8 rsp =
+          load_bytes_alike _ _ 8 rsp rsp
+            λ i inside. sym (shown.bytes (rsp + i)) ∙ (keeps.return_address i inside).1 in
+        let ran = executes rights has_ret shown tt (
+          runs_ret _ (record core { perm = permissions setting.image rights }) rsp has_rsp
+            (all_allowed _ 8 rsp λ i inside.
+              can_read_it setting.image rights (rsp + i)
+                (grind_qf only (keeps.return_address i inside).0))
+            (grind_qf only (target, given.can_return))) in
+        by_instruction ran.0 λ cpu went.
+          let after = ran.1 cpu went in
+          let kept =
+            subst (Keeps now.memory) (λ i a. (shown.bytes a ∙ sym (after.bytes a)) i) keeps in
+          arrives (inl (record {
+            result = unit;
+            is_returning = is_at ∙ ap (λ top. at_node top site.callers) (root-node _);
+            is_return = record {
+              in_sync = kept.in_frame.agree;
+              returns = (after.rip ∙ target, after.gpr 4 omega);
+              memory = frame_at_exit kept.in_frame λ _. refl;
+              tables = no_updates;
+            };
+            same_frames = same_frames;
+          }))
+
+    at_xchg : (now : Machine) (core : Core) (value : Bytes)
+        → now.frames ≡ start.frames
+        → Keeps now.memory now.cpu.bytes
+        → Shows host view core (entry + 5) now.cpu
+        → core.gpr 4 ≡ rsp
+        → address core.gpr (through 2) ≡ given.flag.address
+        → Encodes (PointsToCode setting.image) now.memory (value 0) (core.gpr 0 % 2 ^ 8)
+        → Ends (record now {
+          thread =
+              at_builtin
+                (on_world (atomic seq_cst (atomic_store value) given.flag 1))
+                (λ _. node (ret unit))
+                site.callers;
+        })
+    unfolding update size_in_bytes
+    at_xchg now core value same_frames keeps shown has_rsp names is_value =
+        let flag = given.flag in
+        let rights : Rights = atomic (updates (range flag.address 1)) in
+        let Swaps = λ (before : Machine).
+          (thread : Thread) (memory : Memory)
+          → perform_atomic before.thread before.memory ≡ done (thread, memory)
+          → Executes (x86 host abi) setting rights before λ cpu.
+            Agree (PointsToCode setting.image) memory cpu.bytes
+            × ((after : Machine)
+                → Synchronizes (x86 host abi) setting
+                    (after_instruction (x86 host abi) setting
+                      (after_step (x86 host abi) setting before thread memory) cpu)
+                    after
+                → Ends after) in
+        let here : Machine = record now {
+          thread =
+              at_builtin (on_world (atomic seq_cst (atomic_store value) flag 1))
+                (λ _. node (ret unit)) site.callers;
+        } in
+        assumes {now = here} λ is_valid.
+          let swaps =
+            λ (before : Machine) (synced : Synchronizes (x86 host abi) setting here before).
+              after_sync Swaps synced
+                λ middle seen becomes agree well_formed thread memory performed.
+                  let rest = resumed (node (ret unit)) site.callers in
+                  let loaded =
+                    bind_done (load_bytes middle flag 1 1)
+                      (λ _. store_bytes middle flag 1 1 value >>= λ after. done (rest, after))
+                      (thread, memory) performed in
+                  let stored =
+                    mapped_done {B = Thread × Memory} (store_bytes middle flag 1 1 value)
+                      (λ after. (rest, after)) (thread, memory) loaded.2 in
+                  let is_stored : store_bytes middle flag 1 1 value ≡ done memory =
+                    stored.1 ∙ λ i. done (stored.2 i).1 in
+                  let before_store =
+                    keeps_after_others keeps (callers_stay_private keeps.in_frame is_valid.0)
+                      becomes agree well_formed in
+                  let inside : in_range (range flag.address 1) flag.address ≡ true =
+                    grind_qf only names in
+                  let ran =
+                    executes rights has_xchg (with_bytes shown seen)
+                      (subst (λ a. Suits core.gpr xchg (atomic (updates (range a 1)))) names
+                        (by_update (λ never. cc) omega))
+                      (runs_xchg _
+                        (record (set_mem core seen) { perm = permissions setting.image rights })
+                        flag.address names (can_read_it setting.image rights _ (rw inside))
+                        (can_write_it setting.image rights _ inside)) in
+                  (ran.0,
+                    λ cpu went.
+                      let after = ran.1 cpu went in
+                      let kept =
+                        (keeps_after_store before_store well_formed flag value memory (core.gpr 0)
+                          seen cpu.bytes
+                          (stays_shared before_store.in_frame.grows flag (
+                            public_is_shared (PointsToCode setting.image) start.memory flag
+                              given.in_rdx.1.1))
+                          is_stored
+                          (stays_encoded {setting = setting} (PointsToCode setting.image)
+                            (record { keeps = becomes.same_addresses }) (value 0)
+                            (core.gpr 0 % 2 ^ 8) is_value)
+                          (λ _. refl) after.bytes).0 in
+                      (kept.in_frame.agree,
+                        λ _ again.
+                          after_sync Ends again λ last bytes later agree_later still_well_formed.
+                            at_ret _ _ (λ i. (sym stored.2 i).0) same_frames
+                              (keeps_after_others kept
+                                (λ a above was_private.
+                                  store_keeps_private setting middle flag 1 1 value memory omega
+                                    is_stored a
+                                  ∙ callers_stay_private before_store.in_frame well_formed a above
+                                      was_private)
+                                later agree_later still_well_formed)
+                              (with_bytes after bytes) has_rsp)) in
+          by_atomic {now = here}
+            (is_atomic
+              (stays_shared keeps.in_frame.grows flag
+                (public_is_shared (PointsToCode setting.image) start.memory flag given.in_rdx.1.1))
+              refl true)
+            keeps.in_frame.agree
+            (λ before thread memory synced performed.
+              let it = swaps before synced thread memory performed in
+              (it.0, λ cpu went. (it.1 cpu went).0))
+            λ before after thread memory cpu synced performed went.
+              ((swaps before synced thread memory performed).1 cpu went).1 after
+
+    at_mov : (now : Machine) (core : Core) (value : Bytes)
+        → now.frames ≡ start.frames
+        → Keeps now.memory now.cpu.bytes
+        → Shows host view core (entry + 3) now.cpu
+        → core.gpr 4 ≡ rsp
+        → address core.gpr (through 6) ≡ given.to.address
+        → address core.gpr (through 2) ≡ given.flag.address
+        → Encodes (PointsToCode setting.image) now.memory (value 0) (core.gpr 0 % 2 ^ 8)
+        → Ends (record now {
+          thread =
+              at_builtin
+                (on_memory (store given.to 1 1 value))
+                (λ _. publishes given.from given.to given.flag value)
+                site.callers;
+        })
+    at_mov now core value same_frames keeps shown has_rsp names names_flag is_value =
+        let to = given.to in
+        let is_shared =
+          stays_shared keeps.in_frame.grows to
+            (public_is_shared (PointsToCode setting.image) start.memory to given.in_rsi.1.1) in
+        let here : Machine = record now {
+          thread =
+              at_builtin (on_memory (store to 1 1 value))
+                (λ _. publishes given.from to given.flag value) site.callers;
+        } in
+        assumes {now = here} λ is_valid.
+          by_memory {now = here} {o = store to 1 1 value} refl tt
+            (may_follow_shared setting now.memory to is_shared)
+            (λ _. store_is_possible now.memory to 1 1 value)
+            λ _ _ memory performed.
+              let stored =
+                mapped_done {B = Unit {0} × Memory} (store_bytes now.memory to 1 1 value)
+                  (λ after. (tt, after)) (tt, memory) performed in
+              let is_stored : store_bytes now.memory to 1 1 value ≡ done memory =
+                stored.1 ∙ λ i. done (stored.2 i).1 in
+              let kept = λ (bytes : ℕ → ℕ).
+                keeps_after_store keeps is_valid.0 to value memory (core.gpr 0) core.mem bytes
+                  is_shared is_stored is_value shown.bytes in
+              let into = store_writes now.memory to 1 1 value memory omega is_stored in
+              let touched = touched_after (access_at to 1 true false) now.touched in
+              let rights =
+                plain_rights (x86 host abi) setting
+                  (record now { memory = memory; touched = touched }) in
+              let first : to.address ≡ to.address + 0 = omega in
+              let ran = executes rights has_mov shown tt (
+                runs_mov _ (record core { perm = permissions setting.image rights }) to.address
+                  names
+                  (can_write_it setting.image rights _ (
+                    ap (is_writable setting memory touched) first
+                    ∙ may_store setting memory now.touched to 1 into.0 into.2.0 0 omega
+                        (kept _ λ _. refl).1))) in
+              by_instruction ran.0 λ cpu went.
+                let after = ran.1 cpu went in
+                let later : Machine = record now {
+                  memory = memory;
+                  touched = touched;
+                  cpu = cpu;
+                  steps = suc now.steps;
+                  instructions = suc now.instructions;
+                } in
+                subst⁻¹ (λ top. Ends (record later { thread = at_node top site.callers }))
+                  (root-node _)
+                  (at_xchg later _ value same_frames (kept cpu.bytes after.bytes).0 after has_rsp
+                    names_flag
+                    (stays_encoded {setting = setting} (PointsToCode setting.image)
+                      (kept cpu.bytes after.bytes).2 (value 0) (core.gpr 0 % 2 ^ 8) is_value))
+
+    points_at :
+        (n a : ℕ) → register start.cpu n ≡ a → address (core_of start.cpu).gpr (through n) ≡ a
+    points_at n _ same = omega (toNat_lt (Table.get start.cpu.registers.gpr (Gpr-ofNumber n)))
+
+    at_movzx :
+        toNat start.cpu.registers.rip ≡ entry + 0
+        → Ends (record start {
+          thread =
+              at_builtin
+                (on_memory (load given.from 1 1))
+                (copies given.from given.to given.flag)
+                site.callers;
+          steps = suc start.steps;
+        })
+    unfolding update load_le
+    at_movzx is_at =
+        let from = given.from in
+        let is_shared =
+          public_is_shared (PointsToCode setting.image) start.memory from given.in_rdi.1.1 in
+        let in_frame =
+          frame_at_start {start = frame} {Describes = PointsToCode setting.image}
+            entered.is_call.in_sync in
+        let here : Machine = record start {
+          thread =
+              at_builtin (on_memory (load from 1 1)) (copies from given.to given.flag) site.callers;
+          steps = suc start.steps;
+        } in
+        assumes {now = here} λ is_valid.
+          by_memory {now = here} {o = load from 1 1} refl tt
+            (may_follow_shared setting start.memory from is_shared)
+            (λ _. load_is_possible start.memory from 1 1)
+            λ _ value memory performed.
+              let loaded =
+                mapped_done {B = Bytes × Memory} (load_bytes start.memory from 1 1)
+                  (λ it. (it, start.memory)) (value, memory) performed in
+              let is_loaded : load_bytes start.memory from 1 1 ≡ done value =
+                loaded.1 ∙ λ i. done (loaded.2 i).0 in
+              let touched = touched_after (access_at from 1 false false) start.touched in
+              let middle : Machine = record start {
+                thread = resumed (copies from given.to given.flag value) site.callers;
+                touched = touched;
+                steps = suc here.steps;
+              } in
+              let rights = plain_rights (x86 host abi) setting middle in
+              let first : from.address ≡ from.address + 0 = omega in
+              let ran =
+                executes rights has_movzx
+                  (subst (λ pc. Shows host view (core_of start.cpu) pc start.cpu) is_at
+                    (shows_its_core host start.cpu))
+                  tt
+                  (runs_movzx _
+                    (record (core_of start.cpu) { perm = permissions setting.image rights })
+                    (from.address + 0) (points_at 7 _ (given.in_rdi.0 ∙ first))
+                    (can_read_it setting.image rights _ (
+                      grind_qf only (
+                        may_load setting start.memory start.touched from 1 1 value is_shared
+                          is_loaded 0 omega)))) in
+              let whole : start.cpu.bytes (from.address + 0)
+                  ≡ load_le start.cpu.bytes 1 (from.address + 0) % 2 ^ 8 % 2 ^ 8 =
+                omega (is_valid.0.has_bytes (from.address + 0)) in
+              subst (λ it. Ends (record middle { memory = it })) (λ i. (loaded.2 i).1)
+                (by_instruction ran.0 λ cpu went.
+                  let after = ran.1 cpu went in
+                  let later = after_instruction (x86 host abi) setting middle cpu in
+                  subst⁻¹ (λ top. Ends (record later { thread = at_node top site.callers }))
+                    (root-node _)
+                    (at_mov later _ value refl
+                      (subst⁻¹ (Keeps start.memory) (λ i a. after.bytes a i)
+                        (record {
+                          in_frame = in_frame;
+                          return_address = λ i inside.
+                              (is_spill in_frame is_valid.0 (rsp + i) omega
+                                  (given.on_stack i inside) λ _ _ never. absurd cc,
+                                refl);
+                        }))
+                      after refl (points_at 6 _ given.in_rsi.0) (points_at 2 _ given.in_rdx.0)
+                      (subst (Encodes (PointsToCode setting.image) start.memory (value 0)) whole (
+                        loaded_encodes (PointsToCode setting.image) start.memory start.cpu.bytes
+                          from 1 1 value entered.is_call.in_sync is_shared is_loaded 0 omega))))
+
+pub code_implements_publish : (host : Host) (setting : Setting) (id entry : ℕ)
+    → HasCode setting.image entry
+    → ((site : CallSite) → site.callee.id ≡ id → setting.image.entry (routine_of site) ≡ some entry)
+    → HasTree setting id publish
+    → Implements (x86 host abi) setting id
+code_implements_publish host setting _ entry code is_linked has_tree site start has_id entered =
+    record {
+      Invariant = λ now. start ≡ now;
+      at_start = refl;
+      is_kept = λ now same.
+          let it = entered.is_call.passes in
+          let Otherwise = λ (next : State (x86 host abi)).
+            BothMoved (x86 host abi) setting now next
+            × ((start ≡ next) ⊎ CallsThen (x86 host abi) setting (λ other. start ≡ other) next) in
+          let Goes = Ends host setting site start entered entry code Otherwise in
+          let rest = λ (_ : Unit {0}). loads it.from it.to it.flag in
+          let tree_of = λ (own : ℕ).
+            enter (program_in setting)
+              (call (record site.callee { id = own }) site.arguments site.result_type) in
+          let begins : start.thread ≡ at_node (op (inl (reserve for_frame)) rest) site.callers =
+            entered.has_entered
+            ∙ ap (λ tree. resumed tree site.callers)
+                (ap tree_of has_id
+                  ∙ has_tree site.callee.generic_args site.arguments site.result_type
+                  ∙ ap (λ arguments. reserving for_frame (publish arguments)) it.are_three)
+            ∙ ap (λ top. at_node top site.callers) (root-node _) in
+          let is_at : toNat start.cpu.registers.rip ≡ entry =
+            cc (entered.is_call.is_at, is_linked site has_id) in
+          subst Goes same (
+            subst⁻¹ (λ thread. Goes (record start { thread = thread })) begins
+              (by_step (reserves for_frame rest site.callers) (
+                subst⁻¹
+                  (λ top.
+                    Goes
+                      (record start { thread = at_node top site.callers; steps = suc start.steps }))
+                  (root-node _)
+                  (at_movzx host setting site start entered entry code Otherwise omega))));
+    }

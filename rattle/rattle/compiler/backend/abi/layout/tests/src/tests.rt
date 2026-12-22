@@ -1,0 +1,480 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The proofs say that each answer is right. These check that there is one.
+
+use crate::*;
+use layout::{Concrete, Error, ItemMap, Layouts, Types};
+use limits::{CompilationConfig, MAX_ALIGN, MAX_TYPE_BYTES};
+use mir::{Form, IntTy, List, OrderBuf, Repr, Term, Ty};
+
+const U8: Ty = Ty::Int(IntTy::U8);
+
+const U32: Ty = Ty::Int(IntTy::U32);
+
+fn size(layouts: &Layouts<'_>, term: u32) -> Option<u64> {
+    Some(layouts.layout(layouts.shape(Ty::Term(term))?).size())
+}
+
+#[derive(Drop)]
+struct OwnedRepr {
+    orders: OrderBuf,
+    discriminants: Vec<i64>,
+    tag: Option<IntTy>,
+    align: u64,
+    valid: Option<(u64, u64)>,
+}
+
+fn repr(
+    discriminants: &[i64],
+    tag: Option<IntTy>,
+    align: u64,
+    valid: Option<(u64, u64)>,
+) -> OwnedRepr {
+    OwnedRepr {
+        orders: OrderBuf::new(),
+        discriminants: discriminants.to_vec(),
+        tag,
+        align,
+        valid,
+    }
+}
+
+#[total]
+fn borrow(it: &OwnedRepr) -> Repr<'_> {
+    Repr {
+        orders: it.orders.as_list(),
+        discriminants: List::new(&it.discriminants),
+        tag: it.tag,
+        align: it.align,
+        valid: it.valid,
+        pack: None,
+        form: Form::Rust,
+    }
+}
+
+/// The sizes of a type, and of an `Option` of it.
+fn sizes(draft: &Draft, repr: OwnedRepr) -> Option<(u64, u64)> {
+    let mut program = Program::new();
+    let id = program.add(&draft.as_type(borrow(&repr)));
+
+    let mut function = Draft::new(0);
+    function.named(id, &[]);
+    function.named(OPTION, &[0]);
+    let layouts = program.layouts(&function);
+    Some((size(&layouts, 0)?, size(&layouts, 1)?))
+}
+
+#[test]
+fn a_parameter_matters_only_by_value() {
+    let mut function = Draft::new(2);
+    let item = function.term(&Term::Part(1, 1));
+    let vec = function.named(VEC, &[item]);
+    let behind = function.named(OPTION, &[vec]);
+    let held = function.named(OPTION, &[0]);
+
+    let program = Program::new();
+    let layouts = program.layouts(&function);
+    assert_eq!(size(&layouts, behind), Some(24));
+    assert_eq!(size(&layouts, held), None);
+    assert!(!layouts.terms_have_values());
+}
+
+#[test]
+fn finds_an_associated_type() {
+    let mut function = Draft::new(0);
+    function.term(&Term::Type(U32));
+    function.named(VEC, &[0]);
+    function.witness(VEC_ITERATOR, &[0]);
+    let peekable = function.named(PEEKABLE, &[1, 2]);
+    let own = function.term(&Term::Part(2, 0));
+
+    let program = Program::new();
+    let layouts = program.layouts(&function);
+    assert_eq!(size(&layouts, peekable), Some(32));
+    assert_eq!(layouts.handle(own), layouts.handle(1));
+    assert!(layouts.terms_have_values());
+}
+
+#[test]
+fn looks_each_part_up_once() {
+    // Each of the wrapper's two parts is a pair of the inner witness's two.
+    let mut wrapper = Draft::new(1);
+    wrapper.term(&Term::Part(0, 0));
+    wrapper.term(&Term::Part(0, 1));
+    wrapper.named(PAIR, &[1, 2]);
+    let mut program = Program::new();
+    let id = program.add(&wrapper.as_impl(&[3, 3]));
+
+    let mut function = Draft::new(1);
+    let mut witness = function.witness(VEC_ITERATOR, &[0]);
+    for _level in 0..100u32 {
+        witness = function.witness(id, &[witness]);
+    }
+    function.term(&Term::Part(witness, 0));
+    assert!(program.layouts(&function).terms_have_values());
+}
+
+/// `struct Outer<T>(Inner<(T, u8)>, Inner<(u8, T)>)`
+fn doubled(inner: u64) -> Draft {
+    let mut draft = one_variant(1, &[Ty::Term(4), Ty::Term(5)]);
+    draft.term(&Term::Type(U8));
+    draft.named(PAIR, &[0, 1]);
+    draft.named(PAIR, &[1, 0]);
+    draft.named(inner, &[2]);
+    draft.named(inner, &[3]);
+    draft
+}
+
+fn size_after_doubling(levels: u32) -> Option<u64> {
+    let mut program = Program::new();
+    let mut id = program.add_type(&one_variant(1, &[Ty::Term(0)]));
+    for _level in 0..levels {
+        id = program.add_type(&doubled(id));
+    }
+
+    let mut function = Draft::new(0);
+    function.term(&Term::Type(U8));
+    function.named(id, &[0]);
+    let layouts = program.layouts(&function);
+    size(&layouts, 1)
+}
+
+#[test]
+fn gives_up_on_exponentially_many_types() {
+    assert_eq!(size_after_doubling(10), Some(11 * 1024));
+    assert_eq!(size_after_doubling(40), None);
+}
+
+#[test]
+fn takes_an_order() {
+    let mut ordered = repr(&[], None, 1, None);
+    ordered.orders.push(&List::new(&[1, 0, 2]));
+    let draft = one_variant(0, &[U8, U32, Ty::Bool]);
+
+    assert_eq!(sizes(&draft, repr(&[], None, 1, None)), Some((12, 12)));
+    assert_eq!(sizes(&draft, ordered), Some((8, 8)));
+}
+
+#[test]
+fn takes_discriminants() {
+    let draft = two_variants(0, &[], &[]);
+    assert_eq!(sizes(&draft, repr(&[-1, 127], None, 1, None)), Some((1, 1)));
+    assert_eq!(sizes(&draft, repr(&[-1, 128], None, 1, None)), Some((2, 2)));
+    assert_eq!(
+        sizes(&draft, repr(&[-3, -2], Some(IntTy::I64), 1, None)),
+        Some((8, 8))
+    );
+    assert_eq!(sizes(&draft, repr(&[7, 7], None, 1, None)), None);
+}
+
+#[test]
+fn takes_an_alignment_and_a_range() {
+    let draft = one_variant(0, &[U32]);
+    assert_eq!(sizes(&draft, repr(&[], None, 64, None)), Some((64, 128)));
+    assert_eq!(
+        sizes(&draft, repr(&[], None, 1, Some((0, 0x10_ffff)))),
+        Some((4, 4))
+    );
+    assert_eq!(sizes(&draft, repr(&[], None, 3, None)), None);
+}
+
+#[test]
+fn an_empty_enum_takes_no_room() {
+    assert_eq!(
+        sizes(&Draft::new(0), repr(&[], None, 1, None)),
+        Some((0, 0))
+    );
+}
+
+fn has_first_field(layouts: &Layouts<'_>) -> bool {
+    let outer = layouts.shape(Ty::Term(0)).expect("the type is laid out");
+    layouts.field(outer, 0, 0).is_some()
+}
+
+#[test]
+fn an_earlier_function_changes_no_answer() {
+    let mut program = Program::new();
+    let mut holder = one_variant(0, &[Ty::Term(0)]);
+    holder.named(program.add_type(&one_variant(0, &[U8])), &[]);
+
+    let mut function = Draft::new(0);
+    function.named(program.add_type(&holder), &[]);
+    let mut earlier = Draft::new(0);
+    earlier.named(FIRST_OWN + 1, &[]);
+    earlier.named(FIRST_OWN, &[]);
+
+    let mut layouts = program.layouts(&earlier);
+    assert!(has_first_field(&layouts));
+    let mut items = &program;
+    assert!(layouts.load(&function.generics(), &mut items).is_ok());
+    assert!(!has_first_field(&layouts));
+}
+
+#[test]
+fn an_earlier_type_makes_no_room() {
+    let mut program = Program::with_limits(with_depth(4));
+    let (mut half, mut fields) = (Draft::new(1), Vec::new());
+    for length in 0..with_depth(4).max_held_types() / 2 {
+        fields.push(Ty::Term(half.term(&Term::FixedArray(Ty::Term(0), length as u64))));
+    }
+    half.variant(&fields);
+    let half = program.add_type(&half);
+    let mut whole = Draft::new(2);
+    let halves = [whole.named(half, &[0]), whole.named(half, &[1])];
+    whole.variant(&[Ty::Term(halves[0]), Ty::Term(halves[1])]);
+
+    let mut function = Draft::new(0);
+    let (byte, word) = (
+        function.term(&Term::Type(U8)),
+        function.term(&Term::Type(U32)),
+    );
+    let first = function.named(half, &[byte]);
+    let both = function.named(program.add_type(&whole), &[byte, word]);
+    let later = function.term(&Term::FixedArray(U32, 1 << 20));
+
+    let layouts = program.layouts(&function);
+    assert!(layouts.shape(Ty::Term(first)).is_some());
+    assert!(layouts.shape(Ty::Term(both)).is_none() && layouts.gave_up());
+    assert!(layouts.shape(Ty::Term(later)).is_some());
+}
+
+/// A type that holds two of the one below, with other arguments, this many times over.
+fn ladder(program: &mut Program, lowest: u64, levels: u32) -> u64 {
+    let left = program.add_type(&one_variant(1, &[Ty::Term(0)]));
+    let right = program.add_type(&one_variant(1, &[Ty::Term(0)]));
+    let mut below = lowest;
+    for _level in 0..levels {
+        let mut next = Draft::new(1);
+        let arguments = [next.named(left, &[0]), next.named(right, &[0])];
+        let fields = [
+            Ty::Term(next.named(below, &[arguments[0]])),
+            Ty::Term(next.named(below, &[arguments[1]])),
+        ];
+        next.variant(&fields);
+        below = program.add_type(&next);
+    }
+    below
+}
+
+/// Counting each of them alone would take minutes.
+#[test]
+fn many_types_share_a_large_one() {
+    let mut program = Program::new();
+    let lowest = program.add_type(&one_variant(1, &[Ty::Term(0)]));
+    let large = ladder(&mut program, lowest, 13);
+    let mut holder = Draft::new(1);
+    let byte = holder.term(&Term::Type(U8));
+    let held = Ty::Term(holder.named(large, &[byte]));
+    holder.variant(&[held, held, held, Ty::Term(0)]);
+    let holder = program.add_type(&holder);
+    let top = ladder(&mut program, holder, 12);
+
+    let mut function = Draft::new(0);
+    let byte = function.term(&Term::Type(U8));
+    let asked = function.named(top, &[byte]);
+    let layouts = program.layouts(&function);
+    assert!(layouts.shape(Ty::Term(asked)).is_some() && !layouts.gave_up());
+}
+
+/// Whether it gives up on a struct that holds this many arrays, and then its parameter inside three
+/// other types.
+fn gives_up(arrays: u32, depth: u32) -> bool {
+    let mut program = Program::with_limits(with_depth(depth));
+    let mut inner = one_variant(2, &[U8, Ty::Term(3)]);
+    let option = inner.named(OPTION, &[1]);
+    inner.term(&Term::FixedArray(Ty::Term(option), 1));
+    let inner = program.add_type(&inner);
+
+    let (mut wide, mut fields) = (Draft::new(1), Vec::new());
+    for length in 0..arrays {
+        fields.push(Ty::Term(wide.term(&Term::FixedArray(U8, length as u64))));
+    }
+    let byte = wide.term(&Term::Type(U8));
+    fields.push(Ty::Term(wide.named(inner, &[byte, 0])));
+    wide.variant(&fields);
+
+    let mut function = Draft::new(1);
+    function.named(program.add_type(&wide), &[0]);
+    program.layouts(&function).gave_up()
+}
+
+#[test]
+fn counts_the_types_around_a_parameter() {
+    for (depth, held) in [(128, 5), (4, 5), (3, 4), (2, 3)] {
+        let most = with_depth(depth).max_held_types();
+        assert!(gives_up(most.saturating_sub(held), depth));
+        assert!(!gives_up(
+            most.saturating_sub(held).saturating_sub(1),
+            depth
+        ));
+    }
+}
+
+fn array(types: &mut Types<'_>, element: Concrete, length: u64) -> Concrete {
+    assert!(types.owns(element));
+    types.array(element, length)
+}
+
+fn error(types: &mut Types<'_>, ty: Concrete) -> Option<Error> {
+    assert!(types.owns(ty));
+    types.layout(ty).err()
+}
+
+#[total]
+fn with_depth(depth: u32) -> CompilationConfig {
+    CompilationConfig::new(depth)
+}
+
+fn nests_to(depth: u32) {
+    let items = ItemMap::new(with_depth(depth));
+    let mut types = Types::new(&items);
+    let mut nested = Concrete::scalar(U8);
+    for _level in 0..depth {
+        nested = array(&mut types, nested, 1);
+    }
+
+    let deeper = array(&mut types, nested, 1);
+    assert_eq!(error(&mut types, deeper), Some(Error::TooDeep));
+    assert_eq!(error(&mut types, nested), None);
+    assert_eq!(error(&mut types, deeper), Some(Error::TooDeep));
+    assert_eq!(array(&mut types, nested, 1), deeper);
+}
+
+#[test]
+fn tells_a_handle_that_it_lacks() {
+    let items = ItemMap::new(with_depth(128));
+    let mut first = Types::new(&items);
+    let own = array(&mut first, Concrete::scalar(U8), 2);
+
+    let second = Types::new(&items);
+    assert!(!second.owns(own));
+    assert!(second.try_shape(own).is_none());
+}
+
+#[test]
+fn types_nest_as_deeply_as_the_config_says() {
+    for depth in [0, 1, 2, 128, 1000] {
+        nests_to(depth);
+    }
+
+    let items = ItemMap::new(with_depth(u32::MAX));
+    let mut types = Types::new(&items);
+    let bytes = array(&mut types, Concrete::scalar(U8), 1);
+    assert_eq!(error(&mut types, bytes), None);
+}
+
+/// The sizes of `Vec<u8>` and `Option<Vec<u8>>`, where `max_type_depth` is `depth`.
+fn vec_sizes(depth: u32) -> (Option<u64>, Option<u64>) {
+    let mut function = Draft::new(0);
+    function.term(&Term::Type(U8));
+    function.named(VEC, &[0]);
+    function.named(OPTION, &[1]);
+
+    let program = Program::with_limits(with_depth(depth));
+    let layouts = program.layouts(&function);
+    (size(&layouts, 1), size(&layouts, 2))
+}
+
+#[test]
+fn a_kept_layout_counts_its_depth() {
+    assert_eq!(vec_sizes(0), (None, None));
+    assert_eq!(vec_sizes(1), (Some(24), None));
+    assert_eq!(vec_sizes(2), (Some(24), Some(24)));
+}
+
+/// Whether a part is found when looking it up goes through `impls` impls.
+fn finds_part(impls: u32, depth: u32) -> bool {
+    let mut wrapper = Draft::new(1);
+    wrapper.term(&Term::Part(0, 0));
+    let mut program = Program::with_limits(with_depth(depth));
+    let id = program.add(&wrapper.as_impl(&[1]));
+
+    let mut function = Draft::new(1);
+    let mut witness = function.witness(VEC_ITERATOR, &[0]);
+    for _level in 1..impls {
+        witness = function.witness(id, &[witness]);
+    }
+    function.term(&Term::Part(witness, 0));
+    program.layouts(&function).terms_have_values()
+}
+
+#[test]
+fn parts_chain_as_far_as_the_config_says() {
+    assert!(!finds_part(1, 0));
+    for depth in [1, 2, 1000] {
+        assert!(finds_part(depth, depth));
+        assert!(!finds_part(depth.saturating_add(1), depth));
+    }
+}
+
+#[test]
+fn a_size_fits_an_isize() {
+    let items = ItemMap::new(CompilationConfig::default());
+    let mut types = Types::new(&items);
+
+    let largest = array(&mut types, Concrete::scalar(U8), MAX_TYPE_BYTES);
+    assert_eq!(error(&mut types, largest), None);
+    let past = array(&mut types, Concrete::scalar(U8), 1 << 63);
+    assert_eq!(error(&mut types, past), Some(Error::TooLarge));
+    let wrapping = array(&mut types, largest, 4);
+    assert_eq!(error(&mut types, wrapping), Some(Error::TooLarge));
+}
+
+/// The sizes of `Option<[u8; bytes]>`, of a pair of that array and a byte aligned to `align`, and of
+/// an `Option` of the pair.
+fn sizes_holding(bytes: u64, align: u64) -> [Option<u64>; 3] {
+    let mut program = Program::new();
+    let aligned = one_variant(0, &[U8]);
+    let id = program.add(&aligned.as_type(borrow(&repr(&[], None, align, None))));
+
+    let mut function = Draft::new(0);
+    let array = function.term(&Term::FixedArray(U8, bytes));
+    let byte = function.named(id, &[]);
+    let tagged = function.named(OPTION, &[array]);
+    let pair = function.named(PAIR, &[array, byte]);
+    let tagged_pair = function.named(OPTION, &[pair]);
+
+    let layouts = program.layouts(&function);
+    [
+        size(&layouts, tagged),
+        size(&layouts, pair),
+        size(&layouts, tagged_pair),
+    ]
+}
+
+#[test]
+fn a_tag_or_padding_may_pass_the_largest_size() {
+    let most = MAX_TYPE_BYTES;
+    assert_eq!(sizes_holding(most - 1, 1), [Some(most), Some(most), None]);
+    assert_eq!(sizes_holding(most, 1), [None, None, None]);
+    assert_eq!(sizes_holding(most, MAX_ALIGN), [None, None, None]);
+    assert_eq!(
+        sizes_holding(0, MAX_ALIGN),
+        [Some(1), Some(MAX_ALIGN), None]
+    );
+    assert_eq!(
+        sizes_holding(1, 1 << 61),
+        [Some(2), Some(2 << 61), Some(3 << 61)]
+    );
+    assert_eq!(sizes_holding(0, 1 << 63), [Some(1), None, None]);
+}
+
+fn vector_align(lane: IntTy, count: u64) -> Result<u64, Error> {
+    let items = ItemMap::new(CompilationConfig::default());
+    let mut types = Types::new(&items);
+    let lane = Concrete::scalar(Ty::Int(lane));
+    assert!(types.owns(lane));
+    let vector = types.simd(lane, count);
+    Ok(types.layout(vector)?.align())
+}
+
+#[test]
+fn a_vector_has_a_power_of_two_lanes_up_to_the_largest_size() {
+    assert_eq!(vector_align(IntTy::U32, 512), Ok(2048));
+    assert_eq!(vector_align(IntTy::U8, MAX_ALIGN), Ok(MAX_ALIGN));
+    assert_eq!(vector_align(IntTy::U32, MAX_ALIGN), Err(Error::TooLarge));
+    assert_eq!(vector_align(IntTy::U8, 1 << 63), Err(Error::TooLarge));
+    assert_eq!(vector_align(IntTy::U8, 513), Err(Error::Malformed));
+}

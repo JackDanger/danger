@@ -1,0 +1,204 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Theorem 2 of Danger's docs/proof-track.md: today's machine, whose relaxed calls take
+-- `acquire_release` steps, is simulated by `Weak` up to faults. Both machines take the same steps
+-- with the same access and block numbers, since `Weak` enters every function it calls. A matched
+-- state has the same threads, memory, accesses, message contents and sleepers, and `Weak`'s views,
+-- message views, `fenced`, `woken` and every view in `Extra` are within today's views. `Weak` may
+-- fault where today's machine doesn't: when T0 writes `data` plainly and relaxed-stores `x`, and T1
+-- relaxed-loads `x` and reads `data`, today's T1 has learned T0's view and `Weak`'s has not, so
+-- `Weak` reports the race, as C11 does.
+--
+-- The made-up oldest message enters the history when a write is inserted before it. Its access is 0,
+-- the number of a real write, so a read of it must observe nothing (`is_real`). Otherwise, after T0
+-- writes `y` (access 0) and then `x`, a T1 that hasn't seen either relaxed-loads `x`'s made-up message
+-- and observes access 0, and `Weak` can no longer let it read `y`'s, as today's machine does.
+
+mod WeakSimulation where
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.History use AccessId, History, Location, Message, View, empty_history, join
+from RattleMachine.Machine use
+    Outcome, State, Step, Steps, faulted, first_step, halted, no_steps, running
+from RattleMachine.Thread use Thread
+from RattleMachine.Weak use
+    Extra, Relaxing, WeakState, WeakStep, WeakSteps, is_real, no_extra, no_extra_is_empty,
+    weak_first_step, weak_halted, weak_no_steps, weak_pauses, weak_running
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none-ne-some, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Views within views
+
+abbrev pub Within : View → View → Type 0
+Within small big = (access : AccessId) → small access ≡ true → big access ≡ true
+
+pub within_itself : (view : View) → Within view view
+within_itself _ _ is = is
+
+pub either_true : (x y : Bool) → x || y ≡ true → (x ≡ true) ⊎ (y ≡ true)
+either_true true _ _ = inl refl
+either_true false _ is = inr is
+
+pub true_or : (a b : Bool) → a ≡ true → a || b ≡ true
+true_or true _ _ = refl
+true_or false _ is = absurd (false≢true is)
+
+pub or_true_right : (a b : Bool) → b ≡ true → a || b ≡ true
+or_true_right true _ _ = refl
+or_true_right false _ is = is
+
+-- One side of a join is within the other's join.
+pub join_within : (a b c d : View) → Within a c → Within b d → Within (join a b) (join c d)
+join_within a b c d ac bd access is =
+    elim (either_true (a access) (b access) is) [
+      | inl left ↦ true_or (c access) (d access) (ac access left)
+      | inr right ↦ or_true_right (c access) (d access) (bd access right)
+    ]
+
+-- ---- The relation
+
+-- Weak's message beside today's: the same but for a smaller view.
+pub record MessageBelow (weak today : Message) : Type 0 where
+  pub same_access : weak.access ≡ today.access
+  pub same_bytes : weak.bytes ≡ today.bytes
+  pub same_update : weak.is_update ≡ today.is_update
+  pub smaller_view : Within weak.view today.view
+
+pub data ListBelow : List Message → List Message → Type 0 where
+  both_empty : ListBelow [] []
+  both_cons : {weak today : Message} {weaks todays : List Message}
+      → MessageBelow weak today → ListBelow weaks todays → ListBelow (weak ∷ weaks) (today ∷ todays)
+
+-- Each message today has an earlier access's number, so a write's new number names no message yet.
+abbrev pub Numbered : History → Type 0
+Numbered history = (location : Location) (age : ℕ) (message : Message)
+    → get_elem? (history.messages location) age ≡ some message
+    → message.access < length history.accesses
+
+pub empty_numbered : Numbered empty_history
+empty_numbered _ _ message found = absurd (none-ne-some message found)
+
+-- What `Extra` holds is within today's views: `observed`, `released` and `pending` within the
+-- thread's, each real message's coherence part within the message's view, and `fenced_coherence`
+-- within `fenced`. No coherence part is kept for a number that no access has yet.
+pub record WorldBelow (extra : Extra) (weak today : World) : Type 0 where
+  pub same_memory : weak.memory ≡ today.memory
+  pub same_sleepers : weak.sleepers ≡ today.sleepers
+  pub same_trace : weak.trace ≡ today.trace
+  pub same_accesses : weak.history.accesses ≡ today.history.accesses
+  pub messages_below : (location : Location)
+      → ListBelow (weak.history.messages location) (today.history.messages location)
+  pub views_below : (id : ThreadId) → Within (weak.history.views id) (today.history.views id)
+  pub fenced_below : Within weak.history.fenced today.history.fenced
+  pub woken_below : (address : ℕ)
+      → Within (weak.history.woken address) (today.history.woken address)
+  pub observed_below : (id : ThreadId) → Within (extra.observed id) (today.history.views id)
+  pub released_below : (id : ThreadId) → Within (extra.released id) (today.history.views id)
+  pub released_coherence_below : (id : ThreadId)
+      → Within (extra.released_coherence id) (today.history.views id)
+  pub pending_below : (id : ThreadId) → Within (extra.pending id) (today.history.views id)
+  pub pending_coherence_below : (id : ThreadId)
+      → Within (extra.pending_coherence id) (today.history.views id)
+  pub coherence_below : (location : Location) (age : ℕ) (message : Message)
+      → get_elem? (today.history.messages location) age ≡ some message
+      → is_real message ≡ true
+      → Within (extra.coherence message.access) message.view
+  pub fenced_coherence_below : Within extra.fenced_coherence today.history.fenced
+  pub numbered : Numbered today.history
+  pub fresh_coherence : (number : AccessId)
+      → length today.history.accesses ≤ number
+      → (access : AccessId) → extra.coherence number access ≡ false
+
+pub data Below : WeakState → State → Type 0 where
+  running_below : {threads : List Thread} {weak today : World} {extra : Extra}
+      → WorldBelow extra weak today
+      → Below (weak_running threads weak extra) (running threads today)
+  halted_below : {outcome : Outcome} {trace : List Event}
+      → Below (weak_halted outcome trace) (halted outcome trace)
+
+pub nothing_within : (view big : View)
+    → ((access : AccessId) → view access ≡ false) → Within view big
+nothing_within _ _ none access is = absurd (false≢true (sym (none access) ∙ is))
+
+pub lists_alike : (messages : List Message) → ListBelow messages messages
+lists_alike [] = both_empty
+lists_alike (message ∷ messages) =
+    both_cons
+      (record {
+        same_access = refl;
+        same_bytes = refl;
+        same_update = refl;
+        smaller_view = within_itself message.view;
+      })
+      (lists_alike messages)
+
+-- A run starts matched: the same world, and nothing in `Extra`.
+pub starts_below : (threads : List Thread) (world : World)
+    → Numbered world.history
+    → Below (weak_running threads world no_extra) (running threads world)
+starts_below threads world made = running_below (record {
+  same_memory = refl;
+  same_sleepers = refl;
+  same_trace = refl;
+  same_accesses = refl;
+  messages_below = λ location. lists_alike (world.history.messages location);
+  views_below = λ id. within_itself (world.history.views id);
+  fenced_below = within_itself world.history.fenced;
+  woken_below = λ address. within_itself (world.history.woken address);
+  observed_below = λ id. nothing_within _ _ (no_extra_is_empty.no_observed id);
+  released_below = λ id. nothing_within _ _ (no_extra_is_empty.no_released id);
+  released_coherence_below = λ id. nothing_within _ _ (no_extra_is_empty.no_released_coherence id);
+  pending_below = λ id. nothing_within _ _ (no_extra_is_empty.no_pending id);
+  pending_coherence_below = λ id. nothing_within _ _ (no_extra_is_empty.no_pending_coherence id);
+  coherence_below = λ _ _ message _ _.
+      nothing_within _ _ (no_extra_is_empty.no_coherence message.access);
+  fenced_coherence_below = nothing_within _ _ no_extra_is_empty.no_fenced_coherence;
+  numbered = made;
+  fresh_coherence = λ number _ access. no_extra_is_empty.no_coherence number access;
+})
+
+-- ---- Theorem 2
+
+mod _ (program : Program) (relaxing : FunctionId → Option Relaxing) where
+  -- One step of today's machine, matched by one of `Weak`'s or preceded by its fault.
+  pub data Matched (s : WeakState) (b : State) : Type 0 where
+    matches_step : (t : WeakState) → Below t b → WeakStep program relaxing s t → Matched s b
+    faults_first : (trace : List Event) → WeakStep program relaxing s (weak_halted faulted trace)
+        → Matched s b
+
+  -- A run of today's machine, matched by a run of `Weak`'s or cut short by its fault.
+  pub data Reaches (s : WeakState) (c : State) : Type 0 where
+    reaches_below : (t : WeakState) → WeakSteps program relaxing s t → Below t c → Reaches s c
+    faults_on_the_way : (trace : List Event)
+        → WeakSteps program relaxing s (weak_halted faulted trace)
+        → Reaches s c
+
+  abbrev pub StepsMatched : Type 0
+  StepsMatched = (a b : State) (s : WeakState) → Step program a b → Below s a → Matched s b
+
+  pub pauses_matched : (a : State) (s : WeakState) → Below s a → Matched s a
+  pauses_matched a s below = matches_step s below (weak_pauses s)
+
+  -- From each step to each run.
+  mod _ (each : StepsMatched) where
+    pub runs_reach : (a c : State) (s : WeakState) → Steps program a c → Below s a → Reaches s c
+    runs_reach _ _ s (no_steps _) below = reaches_below s (weak_no_steps s) below
+    runs_reach a c s (first_step {b = b} step rest) below =
+        elim (each a b s step below) [
+          | matches_step t below_t first ↦
+              elim (runs_reach b c t rest below_t) [
+                | reaches_below u run below_u ↦ reaches_below u (weak_first_step first run) below_u
+                | faults_on_the_way trace run ↦ faults_on_the_way trace (weak_first_step first run)
+              ]
+          | faults_first trace first ↦
+              faults_on_the_way trace (weak_first_step first (weak_no_steps _))
+        ]

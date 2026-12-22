@@ -1,0 +1,288 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests that join, masks that a shift does not need, the carries and tops of limbs, low sides of
+//! an `Or`, and switches that become selects.
+
+use crate::Run;
+use crate::choosing::{pairs, signs};
+use crate::lines::{branches, selects, stores, switches};
+use crate::looping::{counts, nests, scans};
+use crate::numbers::{widths, words};
+use machine::Width;
+use mid::{BinOp, Cond, Func, LaneOp, VectorOp};
+use mid_func::lanes;
+
+/// Two tests for equal are one test of the bits that differ, and a mask is taken once.
+fn joined_tests(r: &mut Run) {
+    scans::both_hold(&mut r.f, Cond::Eq);
+    let f = r.simplified(false);
+    assert!(words::flags(f) == 1 && scans::lines_of(f, BinOp::And) == 0);
+    scans::both_hold(&mut r.f, Cond::Ne);
+    assert!(words::flags(r.simplified(false)) == 2);
+    scans::masked_twice(&mut r.f, true);
+    assert!(scans::lines_of(r.simplified(false), BinOp::And) == 1);
+    scans::masked_twice(&mut r.f, false);
+    assert!(scans::lines_of(r.simplified(false), BinOp::And) == 2);
+}
+
+/// Two joins of flags are one chain, so that a branch steers the tests and no flag is made.
+fn chained_flags(r: &mut Run) {
+    words::four_tests(&mut r.f, BinOp::Or, Cond::Eq);
+    assert!(words::flags(r.simplified(false)) == 0);
+    words::four_tests(&mut r.f, BinOp::And, Cond::Ne);
+    assert!(words::flags(r.simplified(false)) == 0);
+}
+
+/// A flag and a join of flags are one chain, but for a flag of another block, and a join of a join.
+fn chained_on_a_flag(r: &mut Run) {
+    words::three_tests(&mut r.f);
+    assert!(words::flags(r.simplified(false)) == 0);
+    words::tests_from_before(&mut r.f, false);
+    assert!(words::right_joins(r.simplified(false)) == 1);
+    words::tests_from_before(&mut r.f, true);
+    assert!(words::right_joins(r.simplified(false)) == 2);
+}
+
+/// Two tests of one number are a span if both bounds stay below 128. Else threading parts them.
+fn spans_stay_whole(r: &mut Run) {
+    for (high, high_first, ways) in [
+        (127, false, 2),
+        (127, true, 2),
+        (128, false, 3),
+        (128, true, 3),
+    ] {
+        signs::span(&mut r.f, 65, high, high_first);
+        assert!(branches(r.simplified(false)) == ways);
+    }
+}
+
+/// `abs` becomes a select, and so does the test of the sign after it. In the other forms threading
+/// copies the work into the arms, which leaves branches.
+fn magnitudes_stay_whole(r: &mut Run) {
+    for (form, ways) in [
+        (signs::Form::Abs, 0),
+        (signs::Form::Turned, 0),
+        (signs::Form::FromOne, 1),
+        (signs::Form::OtherBound, 1),
+        (signs::Form::Computed, 1),
+        (signs::Form::TestsResult, 2),
+    ] {
+        signs::scaled(&mut r.f, form);
+        assert!(branches(r.simplified(false)) == ways);
+    }
+}
+
+/// A shift reads only the low bits of its count.
+fn shifted_words(r: &mut Run) {
+    words::masked_shift(&mut r.f, 63);
+    assert!(scans::lines_of(r.simplified(false), BinOp::And) == 0);
+    words::masked_shift(&mut r.f, 31);
+    assert!(scans::lines_of(r.simplified(false), BinOp::And) == 1);
+}
+
+/// The top bit of a limb of a difference is the `Or` of its two flags.
+fn limb_tops(r: &mut Run) {
+    words::limb(&mut r.f, 63);
+    assert!(scans::lines_of(r.simplified(false), BinOp::Shr) == 0);
+    words::limb(&mut r.f, 62);
+    assert!(scans::lines_of(r.simplified(false), BinOp::Shr) == 1);
+}
+
+/// The two carries of a limb are never both 1, so their `Or` is a sum.
+fn limb_carries(r: &mut Run) {
+    words::adds_on(&mut r.f, true);
+    assert!(scans::lines_of(r.simplified(false), BinOp::Or) == 0);
+    words::takes_sum(&mut r.f);
+    assert!(scans::lines_of(r.simplified(false), BinOp::Or) == 0);
+    words::takes_on(&mut r.f);
+    assert!(scans::lines_of(r.simplified(false), BinOp::Or) == 0);
+    words::adds_on(&mut r.f, false);
+    assert!(scans::lines_of(r.simplified(false), BinOp::Or) == 1);
+}
+
+/// An extension reads an `Or` as it reads the side that has the low bits.
+fn low_sides(r: &mut Run) {
+    words::low_byte(&mut r.f, 32);
+    let f = r.simplified(false);
+    assert!(words::extensions(f) == 0 && scans::lines_of(f, BinOp::Or) == 0);
+    words::low_byte(&mut r.f, 4);
+    assert!(words::extensions(r.simplified(false)) == 1);
+}
+
+/// A switch with no default on a value that a select picks goes by selects, unless an arm stores.
+fn picked_ways(r: &mut Run) {
+    pairs::ordered(&mut r.f, false);
+    let f = r.simplified(false);
+    assert!(switches(f) == 0 && branches(f) == 1);
+    pairs::ordered(&mut r.f, true);
+    assert!(switches(r.simplified(false)) == 1);
+}
+
+/// Outside loops the first test of order that picks numbers leaves no branch, and a test for equal
+/// does. The last test shares its way out with equal keys.
+fn compared_once(r: &mut Run) {
+    pairs::compared(&mut r.f, Cond::Ult);
+    assert!(branches(r.simplified(false)) == 3);
+    pairs::compared(&mut r.f, Cond::Eq);
+    assert!(branches(r.simplified(false)) == 4);
+}
+
+/// A loop keeps its test of what it has left as a branch, unless data come on top of the rest or
+/// the turn searches what it took.
+fn chunked(r: &mut Run) {
+    for early in [false, true] {
+        counts::chunks(&mut r.f, false, early);
+        assert!(selects(r.simplified(false)) == 0);
+        counts::chunks(&mut r.f, true, early);
+        assert!(selects(r.simplified(false)) > 0);
+    }
+    counts::chunks_read(&mut r.f, false);
+    assert!(selects(r.simplified(false)) == 0);
+    counts::chunks_read(&mut r.f, true);
+    assert!(selects(r.simplified(false)) > 0);
+}
+
+/// A nested loop with a long turn gets a fast loop of two turns beside it, which makes three
+/// copies. One alone, or longer, or that divides floats, gets none.
+fn fast_loops(r: &mut Run) {
+    for (lines, nested, divides, copies) in [
+        (44, true, false, 3),
+        (44, false, false, 1),
+        (70, true, false, 1),
+        (40, true, true, 1),
+    ] {
+        counts::long_turns(&mut r.f, lines, nested, divides);
+        assert!(scans::lines_of(r.simplified(true), BinOp::Rol) == copies * lines as u32 / 2);
+    }
+}
+
+/// How many lines rotate once the loops are unrolled. A fast loop makes five copies of a turn.
+fn rotations(r: &mut Run) -> u32 {
+    scans::lines_of(r.simplified(true), BinOp::Rol)
+}
+
+/// The usual way round a loop is copied.
+fn copied_ways(r: &mut Run) {
+    counts::plain_bytes(&mut r.f);
+    assert!(rotations(r) == 5);
+}
+
+/// The arm that wrote a word gets a copy of the join that tests it, unless the join may write it
+/// too or stores twice. In the function's area it gets one where the join loads the whole word.
+fn threaded_by_store(r: &mut Run) {
+    for (stored, twice, written) in [(16, false, 4), (4, false, 3), (16, true, 4)] {
+        counts::loaded_again(&mut r.f, stored, twice);
+        assert!(stores(r.simplified(false), Width::W64) == written);
+    }
+    for (w, written) in [(Width::W64, 2), (Width::W8, 1)] {
+        counts::tag_in_area(&mut r.f, w);
+        assert!(stores(r.simplified(false), Width::W32) == written);
+    }
+}
+
+/// A sum of products of signed numbers of 16 bits multiplies and adds them in lanes.
+fn signed_products(r: &mut Run) {
+    let before = r.lanes;
+    r.lanes.widths = [u64::MAX; 8];
+    let long = LaneOp::Vector {
+        op: VectorOp::MulLongLow,
+    };
+    lanes::remove(&mut r.lanes, long, Width::W8);
+    lanes::remove(&mut r.lanes, long, Width::W16);
+    scans::signed_products(&mut r.f);
+    assert!(scans::mul_adds(r.run(false, true)) > 0);
+    r.lanes = before;
+}
+
+/// A flag on a sum whose wrap a line tests is a step of a chain, and so is a plain bit in such a sum
+/// that is taken away. A plain bit taken from a difference is not, though a line tests that
+/// difference.
+fn limb_steps(r: &mut Run) {
+    words::limb_step(&mut r.f);
+    assert!(scans::steps_of(r.simplified(false)) == 1);
+    words::limb_taken(&mut r.f);
+    assert!(scans::steps_of(r.simplified(false)) == 1);
+    words::limb_taken_twice(&mut r.f);
+    assert!(scans::steps_of(r.simplified(false)) == 0);
+}
+
+/// The high word of a signed product is one line.
+fn signed_highs(r: &mut Run) {
+    words::signed_high(&mut r.f);
+    assert!(scans::lines_of(r.simplified(false), BinOp::MulHighSigned) == 1);
+}
+
+/// A turn of over 116 rows goes in lanes, and one of more than 128 stays as it is.
+fn long_turns(r: &mut Run) {
+    let before = r.lanes;
+    r.lanes.widths = [u64::MAX; 8];
+    scans::long_body(&mut r.f, 116);
+    assert!(scans::lane_lines(r.run(false, true)) > 0);
+    scans::long_body(&mut r.f, 140);
+    assert!(scans::lane_lines(r.run(false, true)) == 0);
+    r.lanes = before;
+}
+
+/// The least number that is held, and the largest that fits an instruction as it stands.
+const HELD: u64 = 0x1_0000_0000;
+
+const NOT_HELD: u64 = 0xFFFF_FFFF;
+
+/// Whether each of the `uses` names the number, and no line sets a register to it.
+fn names_it(f: &Func, number: u64, uses: u32) -> bool {
+    scans::numbers_named(f, number) == uses && scans::numbers_set(f, number) == 0
+}
+
+/// Whether one line sets a register to the number, and every use reads that.
+fn sets_it_once(f: &Func, number: u64) -> bool {
+    scans::numbers_named(f, number) == 0 && scans::numbers_set(f, number) == 1
+}
+
+/// From 64 rows of a block a number of over 32 bits goes in a register. 30 pairs of lines and 1 more
+/// reach 64 rows, and 30 pairs alone stop one short.
+fn long_numbers(r: &mut Run) {
+    scans::long_numbers(&mut r.f, 30, 1, HELD);
+    assert!(sets_it_once(r.simplified(false), HELD));
+    scans::long_numbers(&mut r.f, 30, 0, HELD);
+    assert!(names_it(r.simplified(false), HELD, 30));
+    scans::long_numbers(&mut r.f, 30, 1, NOT_HELD);
+    assert!(names_it(r.simplified(false), NOT_HELD, 30));
+    scans::long_tests(&mut r.f, 22, HELD);
+    assert!(sets_it_once(r.simplified(false), HELD));
+}
+
+/// A test whose arms meet goes, however many empty blocks follow.
+fn idle_tests(r: &mut Run) {
+    for blocks in [30, 40, 60] {
+        scans::idle_test(&mut r.f, blocks);
+        assert!(r.simplified(false).nblocks == 1);
+    }
+}
+
+pub fn all(r: &mut Run) {
+    idle_tests(r);
+    joined_tests(r);
+    chained_flags(r);
+    chained_on_a_flag(r);
+    spans_stay_whole(r);
+    magnitudes_stay_whole(r);
+    shifted_words(r);
+    limb_tops(r);
+    limb_carries(r);
+    limb_steps(r);
+    signed_highs(r);
+    low_sides(r);
+    signed_products(r);
+    long_turns(r);
+    long_numbers(r);
+    picked_ways(r);
+    compared_once(r);
+    threaded_by_store(r);
+    nests::guarded_sides(r);
+    widths::joined_bytes(r);
+    nests::lined_runs(r);
+    fast_loops(r);
+    copied_ways(r);
+    chunked(r);
+}

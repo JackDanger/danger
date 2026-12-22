@@ -1,0 +1,444 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! The reference meaning of a crate built with `--panic unwind`: Danger's `docs/unwinding.md`,
+//! "The reference meaning". A panic searches the thread's frames first, and aborts where it was
+//! raised if it meets a barrier, and otherwise unwinds by checked returns to the `attempt` that
+//! catches it. The barriers come from the facts that `rattle mir --panic unwind` writes beside the
+//! MIR (`compiler/driver/src/unwind_facts.rt`), and fail closed: a function with no `passes` line
+//! is a barrier.
+
+use crate::language::value::{Callee, Value};
+use crate::types::Types;
+use base::ItemId;
+use layout::{Concrete, View};
+use mir::{Arm, Body, Declaration, Generics, List, Statement, Term, TermBuf};
+use std::collections::{HashMap, HashSet};
+
+/// The functions of `core::panicking::unwind` whose meaning the interpreter gives in an unwind run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Known {
+    Raise,
+    Unwound,
+    Resume,
+    Attempt,
+    Caught,
+    Unwinding,
+}
+
+/// Whether values of a type definition can be dropped: always, never, or when the listed type
+/// parameters' can be.
+#[derive(Drop)]
+enum Droppable {
+    Always,
+    Never,
+    When(Vec<u32>),
+}
+
+/// Whether a call is a barrier site: always, or when one of the listed type parameters of the
+/// instance is linear.
+#[derive(Drop)]
+enum Site {
+    Always,
+    When(Vec<u32>),
+}
+
+/// The most types that deciding whether one can be dropped looks at, past which it can't be.
+const MAX_DROP_TYPES: u64 = 4096;
+
+/// The deepest a type's `Drop` witness is built, past which a tail leaks the value, as in
+/// `tools/mir-llvm/src/unwind.rs`.
+const MAX_WITNESS_DEPTH: u32 = 64;
+
+/// Where an argument of a `Drop` impl comes from: the self type's argument, or its `Drop` witness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    Type(usize),
+    Witness(usize),
+}
+
+/// What a call of `InTail`'s `drop` does for its instance's type: that type's own `drop`, or an
+/// abort for a linear type. Where neither applies, the body runs, and leaks the value.
+pub(crate) enum InTailDrop {
+    Run(Callee),
+    Abort,
+}
+
+#[derive(Drop)]
+pub struct UnwindFacts {
+    passes: HashSet<ItemId>,
+    calls: HashMap<ItemId, u64>,
+    sites: HashMap<(ItemId, u64), Site>,
+    drops: HashMap<ItemId, Droppable>,
+    droppers: HashMap<ItemId, (ItemId, Vec<Taken>)>,
+    in_tail: Option<ItemId>,
+    by_copy: Option<ItemId>,
+    for_array: Option<ItemId>,
+    raise: ItemId,
+    unwound: ItemId,
+    resume: ItemId,
+    attempt: ItemId,
+    caught: ItemId,
+    unwinding: ItemId,
+}
+
+/// The catcher of a panic that reaches the main thread's root with no barrier on the way, which
+/// runs every tail and ends the program with Rust's status for a panic in `main`, 101.
+pub(crate) const AT_THE_ROOT: usize = usize::MAX;
+
+/// The status `rustc`'s programs exit with when `main` panics.
+pub(crate) const PANIC_IN_MAIN: u8 = 101;
+
+/// A panic in flight on a thread, with the parts of its payload.
+#[derive(Drop)]
+pub(crate) struct Panic {
+    pub(crate) data: Value,
+    pub(crate) table: Value,
+    /// The depth of the `attempt` frame that the search found, which stops it, or `AT_THE_ROOT`.
+    pub(crate) catcher: usize,
+    /// The depth of the frame whose next statement is the check that gives `true`.
+    pub(crate) landing: Option<usize>,
+}
+
+impl UnwindFacts {
+    pub fn new() -> Self {
+        let module = ItemId::root("core").child("panicking").child("unwind");
+        UnwindFacts {
+            passes: HashSet::new(),
+            calls: HashMap::new(),
+            sites: HashMap::new(),
+            drops: HashMap::new(),
+            droppers: HashMap::new(),
+            in_tail: None,
+            by_copy: None,
+            for_array: None,
+            raise: module.child("raise"),
+            unwound: module.child("unwound"),
+            resume: module.child("resume"),
+            attempt: module.child("attempt"),
+            caught: module.child("caught"),
+            unwinding: module.child("unwinding"),
+        }
+    }
+
+    /// Adds the facts of one crate. Each line is `mode MODE`, `passes ID`, `barrier ID REASON`,
+    /// `calls ID COUNT`, `site ID INDEX`, `site ID INDEX params I,J`, or `drop ID always`,
+    /// `drop ID never` or `drop ID params I,J`, `dropper TYPE IMPL tI|wI...`, `in-tail IMPL`,
+    /// `drop-for-copy IMPL` or `drop-for-array IMPL`, with ids in hexadecimal.
+    pub fn add(&mut self, text: &str) -> Result<(), String> {
+        for line in text.lines() {
+            let words: Vec<&str> = line.split(' ').filter(|word| !word.is_empty()).collect();
+            match words.as_slice() {
+                [] => {}
+                ["mode", _] => {}
+                ["passes", id] => {
+                    self.passes.insert(parse_id(id, line)?);
+                }
+                ["barrier", id, ..] => {
+                    parse_id(id, line)?;
+                }
+                ["calls", id, count] => {
+                    self.calls.insert(parse_id(id, line)?, parse_number(count, line)?);
+                }
+                ["site", id, index] => {
+                    self.sites.insert((parse_id(id, line)?, parse_number(index, line)?), Site::Always);
+                }
+                ["site", id, index, "params", list] => {
+                    let site = Site::When(parse_list(list, line)?);
+                    self.sites.insert((parse_id(id, line)?, parse_number(index, line)?), site);
+                }
+                ["drop", id, "always"] => {
+                    self.drops.insert(parse_id(id, line)?, Droppable::Always);
+                }
+                ["drop", id, "never"] => {
+                    self.drops.insert(parse_id(id, line)?, Droppable::Never);
+                }
+                ["drop", id, "params", list] => {
+                    let droppable = Droppable::When(parse_list(list, line)?);
+                    self.drops.insert(parse_id(id, line)?, droppable);
+                }
+                ["dropper", id, implementation, taken @ ..] => {
+                    let mut recipe = Vec::new();
+                    for word in taken {
+                        recipe.push(parse_taken(word, line)?);
+                    }
+                    self.droppers.insert(parse_id(id, line)?, (parse_id(implementation, line)?, recipe));
+                }
+                ["in-tail", implementation] => self.in_tail = Some(parse_id(implementation, line)?),
+                ["drop-for-copy", implementation] => self.by_copy = Some(parse_id(implementation, line)?),
+                ["drop-for-array", implementation] => self.for_array = Some(parse_id(implementation, line)?),
+                _ => return Err(format!("not an unwind fact: `{line}`")),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn known(&self, id: ItemId) -> Option<Known> {
+        if id == self.raise {
+            Some(Known::Raise)
+        } else if id == self.unwound {
+            Some(Known::Unwound)
+        } else if id == self.resume {
+            Some(Known::Resume)
+        } else if id == self.attempt {
+            Some(Known::Attempt)
+        } else if id == self.caught {
+            Some(Known::Caught)
+        } else if id == self.unwinding {
+            Some(Known::Unwinding)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn unwound(&self) -> ItemId {
+        self.unwound
+    }
+
+    /// Why a frame of function `id`, waiting at its call number `index` in a walk of `body`, stops
+    /// a panic, if it does. `arguments` are the instance's type parameters.
+    pub(crate) fn barrier(
+        &self,
+        types: &Types<'_>,
+        id: ItemId,
+        body: Body<'_>,
+        index: u64,
+        arguments: &[Concrete],
+    ) -> Option<&'static str> {
+        if !self.passes.contains(&id) {
+            return Some("a function that a panic may not leave");
+        }
+        if let Some(&count) = self.calls.get(&id)
+            && count != count_calls(body)
+        {
+            return Some("a function whose calls the facts count differently");
+        }
+        match self.sites.get(&(id, index)) {
+            None => None,
+            Some(Site::Always) => Some("a linear value is live at the call"),
+            Some(Site::When(parameters)) => {
+                for &parameter in parameters {
+                    let is_droppable = match arguments.get(parameter as usize) {
+                        Some(&ty) => self.can_drop(types, ty),
+                        None => false,
+                    };
+                    if !is_droppable {
+                        return Some("a value of a linear type parameter is live at the call");
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// What a call of `InTail`'s `drop` runs, as `mir-llvm` gives it (`src/emit/unwinding.rs`,
+    /// `in_tail_text`): the type's own `drop` where the facts build its witness, an abort where the
+    /// type is linear, and otherwise `None`, so that the empty body runs and leaks the value.
+    pub(crate) fn in_tail_drop(&self, types: &mut Types<'_>, callee: &Callee) -> Result<Option<InTailDrop>, layout::Error> {
+        let Some(implementation) = self.in_tail else { return Ok(None) };
+        let Some(Declaration::Impl(found)) = types.declaration(implementation) else { return Ok(None) };
+        if found.methods.clone().next().map(|method| method.function) != Some(callee.id) {
+            return Ok(None);
+        }
+        let trait_id = found.trait_id;
+        let &[ty] = callee.generic_args.as_slice() else { return Ok(None) };
+        match self.drop_witness(types, ty, 0)? {
+            Some(witness) => {
+                let (id, generic_args) = types.method(witness, trait_id, 0)?;
+                Ok(Some(InTailDrop::Run(Callee { id, generic_args })))
+            }
+            None if !self.can_drop(types, ty) => Ok(Some(InTailDrop::Abort)),
+            None => Ok(None),
+        }
+    }
+
+    /// The `Drop` witness of a concrete type, built from the impls the facts name, if it has one
+    /// they can build. Each is made by instantiating generics whose one term is the impl.
+    fn drop_witness(&self, types: &mut Types<'_>, ty: Concrete, depth: u32) -> Result<Option<Concrete>, layout::Error> {
+        if depth > MAX_WITNESS_DEPTH {
+            return Ok(None);
+        }
+        match types.view(ty) {
+            View::Scalar(_) => {
+                let Some(by_copy) = self.by_copy else { return Ok(None) };
+                witness_of(types, by_copy, &[ty], &[], &[0])
+            }
+            View::Array(element, length) => {
+                let Some(for_array) = self.for_array else { return Ok(None) };
+                let Some(inner) = self.drop_witness(types, element, depth + 1)? else { return Ok(None) };
+                witness_of(types, for_array, &[element, inner], &[length], &[0, 2, 1])
+            }
+            View::Instance(id) => {
+                let Some((implementation, recipe)) = self.droppers.get(&id) else { return Ok(None) };
+                let arguments = types.arguments_of(ty);
+                let mut taken = Vec::new();
+                for part in recipe {
+                    let found = match *part {
+                        Taken::Type(index) => arguments.get(index).copied(),
+                        Taken::Witness(index) => match arguments.get(index) {
+                            Some(&argument) => self.drop_witness(types, argument, depth + 1)?,
+                            None => None,
+                        },
+                    };
+                    let Some(found) = found else { return Ok(None) };
+                    taken.push(found);
+                }
+                let indices: Vec<u32> = (0..taken.len() as u32).collect();
+                witness_of(types, *implementation, &taken, &[], &indices)
+            }
+            View::Simd(..) | View::MaybeUninit(_) | View::Const(_) | View::Witness(_) => Ok(None),
+        }
+    }
+
+    /// Whether a value of the type can be dropped, by the facts of its definitions. A definition
+    /// that no facts describe can't be, so a linear value is never popped.
+    fn can_drop(&self, types: &Types<'_>, ty: Concrete) -> bool {
+        let mut pending = vec![ty];
+        let mut looked: u64 = 0;
+        while let Some(next) = pending.pop() {
+            looked = looked.saturating_add(1);
+            if looked > MAX_DROP_TYPES {
+                return false;
+            }
+            match types.view(next) {
+                View::Scalar(_) | View::Const(_) | View::Witness(_) | View::MaybeUninit(_) => {}
+                View::Array(element, _) | View::Simd(element, _) => pending.push(element),
+                View::Instance(id) => match self.drops.get(&id) {
+                    Some(Droppable::Always) => {}
+                    Some(Droppable::When(parameters)) => {
+                        let arguments = types.arguments_of(next);
+                        for &parameter in parameters {
+                            match arguments.get(parameter as usize) {
+                                Some(&argument) => pending.push(argument),
+                                None => return false,
+                            }
+                        }
+                    }
+                    Some(Droppable::Never) | None => return false,
+                },
+            }
+        }
+        true
+    }
+}
+
+/// How many `Call`s a body has, nested ones included.
+pub(crate) fn count_calls(body: Body<'_>) -> u64 {
+    let mut pending = vec![body];
+    let mut count: u64 = 0;
+    while let Some(next) = pending.pop() {
+        for statement in next {
+            match statement {
+                Statement::Call(..) => count = count.saturating_add(1),
+                _ => pending.extend(nested_bodies(statement)),
+            }
+        }
+    }
+    count
+}
+
+/// How many `Call`s the first `length` statements of a body have, nested ones included.
+pub(crate) fn count_calls_before(body: Body<'_>, length: usize) -> u64 {
+    let mut count: u64 = 0;
+    for statement in body.take(length) {
+        match statement {
+            Statement::Call(..) => count = count.saturating_add(1),
+            _ => {
+                for nested in nested_bodies(statement) {
+                    count = count.saturating_add(count_calls(nested));
+                }
+            }
+        }
+    }
+    count
+}
+
+/// How many `Call`s a statement's bodies before its body number `branch` have, in the walk's
+/// order: a `Cond`'s first body and then its second, a `Switch`'s arms and then its otherwise.
+pub(crate) fn count_calls_in_branches(statement: Statement<'_>, branch: u32) -> u64 {
+    let mut count: u64 = 0;
+    for nested in nested_bodies(statement).into_iter().take(branch as usize) {
+        count = count.saturating_add(count_calls(nested));
+    }
+    count
+}
+
+/// A statement's bodies, in the order that a walk enters them.
+pub(crate) fn nested_bodies(statement: Statement<'_>) -> Vec<Body<'_>> {
+    match statement {
+        Statement::Cond(_, on_true, on_false) => vec![on_true, on_false],
+        Statement::Switch(_, arms, otherwise) => {
+            let mut bodies = Vec::new();
+            for Arm { keys: _, body } in arms {
+                bodies.push(body);
+            }
+            bodies.push(otherwise);
+            bodies
+        }
+        Statement::Block(body) | Statement::Loop(body) | Statement::WithStorage(_, _, body) => vec![body],
+        Statement::WithWitness(_, _, _, _, body) => vec![body],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_id(word: &str, line: &str) -> Result<ItemId, String> {
+    let digits = word.strip_prefix("0x").unwrap_or(word);
+    let mut bits: u64 = 0;
+    if digits.is_empty() || digits.len() > 16 {
+        return Err(format!("not an id: `{line}`"));
+    }
+    for digit in digits.bytes() {
+        let value = match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            b'A'..=b'F' => digit - b'A' + 10,
+            _ => return Err(format!("not an id: `{line}`")),
+        };
+        bits = (bits << 4) | value as u64;
+    }
+    Ok(ItemId::from_bits(bits))
+}
+
+/// The witness of `implementation` for these arguments: generics whose parameters are
+/// `parameters`, then a `Const` term for each of `constants`, then the impl, whose arguments are
+/// `indices` into those.
+fn witness_of(
+    types: &mut Types<'_>,
+    implementation: ItemId,
+    parameters: &[Concrete],
+    constants: &[u64],
+    indices: &[u32],
+) -> Result<Option<Concrete>, layout::Error> {
+    let mut terms = TermBuf::new();
+    for &constant in constants {
+        terms.push(&Term::Const(constant));
+    }
+    let position = terms.push(&Term::Impl(implementation, List::new(indices)));
+    let generics = Generics {
+        parameter_count: parameters.len() as u32,
+        terms: terms.as_list(),
+    };
+    let environment = types.instantiate(&generics, parameters)?;
+    Ok(Some(environment.lookup(parameters.len() as u32 + position)?))
+}
+
+fn parse_taken(word: &str, line: &str) -> Result<Taken, String> {
+    let number = word.get(1..).and_then(|digits| digits.parse::<usize>().ok());
+    match (word.as_bytes().first(), number) {
+        (Some(b't'), Some(number)) => Ok(Taken::Type(number)),
+        (Some(b'w'), Some(number)) => Ok(Taken::Witness(number)),
+        _ => Err(format!("not where a Drop impl's argument comes from: `{line}`")),
+    }
+}
+
+fn parse_number(word: &str, line: &str) -> Result<u64, String> {
+    word.parse::<u64>().map_err(|_| format!("not a number: `{line}`"))
+}
+
+fn parse_list(word: &str, line: &str) -> Result<Vec<u32>, String> {
+    let mut numbers = Vec::new();
+    for part in word.split(',') {
+        numbers.push(part.parse::<u32>().map_err(|_| format!("not a list of numbers: `{line}`"))?);
+    }
+    Ok(numbers)
+}

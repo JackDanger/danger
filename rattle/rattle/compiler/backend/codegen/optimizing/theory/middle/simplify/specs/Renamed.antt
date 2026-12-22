@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Registers get other names, and moves come and go. There are equations for the start of each
+-- block, and one walk over the block in the source and in the target needs no others.
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use target
+from Rattle.mid.types use Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.simplify_theory.specs.Uses use All, Each, inputs, of_test, output, shape, test_shape
+from RattleLemmas.Options use IfSome
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond
+from std.List use List, Memᴰ, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, get_or, none, some
+from std.Path use ◌≡◌
+
+infix 40 ◌∈◌
+abbrev pub ◌∈◌ : {A : Type 0} → A → List A → Type 0
+x ∈ xs = Memᴰ x xs
+
+pub data Val : Type 0 where
+  entry : ℕ → Val  -- what this register of the same function held where the block starts
+  local : ℕ → Val  -- what the block's nth write of both functions gave
+  const : ℕ → Val
+
+pub data Equation : Type 0 where
+  same : ℕ → ℕ → Equation  -- a register of the source holds what one of the target holds
+  source_is target_is : ℕ → ℕ → Equation
+
+-- what one function's registers hold; `none` where nothing is known
+abbrev pub Side : Type 0
+Side = ℕ → Option Val
+
+unfoldable pub put : Side → ℕ → Option Val → Side
+put s d a = λ r. cond (eqb r d) a (s r)
+
+abbrev pub get : Side → Operand → Option Val
+get s (Operand.Reg r) = s r.id
+get s (Operand.Imm n) = some (const n)
+
+pub record Names : Type 0 where
+  pub source : Side
+  pub target : Side
+  pub locals : ℕ
+
+abbrev pub sides : Names → Side → Side → Names
+sides σ s t = record { source = s; target = t; locals = σ.locals }
+
+-- the two registers are given one new number
+abbrev pub fresh : Names → ℕ → ℕ → Names
+fresh σ d d' = record {
+  source = put σ.source d (some (local σ.locals));
+  target = put σ.target d' (some (local σ.locals));
+  locals = suc σ.locals;
+}
+
+abbrev pub wrote : Names → Option ℕ → Option ℕ → Names
+wrote σ none o = σ
+wrote σ (some d) o = fresh σ d (get_or o 0)
+
+-- registers that take the same words in turn
+pub data Assigned : Names → List ℕ → List ℕ → Names → Type 0 where
+  ended : {σ : Names} → Assigned σ [] [] σ
+  further : {σ τ : Names} {rs rs' : List ℕ} (r r' : ℕ)
+      → Assigned (fresh σ r r') rs rs' τ
+      → Assigned σ (r ∷ rs) (r' ∷ rs') τ
+
+-- lines that either side may have alone
+pub data Free (s : Side) : Line → Side → Type 0 where
+  nop : Free s (plain Inst.Nop) s
+  move : (d : Reg) (a : Operand) → Free s (plain (Inst.Move d a)) (put s d.id (get s a))
+
+mod _ (here : List Equation) where
+  -- two names of one number, given the equations that hold where the block starts
+  pub data Agree : Option Val → Option Val → Type 0 where
+    entries : {x y : ℕ} → same x y ∈ here → Agree (some (entry x)) (some (entry y))
+    entry_const : {x c : ℕ} → source_is x c ∈ here → Agree (some (entry x)) (some (const c))
+    const_entry : {y c : ℕ} → target_is y c ∈ here → Agree (some (const c)) (some (entry y))
+    consts : {c : ℕ} → Agree (some (const c)) (some (const c))
+    locals : {n : ℕ} → Agree (some (local n)) (some (local n))
+
+  abbrev pub Reads : Names → List Operand → List Operand → Type 0
+  Reads σ = Each λ a a'. Agree (get σ.source a) (get σ.target a')
+
+  abbrev pub Demand : Names → Equation → Type 0
+  Demand σ (same x y) = Agree (σ.source x) (σ.target y)
+  Demand σ (source_is x c) = Agree (σ.source x) (some (const c))
+  Demand σ (target_is y c) = Agree (some (const c)) (σ.target y)
+
+mod _ (E : ℕ → List Equation) (here : List Equation) where
+  -- nothing jumps to block 0
+  abbrev pub Edge : Names → ℕ → Type 0
+  Edge σ b = (0 < b) × All (Demand here σ) (E b)
+
+  pub data Ends (σ : Names) : End → End → Type 0 where
+    jumps : (b : ℕ) → Edge σ b → Ends σ (jump b) (jump b)
+    branches : (t t' : Test) (a b : ℕ)
+        → test_shape t ≡ test_shape t'
+        → Reads here σ (of_test t []) (of_test t' [])
+        → Edge σ a
+        → Edge σ b
+        → Ends σ (branch t a b) (branch t' a b)
+    switches : (r r' : ℕ) (cases : List (ℕ × ℕ)) (o : Option ℕ)
+        → Agree here (σ.source r) (σ.target r')
+        → All (λ c. Edge σ c.1) cases
+        → IfSome o (Edge σ)
+        → Ends σ (switch r cases o) (switch r' cases o)
+    returns : (vs vs' : List Operand) → Reads here σ vs vs' → Ends σ (return vs) (return vs')
+    sticks : (e : End) → Ends σ stuck e
+
+  pub data Walk (e e' : End) : Names → List Line → List Line → Type 0 where
+    drop : {σ : Names} {x : Line} {s : Side} {xs ys : List Line}
+        → Free σ.source x s
+        → Walk e e' (sides σ s σ.target) xs ys
+        → Walk e e' σ (x ∷ xs) ys
+    add : {σ : Names} {y : Line} {t : Side} {xs ys : List Line}
+        → Free σ.target y t
+        → Walk e e' (sides σ σ.source t) xs ys
+        → Walk e e' σ xs (y ∷ ys)
+    pair : {σ : Names} {xs ys : List Line} (i j : Inst)
+        → shape i ≡ shape j
+        → Reads here σ (inputs i) (inputs j)
+        → Walk e e' (wrote σ (output i) (output j)) xs ys
+        → Walk e e' σ (plain i ∷ xs) (plain j ∷ ys)
+    calls : {σ τ : Names} {xs ys : List Line} (g : ℕ) (args args' : List Operand) (rs rs' : List ℕ)
+        → Reads here σ args args'
+        → Assigned σ rs rs' τ
+        → Walk e e' τ xs ys
+        → Walk e e' σ (call g args rs ∷ xs) (call g args' rs' ∷ ys)
+    end : {σ : Names} → Ends σ e e' → Walk e e' σ [] []
+
+-- each register holds what it held at the start
+abbrev pub Blank : Side → Type 0
+Blank s = (r : ℕ) → (s r ≡ some (entry r)) ⊎ (s r ≡ none)
+
+-- The target may begin with havocs. A register of the source holds any word before the parameters
+-- are given theirs, so it may as well hold what the target's register `pick r` holds.
+pub record Renamed (G G' : Graph) : Type 0 where
+  pub area : G'.area ≡ G.area
+  pub equations : ℕ → List Equation
+  pub start : Names
+  pub source : Blank start.source
+  pub target : Blank start.target
+  pub pick : ℕ → ℕ
+  pub havocs : List ℕ
+  pub apart : All (λ d. All (λ r. d ≢ r) G'.params) havocs
+  pub begun : Names
+  pub params : Assigned start G.params G'.params begun
+  pub first : (c : Code)
+      → get_elem? G.blocks 0 ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks 0
+          ≡ some (map (λ d. plain (Inst.Havoc record { id = d })) havocs ++ c'.0, c'.1))
+        × (here : List Equation) × All (λ e. (r : ℕ) × (e ≡ same r (pick r))) here
+        × Walk equations here c.1 c'.1 begun c.0 c'.0
+  pub blocks : (b : ℕ) (c : Code)
+      → get_elem? G.blocks (suc b) ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks (suc b) ≡ some c')
+        × Walk equations (equations (suc b)) c.1 c'.1 start c.0 c'.0

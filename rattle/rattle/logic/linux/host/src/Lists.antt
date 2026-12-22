@@ -1,0 +1,179 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `readv`, `writev` and their forms with an offset have the signature `takes_buffers`.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Buffer, Exchange, Footprint, SystemCall
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, from_offset, read_digits, read_provenance
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Target use is_report, x86_64
+from RattleLanguage.Value use Pointer, Provenance, Value, ptr
+from RattleLinux.Vectored use
+    Position as RowPosition, buffers_in, has_used, is_reserved, list_at, list_footprint, may_list,
+    pointer_in, vectored
+from RattleSep.Signature use HasCall, takes_list
+from RattleSpecs.SystemCalls use
+    AreApart, AreOptions, HasCallAs, HasUsed, IsAnswer, IsList, LoadsList, Position, at_cursor,
+    at_offset, footprint_with, sizes_in, takes_buffers, with_flags
+from native.Bool use leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], drop, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub is_read : (found : Option ℕ) (origin : Provenance) (p : Pointer)
+    → bind found (λ address.
+      only_if (leb 0 address) (ptr (record { address = address; provenance = origin })))
+      ≡ some (ptr p)
+    → (found ≡ some p.address) × (origin ≡ p.provenance)
+is_read none _ _ e = absurd (none-ne-some _ e)
+is_read (some address) origin p e =
+    let own : Pointer = record { address = address; provenance = origin } in
+    let passes : true ≡ leb 0 address = grind in
+    let same : own ≡ p =
+      ap (λ (it : Option Value). elim it as (λ _. Pointer) [ some (ptr q) ↦ q | _ ↦ p ])
+        (ap (λ b. only_if b (ptr own)) passes ∙ e) in
+    (λ i. some (same i).address, λ i. (same i).provenance)
+
+same_buffers : (buffers : List Buffer) (bytes : Bytes)
+    → IsList x86_64 buffers bytes
+    → buffers_in (length buffers) bytes ≡ some buffers
+same_buffers [] _ _ = refl
+same_buffers (it ∷ rest) bytes (start, size, _, later) =
+    let (address, origin) =
+      is_read (read_digits 8 bytes) (read_provenance 8 bytes) it.start start in
+    let has_start : pointer_in bytes ≡ some it.start =
+      λ i. bind (address i) λ own. some (record { address = own; provenance = origin i }) in
+    λ i. bind (has_start i) λ own. bind (size i) λ count.
+      bind (same_buffers rest (from_offset 16 bytes) later i)
+        λ others. some (record { start = own; size = count } ∷ others)
+
+has_user_address : (it : Buffer)
+    → 0 < it.size ⊎ (it.start.address ≡ 0)
+    → (ltb 0 it.size || leb it.start.address 1) ≡ true
+has_user_address _ (inl h) = grind_qf only h
+has_user_address _ (inr h) = grind_qf only h
+
+either_first : (a b c d : ℕ) → a ≤ b ⊎ c ≤ d → (leb a b || leb c d) ≡ true
+either_first _ _ _ _ (inl h) = grind_qf only h
+either_first _ _ _ _ (inr h) = grind_qf only h
+
+pub all_listed : (fills : Bool) (list : Buffer) (buffers : List Buffer) (bytes : Bytes)
+    → IsList x86_64 buffers bytes
+    → (fills ≡ true → AreApart list buffers)
+    → all (may_list fills list) buffers ≡ true
+all_listed _ _ [] _ _ _ = refl
+all_listed false list (it ∷ rest) bytes is_list apart = λ i.
+    (has_user_address it is_list.2 i && true)
+    && all_listed false list rest (from_offset 16 bytes) is_list.3 (λ e. (apart e).1) i
+all_listed true list (it ∷ rest) bytes is_list apart = λ i.
+    (has_user_address it is_list.2 i
+      && either_first (list.start.address + list.size) it.start.address (it.start.address + it.size)
+          list.start.address (apart refl).0 i)
+    && all_listed true list rest (from_offset 16 bytes) is_list.3 (λ e. (apart e).1) i
+
+both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true _ _ h = grind only h
+
+at_most : (a b : ℕ) → leb a b ≡ true → a ≤ b
+at_most _ _ h = grind_qf only h
+
+is_used : (count : ℕ) (sizes : List ℕ) (contents : List (List ℕ))
+    → has_used count sizes contents ≡ true
+    → HasUsed count sizes contents
+is_used _ [] _ h = grind_qf only h
+is_used count (size ∷ sizes) contents h =
+    let first = length (get_or contents 0 []) in
+    let parts =
+      both_true (leb (min count size) first) (has_used (count - size) sizes (drop 1 contents)) h in
+    (at_most (min count size) first parts.0, is_used (count - size) sizes (drop 1 contents) parts.1)
+
+pub is_answer : (fills : Bool) (call : Exchange) (result : ℤ)
+    → (vectored fills RowPosition.at_cursor).allows [] (record call { result = result }) ≡ true
+    → IsAnswer (takes_list fills) call result
+is_answer fills call (pos count) h =
+    is_used count (sizes_in call.request.arguments) (cond fills call.received call.request.sent) h
+is_answer _ _ (negsuc error) h = let it : ltb error 4095 ≡ true = h in grind_qf only it
+
+pub same_footprint :
+    (fills : Bool) (descriptor : ℕ) (start : Pointer) (options : List ℕ) (buffers : List Buffer)
+    (bytes : Bytes)
+    → IsList x86_64 buffers bytes
+    → length buffers ≤ 1024
+    → (fills ≡ true → AreApart (list_at start (length buffers)) buffers)
+    → list_footprint fills descriptor start (length buffers) options bytes
+      ≡ some (footprint_with fills descriptor options buffers)
+same_footprint fills descriptor start options buffers bytes is_list is_short apart =
+    let count = length buffers in
+    let list = list_at start count in
+    let short : leb count 1024 ≡ true = grind_qf only is_short in
+    ap
+      (λ (found : Option (List Buffer)). bind found λ own.
+        let it : Footprint = record (footprint_with fills descriptor options own) {
+          arguments = descriptor ∷ count ∷ options ++ map (λ (one : Buffer). one.size) own;
+        } in
+        only_if (leb count 1024 && all (may_list fills list) own) it)
+      (same_buffers buffers bytes is_list)
+    ∙ λ i.
+        only_if (short i && all_listed fills list buffers bytes is_list apart i)
+          (footprint_with fills descriptor options buffers)
+
+abbrev pub row_with : (fills : Bool) → Position → SystemCall
+row_with fills position = vectored fills (elim position [
+  | at_cursor ↦ RowPosition.at_cursor
+  | at_offset ↦ RowPosition.at_offset
+  | with_flags ↦ RowPosition.with_flags
+])
+
+may_take_options : (fills : Bool) (offset flags : ℕ)
+    → AreOptions fills with_flags offset flags
+    → ltb flags 0x200 && not (is_reserved fills offset flags) ≡ true
+may_take_options true _ _ are_known = grind_qf only are_known
+may_take_options false _ _ (are_known, inl has_offset) = grind_qf only (are_known, has_offset)
+may_take_options false _ _ (are_known, inr has_flags) = grind_qf only (are_known, has_flags)
+
+loads_list : (fills : Bool) (position : Position)
+    → LoadsList x86_64 (row_with fills position) (takes_buffers fills position)
+loads_list fills at_cursor = λ descriptor start buffers _ _ _.
+    (refl, λ _. (refl, same_footprint fills descriptor start [] buffers))
+loads_list fills at_offset = λ descriptor start buffers offset _ _.
+    (refl, λ _. (refl, same_footprint fills descriptor start [ offset ] buffers))
+loads_list fills with_flags = λ descriptor start buffers offset flags are_known.
+    let passes = may_take_options fills offset flags are_known in
+    (refl,
+      λ _. (refl,
+        λ bytes is_list is_short apart.
+          ap
+            (λ test.
+              bind (only_if test [ offset, 0, flags ])
+                λ options. list_footprint fills descriptor start (length buffers) options bytes)
+            passes
+          ∙ same_footprint fills descriptor start [ offset, 0, flags ] buffers bytes is_list
+              is_short apart))
+
+anywhere : (fills : Bool) (position : Position) (call : Exchange) (result : ℤ)
+    → IsAnswer (takes_list fills) call result
+    → IsAnswer (takes_buffers fills position) call result
+anywhere _ _ _ (pos _) it = it
+anywhere _ _ _ (negsuc _) it = it
+
+pub has_list :
+    {table : String → Option SystemCall} {name : String} (fills : Bool) (position : Position)
+    → table name ≡ some (row_with fills position)
+    → HasCallAs (is_report name) x86_64 table name (takes_buffers fills position)
+has_list fills position listed = record {
+  row = row_with fills position;
+  listed = listed;
+  loads = loads_list fills position;
+  has_footprint = λ _ _ _ passed. absurd (cc only passed);
+  accepts = λ _ _. refl;
+  kind = refl;
+  stops = refl;
+  answers =
+      λ _ call h. anywhere fills position call call.result (is_answer fills call call.result h);
+}

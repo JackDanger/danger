@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The wrapper, as `src/shared/wrapper.rt` has it.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasFragment
+from Rattle.assembler.specs.Loaded use IsLoaded, Linked
+from Rattle.limits.specs.TheConstants use MAX_SHARED_BUFFERS
+from Rattle.o3_interface.specs.Names use
+    Place, in_register, in_xmm, is_register, on_stack, stack_words
+from Rattle.o3_tracking.specs.Shared.Wrapper use Chain, IsPassedOn, Wrapper, WrapperCode, can_save
+from Rattle.object.specs.Code use Code
+from Rattle.recipes.specs.Slots use asked, offset_of, required, slot_count
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.to_mid.types use
+    shared-frame-Frame as Frame, shared-wrapper-Chain as Nested-Chain,
+    shared-wrapper-Offsets as Offsets, shared-wrapper-Saved as Saved,
+    shared-wrapper-Wrapper as Source-Wrapper
+from Rattle.x64_refinement.specs.Instructions use R10
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use FunctionId, TermIndex
+from RattleLemmas.Quantifiers use All
+from RattleTables.Requests use Home, field_request, in_argument, in_slot, term_request
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub place_from : Saved → Place
+place_from (Saved.Word register) = in_register register
+place_from (Saved.Float register) = in_xmm register
+
+abbrev pub chains_of : List Nested-Chain → List Chain
+chains_of = map λ chain. chain.terms
+
+-- In a generic function's table.
+abbrev pub home_of : (offset : ℤ) → Home
+home_of (pos n) = in_argument ((n - 24) / 8)
+home_of (negsuc n) = in_slot ((n - 15) / 8)
+
+abbrev pub homes_of : List Offsets → List (List Home)
+homes_of = map λ chain. map home_of chain.each
+
+-- The code depends only on how many terms there are.
+abbrev pub wrapper_of : Source-Wrapper → Wrapper
+wrapper_of it = record {
+  id = it.id;
+  has_slots = it.has_steps;
+  saved = map place_from it.saved;
+  stack_words = it.stack_words;
+  buffers = map (λ _. 0) it.buffers;
+  chains = map (λ _. []) it.chains;
+  buffer_homes = map home_of it.buffers;
+  chain_homes = homes_of it.chains;
+}
+
+pub record AreSaved (parameters saved : List Place) : Type 0 where
+  pub can_save : all can_save saved ≡ true
+  pub are_passed_on : (place : Place) → IsIn place parameters → IsPassedOn saved place
+
+abbrev pub can_arrive : Place → Bool
+can_arrive (on_stack _) = true
+can_arrive place = can_save place || is_register R10 place
+
+abbrev pub registers_in : List Place → ℕ
+registers_in [] = 0
+registers_in (on_stack _ ∷ rest) = registers_in rest
+registers_in (_ ∷ rest) = suc (registers_in rest)
+
+-- The wrapper has a word for each register that brings an argument.
+pub record CanArrive (parameters : List Place) : Type 0 where
+  pub each : all can_arrive parameters ≡ true
+  pub are_few : registers_in parameters ≤ 16
+
+-- One for each chain, and one for each of its terms.
+abbrev pub weight : {A : Type 0} → List (List A) → ℕ
+weight [] = 0
+weight (chain ∷ rest) = suc (length chain + weight rest)
+
+abbrev pub AreLight : List Nested-Chain → Type 0
+AreLight chains = weight (chains_of chains) ≤ 2 * MAX_SHARED_BUFFERS
+
+abbrev pub IsSmall : Source-Wrapper → Type 0
+IsSmall it =
+    (length it.saved ≤ 16)
+    × (it.stack_words < 256)
+    × (length it.buffers ≤ MAX_SHARED_BUFFERS)
+    × (weight (homes_of it.chains) ≤ 2 * MAX_SHARED_BUFFERS)
+
+abbrev pub AreBelow : (count : ℕ) → List TermIndex → Type 0
+AreBelow count = All λ term. term < count
+
+abbrev pub AreInScope : (count : ℕ) → List Nested-Chain → Type 0
+AreInScope count = All λ chain. AreBelow count chain.terms
+
+abbrev pub IsHome : (offset : ℤ) → Type 0
+IsHome offset = offset ≡ offset_of false (home_of offset)
+
+abbrev pub AreInTable : List ℤ → Type 0
+AreInTable = All IsHome
+
+pub record HasOffsets (buffers : List ℤ) (chains : List Offsets) : Type 0 where
+  pub of_buffers : AreInTable buffers
+  pub of_chains : All (λ chain. AreInTable chain.each) chains
+
+mod _ (slots : Slots) where
+  abbrev pub HasHome : Home → TermIndex → Type 0
+  HasHome home term =
+      (IsIn term (required slots) × IsIn (home, term_request term) (asked slots))
+      ⊎ IsIn (home, field_request term []) (asked slots)
+
+  abbrev pub HaveHomes : List Home → List TermIndex → Type 0
+  HaveHomes [] [] = Unit
+  HaveHomes (home ∷ homes) (term ∷ terms) = HasHome home term × HaveHomes homes terms
+  HaveHomes _ _ = ⊥
+
+  abbrev pub EachHaveHomes : List (List Home) → List Chain → Type 0
+  EachHaveHomes [] [] = Unit
+  EachHaveHomes (homes ∷ others) (chain ∷ rest) = HaveHomes homes chain × EachHaveHomes others rest
+  EachHaveHomes _ _ = ⊥
+
+  abbrev pub AreOffsetsOf : List TermIndex → List ℤ → Type 0
+  AreOffsetsOf terms offsets = AreInTable offsets × HaveHomes (map home_of offsets) terms
+
+  abbrev pub AreOffsetsOfEach : List Chain → List Offsets → Type 0
+  AreOffsetsOfEach chains offsets =
+      All (λ chain. AreInTable chain.each) offsets × EachHaveHomes (homes_of offsets) chains
+
+-- The body comes right after the code.
+abbrev pub IsWrapper : Wrapper → Code → Type 0
+IsWrapper it code =
+    (linked : Linked) (address : ℕ)
+    → IsLoaded linked address code
+    → (has : HasFragment linked address (WrapperCode it)) × (has.to ≡ address + length code.bytes)
+
+abbrev pub sets_nothing_aside : Frame → Bool
+sets_nothing_aside frame = eqb (length frame.buffers.owners) 0 && eqb (length frame.chains) 0
+
+mod _ (id : FunctionId) (parameters : List Place) (frame : Frame) (slots : Slots)
+    (code : Code) where
+  pub record IsWrapperOf : Type 0 where
+    pub saved : List Place
+    pub are_saved : AreSaved parameters saved
+    pub buffer_homes : List Home
+    pub chain_homes : List (List Home)
+    pub asks_buffers : HaveHomes slots buffer_homes frame.buffers.terms
+    pub asks_chains : EachHaveHomes slots chain_homes (chains_of frame.chains)
+    pub is_wrapper :
+        IsWrapper
+          (record {
+            id = id;
+            has_slots = ltb 0 (slot_count slots);
+            saved = saved;
+            stack_words = stack_words parameters;
+            buffers = frame.buffers.terms;
+            chains = chains_of frame.chains;
+            buffer_homes = buffer_homes;
+            chain_homes = chain_homes;
+          })
+          code
+
+  abbrev pub Wraps : Type 0
+  Wraps =
+      ((sets_nothing_aside frame ≡ true) × (code ≡ record { bytes = []; relocations = [] }))
+      ⊎ ((sets_nothing_aside frame ≡ false) × IsWrapperOf)

@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A closure is the tuple of its captures. Its function takes that, by pointer unless it is only
+-- `FnOnce`, and a tuple of arguments.
+
+from Rattle.body.specs.Syntax use Variable
+from Rattle.body.specs.Types use Access, shared, unique
+from RattleReference.Elaboration.Builder use Build, DropScope, Steps, aggregate, all_items, store
+from RattleReference.Elaboration.Captures use
+    ClosureKind, captures, fn, fn_mut, fn_once, kind_of_closure, outer_uses, traits_of_kind
+from RattleReference.Elaboration.Fields use fields_at
+from RattleReference.Elaboration.Functions use FunctionPlan, build_function, run_body
+from RattleReference.Elaboration.Places use
+    Place, Use, contents, deref_place, empties, moving, project, type_at, writes
+from RattleReference.Elaboration.Temporaries use Elaborator
+from RattleReference.Elaboration.Uses use borrow, borrow_type, copy_or_move, stands_for
+from RattleReference.Names.Items use Id, Items
+from RattleReference.Prelude use
+    Bool, List, Option, [], for_each, get, internal_error, is_some, last_or, map, modify, pure,
+    skip, try_map, when, without, without_last, zip, if◌then◌else◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Traits.Environments use Closure
+from RattleReference.Types use
+    Ty, closure_ty, inner_tuples, of_tuple, parts, reference_ty, shape, unit
+from RattleReference.Typing.Tree use Expr, Pattern
+
+abbrev access_for : Use → Access
+access_for how = if writes how then unique else shared
+
+abbrev capture_type : Items → Place × Use → Ty
+capture_type items (place, how) =
+    if empties how then type_at place else borrow_type items (access_for how) place
+
+abbrev capture_value : Place × Use → Build Variable
+capture_value (place, how) =
+    if empties how then copy_or_move place else borrow (access_for how) place
+
+-- Inside the closure, a captured place is a field of that tuple, or is behind one.
+abbrev find_in : (slot : Place) → Place × Use → Steps
+find_in slot (place, moving) = stands_for place slot
+find_in slot (project base contents τ, _) =
+    stands_for (project base contents τ) (project slot contents τ)
+find_in slot (place, _) = stands_for place (deref_place slot)
+
+abbrev with_captures : ClosureKind → (tuple : Ty) → List (Place × Use) → FunctionPlan → FunctionPlan
+with_captures kind tuple held plan =
+    let self : Ty = elim kind [
+      | fn ↦ reference_ty shared tuple
+      | fn_mut ↦ reference_ty unique tuple
+      | fn_once ↦ tuple
+    ] in
+    let body = λ (scope : DropScope). (do
+      received ← store scope self 0
+      slots ← fields_at (elim kind [ fn_once ↦ received | _ ↦ deref_place received ]) 0
+      for_each (zip slots held) λ (slot, capture). find_in slot capture
+      plan.body scope) in
+    record plan { parameters = self ∷ skip 1 plan.parameters; body = body }
+
+abbrev nested_fields_at : Place → (inner : List Ty) → Build (List Place)
+nested_fields_at tuple [] = fields_at tuple 0
+nested_fields_at tuple (_ ∷ inner) = do
+  fields ← fields_at tuple 0
+  pure (without_last fields ++ (← nested_fields_at (last_or tuple fields) inner))
+
+mod _ ⦃inner : Elaborator⦄ where
+  abbrev closure_body : (arguments : Ty) → List Pattern → Expr → DropScope → Build Variable
+  closure_body arguments patterns body scope = do
+    fields ← nested_fields_at (← store scope arguments 1) (inner_tuples arguments)
+    run_body patterns (map (λ it. copy_or_move it >>= store scope (type_at it)) fields) body scope
+
+  abbrev pub closure_value :
+      Ty → (is_move : Bool) (expected : Option Id) → List Pattern → Expr → Build Variable
+  closure_value (closure_ty id arguments result enclosing) is_move expected patterns body = do
+    items ← all_items
+    let plan : FunctionPlan = record {
+      parameters = [ unit, arguments ];
+      result = result;
+      body = closure_body arguments patterns body;
+    }
+    uses ← outer_uses plan
+    let kind = kind_of_closure items expected uses
+    held ← captures is_move uses
+    let tuple = shape of_tuple (map (capture_type items) held)
+    let known : Closure = record {
+      id = id;
+      holds = parts tuple;
+      traits = traits_of_kind items kind;
+    }
+    modify λ it. record it { env.closures = known ∷ without (λ old. old.id == id) it.env.closures }
+    when (is_some (← get).draft) do
+      function ← build_function (with_captures kind tuple held plan)
+      let τ = closure_ty id arguments result enclosing
+      modify λ it. record it { output.closures = (τ, function) ∷ it.output.closures }
+    try_map held capture_value >>= aggregate tuple 0
+  closure_value _ _ _ _ _ = internal_error "a closure has another type"

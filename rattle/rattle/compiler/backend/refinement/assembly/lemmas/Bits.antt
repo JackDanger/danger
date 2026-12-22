@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- More of the backend's operations on one number: picking bits, clamping and constants.
+
+from Prim.Native.Nat use bit_and, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembly_theory.specs.Lemmas.Numbers use
+    Fits, bits-eq, by_sign, fits_theirs, is_less, of_z-to_z, sar-eq, to_w
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.assembly_theory.specs.Translation use
+    to_alu, to_constant, to_lowest, to_shift, to_signed
+from Rattle.x64.specs.Bitwise use bits_val, three_val
+from Rattle.x64.specs.Packed use shift_by
+from Rattle.x64.specs.Places use imm_val, put
+from Rattle.x64.specs.Values use alu_val
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_number, alu_val_is
+from Rattle.x64_theory.specs.Lemmas.Packed use sar_by_law, shl_by_law, shr_by_law
+from Rattle.x64_theory.specs.Lemmas.Shifts use
+    bits_blsi, bits_blsr, three_andn, three_pdep, three_pext
+from RattleAssembly.Operands use
+    Shift, Width, invert, left, right, right_signed, shifted, size_of, width32, width64, wrap
+use RattleAssembly.Scalar as S
+from RattleAssembly.State use Size, bits, size16, size64, size8
+use RattleAssembly.Vector as V
+from RattleLemmas.Bits use deposit, extract
+from RattleLemmas.Integers use extent
+from RattleLemmas.Lanes use saturate_signed, saturate_unsigned
+from RattleLemmas.Widths use of_ℤ, w16, w32
+from RattleLemmas.Words use sign_bit, swap_bytes
+from native.Bits use bit_and_comm, zero-bit_and
+from native.Bool use eqb, ltb
+from native.Nat use div-eq_of_lt, mul-mod_right, pow-add, pow-le-pow_right
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lanes
+
+shifted_out : (width n count : ℕ)
+    → width ≤ count
+    → (n * 2 ^ count % 2 ^ width ≡ 0) × (n < 2 ^ width → n / 2 ^ count ≡ 0)
+shifted_out width n count is_far =
+    let split : 2 ^ count ≡ 2 ^ width * 2 ^ (count - width) =
+      ap (λ it. 2 ^ it) omega ∙ pow-add 2 width (count - width) in
+    let same : n * 2 ^ count ≡ 2 ^ width * (n * 2 ^ (count - width)) = rw split omega in
+    (rw (same, mul-mod_right),
+      λ _small. div-eq_of_lt (omega (pow-le-pow_right {n = 2} omega is_far)))
+
+shifted_far : (o : Shift) (size : Size) (n count : ℕ)
+    → Fits size n
+    → bits size ≤ count
+    → shifted o size n count ≡ shifted o size n (bits size)
+shifted_far left size n count _ is_far =
+    (shifted_out _ n count is_far).0 ∙ sym (shifted_out (bits size) n (bits size) omega).0
+shifted_far right _ n count small is_far =
+    (shifted_out _ n count is_far).1 small ∙ sym (div-eq_of_lt small)
+shifted_far right_signed size n count small is_far =
+    let other : Fits size (invert size n) = omega in
+    rw ((shifted_out _ n count is_far).1 small, (shifted_out _ _ count is_far).1 other,
+      div-eq_of_lt small, div-eq_of_lt other)
+
+pub shift_lane-eq : (o : Shift) (size : Size) (n count : ℕ)
+    → Fits size n
+    → shift_by (to_shift o) (to_w size) n count ≡ shifted o size n (min count (bits size))
+shift_lane-eq o size n count small =
+    by_law o
+    ∙ by_cases (ltb count (bits size)) (λ near. ap (shifted o size n) (omega (is_less near)))
+        λ far.
+          let is_far : bits size ≤ count = grind_qf only far in
+          shifted_far o size n count small is_far ∙ ap (shifted o size n) omega
+  where
+    by_law : (it : Shift) → shift_by (to_shift it) (to_w size) n count ≡ shifted it size n count
+    by_law left = shl_by_law _ n count (fits_theirs size small) ∙ rw (bits-eq size)
+    by_law right = shr_by_law _ n count (fits_theirs size small)
+    by_law right_signed = sar_by_law _ n count (fits_theirs size small) ∙ sar-eq size n count
+
+pub nearest-eq : (is_signed : Bool) (size : Size) (n : ℕ)
+    → bits size ≤ 16
+    → Fits (V.twice size) n
+    → wrap size (cond is_signed saturate_signed saturate_unsigned (to_w size) n)
+      ≡ wrap size (V.nearest is_signed size n)
+nearest-eq true size8 n _ _small =
+    by_sign w16 n
+      (λ z.
+        wrap size8 (cond (ltb (extent z) (2 ^ 7)) n (cond (sign_bit w16 n) (2 ^ 7) (2 ^ 7 - 1)))
+        ≡ wrap size8 (V.nearest true size8 n))
+      (λ _low. grind_qf) λ _high. grind_qf
+nearest-eq true size16 n _ _small =
+    by_sign w32 n
+      (λ z.
+        wrap size16 (cond (ltb (extent z) (2 ^ 15)) n (cond (sign_bit w32 n) (2 ^ 15) (2 ^ 15 - 1)))
+        ≡ wrap size16 (V.nearest true size16 n))
+      (λ _low. grind_qf) λ _high. grind_qf
+nearest-eq false size8 _ _ _ = grind_qf
+nearest-eq false size16 _ _ _ = grind_qf
+nearest-eq _ _ _ _never _ = absurd omega
+
+-- ## Picking bits
+
+extracted-eq : (width n mask : ℕ) → extract width n mask ≡ S.extracted width n mask
+unfolding extract S.extracted
+extracted-eq zero _ _ = refl
+extracted-eq (suc width) n mask =
+    by_cases (eqb (mask % 2) 1) (λ it. rw (it, extracted-eq width))
+      λ it. rw (it, extracted-eq width)
+
+deposited-eq : (width n mask : ℕ) → deposit width n mask ≡ S.deposited width n mask
+unfolding deposit S.deposited
+deposited-eq zero _ _ = refl
+deposited-eq (suc width) n mask =
+    by_cases (eqb (mask % 2) 1) (λ it. rw (it, deposited-eq width))
+      λ it. rw (it, deposited-eq width)
+
+mod _ (size : Size) (mask n : ℕ) (first : Fits size mask) (second : Fits size n) where
+  pub and_not-eq : three_val X.ThreeOp.Andn (to_w size) mask n ≡ bit_and (invert size n) mask
+  and_not-eq =
+      three_andn _ mask n (fits_theirs size first) (fits_theirs size second)
+      ∙ rw (bits-eq size) (bit_and_comm _ _)
+
+  pub extract-eq : three_val X.ThreeOp.Pext (to_w size) mask n ≡ S.extracted (bits size) n mask
+  extract-eq =
+      three_pext _ mask n (fits_theirs size first) (fits_theirs size second)
+      ∙ rw (bits-eq size) (extracted-eq _ n mask)
+
+  pub deposit-eq : three_val X.ThreeOp.Pdep (to_w size) mask n ≡ S.deposited (bits size) n mask
+  deposit-eq =
+      three_pdep _ mask n (fits_theirs size first) (fits_theirs size second)
+      ∙ rw (bits-eq size) (deposited-eq _ n mask)
+
+one_less : (size : Size) (n : ℕ)
+    → Fits size n
+    → bit_and n ((n + 2 ^ bits size - 1) % 2 ^ bits size) ≡ bit_and n (n - 1)
+one_less _ zero _ = zero-bit_and _ ∙ sym (zero-bit_and 0)
+one_less size8 (suc n) _small = ap (bit_and (suc n)) omega
+one_less _ (suc n) _small = ap (bit_and (suc n)) omega
+
+pub lowest-eq : (keeps_it : Bool) (size : Size) (n : ℕ)
+    → Fits size n
+    → bits_val (to_lowest keeps_it) (to_w size) n ≡ S.by_lowest_one keeps_it size n
+lowest-eq true size n small =
+    bits_blsi _ n (fits_theirs size small)
+    ∙ rw (bits-eq size) (ap (λ it. bit_and n (wrap size it)) omega)
+lowest-eq false size n small =
+    bits_blsr _ n (fits_theirs size small) ∙ rw (bits-eq size) (one_less size n small)
+
+pub reversed-eq : (count n : ℕ) → swap_bytes count n ≡ S.reversed count n
+unfolding swap_bytes S.reversed
+reversed-eq zero _ = refl
+reversed-eq (suc count) n = rw (reversed-eq count (n / 256))
+
+-- ## Constants and memory
+
+pub constant-eq : (size : Size) (n : ℕ) → imm_val (to_constant size (wrap size n)) ≡ wrap size n
+constant-eq size64 n = rw (of_z-to_z (wrap size64 n) omega) omega
+constant-eq _ _ = refl
+
+pub signed-eq :
+    (w : Width) (n : ℕ) → Fits (size_of w) n → of_ℤ (to_w (size_of w)) (to_signed w n) ≡ n
+signed-eq width32 n _small = by_cases (ltb n (2 ^ 31)) (λ low. rw low) λ high. rw high omega
+signed-eq width64 n small = of_z-to_z n small
+
+abbrev pub is_plain : S.Binary → Bool
+is_plain S.plus_carry = false
+is_plain S.minus_carry = false
+is_plain S.compare = false
+is_plain _ = true
+
+pub updated-eq : (o : S.Binary) (size : Size) (a b : ℕ)
+    → is_plain o ≡ true
+    → Fits size a
+    → Fits size b
+    → put (to_w size) a (alu_val (to_alu o) 0 (to_w size) a b) ≡ S.updated o size a b
+updated-eq o size a b plain first second =
+    replaces size _ first
+    ∙ alu_val_is (to_alu o) false _ a b (fits_theirs size first) (fits_theirs size second)
+    ∙ by_number o plain
+  where
+    replaces : (it : Size) (n : ℕ) → Fits it a → put (to_w it) a n ≡ n
+    replaces size8 _ _small = omega
+    replaces _ _ _small = omega
+
+    by_number : (it : S.Binary)
+        → is_plain it ≡ true
+        → alu_number (to_alu it) 0 (to_w size) a b ≡ S.updated it size a b
+    by_number S.plus _ = rw (bits-eq size)
+    by_number S.minus _ = rw (bits-eq size)
+    by_number S.and_bits _ = refl
+    by_number S.or_bits _ = refl
+    by_number S.xor_bits _ = refl
+    by_number _ never = absurd (cc only never)

@@ -1,0 +1,307 @@
+// Modified by Anthropic, 2026-12-14
+
+//! The methods that move elements. Each moves those on the shorter side.
+
+use super::capacity::make_room;
+use super::ring::{self, position};
+use super::{VecDeque, at, at_mut};
+use crate::slot::{Slot, Slots};
+use core::mem;
+
+impl<T> VecDeque<T> {
+    pub fn insert(&mut self, index: usize, value: T)
+        ensures { self.new ≡ take index self.old ++ (value ∷ drop index self.old) }
+        panics_only_if { length self.old < index }
+    {
+        if index > self.len {
+            core::panicking::abort("index out of bounds");
+        }
+        make_room(&mut self.slots, &mut self.head, self.len, 1);
+        self.head = open_gap(self.slots.as_mut_slice(), self.head, index, self.len);
+        let at = position(self.slots.capacity(), self.head, index);
+        self.slots.put(at, value);
+        self.len += 1;
+    }
+
+    pub fn remove(&mut self, index: usize) -> Option<T>
+        ensures value { result ≡ specs.vec.get_elem? self.old index }
+        ensures rest { self.new ≡ take index self.old ++ drop (index + 1) self.old }
+    {
+        if index >= self.len {
+            return None;
+        }
+        let at = position(self.slots.capacity(), self.head, index);
+        let value = self.slots.take(at);
+        self.head = close_gap(self.slots.as_mut_slice(), self.head, index, index + 1, self.len);
+        self.len -= 1;
+        Some(value)
+    }
+
+    #[inline]
+    pub fn swap(&mut self, one: usize, other: usize)
+        ensures { specs.slice.Swaps self one other }
+        panics_only_if { one < length self.old → length self.old ≤ other }
+    {
+        if one >= self.len || other >= self.len {
+            core::panicking::abort("index out of bounds");
+        }
+        if one == other {
+            return;
+        }
+        let capacity = self.slots.capacity();
+        let (one, other) = (position(capacity, self.head, one), position(capacity, self.head, other));
+        let value = self.slots.take(one);
+        let value = mem::replace(self.slots.at_mut(other), value);
+        self.slots.put(one, value);
+    }
+
+    /// The first element takes its place.
+    pub fn swap_remove_front(&mut self, index: usize) -> Option<T>
+        ensures value { result ≡ specs.vec.get_elem? self.old index }
+        ensures rest {
+            (first : T) → specs.slice.HasAt self.old 0 first → index < length self.old
+            → self.new ≡ drop 1 (specs.slot.set self.old index first)
+        }
+        ensures kept { length self.old ≤ index → self.new ≡ self.old }
+    {
+        if index >= self.len() {
+            return None;
+        }
+        self.swap(index, 0);
+        self.pop_front()
+    }
+
+    pub fn swap_remove_back(&mut self, index: usize) -> Option<T>
+        ensures value { result ≡ specs.vec.get_elem? self.old index }
+        ensures rest {
+            (last : T) → specs.slice.HasAt self.old (length self.old - 1) last → index < length self.old
+            → self.new ≡ take (length self.old - 1) (specs.slot.set self.old index last)
+        }
+        ensures kept { length self.old ≤ index → self.new ≡ self.old }
+    {
+        let len = self.len();
+        if index >= len {
+            return None;
+        }
+        self.swap(index, len - 1);
+        self.pop_back()
+    }
+
+    pub fn append(&mut self, other: &mut VecDeque<T>)
+        ensures gains { self.new ≡ self.old ++ other.old }
+        ensures empties { other.new ≡ [] }
+    {
+        let count = other.len;
+        make_room(&mut self.slots, &mut self.head, self.len, count);
+        let (ours, theirs) = (self.slots.as_mut_slice(), other.slots.as_mut_slice());
+        self.len = ring::move_in(ours, self.head, self.len, theirs, other.head, count);
+        other.head = 0;
+        other.len = 0;
+    }
+
+    /// Leaves the first `count` elements in their slots, which is as good as dropping them.
+    #[inline]
+    pub(crate) fn skip_front(&mut self, count: usize)
+    where
+        T: Copy,
+        requires { count ≤ length self.old }
+        ensures { self.new ≡ drop count self.old }
+    {
+        self.head = ring::position(self.slots.capacity(), self.head, count);
+        self.len -= count;
+    }
+
+    pub fn split_off(&mut self, start: usize) -> VecDeque<T>
+        ensures kept { self.new ≡ take start self.old }
+        ensures rest { result ≡ drop start self.old }
+        ensures fits { start ≤ length self.old }
+        panics_only_if { length self.old < start }
+    {
+        if start > self.len {
+            core::panicking::abort("index out of bounds");
+        }
+        let len = self.len - start;
+        let from = position(self.slots.capacity(), self.head, start);
+        let mut slots = Slots::with_capacity(len);
+        ring::move_in(slots.as_mut_slice(), 0, 0, self.slots.as_mut_slice(), from, len);
+        self.len = start;
+        VecDeque { slots, head: 0, len }
+    }
+
+    /// Moves the first `count` elements to the back.
+    pub fn rotate_left(&mut self, count: usize)
+        ensures fits { count ≤ length self.old }
+        ensures turns { self.new ≡ drop count self.old ++ take count self.old }
+        panics_only_if { length self.old < count }
+    {
+        if count > self.len {
+            core::panicking::abort("range out of bounds");
+        }
+        self.head = turn(self.slots.as_mut_slice(), self.head, self.len, count);
+    }
+
+    pub fn rotate_right(&mut self, count: usize)
+        ensures fits { count ≤ length self.old }
+        ensures turns {
+            let others = length self.old - count in self.new ≡ drop others self.old ++ take others self.old
+        }
+        panics_only_if { length self.old < count }
+    {
+        let len = self.len();
+        if count > len {
+            core::panicking::abort("range out of bounds");
+        }
+        self.rotate_left(len - count);
+    }
+
+    pub fn make_contiguous(&mut self) -> &mut [T]
+        ensures before { result.old ≡ self.old }
+        ensures after { self.new ≡ result.new }
+    {
+        self.head = ring::straighten(self.slots.as_mut_slice(), self.head, self.len);
+        ring::halves_mut(self.slots.as_mut_slice(), self.head, self.len).0
+    }
+}
+
+impl<T: Drop> VecDeque<T> {
+    /// Nothing is dropped until every element has been tested.
+    pub fn retain<F: FnMut(&T) -> bool + Unconditional + Drop>(&mut self, mut keep: F)
+        ensures { specs.vec.Retains F-FnMut.post keep self.old self.new }
+    {
+        let (len, mut index, mut kept) = (self.len(), 0, 0);
+        while index < len {
+            if keep(at(self, index)) {
+                self.swap(kept, index);
+                kept += 1;
+            }
+            index += 1;
+        }
+        self.truncate(kept);
+    }
+
+    pub fn retain_mut<F: FnMut(&mut T) -> bool + Unconditional + Drop>(&mut self, mut keep: F)
+        ensures { specs.retaining.RetainsChanged F-FnMut.post keep self.old self.new }
+    {
+        let (len, mut index, mut kept) = (self.len(), 0, 0);
+        while index < len {
+            if keep(at_mut(self, index)) {
+                self.swap(kept, index);
+                kept += 1;
+            }
+            index += 1;
+        }
+        self.truncate(kept);
+    }
+
+    pub fn resize(&mut self, len: usize, value: T)
+    where
+        T: Clone,
+        ensures {
+            specs.clone.Appends (specs.clone.or_itself T-Clone.is_clone) (take len self.old)
+              (specs.vec.replicate (len - length self.old) value) self.new
+        }
+    {
+        let old_len = self.len();
+        if len <= old_len {
+            return self.truncate(len);
+        }
+        let mut missing = len - old_len;
+        self.reserve(missing);
+        while missing > 1 {
+            missing -= self.push_clones(missing - 1, &value);
+        }
+        self.push_back(value);
+    }
+
+    pub fn resize_with<F: FnMut() -> T + Unconditional + Drop>(&mut self, len: usize, mut make: F)
+        ensures elements {
+            (made : List T) × specs.vec.Makes F-FnMut.post make made × (self.new ≡ take len self.old ++ made)
+        }
+        ensures len { length self.new ≡ len }
+    {
+        self.truncate(len);
+
+        let mut missing = len - self.len();
+        self.reserve(missing);
+        while missing > 0 {
+            self.push_back(make());
+            missing -= 1;
+        }
+    }
+}
+
+/// Drops the values from the index `start` up to `end`.
+pub(super) fn drop_range<#[may_dangle] T: Drop>(slots: &mut [Slot<T>], head: usize, start: usize, end: usize)
+    requires fits { start ≤ end × specs.ring.Fits slots.old head end }
+    requires full { specs.ring.AreFull slots.old head start end }
+    ensures { specs.ring.Keeps slots.old slots.new head start start (end - start) }
+    ensures drops { specs.ring.AllIn slots.old head start end T-Drop.dropped }
+    total_if { specs.ring.AllIn slots.old head start end (T-Drop.drop-total_if this-call) }
+    panics_only_if { specs.ring.AnyIn slots.old head start end (λ value. T-Drop.drop-allows this-call value panic) }
+    spec defaults {
+        record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+    }
+{
+    if !mem::needs_drop::<T>() {
+        return;
+    }
+    let capacity = slots.len();
+    let mut index = start;
+    while index < end {
+        slots[position(capacity, head, index)].clear();
+        index += 1;
+    }
+}
+
+// ---- Each of these returns the new head.
+
+/// Leaves one slot free at `index`.
+fn open_gap<T>(slots: &mut [Slot<T>], head: usize, index: usize, len: usize) -> usize
+    requires { index ≤ len × specs.ring.Fits slots.old head (len + 1) }
+    ensures fits { result < length slots.old }
+    ensures before { specs.ring.Gains slots.old head slots.new result 0 0 index }
+    ensures after { specs.ring.Gains slots.old head slots.new result index (index + 1) (len - index) }
+{
+    let capacity = slots.len();
+    if len - index < index {
+        ring::move_up(slots, head, index, index + 1, len - index);
+        return head;
+    }
+    let head = ring::previous(capacity, head);
+    ring::move_down(slots, head, 1, 0, index);
+    head
+}
+
+/// Joins the slots before `start` to those from `end` up to `len`.
+pub(super) fn close_gap<T>(slots: &mut [Slot<T>], head: usize, start: usize, end: usize, len: usize) -> usize
+    requires { start ≤ end × end ≤ len × specs.ring.Fits slots.old head len }
+    ensures fits { result ≤ length slots.old - 1 }
+    ensures before { specs.ring.Gains slots.old head slots.new result 0 0 start }
+    ensures after { specs.ring.Gains slots.old head slots.new result end start (len - end) }
+{
+    if len - end < start {
+        ring::move_down(slots, head, end, start, len - end);
+        return head;
+    }
+    let capacity = slots.len();
+    ring::move_up(slots, head, 0, end - start, start);
+    position(capacity, head, end - start)
+}
+
+/// Moves the first `count` values to the back.
+fn turn<T>(slots: &mut [Slot<T>], head: usize, len: usize, count: usize) -> usize
+    requires fits { count ≤ len × specs.ring.Fits slots.old head len }
+    requires full { specs.ring.AreFull slots.old head 0 len }
+    ensures fits { result ≤ length slots.old - 1 }
+    ensures full { specs.ring.AreFull slots.new result 0 len }
+    ensures rest { specs.ring.Gains slots.old head slots.new result count 0 (len - count) }
+    ensures first { specs.ring.Gains slots.old head slots.new result 0 (len - count) count }
+{
+    let (capacity, rest) = (slots.len(), len - count);
+    if rest < count {
+        ring::move_up(slots, head, count, capacity - rest, rest);
+        return position(capacity, head, capacity - rest);
+    }
+    ring::move_down(slots, position(capacity, head, len), capacity - len, 0, count);
+    position(capacity, head, count)
+}

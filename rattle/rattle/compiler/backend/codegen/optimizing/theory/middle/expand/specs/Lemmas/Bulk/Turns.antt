@@ -1,0 +1,523 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The source's side of a loop that copies or fills: what it has done after each turn, and when it
+-- leaves.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Expanded use Ahead, halts, runs
+from Rattle.expand_theory.specs.Lemmas.Bulk.Covered use Covered, May, May-more, bare, cover
+from Rattle.expand_theory.specs.Lemmas.Copies.Long use leaves
+from Rattle.expand_theory.specs.Lemmas.Copies.Moved use load_digit
+from Rattle.expand_theory.specs.Lemmas.Effects use bound, given_holds
+from Rattle.expand_theory.specs.Turning use
+    Kept, KeptBase, KeptIndex, Loop, NotLoaded, Same, Sound, Source, Sourced, again, byte, counts,
+    first, loaded, moves, repeats, size, turn
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code, End, Graph, plain
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, State, address, apply, effect, finish, goto, operand, set, state, step, test,
+    write
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use Addr, Base, Index, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Lemmas.Uses use same_address
+from Rattle.simplify_theory.specs.Uses use base, index
+from Rattle.wide_run.specs.Run use AreBytes, Mem, go, load, perm_of, refill, store, stuck as halt
+from RattleLanguage.Options use only_if
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Proofs.Memory use load_bytes_alike, update_other, update_same
+from RattleLemmas.Proofs.Tests use Passes-ltb, false_unless_Passes, lt_of_Passes-ltb, true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from native.Bool use ltb
+from native.Decide use dec_lt
+from native.List use get_elem?
+from std.Bool use Bool, cond, false
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- a load and a store that happened
+load_view : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (d : Reg) (a : Addr) (e : Effect)
+    → effect area ρ m (Inst.Load w d a) ≡ some e
+    → (e ≡ set d.id (load_bytes m.at (bytes (width w)) (address area ρ a)))
+      × (address area ρ a + bytes (width w) < 2 ^ 64)
+      × Passes (allowed can_read (perm_of m) (bytes (width w)) (address area ρ a))
+unfolding effect load
+load_view area ρ m w d a e p =
+    let x = address area ρ a in
+    let n = bytes (width w) in
+    let (y, fits, rest) = bound (only_if (ltb (x + n) (2 ^ 64)) x) _ e p in
+    let (low, is) = given_holds (ltb (x + n) (2 ^ 64)) x y fits in
+    let (v, read, sets) = bound (load m n y) _ e rest in
+    let (can, got) = given_holds (allowed can_read (perm_of m) n y) (load_bytes m.at n y) v read in
+    (rw (is, got) (sym (some-injective _ _ sets)), lt_of_Passes-ltb _ _ (rw low tt),
+      rw (is, can) tt)
+
+pub store_view : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (v : Operand) (e : Effect)
+    → effect area ρ m (Inst.Store w a v) ≡ some e
+    → (e ≡ write
+          (refill m (store_bytes m.at (bytes (width w)) (address area ρ a) (operand ρ v)) m.world))
+      × (address area ρ a + bytes (width w) < 2 ^ 64)
+      × Passes (allowed can_write (perm_of m) (bytes (width w)) (address area ρ a))
+unfolding effect store
+store_view area ρ m w a v e p =
+    let x = address area ρ a in
+    let n = bytes (width w) in
+    let (y, fits, rest) = bound (only_if (ltb (x + n) (2 ^ 64)) x) _ e p in
+    let (low, is) = given_holds (ltb (x + n) (2 ^ 64)) x y fits in
+    let (m', wrote, writes) = bound (store m n y (operand ρ v)) _ e rest in
+    let (can, got) =
+      given_holds (allowed can_write (perm_of m) n y)
+        (refill m (store_bytes m.at n y (operand ρ v)) m.world) m' wrote in
+    (rw (is, got) (sym (some-injective _ _ writes)), lt_of_Passes-ltb _ _ (rw low tt),
+      rw (is, can) tt)
+
+pub one_more :
+    (w : Width) (j : ℕ) → (j + 1) * bytes (width w) ≡ j * bytes (width w) + bytes (width w)
+one_more Width.W8 j = omega
+one_more Width.W16 j = omega
+one_more Width.W32 j = omega
+one_more Width.W64 j = omega
+
+pub more_bytes :
+    (w : Width) (j n : ℕ) → j < n → j * bytes (width w) + bytes (width w) ≤ n * bytes (width w)
+more_bytes Width.W8 j n l = omega
+more_bytes Width.W16 j n l = omega
+more_bytes Width.W32 j n l = omega
+more_bytes Width.W64 j n l = omega
+
+mod _ (l : Loop) (area : ℕ) (ρ₀ : Regs) (m₀ : Mem) where
+  abbrev pub start : ℕ
+  start = ρ₀ l.phi.id % 2 ^ 64
+
+  abbrev pub stop : ℕ
+  stop = operand ρ₀ l.end % 2 ^ 64
+
+  abbrev pub to : ℕ
+  to = first l area ρ₀ l.to
+
+  abbrev pub len : ℕ
+  len = (stop - start) * size l
+
+  -- the byte that each place takes
+  abbrev pub value : Source → ℕ → ℕ
+  value (loaded from d) k = m₀.at (first l area ρ₀ from + k)
+  value (byte v) k = operand ρ₀ v % 256
+  value (again from d) k = m₀.at (address area ρ₀ from)
+
+  abbrev pub Apart : Source → Type 0
+  Apart (loaded from d) = (to + len ≤ first l area ρ₀ from) ⊎ (first l area ρ₀ from + len ≤ to)
+  Apart (byte v) = Unit {0}
+  Apart (again from d) = Unit {0}
+
+  -- no turn reads what an earlier turn wrote
+  abbrev pub Unwritten : Source → Type 0
+  Unwritten (loaded from d) = (to ≤ first l area ρ₀ from) ⊎ (first l area ρ₀ from + len ≤ to)
+  Unwritten (byte v) = Unit {0}
+  Unwritten (again from d) = Unit {0}
+
+  pub Apart-Unwritten : (s : Source) → Apart s → Unwritten s
+  Apart-Unwritten (loaded from d) h = elim h [ inl up ↦ inl omega | inr down ↦ inr down ]
+  Apart-Unwritten (byte v) h = tt
+  Apart-Unwritten (again from d) h = tt
+
+  -- the first n bytes were read
+  abbrev pub Read : Source → ℕ → Type 0
+  Read (loaded from d) n =
+      (first l area ρ₀ from + n < 2 ^ 64) × May can_read m₀ (first l area ρ₀ from) n
+  Read (byte v) n = Unit {0}
+  Read (again from d) n =
+      0 < n
+      → (address area ρ₀ from + 1 < 2 ^ 64)
+        × Passes (allowed can_read (perm_of m₀) 1 (address area ρ₀ from))
+
+  -- The first n bytes were written. What they hold is known where the length is a word, since the
+  -- target's tests say nothing else.
+  pub record Wrote (n : ℕ) (m : Mem) : Type 0 where
+    pub perm : perm_of m ≡ perm_of m₀
+    pub fits : to + n < 2 ^ 64
+    pub may : May can_write m₀ to n
+    pub read : Read l.source n
+    pub covered : len < 2 ^ 64 → Covered m₀ (value l.source) to n m
+
+  -- what the last turn loaded
+  abbrev pub Last : Source → Regs → Mem → Type 0
+  Last (loaded from d) ρ m = len < 2 ^ 64 → ρ d.id ≡ load_bytes m.at (size l) (to + len - size l)
+  Last (byte v) ρ m = Unit {0}
+  Last (again from d) ρ m = len < 2 ^ 64 → ρ d.id ≡ load_bytes m.at (size l) (to + len - size l)
+
+  pub record Left (ρ : Regs) (m : Mem) : Type 0 where
+    pub same : Same l ρ₀ ρ
+    pub at : ρ l.at.id ≡ stop - 1
+    pub sum : ρ l.sum.id ≡ stop
+    pub phi : ρ l.phi.id ≡ stop
+    pub last : Last l.source ρ m
+    pub wrote : Wrote len m
+
+  stays : (a : Addr)
+      → KeptBase l a.base
+      → KeptIndex l a.index
+      → (ρ : Regs) → Same l ρ₀ ρ
+      → address area ρ a ≡ address area ρ₀ a
+  stays a p q ρ same = same_address area ρ ρ₀ a (bases a.base p) (indexes a.index q)
+    where
+      bases : (b : Base) → KeptBase l b → operand ρ (base b) ≡ operand ρ₀ (base b)
+      bases (Base.Reg r) h = same _ h
+      bases Base.Area h = refl
+
+      indexes : (i : Index) → KeptIndex l i → operand ρ (index i) ≡ operand ρ₀ (index i)
+      indexes (Index.Scaled r k) h = same _ h
+      indexes Index.None h = refl
+
+  same_update : (ρ : Regs) (d v : ℕ) → (Kept l d → ⊥) → Same l ρ₀ ρ → Same l ρ₀ (update ρ d v)
+  same_update ρ d v written h r kept =
+      update_other ρ d v r (λ e. written (rw (← e) kept)) ∙ h r kept
+
+  mod _ (old : ℕ → Bool) (G G' : Graph) (t : State) (n₀ : Mem) (sound : Sound l)
+      (apart : len < 2 ^ 64 → Unwritten l.source) where
+    abbrev On : Code → Regs → Mem → Type 0
+    On c ρ m = Ahead old G G' t n₀ (state c ρ area) m
+
+    does : (i : Inst) (c : Code) (ρ : Regs) (m : Mem)
+        → ((e : Effect) → effect area ρ m i ≡ some e → On (plain i ∷ c.0, c.1) ρ m)
+        → On (plain i ∷ c.0, c.1) ρ m
+    unfolding step
+    does i c ρ m k = by (effect area ρ m i) refl
+      where
+        by : (o : Option Effect) → effect area ρ m i ≡ o → On (plain i ∷ c.0, c.1) ρ m
+        by none p = halts (ap (apply c ρ area m) p)
+        by (some e) p = k e p
+
+    sets : (i : Inst) (c : Code) (ρ : Regs) (m : Mem) (d v : ℕ)
+        → effect area ρ m i ≡ some (set d v)
+        → On c (update ρ d v) m
+        → On (plain i ∷ c.0, c.1) ρ m
+    unfolding step
+    sets i c ρ m d v p k = runs _ m (ap (apply c ρ area m) p) k
+
+    writes : (i : Inst) (c : Code) (ρ : Regs) (m m' : Mem)
+        → effect area ρ m i ≡ some (write m')
+        → On c ρ m'
+        → On (plain i ∷ c.0, c.1) ρ m
+    unfolding step
+    writes i c ρ m m' p k = runs _ m' (ap (apply c ρ area m) p) k
+
+    -- The store of the turn j, of a word whose bytes are those that the places take.
+    stores : (j : ℕ) (c : Code) (ρ : Regs) (m : Mem) (v : Operand)
+        → Same l ρ₀ ρ
+        → ρ l.at.id % 2 ^ 64 ≡ start + j
+        → Wrote (j * size l) m
+        → Read l.source (j * size l + size l)
+        → (len < 2 ^ 64
+            → (k : ℕ) → k < size l
+            → operand ρ v / 256 ^ k % 256 ≡ value l.source (j * size l + k))
+        → ((m' : Mem) → Wrote (j * size l + size l) m' → On c ρ m')
+        → On (plain (Inst.Store l.w l.to v) ∷ c.0, c.1) ρ m
+    stores j c ρ m v same at h read digits k = does _ c ρ m λ e p.
+        let o = j * size l in
+        let fits = h.fits in
+        let place : address area ρ l.to ≡ to + o = sound.to area ρ₀ ρ j same at ∙ omega in
+        let (is, low, can) = store_view area ρ m l.w l.to v e p in
+        let m' = refill m (store_bytes m.at (size l) (to + o) (operand ρ v)) m.world in
+        writes _ c ρ m m' (p ∙ ap some (rw place at is)) (
+          k m' record {
+            perm = h.perm;
+            fits = omega (rw place at low);
+            may = May-more can_write m₀ to o (size l) h.may (rw (place, h.perm) at can);
+            read = read;
+            covered = λ word.
+                cover m₀ (value l.source) to o m o (size l) (operand ρ v) (h.covered word) omega
+                  omega (digits word);
+          })
+
+    -- what holds of the loaded register after the turn j
+    abbrev Got : Source → ℕ → Regs → Mem → Type 0
+    Got (loaded from d) j ρ m = len < 2 ^ 64 → ρ d.id ≡ load_bytes m.at (size l) (to + j * size l)
+    Got (byte v) j ρ m = Unit {0}
+    Got (again from d) j ρ m = len < 2 ^ 64 → ρ d.id ≡ load_bytes m.at (size l) (to + j * size l)
+
+    -- the lines that move the element of the turn j
+    moving : (s : Source)
+        → l.source ≡ s
+        → (j : ℕ) (e : End) (ρ : Regs) (m : Mem) → start + j < stop
+        → Same l ρ₀ ρ
+        → ρ l.at.id % 2 ^ 64 ≡ start + j
+        → Wrote (j * size l) m
+        → ((ρ₁ : Regs) (m' : Mem)
+            → Same l ρ₀ ρ₁
+            → ρ₁ l.at.id ≡ ρ l.at.id
+            → Got s j ρ₁ m'
+            → Wrote (j * size l + size l) m'
+            → On (counts l, e) ρ₁ m')
+        → On (moves l s, e) ρ m
+    moving (byte v) is j e ρ m below same at h k =
+        let (fixed, one) : Sourced l (byte v) = subst (Sourced l) is sound.source in
+        stores j (counts l, e) ρ m v same at h
+          (subst (λ (y : Source). Read y (j * size l + size l)) (sym is) tt)
+          (λ word x low.
+            one ρ x low
+            ∙ ap (λ (y : ℕ). y % 256) (fixed ρ₀ ρ same)
+            ∙ ap (λ (y : Source). value y (j * size l + x)) (sym is))
+          λ m' h'. k ρ m' same refl tt h'
+    moving (loaded from d) is j e ρ m below same at h k =
+        let (steps, d_at, d_phi, d_sum) : Sourced l (loaded from d) =
+          subst (Sourced l) is sound.source in
+        let o = j * size l in
+        let f = first l area ρ₀ from in
+        let (fits, may) : Read (loaded from d) o = subst (λ (y : Source). Read y o) is h.read in
+        let inside : o + size l ≤ len = more_bytes l.w j (stop - start) omega in
+        let place : address area ρ from ≡ f + o = steps area ρ₀ ρ j same at ∙ omega in
+        does _ (plain (Inst.Store l.w l.to (Operand.Reg d)) ∷ counts l, e) ρ m
+          λ x p.
+            let (got, low, can) = load_view area ρ m l.w d from x p in
+            let v = load_bytes m.at (size l) (f + o) in
+            let ρ₁ = update ρ d.id v in
+            let same₁ =
+              same_update ρ d.id v (λ kept. subst (λ (y : Source). NotLoaded y d.id) is kept.3 refl)
+                same in
+            let at₁ : ρ₁ l.at.id ≡ ρ l.at.id = update_other ρ d.id v _ λ q. d_at (sym q) in
+            let held : ρ₁ d.id ≡ v = update_same ρ d.id v in
+            let read : Read (loaded from d) (o + size l) = (omega (rw place at low),
+              May-more can_read m₀ f o (size l) may (rw (place, h.perm) at can)) in
+            let unwritten : len < 2 ^ 64
+                → (y : ℕ) → y < size l
+                → m.at (f + o + y) ≡ m₀.at (f + (o + y)) =
+              λ word y small.
+                let far : Unwritten (loaded from d) = subst Unwritten is (apart word) in
+                let sum : f + o + y ≡ f + (o + y) = omega in
+                (h.covered word).outside _ (elim far [ inl up ↦ inr omega | inr down ↦ inl omega ])
+                ∙ ap m₀.at sum in
+            sets _ _ ρ m d.id v (p ∙ ap some (rw place at got)) (
+              stores j (counts l, e) ρ₁ m (Operand.Reg d) same₁ (rw at₁ at) h
+                (subst (λ (y : Source). Read y (o + size l)) (sym is) read)
+                (λ word y small.
+                  ap (λ (z : ℕ). z / 256 ^ y % 256) held
+                  ∙ load_digit m.at (h.covered word).bytes (size l) (f + o) y small
+                  ∙ unwritten word y small
+                  ∙ ap (λ (z : Source). value z (o + y)) (sym is))
+                λ m' h'.
+                  k ρ₁ m' same₁ at₁
+                    (λ word.
+                      held
+                      ∙ load_bytes_alike m.at m'.at (size l) (f + o) (to + o) λ y small.
+                        let sum : to + (o + y) ≡ to + o + y = omega in
+                        unwritten word y small
+                        ∙ sym (
+                            ap m'.at (sym sum)
+                            ∙ (h'.covered word).inside (o + y) omega
+                            ∙ ap (λ (z : Source). value z (o + y)) is))
+                    h')
+    moving (again from d) is j e ρ m below same at h k =
+        let ((kept_base, kept_index, narrow), d_at, d_phi, d_sum) =
+          subst (Sourced l) is sound.source in
+        let one : size l ≡ 1 = ap (λ (w : Width). bytes (width w)) narrow in
+        let o = j * size l in
+        let f = address area ρ₀ from in
+        let place : address area ρ from ≡ f = stays from kept_base kept_index ρ same in
+        does _ (plain (Inst.Store l.w l.to (Operand.Reg d)) ∷ counts l, e) ρ m
+          λ x p.
+            let (got, low, can) = load_view area ρ m l.w d from x p in
+            let v = load_bytes m.at (size l) f in
+            let ρ₁ = update ρ d.id v in
+            let same₁ =
+              same_update ρ d.id v (λ kept. subst (λ (y : Source). NotLoaded y d.id) is kept.3 refl)
+                same in
+            let at₁ : ρ₁ l.at.id ≡ ρ l.at.id = update_other ρ d.id v _ λ q. d_at (sym q) in
+            let held : ρ₁ d.id ≡ v = update_same ρ d.id v in
+            let may : Passes (allowed can_read (perm_of m₀) (size l) f) =
+              rw (place, h.perm) at can in
+            let read : Read (again from d) (o + size l) = λ u. (omega (rw place at low),
+              subst (λ (y : ℕ). Passes (allowed can_read (perm_of m₀) y f)) one may) in
+            let kept : len < 2 ^ 64 → (y : ℕ) → y < size l → m.at (f + y) ≡ m₀.at f =
+              λ word y small.
+                let here : f + y ≡ f = omega in
+                ap m.at here ∙ elim (dec_lt f to) [
+                  | yes before ↦ (h.covered word).outside f (inl before)
+                  | no later ↦ elim (dec_lt f (to + o)) [
+                    | yes within ↦
+                        let back : f ≡ to + (f - to) = omega in
+                        ap m.at back
+                        ∙ (h.covered word).inside (f - to) omega
+                        ∙ ap (λ (z : Source). value z (f - to)) is
+                    | no after ↦ (h.covered word).outside f (inr omega)
+                  ]
+                ] in
+            sets _ _ ρ m d.id v (p ∙ ap some (rw place at got)) (
+              stores j (counts l, e) ρ₁ m (Operand.Reg d) same₁ (rw at₁ at) h
+                (subst (λ (y : Source). Read y (o + size l)) (sym is) read)
+                (λ word y small.
+                  ap (λ (z : ℕ). z / 256 ^ y % 256) held
+                  ∙ load_digit m.at (h.covered word).bytes (size l) f y small
+                  ∙ kept word y small
+                  ∙ ap (λ (z : Source). value z (o + y)) (sym is))
+                λ m' h'.
+                  k ρ₁ m' same₁ at₁
+                    (λ word.
+                      held
+                      ∙ load_bytes_alike m.at m'.at (size l) f (to + o) λ y small.
+                        let sum : to + (o + y) ≡ to + o + y = omega in
+                        kept word y small
+                        ∙ sym (
+                            ap m'.at (sym sum)
+                            ∙ (h'.covered word).inside (o + y) omega
+                            ∙ ap (λ (z : Source). value z (o + y)) is))
+                    h')
+
+    Got-kept : (s : Source)
+        → l.source ≡ s
+        → (j : ℕ) (ρ : Regs) (m : Mem) (x : ℕ) → Got s j ρ m
+        → Got s j (update (update ρ l.sum.id x) l.phi.id x) m
+    Got-kept (byte v) is j ρ m x h = tt
+    Got-kept (loaded from d) is j ρ m x h =
+        let (steps, d_at, d_phi, d_sum) : Sourced l (loaded from d) =
+          subst (Sourced l) is sound.source in
+        λ word. update_other _ l.phi.id x _ d_phi ∙ update_other ρ l.sum.id x _ d_sum ∙ h word
+    Got-kept (again from d) is j ρ m x h =
+        let (kept, d_at, d_phi, d_sum) = subst (Sourced l) is sound.source in
+        λ word. update_other _ l.phi.id x _ d_phi ∙ update_other ρ l.sum.id x _ d_sum ∙ h word
+
+    Got-Last : (s : Source) (j : ℕ) (ρ : Regs) (m : Mem)
+        → j * size l + size l ≡ len
+        → Got s j ρ m
+        → Last s ρ m
+    Got-Last (byte v) j ρ m all h = tt
+    Got-Last (loaded from d) j ρ m all h = λ word.
+        let place : to + j * size l ≡ to + len - size l = omega in
+        h word ∙ ap (load_bytes m.at (size l)) place
+    Got-Last (again from d) j ρ m all h = λ word.
+        let place : to + j * size l ≡ to + len - size l = omega in
+        h word ∙ ap (load_bytes m.at (size l)) place
+
+    -- one turn, up to the test at its end
+    turned : (j : ℕ) (ρ : Regs) (m : Mem)
+        → start + j < stop
+        → Same l ρ₀ ρ
+        → ρ l.phi.id % 2 ^ 64 ≡ start + j
+        → Wrote (j * size l) m
+        → ((ρ₁ : Regs) (m' : Mem)
+            → Same l ρ₀ ρ₁
+            → ρ₁ l.at.id ≡ ρ l.phi.id
+            → ρ₁ l.sum.id ≡ start + j + 1
+            → ρ₁ l.phi.id ≡ start + j + 1
+            → Got l.source j ρ₁ m'
+            → Wrote (j * size l + size l) m'
+            → On ([], (turn l).1) ρ₁ m')
+        → On (turn l) ρ m
+    unfolding effect bin
+    turned j ρ m below same phi h k =
+        let e = (turn l).1 in
+        let ρ₁ = update ρ l.at.id (ρ l.phi.id) in
+        let at₁ : ρ₁ l.at.id ≡ ρ l.phi.id = update_same ρ l.at.id _ in
+        sets _ (moves l l.source, e) ρ m l.at.id (ρ l.phi.id) refl
+          (moving l.source refl j e ρ₁ m below (same_update ρ _ _ (λ kept. kept.0 refl) same)
+            (rw at₁ phi) h
+            λ ρ₂ m' same₂ at₂ got h'.
+              let x = start + j + 1 in
+              let at₃ = at₂ ∙ at₁ in
+              let value : (ρ₂ l.at.id % 2 ^ 64 + 1 % 2 ^ 64) % 2 ^ 64 ≡ x = rw at₃ omega in
+              let ρ₃ = update ρ₂ l.sum.id x in
+              let held : ρ₃ l.sum.id ≡ x = update_same ρ₂ l.sum.id x in
+              let ρ₄ = update ρ₃ l.phi.id x in
+              sets _ ([ plain (Inst.Move l.phi (Operand.Reg l.sum)) ], e) ρ₂ m' l.sum.id x
+                (ap (λ (y : ℕ). some (set l.sum.id y)) value)
+                (sets _ ([], e) ρ₃ m' l.phi.id x (ap (λ (y : ℕ). some (set l.phi.id y)) held)
+                  (k ρ₄ m'
+                    (same_update ρ₃ _ x (λ kept. kept.2 refl)
+                      (same_update ρ₂ _ x (λ kept. kept.1 refl) same₂))
+                    (update_other ρ₃ l.phi.id x _ sound.at_phi
+                      ∙ update_other ρ₂ l.sum.id x _ sound.at_sum
+                      ∙ at₃)
+                    (update_other ρ₃ l.phi.id x _ (λ q. sound.phi-sum (sym q)) ∙ held)
+                    (update_same ρ₃ l.phi.id x) (Got-kept l.source refl j ρ₂ m' x got) h')))
+
+    tested : (ρ : Regs) (x : ℕ)
+        → Same l ρ₀ ρ
+        → ρ l.sum.id ≡ x
+        → x < 2 ^ 64
+        → test ρ (repeats l) ≡ ltb x stop
+    unfolding compare
+    tested ρ x same is word = let low : x % 2 ^ 64 ≡ x = omega in rw (is, low, sound.end ρ₀ ρ same)
+
+    mod _ (here : get_elem? G.blocks l.head ≡ some (turn l))
+        (leave : (ρ : Regs) (m : Mem) (b : Code)
+          → Left ρ m
+          → get_elem? G.blocks l.exit ≡ some b
+          → On b ρ m) where
+      out : (ρ : Regs) (m : Mem) → test ρ (repeats l) ≡ false → Left ρ m → On ([], (turn l).1) ρ m
+      unfolding step finish
+      out ρ m stops left = by (get_elem? G.blocks l.exit) refl
+        where
+          by : (o : Option Code) → get_elem? G.blocks l.exit ≡ o → On ([], (turn l).1) ρ m
+          by none q = halts (
+              ap (λ (y : Bool). goto G ρ area m (some (cond y l.head l.exit))) stops
+              ∙ ap
+                  (λ (y : Option Code). elim y [
+                    | none ↦ halt
+                    | some c ↦ go (λ z. state c ρ area) m
+                  ])
+                  q)
+          by (some b) q =
+              runs _ m (leaves G (repeats l) l.head l.exit ρ area m l.exit b (rw stops refl) q)
+                (leave ρ m b left q)
+
+      -- from the turn j on, with k more to come after it
+      turns : (k j : ℕ) (ρ : Regs) (m : Mem)
+          → start + j + k + 1 ≡ stop
+          → Same l ρ₀ ρ
+          → ρ l.phi.id % 2 ^ 64 ≡ start + j
+          → (k ≡ 0 → ρ l.phi.id < 2 ^ 64)
+          → Wrote (j * size l) m
+          → On (turn l) ρ m
+      turns zero j ρ m count same phi word h =
+          turned j ρ m omega same phi h λ ρ₁ m' same₁ at sum phi₁ got h'.
+            let is : stop - start ≡ j + 1 = omega in
+            let all : j * size l + size l ≡ len =
+              sym (ap (λ (y : ℕ). y * size l) is ∙ one_more l.w j) in
+            let small = word refl in
+            let stops =
+              tested ρ₁ _ same₁ sum omega
+              ∙ false_unless_Passes _ λ q. let low = lt_of_Passes-ltb _ _ q in omega in
+            out ρ₁ m' stops record {
+              same = same₁;
+              at = at ∙ omega;
+              sum = sum ∙ omega;
+              phi = phi₁ ∙ omega;
+              last = Got-Last l.source j ρ₁ m' all got;
+              wrote = rw all at h';
+            }
+      turns (suc k) j ρ m count same phi word h =
+          turned j ρ m omega same phi h λ ρ₁ m' same₁ at sum phi₁ got h'.
+            let goes = tested ρ₁ _ same₁ sum omega ∙ true_of_Passes _ (Passes-ltb _ _ omega) in
+            runs _ m'
+              (leaves G (repeats l) l.head l.exit ρ₁ area m' l.head (turn l) (rw goes refl) here)
+              (turns k (j + 1) ρ₁ m' omega same₁ (rw phi₁ omega) (λ q. rw phi₁ omega)
+                (rw (one_more l.w j) h'))
+
+      Read-none : (s : Source) → Read s 0
+      unfolding address
+      Read-none (loaded from d) = (omega, λ k low. absurd omega)
+      Read-none (byte v) = tt
+      Read-none (again from d) = λ u. absurd omega
+
+      -- The source runs through the loop. A single turn leaves in `at` what `phi` held, so that has
+      -- to be a word.
+      pub through :
+          start < stop
+          → (start + 1 ≡ stop → ρ₀ l.phi.id < 2 ^ 64)
+          → AreBytes m₀.at
+          → On (turn l) ρ₀ m₀
+      unfolding address
+      through some_turn word small =
+          turns (stop - start - 1) 0 ρ₀ m₀ omega (λ r kept. refl) omega (λ q. word omega)
+            (subst (λ (y : ℕ). Wrote y m₀) omega nothing_yet)
+        where
+          nothing_yet : Wrote 0 m₀
+          nothing_yet = record {
+            perm = refl;
+            fits = omega;
+            may = λ k low. absurd omega;
+            read = Read-none l.source;
+            covered = λ word. bare m₀ (value l.source) to small;
+          }

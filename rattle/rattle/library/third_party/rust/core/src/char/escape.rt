@@ -1,0 +1,157 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Spelling a character as it would be in a literal.
+
+pub mod ascii;
+
+use super::is_escaped;
+use crate::iter::FusedIterator;
+use crate::marker::Model;
+use crate::str::Bytes;
+use crate::third_party::unicode::marks;
+
+pub type EscapeDebug = Escape;
+pub type EscapeDefault = Escape;
+pub type EscapeUnicode = Escape;
+
+impl char {
+    /// It keeps a printable character as it is.
+    pub fn escape_debug(self) -> Escape
+        ensures { specs.escape.IsDebug self result }
+    {
+        match self {
+            '\0' => Escape::after("\\", '0'),
+            _ if self.is_ascii() || is_escaped(self) => self.escape_default(),
+            _ => Escape::after("", self),
+        }
+    }
+
+    /// The same for a character that follows another, which a combining mark can join.
+    pub(crate) fn escape_debug_inside(self) -> Escape
+        ensures { specs.escape.IsDebug self result }
+    {
+        match self {
+            _ if self.is_ascii() => self.escape_debug(),
+            _ if is_escaped(self) && !marks::is_mark(self) => self.escape_unicode(),
+            _ => Escape::after("", self),
+        }
+    }
+
+    /// It gives only ASCII.
+    pub fn escape_default(self) -> Escape
+        ensures { result ≡ specs.escape.default self }
+    {
+        match self {
+            '\t' => Escape::after("\\", 't'),
+            '\n' => Escape::after("\\", 'n'),
+            '\r' => Escape::after("\\", 'r'),
+            '\\' | '\'' | '"' => Escape::after("\\", self),
+            ' '..='~' => Escape::after("", self),
+            _ => self.escape_unicode(),
+        }
+    }
+
+    pub fn escape_unicode(self) -> Escape
+        ensures { result ≡ specs.escape.unicode self }
+    {
+        let code = self as u32;
+        let digits = match code {
+            0..=0xf => 1,
+            0x10..=0xff => 2,
+            0x100..=0xfff => 3,
+            0x1000..=0xffff => 4,
+            0x1_0000..=0xf_ffff => 5,
+            _ => 6,
+        };
+        Escape { prefix: "\\u{".bytes(), code, digits, last: Some('}') }
+    }
+}
+
+/// It gives the prefix, then some of the code's lowest digits in hexadecimal, and then the last character.
+#[derive(Clone, Drop)]
+pub struct Escape {
+    prefix: Bytes<'static>,
+    code: u32,
+    digits: u8,
+    last: Option<char>,
+    ghost is_short: { length prefix ≤ 3 × digits ≤ 6 },
+}
+
+/// A contract sees the characters that are left.
+impl Model for Escape {
+    ghost Value = { List ℕ };
+    ghost Escape = {
+        λ prefix code digits last. prefix ++ (specs.escape.hex_digits code digits ++ specs.iter.listed last)
+    };
+}
+
+impl Escape {
+    pub(crate) fn empty() -> Escape
+        ensures { result ≡ [] }
+    {
+        Escape { prefix: "".bytes(), code: 0, digits: 0, last: None }
+    }
+
+    pub(crate) fn of_byte(byte: u8) -> Escape
+        ensures { result ≡ specs.escape.of_byte byte }
+    {
+        match byte {
+            b'\t' | b'\n' | b'\r' | b' '..=b'~' => (byte as char).escape_default(),
+            _ => Escape { prefix: "\\x".bytes(), code: byte as u32, digits: 2, last: None },
+        }
+    }
+
+    fn remaining(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.prefix.len() + self.digits as usize + self.last.is_some() as usize
+    }
+
+    fn after(prefix: &'static str, last: char) -> Escape
+        requires { length prefix.now ≤ 3 }
+        ensures { result ≡ prefix.now ++ [ last ] }
+    {
+        Escape { prefix: prefix.bytes(), code: 0, digits: 0, last: Some(last) }
+    }
+}
+
+impl Iterator for Escape {
+    type Item = char;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(first) = self.prefix.next() {
+            return Some(first as char);
+        }
+        if self.digits == 0 {
+            return self.last.take();
+        }
+
+        self.digits -= 1;
+        Some(lowest_digit(self.code >> (self.digits as u32 * 4)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.remaining();
+        (len, Some(len))
+    }
+}
+
+impl FusedIterator for Escape {}
+
+impl ExactSizeIterator for Escape {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.remaining()
+    }
+}
+
+fn lowest_digit(code: u32) -> char
+    ensures { result ≡ specs.char.digit_char (code % 16) }
+{
+    let digit = (code % 16) as u8;
+    (if digit < 10 { b'0' + digit } else { b'a' + digit - 10 }) as char
+}

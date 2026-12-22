@@ -1,0 +1,273 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Live values become live bytes, and live bytes become live values.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌/◌
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_provenance, digits, from_list, from_offset, in_range, number_bytes,
+    overwrite, read_number, read_provenance, same_provenance, to_list
+from RattleLanguage.Layout use Layout, scalar_layout
+from RattleLanguage.Layout.Scalars use
+    Niche, if_outside, maybe_uninit_layout, pattern_bytes, pointer_layout, read_pattern, restricted
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, decode_fields, encode_fields, read_variant, tag_of_variant,
+    with_tag
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Target use Endianness, Target, big_endian, little_endian, word_bytes
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Byte, Provenance, Value, Values, aggregate, any_bytes, byte, next_value, no_provenance,
+    no_values, ptr, uninit, width
+from RattlePruning.Proofs.Live use
+    Every, IfSome, LiveByte, LiveBytes, LiveLayout, LiveProvenance, LiveShape, LiveType, LiveValue,
+    LiveValues, Scene, old
+from RattlePruning.Proofs.Options use
+    Holds, agree_bind, agree_cond, agree_itself, agree_none, agree_only_if, agree_some, every_cons,
+    every_head, every_tail, holds_at, no_element, whatever
+from native.Bool use all_below
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+mod _ (scene : Scene) where
+  pub overwrite_is_live : (r : Range) (new old : Bytes)
+      → LiveBytes scene new
+      → LiveBytes scene old
+      → LiveBytes scene (overwrite r new old)
+  overwrite_is_live r new old first second i =
+      elim (in_range r i)
+        as (λ test. LiveByte scene (elim test [ true ↦ new (i - r.start) | false ↦ old i ])) [
+          | true ↦ first _
+          | false ↦ second i
+        ]
+
+  pub from_offset_is_live : (offset : ℕ) (bytes : Bytes)
+      → LiveBytes scene bytes
+      → LiveBytes scene (from_offset offset bytes)
+  from_offset_is_live _ _ live _ = live _
+
+  digits_are_live : (n : ℕ) (provenance : Provenance)
+      → LiveProvenance scene provenance
+      → LiveBytes scene (digits n provenance)
+  digits_are_live _ _ live zero = live
+  digits_are_live n provenance live (suc i) = digits_are_live (n / 256) provenance live i
+
+  pub number_is_live : (order : Endianness) (size n : ℕ) (provenance : Provenance)
+      → LiveProvenance scene provenance
+      → LiveBytes scene (number_bytes order size n provenance)
+  number_is_live little_endian _ n provenance live i = digits_are_live n provenance live i
+  number_is_live big_endian size n provenance live i =
+      digits_are_live n provenance live (size - 1 - i)
+
+  pub from_list_is_live :
+      (list : List Byte) → Every (LiveByte scene) list → LiveBytes scene (from_list list)
+  from_list_is_live [] _ _ = tt
+  from_list_is_live (_ ∷ _) live zero = every_head live
+  from_list_is_live (_ ∷ rest) live (suc i) = from_list_is_live rest (every_tail live) i
+
+  to_list_is_live : (size : ℕ) (bytes : Bytes)
+      → LiveBytes scene bytes
+      → Every (LiveByte scene) (to_list size bytes)
+  to_list_is_live zero _ _ = no_element
+  to_list_is_live (suc size) bytes live =
+      every_cons (live 0) (to_list_is_live size (λ i. bytes (suc i)) λ i. live (suc i))
+
+  of_byte : (it : Byte) → LiveByte scene it → LiveProvenance scene (byte_provenance it)
+  of_byte (byte _ _) live = live
+  of_byte uninit _ = tt
+
+  or_none : (test : Bool) (provenance : Provenance)
+      → LiveProvenance scene provenance
+      → LiveProvenance scene (cond test provenance no_provenance)
+  or_none true _ live = live
+  or_none false _ _ = tt
+
+  provenance_is_live : (size : ℕ) (bytes : Bytes)
+      → LiveBytes scene bytes
+      → LiveProvenance scene (read_provenance size bytes)
+  provenance_is_live size bytes live =
+      let first = byte_provenance (bytes 0) in
+      or_none (all_below size λ i. same_provenance (byte_provenance (bytes i)) first) first
+        (of_byte (bytes 0) (live 0))
+
+  abbrev layout_by : (layout : Layout)
+      → ((nans : ℕ) (value : Value)
+          → LiveValue scene value
+          → Holds (LiveBytes scene) (layout.encode nans value))
+      → ((bytes : Bytes) → LiveBytes scene bytes → Holds (LiveValue scene) (layout.decode bytes))
+      → LiveLayout scene layout
+  layout_by _ encodes decodes = record {
+    encodes = λ nans value live. (encodes nans value live).holds;
+    decodes = λ bytes live. (decodes bytes live).holds;
+  }
+
+  pub encodes : {layout : Layout}
+      → LiveLayout scene layout
+      → (nans : ℕ) (value : Value) → LiveValue scene value
+      → Holds (LiveBytes scene) (layout.encode nans value)
+  encodes it nans value live = agree_itself _ (it.encodes nans value live)
+
+  pub decodes : {layout : Layout}
+      → LiveLayout scene layout
+      → (bytes : Bytes) → LiveBytes scene bytes
+      → Holds (LiveValue scene) (layout.decode bytes)
+  decodes it bytes live = agree_itself _ (it.decodes bytes live)
+
+  mod _ (target : Target) where
+    plain_number :
+        (size n : ℕ) → LiveBytes scene (number_bytes target.endianness size n no_provenance)
+    plain_number size n = number_is_live target.endianness size n no_provenance tt
+
+    pattern_is_live :
+        (format : Format) (bits : ℕ) → Holds (LiveBytes scene) (pattern_bytes target format bits)
+    pattern_is_live _ _ = agree_only_if _ _ _ refl (plain_number _ _)
+
+    pointer_is_live : (lowest : ℕ) → LiveLayout scene (pointer_layout target lowest)
+    pointer_is_live lowest =
+        layout_by (pointer_layout target lowest)
+          (λ _. elim [
+            | ptr p ↦ λ live.
+                agree_only_if _ _ _ refl
+                  (number_is_live target.endianness _ p.address p.provenance live)
+            | _ ↦ λ _. agree_none
+          ])
+          λ bytes live.
+            agree_bind _ _ _ _ (whatever (read_number target.endianness (word_bytes target) bytes))
+              λ _ _. agree_only_if _ _ _ refl (provenance_is_live (word_bytes target) bytes live)
+
+    scalar_is_live : (ty : Ty) → IfSome (LiveLayout scene) (scalar_layout target ty)
+    scalar_is_live Ty.unit =
+        layout_by _ (λ _. elim [ Value.unit ↦ λ _. agree_some _ λ _. tt | _ ↦ λ _. agree_none ])
+          λ _ _. agree_some _ tt
+    scalar_is_live Ty.bool =
+        layout_by _
+          (λ _. elim [ Value.bool _ ↦ λ _. agree_some _ (plain_number _ _) | _ ↦ λ _. agree_none ])
+          λ bytes _.
+            agree_bind _ _ _ _ (whatever (read_number target.endianness 1 bytes))
+              λ _ _. agree_only_if _ _ _ refl tt
+    scalar_is_live (Ty.int ty) =
+        layout_by _
+          (λ _. elim [
+            | Value.int _ _ ↦ λ _. agree_only_if _ _ _ refl (plain_number _ _)
+            | _ ↦ λ _. agree_none
+          ])
+          λ bytes _.
+            agree_bind _ _ _ _ (whatever (read_number target.endianness (width ty / 8) bytes))
+              λ _ _. agree_some _ tt
+    scalar_is_live (Ty.float format) =
+        layout_by _
+          (λ _. elim [
+            | Value.float _ bits ↦
+                λ _. agree_cond _ _ _ _ _ _ refl (pattern_is_live format bits) agree_none
+            | _ ↦ λ _. agree_none
+          ])
+          λ bytes _.
+            agree_bind _ _ _ _ (whatever (read_pattern target format bytes)) λ _ _. agree_some _ tt
+    scalar_is_live (Ty.maybe_nan format) =
+        layout_by _
+          (λ _. elim [
+            | Value.maybe_nan _ (some bits) ↦ λ _.
+                agree_cond _ _ _ _ _ _ refl
+                  (agree_cond _ _ _ _ _ _ refl agree_none (pattern_is_live format bits)) agree_none
+            | Value.maybe_nan _ none ↦
+                λ _. agree_cond _ _ _ _ _ _ refl (pattern_is_live format _) agree_none
+            | _ ↦ λ _. agree_none
+          ])
+          λ bytes _.
+            agree_bind _ _ _ _ (whatever (read_pattern target format bytes)) λ _ _. agree_some _ tt
+    scalar_is_live Ty.raw_pointer = pointer_is_live 0
+    scalar_is_live Ty.non_null = pointer_is_live 1
+    scalar_is_live _ = tt
+
+    outside_is_live : (gap : Niche) (bytes : Bytes)
+        → LiveBytes scene bytes
+        → Holds (LiveBytes scene) (if_outside target gap bytes)
+    outside_is_live gap bytes live =
+        agree_bind _ _ _ _
+          (whatever
+            (read_number target.endianness gap.bytes.size (from_offset gap.bytes.start bytes)))
+          λ _ _. agree_only_if _ _ _ refl live
+
+    pub restricted_is_live : (valid : Option (ℕ × ℕ)) (layout : Layout)
+        → LiveLayout scene layout
+        → LiveLayout scene (restricted target valid layout)
+    restricted_is_live none _ it = it
+    restricted_is_live (some bounds) layout it =
+        let gap = (restricted target (some bounds) layout).niche in
+        layout_by (restricted target (some bounds) layout)
+          (λ nans value live. agree_bind _ _ _ _ (encodes it nans value live) (outside_is_live gap))
+          λ bytes live. agree_bind _ _ _ _ (outside_is_live gap bytes live) (decodes it)
+
+    abbrev LiveFields : List Field → Type 0
+    LiveFields = Every λ (field : Field). LiveLayout scene field.layout
+
+    fields_encode : (nans : ℕ) (fields : List Field) (values : Values)
+        → LiveFields fields
+        → LiveValues scene values
+        → Holds (LiveBytes scene) (encode_fields nans fields values)
+    fields_encode _ [] no_values _ _ = agree_some _ λ _. tt
+    fields_encode nans (field ∷ fields) (next_value value values) it live =
+        agree_bind _ _ _ _ (encodes (every_head it) _ value live.0) λ first a.
+          agree_bind _ _ _ _ (fields_encode nans fields values (every_tail it) live.1)
+            λ rest b. agree_some _ (overwrite_is_live _ first rest a b)
+    fields_encode _ _ _ _ _ = agree_none
+
+    fields_decode : (fields : List Field) (bytes : Bytes)
+        → LiveFields fields
+        → LiveBytes scene bytes
+        → Holds (LiveValues scene) (decode_fields fields bytes)
+    fields_decode [] _ _ _ = agree_some _ tt
+    fields_decode (field ∷ fields) bytes it live =
+        agree_bind _ _ _ _ (decodes (every_head it) _ (from_offset_is_live field.offset bytes live))
+          λ _ a.
+            agree_bind _ _ _ _ (fields_decode fields bytes (every_tail it) live)
+              λ _ b. agree_some _ (a, b)
+
+    tagged : (ty : Concrete) (shape : Shape) (variant : ℕ) (bytes : Bytes) (tag : Option ℕ)
+        → LiveBytes scene bytes
+        → Holds (LiveBytes scene) (with_tag target ty shape variant bytes tag)
+    tagged _ shape _ bytes (some n) live = agree_some _ (
+        overwrite_is_live shape.tag (number_bytes target.endianness shape.tag.size n no_provenance)
+          bytes (plain_number shape.tag.size n) live)
+    tagged _ _ _ _ none live = agree_only_if _ _ _ refl live
+
+    pub aggregate_is_live : (ty : Concrete) (shape : Shape)
+        → LiveType scene ty
+        → LiveShape scene shape
+        → LiveLayout scene (aggregate_layout target ty shape)
+    aggregate_is_live ty shape typed it =
+        layout_by (aggregate_layout target ty shape)
+          (λ nans. elim [
+            | aggregate _ variant values ↦ λ live.
+                agree_cond _ _ _ _ _ _ refl
+                  (agree_bind _ _ _ _ (holds_at shape.variants variant it) λ fields own.
+                    agree_bind _ _ _ _ (fields_encode nans fields values own live.1)
+                      λ bytes. tagged ty shape variant bytes (tag_of_variant shape variant))
+                  agree_none
+            | _ ↦ λ _. agree_none
+          ])
+          λ bytes live.
+            agree_bind _ _ _ _
+              (whatever (read_variant shape target (from_offset shape.tag.start bytes)))
+              λ variant _. agree_bind _ _ _ _ (holds_at shape.variants variant it) λ fields own.
+                agree_bind _ _ _ _ (fields_decode fields bytes own live)
+                  λ _ values. agree_some _ (typed, values)
+
+  pub scalar_layout_is_live :
+      (ty : Ty) → Holds (LiveLayout scene) (scalar_layout (old scene).target ty)
+  scalar_layout_is_live ty = agree_itself _ (scalar_is_live (old scene).target ty)
+
+  pub maybe_uninit_is_live :
+      (ty : Concrete) (inner : Layout) → LiveLayout scene (maybe_uninit_layout ty inner)
+  maybe_uninit_is_live ty inner =
+      layout_by (maybe_uninit_layout ty inner)
+        (λ _. elim [
+          | any_bytes _ list ↦ λ live.
+              agree_cond _ _ _ _ _ _ refl (agree_only_if _ _ _ refl (from_list_is_live list live))
+                agree_none
+          | _ ↦ λ _. agree_none
+        ])
+        λ bytes live. agree_some _ (to_list_is_live inner.size bytes live)

@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Writers that only a few vector, mask and tile instructions use.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size, Size16Down, Size32Up}
+use X86.Decode.DecodeM.{TupleType}
+use X86.Decode.Head.{MandatoryPrefix}
+use X86.Decode.Line.{WBit, When, evexWhen}
+use X86.Encode.Field.{
+  addressSize, encoding, er, ignoredEr, imm8, immSource, impossible, inReg, inRm, inVvvv, length,
+  masking, mergeMask, mmxRm, modeByte, narrowed, needing, noEr, require, vecRm, vecSource,
+  vexLength, vvvvGpr, vvvvVec,
+}
+use X86.Encode.Form.{Form, vector}
+use X86.Encode.Operands.{Operands, RmField, blank, join}
+use X86.Encode.Operands.Need.{mmx, noRounding, notEncoding, notMmx}
+use X86.Encode.Operands.RegField.{plain}
+use X86.Encode.Prefixes.{byte, flag}
+use X86.Init.{
+  Bool, List, Nat, [], addBits, addNat, eqBits, eqBool, eqOption, false, mulNat, some, true,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌==◌, ◌∷◌,
+}
+use X86.State.Mxcsr.{RoundMode, eqRoundMode}
+use X86.State.Regs.{Gpr-number}
+use X86.State.Tiles.{TReg}
+use X86.Syntax.General.{Sign}
+use X86.Syntax.Operand.{AddrOrigin, Masking, Reg, RegImm, Rounding, ScalarForm, Writemask}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.ScalarForm.{evex, legacy, vex}
+use X86.Syntax.Simd.{
+  Aggregation, CompareKind, FloatPredicate, IeeePrecision, Inexact, IntPredicate, Interval, NanRule,
+  Negatives, Polarity, Precision, RangeOp, RangeSign, RoundGrid, Sha1Stage, Shifted, SignKept,
+  StrCompare, StrOutput, TileAddress,
+}
+use X86.Syntax.Simd.Aggregation.{equalAny, equalEach, equalOrdered, ranges}
+use X86.Syntax.Simd.IntPredicate.{
+  above, aboveOrEqual, always, below, belowOrEqual, equal, greater, greaterOrEqual, lessOrEqual,
+  never, notEqual,
+}
+use X86.Syntax.Simd.Interval.{aroundOne, halfToOne, halfToTwo, oneToTwo}
+use X86.Syntax.Simd.NanRule.{nan, number}
+use X86.Syntax.Simd.Polarity.{maskedNegative, negative, positive}
+use X86.Syntax.Simd.RangeSign.{left, negative, positive, selected}
+use X86.Syntax.Simd.Sha1Stage.{first, fourth, second, third}
+use X86.Syntax.Simd.Shifted.{evex, legacy, mmx, vex}
+use X86.Syntax.Simd.StrOutput.{bitMask, charMask, firstIndex, lastIndex}
+
+unfoldable pub bfloat16Op : (p : MandatoryPrefix) (code : Nat) (parts : List Operands) → List Form
+bfloat16Op p code parts =
+    vector p code [ evexWhen When.avx10v2 WBit.w0 (TupleType.full 2) ] (needing noRounding ∷ parts)
+
+unfoldable pub scalarForm : {α : Type 0} (mask : α → Operands) → ScalarForm α → Operands
+scalarForm mask legacy = join [ encoding legacy ]
+scalarForm mask vex = join [ encoding vex ]
+scalarForm mask (evex k) = join [ encoding evex, mask k ]
+
+unfoldable pub imm6 : (v : Bits 6) → Operands
+imm6 v = imm8 (Bits.zext 8 v)
+
+unfoldable pub neededMask : (k : Writemask) → Operands
+neededMask k = mergeMask (some k)
+
+unfoldable pub shifted : Shifted → Operands
+shifted (mmx dst) = join [ needing mmx, mmxRm dst ]
+shifted (legacy dst) = join [ needing notMmx, encoding legacy, vecRm dst ]
+shifted (vex l dst src) = join [ needing notMmx, encoding vex, vexLength l, vvvvVec dst, vecRm src ]
+shifted (evex l k dst src) =
+    join [ needing notMmx, encoding evex, length l, masking k, vvvvVec dst, vecSource src ]
+
+unfoldable pub signedPredicate : IntPredicate → Operands
+signedPredicate equal = imm8 (0 # 8)
+signedPredicate IntPredicate.less = imm8 (1 # 8)
+signedPredicate lessOrEqual = imm8 (2 # 8)
+signedPredicate never = imm8 (3 # 8)
+signedPredicate notEqual = imm8 (4 # 8)
+signedPredicate greaterOrEqual = imm8 (5 # 8)
+signedPredicate greater = imm8 (6 # 8)
+signedPredicate always = imm8 (7 # 8)
+signedPredicate _ = impossible
+
+unfoldable pub unsignedPredicate : IntPredicate → Operands
+unsignedPredicate equal = imm8 (0 # 8)
+unsignedPredicate below = imm8 (1 # 8)
+unsignedPredicate belowOrEqual = imm8 (2 # 8)
+unsignedPredicate never = imm8 (3 # 8)
+unsignedPredicate notEqual = imm8 (4 # 8)
+unsignedPredicate aboveOrEqual = imm8 (5 # 8)
+unsignedPredicate above = imm8 (6 # 8)
+unsignedPredicate always = imm8 (7 # 8)
+unsignedPredicate _ = impossible
+
+unfoldable pub maskPair : (pair : Bits 2) → Operands
+maskPair pair = inReg (plain (2 * Bits.toNat pair))
+
+unfoldable pub charBit : Size16Down → Nat
+charBit Size16Down.b8 = 0
+charBit Size16Down.b16 = 1
+
+unfoldable pub aggregationBits : Aggregation → Nat
+aggregationBits equalAny = 0
+aggregationBits (ranges Sign.unsigned) = 4
+aggregationBits (ranges Sign.signed) = 6
+aggregationBits equalEach = 8
+aggregationBits equalOrdered = 12
+
+unfoldable pub polarityBits : Polarity → Nat
+polarityBits positive = 0
+polarityBits negative = 0x10
+polarityBits maskedNegative = 0x30
+
+unfoldable pub outputBit : StrOutput → Nat
+outputBit firstIndex = 0
+outputBit bitMask = 0
+outputBit lastIndex = 0x40
+outputBit charMask = 0x40
+
+-- The immediate. The opcode, not this byte, says whether lengths are explicit and whether the
+-- result is an index or a mask.
+unfoldable pub strControl : (c : StrCompare) → Operands
+strControl c = imm8 (byte (
+      charBit c.char
+      + aggregationBits c.aggregation
+      + polarityBits c.polarity
+      + outputBit c.output))
+
+unfoldable pub shiftedUnmasked : Shifted → Operands
+shiftedUnmasked (legacy dst) = join [ encoding legacy, vecRm dst ]
+shiftedUnmasked (vex l dst src) = join [ encoding vex, vexLength l, vvvvVec dst, vecRm src ]
+shiftedUnmasked (evex l Masking.none dst src) =
+    join [ encoding evex, length l, vvvvVec dst, vecSource src ]
+shiftedUnmasked _ = impossible
+
+unfoldable pub signals : CompareKind → Bool
+signals CompareKind.quiet = false
+signals CompareKind.signaling = true
+
+-- Undoes `FloatPredicate.ofByte`.
+unfoldable pub predicateCode : (q : FloatPredicate) → Nat
+predicateCode q =
+    let less = q.less != q.greater in
+    let bit0 = q.equal == q.greater in
+    let bit1 = bit0 != less in
+    let flipped = q.unordered != ((bit0 && bit1) != q.greater) in
+    flag bit0
+    + 2 * flag bit1
+    + 4 * flag q.greater
+    + 8 * flag flipped
+    + 16 * flag (less != signals q.kind)
+
+unfoldable pub floatPredicate : (q : FloatPredicate) → Operands
+floatPredicate q = join [ if predicateCode q <ᵇ 8 then blank else needing (notEncoding legacy),
+    imm8 (byte (predicateCode q)) ]
+
+unfoldable pub suppresses : Inexact → Bool
+suppresses Inexact.reported = false
+suppresses Inexact.suppressed = true
+
+unfoldable pub grid : Precision → RoundGrid → Operands
+grid Precision.bfloat16 g = join [ imm8 (byte (16 * Bits.toNat g.places)),
+    require (g.mode == some RoundMode.nearest && suppresses g.inexact) ]
+grid _ g = join [ if g.places == 0 # 4 then blank else encoding evex,
+    imm8 (byte (16 * Bits.toNat g.places + 8 * flag (suppresses g.inexact)) + modeByte g.mode) ]
+
+unfoldable pub intervalBits : Interval → Nat
+intervalBits oneToTwo = 0
+intervalBits halfToTwo = 1
+intervalBits halfToOne = 2
+intervalBits aroundOne = 3
+
+unfoldable pub signBit : SignKept → Nat
+signBit SignKept.kept = 0
+signBit SignKept.cleared = 4
+
+unfoldable pub negativesBit : Negatives → Nat
+negativesBit Negatives.allowed = 0
+negativesBit Negatives.invalid = 8
+
+unfoldable pub getmantOp :
+    (interval : Interval) (sign : SignKept) (negatives : Negatives) → Operands
+getmantOp interval sign negatives =
+    imm8 (byte (intervalBits interval + signBit sign + negativesBit negatives))
+
+unfoldable pub rangeBits : RangeOp → Nat
+rangeBits RangeOp.min = 0
+rangeBits RangeOp.max = 1
+rangeBits RangeOp.minAbs = 2
+rangeBits RangeOp.maxAbs = 3
+
+unfoldable pub rangeSignBits : RangeSign → Nat
+rangeSignBits left = 0
+rangeSignBits selected = 4
+rangeSignBits positive = 8
+rangeSignBits negative = 12
+
+unfoldable pub nanBit : NanRule → Nat
+nanBit nan = 0
+nanBit number = 16
+
+unfoldable pub minmaxOp : (o : RangeOp) (sign : RangeSign) (rule : NanRule) → Operands
+minmaxOp o sign rule = imm8 (byte (rangeBits o + rangeSignBits sign + nanBit rule))
+
+unfoldable pub rangeOp : (o : RangeOp) (sign : RangeSign) → Operands
+rangeOp o sign = minmaxOp o sign nan
+
+unfoldable pub bf16Sae : Rounding → Operands
+bf16Sae = noEr
+
+unfoldable pub fromGprRounding : Size32Up → IeeePrecision → Rounding → Operands
+fromGprRounding Size32Up.b32 IeeePrecision.double = ignoredEr
+fromGprRounding _ _ = er
+
+unfoldable pub sha1Stage : Sha1Stage → Operands
+sha1Stage first = imm8 (0 # 8)
+sha1Stage second = imm8 (1 # 8)
+sha1Stage third = imm8 (2 # 8)
+sha1Stage fourth = imm8 (3 # 8)
+
+unfoldable pub tileReg : (t : TReg) → Operands
+tileReg t = inReg (plain (Bits.toNat t.number))
+
+unfoldable pub tileRm : (t : TReg) → Operands
+tileRm t = inRm (plain (Bits.toNat t.number))
+
+unfoldable pub vvvvTile : (t : TReg) → Operands
+vvvvTile t = inVvvv (plain (Bits.toNat t.number))
+
+unfoldable pub evexTileRm : TReg → Operands
+evexTileRm = tileRm
+
+unfoldable pub tileAddress : (a : TileAddress) → Operands
+tileAddress a = record (addressSize a.addressSize) {
+  seg = some a.seg;
+  rm = some (RmField.mem (AddrOrigin.regs a.base a.stride) a.disp true);
+}
+
+unfoldable pub rowInReg : RegImm Size.b32 → Operands
+rowInReg (RegImm.reg (Reg.low r)) = join [ vvvvGpr r, require (Gpr-number r <ᵇ 16) ]
+rowInReg (RegImm.imm _) = impossible
+
+unfoldable pub rowInImm : RegImm Size.b32 → Operands
+rowInImm = immSource (narrowed 8)

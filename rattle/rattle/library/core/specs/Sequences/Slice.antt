@@ -1,0 +1,130 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A contract sees a slice as a list. The logic's `Slice.antt` says what one owns.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Unsafe.Memory use
+    IsAddressable, IsSize, align_of, element, size_of, values_at
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Formula use Formula, fborrow, ftracks, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, listed
+from RattleOwnership.Name use Name
+from RattleOwnership.References use MutValue, mut
+from RattleOwnership.Slice use fshared_places
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+pub mod Bound
+pub mod Chunks
+pub mod Disjoint
+pub mod Keeping
+pub mod Lender
+pub mod Nested
+pub mod Pairs
+pub mod Runs
+pub mod Slots
+pub from native.List use get_or, replicate, set
+pub from std.List use reverse
+
+abbrev pub HasAt : {A : Type 0} → List A → (index : ℕ) → A → Type 0
+HasAt list index x = get_elem? list index ≡ some x
+
+abbrev pub Swaps : {A : Type 0} → MutValue (List A) → (one other : ℕ) → Type 0
+Swaps {A} list one other =
+    (x : A) × (y : A)
+    × HasAt list.old one x
+    × HasAt list.old other y
+    × (list.new ≡ set (set list.old one y) other x)
+
+-- ---- Indices and ranges
+
+abbrev pub IsRange : {A : Type 0} → List A → (start end : ℕ) → Type 0
+IsRange list start end = start ≤ end × end ≤ length list
+
+abbrev pub between : {A : Type 0} → List A → (start end : ℕ) → List A
+between list start end = drop start (take end list)
+
+-- Where `start..=last` begins. Once it has been iterated to its end, it is empty.
+abbrev pub start_through : (start last : ℕ) (is_exhausted : Bool) → ℕ
+start_through start last is_exhausted = cond is_exhausted (last + 1) start
+
+-- What `get` gives, for an index that may fit.
+abbrev pub Gets : {A : Type 0} (Fits : Type 0) (Picks : A → Type 0) → Option A → Type 0
+Gets Fits Picks (some part) = Fits × Picks part
+Gets Fits _ none = Fits → ⊥
+
+-- The same, with what else holds if it doesn't fit.
+abbrev pub GetsOr :
+    {A : Type 0} (Fits : Type 0) (Picks : A → Type 0) (Otherwise : Type 0) → Option A → Type 0
+GetsOr Fits Picks _ (some part) = Fits × Picks part
+GetsOr Fits _ Otherwise none = (Fits → ⊥) × Otherwise
+
+abbrev pub IsKept : {A : Type 0} → MutValue A → Type 0
+IsKept whole = whole.new ≡ whole.old
+
+-- A part starts as it is in the whole, and the whole gets back what the part ends as.
+abbrev pub LendsAt : {A : Type 0} → MutValue (List A) → (index : ℕ) → MutValue A → Type 0
+LendsAt whole index part = HasAt whole.old index part.old × (whole.new ≡ set whole.old index part.new)
+
+abbrev pub LendsFrom : {A : Type 0} → MutValue (List A) → (start : ℕ) → MutValue (List A) → Type 0
+LendsFrom whole start part =
+    (part.old ≡ drop start whole.old) × (whole.new ≡ take start whole.old ++ part.new)
+
+abbrev pub LendsTo : {A : Type 0} → MutValue (List A) → (end : ℕ) → MutValue (List A) → Type 0
+LendsTo whole end part =
+    (part.old ≡ take end whole.old) × (whole.new ≡ part.new ++ drop end whole.old)
+
+abbrev pub LendsBetween :
+    {A : Type 0} → MutValue (List A) → (start end : ℕ) → MutValue (List A) → Type 0
+LendsBetween whole start end part =
+    (part.old ≡ between whole.old start end)
+    × (whole.new ≡ (take start (take end whole.old) ++ part.new) ++ drop end whole.old)
+
+-- Two parts make up the whole, before and after.
+abbrev pub LendsHalves :
+    {A : Type 0} → MutValue (List A) → (middle : ℕ) (front rest : MutValue (List A)) → Type 0
+LendsHalves whole middle front rest =
+    (front.old ≡ take middle whole.old)
+    × (rest.old ≡ drop middle whole.old)
+    × (whole.new ≡ front.new ++ rest.new)
+
+abbrev pub LendsFirst : {A : Type 0} → MutValue (List A) → MutValue A → MutValue (List A) → Type 0
+LendsFirst whole first rest = (whole.old ≡ first.old ∷ rest.old) × (whole.new ≡ first.new ∷ rest.new)
+
+abbrev pub LendsLast : {A : Type 0} → MutValue (List A) → MutValue A → MutValue (List A) → Type 0
+LendsLast whole last rest =
+    (whole.old ≡ rest.old ++ [ last.old ]) × (whole.new ≡ rest.new ++ [ last.new ])
+
+-- ---- What unsafe code makes a slice from
+
+abbrev pub ref_model : List Model → Model
+ref_model = listed
+
+abbrev pub mut_model : (name : ℕ) → List Model → Model
+mut_model name models = mut name (listed models)
+
+mod _ {𝓁} ⦃D : Declarations⦄ where
+  abbrev pub AreParts : Name {𝓁} → Pointer → (count : ℕ) → Type 0
+  AreParts T p count =
+      0 < p.address
+      × (p.address % align_of T ≡ 0)
+      × IsAddressable (element T p count)
+      × IsSize (count * size_of T)
+
+  abbrev pub shared_values_at : Name {𝓁} → Lifetime → Pointer → List Model → Formula {𝓁}
+  shared_values_at = fshared_places
+
+  abbrev pub tracked_values_at : Name {𝓁} → (name : ℕ) → Pointer → (count : ℕ) → Formula {𝓁}
+  tracked_values_at T name p count =
+      fsome ((models : List Model) × (length models ≡ count))
+        λ z. values_at T p z.0 ⋆ ftracks name (listed z.0)
+
+  -- The values are lent for κ, and the name tracks them.
+  abbrev pub borrowed_values_at : Name {𝓁} → Lifetime → (name : ℕ) → Pointer → List Model → Formula {𝓁}
+  borrowed_values_at T κ name p models =
+      ftracks name (listed models) ⋆ fborrow κ (tracked_values_at T name p (length models))

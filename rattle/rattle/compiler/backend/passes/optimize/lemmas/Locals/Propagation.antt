@@ -1,0 +1,559 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of propagation's walk follows a rule of `Propagated`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use rvalue-Operand as Lane, ty-Ty as Written
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Facts use
+    assigning_is_sound, assigning_keeps, forget_all-joined, forgets_alike, forgets_some,
+    implies_each, implies_itself, implies_twice
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Naming use
+    all_parts, own_callee, own_operands, own_rvalue
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Operands use callee_by, each_of_pairs, rvalue_by
+from Rattle.mir_optimizer.specs.Lemmas.Vectors use lane_passes_nothing, vector_more
+from Rattle.mir_optimizer.specs.Propagating.Facts use after_assigning, facts_of, forget, forget_all
+from Rattle.mir_optimizer.specs.Propagating.Folding use word_width
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use
+    AreIndicesIn, Becomes, FillsWith, IsBuiltOf, Justifies, Knowledge, NamesOwn, Stands,
+    on_operands, types_of
+from Rattle.mir_optimizer.specs.Propagating.Propagation use
+    Expects, Follows, HasEffect, IsOnlyExit, Records, State, Steps, Suits, facts_at, with_events
+use Rattle.mir_optimizer.specs.Terms
+from Rattle.mir_optimizer.specs.Terms use Learns
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    MapsLeaf, Same, maps_abort, maps_bulk, maps_call, maps_label, maps_return, maps_unreachable,
+    maps_vector
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsEvent use Event
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsFact use Fact as Recorded
+from Rattle.mir_optimizer.types use passes-propagate-facts-Fact as Recorded-variants
+from RattleDenotation.Context use Context
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use goes_on
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Rvalue, Statement, Ty, VectorOp, assign, block, exit, from_array, loop,
+    shuffle, shuffle_by, skip, vector, with_storage, ◌⨾◌
+from RattleLanguage.Value use fits
+from RattleMirOptimizer.Operands use DefinitionBy, in_bulk, in_call, in_vector
+from RattleMirOptimizer.Promote.Reads use callee_operands
+from RattleMirOptimizer.Propagate use
+    Assigned, Covers, Ending, Facts, Implies, NothingNew, Propagated, Replaced, in_turn,
+    nothing_left, of_abort, of_assign, of_definition, of_folded_lanes, of_known_lanes,
+    of_known_shuffle, of_label, of_return, of_storage, of_turn, of_unreachable
+from native.List use drop, get_elem?, get_or, length, length-map, set, take
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option as Maybe, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub drop_joined :
+    {A : Type 0} (first second : List A) → drop (length first) (first ++ second) ≡ second
+drop_joined [] _ = refl
+drop_joined (_ ∷ rest) second = drop_joined rest second
+
+pub covers_less : {more fewer : Facts} (is_reached : Bool) (wanted : Ending)
+    → Implies more fewer
+    → Covers (only_if is_reached fewer) wanted
+    → Covers (only_if is_reached more) wanted
+covers_less true (some _) implies h = implies_twice implies h
+covers_less true none _ h = h
+covers_less false _ _ _ = tt
+
+-- Only the terms and the events have changed.
+follows_by : (s : State) (terms : Terms.Known) (later : List Event) (more : List Local)
+    → ((c : Context) → Terms.Fits c terms → Terms.Fits c s.terms)
+    → Implies (facts_of (later ++ s.knowledge.facts)) (forget_all more (facts_at s))
+    → (assigned : List Local) → assigned ≡ s.assigned ++ more
+    → Follows s
+        (record (with_events s (later ++ s.knowledge.facts)) { terms = terms; assigned = assigned })
+        more
+follows_by _ _ later _ fits survive _ assigned = record {
+  fits = fits;
+  types = refl;
+  later = later;
+  events = refl;
+  assigned = assigned;
+  survive = survive;
+  depth = refl;
+  exited = λ _ h. h;
+  kept = λ _ _. implies_itself;
+}
+
+pub follows_with : (s : State) (terms : Terms.Known)
+    → ((c : Context) → Terms.Fits c terms → Terms.Fits c s.terms)
+    → Follows s (record s { terms = terms }) []
+follows_with s terms fits =
+    follows_by s terms [] [] fits implies_itself s.assigned (sym (append-nil s.assigned))
+
+pub follows_twice :
+    {s t u : State} {a b : List Local} → Follows s t a → Follows t u b → Follows s u (a ++ b)
+follows_twice {s} {u} {a} {b} first second = record {
+  fits = λ c h. first.fits c (second.fits c h);
+  types = second.types ∙ first.types;
+  later = second.later ++ first.later;
+  events =
+      second.events
+      ∙ ap (λ it. second.later ++ it) first.events
+      ∙ sym (append_assoc second.later first.later s.knowledge.facts);
+  assigned = second.assigned ∙ ap (λ it. it ++ b) first.assigned ∙ append_assoc s.assigned a b;
+  survive =
+      subst (Implies (facts_at u)) (sym (forget_all-joined a b (facts_at s)))
+        (implies_twice second.survive (forgets_alike b first.survive));
+  depth = second.depth ∙ first.depth;
+  exited = λ level h. second.exited level (first.exited level h);
+  kept = λ level h. implies_twice (first.kept level h) (second.kept level (first.exited level h));
+}
+
+-- Other events take the place of those since `s`.
+pub follows_instead : {s t : State} {more : List Local}
+    → Follows s t more
+    → (events later : List Event) → events ≡ later ++ s.knowledge.facts
+    → Implies (facts_of events) (forget_all more (facts_at s))
+    → Follows s (with_events t events) more
+follows_instead it _ later events survive = record {
+  fits = it.fits;
+  types = it.types;
+  later = later;
+  events = events;
+  assigned = it.assigned;
+  survive = survive;
+  depth = it.depth;
+  exited = it.exited;
+  kept = it.kept;
+}
+
+pub suits_anyway : {c : Context} {types : List Ty} (s : State) (events : List Event)
+    → Suits c types (with_events s events)
+    → Suits c types s
+suits_anyway _ _ h = record { terms = h.terms; word = h.word; locals = h.locals }
+
+pub suited : {s t : State} {more : List Local} {c : Context} {types : List Ty}
+    → Follows s t more
+    → Suits c types t
+    → Suits c types s
+suited {c} it h = record {
+  terms = it.fits c h.terms;
+  word = h.word;
+  locals = ap (map ty_of) (sym it.types) ∙ h.locals;
+}
+
+pub assigned_since : {s t : State} {more : List Local}
+    → Follows s t more
+    → drop (length s.assigned) t.assigned ≡ more
+assigned_since {s} {more} it =
+    ap (drop (length s.assigned)) it.assigned ∙ drop_joined s.assigned more
+
+pub ends_with : {more fewer : Facts} (goes_on : Bool)
+    → Implies more fewer
+    → Covers (only_if goes_on more) (some fewer)
+ends_with true h = h
+ends_with false _ = tt
+
+pub ends_if : {more fewer : Facts} (goes_on : Bool)
+    → (goes_on ≡ true → Implies more fewer)
+    → Covers (only_if goes_on more) (some fewer)
+ends_if true h = h refl
+ends_if false _ = tt
+
+pub covers_itself : (it : Ending) → Covers it it
+covers_itself none = tt
+covers_itself (some _) = implies_itself
+
+pub stands_among : {c : Context} {types : List Ty} {s : State} {a b : Operand}
+    → Suits c types s
+    → Replaced (types_of s.knowledge) (facts_at s) a b
+    → Replaced types (facts_at s) a b
+stands_among {s} {a} {b} suits = subst (λ it. Replaced it (facts_at s) a b) suits.locals
+
+pub expects_less :
+    {exits : List Ending} {exited : List Bool} {kept : ℕ → Facts} {more fewer : Facts}
+    → Implies more fewer
+    → Expects exits exited kept fewer
+    → Expects exits exited kept more
+expects_less implies it = record {
+  each = λ depth level wanted a b d.
+      covers_less true wanted (implies_each implies_itself implies)
+        (it.each depth level wanted a b d);
+}
+
+mod _ {s t u : State} {a b : List Local} {exits : List Ending} (first : Follows s t a)
+    (second : Follows t u b)
+    (expects : Expects exits u.exited u.kept (forget_all (a ++ b) (facts_at s))) where
+  pub expects_first : Expects exits t.exited t.kept (forget_all a (facts_at s))
+  expects_first =
+      let it =
+        expects_less (forgets_some b (forget_all a (facts_at s)))
+          (subst (Expects exits u.exited u.kept) (forget_all-joined a b (facts_at s)) expects) in
+      record {
+        each = λ depth level wanted p q found.
+            covers_less true wanted (implies_each (second.kept level q) implies_itself)
+              (it.each depth level wanted (p ∙ sym second.depth) (second.exited level q) found);
+      }
+
+  pub expects_second : Expects exits u.exited u.kept (forget_all b (facts_at t))
+  expects_second =
+      expects_less (forgets_alike b first.survive)
+        (subst (Expects exits u.exited u.kept) (forget_all-joined a b (facts_at s)) expects)
+
+lowered : (flags : List Bool) (level other : ℕ)
+    → (length (set flags level false) ≡ length flags)
+      × (¬ (other ≡ level) → get_or (set flags level false) other false ≡ get_or flags other false)
+lowered [] _ _ = (refl, λ _. refl)
+lowered (_ ∷ _) zero zero = (refl, λ differs. absurd (differs refl))
+lowered (_ ∷ _) zero (suc _) = (refl, λ _. refl)
+lowered (_ ∷ rest) (suc level) zero = (ap suc (lowered rest level 0).0, λ _. refl)
+lowered (_ ∷ rest) (suc level) (suc other) =
+    let it = lowered rest level other in
+    (ap suc it.0, λ differs. it.1 λ same. differs (ap suc same))
+
+-- Steps that go on come before the only exit.
+after_steps : {s t u : State} {a b : List Local} {level : ℕ} {exits : List Ending} {P Q : Type 0}
+    → Follows s t a
+    → Follows t u b
+    → (Expects exits t.exited t.kept (forget_all a (facts_at s)) → P → Q)
+    → IsOnlyExit t u b level exits P
+    → IsOnlyExit s u (a ++ b) level exits Q
+after_steps {s} {t} {u} {a} {b} {level} {exits} first second both it = record {
+  is_first = grind_qf only (first.exited level, it.is_first);
+  is_noted = it.is_noted;
+  holds = λ expects awaits.
+      let joined =
+        subst (Expects exits (set u.exited level false) u.kept) (forget_all-joined a b (facts_at s))
+          expects in
+      let early = expects_less (forgets_some b (forget_all a (facts_at s))) joined in
+      both
+        (record {
+          each = λ depth other wanted p q found.
+              let flags = lowered u.exited level other in
+              let differs : ¬ (other ≡ level) = grind_qf only (q, it.is_first) in
+              covers_less true wanted (implies_each (second.kept other q) implies_itself) (
+                early.each depth other wanted (p ∙ sym second.depth ∙ sym flags.0)
+                  (flags.1 differs ∙ second.exited other q) found);
+        })
+        (it.holds (expects_less (forgets_alike b first.survive) joined) awaits);
+}
+
+pub no_steps : (s : State) → Steps s s true skip skip
+no_steps s = record {
+  by = record {
+    more = [];
+    follows = follows_with s s.terms λ _ h. h;
+    holds = λ _ _ _ _ _. nothing_left;
+  };
+  at_exit = λ never. absurd (true≢false never);
+}
+
+pub steps_twice : {s t u : State} {goes_on : Bool} {a a' b b' : Body}
+    → Steps s t true a a'
+    → Steps t u goes_on b b'
+    → Steps s u goes_on (append a b) (append a' b')
+steps_twice first second =
+    let p = first.by.follows in
+    let q = second.by.follows in
+    record {
+      by = record {
+        more = first.by.more ++ second.by.more;
+        follows = follows_twice p q;
+        holds = λ c types exits suits expects.
+            in_turn (first.by.holds c types exits (suited q suits) (expects_first p q expects))
+              (second.by.holds c types exits suits (expects_second p q expects));
+      };
+      at_exit = λ stops level is c types exits suits.
+          after_steps p q
+            (λ expects. in_turn (first.by.holds c types exits (suited q suits) expects))
+            (second.at_exit stops level is c types exits suits);
+    }
+
+pub steps_in_turns : {s t u : State} {goes_on : Bool} {old rest a b : Body}
+    → Steps s t true (block old ⨾ skip) a
+    → Steps t u goes_on (loop old ⨾ rest) b
+    → Steps s u goes_on (loop old ⨾ rest) (append a b)
+steps_in_turns first second =
+    let p = first.by.follows in
+    let q = second.by.follows in
+    record {
+      by = record {
+        more = first.by.more ++ second.by.more;
+        follows = follows_twice p q;
+        holds = λ c types exits suits expects.
+            of_turn (first.by.holds c types exits (suited q suits) (expects_first p q expects))
+              (second.by.holds c types exits suits (expects_second p q expects));
+      };
+      at_exit = λ stops level is c types exits suits.
+          after_steps p q
+            (λ expects. of_turn (first.by.holds c types exits (suited q suits) expects))
+            (second.at_exit stops level is c types exits suits);
+    }
+
+pub steps_by : {s t : State} {goes_on : Bool} {old new : Body} (other other' : Body)
+    → Steps s t goes_on old new
+    → ((c : Context) (types : List Ty) (exits : List Ending)
+        → Suits c types s
+        → Propagated c types types exits (facts_at s) old new (only_if goes_on (facts_at t))
+        → Propagated c types types exits (facts_at s) other other' (only_if goes_on (facts_at t)))
+    → Steps s t goes_on other other'
+steps_by _ _ it each = record {
+  by = record {
+    more = it.by.more;
+    follows = it.by.follows;
+    holds = λ c types exits suits expects.
+        each c types exits (suited it.by.follows suits) (it.by.holds c types exits suits expects);
+  };
+  at_exit = λ stops level is c types exits suits.
+      let only = it.at_exit stops level is c types exits suits in
+      record {
+        is_first = only.is_first;
+        is_noted = only.is_noted;
+        holds = λ expects awaits.
+            each c types exits (suited it.by.follows suits) (only.holds expects awaits);
+      };
+}
+
+-- ---- Leaves
+
+abbrev pub Rule : State → Context → (old new : Body) → Ending → Type 0
+Rule s c old new after =
+    (exits : List Ending)
+    → Propagated c (types_of s.knowledge) (types_of s.knowledge) exits (facts_at s) old new after
+
+by_rule : {s t : State} {more : List Local} {old new : Body} (goes_on : Bool)
+    → (goes_on ≡ false → t.fresh ≡ None)
+    → Follows s t more
+    → ((c : Context)
+        → Terms.Fits c t.terms
+        → word_width c ≡ 64
+        → Rule s c old new (only_if goes_on (facts_at t)))
+    → Steps s t goes_on old new
+by_rule {s} {t} {more} {old} {new} goes_on settled follows rule = record {
+  by = record {
+    more = more;
+    follows = follows;
+    holds = λ c types exits suits _.
+        let h = suited follows suits in
+        subst (λ it. Propagated c it it exits (facts_at s) old new (only_if goes_on (facts_at t)))
+          h.locals (rule c suits.terms h.word exits);
+  };
+  at_exit = λ stops _ is. absurd (cc only (settled stops, is));
+}
+
+pub keeping : (s : State) (terms : Terms.Known) (old new : Body)
+    → Learns s.terms terms (λ c. word_width c ≡ 64 → Rule s c old new (some (facts_at s)))
+    → Steps s (record s { terms = terms }) true old new
+keeping s terms _ _ learns =
+    by_rule true (λ never. absurd (true≢false never)) (follows_with s terms λ c h. (learns c h).0)
+      λ c h. (learns c h).1
+
+recorded : {x : Local} {fact : Recorded} (s t : State)
+    → Records x fact s t
+    → Follows s t [ x ] × (facts_at t ≡ after_assigning x fact (facts_at s))
+recorded {x} {fact} s _ ((previous, pushed), same) =
+    let event : Event = record {
+      local = x;
+      is_assignment = true;
+      fact = fact;
+      previous = previous.0;
+      was_unnamed = previous.1;
+    } in
+    subst (λ (it : State). Follows s it [ x ] × (facts_at it ≡ after_assigning x fact (facts_at s)))
+      (sym (same ∙ ap (λ it. record (with_events s it) { assigned = s.assigned ++ [ x ] }) pushed))
+      (follows_by s s.terms [ event ] [ x ] (λ _ h. h) (assigning_keeps x fact (facts_at s)) _ refl,
+        refl)
+
+pub recording : (s t : State) (terms : Terms.Known) (x : Local) (fact : Recorded) (old new : Body)
+    → Records x fact (record s { terms = terms }) t
+    → Learns s.terms terms
+        (λ c. word_width c ≡ 64 → Rule s c old new (some (after_assigning x fact (facts_at s))))
+    → Steps s t true old new
+recording s t terms _ _ old new records learns =
+    let (follows, facts) = recorded (record s { terms = terms }) t records in
+    by_rule true (λ never. absurd (true≢false never))
+      (follows_twice (follows_with s terms λ c h. (learns c h).0) follows)
+      λ c h word.
+        subst (λ it. Rule s c old new (some it)) (sym facts)
+          ((learns c (subst (λ (it : State). Terms.Fits c it.terms) records.1 h)).1 word)
+
+pub assigning : (s t : State) (terms : Terms.Known) (x : Local) (fact : Recorded) (e g : Rvalue)
+    → NamesOwn (types_of s.knowledge) (assign x e)
+    → Records x fact (record s { terms = terms }) t
+    → Learns s.terms terms (λ c. Becomes c s.knowledge e g × Justifies c s.knowledge g fact)
+    → Steps s t true (assign x e ⨾ skip) (assign x g ⨾ skip)
+assigning s t terms x fact _ _ own records learns = recording s t terms x fact _ _ records λ c h.
+    let (fits, (becomes, justifies)) = learns c h in
+    (fits,
+      λ word _.
+        of_assign x (own_rvalue _ _ own.0.1 own.1 becomes.replaced) (becomes.simplified word)
+          (assigning_is_sound x fact (facts_at s) _ justifies.each))
+
+nothing_new : (x : Local) (facts : Facts) → Assigned x NothingNew facts (forget x facts)
+nothing_new x facts = assigning_is_sound x Recorded-variants.Unknown facts NothingNew λ _ h. h
+
+abbrev pub IsMapped : Knowledge → Statement → Body → Type 0
+IsMapped k = MapsLeaf (on_operands (Stands k)) Same
+
+abbrev pub settled : State → State
+settled s = record s { fresh = None }
+
+pub follows_settled :
+    {s t : State} {more : List Local} → Follows s t more → Follows s (settled t) more
+follows_settled it = record {
+  fits = it.fits;
+  types = it.types;
+  later = it.later;
+  events = it.events;
+  assigned = it.assigned;
+  survive = it.survive;
+  depth = it.depth;
+  exited = it.exited;
+  kept = it.kept;
+}
+
+pub plain_leaf : (s : State) (effect : Maybe Local × Bool)
+    → effect.0 ≡ None
+    → {leaf : Statement} {new : Body} → IsMapped s.knowledge leaf new
+    → HasEffect leaf effect × NamesOwn (types_of s.knowledge) leaf
+    → Steps s (settled s) effect.1 (leaf ⨾ skip) new
+plain_leaf s effect no_target = by_cases
+  where
+    keeps : (goes_on : Bool) {old new : Body}
+        → effect ≡ (None, goes_on)
+        → ((c : Context) → Rule s c old new (only_if goes_on (facts_at s)))
+        → Steps s (settled s) effect.1 old new
+    keeps goes_on {old} {new} same rule =
+        subst (λ (it : Maybe Local × Bool). Steps s (settled s) it.1 old new) (sym same)
+          (by_rule goes_on (λ _. refl) (follows_settled (follows_with s s.terms λ _ h. h))
+            λ c _ _. rule c)
+
+    by_cases : {leaf : Statement} {new : Body}
+        → IsMapped s.knowledge leaf new
+        → HasEffect leaf effect × NamesOwn (types_of s.knowledge) leaf
+        → Steps s (settled s) effect.1 (leaf ⨾ skip) new
+    by_cases maps_label h = keeps true h.0 λ _ _. of_label _
+    by_cases (maps_return r) h = keeps false h.0 λ _ _. of_return (r h.1.0.0)
+    by_cases maps_abort h = keeps false h.0 λ _ _. of_abort _
+    by_cases maps_unreachable h = keeps false h.0 λ _ _. of_unreachable
+    by_cases (maps_call _ _ _) h = absurd (cc only (h.0, no_target))
+    by_cases (maps_vector _ _ _) h = absurd (cc only (h.0, no_target))
+    by_cases (maps_bulk _ _) h = absurd (cc only (h.0, no_target))
+    by_cases _ h = absurd h.0
+
+pub defining_leaf : (s t : State) (effect : Maybe Local × Bool) (target : Local)
+    → effect.0 ≡ Some target
+    → Records target Recorded-variants.Unknown s t
+    → {leaf : Statement} {new : Body} → IsMapped s.knowledge leaf new
+    → HasEffect leaf effect × NamesOwn (types_of s.knowledge) leaf
+    → Steps s t true (leaf ⨾ skip) new
+defining_leaf s t effect target has_target records = by_cases
+  where
+    defines : {old new : Local → Statement} (x y : Local)
+        → effect.0 ≡ Some x
+        → x ≡ y
+        → DefinitionBy (Replaced (types_of s.knowledge) (facts_at s)) old new
+        → Steps s t true (old x ⨾ skip) (new y ⨾ skip)
+    defines {old} {new} x _ is_target same definition =
+        let is_x : target ≡ x = cc only (has_target, is_target) in
+        subst₂ (λ a b. Steps s t true (old a ⨾ skip) (new b ⨾ skip)) is_x (is_x ∙ same)
+          (recording s t s.terms target Recorded-variants.Unknown _ _ records
+            λ _ h. (h, λ _ _. of_definition target definition (nothing_new target (facts_at s))))
+
+    by_cases : {leaf : Statement} {new : Body}
+        → IsMapped s.knowledge leaf new
+        → HasEffect leaf effect × NamesOwn (types_of s.knowledge) leaf
+        → Steps s t true (leaf ⨾ skip) new
+    by_cases (maps_call {x} {y} {old} {olds} local callee each) (h, ((_, named), passed)) =
+        let (first, rest) = all_parts _ (callee_operands old) olds named in
+        defines x y h local (
+          in_call
+            (own_callee _ _ first passed (callee_by (Stands s.knowledge) _ (λ _ _ r. r) callee))
+            (own_operands _ _ rest (each_of_pairs (λ _ _ r. r) each)))
+    by_cases (maps_vector {x} {y} local works same) (h, ((_, named), _)) = defines x y h local (
+        in_vector (
+          vector_more _ (λ _ _ own r. r own)
+            (λ e _ on_lanes own r.
+              own_rvalue _ _ own (lane_passes_nothing _ e on_lanes)
+                (rvalue_by (Stands s.knowledge) _ (λ _ _ it. it) r))
+            same works named))
+    by_cases (maps_bulk {x} {y} {op} local each) (h, ((_, named), _)) =
+        defines x y h local (in_bulk op (own_operands _ _ named (each_of_pairs (λ _ _ r. r) each)))
+    by_cases _ h = absurd (grind_qf only (h.0, has_target))
+
+pub knowing_lanes : (s t : State) (x : Local) (a b : Operand) (numbers : List ℕ)
+    → Replaced (types_of s.knowledge) (facts_at s) a b
+    → IsBuiltOf (facts_at s) b numbers
+    → Records x (Recorded-variants.Numbers numbers) s t
+    → Steps s t true (vector x (from_array a) ⨾ skip) (vector x (from_array b) ⨾ skip)
+knowing_lanes s t x a _ numbers r (array, variant, fields, same, built, are_numbers) records =
+    subst (λ it. Steps s t true (vector x (from_array a) ⨾ skip) (vector x (from_array it) ⨾ skip))
+      (sym same)
+      (recording s t s.terms x (Recorded-variants.Numbers numbers) _ _ records λ _ h. (h,
+        λ _ _.
+          of_known_lanes x array variant fields numbers
+            (subst (Replaced (types_of s.knowledge) (facts_at s) a) same r) built are_numbers
+            (assigning_is_sound x (Recorded-variants.Numbers numbers) (facts_at s) _
+              λ _ claimed. elim claimed [ inl is ↦ sym is | inr never ↦ absurd never ])))
+
+pub folding_lanes : (s t : State) (x : Local) (ty : Ty) (old : VectorOp) (lanes : List Lane)
+    → get_elem? (types_of s.knowledge) x ≡ some ty
+    → Terms.Knows s.terms (λ c. word_width c ≡ 64 → FillsWith c s.knowledge old ty lanes)
+    → Records x (Recorded-variants.Lanes lanes) s t
+    → NamesOwn (types_of s.knowledge) (vector x old)
+    → {new : Body} → IsMapped s.knowledge (vector x old) new
+    → Steps s t true (vector x old ⨾ skip) new
+folding_lanes s t x ty old lanes declared fills records ((_, named), _)
+      (maps_vector {new} local works same) =
+    subst (λ y. Steps s t true (vector x old ⨾ skip) (vector y new ⨾ skip)) local
+      (recording s t s.terms x (Recorded-variants.Lanes lanes) _ _ records λ c h. (h,
+        λ word _.
+          let (lane, is_vector, gives) = fills c h word in
+          of_folded_lanes x ty lane (map operand_of lanes)
+            (vector_more _ (λ _ _ own r. r own)
+              (λ e _ on_lanes own r.
+                own_rvalue _ _ own (lane_passes_nothing _ e on_lanes)
+                  (rvalue_by (Stands s.knowledge) _ (λ _ _ it. it) r))
+              same works named)
+            declared (rw (length-map lanes operand_of) is_vector) gives
+            (assigning_is_sound x (Recorded-variants.Lanes lanes) (facts_at s) _
+              λ _ claimed. elim claimed [ inl is ↦ sym is | inr never ↦ absurd never ])))
+
+pub shuffling : (s t : State) (x : Local) {a a' b b' c c' : Operand} (numbers : List ℕ)
+    → Replaced (types_of s.knowledge) (facts_at s) a a'
+    → Replaced (types_of s.knowledge) (facts_at s) b b'
+    → Replaced (types_of s.knowledge) (facts_at s) c c'
+    → AreIndicesIn (facts_at s) c' numbers
+    → Records x Recorded-variants.Unknown s t
+    → Steps s t true (vector x (shuffle_by a b c) ⨾ skip) (vector x (shuffle a' b' numbers) ⨾ skip)
+shuffling s t x {c} numbers first second third (indices, same, knows) records =
+    recording s t s.terms x Recorded-variants.Unknown _ _ records λ _ h. (h,
+      λ _ _.
+        of_known_shuffle x indices numbers first second
+          (subst (Replaced (types_of s.knowledge) (facts_at s) c) same third) knows
+          (nothing_new x (facts_at s)))
+
+pub storing_steps :
+    {u : State} {goes_on : Bool} {old new : Body} (s t : State) (x : Local) (ty : Ty)
+    {hint : Written}
+    → Records x (Recorded-variants.Storage hint) s t
+    → Steps t u goes_on old new
+    → Steps s u goes_on (with_storage x ty old ⨾ skip) (with_storage x ty new ⨾ skip)
+storing_steps s t x ty records inner =
+    let (follows, facts) = recorded s t records in
+    record {
+      by = record {
+        more = x ∷ inner.by.more;
+        follows = follows_twice follows inner.by.follows;
+        holds = λ c types exits suits expects.
+            of_storage x ty
+              (subst (Assigned x NothingNew (facts_at s)) (sym facts) (nothing_new x (facts_at s)))
+              (inner.by.holds c types exits suits
+                (expects_second follows inner.by.follows expects));
+      };
+      at_exit = λ stops level is c types exits suits.
+          after_steps follows inner.by.follows
+            (λ _.
+              of_storage x ty (
+                subst (Assigned x NothingNew (facts_at s)) (sym facts)
+                  (nothing_new x (facts_at s))))
+            (inner.at_exit stops level is c types exits suits);
+    }

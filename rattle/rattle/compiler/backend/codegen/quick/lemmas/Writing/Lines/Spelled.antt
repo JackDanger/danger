@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the words that a program computes with to the numbers in a core, and back.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use Has, word_at
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Meaning use
+    State, float, gives_float, has_class, is_as, mark_of, number, value, word
+from Rattle.flat_ir.specs.Operators use is_wide
+from Rattle.flat_ir.specs.Program use Placement, Program, op_at
+from Rattle.flat_ir.specs.Words use
+    Word, digit, ends_at, is_blank, is_marked, low_part, number_in, plain, settled, target_of,
+    unknown, unless_blank
+from Rattle.flat_ir.types use Op
+from Rattle.flat_machine.specs.Internal.Shows use Spells
+from Rattle.flat_rules.specs.Lemmas.Words use
+    byte_or, no_digit_beyond, settled_as_digits, spells_number, zero_beyond, zero_byte
+from Rattle.flat_stages.specs.Building use IsMore
+from Rattle.x64.specs.State use Core
+from Rattle.x64_refinement.specs.Lemmas.Values use bytes_of_low_part, low_part_of_bytes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use is_some, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from native.Bool use all_below_of_forall, ltb, of_all_below
+from native.Nat use mod-eq_of_lt, mod-le, mod-lt, mod-mod, one-le-pow
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `bind_found`, with its parts as variables.
+pub after : {A B Goal : Type 0} (first : Option A) (rest : A → Option B) {b : B}
+    → (first >>= rest) ≡ some b
+    → ((a : A) → first ≡ some a → rest a ≡ some b → Goal)
+    → Goal
+after first rest found then =
+    let (a, is_first, is_rest) = bind_found first rest found in then a is_first is_rest
+
+-- ## Marks
+
+pub has_no_mark : (it : Word) → is_marked 8 it ≡ false → (i : ℕ) → i < 8 → (it i).mark ≡ none
+has_no_mark it unmarked i inside =
+    let each = of_all_below 8 (λ index. not (is_some (it index).mark)) (grind_qf only unmarked) in
+    grind_qf only (each i inside)
+
+pub is_unmarked : (it : Word) → ((i : ℕ) → i < 8 → (it i).mark ≡ none) → is_marked 8 it ≡ false
+is_unmarked it each = ap not (
+    all_below_of_forall 8 (λ index. not (is_some (it index).mark))
+      λ i inside. rw (each i inside) refl)
+
+pub has_no_target : (it : Word) → is_marked 8 it ≡ false → target_of it ≡ none
+has_no_target it unmarked = rw (has_no_mark it unmarked 0 omega) refl
+
+-- ## Spelling
+
+pub spelled_number : (width actual n : ℕ) (it : Word)
+    → width ≤ 8
+    → Spells actual it
+    → number_in width it ≡ some n
+    → n ≡ actual % 256 ^ width
+spelled_number width actual n it short spells found =
+    let (digits, small) = spells_number width n it found in
+    sym (mod-eq_of_lt small)
+    ∙ low_part_of_bytes width n actual λ i inside.
+      let (own, is_known, same) = digits i inside in
+      sym same ∙ sym (spells.1 i own (omega only (inside, short)) is_known)
+
+-- Settled with the core's own word, it is that word.
+pub settles_as_spelled : (width actual : ℕ) (it : Word)
+    → width ≤ 8
+    → Spells actual it
+    → settled width it actual ≡ actual % 256 ^ width
+settles_as_spelled width actual it short spells =
+    settled_as_digits width it actual actual λ i inside. by_bits i inside _ refl
+  where
+    by_bits : (i : ℕ)
+        → i < width
+        → (bits : Option ℕ) → (it i).bits ≡ bits
+        → byte_or (it i) (digit actual i) ≡ digit actual i
+    by_bits _ _ none missing = rw missing
+    by_bits i inside (some n) found =
+        rw found (sym (spells.1 i n (omega only (inside, short)) found))
+
+pub spells_unknown : (actual : ℕ) → Spells actual unknown
+spells_unknown _ = (refl, λ _ _ _ never. cc)
+
+pub spells_plain : (actual n : ℕ) → actual % 256 ^ 8 ≡ n % 256 ^ 8 → Spells actual (plain n)
+spells_plain actual n same = (refl,
+    λ i own inside is_digit.
+      let is_own : digit n i ≡ own = some-injective _ _ is_digit in
+      let alike : digit actual i ≡ digit n i = bytes_of_low_part 8 actual n same i inside in
+      omega only (is_own, alike))
+
+pub spells_less :
+    (actual : ℕ) (less more : Word) → IsMore less more → Spells actual more → Spells actual less
+spells_less actual less more is_more spells = (is_unmarked less λ i inside. by_mark i inside _ refl,
+    λ i n inside is_known.
+      let (own, still, same) = is_more.bits i n inside is_known in
+      spells.1 i own inside still ∙ same)
+  where
+    by_mark : (i : ℕ) → i < 8 → (mark : Option ℕ) → (less i).mark ≡ mark → (less i).mark ≡ none
+    by_mark _ _ none unmarked = unmarked
+    by_mark i inside (some object) marked =
+        absurd (cc only (is_more.marks i object inside marked, has_no_mark more spells.0 i inside))
+
+-- The low bytes are one number's, and the others are another's.
+pub spells_parts : (width actual low high : ℕ) (it above : Word)
+    → Spells low it × (actual % 256 ^ width ≡ low % 256 ^ width)
+    → Spells high above × ((i : ℕ) → width ≤ i → i < 8 → digit actual i ≡ digit high i)
+    → Spells actual (low_part width it above)
+spells_parts width actual low _ it above (spells, same) (spells_above, beyond) =
+    (is_unmarked (low_part width it above) λ i inside.
+        by_test (ltb i width) (λ early. rw early (has_no_mark it spells.0 i inside))
+          λ late. rw late (has_no_mark above spells_above.0 i inside),
+      λ i n inside is_known.
+        by_test (ltb i width)
+          (λ early.
+            bytes_of_low_part width actual low same i (grind_qf only early)
+            ∙ spells.1 i n inside (rw early at is_known))
+          λ late.
+            beyond i (grind_qf only late) inside ∙ spells_above.1 i n inside (rw late at is_known))
+
+pub spells_low_part : (width actual low : ℕ) (it : Word)
+    → Spells low it
+    → actual % 256 ^ width ≡ low % 256 ^ width
+    → Spells actual (low_part width it unknown)
+spells_low_part width actual low it spells same =
+    spells_parts width actual low actual it unknown (spells, same)
+      (spells_unknown actual, λ _ _ _. refl)
+
+pub spells_unless_blank : (width actual : ℕ) (source made : Word)
+    → Spells actual made
+    → Spells actual (unless_blank width source made)
+spells_unless_blank width actual source _ spells =
+    by_test (is_blank width source) (λ blank. rw blank (spells_unknown actual))
+      λ other. rw other spells
+
+pub spelled_fits : (class actual : ℕ) (it : Word)
+    → actual < 2 ^ 64
+    → Spells actual it
+    → ends_at class it ≡ true
+    → actual < 256 ^ class
+spelled_fits class actual it fits spells ends =
+    let low = actual % 256 ^ class in
+    let small : low < 256 ^ class = mod-lt actual (omega only (one-le-pow class 256 omega)) in
+    let same : actual % 256 ^ 8 ≡ low % 256 ^ 8 = low_part_of_bytes 8 actual low λ i inside.
+      by_test (ltb i class)
+        (λ early.
+          bytes_of_low_part class actual low (sym (mod-mod actual (256 ^ class))) i
+            (grind_qf only early))
+        λ late.
+          let beyond : class ≤ i = grind_qf only late in
+          let (own, is_known, is_zero) =
+            zero_byte (it i) (zero_beyond class i it ends beyond inside) in
+          spells.1 i own inside is_known
+          ∙ is_zero
+          ∙ sym (no_digit_beyond class low i small beyond) in
+    omega only (same, small, fits, mod-le actual (256 ^ class))
+
+-- A word with a known first byte has to end at its class.
+pub fits_class :
+    (program : Program) (placement : Placement) (now : State) (op : Op) (actual first : ℕ)
+    (it : Word)
+    → gives_float program placement now op ≡ false
+    → has_class program placement now op it ≡ true
+    → (it 0).bits ≡ some first
+    → (actual < 2 ^ 64) × Spells actual it
+    → actual < 256 ^ op.class
+fits_class _ _ _ op actual _ it is_word has known (fits, spells) =
+    let not_blank : is_blank 8 it ≡ false =
+      by_test (is_blank 8 it)
+        (λ blank.
+          let each =
+            of_all_below 8 (λ i. not (is_some (it i).bits || is_some (it i).mark)) blank 0 omega in
+          absurd (cc only (rw known at each)))
+        λ other. other in
+    let ends : ends_at op.class it ≡ true = by_both _ _ (rw (is_word, not_blank) at has) in
+    spelled_fits op.class actual it fits spells ends
+  where
+    by_both : (small ends : Bool) → small && (ends || false) ≡ true → ends ≡ true
+    by_both _ _ both = grind_qf only both
+
+-- ## Operands
+
+mod _ {program : Program} {placement : Placement} {now : State} {core : Core} {index : ℕ}
+    {place : Place} (has : Has program placement now core index place) where
+  pub has_word : (it : Word)
+      → word program placement now index ≡ some it
+      → Spells (word_at core place) it × (word_at core place < 256 ^ (op_at program index).class)
+  has_word it found =
+      has.spells it (bind_found (only_if (is_as program placement false index) tt) _ found).2
+
+  pub has_number : (width n : ℕ)
+      → width ≤ 8
+      → number program placement now width index ≡ some n
+      → n ≡ word_at core place % 256 ^ width
+  has_number width n short found =
+      let (it, is_word, is_number) = bind_found (word program placement now index) _ found in
+      spelled_number width _ n it short (has_word it is_word).0 is_number
+
+  pub has_float : (width n : ℕ)
+      → float program placement now width index ≡ some n
+      → (is_wide width ≡ true) × (n ≡ word_at core place % 256 ^ width)
+  has_float width n found =
+      let test = is_as program placement true index && is_wide width in
+      let (_, fits, rest) = bind_found (only_if test tt) _ found in
+      let (it, is_value, is_number) = bind_found (value program placement now index) _ rest in
+      let wide : is_wide width ≡ true = grind_qf only fits in
+      (wide, spelled_number width _ n it (grind_qf only wide) (has.spells it is_value).0 is_number)
+
+  pub has_no_object : mark_of program placement now index ≡ none
+  has_no_object = by_value _ refl
+    where
+      by_value : (found : Option Word)
+          → value program placement now index ≡ found
+          → mark_of program placement now index ≡ none
+      by_value none found = rw found refl
+      by_value (some it) found = rw found (has_no_target it (has.spells it found).0.0)

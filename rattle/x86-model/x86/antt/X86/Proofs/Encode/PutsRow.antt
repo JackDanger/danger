@@ -1,0 +1,344 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Ends of lines that read in their own way.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size32Up, bits as Size-bits}
+use X86.Config.Choice.{Choice}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM}
+use X86.Decode.Field as DecField
+use X86.Decode.SimdField as DecSimdField
+use X86.Encode.Field as EncField
+use X86.Encode.Form
+use X86.Encode.Form.{Form}
+use X86.Encode.Operands.{
+  Need, Operands, RegField, RegField-number as Operands-RegField-number, RmField,
+  RmField-register as Operands-RmField-register, blank as Operands-blank, join as Operands-join,
+  merge as Operands-merge,
+}
+use X86.Encode.Prefixes
+use X86.Encode.SimdField as EncSimdField
+use X86.Init.{
+  Option, [], addNat, eqBits, eqNat, id, mulNat, none, refl, some, true, !◌, ◌#◌, ◌*◌, ◌++◌, ◌+◌,
+  ◌==◌, ◌∷◌, ◌≡◌,
+}
+use X86.Proofs.Encode.Address.{monad, run_bind}
+use X86.Proofs.Encode.Feed.{bits}
+use X86.Proofs.Encode.PutsConstant.{Puts-floatPredicate, Puts-imm8}
+use X86.Proofs.Encode.PutsGeneral.{Puts-narrowed}
+use X86.Proofs.Encode.PutsOperand.{Puts-skipOperand_register, Puts-vecReg, Puts-vvvvVec}
+use X86.Proofs.Encode.PutsPrefix.{
+  Carries-sized, Finds-length, Puts-mergeMask, Puts-noRounding, Puts-opSize32or64, Puts-sae,
+  Twin-sae,
+}
+use X86.Proofs.Encode.PutsRule.{
+  Puts-next, Puts-of, Puts-still, Reads-isRegister, Steps-done, Steps-to, Twin-next, Twins-done,
+  Twins-to, rules, sides,
+}
+use X86.Proofs.Encode.PutsVector.{Puts-floatScalar, Puts-maskReg, Twin-floatScalar, scalarSlots}
+use X86.Proofs.Encode.Reads.{
+  Carries, Ctx, Ctx-stateWith, Finds, Finds-bind, Finds-mono, Pos, Pos-sawModrm, Puts, Puts-bind,
+  Puts-last, Puts-map, Puts-skip, Puts-to, Puts-widen, Reads, Reads-bind, Reads-head, Reads-modrm,
+  Reads-pure, Reads-require, Reads-to, Twin, relax,
+}
+use X86.Proofs.Encode.Slots.{
+  Only-blank, Only-both, Slot, Slots, apart, apart_out, blank_merge, immSlots, inRmSlots,
+  merge_join, regSlots, rmSlots, seq, sizeSlots,
+}
+use X86.State.Regs.{Gpr, KReg, VReg}
+use X86.Std.BitVec
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{
+  FloatScalar, Half, Length, Merged, Packed, RegImm, Unmasked, VecMem, Writemask,
+}
+use X86.Syntax.Simd.{
+  Crypto, FloatPredicate, IeeePrecision, SimdFloat, SimdMove, Sm3Op, SsePrecision,
+}
+use X86.Syntax.System.{SystemInstr}
+use X86.Syntax.VecShape.{Half-index}
+use std.Path.{ap, ap₂, subst, sym}
+
+-- `x` acts as `m` where the form holds `o`.
+like : {α : Type 0} {U : Slots} {o : Operands} {m x : DecodeM α} {a : α}
+    → Puts U m a o
+    → ((f : Form) (c : Ctx f) (p q : Pos) (b : α)
+        → Carries c U o
+        → Reads c m p b q
+        → Reads c x p b q)
+    → Puts U x a o
+like h k = record {
+  only = h.only;
+  finds = λ f c p r x e i.
+      let (b, (q, (y, (z, s)))) = h.finds f c p r x e i in (b, (q, (y, (k f c p q b x z, s))));
+}
+
+module _ {f : Form} (c : Ctx f) (e : f.operands.rm ≡ some (RmField.reg (RegField.plain 0))) where
+  zero_rm : (Bits.field c.m 6 2 ≡ 3) × (Bits.field c.m 0 3 ≡ 0)
+  unfolding sides Form.rm Operands-RmField-register Operands-RegField-number
+  zero_rm = let n = c.notMem (simp e) in (n.0, simp e at n.1.0)
+
+  skips : (p : Pos) → Reads c DecodeM.skipOperand p tt (Pos-sawModrm p)
+  unfolding sides Form.rm DecodeM.skipOperand DecodeM.regOrMem
+  skips p = Reads-bind _ (Reads-to {b = true} (Reads-isRegister (simp e)) (simp e)) Reads-pure
+
+  skipped : {α : Type 0} {p q : Pos} (m : DecodeM α) {a : α}
+      → Reads c (DecodeM.◌>>=◌ DecodeM.skipOperand λ _. m) p a q
+      → Reads c m (Pos-sawModrm p) a q
+  skipped {p} m x = record { out = rw (run_bind, (skips p).out) at x.out }
+
+pub Puts-Row-bfloat16 :
+    {α : Type 0} {U : Slots} {o : Operands} {m : DecodeM α} {a : α} (h : Puts U m a o)
+    → Puts U
+        (DecodeM.◌>>=◌ DecodeM.hasEmbeddedRounding
+          λ x. DecodeM.◌>>=◌ (DecodeM.require (! x)) λ _. m)
+        a
+        (Operands-merge (EncField.needing Need.noRounding) o)
+unfolding rules
+Puts-Row-bfloat16 h = Puts-bind _ Puts-noRounding (unfold monad in h) refl
+
+pub Twin-Row-bfloat16 : {α : Type 0} {U : Slots} {o : Operands} {m : DecodeM α} (h : Twin U m o)
+    → Twin U
+        (DecodeM.◌>>=◌ DecodeM.hasEmbeddedRounding
+          λ x. DecodeM.◌>>=◌ (DecodeM.require (! x)) λ _. m)
+        (Operands-merge (EncField.needing Need.noRounding) o)
+unfolding rules sides relax Operands-merge
+Twin-Row-bfloat16 h = record {
+  only = Only-both Puts-noRounding.only h.only refl;
+  finds =
+      Finds-bind _ _ _ Puts-noRounding.finds (λ b e. rw e unfold monad in h.finds)
+        Puts-noRounding.only h.only refl;
+}
+
+pub Puts-Row-jmpabs :
+    {α : Type 0} {U : Slots} {o : Operands} {m : DecodeM α} {a : α} (h : Puts U m a o)
+    (k : apart [ Slot.addr ] U ≡ true)
+    → Puts
+        (seq [ Slot.addr ] U)
+        (DecodeM.◌>>=◌ DecodeM.head λ x. DecodeM.◌>>=◌ (DecodeM.require (! x.prefix67)) λ _. m)
+        a o
+unfolding sides monad Ctx-stateWith Form.head
+Puts-Row-jmpabs {m} h =
+    let test : Puts [ Slot.addr ] (DecodeM.◌>>=◌ DecodeM.head λ x. DecodeM.require (! x.prefix67))
+        tt Operands-blank =
+      Puts-of id [] search refl λ f c p k. record { out = grind_qf k.same } in
+    Puts-skip (λ _. m) test h
+
+pub Puts-Row-ptwrite :
+    {α : Type 0} {U : Slots} {o : Operands} {a : α} (k : Size32Up → DecodeM α) (s : Size32Up)
+    (h : Puts U (k s) a o) (e : apart sizeSlots U ≡ true)
+    → Puts
+        (seq sizeSlots U)
+        (DecodeM.◌>>=◌ DecodeM.head λ x.
+          DecodeM.◌>>=◌ (DecodeM.require (! x.prefix66)) λ _. DecodeM.◌>>=◌ DecodeM.opSize32or64 k)
+        a
+        (Operands-merge (EncField.opSize32or64 s) o)
+unfolding rules sides Ctx-stateWith Operands-merge EncField.opSize32or64 EncField.opSize
+Puts-Row-ptwrite {o} k s h e =
+    let b = Puts-widen {U = sizeSlots} (Puts-opSize32or64 {s = s}) refl in
+    let n : o.size ≡ none = λ i. ((apart_out b.only h.only e Slot.size).0 refl i).size in
+    like (Puts-bind k b h e) λ f c p q a x r.
+      Reads-bind _ Reads-head
+        (Reads-bind _ (Reads-require (grind_qf ((Carries-sized x refl refl).1))) r)
+
+pub Puts-Row-tilezero :
+    {α : Type 0} {U : Slots} {o : Operands} {m : DecodeM α} {a : α} (h : Puts U m a o)
+    (k : apart inRmSlots U ≡ true)
+    → Puts
+        (seq inRmSlots U)
+        (DecodeM.◌>>=◌ DecodeM.modrm
+          λ x. DecodeM.◌>>=◌ (DecodeM.require (Bits.field x 0 3 == 0)) λ _. m)
+        a
+        (Operands-merge EncField.anyRegister o)
+unfolding rules sides Operands-merge EncField.anyRegister
+Puts-Row-tilezero {m} h k = like (Puts-bind (λ _. m) Puts-skipOperand_register h k) λ f c p q a x r.
+    let e = ap (λ o. o.rm) x.same in
+    Reads-bind _ (Reads-modrm (x.modrm refl))
+      (Reads-bind _ (Reads-require (rw (zero_rm c e).1)) (skipped c e m r))
+
+pub Puts-Row-hreset :
+    {α : Type 0} {U : Slots} {o : Operands} {m : DecodeM α} {a : α} (h : Puts U m a o)
+    (k : apart (Slot.reg ∷ inRmSlots) U ≡ true)
+    → Puts
+        (seq (Slot.reg ∷ inRmSlots) U)
+        (DecodeM.◌>>=◌ DecodeM.modrm λ x.
+          DecodeM.◌>>=◌
+            (DecodeM.mayRejectUnless Choice.hresetOperand (x == 0xC0 # 8))
+            λ _. DecodeM.◌>>=◌ DecodeM.skipOperand λ _. m)
+        a
+        (Operands-merge (EncField.inReg (RegField.plain 0)) (Operands-merge EncField.anyRegister o))
+unfolding rules sides bits Operands-merge EncField.inReg EncField.anyRegister Form.reg
+    Operands-RegField-number DecodeM.mayRejectUnless
+Puts-Row-hreset {o} {m} h k =
+    let reg : Puts [ Slot.reg ] (DecodeM.pure tt) tt (EncField.inReg (RegField.plain 0)) =
+      Puts-of id [] search refl λ _ _ _ _. Reads-pure in
+    let low : 0 + (0 + o.low) ≡ 0 + o.low = omega in
+    rw low (
+      like
+        (Puts-bind (λ _. m)
+          (Puts-bind (λ _. DecodeM.skipOperand) reg Puts-skipOperand_register refl) h k)
+        λ f c p q a x r.
+          let e = ap (λ o. o.rm) x.same in
+          let same : c.m == 0xC0 # 8 ≡ true =
+            grind_qf (zero_rm c e, c.digit, ap (λ o. o.reg) x.same, BitVec.toNat_lt c.m) in
+          let twice : Pos-sawModrm p ≡ Pos-sawModrm (Pos-sawModrm p) = grind_qf in
+          Reads-bind _ (Reads-modrm (x.modrm refl)) (
+            Reads-bind _ (rw same Reads-pure) (
+              Reads-bind _ (skips c e _) (
+                subst (λ t. Reads c m t a q) twice
+                  (skipped c e {p = p} {q = q} m {a = a} unfold monad in r)))))
+
+pub Puts-Row-uwrmsr : {v : Bits (Size-bits Size.b64)} {src : Gpr}
+    → Puts immSlots
+        (DecodeM.◌>>=◌
+          (DecField.unsigned 32)
+          λ x. DecodeM.pure (Instr.system (SystemInstr.uwrmsr (RegImm.imm (Bits.zext 0x40 x)) src)))
+        (Instr.system (SystemInstr.uwrmsr (RegImm.imm v) src))
+        (Operands-join [ EncField.narrowed 32 v ])
+unfolding rules
+Puts-Row-uwrmsr {v} {src} =
+    Puts-last (Puts-narrowed 32 v (λ x. Instr.system (SystemInstr.uwrmsr (RegImm.imm x) src)) refl)
+
+pub Puts-Row-urdmsr : {v : Bits (Size-bits Size.b64)} {dst : Gpr}
+    → Puts immSlots
+        (DecodeM.◌>>=◌
+          (DecField.unsigned 32)
+          λ x. DecodeM.pure (Instr.system (SystemInstr.urdmsr dst (RegImm.imm (Bits.zext 0x40 x)))))
+        (Instr.system (SystemInstr.urdmsr dst (RegImm.imm v)))
+        (Operands-join [ EncField.narrowed 32 v ])
+unfolding rules
+Puts-Row-urdmsr {v} {dst} =
+    Puts-last (Puts-narrowed 32 v (λ x. Instr.system (SystemInstr.urdmsr dst (RegImm.imm x))) refl)
+
+pub Puts-Row-insertps : {x : Merged Unit VecMem} {src dst : Bits 2} {zeroed : Bits 4}
+    → Puts immSlots
+        (DecodeM.◌>>=◌ DecField.imm8 λ c. DecodeM.pure (Instr.simdMove
+            (SimdMove.insertps x (Bits.slice c 6 2) (Bits.slice c 4 2) (Bits.slice c 0 4))))
+        (Instr.simdMove (SimdMove.insertps x src dst zeroed))
+        (Operands-join [ EncField.imm8 (BitVec.append (BitVec.append src dst) zeroed) ])
+unfolding rules bits BitVec.append
+Puts-Row-insertps {x} {src} {dst} {zeroed} =
+    let c = BitVec.append (BitVec.append src dst) zeroed in
+    let high = BitVec.toNat_lt src in
+    let mid = BitVec.toNat_lt dst in
+    let low = BitVec.toNat_lt zeroed in
+    Puts-last (
+      Puts-to (Puts-map _ Puts-imm8) λ i. Instr.simdMove (
+        SimdMove.insertps x (BitVec.ext (Bits.slice c 6 2) src omega i)
+          (BitVec.ext (Bits.slice c 4 2) dst omega i)
+          (BitVec.ext (Bits.slice c 0 4) zeroed omega i)))
+
+pub Puts-Row-dpp : {p : SsePrecision} {x : Packed ⊥} {a b : Bits 4}
+    → Puts immSlots
+        (DecodeM.◌>>=◌ DecField.imm8 λ c.
+          DecodeM.pure (Instr.simdFloat (SimdFloat.dpp p x (Bits.slice c 4 4) (Bits.slice c 0 4))))
+        (Instr.simdFloat (SimdFloat.dpp p x a b))
+        (Operands-join [ EncField.imm8 (BitVec.append a b) ])
+unfolding rules bits BitVec.append
+Puts-Row-dpp {p} {x} {a} {b} =
+    let high = BitVec.toNat_lt a in
+    let low = BitVec.toNat_lt b in
+    Puts-last (
+      Puts-to (Puts-map _ Puts-imm8) (
+        ap₂ (λ s t. Instr.simdFloat (SimdFloat.dpp p x s t)) (BitVec.ext _ _ omega)
+          (BitVec.ext _ _ omega)))
+
+pub Puts-Row-pclmulqdq : {x : Unmasked} {l r : Half}
+    → Puts immSlots
+        (DecodeM.◌>>=◌ DecField.imm8 λ c. DecodeM.pure (Instr.crypto
+            (Crypto.pclmulqdq x (DecSimdField.halfAt c 0) (DecSimdField.halfAt c 4))))
+        (Instr.crypto (Crypto.pclmulqdq x l r))
+        (Operands-join [ EncField.imm8 (Prefixes.byte (Half-index l + 16 * Half-index r)) ])
+unfolding rules bits DecSimdField.halfAt Half-index
+Puts-Row-pclmulqdq = Puts-last (Puts-to (Puts-map _ Puts-imm8) grind_qf)
+
+pub Puts-Row-sm3 : {n : Bits 5} {dst left : VReg} {src : VecMem}
+    → Puts
+        ((Slot.vvvv ∷ regSlots) ++ immSlots)
+        (DecodeM.◌>>=◌ DecField.imm8 λ x. DecodeM.◌>>=◌ DecField.vecReg λ x1.
+          DecodeM.◌>>=◌ DecField.vvvvVec λ x2.
+            DecodeM.pure (Instr.crypto (Crypto.sm3 (Sm3Op.rnds2 (Bits.slice x 1 5)) x1 x2 src)))
+        (Instr.crypto (Crypto.sm3 (Sm3Op.rnds2 n) dst left src))
+        (Operands-join [ EncField.imm8 (Prefixes.byte (2 * Bits.toNat n)), EncField.vecReg dst,
+          EncField.vvvvVec left ])
+unfolding rules bits
+Puts-Row-sm3 {n} {dst} {left} {src} =
+    Puts-to
+      (Steps-to
+        (Puts-next _ Puts-imm8 (Puts-next _ Puts-vecReg (Puts-next _ Puts-vvvvVec Steps-done)))
+        refl)
+      (ap (λ x. Instr.crypto (Crypto.sm3 (Sm3Op.rnds2 x) dst left src))
+        (BitVec.ext _ _ (omega (BitVec.toNat_lt n))))
+
+-- The length is read and dropped.
+any_length :
+    {α β : Type 0} {T U : Slots} {o o' : Operands} {b : β} (m : Length → DecodeM α)
+    (k : α → DecodeM β) (a : Length → α)
+    → ((l : Length) → Puts T (m l) (a l) o)
+    → ((l : Length) → Puts U (k (a l)) b o')
+    → apart T U ≡ true
+    → Puts (seq T U) (DecodeM.◌>>=◌ (DecodeM.◌>>=◌ DecodeM.length m) k) b (Operands-merge o o')
+unfolding rules
+any_length {T} {U} {o} {o'} {b} m k a x y ok =
+    let first : Finds T (DecodeM.◌>>=◌ DecodeM.length m) (λ v. (l : Length) × (v ≡ a l)) o =
+      rw (← blank_merge o) (
+        Finds-bind m _ _ Finds-length (λ l _. Finds-mono _ _ (x l).finds λ v e. (l, e)) Only-blank
+          (x Length.v128).only refl) in
+    record {
+      only = Only-both (x Length.v128).only (y Length.v128).only ok;
+      finds =
+          Finds-bind k _ _ first
+            (λ v e. subst (λ z. Finds U (k z) (◌≡ b) o') (sym e.1) (y e.0).finds)
+            (x Length.v128).only (y Length.v128).only ok;
+    }
+
+pub Puts-Row-cmpScalarToMask :
+    {q : FloatPredicate} {p : IeeePrecision} {k : Option Writemask} {dst : KReg} {left : VReg}
+    {right : FloatScalar}
+    → Puts
+        (Slot.imm ∷ scalarSlots (Slot.rounding ∷ rmSlots))
+        (DecodeM.◌>>=◌ (DecField.maskOperands (DecField.floatScalar DecField.sae)) λ v.
+          DecodeM.◌>>=◌ DecSimdField.floatPredicate λ x. DecodeM.pure (Instr.simdFloat
+              (SimdFloat.cmpScalarToMask x p v.mask v.dst v.left v.right)))
+        (Instr.simdFloat (SimdFloat.cmpScalarToMask q p k dst left right))
+        (Operands-join [ EncField.mergeMask k, EncField.maskReg dst, EncField.vvvvVec left,
+          EncField.floatScalar EncField.sae right, EncSimdField.floatPredicate q ])
+unfolding rules DecField.maskOperands
+Puts-Row-cmpScalarToMask = subst (Puts _ _ _) (sym (merge_join [ _, _, _, _ ] _)) (
+    Puts-widen
+      (any_length _ _ _
+        (λ l.
+          (Puts-next _ Puts-mergeMask (
+              Puts-next _ Puts-maskReg (
+                Puts-next _ Puts-vvvvVec
+                  (Puts-next _ (Puts-floatScalar _ (λ _. Puts-sae) refl refl) Steps-done)))).out
+            refl)
+        (λ l. Puts-last (Puts-map _ Puts-floatPredicate)) refl)
+      refl)
+
+pub Twin-Row-cmpScalarToMask :
+    (q : FloatPredicate) (p : IeeePrecision) (k : Option Writemask) (dst : KReg) (left : VReg)
+    (right : FloatScalar)
+    → Twin
+        (Slot.imm ∷ scalarSlots (Slot.rounding ∷ rmSlots))
+        (DecodeM.◌>>=◌ (DecField.maskOperands (DecField.floatScalar DecField.sae)) λ v.
+          DecodeM.◌>>=◌ DecSimdField.floatPredicate λ x. DecodeM.pure (Instr.simdFloat
+              (SimdFloat.cmpScalarToMask x p v.mask v.dst v.left v.right)))
+        (Operands-join [ EncField.mergeMask k, EncField.maskReg dst, EncField.vvvvVec left,
+          EncField.floatScalar EncField.sae right, EncSimdField.floatPredicate q ])
+unfolding rules DecField.maskOperands
+Twin-Row-cmpScalarToMask q p k dst left right =
+    let length : Twin [] DecodeM.length Operands-blank =
+      unfold relax Operands-blank in record { only = Only-blank; finds = Finds-length } in
+    subst (Twin _ _) (sym (merge_join [ _, _, _, _ ] _)) (
+      Twins-to
+        (Twin-next _
+          (subst (Twin (scalarSlots (Slot.rounding ∷ rmSlots)) _) (blank_merge _) (
+            Twins-to
+              (Twin-next _ length Length.v128 λ _. Puts-still _ Puts-mergeMask refl λ _.
+                Puts-still _ Puts-maskReg refl λ _. Puts-still _ Puts-vvvvVec refl λ _.
+                  Twin-next _ (Twin-floatScalar _ Twin-sae refl refl right) right λ _. Twins-done _)
+              refl))
+          (record { length = Length.v128; mask = k; dst = dst; left = left; right = right })
+          λ _. Puts-still _ Puts-floatPredicate refl λ _. Twins-done _)
+        refl)

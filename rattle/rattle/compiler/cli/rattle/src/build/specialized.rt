@@ -1,0 +1,269 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Specializes one crate of an incremental build, and only when the MIR that it reaches has changed.
+
+use crate::bodies::{explained, noted};
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::messages;
+use codegen::BuildError;
+use driver::{Edited, KeptBodies};
+use limits::CompilationConfig;
+use mir_library::{Bodies, Change, Loaded, Offer, Stock, StoredBodies, Visible};
+use object::Object;
+use objects::Policy;
+use pool::Pool;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// What a crate gives to those above it. It stays shared for as long as it is the same.
+pub type Export = Arc<Offer>;
+
+#[derive(Drop)]
+pub struct Specialized {
+    policy: Policy,
+    limits: CompilationConfig,
+    wants_notes: bool,
+    /// Its MIR. A built crate has none.
+    own: Option<Stock>,
+    /// Whether two of its items have one id, so that `own` lacks one.
+    has_clash: bool,
+    roots: Vec<ItemId>,
+    /// The ids that they lead to, which the export follows from.
+    exposed: HashSet<ItemId>,
+    pub by_batch: KeptBodies,
+    /// How that differs from what was last specialized, if that is known.
+    edited: Option<Vec<Change>>,
+    pub export: Export,
+    /// A built crate's export, encoded.
+    stored: Vec<u8>,
+    /// What it reached of the exports when it was last specialized.
+    reached: Option<Loaded>,
+    kept: objects::Kept,
+    object: Option<Arc<Object>>,
+}
+
+impl Specialized {
+    #[never_panics]
+    pub fn new(policy: Policy, arguments: &Arguments<'_>) -> Self {
+        let nothing = Bodies::new(Vec::new(), Vec::new(), Vec::new());
+        Specialized {
+            policy,
+            limits: arguments.limits,
+            wants_notes: arguments.wants_notes(),
+            own: None,
+            has_clash: false,
+            roots: Vec::new(),
+            exposed: HashSet::new(),
+            by_batch: KeptBodies::new(),
+            edited: None,
+            export: Arc::new(Offer::made(nothing)),
+            stored: Vec::new(),
+            reached: None,
+            kept: objects::Kept::new(),
+            object: None,
+        }
+    }
+
+    #[never_panics]
+    pub fn object(&self) -> Option<Arc<Object>> {
+        self.object.clone()
+    }
+
+    #[never_panics]
+    pub fn bodies(&self) -> Option<Bodies> {
+        Some(whole(&self.by_batch, self.own.as_ref()?))
+    }
+
+    #[never_panics]
+    pub fn take_edit(&mut self, edit: Edited) {
+        let Edited {
+            removed,
+            added,
+            changes,
+            rest,
+        } = edit;
+        let (own, changes) = match self.patched(&removed, &added, &rest) {
+            Some(own) => (own, Some(changes)),
+            None => (self.restocked(&rest), None),
+        };
+        if !self.keeps_export(&own, rest.roots(), &changes) {
+            self.roots = rest.roots().to_vec();
+            let (export, exposed) = own.export_from(self.roots.clone(), Visible::Generic);
+            self.exposed = exposed;
+            self.renew_export(export);
+        }
+        if !matches!(&changes, Some(all) if all.is_empty()) {
+            self.object = None;
+        }
+        self.edited = both(self.edited.take(), changes);
+        self.own = Some(own);
+    }
+
+    #[never_panics]
+    fn patched(&mut self, removed: &Bodies, added: &Bodies, rest: &Bodies) -> Option<Stock> {
+        let mut own = self.own.take()?;
+        let is_right = !self.has_clash
+            && own.has_externs(rest.foreign(), rest.linked())
+            && own.replace(removed, added);
+        is_right.then_some(own)
+    }
+
+    #[never_panics]
+    fn restocked(&mut self, rest: &Bodies) -> Stock {
+        let mut own = Stock::new(rest.foreign().to_vec(), rest.linked().to_vec());
+        let nothing = Bodies::new(Vec::new(), Vec::new(), Vec::new());
+        self.has_clash = !own.replace(&nothing, &whole(&self.by_batch, &own));
+        own
+    }
+
+    #[never_panics]
+    fn keeps_export(&self, own: &Stock, roots: &[ItemId], changes: &Option<Vec<Change>>) -> bool {
+        matches!(changes, Some(all) if self.roots.as_slice() == roots
+            && !mir_library::shows_changes(&self.export, &self.exposed, own, all, Visible::Generic))
+    }
+
+    #[never_panics]
+    fn renew_export(&mut self, export: Bodies) {
+        if let Some(old) = self.export.bodies()
+            && old.has_externs_of(&export)
+            && mir_library::changes_since(old, &export).is_empty()
+        {
+            return;
+        }
+        self.export = Arc::new(Offer::made(export));
+    }
+
+    #[never_panics]
+    pub fn set_stored(&mut self, export: StoredBodies) {
+        let bytes = encoding::to_bytes(&export);
+        if bytes.as_slice() != self.stored.as_slice() {
+            self.export = Arc::new(Offer::stored(export));
+            self.stored = bytes;
+        }
+    }
+
+    /// Whether it needs nothing, if the exports below are as they were.
+    #[never_panics]
+    pub fn is_specialized(&self) -> bool {
+        self.own.is_none() || (self.object.is_some() && self.reached.is_some())
+    }
+
+    #[never_panics]
+    pub fn may_be_stale(&self, below: &[Export]) -> bool {
+        let is_from_these = matches!(&self.reached, Some(it) if it.is_from(below));
+        self.own.is_some() && (self.object.is_none() || !is_from_these)
+    }
+
+    #[never_panics]
+    #[unconfined]
+    pub fn specialize(
+        &mut self,
+        name: &str,
+        below: Vec<Export>,
+        pool: &Pool,
+    ) -> Result<(), String> {
+        let had_reached = self.reached.is_some();
+        let outcome = self.try_to_specialize(name, below.clone(), pool);
+        if outcome.is_ok() || !had_reached {
+            return outcome;
+        }
+        // What earlier builds reached may be to blame. The failed try has dropped that.
+        self.try_to_specialize(name, below, pool)
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn try_to_specialize(
+        &mut self,
+        name: &str,
+        below: Vec<Export>,
+        pool: &Pool,
+    ) -> Result<(), String> {
+        let Some(own) = &self.own else {
+            return Ok(());
+        };
+        let (reached, changes) = reach(own, self.edited.take(), self.reached.take(), below)?;
+        if self.object.is_none() || !matches!(&changes, Some(all) if all.is_empty()) {
+            self.object = None;
+            let settings = objects::Settings {
+                crate_name: name,
+                policy: self.policy,
+                limits: self.limits,
+            };
+            let (kept, below) = (&mut self.kept, reached.stock());
+            let edited = match &changes {
+                Some(all) => kept.patch(settings, own, below, all, pool),
+                None => None,
+            };
+            let outcome = match edited {
+                Some(compiled) => Ok(compiled),
+                None => {
+                    let (all, lower) = (whole(&self.by_batch, own), [below.to_bodies()]);
+                    kept.renew(settings, &all, &lower, pool)
+                }
+            };
+            self.object = Some(worded(outcome, self.wants_notes)?);
+        }
+        self.reached = Some(reached);
+        self.edited = Some(Vec::new());
+        Ok(())
+    }
+
+    /// Drops the object if it may have more than a fresh one, and says whether it did.
+    #[never_panics]
+    pub fn drop_if_patched(&mut self) -> bool {
+        let is_patched = self.kept.is_patched();
+        if is_patched {
+            (self.kept, self.object) = (objects::Kept::new(), None);
+        }
+        is_patched
+    }
+}
+
+#[never_panics]
+fn both(earlier: Option<Vec<Change>>, later: Option<Vec<Change>>) -> Option<Vec<Change>> {
+    let mut all = earlier?;
+    all.append(&mut later?);
+    Some(all)
+}
+
+#[never_panics]
+fn whole(by_batch: &KeptBodies, own: &Stock) -> Bodies {
+    let (functions, declarations) = by_batch.items();
+    let foreign = own.foreign_names().to_vec();
+    Bodies::with_foreign(functions, declarations, Vec::new(), foreign).with_linked(
+        own.linked_functions().to_vec(),
+    )
+}
+
+#[never_panics]
+#[unconfined]
+fn worded(
+    outcome: Result<objects::Compiled, BuildError>,
+    wants_notes: bool,
+) -> Result<Arc<Object>, String> {
+    match outcome {
+        Ok(compiled) => Ok(Arc::new(noted(compiled, wants_notes)?)),
+        Err(error) => Err(format!("error: {}", messages::build_error(&error, "main"))),
+    }
+}
+
+/// Also gives all that has changed, in the crate and below it, if that is known.
+#[never_panics]
+fn reach(
+    own: &Stock,
+    edited: Option<Vec<Change>>,
+    reached: Option<Loaded>,
+    below: Vec<Export>,
+) -> Result<(Loaded, Option<Vec<Change>>), String> {
+    let Some((mut all, mut reached)) = edited.zip(reached) else {
+        return Ok((explained(Loaded::new(own, below))?, None));
+    };
+    let Some(mut loaded) = explained(reached.update(own, &all, below))? else {
+        return Ok((reached, None));
+    };
+    all.append(&mut loaded);
+    Ok((reached, Some(all)))
+}

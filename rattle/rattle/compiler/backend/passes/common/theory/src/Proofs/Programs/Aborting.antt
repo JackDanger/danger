@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread that is about to abort only makes choices until the program halts. One that picks a
+-- declared instance makes one choice, and then reserves its frame, and perhaps its tables.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use abort, await_reply, for_frame, for_tables, on_world, reserve
+from RattleInstances.Fairness use mover
+from RattleInstances.Machine use
+    Step, StepBy, calls_platform, cleans_up, exhausts, halts, misuses_platform, moves, pauses,
+    performs, schedules, spawn_fails, spawns, violates, wakes_up
+from RattleInstances.Program use Program
+from RattleInstances.Thread use calls, chooses, reserves, returns
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use State, halted, running, stopped, trace_of
+from RattleMachine.Thread use Caller, Thread, at_node, new_thread
+from RattleMachine.World use World
+from RattleMirOptimizer.Proofs.Refinement.Relation use Root, WillAbort, aborts_later, aborts_now
+from RattleTrees.Node use Arity, Choice, choose, fin, op, ω
+from RattleTrees.Tree use root
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_aborting : Thread → Bool
+is_aborting (at_node (op (inl (abort _)) _) _) = true
+is_aborting _ = false
+
+abbrev pub is_choosing : Thread → Bool
+is_choosing (at_node (choose _ _) _) = true
+is_choosing _ = false
+
+abbrev pub is_reserving : Thread → Bool
+is_reserving (at_node (op (inl (reserve for_frame)) _) _) = true
+is_reserving _ = false
+
+abbrev pub is_building : Thread → Bool
+is_building (at_node (op (inl (reserve for_tables)) _) _) = true
+is_building _ = false
+
+pub never_both : (thread : Thread) → is_reserving thread ≡ true → is_building thread ≡ true → ⊥
+never_both (at_node (op (inl (reserve for_frame)) _) _) _ never = true≢false (sym never)
+never_both _ never _ = true≢false (sym never)
+
+pub tell_apart : (thread : Thread)
+    → is_choosing thread ≡ true
+    → (is_reserving thread ≡ true) ⊎ (is_building thread ≡ true)
+    → ⊥
+tell_apart (at_node (choose _ _) _) _ (inl never) = true≢false (sym never)
+tell_apart (at_node (choose _ _) _) _ (inr never) = true≢false (sym never)
+tell_apart _ never _ = true≢false (sym never)
+
+-- The thread is this one, unless the program has halted.
+abbrev pub IsAt : (id : ℕ) → Thread → State → Type 0
+IsAt id thread (running threads _) = get_elem? threads id ≡ some thread
+IsAt _ _ (halted _ _) = Unit
+
+abbrev pub AtAbort : (id : ℕ) → State → Type 0
+AtAbort id state =
+    (kind : AbortKind) × (n : Root Value) × (callers : List Caller) × WillAbort kind n
+    × IsAt id (at_node n callers) state
+
+abbrev pub AtSuch : (test : Thread → Bool) (id : ℕ) → State → Type 0
+AtSuch test id state = (thread : Thread) × (test thread ≡ true) × IsAt id thread state
+
+-- The thread has made this choice.
+abbrev pub HasChosen : (id : ℕ) → Thread → State → Type 0
+HasChosen id (at_node (choose arity next) callers) state =
+    (choice : Choice arity) × IsAt id (at_node (root (next choice)) callers) state
+HasChosen _ _ _ = ⊥
+
+-- The target's thread moved to its abort, its frame or its tables, while the source's waited.
+pub record Stalls (moved : Option (ℕ × Thread)) (after source : State) : Type 0 where
+  pub id : ℕ
+  pub thread : Thread
+  pub is_mover : moved ≡ some (id, thread)
+  pub was_not : is_aborting thread ≡ false
+  pub is_now :
+      ((is_choosing thread ≡ true) × (AtAbort id after ⊎ AtSuch is_reserving id after))
+      ⊎ ((is_reserving thread ≡ true) × AtSuch is_building id after)
+  pub same_trace : trace_of after ≡ trace_of source
+
+mod _ {A : Type 0} where
+  pub found_after_set : (list : List A) (i : ℕ) (a b : A)
+      → get_elem? list i ≡ some a
+      → get_elem? (set list i b) i ≡ some b
+  found_after_set [] _ a _ never = absurd (none-ne-some a never)
+  found_after_set (_ ∷ _) zero _ _ _ = refl
+  found_after_set (_ ∷ rest) (suc i) a b p = found_after_set rest i a b p
+
+  kept_by_set :
+      (list : List A) (i j : ℕ) (a : A) → ¬ (j ≡ i) → get_elem? (set list i a) j ≡ get_elem? list j
+  kept_by_set [] _ _ _ _ = refl
+  kept_by_set (_ ∷ _) zero zero _ differs = absurd (differs refl)
+  kept_by_set (_ ∷ _) zero (suc _) _ _ = refl
+  kept_by_set (_ ∷ _) (suc _) zero _ _ = refl
+  kept_by_set (_ ∷ rest) (suc i) (suc j) a differs = kept_by_set rest i j a λ p. differs (ap suc p)
+
+  kept_by_append : (list more : List A) (i : ℕ) (a : A)
+      → get_elem? list i ≡ some a
+      → get_elem? (list ++ more) i ≡ some a
+  kept_by_append [] _ _ a never = absurd (none-ne-some a never)
+  kept_by_append (_ ∷ _) _ zero _ p = p
+  kept_by_append (_ ∷ rest) more (suc i) a p = kept_by_append rest more i a p
+
+abbrev has_halted : State → Type 0
+has_halted (halted _ _) = Unit
+has_halted _ = ⊥
+
+any_choice : (arity : Arity) → Choice arity
+any_choice (fin n) = (0, Prim.Native.Nat.suc-le-suc Prim.Native.Nat.zero-le)
+any_choice ω = 0
+
+abbrev IsNearAbort : Thread → Type 0
+IsNearAbort (at_node (op (inl (abort _)) _) _) = Unit
+IsNearAbort (at_node (choose _ _) _) = Unit
+IsNearAbort _ = ⊥
+
+is_near : {kind : AbortKind} {n : Root Value} (callers : List Caller)
+    → WillAbort kind n
+    → IsNearAbort (at_node n callers)
+is_near _ (aborts_now _) = tt
+is_near _ (aborts_later _ _ _) = tt
+
+at_the_end : (id : ℕ) (thread : Thread) (state : State) → has_halted state → IsAt id thread state
+at_the_end _ _ (halted _ _) _ = tt
+at_the_end _ _ (running _ _) never = absurd never
+
+mod _ {program : Program} (id : ℕ) where
+  mod _ {threads : List Thread} {world : World} {me : ℕ} where
+    by_another : {it thread : Thread} {after : State}
+        → ¬ (id ≡ me)
+        → get_elem? threads id ≡ some it
+        → StepBy program threads world me thread after
+        → IsAt id it after
+    by_another differs p (moves _) = kept_by_set threads me id _ differs ∙ p
+    by_another _ _ (halts _ _ _) = tt
+    by_another differs p (performs _ _ _ _ _ _ _) = kept_by_set threads me id _ differs ∙ p
+    by_another _ _ (violates _ _ _ _ _) = tt
+    by_another {it} differs p (calls_platform _ _ next callers _ call later _) =
+        let moved : Thread = at_node (op (inl (on_world (await_reply call))) next) callers in
+        elim call.row.exits
+          as (λ stops.
+            IsAt id it
+              (cond stops (halted stopped later.trace) (running (set threads me moved) later))) [
+                | true ↦ tt
+                | false ↦ kept_by_set threads me id moved differs ∙ p
+              ]
+    by_another _ _ (misuses_platform _ _ _ _ _ _) = tt
+    by_another _ _ (exhausts _ _) = tt
+    by_another differs p (cleans_up _ _ _ _) = kept_by_set threads me id _ differs ∙ p
+    by_another {it} differs p (spawns invocation next callers) =
+        let moved : Thread = at_node (root (next true)) callers in
+        kept_by_append (set threads me moved) [ new_thread invocation ] id it
+          (kept_by_set threads me id moved differs ∙ p)
+    by_another differs p (spawn_fails _ _ _) = kept_by_set threads me id _ differs ∙ p
+
+  pub stays_or_moves : {a b : State} (it : Thread) (step : Step program a b)
+      → IsAt id it a
+      → IsAt id it b ⊎ ((thread : Thread) × (mover step ≡ some (id, thread)))
+  stays_or_moves _ (pauses _) here = inl here
+  stays_or_moves _ (wakes_up _ _ _ _) here = inl here
+  stays_or_moves it (schedules threads world me own {after} found awake step) here =
+      by_test (eqb id me) refl
+    where
+      by_test : (test : Bool)
+          → eqb id me ≡ test
+          → IsAt id it after
+            ⊎ ((thread : Thread) × (mover (schedules threads world me own found awake step)
+                  ≡ some (id, thread)))
+      by_test false p = inl (by_another ((eqb-eq-false_iff id me).0 p) here step)
+      by_test true p = inr (own, λ i. some (sym ((eqb-eq-true_iff id me).0 p) i, own))
+
+  pub mover_is : {a b : State} {it : Thread} (step : Step program a b) (thread : Thread)
+      → IsAt id it a
+      → mover step ≡ some (id, thread)
+      → thread ≡ it
+  mover_is {it} (schedules threads _ me own found _ _) thread here moved =
+      let same = some-injective (me, own) (id, thread) moved in
+      some-injective thread it
+        (sym ((λ i. get_elem? threads (sym same i).0) ∙ found ∙ λ i. some (same i).1) ∙ here)
+  mover_is (pauses _) thread _ never = absurd (none-ne-some (id, thread) never)
+  mover_is (wakes_up _ _ _ _) thread _ never = absurd (none-ne-some (id, thread) never)
+
+  by_itself : {threads : List Thread} {world : World} {thread : Thread} {after : State}
+      → StepBy program threads world id thread after
+      → get_elem? threads id ≡ some thread
+      → IsNearAbort thread
+      → has_halted after ⊎ HasChosen id thread after
+  by_itself {threads} (moves (chooses _ _ _ choice)) p _ =
+      inr (choice, found_after_set threads id _ _ p)
+  by_itself (moves (reserves _ _ _)) _ never = absurd never
+  by_itself (moves (calls _ _ _)) _ never = absurd never
+  by_itself (moves (returns _ _ _)) _ never = absurd never
+  by_itself (halts _ _ _) _ _ = inl tt
+  by_itself (exhausts _ _) _ _ = inl tt
+  by_itself _ _ never = absurd never
+
+  mod _ {kind : AbortKind} {n : Root Value} (callers : List Caller) (will : WillAbort kind n) where
+    own_step : {threads : List Thread} {world : World} {me : ℕ} {thread : Thread} {after : State}
+        → StepBy program threads world me thread after
+        → get_elem? threads me ≡ some thread
+        → id ≡ me
+        → get_elem? threads id ≡ some (at_node n callers)
+        → has_halted after ⊎ HasChosen id (at_node n callers) after
+    own_step {threads} {world} {thread} {after} step found same p =
+        let here = ap (get_elem? threads) same ∙ found in
+        let is = some-injective thread (at_node n callers) (sym here ∙ p) in
+        subst (λ t. has_halted after ⊎ HasChosen id t after) is
+          (by_itself (subst (λ i. StepBy program threads world i thread after) (sym same) step) here
+            (subst IsNearAbort (sym is) (is_near callers will)))
+
+    pub stays_or_chooses : {a b : State}
+        → Step program a b
+        → IsAt id (at_node n callers) a
+        → IsAt id (at_node n callers) b ⊎ HasChosen id (at_node n callers) b
+    stays_or_chooses (pauses _) it = inl it
+    stays_or_chooses (wakes_up _ _ _ _) it = inl it
+    stays_or_chooses (schedules _ _ me _ {after} found _ step) it = by_test (eqb id me) refl
+      where
+        by_test : (test : Bool)
+            → eqb id me ≡ test
+            → IsAt id (at_node n callers) after ⊎ HasChosen id (at_node n callers) after
+        by_test false p = inl (by_another ((eqb-eq-false_iff id me).0 p) it step)
+        by_test true p = elim (own_step step found ((eqb-eq-true_iff id me).0 p) it) [
+          | inl ended ↦ inl (at_the_end id _ after ended)
+          | inr chose ↦ inr chose
+        ]
+
+    -- A move that isn't the abort is a choice.
+    pub mover_chooses : {a b : State} (step : Step program a b) (thread : Thread)
+        → IsAt id (at_node n callers) a
+        → mover step ≡ some (id, thread)
+        → is_aborting thread ≡ false
+        → HasChosen id (at_node n callers) b
+    mover_chooses (schedules threads _ me own {after} found _ step) thread it moved not_yet =
+        let same = some-injective (me, own) (id, thread) moved in
+        let is =
+          some-injective thread (at_node n callers)
+            (sym ((λ i. get_elem? threads (sym same i).0) ∙ found ∙ λ i. some (same i).1) ∙ it) in
+        elim (own_step step found (λ i. (sym same i).0) it) [
+          | inl ended ↦ by_will will (sym (ap is_aborting is) ∙ not_yet) ended
+          | inr chose ↦ chose
+        ]
+      where
+        by_will : {m : Root Value}
+            → WillAbort kind m
+            → is_aborting (at_node m callers) ≡ false
+            → has_halted after
+            → HasChosen id (at_node m callers) after
+        by_will (aborts_now _) never _ = absurd (true≢false never)
+        by_will (aborts_later arity _ _) _ ended = (any_choice arity, at_the_end id _ after ended)
+    mover_chooses (pauses _) thread _ never _ = absurd (none-ne-some (id, thread) never)
+    mover_chooses (wakes_up _ _ _ _) thread _ never _ = absurd (none-ne-some (id, thread) never)

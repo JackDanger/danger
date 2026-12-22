@@ -1,0 +1,113 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An encoded instruction, as its encoder sees it. Registers, addresses and immediates may be
+-- variables. Whatever selects the instruction has to compute, such as the opcode and the operand's
+-- kind.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from RattleX86Decoding.Addresses use ReadsAddress, decoder_state
+from RattleX86Decoding.Heads use IsOrdinary
+from X86.Base.Bits use Bits, Byte, ofNat, zext
+from X86.Config.Config use CpuModel, CpuModel-has
+from X86.Config.Feature use Feature
+from X86.Decode.DecodeM use ModrmAddress, PrefixField, eqPrefixField
+from X86.Decode.Head use Head, modOf, regOf, rmOf
+from X86.Decode.Parser use Parser, signed, unsigned
+from X86.Init use Bool, List, [], false, none, some, true, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.Std.List use all
+from X86.Syntax.Operand use Address
+from native.Bool use ltb
+
+-- What ModRM names besides its register.
+pub data Operand : Type 0 where
+  no_modrm : Operand
+  in_register : (number : ℕ) → Operand
+  in_memory : ModrmAddress → Address → Operand
+
+-- The encoded bits are extended, and then cut to the operand's size. If there are none, there is no
+-- immediate.
+pub record Immediate : Type 0 where
+  pub is_signed : Bool
+  pub encoded_bits : ℕ
+  pub operand_bits : ℕ
+  pub value : ℕ
+
+pub record Fields : Type 0 where
+  pub cpu : CpuModel
+  pub has_apx : Bool
+  -- The processor has at least these.
+  pub features : List Feature
+  pub head : Head
+  -- The register in ModRM, or the digit that extends the opcode.
+  pub reg : ℕ
+  pub operand : Operand
+  -- Whether each of those registers, read as a byte, is known to be the low one and not `ah` to
+  -- `bh`.
+  pub is_reg_low : Bool
+  pub is_operand_low : Bool
+  pub immediate : Immediate
+  -- The bytes. `after_modrm` is the address, if there is one, and then `immediate_bytes`.
+  pub modrm : Byte
+  pub after_modrm : List Byte
+  pub immediate_bytes : List Byte
+
+abbrev pub has_modrm : Operand → Bool
+has_modrm no_modrm = false
+has_modrm _ = true
+
+abbrev pub after_opcode : Fields → List Byte
+after_opcode fields = elim fields.operand [
+  | no_modrm ↦ fields.immediate_bytes
+  | _ ↦ fields.modrm ∷ fields.after_modrm
+]
+
+-- ## When the fields agree with the bytes
+
+abbrev pub integer_parser : (is_signed : Bool) (bits : ℕ) → Parser (Bits 64)
+integer_parser true = signed
+integer_parser false = unsigned
+
+abbrev pub IsEncodedBy : Immediate → List Byte → Type 0
+IsEncodedBy immediate bytes =
+    (word : Bits 64) × (Parser-feed (integer_parser immediate.is_signed immediate.encoded_bits)
+        bytes
+      ≡ some (word, []))
+    × (zext immediate.operand_bits word ≡ ofNat immediate.operand_bits immediate.value)
+
+-- Without REX, the byte registers from 4 to 7 are the high bytes of the first four.
+abbrev pub IsRegisterNumber : Head → (number : ℕ) (is_low : Bool) → Type 0
+IsRegisterNumber head number is_low =
+    number < 16 × (is_low ≡ true → (head.rex || ltb number 4) ≡ true)
+
+mod _ (fields : Fields) where
+  abbrev pub HasReg : Type 0
+  HasReg =
+      (regOf fields.modrm ≡ fields.reg % 8)
+      × (regOf fields.modrm + fields.head.r ≡ fields.reg)
+      × IsRegisterNumber fields.head fields.reg fields.is_reg_low
+
+  -- `Proofs.Addresses` shows this.
+  abbrev pub HasAddress : ModrmAddress → Address → Type 0
+  HasAddress parts address =
+      let state = decoder_state fields.cpu fields.has_apx fields.head (some fields.modrm) none in
+      (unused : List PrefixField)
+      → ReadsAddress (state unused) fields.after_modrm parts address fields.immediate_bytes
+
+  abbrev pub HasOperand : Operand → Type 0
+  HasOperand no_modrm = Unit
+  HasOperand (in_register number) =
+      (modOf fields.modrm ≡ 3)
+      × (rmOf fields.modrm + fields.head.b ≡ number)
+      × IsRegisterNumber fields.head number fields.is_operand_low
+      × (fields.after_modrm ≡ fields.immediate_bytes)
+  HasOperand (in_memory parts address) = (modOf fields.modrm ≢ 3) × HasAddress parts address
+
+pub record IsValid (fields : Fields) : Type 0 where
+  pub features : all fields.features (CpuModel-has fields.cpu) ≡ true
+  pub head : IsOrdinary fields.head
+  pub vvvv : fields.head.vvvv < 16
+  pub reg : has_modrm fields.operand ≡ true → HasReg fields
+  pub operand : HasOperand fields fields.operand
+  pub immediate : IsEncodedBy fields.immediate fields.immediate_bytes

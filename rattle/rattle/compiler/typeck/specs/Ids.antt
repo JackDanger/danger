@@ -1,0 +1,328 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An id is an index into one of the checker's lists. Those only grow, so an id stays in range.
+
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.resolve.types use body-Value as Value, definitions-members-Method as Method
+from Rattle.typeck.types use
+    checker-closures-Expectation as Expectation, checker-constants-Source as Source,
+    checker-methods-Pick as Pick, checker-slices-Operand as Operand, context-walk-Frame as Frame,
+    context-walk-Hidden as Hidden, context-walk-Target as Target, error-Error as Error,
+    node-Arm as Arm, node-Callee as Callee, node-Closure as Closure, node-ExprKind as ExprKind,
+    node-Label as Label, node-Number as Number, node-PatternKind as PatternKind,
+    node-Statement as Statement, tree-Expr as Expr, tree-Filling as Filling,
+    tree-Pattern as Pattern, tree-Run as Run, tree-Variable as Variable
+from Rattle.types.specs.Closure.Closed use
+    HasFields, KnowsHead, KnowsNode, KnowsOwner, SuitsLang, parameters_at, sort_at
+from Rattle.types.specs.Closure.Mentions use parameters_of_lang, sort_of_lang
+from Rattle.types.specs.Known use IsIn
+from Rattle.types.specs.Layout.Lookup use Items
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.specs.Ranges use given, sought
+from Rattle.types.specs.Table use Has, entries_needed
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.types use
+    closed-Sort as Sort, definition-Definition as Definition, head-Head as Head,
+    inference-Goal as Goal, item-signature-Owner as Owner, lang-LangItem as LangItem, table-Ty as Ty
+from Rattle.walk.specs.Postorder use AllNodes
+from Rattle.walk.specs.Types.Postorder use Postorder
+from RattleGenerated.Prelude use ⊤
+from RattleLemmas.Options use IfSome, IsSome
+from RattleLemmas.Quantifiers use All
+from native.List use length
+from std.List use List
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+pub data Column : Type 0 where
+  nodes patterns variables closures exprs types fields statements arms subpatterns labels : Column
+
+pub record Sizes : Type 0 where
+  pub nodes : ℕ
+  pub patterns : ℕ
+  pub variables : ℕ
+  pub closures : ℕ
+  pub exprs : ℕ
+  pub types : ℕ
+  pub fields : ℕ
+  pub statements : ℕ
+  pub arms : ℕ
+  pub subpatterns : ℕ
+  pub labels : ℕ
+
+unfoldable pub size : Sizes → Column → ℕ
+size tree Column.nodes = tree.nodes
+size tree Column.patterns = tree.patterns
+size tree Column.variables = tree.variables
+size tree Column.closures = tree.closures
+size tree Column.exprs = tree.exprs
+size tree Column.types = tree.types
+size tree Column.fields = tree.fields
+size tree Column.statements = tree.statements
+size tree Column.arms = tree.arms
+size tree Column.subpatterns = tree.subpatterns
+size tree Column.labels = tree.labels
+
+abbrev pub labels_needed : Option Label → ℕ
+labels_needed None = 0
+labels_needed (Some label) = label.id + 1
+
+pub record Ids : Type 0 where
+  pub items : Items
+  -- How many types the inference has. `Column.types` is the tree's list of some of them.
+  pub terms : ℕ
+  pub sizes : Sizes
+
+abbrev pub Grows : (old new : Ids) → Type 0
+Grows old new =
+    ((column : Column) → size old.sizes column ≤ size new.sizes column)
+    × (old.terms ≤ new.terms)
+    × (new.items ≡ old.items)
+
+-- Few proofs need to look into this.
+unfoldable pub IsListed : Items → Header → Type 0
+IsListed items item = IsIn items item
+
+-- How many types there have to be for an error's to be among them.
+abbrev pub error_needs : Error → ℕ
+error_needs (Error.MismatchedTypes a b) = max a.index b.index + 1
+error_needs (Error.UnsatisfiedBound ty) = ty.index + 1
+error_needs (Error.LiteralOutOfRange ty) = ty.index + 1
+error_needs (Error.WrongOperand ty) = ty.index + 1
+error_needs (Error.InvalidCast a b) = max a.index b.index + 1
+error_needs (Error.CannotDereference ty) = ty.index + 1
+error_needs (Error.CannotIndex ty) = ty.index + 1
+error_needs (Error.CannotLend ty) = ty.index + 1
+error_needs (Error.NotCallable ty) = ty.index + 1
+error_needs (Error.NoSuchMethod ty) = ty.index + 1
+error_needs (Error.UnmetMethod a b) = max a.index b.index + 1
+error_needs (Error.NoSuchField ty) = ty.index + 1
+error_needs (Error.HasNoElements ty) = ty.index + 1
+error_needs (Error.CannotTry ty) = ty.index + 1
+error_needs _ = 0
+
+abbrev pub HasDefinition : Table → Definition → Type 0
+HasDefinition table it =
+    All (Has table) it.bounds × All (λ variant. HasFields table variant.fields) it.variants
+
+-- A type with one parameter.
+abbrev pub NamesData : LangItem → Type 0
+NamesData lang = (sort_of_lang lang ≡ Sort.Data) × (parameters_of_lang lang ≡ Some 1)
+
+abbrev pub NamesTrait : LangItem → Type 0
+NamesTrait lang = sort_of_lang lang ≡ Sort.Trait
+
+abbrev pub NamesFunction : LangItem → Type 0
+NamesFunction lang = sort_of_lang lang ≡ Sort.Function
+
+-- A function with this many generic parameters.
+abbrev pub Takes : LangItem → (count : ℕ) → Type 0
+Takes lang count = NamesFunction lang × (parameters_of_lang lang ≡ Some count)
+
+abbrev pub FitsIn : (len : ℕ) → Filling → Type 0
+FitsIn len it = (it.start ≤ it.next) × (it.next ≤ it.end) × (it.end ≤ len)
+
+mod _ (ids : Ids) where
+  abbrev pub HasTy : Ty → Type 0
+  HasTy ty = ty.index < ids.terms
+
+  abbrev pub HasTys : List Ty → Type 0
+  HasTys = All HasTy
+
+  -- It has the type, if there is one.
+  abbrev pub HasAnyTy : Option Ty → Type 0
+  HasAnyTy ty = entries_needed ty ≤ ids.terms
+
+  abbrev pub HasId : ℕ → Type 0
+  HasId id = IsSome (sort_at ids.items id)
+
+  abbrev pub HasData : ℕ → Type 0
+  HasData id = sort_at ids.items id ≡ Some Sort.Data
+
+  abbrev pub HasTrait : ℕ → Type 0
+  HasTrait id = sort_at ids.items id ≡ Some Sort.Trait
+
+  abbrev pub HasImpl : ℕ → Type 0
+  HasImpl id = sort_at ids.items id ≡ Some Sort.Impl
+
+  abbrev pub HasFunction : ℕ → Type 0
+  HasFunction id = sort_at ids.items id ≡ Some Sort.Function
+
+  abbrev pub HasLang : LangItem → ℕ → Type 0
+  HasLang lang id = SuitsLang ids.items lang id
+
+  abbrev pub HasItem : Header → Type 0
+  HasItem item = IsListed ids.items item
+
+  abbrev pub HasExpr : Expr → Type 0
+  HasExpr expr = expr.field-0 < size ids.sizes Column.nodes
+
+  abbrev pub HasPattern : Pattern → Type 0
+  HasPattern pattern = pattern.field-0 < size ids.sizes Column.patterns
+
+  abbrev pub HasVariable : Variable → Type 0
+  HasVariable it = it.field-0 < size ids.sizes Column.variables
+
+  abbrev pub HasRun : Column → Run → Type 0
+  HasRun column run = (run.start ≤ run.end) × (run.end ≤ size ids.sizes column)
+
+  abbrev pub HasFilling : Column → Filling → Type 0
+  HasFilling column = FitsIn (size ids.sizes column)
+
+  -- Each of the rest says so of the ids in a value that index a list.
+
+  abbrev pub HasHead : Head → Type 0
+  HasHead head = KnowsHead ids.items head
+
+  abbrev pub CanMake : Head → (children : ℕ) → Type 0
+  CanMake = KnowsNode ids.items
+
+  abbrev pub HasOwner : Owner → Type 0
+  HasOwner owner = KnowsOwner ids.items owner
+
+  abbrev pub HasError : Error → Type 0
+  HasError error = error_needs error ≤ ids.terms
+
+  abbrev pub HasGoal : Goal → Type 0
+  HasGoal goal = HasTy (given goal) × HasTy (sought goal)
+
+  abbrev pub HasMethod : Method → Type 0
+  HasMethod method =
+      HasItem method.item.now
+      × HasFunction method.item.now.path.id
+      × HasOwner method.signature.now.owner
+      × Has method.item.now.table method.signature.now.ty
+
+  abbrev pub HasValue : Value → Type 0
+  HasValue (Value.Item id arguments) =
+      HasId id × HasTys arguments × (parameters_at ids.items id ≤ length arguments)
+  HasValue (Value.Constructor ty _) = HasTy ty
+  HasValue (Value.ConstParameter ty) = HasTy ty
+
+  abbrev pub HasSource : Source → Type 0
+  HasSource (Source.Parameter ty) = HasTy ty
+  HasSource (Source.Witness _ ty) = HasTy ty
+  HasSource _ = ⊤
+
+  abbrev pub HasHidden : Hidden → Type 0
+  HasHidden it = HasTy it.real × HasTy it.witnesses
+
+  abbrev pub HasLabel : Label → Type 0
+  HasLabel label = label.id < size ids.sizes Column.labels
+
+  abbrev pub HasAnyLabel : Option Label → Type 0
+  HasAnyLabel label = labels_needed label ≤ size ids.sizes Column.labels
+
+  abbrev pub HasTarget : Target → Type 0
+  HasTarget it = HasAnyTy it.ty × HasAnyLabel it.outer
+
+  abbrev pub HasFrame : Frame → Type 0
+  HasFrame it =
+      HasTy it.result
+      × HasAnyTy it.written_result
+      × IfSome it.hidden HasHidden
+      × HasAnyLabel it.innermost
+
+  abbrev pub HasExpectation : Expectation → Type 0
+  HasExpectation it = HasTy it.parameters × HasAnyTy it.result
+
+  -- A function, with an argument for each of its generic parameters.
+  abbrev pub HasInstance : (id : ℕ) → Run → Type 0
+  HasInstance id run =
+      HasFunction id × HasRun Column.types run × (run.start + parameters_at ids.items id ≤ run.end)
+
+  abbrev pub HasCallee : Callee → Type 0
+  HasCallee (Callee.Item id run) = HasInstance id run
+  HasCallee (Callee.Dyn id run) = HasInstance id run
+  HasCallee (Callee.Pointer it) = HasExpr it
+  HasCallee (Callee.Value it) = HasExpr it
+
+  abbrev pub HasKind : ExprKind → Type 0
+  HasKind (ExprKind.Const id run) = HasId id × HasRun Column.types run
+  HasKind (ExprKind.ConstParameter ty) = HasTy ty
+  HasKind (ExprKind.Variable it) = HasVariable it
+  HasKind (ExprKind.Field it _) = HasExpr it
+  HasKind (ExprKind.Deref it) = HasExpr it
+  HasKind (ExprKind.Index a b) = HasExpr a × HasExpr b
+  HasKind (ExprKind.OverloadedDeref it) = HasExpr it
+  HasKind (ExprKind.OverloadedIndex a b) = HasExpr a × HasExpr b
+  HasKind (ExprKind.Elements it) = HasExpr it
+  HasKind (ExprKind.Subslice a b) = HasExpr a × HasExpr b
+  HasKind (ExprKind.Borrow _ it) = HasExpr it
+  HasKind (ExprKind.Reserve it) = HasExpr it
+  HasKind (ExprKind.Address it) = HasExpr it
+  HasKind (ExprKind.Unary _ it) = HasExpr it
+  HasKind (ExprKind.Binary _ a b) = HasExpr a × HasExpr b
+  HasKind (ExprKind.And a b) = HasExpr a × HasExpr b
+  HasKind (ExprKind.Or a b) = HasExpr a × HasExpr b
+  HasKind (ExprKind.Cast it) = HasExpr it
+  HasKind (ExprKind.Value it) = HasExpr it
+  HasKind (ExprKind.Unpack it) = HasExpr it
+  HasKind (ExprKind.Called it) = HasExpr it
+  HasKind (ExprKind.Ascribe it ty) = HasExpr it × HasTy ty
+  HasKind (ExprKind.Assign _ a b) = HasExpr a × HasExpr b
+  HasKind (ExprKind.Call callee run) = HasCallee callee × HasRun Column.exprs run
+  HasKind (ExprKind.Function id run) = HasInstance id run
+  HasKind (ExprKind.Construct _ run) = HasRun Column.fields run
+  HasKind (ExprKind.Update run base) = HasRun Column.fields run × HasExpr base
+  HasKind (ExprKind.Repeat it count) = HasExpr it × HasTy count
+  HasKind (ExprKind.Closure index) = index < size ids.sizes Column.closures
+  HasKind (ExprKind.Await it ty) = HasExpr it × HasTy ty
+  HasKind (ExprKind.NeverToAny it) = HasExpr it
+  HasKind (ExprKind.ToSlice it count) = HasExpr it × HasTy count
+  HasKind (ExprKind.Reborrow it) = HasExpr it
+  HasKind (ExprKind.Table run) = HasRun Column.types run
+  HasKind (ExprKind.Block run value) = HasRun Column.statements run × HasExpr value
+  HasKind (ExprKind.Labeled _ it) = HasExpr it
+  HasKind (ExprKind.If a b c) = HasExpr a × HasExpr b × HasExpr c
+  HasKind (ExprKind.Let pattern value) = HasPattern pattern × HasExpr value
+  HasKind (ExprKind.Match _ subject run) = HasExpr subject × HasRun Column.arms run
+  HasKind (ExprKind.Loop _ _ it) = HasExpr it
+  HasKind (ExprKind.Finally a b) = HasExpr a × HasExpr b
+  HasKind (ExprKind.Break _ it) = HasExpr it
+  HasKind (ExprKind.Return it) = HasExpr it
+  HasKind _ = ⊤
+
+  abbrev pub HasPatternKind : PatternKind → Type 0
+  HasPatternKind PatternKind.Wild = ⊤
+  HasPatternKind (PatternKind.Binding it _ inner) = HasVariable it × IfSome inner HasPattern
+  HasPatternKind (PatternKind.Deref it) = HasPattern it
+  HasPatternKind (PatternKind.Construct _ run) = HasRun Column.subpatterns run
+  HasPatternKind (PatternKind.Slice run _ _) = HasRun Column.subpatterns run
+  HasPatternKind (PatternKind.Equal it) = HasExpr it
+  HasPatternKind (PatternKind.Between a b _) = IfSome a HasExpr × IfSome b HasExpr
+  HasPatternKind (PatternKind.Or run) = HasRun Column.subpatterns run
+
+  abbrev pub HasStatement : Statement → Type 0
+  HasStatement (Statement.Let pattern written value otherwise) =
+      HasPattern pattern × HasAnyTy written × IfSome value HasExpr × IfSome otherwise HasExpr
+  HasStatement (Statement.Expr it) = HasExpr it
+
+  abbrev pub HasField : ℕ × Expr → Type 0
+  HasField it = HasExpr it.1
+
+  abbrev pub HasSubpattern : ℕ × Pattern → Type 0
+  HasSubpattern it = HasPattern it.1
+
+  abbrev pub HasArm : Arm → Type 0
+  HasArm arm = HasPattern arm.pattern × IfSome arm.guard HasExpr × HasExpr arm.body
+
+  abbrev pub HasClosure : Closure → Type 0
+  HasClosure closure =
+      HasTy closure.ty × HasRun Column.subpatterns closure.parameters × HasExpr closure.body
+
+  abbrev pub HasNumber : Number → Type 0
+  HasNumber number = HasExpr number.expr
+
+  abbrev pub HasPick : Pick → Type 0
+  HasPick pick = HasMethod pick.method × HasTy pick.self_ty × HasExpr pick.receiver
+
+  abbrev pub HasOperand : Operand → Type 0
+  HasOperand it = HasExpr it.expr
+
+abbrev pub Builds : (old new : Ids) → Expr → Type 0
+Builds old new expr = Grows old new × HasExpr new expr
+
+abbrev pub Makes : (old new : Ids) → Ty → Type 0
+Makes old new ty = Grows old new × HasTy new ty

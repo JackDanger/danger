@@ -1,0 +1,294 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The backend's runtime is the one that the compiler's theorem asks for, and it can be linked.
+
+pub mod Drafts
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.base.specs.Item use item_id
+from Rattle.link.specs.Link use IsPlaceable
+from Rattle.object.specs.Code use AreInside
+from Rattle.object.specs.Contents use pointers_of, relocations_of, size_of
+from Rattle.object.specs.Lemmas.Keys use key_of-injective
+from Rattle.object.specs.Lemmas.Relocate use of_are_inside
+from Rattle.object.specs.Object use Declaration, Definition, Object, symbol_of
+from Rattle.object.specs.Symbol use key_of
+from Rattle.object.types use
+    relocation-Relocation as Relocation, symbol-Marker as Marker, symbol-Runtime as Runtime,
+    symbol-Symbol as Symbol
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from Rattle.runtime.specs.Object use
+    CountsReserve, HasIfWanted, HasReport, IsRoutineOf, IsRuntimeWith, routine_for
+from RattleBehavior.Budget use RuntimeConfig
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-nil, Any-cons, Any-head, Any_of_any
+from RattleLemmas.Quantifiers use All, AllPairs, Any
+from RattleLemmas.Text use codes
+from RattleLinux.SystemCalls use Entry, allowed
+from RattleMini.Runtime use
+    Listed, are_distinct, assemble_all, calls_among, defines, is_known, is_linkable, is_own,
+    listings, reserve, runtime_definitions, table_space, with_fixed, with_report
+from RattleMini.Runtime.Drafts use assembled
+from RattleMiniProof.Runtime.Drafts use assembled_meets, meaning
+from native.Bool use eqb
+from native.List use get_or, get_or-append, length, length-append
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The routines
+
+abbrev AreProvided : (whole : List Definition) → Listed → Type 0
+AreProvided _ [] = Unit
+AreProvided whole (first ∷ rest) =
+    Any (IsRoutineOf first.0 (meaning first.1)) whole × AreProvided whole rest
+
+abbrev IsPartOf : (whole part : List Definition) → Type 1
+IsPartOf whole part = (P : Definition → Type 0) → Any P part → Any P whole
+
+provides : (whole : List Definition) (listed : Listed) (part : List Definition)
+    → assemble_all listed ≡ some part
+    → IsPartOf whole part
+    → AreProvided whole listed
+unfolding assemble_all
+provides _ [] _ _ _ = tt
+provides whole ((name, listing) ∷ rest) part found is_part =
+    let (code, has_code, more) = bind_found (assembled listing) _ found in
+    let (later, has_later, same) = bind_found (assemble_all rest) _ more in
+    let within = subst (IsPartOf whole) (sym (some-injective _ part same)) is_part in
+    (within _ (
+        Any-head (IsRoutineOf name (meaning listing)) _ later (record {
+          has_symbol = refl;
+          code = code;
+          is_code = refl;
+          meets = assembled_meets listing code has_code;
+        })),
+      provides whole rest later has_later λ P found. within P (Any-cons P _ later found))
+
+mod _ (wanted : ℕ → Bool) (whole : List Definition) where
+  has_calls : (entries : List Entry)
+      → AreProvided whole (calls_among wanted entries)
+      → All (λ it. HasIfWanted wanted whole (routine_for it)) entries
+  unfolding calls_among
+  has_calls [] = λ _. All-nil _
+  has_calls (it ∷ rest) = by_test (has_calls rest) (wanted (item_id [ codes it.0 ])) refl
+    where
+      by_test :
+          (later : AreProvided whole (calls_among wanted rest)
+            → All (λ other. HasIfWanted wanted whole (routine_for other)) rest)
+          (test : Bool)
+          → wanted (item_id [ codes it.0 ]) ≡ test
+          → AreProvided whole (calls_among wanted (it ∷ rest))
+          → All (λ other. HasIfWanted wanted whole (routine_for other)) (it ∷ rest)
+      by_test later true is_wanted provided =
+          let both = rw is_wanted at provided in
+          All-cons (λ other. HasIfWanted wanted whole (routine_for other)) it rest (λ _. both.0)
+            (later both.1)
+      by_test later false is_unwanted provided =
+          All-cons (λ other. HasIfWanted wanted whole (routine_for other)) it rest
+            (λ never. absurd (cc only (never, is_unwanted))) (later (rw is_unwanted at provided))
+
+  has_report : (test : Bool) (rest : Listed)
+      → wanted (item_id [ codes "report" ]) ≡ test
+      → AreProvided whole (with_report wanted test rest)
+      → HasReport wanted whole × AreProvided whole rest
+  has_report true _ _ provided = (λ _. provided.0, provided.1)
+  has_report false _ is_unwanted provided =
+      (λ never. absurd (cc only (never, is_unwanted)), provided)
+
+Any-before : (P : Definition → Type 0) (xs ys : List Definition) → Any P xs → Any P (xs ++ ys)
+Any-before _ xs ys (i, x, inside, there, holds) =
+    (i, x, omega only (inside, length-append xs ys), get_or-append xs ys x i inside ∙ there, holds)
+
+past_fixed : (routines : List Definition) → IsPartOf (with_fixed routines) routines
+past_fixed _ _ (i, x, inside, there, holds) =
+    (suc (suc (suc (suc i))), x, omega only inside, there, holds)
+
+mod _ (wanted : ℕ → Bool) (main : Symbol) (stack_size : ℕ) (definitions : List Definition)
+    (found : runtime_definitions wanted main stack_size ≡ some definitions) where
+  was_made :
+      (routines : List Definition) × (assemble_all (listings wanted main stack_size)
+        ≡ some routines)
+      × (with_fixed routines ≡ definitions)
+      × (are_distinct definitions && all (is_linkable main definitions) definitions ≡ true)
+  unfolding runtime_definitions
+  was_made =
+      let (routines, has_routines, rest) =
+        bind_found (assemble_all (listings wanted main stack_size)) _ found in
+      let passes = λ (it : List Definition). are_distinct it && all (is_linkable main it) it in
+      let (holds, same) = only_if_found (passes (with_fixed routines)) (with_fixed routines) rest in
+      (routines, has_routines, same, subst (λ it. passes it ≡ true) same holds)
+
+-- An object that starts with these definitions is the runtime.
+pub is_runtime :
+    (wanted : ℕ → Bool) (main : Symbol) (defaults : RuntimeConfig) (definitions : List Definition)
+    → runtime_definitions wanted main defaults.stack_size ≡ some definitions
+    → CountsReserve defaults reserve
+    → (more : List Definition) (imports : List Declaration)
+    → IsRuntimeWith [] [] wanted main defaults reserve
+        (record { definitions = definitions ++ more; imports = imports })
+is_runtime wanted main defaults definitions found counts more imports =
+    let (routines, has_routines, same, _) =
+      was_made wanted main defaults.stack_size definitions found in
+    let whole = definitions ++ more in
+    let fixed : IsPartOf whole (with_fixed routines) =
+      λ P it. Any-before P definitions more (subst (Any P) same it) in
+    let provided =
+      provides whole (listings wanted main defaults.stack_size) routines has_routines
+        λ P it. fixed P (past_fixed routines P it) in
+    let (start, (panic, (map, (unmap, (remap, (spawn, (wait, (wake, rest)))))))) = provided in
+    let (report, calls) = has_report wanted whole _ (calls_among wanted allowed) refl rest in
+    (record {
+      tables = table_space;
+      has_page = omega;
+      ids = [];
+      holes = [];
+      start = start;
+      overflow = fixed _ (2, _, omega, refl,
+          record {
+            has_symbol = refl;
+            code = _;
+            is_code = refl;
+            meets = λ image base loaded. record {
+              offset = λ _. 0;
+              has_label = λ _. omega only loaded.is_inside;
+              to = 0;
+              meets = loaded;
+            };
+          });
+      panic = panic;
+      map = map;
+      unmap = unmap;
+      remap = remap;
+      spawn = spawn;
+      wait = wait;
+      wake = wake;
+      action = fixed _ (3, _, omega, refl,
+          record {
+            has_symbol = refl;
+            code = _;
+            is_code = refl;
+            meets = λ image base loaded. record {
+              offset = λ _. 0;
+              has_label = λ _. omega only loaded.is_inside;
+              to = 0;
+              meets = loaded;
+            };
+          });
+      report = report;
+      calls = has_calls wanted whole allowed calls;
+      settings = fixed _ (0, _, omega, refl, (refl, refl));
+      input_bounds = fixed _ (1, _, omega, refl, (refl, refl));
+      reserve_fits = omega;
+      counts_reserve = counts;
+    },
+      refl, refl)
+
+-- ## Linking
+
+abbrev pub IsOwn : Symbol → Type 0
+IsOwn symbol = ((name : Runtime) × (symbol ≡ Symbol.Runtime name)) ⊎ (symbol ≡ bounds_symbol)
+
+abbrev pub IsKnown : (main : Symbol) → List Definition → Symbol → Type 0
+IsKnown main definitions symbol =
+    ((marker : Marker) × (symbol ≡ Symbol.Marker marker))
+    ⊎ (symbol ≡ main)
+    ⊎ Any (λ it. symbol_of it ≡ symbol) definitions
+
+pub record IsLinkable (main : Symbol) (definitions : List Definition) (it : Definition)
+    : Type 0 where
+  pub is_own : IsOwn (symbol_of it)
+  pub is_placeable : IsPlaceable it
+  pub has_no_pointers : pointers_of it.contents ≡ []
+  pub has_bytes : 0 < size_of it.contents
+  pub has_no_name : length it.declaration.name ≡ 0
+  pub are_inside : AreInside (relocations_of it.contents) (size_of it.contents)
+  pub has_targets : All (λ r. IsKnown main definitions r.target) (relocations_of it.contents)
+
+all_pass : {A : Type 0} (test : A → Bool) (P : A → Type 0)
+    → ((a : A) → test a ≡ true → P a)
+    → (xs : List A) → all test xs ≡ true
+    → All P xs
+all_pass _ P _ [] _ = All-nil P
+all_pass test P implies (first ∷ rest) passes =
+    All-cons P first rest (implies first (grind_qf only passes))
+      (all_pass test P implies rest (grind_qf only passes))
+
+own : (symbol : Symbol) → is_own symbol ≡ true → IsOwn symbol
+own (Symbol.Runtime name) = λ _. inl (name, refl)
+own symbol = λ passes. inr (key_of-injective symbol bounds_symbol (grind_qf only passes))
+
+defined : (definitions : List Definition) (symbol : Symbol)
+    → defines definitions symbol ≡ true
+    → Any (λ it. symbol_of it ≡ symbol) definitions
+defined definitions symbol passes =
+    let (i, it, inside, there, same) =
+      Any_of_any (λ (it : Definition). eqb (key_of (symbol_of it)) (key_of symbol)) definitions
+        passes in
+    (i, it, inside, there, key_of-injective (symbol_of it) symbol (grind_qf only same))
+
+either : {A B : Type 0} (a b : Bool) → (a ≡ true → A) → (b ≡ true → B) → (a || b ≡ true) → A ⊎ B
+either true _ left _ _ = inl (left refl)
+either false _ _ right passes = inr (right passes)
+
+known : (main : Symbol) (definitions : List Definition) (symbol : Symbol)
+    → is_known main definitions symbol ≡ true
+    → IsKnown main definitions symbol
+known _ _ (Symbol.Marker marker) = λ _. inl (marker, refl)
+known main definitions symbol = λ passes. inr (
+    either (eqb (key_of symbol) (key_of main)) (defines definitions symbol)
+      (λ same. key_of-injective symbol main (grind_qf only same)) (defined definitions symbol)
+      passes)
+
+is_empty : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+is_empty [] _ = refl
+is_empty (_ ∷ _) never = absurd (omega only never)
+
+linkable : (main : Symbol) (definitions : List Definition) (it : Definition)
+    → is_linkable main definitions it ≡ true
+    → IsLinkable main definitions it
+linkable main definitions it passes =
+    let no_pointers : length (pointers_of it.contents) ≡ 0 = grind_qf only passes in
+    record {
+      is_own = own (symbol_of it) (grind_qf only passes);
+      is_placeable = ((grind_qf only passes, λ _ _ never. absurd (omega only (never, no_pointers))),
+          grind_qf only passes);
+      has_no_pointers = is_empty _ no_pointers;
+      has_bytes = grind_qf only passes;
+      has_no_name = grind_qf only passes;
+      are_inside = of_are_inside _ _ (grind_qf only passes);
+      has_targets =
+          all_pass (λ (r : Relocation Symbol). is_known main definitions r.target) _
+            (λ r. known main definitions r.target) _ (grind_qf only passes);
+    }
+
+undefined : (definitions : List Definition) (symbol : Symbol)
+    → defines definitions symbol ≡ false
+    → All (λ it. symbol ≢ symbol_of it) definitions
+undefined [] _ _ = All-nil _
+undefined (first ∷ rest) symbol fails =
+    All-cons (λ it. symbol ≢ symbol_of it) first rest
+      (λ same. grind_qf only (fails, ap key_of same)) (undefined rest symbol (grind_qf only fails))
+
+distinct : (definitions : List Definition)
+    → are_distinct definitions ≡ true
+    → AllPairs (λ a b. symbol_of a ≢ symbol_of b) definitions
+distinct [] _ _ _ _ _ never = absurd (omega only never)
+distinct (_ ∷ _) _ _ zero _ never _ = absurd (omega only never)
+distinct (first ∷ rest) passes zero (suc j) default _ inside =
+    undefined rest (symbol_of first) (grind_qf only passes) j default (omega only inside)
+distinct (_ ∷ rest) passes (suc i) (suc j) default before inside =
+    distinct rest (grind_qf only passes) i j default (omega only before) (omega only inside)
+
+pub can_link : (wanted : ℕ → Bool) (main : Symbol) (stack_size : ℕ) (definitions : List Definition)
+    → runtime_definitions wanted main stack_size ≡ some definitions
+    → AllPairs (λ a b. symbol_of a ≢ symbol_of b) definitions
+      × All (IsLinkable main definitions) definitions
+can_link wanted main stack_size definitions found =
+    let (_, _, _, passes) = was_made wanted main stack_size definitions found in
+    (distinct definitions (grind_qf only passes),
+      all_pass (is_linkable main definitions) _ (linkable main definitions) definitions
+        (grind_qf only passes))

@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What world calls show and change of the attributes in `Linux/Attr`.
+use X86.Base.Bits
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqList, eqNat, eqOption, none, some, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌++◌,
+  ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+use X86User.Abi.Flags.{CLONE_NEWUSER}
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Abi.Sysno.Sysno.{
+  getegid, geteuid, getgid, getgroups, getresgid, getresuid, getuid, setfsgid, setfsuid, setgid,
+  setgroups, setns, setregid, setresgid, setresuid, setreuid, setuid, unshare,
+}
+use X86User.Linux.Attr
+use X86User.Linux.Attr.{Attr, AttrValue, Attrs-without, IdKind, eqAttr}
+use X86User.Linux.Attr.Attr.{effectiveId, fileId, groupCount, realId, savedId}
+use X86User.Linux.Attr.IdKind.{group, user}
+use X86User.Linux.Descriptors.{onReply}
+use X86User.Linux.Interface.{SyscallReply}
+use X86User.Linux.Monad.{M, isErrno}
+use X86User.Linux.State
+use X86User.Linux.State.{State, updateTask}
+use X86User.Machine.KernelOps.{admitIf}
+use X86User.Machine.KernelProg
+
+-- What a call that succeeds does. A value of `none` is not known.
+pub data AttrUse : Type 0 where
+  gets : (a : Attr) (shown : Option AttrValue) → AttrUse
+  sets : (a : Attr) (new : Option AttrValue) → AttrUse
+
+-- A call, its reply and the values before it.
+pub record CallView : Type 0 where
+  pub arg : Nat → Nat
+  pub result : Option AttrValue
+  pub output : (arg : Nat) → Option AttrValue
+  pub old : Attr → Option AttrValue
+
+unfoldable pub CallView-forgets : (a : Attr) → AttrUse
+CallView-forgets a = sets a none
+
+unfoldable pub CallView-setsTo : (a : Attr) (n : Nat) → AttrUse
+CallView-setsTo a n = sets a (some [ n ])
+
+unfoldable pub CallView-onlyIf : (b : Bool) (uses : List AttrUse) → List AttrUse
+CallView-onlyIf b uses = if b then uses else []
+
+-- The argument is not -1.
+unfoldable pub CallView-given : (c : CallView) (arg : Nat) → Bool
+CallView-given c arg = c.arg arg != 0xFFFFFFFF
+
+unfoldable pub CallView-givenOr : (c : CallView) (arg : Nat) (a : Attr) → Option AttrValue
+CallView-givenOr c arg a = if CallView-given c arg then some [ c.arg arg ] else c.old a
+
+-- The call leaves the new value or the old, so they must agree to be known.
+unfoldable pub CallView-either :
+    (c : CallView) (a : Attr) (new : Option AttrValue) → Option AttrValue
+CallView-either c a new = Option.filter (λ _. new == c.old a) new
+
+-- The argument is a number that the caller has in none of these.
+unfoldable pub CallView-foreign :
+    (c : CallView) (k : IdKind) (held : List (IdKind → Attr)) (arg : Nat) → Bool
+CallView-foreign c k held arg =
+    CallView-given c arg && List.all held λ a. Option.any (λ y. y != [ c.arg arg ]) (c.old (a k))
+
+unfoldable pub CallView-setIds :
+    (k : IdKind) (real effective saved file : Option AttrValue) → List AttrUse
+CallView-setIds k real effective saved file = [ sets (realId k) real,
+    sets (effectiveId k) effective, sets (savedId k) saved, sets (fileId k) file ]
+
+-- A privileged caller sets all four.
+unfoldable pub CallView-setId : (c : CallView) (k : IdKind) → List AttrUse
+CallView-setId c k =
+    let id = some [ c.arg 0 ] in
+    let other : Attr → Option AttrValue =
+      λ a. if CallView-foreign c k [ realId, savedId ] 0 then id else CallView-either c a id in
+    CallView-setIds k (other (realId k)) id (other (savedId k)) id
+
+unfoldable pub CallView-setReId : (c : CallView) (k : IdKind) → List AttrUse
+CallView-setReId c k =
+    let id = CallView-givenOr c 1 (effectiveId k) in
+    let saved =
+      if CallView-given c 0 || CallView-foreign c k [ realId ] 1 then id
+      else if CallView-given c 1 && Option.isNone (c.old (realId k))
+      then CallView-either c (savedId k) id
+      else c.old (savedId k) in
+    CallView-setIds k (CallView-givenOr c 0 (realId k)) id saved id
+
+unfoldable pub CallView-setResId : (c : CallView) (k : IdKind) → List AttrUse
+CallView-setResId c k =
+    let id = CallView-givenOr c 1 (effectiveId k) in
+    CallView-setIds k (CallView-givenOr c 0 (realId k)) id (CallView-givenOr c 2 (savedId k))
+      (if CallView-given c 1 then id else CallView-either c (fileId k) id)
+
+unfoldable pub CallView-getResId : (c : CallView) (k : IdKind) → List AttrUse
+CallView-getResId c k = [ gets (realId k) (c.output 0), gets (effectiveId k) (c.output 1),
+    gets (savedId k) (c.output 2) ]
+
+-- It may change nothing.
+unfoldable pub CallView-setFsId : (c : CallView) (k : IdKind) → List AttrUse
+CallView-setFsId c k =
+    gets (fileId k) c.result
+    ∷ CallView-onlyIf (CallView-given c 0)
+        [ sets (fileId k) (CallView-either c (fileId k) (some [ c.arg 0 ])) ]
+
+unfoldable pub CallView-newUserNs : (kinds : Nat) → List AttrUse
+CallView-newUserNs kinds =
+    CallView-onlyIf (Nat.land kinds (Bits.toNat CLONE_NEWUSER) != 0)
+      (List.map CallView-forgets Attr.creds)
+
+-- Which attributes may change depends only on the arguments.
+unfoldable pub CallView-uses : (c : CallView) → Sysno → List AttrUse
+CallView-uses c getuid = [ gets (realId user) c.result ]
+CallView-uses c getgid = [ gets (realId group) c.result ]
+CallView-uses c geteuid = [ gets (effectiveId user) c.result ]
+CallView-uses c getegid = [ gets (effectiveId group) c.result ]
+CallView-uses c getresuid = CallView-getResId c user
+CallView-uses c getresgid = CallView-getResId c group
+CallView-uses c setuid = CallView-setId c user
+CallView-uses c setgid = CallView-setId c group
+CallView-uses c setreuid = CallView-setReId c user
+CallView-uses c setregid = CallView-setReId c group
+CallView-uses c setresuid = CallView-setResId c user
+CallView-uses c setresgid = CallView-setResId c group
+CallView-uses c setfsuid = CallView-setFsId c user
+CallView-uses c setfsgid = CallView-setFsId c group
+CallView-uses c getgroups = [ gets groupCount c.result ]
+CallView-uses c setgroups = [ CallView-setsTo groupCount (c.arg 0) ]
+CallView-uses c unshare = CallView-newUserNs (c.arg 0)
+CallView-uses c setns =
+    CallView-newUserNs (if c.arg 1 == 0 then Bits.toNat CLONE_NEWUSER else c.arg 1)
+CallView-uses c _ = []
+
+unfoldable pub State-attr : (x : State) (i : Nat) (a : Attr) → Option AttrValue
+State-attr x i a = List.lookup a (State.task x i).attrs
+
+unfoldable pub setAttr : (i : Nat) (a : Attr) (v : Option AttrValue) → State → State
+setAttr i a v = updateTask i λ t. record t {
+  attrs = List.map (λ w. (a, w)) (List.ofOption v) ++ Attrs-without [ a ] t.attrs;
+}
+
+unfoldable pub AttrUse-apply : (i : Nat) (x : State) → AttrUse → Option State
+AttrUse-apply i x (gets a shown) =
+    let old = State-attr x i a in
+    admitIf (λ u. Option.all (λ v. Option.all (λ w. w == v) old) u) shown
+      (setAttr i a (Option.or old (Option.filter (λ v. Attr.lasts x.boot.settings v a) shown)) x)
+AttrUse-apply i x (sets a new) = some (setAttr i a new x)
+
+unfoldable pub applyAll : (i : Nat) → List AttrUse → State → Option State
+applyAll i [] x = some x
+applyAll i (first ∷ rest) x = Option.bind (AttrUse-apply i x first) (applyAll i rest)
+
+-- `asked` knows only the arguments.
+unfoldable pub usingAttrs :
+    (i : Nat) (call : Sysno) (asked : CallView) (output : SyscallReply → Nat → Option AttrValue)
+    (c : M SyscallReply)
+    → M SyscallReply
+usingAttrs i call asked output c =
+    KernelProg.interpret
+      (onReply λ a y.
+        let seen = record asked {
+          result = some [ Bits.toNat a.result ];
+          output = output a;
+          old = State-attr y i;
+        } in
+        applyAll i (if isErrno a.result then [] else CallView-uses seen call) y)
+      c

@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Float operations record their exceptions in `MXCSR`. User code masks them all, so none faults,
+-- and a `Core` doesn't have those flags.
+
+from Prim.Native.Nat use ℕ
+from RattleLemmas.Processor use Core
+from RattleX86Execution.Environment use CanFault, Environment, Post, Wp
+from RattleX86Execution.Proofs.Representation use Represents-with_raised, Represents_is_user
+from RattleX86Execution.Proofs.Rules use
+    Wp-bind, Wp-maybe, Wp-modifyRegs, Wp-onFault, Wp-persist, Wp-pure, Wp-raise, Wp-regs, Wp-shows,
+    Wp-when_false, Wp_weaken
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Execution.User use IsUserState, with_raised
+from RattleX86Floats.Formats use default_controls
+from RattleX86Instructions.Vectors use ReadsValue, set_results
+from RattleX86Words.Proofs.Equality use beq_of_eq
+from X86.Arith.FloatArith use Rounding-apply
+from X86.Arith.Ieee use FloatResult, FloatResult-after
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Init use eqBits
+from X86.Insn.Simd.FloatEnv use
+    VecSource-mayReload, computeFrom, computeLanes, computeLanesOn, mayFlag, raiseSimdExceptions
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem
+use X86.State.Mxcsr
+from X86.State.Mxcsr use FloatException, FloatExceptions, Mxcsr
+from X86.State.Regs use Regs
+from X86.Std.BitVec use ext
+from X86.Std.List use all, zip
+from X86.Syntax.Operand use Rounding, VecSource
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], map, map-map, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+zip-map :
+    {A : Type 0} (f : ℕ → A) (lanes : List ℕ) → zip lanes (map f lanes) ≡ map (λ i. (i, f i)) lanes
+zip-map _ [] = refl
+zip-map f (_ ∷ rest) = rw (zip-map f rest)
+
+mod _ {regs : Regs} (is_user : IsUserState regs) where
+  pub IsUserState-default_controls : regs.mxcsr ≡ default_controls regs.mxcsr
+  unfolding Mxcsr.initial
+  IsUserState-default_controls =
+      ap
+        (λ (it : Mxcsr). record it {
+          raised = regs.mxcsr.raised;
+          allowsMisaligned = regs.mxcsr.allowsMisaligned;
+        })
+        is_user.has_default_floats
+
+  all_masked : (raised : List FloatException) → all raised (Table.get regs.mxcsr.masked) ≡ true
+  unfolding Table.get Table.const
+  all_masked [] = refl
+  all_masked (first ∷ rest) =
+      rw (all_masked rest, ap (λ (it : Mxcsr). it.masked) IsUserState-default_controls)
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} where
+  pub Wp-raiseSimdExceptions : {raised : List FloatException} {Then : Post Unit}
+      → IsUserState regs
+      → ((flags : FloatExceptions) → Then tt (with_raised regs flags) memory)
+      → Wp env (raiseSimdExceptions raised Rounding.mxcsr) regs memory Then
+  unfolding raiseSimdExceptions Mxcsr.flagging
+  Wp-raiseSimdExceptions is_user rest = Wp-bind (Wp-regs (Wp-bind
+        (Wp-modifyRegs _ (Wp-when_false _ (simp (all_masked is_user)) (rest _)))))
+
+  -- This excludes half precision, whose flags differ between processors.
+  pub Wp-computeLanes :
+      {view : View} {core : Core view.isa} {pc bits width : ℕ} {Then : Post (Bits bits)}
+      (lanes : List ℕ) (old : Bits bits) (f : Mxcsr → ℕ → FloatResult width)
+      → Represents view env core pc regs memory
+      → eqb width 16 ≡ false
+      → ((after : Regs)
+          → Represents view env core pc after memory
+          → Then (set_results old lanes (f (default_controls regs.mxcsr))) after memory)
+      → Wp env (computeLanes Rounding.mxcsr lanes old f) regs memory Then
+  unfolding computeLanes computeLanesOn Rounding-apply Sem.mapM
+  Wp-computeLanes _ _ _ represents not_half rest =
+      let is_user = Represents_is_user represents in
+      let as_is = rw (← IsUserState-default_controls is_user) at rest in
+      Wp-bind (Wp-regs (
+        rw not_half (
+          Wp-bind (
+            Wp-pure [] (
+              Wp-bind (
+                Wp-raiseSimdExceptions is_user λ flags. Wp-pure _ (
+                  simp (map-map, zip-map) (as_is _ (Represents-with_raised represents flags)))))))))
+
+-- ## Loading an operand twice
+-- A processor may do so, and set flags in between that last through a page fault. Neither shows,
+-- since such a fault is safe and both loads give the same word.
+
+-- Setting flags early never goes wrong.
+Wp-mayFlag :
+    {env : Environment} {before memory : Contents} {Then : Post Unit} (raised : List FloatException)
+    → CanFault env before
+    → ((after : Regs) → Then tt after memory)
+    → (regs : Regs) → Wp env (mayFlag raised Rounding.mxcsr) regs memory Then
+unfolding mayFlag Sem.forM Mxcsr.flagging
+Wp-mayFlag [] _ rest regs = Wp-pure tt (rest regs)
+Wp-mayFlag {memory} {Then} (first ∷ others) can_fault rest regs =
+    let is_harmless = can_fault.can_raise λ saved. (Mxcsr.flagging saved.mxcsr [ first ]).raised in
+    let later = Wp-mayFlag {memory = memory} {Then = Then} others can_fault rest in
+    Wp-bind (Wp-maybe (Wp-persist _ is_harmless (later _)) (later regs))
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} {bits : ℕ} {action : Sem (Bits bits)}
+    {Then : Post (Bits bits)} where
+  pub Wp-ReadsValue : {value : ℕ}
+      → ReadsValue env regs memory action value
+      → ((word : Bits bits) → toNat word ≡ value → Then word regs memory)
+      → Wp env action regs memory Then
+  Wp-ReadsValue reads rest =
+      Wp_weaken reads λ word _ _ found. rw (← found.1, ← found.2) (rest word found.0)
+
+  Wp_read_again : {raised : List FloatException} (word : Bits bits)
+      → CanFault env memory
+      → ReadsValue env regs memory action (toNat word)
+      → Then word regs memory
+      → Wp env (Sem.beforeFault action (mayFlag raised Rounding.mxcsr)) regs memory Then
+  Wp_read_again {raised} word can_fault reads rest =
+      Wp-onFault env.AtFault _ (Wp-ReadsValue reads λ again same. rw (ext again word same) rest)
+        λ _ _ is_paging. Wp-bind (Wp-mayFlag raised can_fault (λ _. Wp-raise is_paging) regs)
+
+Wp-mayReload :
+    {env : Environment} {regs : Regs} {memory : Contents} {Then : Post Bool} (source : VecSource)
+    → ((answer : Bool) → Then answer regs memory)
+    → Wp env (VecSource-mayReload source) regs memory Then
+unfolding VecSource-mayReload
+Wp-mayReload (VecSource.reg _) rest = Wp-pure _ (rest _)
+Wp-mayReload _ rest = Wp-shows _ rest
+
+pub Wp-computeFrom :
+    {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} {bits width size value : ℕ} {Then : Post (Bits bits)} {lanes : List ℕ}
+    {old : Bits bits} {get : VecSource → Sem (Bits size)} {source : VecSource}
+    {f : Bits size → Mxcsr → ℕ → FloatResult width}
+    → Represents view env core pc regs memory
+    → CanFault env memory
+    → eqb width 16 ≡ false
+    → ReadsValue env regs memory (get source) value
+    → ((mxcsr : Mxcsr) (word : Bits size) (after : Regs)
+        → toNat word ≡ value
+        → Represents view env core pc after memory
+        → Then (set_results old lanes (f word (default_controls mxcsr))) after memory)
+    → Wp env (computeFrom Rounding.mxcsr lanes old get source f) regs memory Then
+unfolding computeFrom FloatResult-after
+Wp-computeFrom {regs} {lanes} {old} {source} represents can_fault not_half reads rest = Wp-bind (
+    Wp-ReadsValue reads λ word is_word.
+      let ends = λ (after : Regs). rest regs.mxcsr word after is_word in
+      Wp-bind (
+        Wp-mayReload source (elim [
+          | false ↦ Wp-computeLanes lanes old _ represents not_half ends
+          | true ↦ Wp-bind (Wp-regs (Wp-bind (
+                Wp_read_again word can_fault (rw is_word reads) (
+                  Wp-bind (
+                    Wp-when_false _ (rw (beq_of_eq word word refl))
+                      (Wp-computeLanes lanes old _ represents not_half ends))))))
+        ])))

@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The run in which a function's table is pinned.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.o3_interface.specs.Instance use IsInstance
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Machine.Spares use spare_in
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Homes use
+    Home, IsAtHome, IsHome, IsPlan, Piece, Plan, address_of, at_register, in_pieces, lent_from,
+    pointed, shared, uses
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, LiesIn, Run, Scope, Shows, base, covers, is_home_of, room_of, this
+from Rattle.o3_tracking.specs.Shared.Loans use Source, buffer
+from Rattle.o3_tracking.specs.Within use IsTemporary
+from Rattle.wide_run.specs.Run use Bytes
+from RattleFunction.Proofs.Blocks use any_at, by_test
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Syntax use Local
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Run) (table n : ℕ) (is_free : IsTemporary it table) where
+  abbrev pub is_pinned : (register : ℕ) → Bool
+  is_pinned register = eqb register table || it.plan.is_pinned register
+
+  abbrev pub pin : (register : ℕ) → ℕ
+  pin register = cond (eqb register table) n (it.pin register)
+
+  pub same_pin : (register : ℕ) → it.plan.is_pinned register ≡ true → pin register ≡ it.pin register
+  same_pin register pinned =
+      by_test (eqb register table)
+        (λ same.
+          let equal : register ≡ table = grind_qf only same in
+          absurd (cc only (is_free.0, pinned, equal)))
+        λ differs. rw differs refl
+
+  still_home : (local : Local) (home : Home)
+      → it.plan.home local ≡ home
+      → IsHome it.plan.is_pinned home
+      → IsHome is_pinned home
+  still_home local (in_pieces pieces) is_it old = (old.0,
+      λ i piece found.
+        let unused : uses (in_pieces pieces) table ≡ false =
+          ap (λ it. uses it table) (sym is_it) ∙ is_free.1 local in
+        ((old.1 i piece found).0,
+          by_test (eqb piece.register table)
+            (λ same. absurd (
+              cc only (unused,
+                any_at (λ (other : Piece). eqb other.register table) pieces i piece found same)))
+            λ differs. rw differs (old.1 i piece found).1))
+  still_home _ (at_register register _) _ old = rw old (grind_qf only)
+  still_home local (pointed register own) is_it old =
+      let unused : uses (pointed register own) table ≡ false =
+        ap (λ it. uses it table) (sym is_it) ∙ is_free.1 local in
+      rw (unused, old) refl
+  still_home _ _ _ _ = tt
+
+  pub same_address : (home : Home)
+      → IsHome it.plan.is_pinned home
+      → address_of (base it) pin home ≡ address_of (base it) it.pin home
+  same_address (at_register register offset) pinned =
+      ap (λ start. some (start + offset)) (same_pin register pinned)
+  same_address _ _ = refl
+
+  same_lender : (home : Home)
+      → IsHome it.plan.is_pinned home
+      → lent_from (base it) pin home ≡ lent_from (base it) it.pin home
+  same_lender (shared _) _ = refl
+  same_lender home pinned = same_address home pinned
+
+  -- The function's own table is then in `own`.
+  mod _ (own : Option ℕ)
+      (pins_own : (register : ℕ) → own ≡ some register → is_pinned register ≡ true) where
+    abbrev pub plan : Plan
+    plan = record it.plan { is_pinned = is_pinned; table = own }
+
+    pub pin_is_plan : IsPlan plan
+    pin_is_plan = record {
+      homes = λ local. still_home local _ refl (it.is_plan.homes local);
+      knows_open = it.is_plan.knows_open;
+      registers_differ = it.is_plan.registers_differ;
+      pins_table = pins_own;
+      pins_result = λ register same. rw (it.is_plan.pins_result register same) (grind_qf only);
+    }
+
+    abbrev pub with_pin : Run
+    with_pin = record it {
+      plan = plan;
+      is_plan = pin_is_plan;
+      pin = pin;
+      has_result = λ register same.
+          same_pin register (it.is_plan.pins_result register same) ∙ it.has_result register same;
+    }
+
+    pub same_places : (local : Local) → is_home_of with_pin local ≡ is_home_of it local
+    same_places local =
+        ap (λ start. covers start (room_of it local))
+          (same_address (it.plan.home local) (it.is_plan.homes local))
+
+    mod _ (known : Known) (now : MirState) where
+      lies : (start size : ℕ) (is_whole : Bool) (source : Source)
+          → LiesIn it now start size is_whole source
+          → LiesIn with_pin now start size is_whole source
+      lies _ _ _ (buffer lender) (first, found, is_open, low, high, hidden) =
+          (first, same_lender _ (it.is_plan.homes lender) ∙ found, is_open, low, high, hidden)
+      lies _ _ _ _ old = old
+
+      pub settled_with_pin : {scope : Scope}
+          → ((register : ℕ)
+              → own ≡ some register
+              → IsInstance it.call.scene.host.linking.executable now.tables.view
+                  (pin register)
+                  it.call.site.callee.id it.call.function it.context)
+          → IsSettled it scope known now
+          → IsSettled with_pin scope known now
+      settled_with_pin is_instance settled =
+          let placed = settled.is_placed in
+          record {
+            is_placed = record {
+              homes_differ = λ a b address first second.
+                  placed.homes_differ a b address (rw (← same_places a) first)
+                    (rw (← same_places b) second);
+              homes_are_ours = λ local address is_home.
+                  placed.homes_are_ours local address (rw (← same_places local) is_home);
+              homes_are_inside = λ local start found.
+                  placed.homes_are_inside local start
+                    (sym (same_address (it.plan.home local) (it.is_plan.homes local)) ∙ found);
+              shared_are_apart = λ a b address is_open is_spot is_home.
+                  placed.shared_are_apart a b address is_open is_spot
+                    (rw (← same_places b) is_home);
+              results_are_lent = λ local start address is_it is_home.
+                  placed.results_are_lent local start address is_it
+                    (rw (← same_places local) is_home);
+              given_is_above = λ local register offset address is_given is_home.
+                  placed.given_is_above local register offset address is_given
+                    (rw (← same_places local) is_home);
+              buffers_are_above = λ local address is_open is_home.
+                  placed.buffers_are_above local address is_open (rw (← same_places local) is_home);
+              result_is_above = placed.result_is_above;
+              result_is_inside = placed.result_is_inside;
+              kept_is_above = placed.kept_is_above;
+            };
+            is_laid_out = settled.is_laid_out;
+            are_in_frame = settled.are_in_frame;
+            has_frames = settled.has_frames;
+            has_call = settled.has_call;
+            has_depth = settled.has_depth;
+            homes_are_taken = settled.homes_are_taken;
+            spots_are_taken = settled.spots_are_taken;
+            spots_are_hidden = settled.spots_are_hidden;
+            slots_are_taken = settled.slots_are_taken;
+            slots_are_apart = λ id part address found has.
+                let old = settled.slots_are_apart id part address found has in
+                (λ local. rw (same_places local) (old.0 local), old.1, old.2);
+            result_is_own = settled.result_is_own;
+            values = λ local value found.
+                let old = settled.values local value found in
+                record {
+                  ty = old.ty;
+                  exists = old.exists;
+                  is_typed = old.is_typed;
+                  has_image = old.has_image;
+                };
+            spares =
+                λ local pointer is_it. spare_in (settled.spares local pointer is_it) _ refl refl;
+            has_table = is_instance;
+            given_is_laid_out = settled.given_is_laid_out;
+            has_loans = settled.has_loans;
+            lent = λ loan listed.
+                let old = settled.lent loan listed in
+                record {
+                  is_open = old.is_open;
+                  is_word = old.is_word;
+                  lies = lies _ _ _ _ old.lies;
+                };
+          }
+
+      mod _ (regs : Regs) (bytes : Bytes) where
+        still_at_home : (home : Home) (size : ℕ) (image : Mir.Bytes)
+            → IsHome it.plan.is_pinned home
+            → IsAtHome (Stands (this it) now) (base it) it.pin regs bytes home size image
+            → IsAtHome (Stands (this it) now) (base it) pin regs bytes home size image
+        still_at_home (at_register register _) _ _ pinned old = rw (same_pin register pinned) old
+        still_at_home _ _ _ _ old = old
+
+        pub shows_with_pin :
+            (regs table ≡ n) × (n < 2 ^ 64)
+            → Shows it known now regs bytes
+            → Shows with_pin known now regs bytes
+        shows_with_pin has shows = (shows.0,
+            record {
+              values = λ local value found.
+                  still_at_home _ _ _ (it.is_plan.homes local) (shows.1.values local value found);
+              pins = λ register pinned.
+                  by_test (eqb register table)
+                    (λ same.
+                      let equal : register ≡ table = grind_qf only same in
+                      rw same (ap regs equal ∙ has.0, has.1))
+                    λ differs. rw differs (shows.1.pins register (rw differs at pinned));
+              keeps = shows.1.keeps;
+              lent = λ loan listed.
+                  let old = shows.1.lent loan listed in
+                  record { points = old.points; has_image = old.has_image };
+            })
+
+  -- ## The table's register
+
+  pub pins_it : (register : ℕ) → some table ≡ some register → is_pinned register ≡ true
+  pins_it register same = rw (← some-injective table register same) (grind_qf only)
+
+  abbrev pub with_table : Run
+  with_table = with_pin (some table) pins_it
+
+  pub same_homes : (local : Local) → is_home_of with_table local ≡ is_home_of it local
+  same_homes = same_places (some table) pins_it
+
+  pub settled_with_table : (known : Known) (now : MirState) {scope : Scope}
+      → IsInstance it.call.scene.host.linking.executable now.tables.view n it.call.site.callee.id
+          it.call.function it.context
+      → IsSettled it scope known now
+      → IsSettled with_table scope known now
+  settled_with_table known now is_instance =
+      settled_with_pin (some table) pins_it known now λ register same.
+        let is_table : pin register ≡ n =
+          rw (← some-injective table register same) (grind_qf only) in
+        rw is_table is_instance
+
+  pub shows_with_table : (known : Known) (now : MirState) (regs : Regs) (bytes : Bytes)
+      → (regs table ≡ n) × (n < 2 ^ 64)
+      → Shows it known now regs bytes
+      → Shows with_table known now regs bytes
+  shows_with_table = shows_with_pin (some table) pins_it
+
+  -- ## Another register
+
+  pub pins_still : (register : ℕ) → it.plan.table ≡ some register → is_pinned register ≡ true
+  pins_still register same = rw (it.is_plan.pins_table register same) (grind_qf only)
+
+  abbrev pub with_word : Run
+  with_word = with_pin it.plan.table pins_still
+
+  pub still_homes : (local : Local) → is_home_of with_word local ≡ is_home_of it local
+  still_homes = same_places it.plan.table pins_still
+
+  pub settled_with_word : (known : Known) (now : MirState) {scope : Scope}
+      → IsSettled it scope known now
+      → IsSettled with_word scope known now
+  settled_with_word known now settled =
+      settled_with_pin it.plan.table pins_still known now
+        (λ register same.
+          rw (same_pin register (it.is_plan.pins_table register same))
+            (settled.has_table register same))
+        settled
+
+  pub shows_with_word : (known : Known) (now : MirState) (regs : Regs) (bytes : Bytes)
+      → (regs table ≡ n) × (n < 2 ^ 64)
+      → Shows it known now regs bytes
+      → Shows with_word known now regs bytes
+  shows_with_word = shows_with_pin it.plan.table pins_still

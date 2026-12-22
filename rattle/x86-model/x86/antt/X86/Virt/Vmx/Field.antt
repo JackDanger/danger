@@ -1,0 +1,99 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Making a VMCS active, and reading and writing its fields. SDM 3C 27.1, 27.11 and 33.3.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size32Up, Size32Up-bits, Size32Up-size}
+use X86.Config.Vmx.{Vmcs, VmcsImage}
+use X86.Init.{
+  Nat, addNat, eqNat, false, mulNat, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌,
+  ◌-◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{RegMem-read, RegMem-write}
+use X86.Insn.System.Privileged.{readNative}
+use X86.Msr.VmxSupport
+use X86.Sem.Registers.{setOnlyFlag}
+use X86.Sem.Sem.{Sem, anyBits, cpu, pure, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Flag}
+use X86.State.Regs.{Gpr}
+use X86.State.Vmcs
+use X86.State.Vmcs.{hasUpperHalf, numberBits, reportsExit}
+use X86.State.VmxState.{VmxRoot}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{RegMem}
+use X86.Virt.ControlMemory.{Virt-lease, Virt-loadPhysical, Virt-misusedIf, Virt-occupy}
+use X86.Virt.Vmx.Format.{VmxError-noSuchField, VmxError-readOnlyField}
+
+unfoldable pub VmxRoot-hold : (x : VmxRoot) (address : PAddr) (v : Vmcs) → VmxRoot
+VmxRoot-hold x address v = record x {
+  active = (address, v) ∷ List.filter (λ y. y.0 != address) x.active;
+}
+
+unfoldable pub VmxRoot-vmSucceed : Sem Unit
+VmxRoot-vmSucceed = setOnlyFlag Flag.cf false
+
+unfoldable pub VmxRoot-vmFailInvalid : Sem Unit
+VmxRoot-vmFailInvalid = setOnlyFlag Flag.cf true
+
+-- The processor's own bytes of a region, from `first`.
+unfoldable pub VmxRoot-occupyFrom : (a : PAddr) (first : Nat) → Sem Unit
+VmxRoot-occupyFrom a first = do Virt-occupy (a + first) (VmxSupport.regionBytes (← cpu).vmx - first)
+
+unfoldable pub VmxRoot-image : (a : PAddr) → Sem VmcsImage
+VmxRoot-image a = do
+  pure
+      (Bits.zext 32704 (← Virt-loadPhysical (8 * (VmxSupport.regionBytes (← cpu).vmx - 8)) (a + 8)))
+
+-- Bit 31 of the region marks a shadow VMCS. Software must leave its byte alone.
+unfoldable pub VmxRoot-activate : (a : PAddr) → Sem Vmcs
+VmxRoot-activate a = do
+  let v = (← cpu).vmx.read (← VmxRoot-image a)
+  Virt-misusedIf v.launched
+  Virt-lease (a + 3) 1
+  VmxRoot-occupyFrom a 8
+  pure v
+
+unfoldable pub VmxRoot-activated : (x : VmxRoot) (a : PAddr) → Sem Vmcs
+VmxRoot-activated x a = Option.getD (Option.map pure (List.lookup a x.active)) (VmxRoot-activate a)
+
+-- An odd number names the upper half of a 64-bit field. `stray` is for an undocumented field.
+unfoldable pub VmxRoot-withField :
+    (fail : (error : Nat) → Sem Unit) (number : Gpr) (stray : Sem Unit)
+    (m : (field shift : Nat) (kept : Bits 64) → Sem Unit)
+    → Sem Unit
+VmxRoot-withField fail number stray m = do
+  e ← readNative number
+  let field = Bits.toNat (Bits.setBit e 0 false)
+  let s = (← cpu).vmx
+  if ! Bits.subsetOf e numberBits || (Bits.bit e 0 && ! hasUpperHalf field)
+      then fail VmxError-noSuchField
+      else if VmxSupport.hasField s field
+      then m field (if Bits.bit e 0 then 32 else 0) (s.kept field)
+      else if ! s.undocumented (Bits.toNat e) then fail VmxError-noSuchField
+      else do stray; VmxRoot-vmSucceed
+
+unfoldable pub VmxRoot-readField :
+    (fail : (error : Nat) → Sem Unit) (v : Vmcs) (size : Size32Up)
+    (dst : RegMem (Size32Up-size size)) (number : Gpr)
+    → Sem Unit
+VmxRoot-readField fail v size dst number =
+    VmxRoot-withField fail number (do RegMem-write dst (← anyBits (Size32Up-bits size)))
+      λ field shift kept. do
+        RegMem-write dst (Bits.slice (Vmcs.get v field &&& kept) shift (Size32Up-bits size))
+        VmxRoot-vmSucceed
+
+unfoldable pub VmxRoot-writeField :
+    (fail : (error : Nat) → Sem Unit) (update : Vmcs → Sem Unit) (v : Vmcs) (size : Size32Up)
+    (number : Gpr) (src : RegMem (Size32Up-size size))
+    → Sem Unit
+VmxRoot-writeField fail update v size number src = do
+  let value = Bits.zext 64 (← RegMem-read src)
+  VmxRoot-withField fail number (pure tt) λ field shift kept. do
+    if reportsExit field && ! VmxSupport.writesExitFields (← cpu).vmx
+        then fail VmxError-readOnlyField
+        else do
+          update (Vmcs.set v field (Bits.splice (Vmcs.get v field) shift value &&& kept))
+          VmxRoot-vmSucceed

@@ -1,0 +1,243 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Joins an endless sequence of finite runs into one run, and says when that is fair.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage_after
+from RattleInstances.Budget use usage
+from RattleInstances.Fairness use IsFair, Run, missed_writes, mover
+from RattleInstances.Machine use Step, Steps, first_step, no_steps
+from RattleInstances.Program use Program
+from RattleLanguage.Options use all
+from RattleMachine.Fairness use MayHang, access_count, is_runnable
+from RattleMachine.History use Message
+from RattleMachine.Machine use State
+from RattleMachine.Thread use Thread
+from native.Bool use leb
+from std.Bool use true
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {program : Program} where
+  abbrev pub EachStep :
+      (P : (a b : State) → Step program a b → Type 0) {a b : State} → Steps program a b → Type 0
+  EachStep _ (no_steps _) = Unit
+  EachStep P (first_step step more) = P _ _ step × EachStep P more
+
+  abbrev pub usage_along : RuntimeConfig → {a b : State} → Steps program a b → Usage → Usage
+  usage_along _ (no_steps _) used = used
+  usage_along config (first_step step more) used =
+      usage_along config more (usage_after config (mover step) used)
+
+  abbrev pub step_count : {a b : State} → Steps program a b → ℕ
+  step_count (no_steps _) = 0
+  step_count (first_step _ more) = suc (step_count more)
+
+  -- The step passes over none of the first `count` accesses.
+  abbrev pub Sees : (count : ℕ) (a b : State) → Step program a b → Type 0
+  Sees count _ _ step =
+      all (λ (write : Message). leb count write.access) (missed_writes step) ≡ true
+
+-- Each part takes at least one step, and ends where the next begins.
+pub record Parts (program : Program) : Type 0 where
+  pub start : (part : ℕ) → State
+  pub second : (part : ℕ) → State
+  pub first : (part : ℕ) → Step program (start part) (second part)
+  pub rest : (part : ℕ) → Steps program (second part) (start (suc part))
+
+mod _ {program : Program} (parts : Parts program) where
+  pub record Position : Type 0 where
+    pub part : ℕ
+    pub before : State
+    pub after : State
+    pub step : Step program before after
+    pub last : State
+    pub rest : Steps program after last
+    pub ends : last ≡ parts.start (suc part)
+
+  abbrev pub opening : (part : ℕ) → Position
+  opening part = record {
+    part = part;
+    before = parts.start part;
+    after = parts.second part;
+    step = parts.first part;
+    last = parts.start (suc part);
+    rest = parts.rest part;
+    ends = refl;
+  }
+
+  abbrev pub going_on :
+      (part : ℕ) {a b : State} → Steps program a b → b ≡ parts.start (suc part) → Position
+  going_on part (no_steps _) _ = opening (suc part)
+  going_on part (first_step step more) ends = record {
+    part = part;
+    before = _;
+    after = _;
+    step = step;
+    last = _;
+    rest = more;
+    ends = ends;
+  }
+
+  abbrev pub next : Position → Position
+  next it = going_on it.part it.rest it.ends
+
+  abbrev pub position : (time : ℕ) → Position
+  position zero = opening 0
+  position (suc time) = next (position time)
+
+  pub goes_on :
+      (part : ℕ) {a b : State} (rest : Steps program a b) (ends : b ≡ parts.start (suc part))
+      → a ≡ (going_on part rest ends).before
+  goes_on _ (no_steps _) ends = ends
+  goes_on _ (first_step _ _) _ = refl
+
+  abbrev pub spliced : Run program
+  spliced = record {
+    state = λ time. (position time).before;
+    step = λ time.
+        let it = position time in
+        subst (Step program it.before) (goes_on it.part it.rest it.ends) it.step;
+  }
+
+  -- When a part begins.
+  abbrev pub clock : (part : ℕ) → ℕ
+  clock zero = 0
+  clock (suc part) = suc (clock part + step_count (parts.rest part))
+
+  pub clock_steps : (part : ℕ) → clock part ≤ clock (suc part)
+  clock_steps part = omega
+
+  pub clock_grows : (part : ℕ) → part ≤ clock part
+  clock_grows zero = omega
+  clock_grows (suc part) = omega (clock_grows part)
+
+  finishes :
+      (part time : ℕ) {a b : State} (rest : Steps program a b) (ends : b ≡ parts.start (suc part))
+      → position (suc time) ≡ going_on part rest ends
+      → position (suc (time + step_count rest)) ≡ opening (suc part)
+  finishes _ time (no_steps _) _ here =
+      let same : suc (time + 0) ≡ suc time = omega only (refl {a = time}) in ap position same ∙ here
+  finishes part time (first_step _ more) ends here =
+      let same : suc (time + suc (step_count more)) ≡ suc (suc time + step_count more) =
+        omega only (refl {a = time}) in
+      ap position same ∙ finishes part (suc time) more ends (ap next here)
+
+  at_clock : (part : ℕ) → position (clock part) ≡ opening part
+  at_clock zero = refl
+  at_clock (suc part) = finishes part (clock part) (parts.rest part) refl (ap next (at_clock part))
+
+  pub state_at_clock : (part : ℕ) → spliced.state (clock part) ≡ parts.start part
+  state_at_clock part = ap (λ (it : Position). it.before) (at_clock part)
+
+  of_step : (P : (a b : State) → Step program a b → Type 0) (time : ℕ)
+      → P _ _ (position time).step
+      → P _ _ (spliced.step time)
+  of_step P time holds =
+      let it = position time in
+      let path = goes_on it.part it.rest it.ends in
+      coe 0 1 (i. P it.before (path i) (coe 0 i (j. Step program it.before (path j)) it.step)) holds
+
+  abbrev pub InPart : (P : (a b : State) → Step program a b → Type 0) (part : ℕ) → Type 0
+  InPart P part = P _ _ (parts.first part) × EachStep P (parts.rest part)
+
+  mod _ (P : (a b : State) → Step program a b → Type 0) (since : ℕ)
+      (holds : (part : ℕ) → since ≤ part → InPart P part) where
+    abbrev Holds : Position → Type 0
+    Holds it = since ≤ it.part × P _ _ it.step × EachStep P it.rest
+
+    holds_next :
+        (part : ℕ) {a b : State} (rest : Steps program a b) (ends : b ≡ parts.start (suc part))
+        → since ≤ part
+        → EachStep P rest
+        → Holds (going_on part rest ends)
+    holds_next part (no_steps _) _ late _ =
+        let later : since ≤ suc part = omega only late in
+        (later, (holds _ later).0, (holds _ later).1)
+    holds_next _ (first_step _ _) _ late each = (late, each.0, each.1)
+
+    holds_later : (extra : ℕ) → Holds (position (clock since + extra))
+    holds_later zero =
+        let same : clock since + 0 ≡ clock since = omega only (refl {a = since}) in
+        let now : since ≤ since = omega only (refl {a = since}) in
+        subst Holds (sym (ap position same ∙ at_clock since))
+          (now, (holds _ now).0, (holds _ now).1)
+    holds_later (suc extra) =
+        let same : suc (clock since + extra) ≡ clock since + suc extra =
+          omega only (refl {a = since}) in
+        let it = position (clock since + extra) in
+        let earlier = holds_later extra in
+        subst Holds (ap position same) (holds_next it.part it.rest it.ends earlier.0 earlier.2)
+
+    pub from_then_on : (time : ℕ) → clock since ≤ time → P _ _ (spliced.step time)
+    from_then_on time late =
+        let same : clock since + (time - clock since) ≡ time = omega only late in
+        of_step P time (subst Holds (ap position same) (holds_later (time - clock since))).1
+
+  -- From some part on, none of the first `count` accesses is passed over.
+  abbrev pub Settles : (count : ℕ) → Type 0
+  Settles count = (since : ℕ) × ((part : ℕ) → since ≤ part → InPart (Sees count) part)
+
+  abbrev pub GivesTurn : MayHang → (id : ℕ) (a b : State) → Step program a b → Type 0
+  GivesTurn may_hang id a _ step =
+      is_runnable may_hang a id ≡ true → (thread : Thread) × (mover step ≡ some (id, thread))
+
+  pub spliced_is_fair : (may_hang : MayHang)
+      → ((id now : ℕ) → (later : ℕ) × now ≤ later × GivesTurn may_hang id _ _ (parts.first later))
+      → ((part : ℕ) → InPart (λ a _ _. Settles (access_count a)) part)
+      → IsFair may_hang spliced
+  spliced_is_fair may_hang turns settles = record {
+    to_threads = λ id now.
+        let (later, late, turn) = turns id now in
+        (clock later, omega only (late, clock_grows later),
+          of_step (GivesTurn may_hang id) (clock later) (
+            subst (λ (it : Position). GivesTurn may_hang id _ _ it.step) (sym (at_clock later))
+              turn));
+    to_writes = λ now.
+        let (since, sees) =
+          from_then_on (λ a _ _. Settles (access_count a)) 0 (λ part _. settles part) now
+            (omega only (refl {a = now})) in
+        (clock since, from_then_on (Sees (access_count (spliced.state now))) since sees);
+  }
+
+  -- `used` says what has been used as each part begins.
+  mod _ (config : RuntimeConfig) (used : (part : ℕ) → Usage)
+      (begins : usage config spliced 0 ≡ used 0)
+      (follows : (part : ℕ)
+        → usage_along config
+            (parts.rest part)
+            (usage_after config (mover (parts.first part)) (used part))
+          ≡ used (suc part)) where
+    usage_next : (time : ℕ) (it : Position)
+        → position time ≡ it
+        → usage config spliced (suc time)
+          ≡ usage_after config (mover it.step) (usage config spliced time)
+    usage_next time it here =
+        ap (λ moved. usage_after config moved (usage config spliced time))
+          (of_step (λ _ _ step. mover step ≡ mover it.step) time
+            (ap (λ (own : Position). mover own.step) here))
+
+    uses_up :
+        (part time : ℕ) {a b : State} (rest : Steps program a b) (ends : b ≡ parts.start (suc part))
+        → position (suc time) ≡ going_on part rest ends
+        → usage config spliced (suc (time + step_count rest))
+          ≡ usage_along config rest (usage config spliced (suc time))
+    uses_up _ time (no_steps _) _ _ =
+        let same : suc (time + 0) ≡ suc time = omega only (refl {a = time}) in
+        ap (usage config spliced) same
+    uses_up part time (first_step _ more) ends here =
+        let same : suc (time + suc (step_count more)) ≡ suc (suc time + step_count more) =
+          omega only (refl {a = time}) in
+        ap (usage config spliced) same
+        ∙ uses_up part (suc time) more ends (ap next here)
+        ∙ ap (usage_along config more) (usage_next (suc time) _ here)
+
+    pub usage_at_clock : (part : ℕ) → usage config spliced (clock part) ≡ used part
+    usage_at_clock zero = begins
+    usage_at_clock (suc part) =
+        uses_up part (clock part) (parts.rest part) refl (ap next (at_clock part))
+        ∙ ap (usage_along config (parts.rest part)) (
+            usage_next (clock part) (opening part) (at_clock part)
+            ∙ ap (usage_after config (mover (parts.first part))) (usage_at_clock part))
+        ∙ follows part

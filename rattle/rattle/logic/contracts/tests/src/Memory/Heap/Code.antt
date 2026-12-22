@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR of an allocator that terminating code can call, and of a program that does.
+--
+-- The allocator maps each small block by itself, and keeps the freed ones for reuse, behind the queue
+-- lock of `Fair/Code.antt`.
+mod Code {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Memory.Cells.CellInterface {𝓁} use cell_replace_id
+from RattleContractsTests.Memory.Fair.Code {𝓁} use dequeue_id, enqueue_id
+from RattleContractsTests.Threads.Levels.Contracts {𝓁} use leveled_lock_id, leveled_unlock_id
+from RattleContractsTests.Queue.Mir.Ids use
+    box_into_inner_id, box_new_id, box_type, cell_type, drop_for_u8_id, fn_once_trait, guard_type,
+    mmap_id, mutex_type
+from RattleContractsTests.Together.JoinCode use sleeping_join_id
+from RattleLanguage.Syntax use
+    Body, Constant, Function, Impl, Local, Operand, Statement, Static, Ty, TypeDefinition, addr,
+    address_of, aggregate_constant, arm, binary, bool, call, constant, construct, copy,
+    default_repr, extract, field_of, function, generic, gt, impl_term, int, intrinsic, known, load,
+    named, named_term, next_constant, no_constants, non_null, operand, otherwise, raw_pointer,
+    return, scalar_constant, skip, static_pointer, store, switch, thread_local_pointer, type_term,
+    u32, u64, u8, unit, unmap_pages, usize, with_storage, ◌⨾◌
+from RattleLanguageTests.Layouts use struct
+from RattleMachineTests.Build use at, fn, generic_fn, over, word, ◌≔◌
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+
+abbrev pub exchange_id : ℕ
+exchange_id = 900
+
+abbrev pub child_id : ℕ
+child_id = 901
+
+abbrev pub free_slot_id : ℕ
+free_slot_id = 902
+
+abbrev pub local_struct : ℕ
+local_struct = 900
+
+abbrev null : Operand
+null = constant raw_pointer 0
+
+abbrev if_null : (address : Local) (on_null otherwise : Body) → Statement
+if_null address on_null other = switch (copy address) (arm [ 0 ] on_null (otherwise other))
+
+--     struct Heap { tail: AtomicPtr<u32>, head: *mut u8 }
+--     static HEAP: Heap = Heap { tail: null(), head: null() };
+abbrev pub heap_type : ℕ
+heap_type = 903
+
+abbrev pub heap_definition : TypeDefinition
+heap_definition = struct [ raw_pointer, raw_pointer ]
+
+abbrev pub the_heap : Static
+the_heap = record {
+  id = 0;
+  terms = [];
+  type = named heap_type;
+  initial = aggregate_constant (named heap_type) 0 (
+      next_constant (scalar_constant raw_pointer 0)
+        (next_constant (scalar_constant raw_pointer 0) no_constants));
+  writable = true;
+}
+
+-- Gives a block to the free list. Given null, it takes one if there is one.
+abbrev pub exchange : Function
+exchange =
+    fn [ raw_pointer ] raw_pointer
+      [ raw_pointer, non_null, non_null, non_null, raw_pointer, usize, raw_pointer, unit ]
+      λ given node heap tail head taken address next nothing.
+        with_storage node (int u64) (
+          heap ≔ static_pointer 0
+          ⨾ tail ≔ address_of (field_of (at heap (named heap_type)) 0 0)
+          ⨾ head ≔ address_of (field_of (at heap (named heap_type)) 0 1)
+          ⨾ call nothing (function enqueue_id []) [ copy tail, copy node ]
+          ⨾ taken ≔ load (at head raw_pointer)
+          ⨾ address ≔ intrinsic addr [ copy given ]
+          ⨾ if_null address
+              (address ≔ intrinsic addr [ copy taken ]
+                ⨾ if_null address skip (
+                    next ≔ load (at taken raw_pointer)
+                    ⨾ store (at head raw_pointer) (copy next)
+                    ⨾ skip)
+                ⨾ skip)
+              (store (at given raw_pointer) (copy taken)
+                ⨾ store (at head raw_pointer) (copy given)
+                ⨾ taken ≔ operand null
+                ⨾ skip)
+          ⨾ call nothing (function dequeue_id []) [ copy tail, copy node ]
+          ⨾ return (copy taken)
+          ⨾ skip)
+        ⨾ skip
+
+abbrev pub allocate : Function
+allocate = fn [ usize ] raw_pointer [ bool, raw_pointer, usize ] λ size large piece address.
+    large ≔ binary gt usize (copy size) (word 64)
+    ⨾ Statement.cond (copy large)
+        (call piece (function mmap_id []) [ copy size ] ⨾ return (copy piece) ⨾ skip) skip
+    ⨾ call piece (function exchange_id []) [ null ]
+    ⨾ address ≔ intrinsic addr [ copy piece ]
+    ⨾ if_null address (call piece (function mmap_id []) [ word 64 ] ⨾ skip) skip
+    ⨾ return (copy piece)
+    ⨾ skip
+
+abbrev pub free : Function
+free = fn [ raw_pointer, usize ] unit [ bool, unit ] λ piece size large nothing.
+    large ≔ binary gt usize (copy size) (word 64)
+    ⨾ Statement.cond (copy large) (nothing ≔ intrinsic unmap_pages [ copy piece, copy size ] ⨾ skip)
+        (call piece (function exchange_id []) [ copy piece ] ⨾ skip)
+    ⨾ return (constant unit 0)
+    ⨾ skip
+
+-- ---- The program
+--
+--     static OUTER: Mutex<(), 1> = Mutex::new(());
+--     thread_local! { static SLOT: Local = Local(Cell::new(null())); }
+--
+--     fn main() {
+--         let guard = OUTER.lock();
+--         let boxed = Box::new(7u8);
+--         guard.unlock();
+--         let keep = |p| move || { SLOT.with(|slot| slot.0.replace(p)); free_slot() };
+--         join(keep(boxed.into_raw()), keep(null()));
+--     }
+
+-- struct Local(Cell<*mut u8>)
+abbrev pub local_definition : TypeDefinition
+local_definition = record {
+  generics = over 0 [ type_term raw_pointer, named_term 910 [ 0 ] ];
+  variants = [ [ generic 1 ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev only_field : Ty → Constant → Constant
+only_field ty field = aggregate_constant ty 0 (next_constant field no_constants)
+
+abbrev pub outer_lock : Static
+outer_lock = record {
+  id = 1;
+  terms = [ type_term unit, named_term mutex_type [ 0 ], type_term (int u32),
+      named_term cell_type [ 2 ], named_term cell_type [ 0 ] ];
+  type = generic 1;
+  initial = aggregate_constant (generic 1) 0 (
+      next_constant (only_field (generic 3) (scalar_constant (int u32) 0))
+        (next_constant (only_field (generic 4) (scalar_constant unit 0)) no_constants));
+  writable = true;
+}
+
+abbrev pub child_impl : Impl
+child_impl = record {
+  trait = fn_once_trait;
+  generics = over 0 [ type_term raw_pointer ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (child_id, []) ];
+}
+
+abbrev pub child : Function
+child =
+    generic_fn (over 0 [ type_term raw_pointer ]) [ non_null ] unit
+      [ raw_pointer, non_null, non_null, raw_pointer, unit ]
+      λ closure boxed local cell old nothing.
+        boxed ≔ load (at closure raw_pointer)
+        ⨾ local ≔ thread_local_pointer 0
+        ⨾ cell ≔ address_of (field_of (at local (named local_struct)) 0 0)
+        ⨾ call old (function cell_replace_id [ known 0 ]) [ copy cell, copy boxed ]
+        ⨾ call nothing (function free_slot_id []) []
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- 0 = *mut u8, 1 = u8, 2 = u8: Drop, 3 = Box<u8>
+abbrev pub free_slot : Function
+free_slot =
+    generic_fn
+      (over 0 [ type_term raw_pointer, type_term (int u8), impl_term drop_for_u8_id [],
+        named_term box_type [ 1 ] ])
+      [] unit [ non_null, non_null, raw_pointer, usize, generic 3, int u8 ]
+      λ local cell old address boxed content.
+        local ≔ thread_local_pointer 0
+        ⨾ cell ≔ address_of (field_of (at local (named local_struct)) 0 0)
+        ⨾ call old (function cell_replace_id [ known 0 ]) [ copy cell, null ]
+        ⨾ address ≔ intrinsic addr [ copy old ]
+        ⨾ if_null address skip (
+            boxed ≔ construct (generic 3) 0 [ copy old ]
+            ⨾ call content (function box_into_inner_id [ known 1, known 2 ]) [ copy boxed ]
+            ⨾ skip)
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- 0 = (), 1 = Guard<()>, 2 = u8, 3 = u8: Drop, 4 = Box<u8>, 5 = the closure, 6 = its FnOnce.
+-- The lock never uses its glue.
+abbrev pub main : Function
+main =
+    generic_fn
+      (over 0 [ type_term unit, named_term guard_type [ 0 ], type_term (int u8),
+        impl_term drop_for_u8_id [], named_term box_type [ 2 ], type_term raw_pointer,
+        impl_term child_id [] ])
+      [] unit [ non_null, non_null, generic 1, generic 4, unit, non_null, non_null, non_null ]
+      λ guard outer locked boxed nothing place theirs mine.
+        with_storage guard (generic 1) (
+          outer ≔ static_pointer 1
+          ⨾ call locked (function leveled_lock_id [ known 0, known 3 ]) [ copy outer ]
+          ⨾ store (at guard (generic 1)) (copy locked)
+          ⨾ call boxed (function box_new_id [ known 2, known 3 ]) [ constant (int u8) 7 ]
+          ⨾ call nothing (function leveled_unlock_id [ known 0, known 3 ]) [ copy guard ]
+          ⨾ skip)
+        ⨾ place ≔ extract (copy boxed) 0 0
+        ⨾ with_storage theirs raw_pointer (
+            with_storage mine raw_pointer (
+              store (at theirs raw_pointer) (copy place)
+              ⨾ store (at mine raw_pointer) null
+              ⨾ call nothing (function sleeping_join_id [ known 5, known 6, known 5, known 6 ])
+                  [ copy theirs, copy mine ]
+              ⨾ skip)
+            ⨾ skip)
+        ⨾ return (constant unit 0)
+        ⨾ skip

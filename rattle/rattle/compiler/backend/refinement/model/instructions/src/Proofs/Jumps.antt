@@ -1,0 +1,274 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for the stack, and for jumps, calls and returns. The stack pointer is register 4.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleLemmas.Processor use Core, load, set_gpr, store
+from RattleX86Execution.Accesses use CanAccess
+from RattleX86Execution.Environment use CanFault, Environment, Permits, Post, Wp
+from RattleX86Execution.Proofs.Accesses use Wp-load, Wp-locate, Wp-store
+from RattleX86Execution.Proofs.Addresses use Yields-checkTarget
+from RattleX86Execution.Proofs.Representation use
+    Represents-set_mem, Represents-with_rip, Represents_gpr_fits, Represents_is_user,
+    Represents_of_eq
+from RattleX86Execution.Proofs.Rules use
+    Wp-Yields, Wp-bind, Wp-fence, Wp-modifyRegs, Wp-pure, Wp-regs, Wp-unlessShown, Wp_of_same_tree
+from RattleX86Execution.Proofs.User use IsUserState-in64BitMode
+from RattleX86Execution.Proofs.Yields use
+    Yields-bind, Yields-onFault, Yields-regs, Yields-when, Yields-when_false
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Execution.User use IsFlat, IsUserState, Yields
+from RattleX86Instructions.Proofs.Addresses use
+    Represents-load, Represents-load_fits, Represents-store
+from RattleX86Instructions.Proofs.Registers use
+    IsRegister-rsp, Represents-IsRegister, Represents-with_gpr, Wp-setGpr_of_Represents,
+    set_gpr_same
+from RattleX86Words.Proofs.Bits use toNat-splice_low
+from RattleX86Words.Proofs.Words use
+    slice_lowest, toNat-add, toNat-add-ofNat, toNat-zext_wider, zext_self
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, ofNat, splice, toNat, zext
+from X86.Base.Size use Size, Size16Up
+use X86.Base.Table
+from X86.Init use Bool, some, ◌≡◌
+from X86.Insn.General.Branch use
+    Tracking-apply, callTo, jumpTo, popAtFault, popReturn, pushReturn, relativeTarget, run
+use X86.Machine.Prog
+from X86.Sem.ControlFlow use setTracker, waitUnlessSuppressed
+from X86.Sem.Registers use gpr, setGpr
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>=◌, ◌>>◌
+from X86.Sem.Stack use
+    jump, moveStack, popValue, pushValue, setStack, stackBits, stackOffset, stackSlot
+from X86.State.Regs use Gpr, Regs, Seg
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+from X86.Std.BitVec use add, ext, neg, toNat_lt, toNat_ofNat
+from X86.Syntax.General use Branch, Tracking
+from std.Bool use and-false
+from std.Path use sym, ◌∙◌
+
+splice_all : (old new : Bits 64) → splice old 0 new ≡ new
+splice_all old new = ext _ _ (omega (toNat-splice_low old new omega, toNat_lt old))
+
+-- ## What these come to in a user state
+-- The stack pointer has 64 bits, there is no shadow stack, and branches aren't tracked.
+
+abbrev pub moved_by : Regs → (distance : Bits 64) → Bits 64
+moved_by regs distance = add (Table.get regs.gpr Gpr.rsp) distance
+
+mod _ {context : Sem.Env} {regs : Regs} (is_user : IsUserState regs) where
+  unfolding ◌>>=◌ Sem.pure Sem.regs Sem.when Sem.usuallyIf Prog.bind stackBits
+
+  pub Yields-stackOffset :
+      (distance : Bits 64) → Yields context regs (stackOffset distance) (moved_by regs distance)
+  unfolding stackOffset
+  Yields-stackOffset _ = record {
+    out = simp (IsUserState-in64BitMode is_user, slice_lowest, zext_self);
+  }
+
+  moveStack_plain : (distance : Bits 64)
+      → moveStack distance context regs ≡ setGpr Gpr.rsp (moved_by regs distance) context regs
+  unfolding moveStack setStack gpr
+  moveStack_plain _ = simp (IsUserState-in64BitMode is_user, slice_lowest, zext_self, splice_all)
+
+  pub pushReturn_plain : (is_shadowed : Bool) (check : Sem Unit)
+      → pushReturn Size.b64 is_shadowed check context regs
+        ≡ (do check; pushValue regs.rip) context regs
+  unfolding pushReturn
+  pushReturn_plain _ _ = simp (is_user.no_shadow_stack, and-false, zext_self)
+
+  popReturn_plain : popReturn Size.b64 context regs ≡ popValue 64 context regs
+  unfolding popReturn
+  popReturn_plain = simp is_user.no_shadow_stack
+
+  Yields-popAtFault : (check : Sem Unit) → Yields context regs (popAtFault Size.b64 check) tt
+  unfolding popAtFault
+  Yields-popAtFault _ = record { out = simp is_user.no_shadow_stack }
+
+Yields-waitUnlessSuppressed : {context : Sem.Env} {regs : Regs}
+    → IsUserState regs
+    → Yields context regs waitUnlessSuppressed tt
+unfolding waitUnlessSuppressed setTracker
+Yields-waitUnlessSuppressed is_user =
+    Yields-bind Yields-regs
+      (Yields-when _ (Yields-bind Yields-regs (Yields-when_false is_user.no_branch_tracking _)))
+
+-- ## The stack
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} (represents : Represents view env core pc regs memory) {top : ℕ}
+    (distance : Bits 64) (is_top : (core.gpr 4 + toNat distance) % 2 ^ 64 ≡ top) where
+  toNat-moved_by : toNat (moved_by regs distance) ≡ top
+  toNat-moved_by = rw (toNat-add, Represents-IsRegister represents IsRegister-rsp) is_top
+
+  can_use_slot : {kind : AccessKind}
+      → Permits env kind top 8
+      → CanAccess env regs Seg.ss (moved_by regs distance) kind top 8
+  can_use_slot permitted = record {
+    is_user = Represents_is_user represents;
+    is_flat = IsFlat.ss;
+    is_at = toNat-moved_by;
+    not_empty = omega;
+    fits_page = omega;
+    permitted = permitted;
+  }
+
+  Wp-moveStack : {Then : Post Unit}
+      → ((moved : Regs)
+          → Represents view env (set_gpr core 4 top) pc moved memory
+          → Then tt moved memory)
+      → Wp env (moveStack distance) regs memory Then
+  Wp-moveStack rest =
+      Wp_of_same_tree (moveStack_plain (Represents_is_user represents) distance)
+        (Wp-setGpr_of_Represents represents IsRegister-rsp (λ _. rest _) toNat-moved_by)
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} where
+  pub Wp-pushValue : {top : ℕ} {after : Core view.isa} {Then : Post Unit}
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → (value : Bits 64) → (core.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ top
+      → store (set_gpr core 4 top) 8 top (toNat value) ≡ some after
+      → ((moved : Regs) (new : Contents)
+          → Represents view env after pc moved new
+          → Then tt moved new)
+      → Wp env (pushValue value) regs memory Then
+  unfolding pushValue stackSlot neg BitVec.toNat BitVec.ofNat
+  Wp-pushValue {top} represents can_fault value is_top stores rest =
+      let down = neg (ofNat 64 8) in
+      -- The backend moves the pointer before it stores, and the model after.
+      let lowered =
+        Represents-with_gpr represents IsRegister-rsp (moved_by regs down)
+          (toNat-moved_by represents down is_top) in
+      let (permitted, is_after) = Represents-store lowered 8 top (toNat value) stores in
+      Wp-bind (Wp-bind (
+        Wp-Yields (Yields-stackOffset (Represents_is_user represents) down) (
+          Wp-locate (can_use_slot represents down is_top permitted) can_fault.can_page (
+            Wp-bind (
+              Wp-store represents.mem value permitted λ new stored.
+                Wp-moveStack (Represents-set_mem represents stored) down is_top
+                  λ moved pushed. rest moved new (Represents_of_eq is_after pushed))))))
+
+  pub Wp-popValue : {value : ℕ} {Then : Post (Bits 64)}
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → load core 8 (core.gpr 4) ≡ some value
+      → ((moved : Regs) (word : Bits 64)
+          → Represents view env (set_gpr core 4 ((core.gpr 4 + 8) % 2 ^ 64)) pc moved memory
+          → toNat word ≡ value
+          → Then word moved memory)
+      → Wp env (popValue 64) regs memory Then
+  unfolding popValue
+  Wp-popValue {value} represents can_fault loads rest =
+      let (permitted, has_value) = Represents-load represents 8 _ loads in
+      let at_top =
+        can_use_slot represents (ofNat 64 0)
+          (omega (toNat_ofNat 64 0, Represents_gpr_fits represents 4 omega)) permitted in
+      let is_value : toNat (ofNat 64 value) ≡ value =
+        omega (toNat_ofNat 64 value, Represents-load_fits represents 8 _ loads) in
+      Wp-bind (
+        Wp-Yields (Yields-stackOffset (Represents_is_user represents) _) (
+          Wp-bind (
+            Wp-locate at_top can_fault.can_page (
+              Wp-bind (
+                Wp-load represents.mem permitted (
+                  rw has_value (
+                    Wp-bind (
+                      Wp-moveStack represents {top = (core.gpr 4 + 8) % 2 ^ 64} (ofNat 64 8)
+                        (rw toNat_ofNat)
+                        λ moved popped. Wp-pure _ (rest moved _ popped is_value)))))))))
+
+  -- ## Jumps
+
+  pub Wp-jumpTo : {target : ℕ} {Then : Post Unit}
+      → Represents view env core pc regs memory
+      → (word : Bits 64) → toNat word ≡ target
+      → target < 2 ^ 47
+      → ((moved : Regs) → Represents view env core target moved memory → Then tt moved memory)
+      → Wp env (jumpTo Size.b64 word) regs memory Then
+  unfolding jumpTo jump
+  Wp-jumpTo represents word is_target is_low rest = rw zext_self (
+      Wp-bind (
+        Wp-Yields (Yields-checkTarget (Represents_is_user represents) word omega) (
+          Wp-bind (
+            Wp-fence _ (
+              Wp-modifyRegs _ (rest _ (rw (← is_target) (Represents-with_rip represents word))))))))
+
+  pub Wp-relativeTarget : {Then : Post (Bits 64)}
+      → Represents view env core pc regs memory
+      → (distance : ℕ)
+      → ((word : Bits 64) → toNat word ≡ (pc + distance) % 2 ^ 64 → Then word regs memory)
+      → Wp env (relativeTarget Size.b64 (ofNat 64 distance)) regs memory Then
+  unfolding relativeTarget
+  Wp-relativeTarget represents distance rest = Wp-bind (Wp-regs
+        (rw zext_self (Wp-pure _ (rest _ (toNat-add-ofNat regs.rip distance ∙ rw represents.rip)))))
+
+  pub Wp-Tracking-apply : {Then : Post Unit}
+      → Represents view env core pc regs memory
+      → (tracking : Tracking) → Then tt regs memory
+      → Wp env (Tracking-apply tracking) regs memory Then
+  unfolding Tracking-apply
+  Wp-Tracking-apply represents _ = Wp-Yields (
+      Yields-bind Yields-regs
+        (Yields-when _ (Yields-waitUnlessSuppressed (Represents_is_user represents))))
+
+-- ## Calls and returns
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} {target : ℕ} {Then : Post Unit} where
+  pub Wp-callTo : {top : ℕ} {after : Core view.isa}
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → (word : Bits 64) (is_shadowed : Bool) → toNat word ≡ target
+      → target < 2 ^ 47
+      → (core.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ top
+      → store (set_gpr core 4 top) 8 top pc ≡ some after
+      → ((moved : Regs) (new : Contents)
+          → Represents view env after target moved new
+          → Then tt moved new)
+      → Wp env (callTo Size.b64 word is_shadowed) regs memory Then
+  unfolding callTo
+  Wp-callTo {after} represents can_fault word is_shadowed is_target is_low is_top stores rest =
+      let is_user = Represents_is_user represents in
+      let passes = Yields-checkTarget is_user (zext 64 word) (rw zext_self omega) in
+      Wp-bind (
+        Wp_of_same_tree (pushReturn_plain is_user is_shadowed _)
+          (Wp-bind (Wp-unlessShown (Wp-Yields (Yields-onFault passes _) (pushes _)) (pushes _) _)))
+    where
+      pushes : (check : Sem Unit)
+          → Wp env (pushValue regs.rip) regs memory λ _ moved new.
+            Wp env (do popAtFault Size.b64 check; jumpTo Size.b64 word) moved new Then
+      pushes check =
+          Wp-pushValue {after = after} represents can_fault regs.rip is_top
+            (rw represents.rip stores)
+            λ _ new pushed. Wp-bind (
+              Wp-Yields (Yields-popAtFault (Represents_is_user pushed) check)
+                (Wp-jumpTo pushed word is_target is_low λ moved. rest moved new))
+
+  pub Wp-Branch-ret :
+      Represents view env core pc regs memory
+      → CanFault env memory
+      → load core 8 (core.gpr 4) ≡ some target
+      → target < 2 ^ 47
+      → ((moved : Regs)
+          → Represents view env (set_gpr core 4 ((core.gpr 4 + 8) % 2 ^ 64)) target moved memory
+          → Then tt moved memory)
+      → Wp env (run (Branch.ret Size16Up.b64 (ofNat 16 0))) regs memory Then
+  unfolding run
+  Wp-Branch-ret represents can_fault loads is_low rest = Wp-bind (
+      Wp_of_same_tree (popReturn_plain (Represents_is_user represents)) (
+        Wp-popValue represents can_fault loads λ _ word popped is_target.
+          Wp-bind
+            (Wp-jumpTo popped word is_target is_low λ _ returned. releases_nothing returned rest)))
+    where
+      releases_nothing : {last : Core view.isa} {now : Regs}
+          → Represents view env last target now memory
+          → ((moved : Regs) → Represents view env last target moved memory → Then tt moved memory)
+          → Wp env (moveStack (zext 64 (ofNat 16 0))) now memory Then
+      releases_nothing {last} returned goes_on =
+          Wp-moveStack returned {top = last.gpr 4} _
+            (omega (toNat-zext_wider 64 (ofNat 16 0) omega, toNat_ofNat 16 0,
+              Represents_gpr_fits returned 4 omega))
+            λ moved same. goes_on moved (Represents_of_eq (sym (set_gpr_same last 4)) same)

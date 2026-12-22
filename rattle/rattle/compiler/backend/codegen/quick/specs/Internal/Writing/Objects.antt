@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the objects go in the frame.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.types use allocate-Allocator as Allocator
+from Rattle.flat_ir.specs.Program use Encloses, IsPlacement, Placement, lasting, shared
+from Rattle.flat_ir.types use Room
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub offset_in : List ℕ → (object : ℕ) → ℕ
+offset_in offsets object = get_or offsets object 0xffffffff
+
+-- It gets no bytes of the frame.
+abbrev pub is_hidden_in : List ℕ → (object : ℕ) → Bool
+is_hidden_in offsets object = eqb (offset_in offsets object) 0xffffffff
+
+mod _ (objects : List Room) where
+  abbrev pub room_at : (object : ℕ) → Room
+  room_at object = get_or objects object (record { size = 0; align = 1; outer = 0xffffffff })
+
+  pub record IsTidy (object : ℕ) : Type 0 where
+    pub scope : ((room_at object).outer < object) ⊎ (shared ≤ (room_at object).outer)
+    pub align : (0 < (room_at object).align) × (64 % (room_at object).align ≡ 0)
+    pub size : (room_at object).size ≤ 2 ^ 25
+    pub words :
+        (room_at object).outer ≡ lasting
+        → ((room_at object).align ≤ 8) × ((room_at object).size % 8 ≡ 0)
+
+  abbrev pub AreTidy : Type 0
+  AreTidy = (length objects < 2 ^ 31) × ((object : ℕ) → object < length objects → IsTidy object)
+
+  -- The addresses that the first hidden objects take.
+  unfoldable pub shadow : (marks : List ℕ) (count : ℕ) → ℕ
+  shadow _ zero = 0
+  shadow marks (suc count) =
+      shadow marks count + cond (is_hidden_in marks count) ((room_at count).size + 4096) 0
+
+  pub record IsEnough (marks : List ℕ) (calls : Bool) (least : ℕ) : Type 0 where
+    pub shades : shadow marks (length objects) ≤ 2 ^ 15 * (least + cond calls 0 1)
+    pub is_needed :
+        (object : ℕ) → object < length objects → is_hidden_in marks object ≡ false → 0 < least
+
+  -- The first objects that get bytes of the frame ask for no more alignment than it has.
+  abbrev pub AreNarrow : (marks : List ℕ) (count : ℕ) → Type 0
+  AreNarrow marks count =
+      (object : ℕ)
+      → object < count
+      → is_hidden_in marks object ≡ false
+      → (room_at object).align ≤ 16
+
+  abbrev pub end_at : (offsets : List ℕ) (object : ℕ) → ℕ
+  end_at offsets object = offset_in offsets object + max 1 (room_at object).size
+
+  -- Follows the scopes outward, for some steps at most.
+  unfoldable pub leads_to_shared : (steps object : ℕ) → Bool
+  leads_to_shared zero _ = false
+  leads_to_shared (suc steps) object =
+      let outer = (room_at object).outer in
+      cond (ltb outer object) (leads_to_shared steps outer) (eqb outer shared)
+
+  -- It is under `shared`.
+  abbrev pub is_aside : (object : ℕ) → Bool
+  is_aside object = leads_to_shared (suc object) object
+
+  mod _ (marks : List ℕ) where
+    abbrev pub IsLasting : (object : ℕ) → Type 0
+    IsLasting object = (is_hidden_in marks object ≡ false) × ((room_at object).outer ≡ lasting)
+
+    mod _ (aside : Bool) where
+      pub record IsNested (object : ℕ) : Type 0 where
+        pub is_shown : is_hidden_in marks object ≡ false
+        pub is_inside : ¬ ((room_at object).outer ≡ lasting)
+        pub side : is_aside object ≡ aside
+
+      -- The first objects need no other area.
+      abbrev pub LeavesNone : (count : ℕ) → Type 0
+      LeavesNone count =
+          (object : ℕ)
+          → object < count
+          → is_hidden_in marks object ≡ false
+          → ¬ ((room_at object).outer ≡ lasting)
+          → is_aside object ≡ aside
+
+      -- `ends` has where the objects in each scope may start.
+      pub record AreNested (first size : ℕ) (offsets ends : List ℕ) (count : ℕ) : Type 0 where
+        pub lengths : (length offsets ≡ length marks) × (length ends ≡ count)
+        pub bounds : (first ≤ size) × (size < 2 ^ 31)
+        pub others : (object : ℕ)
+            → (count ≤ object) ⊎ ¬ (IsNested object)
+            → offset_in offsets object ≡ offset_in marks object
+        pub ends_tell : (object : ℕ)
+            → object < count
+            → ¬ (is_aside object ≡ aside)
+            → get_or ends object 0 ≡ 0xffffffff
+        pub ends_fit : (object : ℕ)
+            → object < count
+            → is_aside object ≡ aside
+            → (first ≤ get_or ends object 0) × (get_or ends object 0 ≤ size)
+        pub ends_grow : (object : ℕ)
+            → object < count
+            → (room_at object).outer < object
+            → get_or ends (room_at object).outer 0 ≤ get_or ends object 0
+        pub are_placed : (object : ℕ)
+            → object < count
+            → IsNested object
+            → (first ≤ offset_in offsets object)
+              × (offset_in offsets object % (room_at object).align ≡ 0)
+              × (end_at offsets object ≡ get_or ends object 0)
+        pub follow_outer : (object : ℕ)
+            → object < count
+            → IsNested object
+            → (room_at object).outer < object
+            → get_or ends (room_at object).outer 0 ≤ offset_in offsets object
+
+      pub record AreBetween (from to : ℕ) (offsets : List ℕ) : Type 0 where
+        pub are_placed : (object : ℕ)
+            → object < length objects
+            → IsNested object
+            → (from ≤ offset_in offsets object)
+              × (offset_in offsets object % (room_at object).align ≡ 0)
+              × (end_at offsets object ≤ to)
+        pub are_apart : (outer inner : ℕ)
+            → Encloses objects outer inner
+            → outer < length objects
+            → IsNested outer
+            → IsNested inner
+            → end_at offsets outer ≤ offset_in offsets inner
+
+      -- The area is from `from` to `to`, which is at least `least`.
+      pub record IsArea (from least to : ℕ) (offsets : List ℕ) : Type 0 where
+        pub lengths : length offsets ≡ length marks
+        pub bounds : (least ≤ to) × (to < 2 ^ 31)
+        pub others :
+            (object : ℕ) → ¬ (IsNested object) → offset_in offsets object ≡ offset_in marks object
+        pub members : AreBetween from to offsets
+
+    -- The lasting objects lie one after another, from `from` to `to`.
+    pub record AreStacked (from to : ℕ) (offsets : List ℕ) (count : ℕ) : Type 0 where
+      pub lengths : length offsets ≡ length marks
+      pub bounds : (from ≤ to) × (to % 8 ≡ 0)
+      pub others : (object : ℕ)
+          → (count ≤ object) ⊎ ¬ (IsLasting object)
+          → offset_in offsets object ≡ offset_in marks object
+      pub are_placed : (object : ℕ)
+          → object < count
+          → IsLasting object
+          → (from ≤ offset_in offsets object)
+            × (offset_in offsets object % 8 ≡ 0)
+            × (end_at offsets object ≤ to)
+      pub are_apart : (first second : ℕ)
+          → first < second
+          → second < count
+          → IsLasting first
+          → IsLasting second
+          → end_at offsets first ≤ offset_in offsets second
+
+  pub record AreLaid (calls : Bool) (old new : Allocator) : Type 0 where
+    pub rest : new ≡ record old {
+      frame_size = new.frame_size;
+      first = new.first;
+      offsets = new.offsets;
+      waiting = new.waiting;
+    }
+    pub placement : Placement
+    pub is_placement : IsPlacement objects placement
+    pub hides : (object : ℕ) → placement.is_hidden object ≡ is_hidden_in old.offsets object
+    pub may_call : placement.may_call ≡ calls
+    pub offsets : (object : ℕ)
+        → object < length objects
+        → is_hidden_in old.offsets object ≡ false
+        → get_elem? new.offsets object ≡ some (new.first + placement.offset object)
+    pub above : old.frame_size ≤ new.first
+    pub area :
+        (new.first + placement.area ≤ new.frame_size) × (0 < placement.area → new.first % 16 ≡ 0)

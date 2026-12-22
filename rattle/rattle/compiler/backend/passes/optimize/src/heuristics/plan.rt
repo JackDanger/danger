@@ -1,0 +1,732 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Picks the instances that a crate makes, and the order in which its functions are optimized.
+//!
+//! This is the optimizer's one serial step. It reads only summaries.
+
+ghost {
+  from Rattle.mir_optimizer.specs.Waves.Calls use FindsChosen, FindsFree, FindsIds, KeepIds, KeepsId
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from native.List use get_elem? as slice_get };
+
+use super::graph::{Graph, Node, NodeId, SHRINKING, may_be_inlined};
+use super::{Budget, Outgrown};
+use crate::passes::specialize::Instances;
+use crate::table::Table;
+use crate::terms::{Instance, TermId, Terms, mix};
+use base::ItemId;
+use limits::{MAX_INLINING_WAVES, MAX_ORDINARY_STATEMENTS};
+use mir::{FunctionRef, Statement};
+use mir_library::{Defined, Lent};
+use profile::Profile;
+use std::collections::{HashMap, HashSet};
+
+/// Loops that nest more deeply than this count alike.
+const MOST_LOOPS: u32 = 8;
+
+const DEPTHS: usize = 64;
+
+/// The share of the functions that may count as shallow grows with their number, up to these. The code
+/// of so many is far larger than the caches, and slow to build.
+const LARGE_PROGRAM: u64 = 20_000;
+
+const SHALLOW_PERCENT: u64 = 32;
+
+#[derive(Clone, Copy)]
+struct Choice {
+    /// The most loops around it, on any chain of calls from the crate's own functions.
+    loops_above: u32,
+    /// The most loops in it and its callees.
+    loops_below: u32,
+    order: Order,
+    /// Some chain of calls leads from it to a cycle, or from a cycle to it. A call through a pointer
+    /// may close one.
+    is_above_cycle: bool,
+    /// It makes a call through a pointer or a table, or calls what does.
+    is_above_unknown: bool,
+    is_below_cycle: bool,
+    is_chosen: bool,
+    /// It is optimized after each function of an earlier wave, and may inline those.
+    wave: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Order {
+    is_counted: bool,
+    /// Its place in postorder, and the last place that its calls lead back to.
+    place: u32,
+    farthest: u32,
+}
+
+const UNDECIDED: Choice = Choice {
+    loops_above: 0,
+    loops_below: 0,
+    order: Order {
+        is_counted: false,
+        place: 0,
+        farthest: 0,
+    },
+    is_above_cycle: false,
+    is_above_unknown: false,
+    is_below_cycle: false,
+    is_chosen: false,
+    wave: 0,
+};
+
+#[derive(Drop)]
+pub struct Plan<'l> {
+    crate_id: ItemId,
+    budget: Budget,
+    profile: &'l Profile,
+    outgrown: &'l Outgrown,
+    library: Lent<'l>,
+    graph: Graph<'l>,
+    choices: Table<Choice>,
+    /// What calls of each node's function name. An instance's id is private to the crate.
+    ids: Table<ItemId>,
+    /// The chosen nodes, by their ids.
+    chosen: HashMap<u64, NodeId>,
+    /// A node is shallow if it has fewer loops above it.
+    usual_depth: u32,
+    /// Those that a function on a cycle calls.
+    serving: HashSet<NodeId>,
+
+    ghost decided: { length choices ≡ length graph.nodes },
+    ghost numbered: { length ids ≡ length graph.nodes },
+    ghost named: { KeepIds graph.nodes ids },
+    ghost picked: { FindsIds ids chosen },
+    ghost listed: { FindsChosen choices ids chosen },
+    ghost free: { FindsFree library graph.nodes chosen },
+}
+
+impl<'l> Plan<'l> {
+    ghost {
+      from Rattle.mir_optimizer.specs.Waves.Calls use
+        AreBelow, GivesAt, HasEdges, HasFunction, IsChosen, IsFreeFor, StartBelow
+    };
+    ghost { from Rattle.mir_optimizer.specs.Terms use count_of };
+    ghost { from Rattle.std_lemmas.specs.Maps use get };
+    ghost { from RattleLemmas.Options use IfSome };
+    ghost { from RattleLemmas.Tests use IsFalse, IsTrue };
+    ghost { from native.Bool use eqb as nat_eq };
+    ghost { from native.List use get_elem? as slice_get };
+
+    pub fn new(
+        crate_id: ItemId,
+        own: &[Defined],
+        library: Lent<'l>,
+        budget: Budget,
+        profile: &'l Profile,
+        outgrown: &'l Outgrown,
+    ) -> Self {
+        let graph = Graph::new(own, library, budget);
+        let order = graph.postorder();
+        let choices = Table::filled(graph.nodes.len(), UNDECIDED);
+        let ids = ids_of(&graph, crate_id);
+        let mut plan = Plan {
+            crate_id,
+            budget,
+            profile,
+            outgrown,
+            library,
+            graph,
+            choices,
+            ids,
+            chosen: HashMap::new(),
+            usual_depth: 0,
+            serving: HashSet::new(),
+        };
+        plan.decide(&order);
+        plan.usual_depth = plan.find_usual_depth();
+        plan
+    }
+
+    fn decide(&mut self, order: &Table<(NodeId, bool)>)
+        requires { StartBelow (length self.old.choices) order.now }
+    {
+        'loops: for index in 0..order.len() {
+            let (callee_first, caller_first) = (
+                order.item(index),
+                order.item(order.from_end(index)),
+            );
+            self.count_loops_below(callee_first.0, callee_first.1, index);
+            self.pass_loops_down(caller_first.0, caller_first.1);
+        }
+        self.spend_fuel(order);
+        'waves: for index in 0..order.len() {
+            let id = order.item(index).0;
+            self.look_back(id);
+            self.note_recursion(id);
+            self.pick_wave(id);
+        }
+    }
+
+    /// A cycle of calls counts as a loop.
+    fn count_loops_below(&mut self, id: NodeId, is_recursive: bool, place: u32)
+        requires { id < length self.old.choices }
+        ensures { length self.new.choices ≡ length self.old.choices }
+    {
+        let node = self.graph.node(id);
+        let (mut most, mut is_above_cycle) = (node.loop_depth, node.calls_unknown);
+        let mut is_above_unknown = node.calls_unknown;
+        for index in node.edges.start..node.edges.end {
+            let edge = self.graph.edge(index);
+            let callee = self.choice(edge.callee);
+            most = most.max(edge.loops.saturating_add(callee.loops_below));
+            is_above_unknown |= callee.is_above_unknown;
+            // Only a call that closes a cycle leads to a node that comes later.
+            is_above_cycle |= callee.is_above_cycle || !callee.order.is_counted;
+        }
+
+        let choice = self.choice(id);
+        self.choices.put(
+            id,
+            Choice {
+                loops_below: most.saturating_add(is_recursive as u32),
+                order: Order {
+                    is_counted: true,
+                    place,
+                    farthest: 0,
+                },
+                is_above_cycle,
+                is_above_unknown,
+                ..choice
+            },
+        );
+    }
+
+    fn look_back(&mut self, id: NodeId)
+        requires { id < length self.old.choices }
+        ensures { length self.new.choices ≡ length self.old.choices }
+    {
+        let (edges, mut farthest) = (self.graph.node(id).edges, 0);
+        for index in edges.start..edges.end {
+            let callee = self.choice(self.graph.edge(index).callee).order;
+            farthest = farthest.max(callee.place).max(callee.farthest);
+        }
+        let choice = self.choice(id);
+        let order = Order {
+            farthest,
+            ..choice.order
+        };
+        self.choices.put(id, Choice { order, ..choice });
+    }
+
+    /// Its calls lead back to it, or to a caller that is on a cycle with it.
+    fn is_on_cycle(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        let order = self.choice(id).order;
+        order.farthest >= order.place && self.may_recurse(id)
+    }
+
+    fn note_recursion(&mut self, id: NodeId)
+        requires { id < length self.old.choices }
+        ensures { length self.new.choices ≡ length self.old.choices }
+    {
+        if !self.is_on_cycle(id) {
+            return;
+        }
+        let edges = self.graph.node(id).edges;
+        for index in edges.start..edges.end {
+            self.serving.insert(self.graph.edge(index).callee);
+        }
+    }
+
+    fn pass_loops_down(&mut self, id: NodeId, is_recursive: bool)
+        requires { id < length self.old.choices }
+        ensures { length self.new.choices ≡ length self.old.choices }
+    {
+        let choice = self.choice(id);
+        let own = choice.loops_above.saturating_add(is_recursive as u32);
+        let is_exposed = self.is_exposed(self.graph.node(id).instance);
+        let is_below_cycle = choice.is_below_cycle || is_recursive || is_exposed;
+        self.raise_loops_above(id, own, is_below_cycle);
+
+        let edges = self.graph.node(id).edges;
+        for index in edges.start..edges.end {
+            let edge = self.graph.edge(index);
+            self.raise_loops_above(edge.callee, own.saturating_add(edge.loops), is_below_cycle);
+        }
+    }
+
+    fn raise_loops_above(&mut self, id: NodeId, loops: u32, is_below_cycle: bool)
+        requires { id < length self.old.choices }
+        ensures choices { length self.new.choices ≡ length self.old.choices }
+        ensures edges { self.new.graph.edges ≡ self.old.graph.edges }
+    {
+        let choice = self.choice(id);
+        self.choices.put(
+            id,
+            Choice {
+                loops_above: choice.loops_above.max(loops),
+                is_below_cycle: choice.is_below_cycle || is_below_cycle,
+                ..choice
+            },
+        );
+    }
+
+    /// It starts with the chains of calls that have the most loops. An instance is of no use unless one
+    /// of its callers is chosen, since shared code only calls shared code.
+    fn spend_fuel(&mut self, order: &Table<(NodeId, bool)>)
+        requires { StartBelow (length self.old.choices) order.now }
+        ensures { length self.new.choices ≡ length self.old.choices }
+    {
+        let mut is_reached = Table::filled(self.choices.len(), false);
+        let mut fuel = self.graph.allowance.fuel;
+
+        'priorities: for lacking in 0..=MOST_LOOPS {
+            'nodes: for index in 0..order.len() {
+                let id = order.item(order.from_end(index)).0;
+                let (node, choice) = (self.graph.node(id), self.choice(id));
+                let loops = choice.loops_above.saturating_add(choice.loops_below);
+
+                if choice.is_chosen || self.has_taken_id(id) {
+                    continue;
+                }
+                if node.parent.is_none() {
+                    self.choose(id, &mut is_reached);
+                } else if is_reached.item(id)
+                    && loops.saturating_add(lacking) >= MOST_LOOPS
+                    && node.size as u64 <= fuel
+                {
+                    fuel = fuel.saturating_sub(node.size as u64);
+                    self.choose(id, &mut is_reached);
+                }
+            }
+        }
+    }
+
+    fn choice(&self, id: NodeId) -> Choice
+        requires { id < length self.now.choices }
+        ensures { slice_get self.now.choices id ≡ Some result }
+    {
+        self.choices.item(id)
+    }
+
+    /// An instance whose id happens to be a function's or another instance's stays shared.
+    fn has_taken_id(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+        ensures unused { IsFalse result → GivesAt self.now.chosen self.now.ids id None }
+        ensures free {
+            IsFalse result
+            → IfSome
+                (slice_get self.now.ids id)
+                (IsFreeFor self.now.library self.now.graph.nodes id)
+        }
+    {
+        self.find(self.id(id)).is_some()
+            || (self.is_instance(id) && self.library.function(self.id(id)).is_some())
+    }
+
+    fn choose(&mut self, id: NodeId, is_reached: &mut Table<bool>)
+        requires id { id < length self.old.choices }
+        requires reached { length is_reached.old ≡ length self.old.choices }
+        requires unused { GivesAt self.old.chosen self.old.ids id None }
+        requires free {
+            IfSome (slice_get self.old.ids id) (IsFreeFor self.old.library self.old.graph.nodes id)
+        }
+        ensures choices { length self.new.choices ≡ length self.old.choices }
+        ensures reached { length is_reached.new ≡ length is_reached.old }
+    {
+        let (choice, key) = (self.choice(id), self.id(id).to_bits());
+        self.choices.put(
+            id,
+            Choice {
+                is_chosen: true,
+                ..choice
+            },
+        );
+        self.chosen.insert(key, id);
+
+        let edges = self.graph.node(id).edges;
+        for index in edges.start..edges.end {
+            is_reached.put(self.graph.edge(index).callee, true);
+        }
+    }
+
+    fn pick_wave(&mut self, id: NodeId)
+        requires { id < length self.old.choices }
+        ensures { length self.new.choices ≡ length self.old.choices }
+    {
+        let (edges, mut wave) = (self.graph.node(id).edges, 0);
+        for index in edges.start..edges.end {
+            let callee = self.graph.edge(index).callee;
+            let choice = self.choice(callee);
+            let after = choice.wave.saturating_add(1);
+            if choice.is_chosen && self.may_be_inlined(callee) && after < MAX_INLINING_WAVES {
+                wave = after.max(wave);
+            }
+        }
+
+        let choice = self.choice(id);
+        self.choices.put(id, Choice { wave, ..choice });
+    }
+
+    /// A node that isn't chosen is in no wave.
+    pub fn waves(&self) -> Vec<u32> {
+        let mut waves = Vec::with_capacity(self.choices.len() as usize);
+        for id in 0..self.choices.len() {
+            let choice = self.choice(id);
+            waves.push(if choice.is_chosen {
+                choice.wave
+            } else {
+                u32::MAX
+            });
+        }
+        waves
+    }
+
+    pub fn by_wave(&self) -> Vec<Vec<NodeId>> {
+        let mut all: Vec<Vec<NodeId>> = Vec::new();
+        'nodes: for id in 0..self.choices.len() {
+            let choice = self.choice(id);
+            let wave = choice.wave.min(MAX_INLINING_WAVES) as usize;
+            if all.len() <= wave {
+                all.resize_with(wave + 1, || Vec::new());
+            }
+            if choice.is_chosen
+                && let Some(nodes) = all.get_mut(wave)
+            {
+                nodes.push(id);
+            }
+        }
+        all
+    }
+
+    pub fn callees_of(&self, nodes: &[NodeId]) -> Vec<NodeId> {
+        let mut callees = Vec::new();
+        'nodes: for id in nodes {
+            if *id >= self.graph.nodes.len() {
+                continue;
+            }
+            let edges = self.graph.node(*id).edges;
+            'edges: for index in edges.start..edges.end {
+                callees.push(self.graph.edge(index).callee);
+            }
+        }
+        callees
+    }
+
+    /// Gives up on each node that has no result.
+    pub fn withdraw_failures(&mut self, have_results: &[bool])
+        requires { length have_results.now ≡ length self.old.choices }
+        ensures { length self.new.choices ≡ length self.old.choices }
+    {
+        for id in 0..self.choices.len() {
+            if self.is_chosen(id) && !have_results[id as usize] {
+                self.withdraw(id);
+            }
+        }
+    }
+
+    fn withdraw(&mut self, id: NodeId)
+        requires id { id < length self.old.choices }
+        requires chosen { IsChosen self.old.choices id }
+        ensures { length self.new.choices ≡ length self.old.choices }
+    {
+        let (choice, key) = (self.choice(id), self.id(id).to_bits());
+        self.choices.put(
+            id,
+            Choice {
+                is_chosen: false,
+                ..choice
+            },
+        );
+        self.chosen.remove(&key);
+    }
+
+    pub fn node_count(&self) -> u32
+        ensures { result ≡ length self.now.choices }
+    {
+        self.choices.len()
+    }
+
+    pub fn node(&self, id: NodeId) -> Node
+        requires { id < length self.now.choices }
+        ensures item { slice_get self.now.graph.nodes id ≡ Some result }
+        ensures edges { HasEdges (length self.now.graph.edges) result }
+        ensures resolved { HasFunction self.now.graph.terms result }
+        ensures closed { result.instance < count_of self.now.graph.terms }
+    {
+        self.graph.node(id)
+    }
+
+    pub fn terms(&self) -> &Terms<'l>
+        ensures { result.now ≡ self.now.graph.terms }
+    {
+        &self.graph.terms
+    }
+
+    pub fn library(&self) -> Lent<'l>
+        ensures { result ≡ self.now.library }
+    {
+        self.library
+    }
+
+    pub fn is_chosen(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+        ensures { IsTrue result → IsChosen self.now.choices id }
+    {
+        self.choice(id).is_chosen
+    }
+
+    pub fn chosen(&self) -> &HashMap<u64, NodeId>
+        ensures { result.now ≡ self.now.chosen }
+    {
+        &self.chosen
+    }
+
+    pub fn find(&self, id: ItemId) -> Option<NodeId>
+        ensures node { IfSome result λ node. node < length self.now.choices }
+        ensures found { result ≡ get nat_eq self.now.chosen id }
+    {
+        self.chosen.get(&id.to_bits()).copied()
+    }
+
+    pub fn is_instance(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+        ensures { IfSome (slice_get self.now.graph.nodes id) λ it. it.is_instance ≡ result }
+    {
+        self.node(id).is_instance
+    }
+
+    /// Inlining such a function leaves no more for the backend to optimize.
+    pub fn is_called_once(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        let node = self.node(id);
+        node.caller_count == 1 && (node.parent.is_none() || self.is_instance(id))
+    }
+
+    /// How many calls it has, if inlining them all leaves nothing to call.
+    pub fn calls_of(&self, id: NodeId) -> u32
+        requires { id < length self.now.choices }
+    {
+        let node = self.node(id);
+        if node.parent.is_none() || self.is_instance(id) {
+            node.caller_count
+        } else {
+            u32::MAX
+        }
+    }
+
+    /// Another crate's small function, with one call here.
+    pub fn is_imported_once(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        let (node, is_imported) = (self.node(id), self.calls_of(id) == u32::MAX);
+        let is_small = node.size <= self.budget.hot_size.saturating_mul(SHRINKING);
+        is_imported && is_small && node.caller_count == 1
+    }
+
+    /// Several calls may inline it.
+    pub fn is_shared(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        self.calls_of(id) > 1 && self.may_be_inlined(id)
+    }
+
+    /// Its callers wait for it if so.
+    pub fn may_be_inlined(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        let node = self.node(id);
+        self.is_called_once(id) || may_be_inlined(node.size, node.hint, self.budget)
+    }
+
+    /// Whether the statement calls a function that is marked as cold.
+    pub fn calls_cold(&self, statement: &Statement<'_>) -> bool {
+        let Statement::Call(_, FunctionRef::Function(id, _), _) = statement else {
+            return false;
+        };
+        match self.find(*id) {
+            Some(node) => self.node(node).hint.is_cold,
+            // Another crate's function may have no node.
+            None => matches!(self.library.find(*id), Some(it) if it.summary.hint.is_cold),
+        }
+    }
+
+    fn find_usual_depth(&self) -> u32 {
+        let (mut counts, mut total) = ([0u64; DEPTHS], 0u64);
+        'nodes: for id in 0..self.choices.len() {
+            let choice = self.choice(id);
+            if choice.is_chosen {
+                let depth = (choice.loops_above as usize).min(DEPTHS - 1);
+                counts[depth] = counts[depth].saturating_add(1);
+                total = total.saturating_add(1);
+            }
+        }
+
+        let share = total.min(LARGE_PROGRAM) * SHALLOW_PERCENT / LARGE_PROGRAM;
+        let (mut depth, mut seen) = (0u32, 0u64);
+        'depths: for count in counts {
+            seen = seen.saturating_add(count);
+            if seen.saturating_mul(100) > total.saturating_mul(share) {
+                break;
+            }
+            depth = depth.saturating_add(1);
+        }
+        depth
+    }
+
+    /// Of a large program's time, little goes to the functions with the fewest loops above them.
+    pub fn is_shallow(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        self.choice(id).loops_above < self.usual_depth
+    }
+
+    pub fn is_in_loop(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        self.choice(id).loops_above > 0
+    }
+
+    /// Whether the stack may hold many frames of it at once.
+    pub fn may_recurse(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        let choice = self.choice(id);
+        choice.is_above_cycle && choice.is_below_cycle
+    }
+
+    /// Whether the caller may recurse, through another crate too, while the callee's frame is gone.
+    pub fn recurses_past(&self, caller: NodeId, callee: NodeId) -> bool
+        requires { (caller < length self.now.choices) × (callee < length self.now.choices) }
+    {
+        let own = self.choice(caller);
+        let may_return = own.is_below_cycle || !self.budget.sees_all_calls;
+        let by_pointer = self.graph.node(caller).calls_unknown
+            && may_return
+            && !self.choice(callee).is_above_unknown;
+        (by_pointer || self.is_on_cycle(caller)) && !self.is_on_cycle(callee)
+    }
+
+    /// It recurses by direct calls, or may become a part of a function that does.
+    pub fn shares_recursion(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        self.is_on_cycle(id) || self.serving.contains(&id)
+    }
+
+    /// The size of the callees that only it calls, and that lead back to it.
+    pub fn statements_on_cycle(&self, id: NodeId) -> u64
+        requires { id < length self.now.choices }
+    {
+        let (edges, mut statements) = (self.graph.node(id).edges, 0u64);
+        for index in edges.start..edges.end {
+            let callee = self.graph.edge(index).callee;
+            // What comes later and is reached from below is above the caller, and so leads to it.
+            if self.is_called_once(callee)
+                && self.choice(callee).order.farthest >= self.choice(id).order.place
+            {
+                statements = statements.saturating_add(self.node(callee).size as u64);
+            }
+        }
+        statements
+    }
+
+    pub fn is_large(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        self.node(id).size > MAX_ORDINARY_STATEMENTS || self.has_outgrown(id)
+    }
+
+    pub fn has_outgrown(&self, id: NodeId) -> bool
+        requires { id < length self.now.choices }
+    {
+        self.outgrown.contains(self.id(id))
+    }
+
+    /// It is the same for an instance in every crate.
+    pub fn hash(&self, id: NodeId) -> u64
+        requires { id < length self.now.choices }
+    {
+        self.graph.terms.instance_hash(instance_of(self.node(id)))
+    }
+
+    /// What calls of the node's function name.
+    pub fn id(&self, id: NodeId) -> ItemId
+        requires { id < length self.now.choices }
+        ensures { slice_get self.now.ids id ≡ Some result }
+    {
+        self.ids.item(id)
+    }
+
+    /// `None` unless the crate makes this instance.
+    pub fn instance_id(&self, terms: &Terms<'_>, instance: Instance) -> Option<ItemId>
+        requires { instance.term < count_of terms.now }
+    {
+        let id = id_for(self.crate_id, terms.instance_hash(instance));
+        let node = self.find(id)?;
+        if self.is_instance(node) {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_exposed(&self, instance: TermId) -> bool {
+        self.graph.exposed.contains(&instance)
+    }
+
+    /// Those that a profile has come before the others.
+    pub fn rank(&self, function: ItemId) -> usize {
+        self.profile.rank(function).unwrap_or(usize::MAX)
+    }
+
+    pub fn is_hot_call(&self, caller: NodeId, callee: ItemId) -> bool
+        requires { caller < length self.now.choices }
+    {
+        self.profile.is_hot_call(self.id(caller), callee)
+    }
+
+    pub fn budget(&self) -> Budget {
+        self.budget
+    }
+}
+
+impl<'l> Instances for Plan<'l> {
+    fn instance_id(&self, terms: &Terms<'_>, instance: Instance) -> Option<ItemId> {
+        Plan::instance_id(self, terms, instance)
+    }
+}
+
+fn ids_of(graph: &Graph<'_>, crate_id: ItemId) -> Table<ItemId>
+    ensures numbered { length result ≡ length graph.now.nodes }
+    ensures named { KeepIds graph.now.nodes result }
+{
+    let mut ids = Table::new();
+    for index in 0..graph.nodes.len() {
+        ids.push(id_of(graph, crate_id, index));
+    }
+    ids
+}
+
+fn id_of(graph: &Graph<'_>, crate_id: ItemId, index: NodeId) -> ItemId
+    requires { index < length graph.now.nodes }
+    ensures { KeepsId graph.now.nodes index result }
+{
+    let node = graph.node(index);
+    if node.is_instance {
+        id_for(crate_id, graph.terms.instance_hash(instance_of(node)))
+    } else {
+        node.function
+    }
+}
+
+fn instance_of(node: Node) -> Instance
+    ensures { result.term ≡ node.instance }
+{
+    Instance {
+        function: node.function,
+        term: node.instance,
+    }
+}
+
+fn id_for(crate_id: ItemId, hash: u64) -> ItemId {
+    ItemId::from_bits(mix(crate_id.to_bits(), hash))
+}

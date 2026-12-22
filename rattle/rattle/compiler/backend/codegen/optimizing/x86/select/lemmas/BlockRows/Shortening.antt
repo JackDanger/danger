@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- shorter.rt: the rows of a block from its end, the blocks one at a time, and how that makes a
+-- Swept function.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.select_base.specs.Emits use decide_eq, get_or-set_here, get_or-set_other
+from Rattle.wide_low.specs.Graph use graph as graph_at
+from Rattle.wide_low.specs.Grown use Sized
+from Rattle.wide_low.specs.TheConstants use BLOCKS, INSTS
+from Rattle.wide_low.types use Inst
+from Rattle.wide_x64_low.specs.Low use Func, LowEnd, LowInst, graph
+from Rattle.x64.types use Op-Type as Op
+from Rattle.x64_select.specs.Flags use end_at, no_block, reads_of, rows_from, with_insts
+from Rattle.x64_select.specs.Lemmas.BlockRows.Progress use
+    Span-run, block_at, block_line, block_with
+from Rattle.x64_select.specs.Lemmas.BlockRows.Sweeping use Covers-then, get_or_any
+from Rattle.x64_select.specs.Lemmas.BlockRows.Walking use Span, Span-ext, end_with, span_head
+from Rattle.x64_select.specs.Shorter use
+    Exits, InOrder, Settled, Shortened, ShorterSized, all_read, end_of_rows, first_of, need_at
+from Rattle.x64_select.types use reads-Reads as FlagReads, shorter-Scratch as Scratch
+from Rattle.x64_select_theory.specs.Lemmas.Sweep.Agreeing use Covers-left, Covers-right
+from Rattle.x64_select_theory.specs.Lemmas.SweepRules use Follows-nothing, Leaves-nothing
+from Rattle.x64_select_theory.specs.Swept use
+    Covers, Goes, Hands, Reads, Replaces, Swept, Walk, end_reads, inst_reads, most, reads_to, same,
+    swap, unknown
+from native.List use get_or, length, length-set, set
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub get_or_past : {A : Type 0} (l : List A) (k : ℕ) (d : A) → length l ≤ k → get_or l k d ≡ d
+get_or_past [] zero d h = refl
+get_or_past [] (suc k) d h = refl
+get_or_past (x ∷ xs) zero d h = absurd omega
+get_or_past (x ∷ xs) (suc k) d h = get_or_past xs k d omega
+
+pub Settled-next : (f : Func) (s : Scratch) (b : ℕ) (exit d : FlagReads)
+    → ShorterSized s
+    → b < BLOCKS
+    → Settled f s b
+    → Exits f s.needs b (reads_of exit)
+    → Covers
+        (reads_of (get_or s.needs b d))
+        (reads_to (reads_of exit) (rows_from f b (first_of f b)))
+    → Settled f (record { needs = s.needs; exits = set s.exits b exit }) (b + 1)
+Settled-next f s b exit d z room before exits covers j l =
+    ⊎_elim
+      (λ e.
+        rw (e, get_or-set_here s.exits b exit all_read (omega z.1),
+            get_or_any s.needs b all_read d (omega z.0))
+          (exits, covers))
+      (λ n. rw (get_or-set_other s.exits b j exit all_read n) (before j omega)) (decide_eq j b)
+
+-- what is read before one row more
+Reads-back : (l : List LowInst) (row end : ℕ) (n : Reads)
+    → row < end
+    → row < length l
+    → reads_to n (Span l row end)
+      ≡ inst_reads (get_or l row Inst.Nop) (reads_to n (Span l (row + 1) end))
+Reads-back l row end n h k = rw (span_head l row end Inst.Nop h k)
+
+pub reads_Before : (l : List LowInst) (row end : ℕ) (n next : Reads)
+    → 0 < row
+    → row ≤ end
+    → end ≤ length l
+    → next ≡ reads_to n (Span l row end)
+    → inst_reads (get_or l (row - 1) Inst.Nop) next ≡ reads_to n (Span l (row - 1) end)
+reads_Before l row end n next a b h e =
+    let up : row - 1 + 1 ≡ row = omega in
+    ap (inst_reads (get_or l (row - 1) Inst.Nop))
+      (e ∙ ap (λ (r : ℕ). reads_to n (Span l r end)) (sym up))
+    ∙ sym (Reads-back l (row - 1) end n omega omega)
+
+-- an end that goes two ways
+pub Covers-two :
+    (own a b n : Reads) → n ≡ most own (most a b) → Covers n own × Covers n a × Covers n b
+Covers-two own a b n e =
+    let both = Covers-right own (most a b) in
+    subst (λ (x : Reads). Covers x own × Covers x a × Covers x b) (sym e)
+      (Covers-left own (most a b), Covers-then _ _ a both (Covers-left a b),
+        Covers-then _ _ b both (Covers-right a b))
+
+pub Exits-two : (f : Func) (needs : List FlagReads) (x a b : ℕ) (e : LowEnd) (own n : Reads)
+    → end_at f x ≡ e
+    → own ≡ end_reads (end_at f x)
+    → n ≡ most own (most (need_at needs a) (need_at needs b))
+    → ((y : ℕ) → Goes e y → (y ≡ a) ⊎ (y ≡ b))
+    → ((m : Reads) → Covers n m → Hands e n m)
+    → Exits f needs x n
+Exits-two f needs x a b e own n is at sum goes hands =
+    let k = Covers-two own (need_at needs a) (need_at needs b) n sum in
+    (subst (Covers n) at k.0,
+      subst (λ (z : LowEnd). (y : ℕ) → Goes z y → Hands z n (need_at needs y)) (sym is)
+        λ y g. hands _ (
+          ⊎_elim (λ q. subst (λ (v : ℕ). Covers n (need_at needs v)) (sym q) k.1)
+            (λ q. subst (λ (v : ℕ). Covers n (need_at needs v)) (sym q) k.2) (goes y g)))
+
+pub walk_same : (l₀ l : List LowInst) (row end : ℕ) (n : Reads)
+    → row < end
+    → row < length l₀
+    → row < length l
+    → get_or l row Inst.Nop ≡ get_or l₀ row Inst.Nop
+    → Walk n unknown (Span l₀ (row + 1) end) (Span l (row + 1) end) unknown
+    → Walk n unknown (Span l₀ row end) (Span l row end) unknown
+walk_same l₀ l row end n h a b e w =
+    rw (span_head l₀ row end Inst.Nop h a, span_head l row end Inst.Nop h b, e)
+      (same _ (Follows-nothing unknown _) w)
+
+pub Walk-swap : (l₀ l : List LowInst) (row end : ℕ) (n : Reads) (op op' : Op)
+    → row < end
+    → end ≤ length l
+    → row < length l₀
+    → get_or l₀ row Inst.Nop ≡ Inst.Op op
+    → Replaces op op' (reads_to n (Span l₀ (row + 1) end))
+    → Walk n unknown (Span l₀ (row + 1) end) (Span l (row + 1) end) unknown
+    → Walk n unknown (Span l₀ row end) (Span (set l row (Inst.Op op')) row end) unknown
+Walk-swap l₀ l row end n op op' h room a e r w =
+    let l' = set l row (Inst.Op op') in
+    let long : length l' ≡ length l = length-set l row (Inst.Op op') in
+    let rest : Span l' (row + 1) end ≡ Span l (row + 1) end =
+      Span-ext l l' (row + 1) end Inst.Nop room omega long
+        λ q x y. get_or-set_other l row q (Inst.Op op') Inst.Nop λ u. omega in
+    rw (span_head l₀ row end Inst.Nop h a, span_head l' row end Inst.Nop h omega, e,
+        get_or-set_here l row (Inst.Op op') Inst.Nop omega, rest)
+      (swap op op' r w)
+
+-- the blocks below b are done, and the rows of the others are as they were
+pub record Done (f₀ f : Func) (s : Scratch) (b : ℕ) : Type 0 where
+  pub sized : Sized f
+  pub others : f ≡ with_insts f₀ f.insts
+  pub walked : (j : ℕ)
+      → j < b
+      → Walk
+          (need_at s.exits j)
+          unknown
+          (Span f₀.insts (first_of f₀ j) (end_of_rows f₀ j))
+          (Span f.insts (first_of f₀ j) (end_of_rows f₀ j))
+          unknown
+  pub fresh : (j r : ℕ)
+      → b ≤ j
+      → j < f₀.nblocks
+      → first_of f₀ j ≤ r
+      → r < end_of_rows f₀ j
+      → get_or f.insts r Inst.Nop ≡ get_or f₀.insts r Inst.Nop
+
+pub Done-next : (f₀ f f' : Func) (s : Scratch) (b : ℕ)
+    → Sized f₀
+    → InOrder f₀ f₀.nblocks
+    → Done f₀ f s b
+    → b < f₀.nblocks
+    → Sized f'
+    → Shortened f f' b (need_at s.exits b)
+    → Done f₀ f' s (b + 1)
+Done-next f₀ f f' s b z order d l z' sh =
+    let e' : f' ≡ with_insts f₀ f'.insts =
+      sh.others ∙ ap (λ (h : Func). with_insts h f'.insts) d.others in
+    let at : Shortened (with_insts f₀ f.insts) (with_insts f₀ f'.insts) b (need_at s.exits b) =
+      subst (λ (h : Func). Shortened (with_insts f₀ f.insts) h b (need_at s.exits b)) e'
+        (subst (λ (h : Func). Shortened h f' b (need_at s.exits b)) d.others sh) in
+    let room : (j : ℕ) → j < f₀.nblocks → end_of_rows f₀ j ≤ INSTS =
+      λ j u. omega (order.fits j u, z.ninsts) in
+    let was : Span f.insts (first_of f₀ b) (end_of_rows f₀ b)
+        ≡ Span f₀.insts (first_of f₀ b) (end_of_rows f₀ b) =
+      Span-ext f₀.insts f.insts _ _ Inst.Nop (omega (room b l, z.insts)) omega
+        (d.sized.insts ∙ sym z.insts) λ r x y. d.fresh b r omega l x y in
+    record {
+      sized = z';
+      others = e';
+      walked = λ j u.
+          ⊎_elim
+            (λ q. rw q (
+              subst
+                (λ (x : List LowInst).
+                  Walk (need_at s.exits b) unknown x
+                    (Span f'.insts (first_of f₀ b) (end_of_rows f₀ b)) unknown)
+                was at.walk))
+            (λ q.
+              let below : j < b = omega in
+              let stays : Span f'.insts (first_of f₀ j) (end_of_rows f₀ j)
+                  ≡ Span f.insts (first_of f₀ j) (end_of_rows f₀ j) =
+                Span-ext f.insts f'.insts _ _ Inst.Nop (omega (room j omega, d.sized.insts)) omega
+                  (z'.insts ∙ sym d.sized.insts)
+                  λ r x y. at.outside r (inl (omega (order.apart j b below l))) in
+              rw stays (d.walked j below))
+            (decide_eq j b);
+      fresh = λ j r a u x y.
+          at.outside r (inr (omega (order.apart b j omega u))) ∙ d.fresh j r omega u x y;
+    }
+
+pub Swept-of : (f₀ f : Func) (s : Scratch)
+    → Settled f₀ s f₀.nblocks
+    → Done f₀ f s f₀.nblocks
+    → Swept (graph f₀) (graph (with_insts f₀ f.insts))
+unfolding graph_at
+Swept-of f₀ f s settled d = record {
+  id = refl;
+  outgoing = refl;
+  area = refl;
+  entry = λ b. unknown;
+  first = refl;
+  needs = need_at s.needs;
+  block = λ b ls e at.
+      let a = block_at f₀ b (ls, e) at in
+      let B = get_or f₀.blocks b no_block in
+      let l = f.insts in
+      let ls_is : ls ≡ Span f₀.insts (first_of f₀ b) (end_of_rows f₀ b) =
+        ap (λ (y : List LowInst × LowEnd). y.0) a.3 ∙ Span-run f₀.insts B.insts in
+      let e_is : e ≡ end_at f₀ b = ap (λ (y : List LowInst × LowEnd). y.1) a.3 in
+      let same_line : block_line (with_insts f₀ l) B
+          ≡ (Span l (first_of f₀ b) (end_of_rows f₀ b), e) =
+        rw (e_is, Span-run l B.insts, end_with f₀ l B.term) in
+      let told = settled b a.1 in
+      (Span l (first_of f₀ b) (end_of_rows f₀ b), unknown, need_at s.exits b,
+        block_with f₀ l b a.0 a.1 a.2 ∙ ap some same_line, rw ls_is (d.walked b a.1),
+        rw ls_is told.1, rw e_is told.0.0,
+        λ x go. (Leaves-nothing e x go,
+          subst (λ (y : LowEnd). Goes y x → Hands y (need_at s.exits b) (need_at s.needs x))
+            (sym e_is) (told.0.1 x) go));
+}

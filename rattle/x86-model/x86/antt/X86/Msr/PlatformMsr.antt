@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- MSRs that processors may share, or that have no effect on execution: power, temperature,
+-- counters, error logs, cache partitions, memory types and speculation.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Config.{CpuModel, CpuModel-asReported}
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqBits, eqNat, false, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌,
+  ◌++◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Prog.{Unmodelled}
+use X86.Machine.Request.{PlatformReq, Req, VirtReq}
+use X86.Msr.AmdMsr
+use X86.Msr.IntelMsr
+use X86.Msr.Masks.{everyBit}
+use X86.Msr.MsrRule
+use X86.Msr.MsrRule.{
+  MsrRange, MsrRange-contains, MsrRange-each, MsrRange-one, MsrRule, MsrTable, command, constant,
+  gauge, inert, partlyKnown, status,
+}
+use X86.Msr.VmxSupport.{CpuModel-describesVmx}
+use X86.Sem.Fault.{gpIf, mayGpIf, stuckIf, stuckUnless}
+use X86.Sem.Sem.{Sem, ask, askPlatform, cpu, modifyRegs, pure, regs, stuck, when, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{Regs}
+use X86.State.Virt
+use X86.Std.List
+use X86.Std.Option
+
+unfoldable pub mperf : Nat
+mperf = 0xE7
+
+unfoldable pub aperf : Nat
+aperf = 0xE8
+
+unfoldable pub mtrrCap : Nat
+mtrrCap = 0xFE
+
+unfoldable pub flushCmd : Nat
+flushCmd = 0x10B
+
+unfoldable pub mcgCap : Nat
+mcgCap = 0x179
+
+unfoldable pub mcgStatus : Nat
+mcgStatus = 0x17A
+
+unfoldable pub mcgCtl : Nat
+mcgCtl = 0x17B
+
+unfoldable pub lastBranchAndInt : MsrRange
+lastBranchAndInt = record { first = 0x1DB; last = 0x1DE }
+
+unfoldable pub variableMtrrs : MsrRange
+variableMtrrs = record { first = 0x200; last = 0x213 }
+
+unfoldable pub fixedMtrrs : List MsrRange
+fixedMtrrs = [ MsrRange-one 0x250, record { first = 0x258; last = 0x259 },
+    record { first = 0x268; last = 0x26F } ]
+
+unfoldable pub mtrrDefType : Nat
+mtrrDefType = 0x2FF
+
+unfoldable pub mcBanks : MsrRange
+mcBanks = record { first = 0x400; last = 0x47F }
+
+unfoldable pub qosCfg : MsrRange
+qosCfg = record { first = 0xC81; last = 0xC83 }
+
+unfoldable pub qmEvtSel : Nat
+qmEvtSel = 0xC8D
+
+unfoldable pub pqrAssoc : Nat
+pqrAssoc = 0xC8F
+
+unfoldable pub qosMasks : MsrRange
+qosMasks = record { first = 0xC90; last = 0xD8F }
+
+-- The registers that both vendors number alike. Changing a memory type range is not modelled.
+-- Error logs that exist can be read and enabled, and their status cleared. SDM 3B 18.3, APM 2 9.3.
+unfoldable pub common : MsrTable
+common = [
+  (constant, [ MsrRange-one mtrrCap, MsrRange-one mcgCap ]),
+  (partlyKnown (0 # 64) (0 # 64), variableMtrrs ∷ MsrRange-one mtrrDefType ∷ fixedMtrrs),
+  (gauge (0 # 64),
+      [ MsrRange-one mperf, MsrRange-one aperf, MsrRange-one mcgStatus ]
+        ++ MsrRange-each mcBanks 4 1),
+  (gauge everyBit, MsrRange-each mcBanks 4 0),
+  (status, [ mcBanks ]),
+  (command (1 # 64) (1 # 64), [ MsrRange-one flushCmd ]),
+  (inert, [ MsrRange-one mcgCtl, lastBranchAndInt, qosCfg, MsrRange-one qmEvtSel,
+        MsrRange-one pqrAssoc, qosMasks ]),
+]
+
+unfoldable pub listed : (c : CpuModel) (r : Regs) (index : Nat) → Option MsrRule
+listed c r index =
+    let rows =
+      common
+      ++ (if CpuModel-hasQuirk c Quirk.amdRegisters
+          then AmdMsr.table (CpuModel-asReported c) r
+          else IntelMsr.table c r) in
+    Option.map (λ x. x.0) (List.find? (λ row. List.any row.1 λ x. MsrRange-contains x index) rows)
+
+unfoldable pub held : (index : Bits 32) → Sem (Option (Bits 64))
+held index = askPlatform (PlatformReq.readMsr index)
+
+-- Bit 15 of IA32_PERF_CAPABILITIES lists Intel's metrics.
+unfoldable pub hasMetrics : Sem Bool
+hasMetrics = do
+  let index = Bits.ofNat 32 IntelMsr.perfCapabilities
+  pure (! (← cpu).lacksMsr index && Bits.bit (← MsrRule.observe constant (← held index)) 15)
+
+-- Bit 48 of the counters' global controls is for metrics.
+unfoldable pub described : (index : Bits 32) → Sem (Option MsrRule)
+described index = do
+  let global : MsrRange = record {
+    first = IntelMsr.perfGlobalCtrl;
+    last = IntelMsr.perfGlobalStatusSet;
+  }
+  metrics ← if MsrRange-contains global (Bits.toNat index) then hasMetrics else pure false
+  let rule = listed (← cpu) (← regs) (Bits.toNat index)
+  pure (Option.map (λ x. MsrRule.accepting x (Bits.ofFlags 64 [ (48, metrics) ])) rule)
+
+-- A register that is not described reads as anything.
+unfoldable pub read : (index : Bits 32) → Sem (Bits 64)
+read index = do
+  c ← cpu
+  if CpuModel-describesVmx c index
+      then pure (c.vmx.capability (Bits.toNat index))
+      else do MsrRule.read (Option.getD (← described index) inert) (← held index)
+
+unfoldable pub forgetSaveArea : Sem Unit
+forgetSaveArea = do
+  when (Virt.isBare (← regs).virt)
+      (modifyRegs λ r. record r { virt.leases = []; virt.saveAreaUnknown = false })
+
+-- A page outside RAM may be refused as the save area.
+unfoldable pub checkSaveArea : (v : Bits 64) → Sem Unit
+checkSaveArea v = do mayGpIf (v != 0 # 64 && ! (← ask (Req.virt (VirtReq.isRam (Bits.toNat v)))))
+
+-- Writing a register that is not described may have any effect. Enabling enclaves and
+-- defining power states are not modelled.
+unfoldable pub write : (index : Bits 32) (v : Bits 64) → Sem Unit
+write index v = do
+  gpIf (CpuModel-describesVmx (← cpu) index)
+  elim (← described index) [
+    | some rule ↦ do
+      stuckIf (MsrRange-contains AmdMsr.pStateDef (Bits.toNat index))
+      when (Bits.toNat index == AmdMsr.vmHsavePa) (checkSaveArea v)
+      MsrRule.write rule index (← held index) v
+      stuckUnless (Bits.toNat index != IntelMsr.featureControl || ! IntelMsr.enablesEnclaves v)
+      when (Bits.toNat index == AmdMsr.vmHsavePa) forgetSaveArea
+    | none ↦ stuck Unmodelled.system
+  ]
+
+-- What other instructions find in the register, if the processor has it.
+unfoldable pub setting : (reg : Nat) → Sem (Option (Bits 64))
+setting reg = do
+  let index = Bits.ofNat 32 reg
+  c ← cpu
+  elim (Option.filter (λ _. ! c.lacksMsr index) (← described index)) [
+    | some rule ↦ do pure (some (← MsrRule.observe rule (← held index)))
+    | none ↦ pure none
+  ]
+
+unfoldable pub isSet : (reg bit : Nat) → Sem Bool
+isSet reg bit = do pure (Option.any (λ x. Bits.bit x bit) (← setting reg))
+
+unfoldable pub freezesInSmm : Sem Bool
+freezesInSmm = isSet IntelMsr.perfCapabilities 12

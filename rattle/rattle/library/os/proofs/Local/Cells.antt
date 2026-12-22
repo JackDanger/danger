@@ -1,0 +1,377 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- How a thread local becomes a cell of its thread, and how the thread opens that.
+mod Cells {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+use Rattle.core.mir as core_mir
+from Rattle.core.specs.Lemmas.Threads.Cells {𝓁} use
+    cell_content, default_splits, in_cell, lent_longer, struct_fields
+use Rattle.core.types {𝓁} as core_types
+from Rattle.os.specs.Lemmas.Local {𝓁} use local_meaning
+from Rattle.os.specs.Local use
+    definition, faddress, fany_node, fhead, fkept, flist, fnodes, fslot, fvalue, is_unused,
+    list_definition, local_name, node_type, slot_type, stored
+use Rattle.os.types {𝓁} as types
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use step_to
+from RattleAssertions.Quantifiers use exists, for_any
+from RattleAssertions.Shares use Share, whole
+from RattleContracts.Threads.Cells {𝓁} use
+    cell_put, cell_take, cell_taken, cells_except, thread_cell, thread_cell_new, thread_cell_twice
+from RattleContracts.Threads.Start {𝓁} use all_statics, ambient_in, ambient_out
+from RattleDescriptions.DataType {𝓁} use fixed_in
+from RattleDescriptions.Derived {𝓁} use arguments_of
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Concrete, instance_of, to_args
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Formula {𝓁} use Definition, Formula, fborrow, ftrue
+from RattleOwnership.Formula.Forms {𝓁} use flent_place
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use defining, mean, own, shared
+from RattleOwnership.Model use Model, nil, number_of
+from RattleOwnership.Name {𝓁} use Name, Subtype, concrete_of, item, sub_args, sub_fixed, sub_nothing
+from RattleOwnership.Needs use Home
+from RattleOwnership.Place {𝓁} use lent_points, points
+from RattleOwnership.References use variant
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use Defines, included
+from RattleOwnership.Stored.World {𝓁} use borrow_world, ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use
+    HasType, HasVariants, Splits, field_pointer, int_type, pointer_of, raw_pointer_type
+from RattleSep.Obtaining use learn
+from RattleSep.Places.Fields {𝓁} use fields_points, lent_in, lent_out, points_fields
+from RattleSep.Places.Laws {𝓁} use lent_typed, points_place
+from RattleSep.Places.Offsets {𝓁} use first_field
+from RattleSep.Places.Typing use declared_variants, the_variant
+from RattleSep.Script {𝓁} use resuming
+from RattleSep.Statements.Scalars use typed_raw
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Ambient {𝓁} use HasGlobals, flocals
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    along, applied, assuming, first, forget, itself, mono, same, second, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_all, for_each, give, picking
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Steps {𝓁, 𝓁} use on_thread
+from RattleSpecs.Thread {𝓁} use flocals_last, fstanding
+from RattleTriples.Memory {𝓁} use obligations
+from RattleTypes.Builtin.Shared {𝓁} use some_twice
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Rules.Borrows {𝓁} use
+    borrow_close, borrow_open, end_lending, lend_one, lend_part, opened, start_lending
+from RattleTypes.Rules.Inclusion {𝓁} use extend
+from RattleTypes.Rules.Ownership {𝓁} use Shares, look, pack, unpack
+from RattleTypes.World {𝓁} use on_borrows
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev cell_of : Concrete → Concrete
+cell_of c = instance_of core_types.cell-UnsafeCell-head.id (to_args [ c ])
+
+abbrev pub wrapped : (c V : Concrete) → Value → Value
+wrapped c V v = aggregate c 0 (to_values [ aggregate (cell_of V) 0 (to_values [ v ]) ])
+
+abbrev pub list_name : Name
+list_name = types.thread_local-Registered-name
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- c is a struct of one `UnsafeCell<V>`.
+  pub record Wraps (c V : Concrete) : Type 0 where
+    pub has_cell :
+        S.declarations.types core_types.cell-UnsafeCell-head.id ≡ some core_mir.cell-UnsafeCell
+    pub outer : HasVariants c false [ [ cell_of V ] ]
+    pub splits : Splits c
+
+  mod _ {c V : Concrete} (it : Wraps c V) where
+    inner : HasVariants (cell_of V) true [ [ V ] ]
+    inner = declared_variants it.has_cell (to_args [ V ]) refl
+
+    inner_splits : Splits (cell_of V)
+    inner_splits = default_splits {arguments = to_args [ V ]} it.has_cell refl
+
+    unwrapped : {v : Value} → HasType c v → (w : Value) × (wrapped c V w ≡ v) × HasType V w
+    unwrapped typed =
+        let cell = struct_fields it.outer it.splits typed in
+        let content = struct_fields inner inner_splits cell.2.0 in
+        (content.0.0, ap (in_cell c) content.1 ∙ cell.1, content.2.0)
+
+    the_content : (r : Share) (p : Pointer) (v : Value)
+        → lent_points c r p (wrapped c V v)
+          ⊢ points V whole (field_pointer c 0 0 p) v
+            ∗ for_any
+                λ w. points V whole (field_pointer c 0 0 p) w -∗ lent_points c r p (wrapped c V w)
+    the_content r p v =
+        let variant = the_variant it.outer 0 refl in
+        by do
+          from [ "all" ]
+          have [ "all" ] [ "cell", "rest" ] (lent_out _ _ variant it.splits (in_cell (cell_of V) v, tt))
+          have [ "cell" ] [ "content", "back" ]
+              (cell_content inner inner_splits (λ laid. first_field laid inner it.has_cell refl) _ _ v)
+          exact [ "content", "back", "rest" ] (
+              mono itself (
+                for_all λ w. assuming _ _ _ (
+                  by do
+                    from [ "ways", "content" ]
+                    have [ "ways" ] [ "back", "rest" ] itself
+                    have [ "back", "content" ] [ "cell" ] (mono (picking _ w) itself ⨾ applied _)
+                    exact [ "cell", "rest" ] (lent_in _ _ variant it.splits (in_cell (cell_of V) w, tt)))))
+
+  -- ---- A `ThreadLocal<T>`
+
+  abbrev local_arguments : Name → Name
+  local_arguments T = arguments_of (local_name T)
+
+  pub record HasLocalType (T : Name) : Type (𝓁 + 1) where
+    pub wraps : Wraps (concrete_of (local_name T)) (slot_type T)
+    pub fields :
+        HasVariants (slot_type T) false
+          [ [ node_type {𝓁}, int_type u32, concrete_of (stored T), raw_pointer_type ] ]
+    pub splits : Splits (slot_type T)
+    pub defines : Defines types.thread_local-ThreadLocal-head.id local_meaning
+
+  unless_used : (P : Formula) (b : Bool) → mean P ⊢ mean (cond b P ftrue)
+  unless_used _ true = itself
+  unless_used _ false = forget
+
+  mod _ {T : Name} (it : HasLocalType T) where
+    abbrev pub its_definition : Definition
+    its_definition = definition (concrete_of (local_name T)) T
+
+    at_its_own {ℓ} : (Law : Name → Type ℓ)
+        → Law (local_arguments T)
+        → (b : Name) → Subtype b (local_arguments T)
+        → Law b
+    at_its_own _ law _ (sub_args sub_fixed (sub_args sub_fixed sub_nothing)) = law
+
+    local_shares : (ϝ κ β : Lifetime) (m : Model) (p : Pointer)
+        → Shares (local_name T) its_definition ϝ κ β m p (lent_longer its_definition κ m p)
+    local_shares ϝ κ β m p = record {
+      begins = λ r G σ lasts _. by do
+        begin [ "both" ]
+        let c = concrete_of (local_name T)
+        let q = field_pointer c 0 0 p
+        let node = fany_node (field_pointer (slot_type T) 0 0 q)
+        let variant = the_variant it.fields 0 refl
+        let slot =
+            λ (a b value lent : Value). aggregate (slot_type T) 0 (to_values [ a, b, value, lent ])
+        update [ "both" ] [ "lending", "place" ]
+            (borrow_open G σ (flent_place (local_name T) r m p) lasts)
+        _ ← obtain "lending" (start_lending _ _ (⊑_refl {α = β}))
+        v ← obtain "place" itself
+        is_place ← learn [ "place" ] (first _ ⨾ lent_typed _ _ _ _)
+        let content = unwrapped it.wraps is_place.0
+        let parts = struct_fields it.fields it.splits content.2
+        let (a, (state, (value, (lent, _)))) = parts.0
+        let first_one = wrapped c (slot_type T) (slot a state value lent)
+        have [ "place" ] [ "place", "owned" ] (
+            along (λ w. lent_points c r p w ∗ own (local_name T) m w)
+              (sym (ap (wrapped c (slot_type T)) parts.1 ∙ content.1)))
+        x ← obtain "owned" (
+            unpack c m first_one it.defines (local_arguments T) (
+              at_its_own
+                (λ b.
+                  mean ((local_meaning b).owned m first_one)
+                  ⊢ mean (its_definition.owned m first_one))
+                itself))
+        have [ "owned" ] [ "owned", "why", "if lent" ] itself
+        have [ "place" ] [ "slot", "back" ] (the_content it.wraps r p (slot a state value lent))
+        is_slot ← learn [ "slot" ] (points_place _ _ _ _)
+        have [ "slot" ] [ "node", "state", "value", "address", "padding" ]
+            (points_fields whole q variant it.splits.0 (a, (state, (value, (lent, tt)))))
+        have [ "value", "owned" ] [ "value" ]
+            (choosing _ x (choosing _ value itself) ⨾ same (mean (fvalue T q)))
+        update [ "lending", "value" ] [ "lending", "value" ] (lend_part _ _ _ _ _ _ _ (fvalue T q))
+        have [ "value" ] [ "kept" ] (on_left _ ⨾ same (mean (fkept T (number_of m) S.home β q state)))
+        have [ "address", "if lent" ] [ "address" ]
+            (choosing _ lent itself ⨾ same (mean (faddress T S.home q)))
+        have [ "node" ] [ "node" ] (choosing _ a itself ⨾ same (mean node))
+        update [ "lending", "node" ] [ "lending", "node" ] (lend_part _ _ _ _ _ _ _ node)
+        have [ "node" ] [ "node" ] (unless_used (fborrow β node) (is_unused state))
+        have [ "why", "state", "kept", "address", "node" ] [ "slot" ]
+            (choosing _ state itself ⨾ same (mean (fslot T (number_of m) S.home β q)))
+        update [ "lending", "slot" ] [ "lending", "slot" ]
+            (lend_part _ _ _ _ _ _ _ (fslot T (number_of m) S.home β q))
+        update [ "lending", "padding", "back" ] [ "_", "alive" ] (
+            end_lending _ _ _ _ _ _ _ (flent_place (local_name T) r m p) (
+              second _
+              ⨾ by do
+                from [ "lent", "padding", "back" ]
+                have [ "lent" ] [ "slot", "node", "value", "_" ] itself
+                b ← obtain "node" itself
+                y ← obtain "value" itself
+                held ← obtain "value" itself
+                have [ "value" ] [ "value", "owned" ] itself
+                now ← obtain "slot" itself
+                have [ "slot" ] [ "why", "state", "_", "address", "_" ] itself
+                address ← obtain "address" itself
+                have [ "address" ] [ "address", "if lent" ] itself
+                have [ "node", "state", "value", "address", "padding" ] [ "slot" ]
+                    (fields_points whole q variant it.splits (b, (now, (held, (address, tt)))))
+                have [ "back", "slot" ] [ "place" ]
+                    (mono (picking _ (slot b now held address)) itself ⨾ applied _)
+                let last = wrapped c (slot_type T) (slot b now held address)
+                exact [ "place", "owned", "why", "if lent" ] (
+                    choosing _ last (
+                      mono itself (
+                        choosing _ y itself
+                        ⨾ pack m last it.defines c (local_arguments T))))))
+        update [ "slot" ] [ "cell" ]
+            (thread_cell_new G S.home 0 (fborrow β (fslot T (number_of m) S.home β q)))
+        finish [ "cell", "alive" ] (mono (give (is_place.1, is_slot)) itself);
+      begins_pinned = tt;
+      twice = some_twice λ _. thread_cell_twice S.home 0 (
+          fborrow β
+            (fslot T (number_of m) S.home β (field_pointer (concrete_of (local_name T)) 0 0 p)));
+      shortens = choosing _ β itself;
+    }
+
+    pub look_local : (m : Model) (κ : Lifetime) (τ : Token) (p : Pointer)
+        → τ.lifetime ⊑ κ
+        → shared (local_name T) κ m p ∗ alive τ ⇛ lent_longer its_definition κ m p ∗ alive τ
+    look_local m κ τ p lasts = look _ _ _ _ _ it.defines (local_arguments T) lasts λ b β.
+        at_its_own
+          (λ a.
+            Shares (item (concrete_of (local_name T)) types.thread_local-ThreadLocal-head.id a)
+              (local_meaning a) τ.lifetime κ β m p (lent_longer its_definition κ m p))
+          (local_shares τ.lifetime κ β m p) b
+
+  -- ---- The list's head
+
+  abbrev pub list_meaning : Name → Definition
+  list_meaning a = list_definition (fixed_in a).self
+
+  abbrev pub list_type : Concrete
+  list_type = concrete_of list_name
+
+  pub record HasListType : Type (𝓁 + 1) where
+    pub wraps : Wraps list_type raw_pointer_type
+    pub defines : Defines types.thread_local-Registered-head.id list_meaning
+
+  nodes_defining : (home : Home) (count : ℕ) (p : Pointer)
+      → mean (fnodes home count p) ⊢ defining (fnodes home count p)
+  nodes_defining _ zero _ = itself
+  nodes_defining home (suc count) _ = for_each λ z. choosing _ z (
+      mono itself (mono itself (mono itself (nodes_defining home count z.next))))
+
+  mod _ (it : HasListType) where
+    pub list_in : (m : Model) (p : Pointer)
+        → mean (flist S.home p) ⊢ own list_name m (wrapped list_type raw_pointer_type (ptr p))
+    list_in m p =
+        (for_each λ count. choosing _ count (nodes_defining S.home count p))
+        ⨾ pack m (wrapped list_type raw_pointer_type (ptr p)) it.defines list_type
+            (arguments_of list_name)
+
+    at_its_name {ℓ} : (Law : Name → Type ℓ)
+        → Law (arguments_of list_name)
+        → (b : Name) → Subtype b (arguments_of list_name)
+        → Law b
+    at_its_name _ law _ (sub_args sub_fixed sub_nothing) = law
+
+    list_shares : (ϝ κ β : Lifetime) (p : Pointer)
+        → let d = list_definition list_type in
+          Shares list_name d ϝ κ β nil p (lent_longer d κ nil p)
+    list_shares ϝ κ β p = record {
+      begins = λ r G σ lasts _. by do
+        begin [ "both" ]
+        let q = field_pointer list_type 0 0 p
+        let around = wrapped list_type raw_pointer_type
+        update [ "both" ] [ "opened", "place" ]
+            (borrow_open G σ (flent_place list_name r nil p) lasts)
+        v ← obtain "place" itself
+        is_place ← learn [ "place" ] (first _ ⨾ lent_typed _ _ _ _)
+        let content = unwrapped it.wraps is_place.0
+        let node = pointer_of content.0
+        have [ "place" ] [ "place", "owned" ] (
+            along (λ w. lent_points list_type r p w ∗ own list_name nil w)
+              (sym content.1 ∙ ap around (typed_raw content.2).0))
+        have [ "owned" ] [ "list" ] (
+            unpack list_type nil (around (ptr node)) it.defines (arguments_of list_name) (
+              at_its_name
+                (λ b.
+                  mean ((list_meaning b).owned nil (around (ptr node))) ⊢ mean (flist S.home node))
+                itself))
+        have [ "place" ] [ "head", "back" ] (the_content it.wraps r p (ptr node))
+        have [ "head", "list" ] [ "head" ] (choosing _ node itself ⨾ same (mean (fhead S.home q)))
+        update [ "opened", "head", "back" ] [ "head", "_", "alive" ] (
+            lend_one G _ σ (flent_place list_name r nil p) (fhead S.home q) (⊑_refl {α = β}) (
+              by do
+                from [ "head", "back" ]
+                last ← obtain "head" itself
+                have [ "head" ] [ "head", "list" ] itself
+                have [ "back", "head" ] [ "place" ] (mono (picking _ (ptr last)) itself ⨾ applied _)
+                exact [ "place", "list" ]
+                    (choosing _ (around (ptr last)) (mono itself (list_in nil last)))))
+        update [ "head" ] [ "cell" ] (thread_cell_new G S.home 0 (fborrow β (fhead S.home q)))
+        finish [ "cell", "alive" ] (mono (give is_place.1) itself);
+      begins_pinned = tt;
+      twice =
+          some_twice
+            λ _. thread_cell_twice S.home 0 (fborrow β (fhead S.home (field_pointer list_type 0 0 p)));
+      shortens = choosing _ β itself;
+    }
+
+    pub look_list : (κ : Lifetime) (τ : Token) (p : Pointer)
+        → τ.lifetime ⊑ κ
+        → shared list_name κ nil p ∗ alive τ
+          ⇛ lent_longer (list_definition list_type) κ nil p ∗ alive τ
+    look_list κ τ p lasts = look _ _ _ _ _ it.defines (arguments_of list_name) lasts λ b β.
+        at_its_name
+          (λ a.
+            Shares (item list_type types.thread_local-Registered-head.id a) (list_meaning a)
+              τ.lifetime κ β nil p (lent_longer (list_definition list_type) κ nil p))
+          (list_shares τ.lifetime κ β p) b
+
+-- ---- Opening either
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃G : HasGlobals⦄ (t : Thread) (τ : Token) (β : Lifetime)
+    (P : Formula) where
+  -- The thread can call nothing meanwhile.
+  abbrev pub while_open : Assertion
+  while_open = exists λ (σ : Token).
+      opened β P σ
+      ∗ step_to borrow_world (alive σ) (alive τ)
+      ∗ cell_taken t.home 0 (fborrow β P)
+      ∗ cells_except t.home [ 0 ]
+      ∗ (all_statics ∗ mean (flocals G.globals t.id t.home))
+      ∗ (mean (flocals_last t.home t.share t.alive) ∗ mean (fstanding t.id t.running t.spare))
+      ∗ obligations t.id t.owes
+
+  pub open_cell : {κ : Lifetime}
+      → τ.lifetime ⊑ κ
+      → included κ β ∗ thread_cell t.home 0 (fborrow β P) ∗ alive τ ∗ on_thread t
+        ⇛ while_open ∗ mean P
+  open_cell lasts = by do
+    begin [ "included", "cell", "alive", "thread" ]
+    have [ "thread" ] [ "ambient", "debts" ] itself
+    have [ "ambient" ] [ "ambient", "share" ] itself
+    have [ "ambient" ] [ "keys", "rest" ] (ambient_out t.id t.home)
+    update [ "cell", "keys" ] [ "borrow", "taken", "keys" ]
+        (cell_take t.home 0 (fborrow β P) [] refl)
+    update [ "included", "alive" ] [ "alive" ] (on_borrows _ (extend _ _ lasts))
+    z ← obtain "alive" itself
+    have [ "alive" ] [ "alive", "back" ] itself
+    update [ "borrow", "alive" ] [ "opened", "content" ] (borrow_open emp z.0 P z.1)
+    have [ "opened", "back", "taken", "keys", "rest", "share", "debts" ] [ "open" ]
+        (choosing _ z.0 itself ⨾ same while_open)
+    finish [ "open", "content" ] itself
+
+  pub close_cell : while_open ∗ mean P ⇛ alive τ ∗ on_thread t
+  close_cell = by do
+    begin [ "open", "content" ]
+    σ ← obtain "open" itself
+    have [ "open" ] [ "opened", "back", "taken", "keys", "rest", "share", "debts" ] itself
+    update [ "opened", "content" ] [ "borrow", "alive" ] (borrow_close emp β σ P)
+    update [ "back", "alive" ] [ "alive" ] (on_borrows _ (resuming _))
+    update [ "borrow", "taken", "keys" ] [ "keys" ] (cell_put t.home 0 (fborrow β P) [] refl)
+    have [ "keys", "rest" ] [ "ambient" ] (ambient_in t.id t.home)
+    have [ "ambient", "share" ] [ "ambient" ] itself
+    finish [ "alive", "ambient", "debts" ] itself

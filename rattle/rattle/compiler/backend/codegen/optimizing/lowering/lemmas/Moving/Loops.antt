@@ -1,0 +1,362 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that moves values in a loop over the numbers below a count.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.machine.types use Width
+use Rattle.mid.specs.Graph as MidGraph
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, finish, meaning, operand, state, step, test
+from Rattle.mid.types use Cond, Operand as Word, Term, Test-Type as Test
+from Rattle.o3_graph.specs.Meaning use func_of
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Held use memory_of
+from Rattle.o3_interface.specs.Lowered use leads_later, leads_now
+from Rattle.o3_rules.specs.Lemmas.Builtins.Bulk.Counting use LeadsTo, Loop, counted
+from Rattle.o3_tracking.specs.Statements use Facts, Ground, IsAtIn
+from Rattle.to_mid.specs.Internal.Code use
+    Before, Binds, EndsWith, IsStart, SkipsUnless, Writes, jump_to, ◌▹◌
+from Rattle.to_mid.specs.Internal.Moves use
+    Advances, HasScratch, Moves, Nowhere, Spares, with_bytes, world_at
+from Rattle.to_mid.specs.Internal.Temporaries use World, count
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use leads_on, step_leads, steps_on, writes_advance
+from Rattle.to_mid.specs.Lemmas.Building.Writing use start_of_start
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    SparesIn, advances_then, spares_then, still_scratch, travels_leads, travels_less
+from Rattle.to_mid.types use builder-Builder as Builder, value-Piece as Piece
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from RattleFunction.Proofs.Blocks use by_test
+from std.Bool use Bool, false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+spares_longer :
+    {a b f : Builder} {base area : ℕ} {writes : ℕ → Bool} {May : ℕ → Type 0} {regs : Regs}
+    {bytes : Bytes} {new_regs : Regs} {new : Bytes}
+    → Advances b f
+    → Spares a b base area writes May regs bytes new_regs new
+    → Spares a f base area writes May regs bytes new_regs new
+spares_longer later spares = record {
+  registers = λ register kept. spares.registers register (omega only (kept, later.registers));
+  memory = λ it. elim (spares.memory it) [
+    | inl same ↦ inl same
+    | inr (inl scratch) ↦ inr (inl (omega only (scratch, later.depth)))
+    | inr (inr may) ↦ inr (inr may)
+  ];
+  are_bytes = spares.are_bytes;
+}
+
+spares_again :
+    {a c e f : Builder} {base area : ℕ} {writes turn_writes : ℕ → Bool} {May TurnMay : ℕ → Type 0}
+    {regs : Regs} {bytes : Bytes} {now : Regs} {later : Bytes} (new_regs : Regs) (new : Bytes)
+    → Advances a c
+    → Advances c e
+    → Advances e f
+    → ((register : ℕ)
+        → (register < count a) ⊎ (count f ≤ register)
+        → writes register ≡ false
+        → turn_writes register ≡ false)
+    → ((it : ℕ) → TurnMay it → May it)
+    → Spares a f base area writes May regs bytes now later
+    → Spares c e base area turn_writes TurnMay now later new_regs new
+    → Spares a f base area writes May regs bytes new_regs new
+spares_again _ _ opened _ closed spared within so_far turn = record {
+  registers = λ register kept unwritten.
+      turn.registers register (omega only (kept, opened.registers, closed.registers))
+        (spared register kept unwritten)
+      ∙ so_far.registers register kept unwritten;
+  memory = λ it. elim (turn.memory it) [
+    | inl same ↦ elim (so_far.memory it) [ inl was ↦ inl (same ∙ was) | inr may ↦ inr may ]
+    | inr (inl scratch) ↦ inr (inl (omega only (scratch, opened.depth, closed.depth)))
+    | inr (inr may) ↦ inr (inr (within it may))
+  ];
+  are_bytes = turn.are_bytes;
+}
+
+abbrev pub Outcome : Type 1
+Outcome = World → Regs → (new_regs : Regs) (new_bytes : Bytes) → Type 0
+
+-- Writes to the code's own registers don't count.
+pub moves_own :
+    {old new : Builder} {own : List Piece → ℕ → Bool} {May : World → Regs → ℕ → Type 0}
+    {Needs : World → Regs → Type 0} {Gives : Outcome} (writes : List Piece → ℕ → Bool)
+    → Moves old new own May Needs Gives
+    → ((pieces : List Piece) (register : ℕ)
+        → (register < count old) ⊎ (count new ≤ register)
+        → writes pieces register ≡ false
+        → own pieces register ≡ false)
+    → Moves old new writes May Needs Gives
+moves_own _ moves spared = record {
+  advances = moves.advances;
+  back = λ graph to before.
+      let (from, earlier, travels) = moves.back graph to before in
+      (from, earlier,
+        λ ground pieces whole scratch.
+          travels_less graph ground _ _ (travels ground pieces whole scratch) λ _ _ _ needs. (needs,
+            λ _ _ (spares, gave).
+              (record {
+                registers = λ register kept unwritten.
+                    spares.registers register kept (spared pieces register kept unwritten);
+                memory = spares.memory;
+                are_bytes = spares.are_bytes;
+              },
+                gave)));
+}
+
+-- Like `Moves`, but the code may also leave for the label `exit`.
+pub record MovesOrLeaves (old new : Builder) (exit : Label) (writes : List Piece → ℕ → Bool)
+    (May : World → Regs → ℕ → Type 0) (Needs : World → Regs → Type 0) (Gives Left : Outcome)
+    : Type 0 where
+  pub advances : Advances old new
+  pub back : (graph : Graph) (to : Code)
+      → Before graph new to
+      → (from : Code) × Before graph old from
+        × ((ground : Ground) (pieces : List Piece) (regs : Regs) (bytes : Bytes)
+            → IsStart new.pieces pieces
+            → HasScratch ground old.depth graph.area
+            → AreBytes bytes
+            → let world = world_at graph ground pieces bytes in
+              let With : Outcome → Facts = λ Then new_regs new_bytes.
+                SparesIn old new writes May world regs new_regs new_bytes
+                × Then world regs new_regs new_bytes in
+              Needs world regs
+              → LeadsTo
+                  (MidGraph.graph (func_of graph))
+                  ground
+                  (λ s now.
+                    IsAtIn ground.base to (With Gives) s now
+                    ⊎ IsAtIn ground.base (jump_to exit) (With Left) s now)
+                  from regs bytes)
+
+pub never_leaves :
+    {old new : Builder} {writes : List Piece → ℕ → Bool} {May : World → Regs → ℕ → Type 0}
+    {Needs : World → Regs → Type 0} {Gives : Outcome} (exit : Label)
+    → Moves old new writes May Needs Gives
+    → MovesOrLeaves old new exit writes May Needs Gives λ _ _ _ _. ⊥
+never_leaves _ moves = record {
+  advances = moves.advances;
+  back = λ graph to before.
+      let (from, earlier, travels) = moves.back graph to before in
+      (from, earlier,
+        λ ground pieces regs bytes whole scratch are_bytes needs.
+          leads_on (λ _ _ arrived. leads_now (inl arrived))
+            (travels_leads graph ground _ (travels ground pieces whole scratch) regs bytes are_bytes
+              needs));
+}
+
+mod _ {a b c d e f : Builder} {condition : Test} {stay exit : Label}
+    {writes : List Piece → ℕ → Bool} {Needs LeavingNeeds StayingNeeds : World → Regs → Type 0}
+    {First Leaving Staying : Outcome} where
+  -- The code leaves if the test holds. It writes no memory.
+  pub leaves_if : (Gives Left : Outcome)
+      → Moves a b writes Nowhere Needs First
+      → Writes b c (SkipsUnless condition stay)
+      → Moves c d writes Nowhere LeavingNeeds Leaving
+      → Writes d e (EndsWith (Term.Jump exit) ▹ Binds stay)
+      → Moves e f writes Nowhere StayingNeeds Staying
+      → ((world : World) (regs now : Regs) (bytes : Bytes)
+          → Needs world regs
+          → SparesIn a b writes Nowhere world regs now bytes
+          → First world regs now bytes
+          → (test now condition ≡ true
+              → LeavingNeeds (with_bytes world bytes) now
+                × ((new_regs : Regs) (new : Bytes)
+                    → SparesIn c d writes Nowhere (with_bytes world bytes) now new_regs new
+                    → Leaving (with_bytes world bytes) now new_regs new
+                    → Left world regs new_regs new))
+            × (test now condition ≡ false
+                → StayingNeeds (with_bytes world bytes) now
+                  × ((new_regs : Regs) (new : Bytes)
+                      → SparesIn e f writes Nowhere (with_bytes world bytes) now new_regs new
+                      → Staying (with_bytes world bytes) now new_regs new
+                      → Gives world regs new_regs new)))
+      → MovesOrLeaves a f exit writes Nowhere Needs Gives Left
+  unfolding step finish
+  leaves_if _ _ first tests leaving jumps staying holds =
+      let to_c = advances_then first.advances (writes_advance tests) in
+      let to_e = advances_then to_c (advances_then leaving.advances (writes_advance jumps)) in
+      let from_d = advances_then (writes_advance jumps) staying.advances in
+      let from_b = advances_then (writes_advance tests) (advances_then leaving.advances from_d) in
+      record {
+        advances = advances_then first.advances from_b;
+        back = λ graph to before.
+            let (kept, before_kept, stays) = staying.back graph to before in
+            let (last, before_last, (_, is_exit, (_, has_stay))) =
+              jumps.back graph kept before_kept in
+            let (taken, before_taken, leaves) = leaving.back graph last before_last in
+            let (fork, before_fork, (inside, is_fork, has_taken)) =
+              tests.back graph taken before_taken in
+            let (from, earlier, travels) = first.back graph fork before_fork in
+            (from, earlier,
+              λ ground pieces regs bytes whole scratch are_bytes needs.
+                leads_on
+                  (λ _ later (now, is_at, (spares, done_first)).
+                    let it = holds _ regs now later needs spares done_first in
+                    let memory = memory_of ground.space ground.held later in
+                    rw (is_at, is_fork)
+                      (by_test (test now condition)
+                        (λ passes.
+                          leads_later (λ _. state taken now ground.base) memory
+                            (rw (passes, has_taken))
+                            λ _.
+                              leads_on
+                                (λ _ new (new_regs, is_there, (more, left)). leads_now (
+                                  inr (new_regs, rw is_exit at is_there,
+                                    (spares_again new_regs new to_c leaving.advances from_d
+                                      (λ _ _ unwritten. unwritten) (λ _ never. never)
+                                      (spares_longer from_b spares) more,
+                                    (it.0 passes).1 new_regs new more left))))
+                                (travels_leads graph ground _
+                                  (leaves ground pieces
+                                    (start_of_start d.pieces from_d.pieces.0 from_d.pieces.1 whole)
+                                    (still_scratch c.depth to_c.depth scratch))
+                                  now later spares.are_bytes (it.0 passes).0))
+                        λ fails.
+                          leads_later (λ _. state kept now ground.base) memory
+                            (rw (fails, has_stay))
+                            λ _.
+                              leads_on
+                                (λ _ new (new_regs, is_there, (more, stayed)). leads_now (
+                                  inl (new_regs, is_there,
+                                    (spares_then to_e staying.advances
+                                      (spares_longer
+                                        (advances_then (writes_advance tests)
+                                          (advances_then leaving.advances (writes_advance jumps)))
+                                        spares)
+                                      more,
+                                    (it.1 fails).1 new_regs new more stayed))))
+                                (travels_leads graph ground _
+                                  (stays ground pieces whole
+                                    (still_scratch e.depth to_e.depth scratch))
+                                  now later spares.are_bytes (it.1 fails).0)))
+                  (travels_leads graph ground _
+                    (travels ground pieces
+                      (start_of_start b.pieces from_b.pieces.0 from_b.pieces.1 whole) scratch)
+                    regs bytes are_bytes needs));
+      }
+
+-- One turn, from a state that the loop has reached.
+pub record Turn (a c e : Builder) (turn_writes : List Piece → ℕ → Bool)
+    (TurnMay : World → Regs → ℕ → Type 0) (TurnNeeds : World → Regs → Type 0) (Again Left : Outcome)
+    (May : ℕ → Type 0) (Next Gives : Facts) (now : World) (regs : Regs) : Type 0 where
+  pub needs : TurnNeeds now regs
+  pub may : (it : ℕ) → TurnMay now regs it → May it
+  pub again : (new_regs : Regs) (new : Bytes)
+      → SparesIn c e turn_writes TurnMay now regs new_regs new
+      → Again now regs new_regs new
+      → Next new_regs new
+  pub left : (new_regs : Regs) (new : Bytes)
+      → SparesIn c e turn_writes TurnMay now regs new_regs new
+      → Left now regs new_regs new
+      → Gives new_regs new
+
+mod _ {a b c e f : Builder} {index limit : Word} {start done : Label}
+    {writes turn_writes : List Piece → ℕ → Bool} {May TurnMay : World → Regs → ℕ → Type 0}
+    {Needs TurnNeeds : World → Regs → Type 0} {First Again Left : Outcome} where
+  pub moves_by_loop : (total : World → Regs → ℕ) (Reached : (turn : ℕ) → Outcome) (Gives : Outcome)
+      → Moves a b writes May Needs First
+      → Writes b c (Binds start ▹ SkipsUnless (Test.Int Cond.Ult Width.W64 index limit) done)
+      → MovesOrLeaves c e done turn_writes TurnMay TurnNeeds Again Left
+      → Writes e f (EndsWith (Term.Jump start) ▹ Binds done)
+      → ((pieces : List Piece) (register : ℕ)
+          → (register < count a) ⊎ (count f ≤ register)
+          → writes pieces register ≡ false
+          → turn_writes pieces register ≡ false)
+      → ((world : World) (regs : Regs)
+          → IsStart f.pieces world.pieces
+          → Needs world regs
+          → total world regs < 2 ^ 64
+            × ((new_regs : Regs) (new : Bytes)
+                → SparesIn a b writes May world regs new_regs new
+                → First world regs new_regs new
+                → Reached 0 world regs new_regs new)
+            × ((turn : ℕ) (now : Regs) (bytes : Bytes)
+                → SparesIn a f writes May world regs now bytes
+                → Reached turn world regs now bytes
+                → ((operand now index ≡ turn) × (operand now limit ≡ total world regs))
+                  × (turn < total world regs
+                      → Turn a c e turn_writes TurnMay TurnNeeds Again Left
+                          (May world regs)
+                          (Reached (suc turn) world regs)
+                          (Gives world regs)
+                          (with_bytes world bytes)
+                          now)
+                  × (turn ≡ total world regs → Gives world regs now bytes)))
+      → Moves a f writes May Needs Gives
+  moves_by_loop total Reached Gives first opens body closes spared holds =
+      let opened = advances_then first.advances (writes_advance opens) in
+      let closed = writes_advance closes in
+      let later = advances_then (writes_advance opens) (advances_then body.advances closed) in
+      record {
+        advances = advances_then first.advances later;
+        back = λ graph to before.
+            let (last, before_last, (_, jumps_back, (_, has_end))) = closes.back graph to before in
+            let (top, before_top, turns) = body.back graph last before_last in
+            let (entry, before_entry, (_, (enters, has_head), (inside, is_head, has_body))) =
+              opens.back graph top before_top in
+            let (from, earlier, travels) = first.back graph entry before_entry in
+            let loop : Loop (MidGraph.graph (func_of graph)) = record {
+              index = index;
+              count = limit;
+              start = start.id;
+              body = inside.id;
+              done = done.id;
+              first = top;
+              after = to;
+              tests = rw (← is_head) has_head;
+              has_body = has_body;
+              has_end = has_end;
+            } in
+            (from, earlier,
+              λ ground pieces whole scratch. inr λ regs bytes are_bytes needs.
+                let world = world_at graph ground pieces bytes in
+                let it = holds world regs whole needs in
+                let With : Outcome → Facts = λ Then now new.
+                  SparesIn a f writes May world regs now new × Then world regs now new in
+                let goes_round =
+                  counted (MidGraph.graph (func_of graph)) ground loop (total world regs)
+                    (λ turn. With (Reached turn)) (With Gives) it.0
+                    (λ turn now new reached. (it.2 turn now new reached.0 reached.1).0)
+                    (λ turn now new is_early reached.
+                      let this = (it.2 turn now new reached.0 reached.1).1 is_early in
+                      let still = λ (new_regs : Regs) (newest : Bytes).
+                        spares_again new_regs newest opened body.advances closed (spared pieces)
+                          this.may reached.0 in
+                      leads_on
+                        (λ _ newest arrived. elim arrived [
+                          | inl (new_regs, is_at, (spares, again)) ↦ leads_now (
+                              inl (new_regs, rw jumps_back at is_at, (still new_regs newest spares,
+                                this.again new_regs newest spares again)))
+                          | inr (new_regs, is_at, (spares, left)) ↦ leads_now (
+                              inr (new_regs, is_at, (still new_regs newest spares,
+                                this.left new_regs newest spares left)))
+                        ])
+                        (turns ground pieces now new
+                          (start_of_start e.pieces closed.pieces.0 closed.pieces.1 whole)
+                          (still_scratch c.depth opened.depth scratch) reached.0.are_bytes
+                          this.needs))
+                    λ now new reached. (reached.0, (it.2 _ now new reached.0 reached.1).2 refl) in
+                let begun : (now : Regs) (new : Bytes)
+                    → SparesIn a b writes May world regs now new × First world regs now new
+                    → With (Reached 0) now new =
+                  λ now new (spares, done_first).
+                    (spares_longer later spares, it.1 now new spares done_first) in
+                elim (travels ground pieces
+                  (start_of_start b.pieces later.pieces.0 later.pieces.1 whole) scratch) [
+                    | inl (same, gives) ↦
+                        rw (same, enters)
+                          (goes_round regs bytes
+                            (begun regs bytes (gives regs bytes are_bytes needs)))
+                    | inr steps ↦
+                        steps_on {f = meaning (MidGraph.graph (func_of graph))}
+                          {Second = IsAtIn ground.base to (With Gives)}
+                          (λ _ new (now, is_at, arrived).
+                            rw (is_at, enters)
+                              (step_leads (state (jump_to start) now ground.base) new
+                                (goes_round now new (begun now new arrived))))
+                          _ (steps regs bytes are_bytes needs)
+                  ]);
+      }

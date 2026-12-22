@@ -1,0 +1,106 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run of `Whole.antt`'s program in which both threads sleep in the allocator, and two broken locks.
+-- `Threads/Fifo/Starving.antt` shows that a lock with no queue starves.
+mod Runs {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleContracts.Main {𝓁} use Executable, main_call, program_for
+from RattleContractsTests.Memory.Fair.Code {𝓁} use dequeue_id, done, signal_id
+from RattleContractsTests.Memory.Fair.Whole {𝓁} use whole_program, work
+from RattleContractsTests.Support.Inside use finds_stuck_call, stays_inside
+from RattleContractsTests.Support.Status use as_status
+from RattleContractsTests.Support.Targets use Chip, big64, little32, little64
+from RattleContractsTests.Support.Turns use by_steps
+from RattleContractsTests.Support.Twins use EndsWith, faults
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Function, acquire_release, atomic_store, call, compare_exchange, constant, copy, function, int,
+    intrinsic, raw_pointer, u32, u8, unit, ◌⨾◌
+from RattleMachine.Machine use Outcome, Starts, State
+from RattleMachineTests.Build use fn, ◌≔◌
+from RattleMachineTests.Run use Schedule
+from RattleOwnership.Values use int_type
+from RattleSep.Conclusion use CallReturns, Guarantee, Guarantees
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev e : Executable
+e = whole_program little64
+
+abbrev replacing : (id : ℕ) → Function → Program
+replacing id body =
+    let program = program_for e in
+    record program {
+      functions = λ other. cond (eqb other id) (some body) (program.functions other);
+    }
+
+abbrev turns : (thread count : ℕ) → Schedule → Schedule
+turns thread zero later = later
+turns thread (suc count) later = (thread, 0) ∷ turns thread count later
+
+-- The hog takes the allocator's lock, and `work` falls asleep behind it.
+abbrev queued : Schedule → Schedule
+queued later = turns 0 1 (turns 1 1 (turns 0 4 later))
+
+-- The hog hands over and sleeps until `work` answers. Later the joined thread frees its box.
+abbrev MayReturn : Chip → Type 0
+MayReturn chip =
+    let it = whole_program chip in
+    EndsWith (program_for it) (main_call it) (queued (turns 1 4 (turns 0 7 (turns 2 4 []))))
+      (Outcome.returned (as_status 0)) []
+
+may_return : (chip : Chip) → MayReturn chip
+may_return little32 = refl
+may_return little64 = refl
+may_return big64 = refl
+
+-- ---- `signal` doesn't wake.
+
+abbrev silent : Program
+silent = replacing signal_id (
+    fn [ raw_pointer ] unit [ unit ] λ flag nothing.
+      nothing ≔ intrinsic (atomic_store acquire_release (int u32))
+          [ copy flag, constant (int u32) 1 ]
+      ⨾ done)
+
+-- Each turn is a thread and a number of steps.
+abbrev behind_the_hog : List (ℕ × ℕ)
+behind_the_hog = [ (1, 20), (0, 200), (1, 200) ]
+
+-- `main` runs up to its call of `work`, and then the threads take those turns.
+abbrev stuck_call : Program → Option Invocation
+stuck_call program =
+    finds_stuck_call program e.outside 0 (main_call e) (by_steps program [ (0, 4) ]) behind_the_hog
+
+abbrev working : Invocation
+working = Invocation.call work [] (int_type u8)
+
+pub silent_lock_deadlocks : ¬ (
+    (initial : State)
+    → Starts silent (main_call e) initial
+    → CallReturns silent e.outside working initial)
+silent_lock_deadlocks =
+    stays_inside silent e.outside 0 (main_call e) (by_steps silent [ (0, 4) ]) behind_the_hog
+      working refl
+
+-- The same turns don't stop the program as it is written.
+control : stuck_call (program_for e) ≡ none
+control = refl
+
+-- ---- `dequeue` doesn't wait for the answer, so the next thread reads a node that is gone.
+
+abbrev hasty : Program
+hasty = replacing dequeue_id (
+    fn [ raw_pointer, raw_pointer ] unit [ raw_pointer, unit ] λ tail node last nothing.
+      last ≔ intrinsic (compare_exchange acquire_release raw_pointer)
+          [ copy tail, copy node, constant raw_pointer 0 ]
+      ⨾ call nothing (function signal_id []) [ copy node ]
+      ⨾ done)
+
+pub hasty_lock_faults : (g : Guarantee {𝓁}) → ¬ (Guarantees hasty (main_call e) g)
+hasty_lock_faults = faults hasty (main_call e) {events = []} (queued (turns 1 3 [])) refl

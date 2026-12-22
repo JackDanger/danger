@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a lane's value has to do with its byte.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit
+from Rattle.x64_refinement.specs.Convention use type_of, word_bytes
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Eights use is_byte, is_test
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, along, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use giving, no_action
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Eights.Words use answer, place_of
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Totals use from_here
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use by_option
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    cond_found, holds_bits, holds_int, holds_moves, type_of_encoded, value_size
+from RattleDenotation.Context use Action, Context, has_type
+from RattleDenotation.Denotation use run_action, run_actions
+from RattleDenotation.Vectors use as_all_ones, bitmask, for_lanes
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, negsuc, pos, ℤ
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Operators use binary_mode, binary_value, comparison, int_binary, is_shift
+from RattleLanguage.Proofs.Value use fits_iff
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, IntTy, Ty, i8, u8
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use
+    Value, aggregate, bool, eqb_IntTy, fits, from_bits, int, to_bits, width
+from RattleLists.Elements use at_below
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.Lists use value_in
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length
+from native.Nat use pow-suc
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lanes that only give values
+
+pub run_pure :
+    {linked : Linked} {this : Activation linked} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (count : ℕ) (action : (lane : ℕ) → Option Action) (next : List Value → Computation)
+    → ((lane : ℕ) (it : Action) → action lane ≡ some it → (value : Value) × (it ≡ ret value))
+    → ((values : List Value)
+        → length values ≡ count
+        → ((lane : ℕ) (value : Value)
+            → get_elem? values lane ≡ some value
+            → action lane ≡ some (ret value))
+        → At aim (next values) h pc s)
+    → At aim (run_actions (for_lanes count action) >>= next) h pc s
+run_pure zero _ next _ rest =
+    along (pure-bind [] next) (rest [] refl λ _ _ never. absurd (cc only never))
+run_pure {aim} {h} {pc} {s} (suc count) action next are_pure rest =
+    let later = for_lanes count λ lane. action (suc lane) in
+    let after : Value → Computation =
+      λ value. run_actions later >>= λ values. next (value ∷ values) in
+    along
+      (bind_assoc _ _ next
+        ∙ ap (λ it. run_action (action 0) >>= it)
+            (fun_ext λ value.
+              bind_assoc _ _ next
+              ∙ ap (λ it. run_actions later >>= it)
+                  (fun_ext λ values. pure-bind (value ∷ values) next)))
+      (by_option (action 0) (λ is_none. rw is_none (no_action after))
+        λ it is_it.
+          let (value, is_value) = are_pure 0 it is_it in
+          let gives = is_it ∙ ap some is_value in
+          rw gives (
+            giving after value (
+              run_pure count (λ lane. action (suc lane)) (λ values. next (value ∷ values))
+                (λ lane. are_pure (suc lane))
+                λ values is_count each.
+                  rest (value ∷ values) (ap suc is_count)
+                    (elim [ zero ↦ λ own same. gives ∙ cc only same | suc lane ↦ each lane ]))))
+
+pub all_ones_found : (lane : Ty) (action it : Action)
+    → as_all_ones lane action ≡ some it
+    → (ty : IntTy) × (holds : Bool) × (action ≡ ret (bool holds))
+      × (it ≡ ret (int ty (from_bits ty (cond holds (2 ^ width ty - 1) 0))))
+all_ones_found (Ty.int ty) (ret (bool holds)) _ found = (ty, holds, refl, cc only found)
+all_ones_found (Ty.int _) (ret _) _ never = absurd (cc only never)
+all_ones_found (Ty.int _) _ _ never = absurd (cc only never)
+all_ones_found _ _ _ never = absurd (cc only never)
+
+-- ## Comparisons
+
+pub typed_int : (context : Context) (operator : BinaryOp) (ty : IntTy) (value other result : Value)
+    → has_type context value (Ty.int ty) ≡ true
+    → is_test operator ≡ true
+    → binary_value operator value other ≡ some result
+    → (n : ℤ) × (value ≡ int ty n)
+typed_int context operator ty value other result is_typed is found =
+    let layout = int_layout context.declarations.target ty in
+    let (bytes, encodes) = value_in (layout.encode 0 value) is_typed in
+    elim (type_of_encoded context.declarations layout 0 value bytes encodes (scalar (Ty.int ty))
+      refl) [
+        | inl same ↦ by_value value operator is found same
+        | inr never ↦ absurd (cc only never.1)
+      ]
+  where
+    by_value : (own : Value) (test : BinaryOp)
+        → is_test test ≡ true
+        → binary_value test own other ≡ some result
+        → type_of own ≡ scalar (Ty.int ty)
+        → (n : ℤ) × (own ≡ int ty n)
+    by_value (int _ n) _ _ _ same = (n, cc only same)
+    by_value (aggregate _ _ _) Mir.copy_sign never _ _ = absurd (cc only never)
+    by_value (aggregate _ _ _) _ _ never _ = absurd (cc only never)
+    by_value _ _ _ _ never = absurd (cc only never)
+
+pub tests : (operator : BinaryOp)
+    → is_test operator ≡ true
+    → (is_shift operator ≡ false)
+      × (binary_mode operator ≡ Mir.strict)
+      × ((ty : IntTy) (a b : ℤ) → int_binary operator ty a b ≡ comparison operator a b)
+tests Mir.eq _ = (refl, refl, λ _ _ _. refl)
+tests Mir.ne _ = (refl, refl, λ _ _ _. refl)
+tests Mir.lt _ = (refl, refl, λ _ _ _. refl)
+tests Mir.le _ = (refl, refl, λ _ _ _. refl)
+tests Mir.gt _ = (refl, refl, λ _ _ _. refl)
+tests Mir.ge _ = (refl, refl, λ _ _ _. refl)
+tests _ never = absurd (cc only never)
+
+same_byte : (ty other : IntTy) (signed : Bool)
+    → is_byte ty signed ≡ true
+    → eqb_IntTy ty other ≡ true
+    → other ≡ ty
+same_byte u8 u8 _ _ _ = refl
+same_byte u8 _ _ _ never = absurd (cc only never)
+same_byte i8 i8 _ _ _ = refl
+same_byte i8 _ _ _ never = absurd (cc only never)
+same_byte _ _ _ never _ = absurd (cc only never)
+
+pub compared_ints :
+    (operator : BinaryOp) (ty : IntTy) (signed : Bool) (n : ℤ) (other result : Value)
+    → (is_test operator ≡ true) × (is_byte ty signed ≡ true)
+    → binary_value operator (int ty n) other ≡ some result
+    → (m : ℤ) × (other ≡ int ty m) × (comparison operator n m ≡ some result)
+compared_ints operator ty signed n (int own m) _ (is, byte) found =
+    let (stays, _, compares) = tests operator is in
+    let (passes, gives) = cond_found (is_shift operator || eqb_IntTy ty own) _ found in
+    (m, ap (λ it. int it m) (same_byte ty own signed byte (rw stays at passes)),
+      sym (compares ty n m) ∙ gives)
+compared_ints Mir.copy_sign _ _ _ _ _ never _ = absurd (cc only never.0)
+compared_ints _ _ _ _ _ _ _ never = absurd (cc only never)
+
+abbrev Orders : (signed : Bool) (n m : ℤ) (x y : ℕ) → Type 0
+Orders signed n m x y =
+    (eqb_ℤ n m ≡ eqb x y)
+    × (ltb_ℤ n m ≡ ltb (place_of signed x) (place_of signed y))
+    × (leb_ℤ n m ≡ not (ltb (place_of signed y) (place_of signed x)))
+
+orders : (ty : IntTy) (signed : Bool) (n m : ℤ)
+    → is_byte ty signed ≡ true
+    → (fits ty n ≡ true) × (fits ty m ≡ true)
+    → Orders signed n m (to_bits ty n) (to_bits ty m)
+orders u8 false (pos a) (pos b) _ fit =
+    grind_qf only ((fits_iff u8 (pos a)).0 fit.0, (fits_iff u8 (pos b)).0 fit.1)
+orders u8 false (pos _) (negsuc b) _ fit = absurd (omega only ((fits_iff u8 (negsuc b)).0 fit.1))
+orders u8 false (negsuc a) _ _ fit = absurd (omega only ((fits_iff u8 (negsuc a)).0 fit.0))
+orders i8 true (pos a) (pos b) _ fit =
+    grind_qf only ((fits_iff i8 (pos a)).0 fit.0, (fits_iff i8 (pos b)).0 fit.1)
+orders i8 true (pos a) (negsuc b) _ fit =
+    grind_qf only ((fits_iff i8 (pos a)).0 fit.0, (fits_iff i8 (negsuc b)).0 fit.1)
+orders i8 true (negsuc a) (pos b) _ fit =
+    grind_qf only ((fits_iff i8 (negsuc a)).0 fit.0, (fits_iff i8 (pos b)).0 fit.1)
+orders i8 true (negsuc a) (negsuc b) _ fit =
+    grind_qf only ((fits_iff i8 (negsuc a)).0 fit.0, (fits_iff i8 (negsuc b)).0 fit.1)
+orders u8 true _ _ never _ = absurd (cc only never)
+orders i8 false _ _ never _ = absurd (cc only never)
+orders _ _ _ _ never _ = absurd (cc only never)
+
+pub answers : (operator : BinaryOp) (ty : IntTy) (signed : Bool) (n m : ℤ) (holds : Bool)
+    → (is_test operator ≡ true) × (is_byte ty signed ≡ true)
+    → (fits ty n ≡ true) × (fits ty m ≡ true)
+    → comparison operator n m ≡ some (bool holds)
+    → answer operator signed (to_bits ty n) (to_bits ty m) ≡ holds
+answers operator ty signed n m holds (is, byte) fit =
+    by_operator operator is (orders ty signed n m byte fit)
+      (orders ty signed m n byte (fit.1, fit.0))
+  where
+    by_operator : (own : BinaryOp) {x y : ℕ}
+        → is_test own ≡ true
+        → Orders signed n m x y
+        → Orders signed m n y x
+        → comparison own n m ≡ some (bool holds)
+        → answer own signed x y ≡ holds
+    by_operator Mir.eq _ ahead _ found = grind_qf only (ahead.0, found)
+    by_operator Mir.ne _ ahead _ found = grind_qf only (ahead.0, found)
+    by_operator Mir.lt _ ahead _ found = grind_qf only (ahead.1, found)
+    by_operator Mir.le _ ahead _ found = grind_qf only (ahead.2, found)
+    by_operator Mir.gt _ _ back found = grind_qf only (back.1, found)
+    by_operator Mir.ge _ _ back found = grind_qf only (back.2, found)
+    by_operator _ never _ _ _ = absurd (cc only never)
+
+low_ones : (ty : IntTy) (holds : Bool)
+    → (cond holds (2 ^ width ty - 1) 0 < 2 ^ width ty)
+      × (bit holds * 255 ≡ word_bytes (cond holds (2 ^ width ty - 1) 0) 0)
+low_ones u8 true = omega only
+low_ones u8 false = omega only
+low_ones _ true = omega only
+low_ones _ false = omega only
+
+is_narrow : (ty : IntTy) → width ty / 8 ≡ 1 → width ty ≡ 8
+is_narrow u8 _ = refl
+is_narrow _ same = omega only same
+
+mod _ {linked : Linked} (this : Activation linked) (shared : Shared) where
+  pub holds_all_ones : (ty : IntTy) (holds : Bool)
+      → let value = int ty (from_bits ty (cond holds (2 ^ width ty - 1) 0)) in
+        value_size (the_declarations this) value ≡ 1
+        → HoldsIn this shared value λ _. bit holds * 255
+  holds_all_ones ty holds has_size =
+      holds_moves _
+        (holds_bits (the_declarations this) this.host.is_linked.is_for_x86
+          (DescribedIn this shared.tables) shared.memory ty _ (low_ones ty holds).0)
+        λ i is_byte.
+          let is_first : 0 ≡ i = omega only (is_byte, has_size) in
+          (low_ones ty holds).1 ∙ ap (word_bytes (cond holds (2 ^ width ty - 1) 0)) is_first
+
+  pub held_byte : (ty : IntTy) (n : ℤ) (actual : ℕ → ℕ)
+      → value_size (the_declarations this) (int ty n) ≡ 1
+      → HoldsIn this shared (int ty n) actual
+      → actual 0 < 256
+      → (fits ty n ≡ true) × (width ty ≡ 8) × (actual 0 ≡ to_bits ty n)
+  held_byte ty n actual has_size holds is_small =
+      let is_eight = is_narrow ty has_size in
+      let (does_fit, same) =
+        (holds_int (the_declarations this) this.host.is_linked.is_for_x86
+            (DescribedIn this shared.tables) shared.memory ty n (actual 0)).0
+          (holds_moves (word_bytes (actual 0)) holds λ i is_inside.
+            let is_first : i ≡ 0 = omega only (is_inside, has_size) in
+            rw is_first (omega only is_small)) in
+      let is_low = modulo-lt 256 (omega only) n in
+      (does_fit, is_eight, rw is_eight (omega only (rw is_eight at same, is_low, is_small)))
+
+-- ## Masks as numbers
+
+pub bitmask_is_small : (bits : List Bool) → bitmask bits < 2 ^ length bits
+bitmask_is_small [] = omega only
+bitmask_is_small (_ ∷ rest) = grind_qf only (bitmask_is_small rest, pow-suc 2 (length rest))
+
+pub drops_one : (bits : List Bool) (top : ℕ → ℕ) (lane : ℕ)
+    → lane < length bits
+    → ((holds : Bool) → get_elem? bits lane ≡ some holds → top lane ≡ bit holds)
+    → bitmask (drop lane bits) ≡ top lane + 2 * bitmask (drop (lane + 1) bits)
+drops_one bits _ lane is_inside tops =
+    let (holds, is_there) = at_below bits lane is_inside in
+    rw (from_here bits lane is_there, tops holds is_there)

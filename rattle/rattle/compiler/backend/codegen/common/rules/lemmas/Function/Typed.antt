@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What follows from a direct call's types, and from the layouts that the compiler was given.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use AfterReserves, already
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Layouts use IsFor
+use Rattle.layout.specs.Soundness
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mir.specs.Items use enter, function_of, written_function_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.types use item-Entry as Entry-variants
+from Rattle.o3_graph.specs.Halves use MayLower
+from Rattle.o3_interface.specs.Compiled use Input, IsLinkedFor, Needs
+from Rattle.o3_rules.specs.Lemmas.Calls.Entries use plain_signature
+from Rattle.o3_rules.specs.Lemmas.Machine.Entering use IsTyped
+from Rattle.o3_rules.specs.Lemmas.Reading.Starting use context_declarations
+from Rattle.x64_backend.specs.Compiled use HaveShapes
+from Rattle.x64_refinement.specs.Convention use Passing, direct_signature
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, Shapes
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.Shapes use AreSound
+from Rattle.x64_refinement.specs.Internal.TableRuntime use IsRunningOut
+from Rattle.x64_refinement.specs.Lemmas.Activation use Host
+from Rattle.x64_refinement.specs.Lemmas.Layouts use answers_are_sound
+from Rattle.x64_refinement.specs.Lemmas.Tables.Terms use length-somes, term_has_form
+from Rattle.x64_refinement.specs.Lemmas.Values use eq_of_same_type
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context, concrete, has_type, have_types, type_layout
+from RattleDenotation.Denotation use can_start, context_of, prologue, reserving
+from RattleDenotation.Operations use for_frame, for_tables, reserve
+from RattleDenotation.Tables use builds_tables
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use resumed
+use RattleFunction.Processor
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Function, Generics, Ty, const_term, local_types
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, a_const, add_terms, instantiate, lookup, part_of
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false≢true, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Arguments
+
+both : {a b : Bool} → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both {a} {b} holds = grind_qf
+
+mod _ (context : Context) where
+  pub typed_count : (values : List Value) (types : List Syntax.Ty)
+      → have_types context values types ≡ true
+      → length values ≡ length types
+  typed_count [] [] _ = refl
+  typed_count (_ ∷ values) (_ ∷ types) typed = omega only (typed_count values types (both typed).1)
+  typed_count _ _ never = absurd (false≢true never)
+
+  pub typed_at : (values : List Value) (types : List Syntax.Ty) (index : ℕ) (value : Value)
+      → have_types context values types ≡ true
+      → get_elem? values index ≡ some value
+      → (ty : Syntax.Ty) × (get_elem? types index ≡ some ty) × (has_type context value ty ≡ true)
+  typed_at [] _ _ _ _ never = absurd (cc only never)
+  typed_at (_ ∷ _) [] _ _ never _ = absurd (false≢true never)
+  typed_at (own ∷ _) (ty ∷ _) zero value typed found =
+      (ty, refl, rw (← some-injective own value found) (both typed).0)
+  typed_at (_ ∷ values) (_ ∷ types) (suc index) value typed found =
+      typed_at values types index value (both typed).1 found
+
+pub same_passings : (passings : List Passing) (values : List Value) (passing_of : Value → Passing)
+    → length passings ≡ length values
+    → ((index : ℕ) (passing : Passing) (value : Value)
+        → get_elem? passings index ≡ some passing
+        → get_elem? values index ≡ some value
+        → passing_of value ≡ passing)
+    → map passing_of values ≡ passings
+same_passings [] [] _ _ _ = refl
+same_passings [] (_ ∷ _) _ never _ = absurd (omega only never)
+same_passings (_ ∷ _) [] _ never _ = absurd (omega only never)
+same_passings (passing ∷ others) (value ∷ rest) passing_of same each =
+    ap (λ it. it ∷ map passing_of rest) (each 0 passing value refl refl)
+    ∙ ap (λ it. passing ∷ it)
+        (same_passings others rest passing_of (omega only same) λ index. each (suc index))
+
+-- ## The signature
+
+pub typed_result :
+    {declarations : Declarations} {f : Function} {site : CallSite}
+    (typed : IsTyped declarations f site)
+    → concrete typed.context f.result ≡ some site.result_type
+typed_result {f = f} typed =
+    let (own, found, checked) = bind_found (concrete typed.context f.result) _ typed.checks in
+    found ∙ ap some (eq_of_same_type _ _ (only_if_found _ tt checked).0)
+
+mod _ {linked : Linked} (host : Host linked) (input : Input) (needs : Needs) (f : Function)
+    (site : CallSite) (typed : IsTyped host.setting.program.declarations f site) (layouts : Layouts)
+    (is_linked : IsLinkedFor host input needs)
+    (inputs : (function_of input.function ≡ f) × (input.layouts ≡ layouts))
+    (is_plain : f.generics.parameter_count ≡ 0) (is_first_way : site.way ≡ 0)
+    (has_started : can_start typed.context f ≡ true) where
+  abbrev pub program : Declarations
+  program = host.setting.program.declarations
+
+  pub same_program : typed.context.declarations ≡ program
+  same_program =
+      context_declarations program f site.callee.generic_args typed.context typed.has_context
+
+  pub is_for_x86 : typed.context.declarations.target ≡ x86_64
+  is_for_x86 = ap (λ (it : Declarations). it.target) same_program ∙ host.is_linked.is_for_x86
+
+  is_made : instantiate program f.generics site.callee.generic_args ≡ some typed.context.environment
+  is_made =
+      let (environment, found, same) =
+        bind_found (instantiate program f.generics site.callee.generic_args) _ typed.has_context in
+      found ∙ ap (λ (own : Context). some own.environment) (some-injective _ _ same)
+
+  pub is_sound :
+      Soundness.AreSound
+        (answers_of layouts)
+        typed.context.declarations typed.context.environment
+        (StandsFor layouts typed.context.declarations)
+  is_sound =
+      let is_for : IsFor layouts program f.generics =
+        rw (← inputs.1, ← inputs.0) is_linked.has_layouts in
+      rw same_program (
+        is_for.sound site.callee.generic_args typed.context.environment is_made
+          (grind_qf only has_started))
+
+  pub by_types :
+      signature_in host.linking host.setting (routine_of site) site.arguments
+      ≡ direct_signature program site.arguments site.result_type
+  by_types =
+      let count = (only_if_found _ _ is_made).0 in
+      ap
+        (λ way.
+          signature_in host.linking host.setting
+            (Processor.function site.callee site.result_type way) site.arguments)
+        is_first_way
+      ∙ plain_signature host.linking host.setting site.callee site.result_type site.arguments
+          (grind_qf only (count, is_plain))
+
+  pub result_type : concrete typed.context f.result ≡ some site.result_type
+  result_type = typed_result typed
+
+-- ## Starting
+
+mod _ {shapes : Shapes} {context : Context} {Describes : ShapeId → Concrete → Type 0}
+    (sound : AreSound shapes context Describes) where
+  has_layout : (ty : Ty) (found : Option ShapeId)
+      → shapes.shape ty ≡ found
+      → is_some found ≡ true
+      → is_some (type_layout context ty) ≡ true
+  has_layout _ none _ never = absurd (cc only never)
+  has_layout ty (some id) found _ =
+      let (own, is_own, describes) = sound.shape ty id found in
+      rw (is_own, (sound.layout id own describes).1) refl
+
+  have_layouts : (first second : List Ty)
+      → HaveShapes shapes first
+      → HaveShapes shapes second
+      → all (λ ty. is_some (type_layout context ty)) (first ++ second) ≡ true
+  have_layouts [] [] _ _ = refl
+  have_layouts [] (ty ∷ rest) _ (has, others) =
+      rw (has_layout ty _ refl has) (have_layouts [] rest tt others)
+  have_layouts (ty ∷ rest) second (has, others) more =
+      rw (has_layout ty _ refl has) (have_layouts rest second others more)
+
+-- A coroutine has the types of the function that it resumes.
+pub same_types : (entry : Entry) (f : Function)
+    → ((enter entry f).result ≡ f.result)
+      × (local_types (enter entry f) ≡ local_types f)
+      × ((enter entry f).generics ≡ f.generics)
+same_types Entry-variants.Start _ = (refl, refl, refl)
+same_types (Entry-variants.Resume _ _ _) _ = (refl, refl, refl)
+
+pub starts_by_shapes :
+    {linked : Linked} (host : Host linked) (input : Input) (needs : Needs)
+    (arguments : List Concrete) (context : Context) (first second : List Ty)
+    → let f = function_of input.function in
+      let shapes = shapes_of input.layouts in
+      IsLinkedFor host input needs
+      → shapes.terms_have_values ≡ true
+      → is_some (shapes.shape f.result) ≡ true
+      → local_types f ≡ first ++ second
+      → HaveShapes shapes first × HaveShapes shapes second
+      → context_of host.setting.program.declarations f arguments ≡ some context
+      → can_start context f ≡ true
+starts_by_shapes host input _ arguments context _ _ is_linked has_terms result are_locals shaped
+      has_context =
+    let declarations = host.setting.program.declarations in
+    let f = function_of input.function in
+    let made : Environment → Context =
+      λ environment. record { declarations = declarations; environment = environment } in
+    let (environment, is_instance, is_made) =
+      bind_found (instantiate declarations f.generics arguments) (λ it. some (made it))
+        has_context in
+    let has_values = is_linked.has_layouts.has_values arguments environment is_instance has_terms in
+    let sound =
+      answers_are_sound (answers_of input.layouts) host.setting.program environment
+        (StandsFor input.layouts declarations)
+        (is_linked.has_layouts.sound arguments environment is_instance has_values)
+        host.is_linked.is_for_x86 in
+    rw (← some-injective (made environment) context is_made, are_locals, has_values,
+        has_layout sound _ _ refl result)
+      (have_layouts sound _ _ shaped.0 shaped.1)
+
+pub always_starts :
+    {linked : Linked} (host : Host linked) (input : Input) (needs : Needs)
+    (arguments : List Concrete) (context : Context)
+    → IsLinkedFor host input needs
+    → input.function.generics.parameter_count ≡ 0
+    → MayLower input.function input.layouts
+    → context_of host.setting.program.declarations (function_of input.function) arguments
+      ≡ some context
+    → can_start context (function_of input.function) ≡ true
+always_starts host input needs arguments context is_linked is_plain may_lower =
+    let (has_terms, result, parameters, variables) = may_lower is_plain in
+    let (same_result, same_locals, _) =
+      same_types input.function.entry (written_function_of input.function) in
+    starts_by_shapes host input needs arguments context _ _ is_linked has_terms
+      (rw same_result result) same_locals (parameters, variables)
+
+pub is_constant :
+    (declarations : Declarations) (generics : Generics) (arguments : List Concrete)
+    (environment : Environment)
+    → instantiate declarations generics arguments ≡ some environment
+    → (term n : ℕ) (value : Concrete)
+    → (generics.parameter_count ≤ term)
+      × (get_elem? generics.terms (term - generics.parameter_count) ≡ some (const_term n))
+    → lookup environment term ≡ some value
+    → value ≡ a_const n
+is_constant declarations generics arguments _ made term n value (is_term, written) has_value =
+    let part = part_of declarations declarations.limits.max_type_depth in
+    let given : Environment = map some arguments in
+    let (count, added) =
+      only_if_found (eqb (length arguments) generics.parameter_count)
+        (add_terms declarations.target part generics.terms given) made in
+    term_has_form declarations.target part generics.terms given (term - generics.parameter_count)
+      term (const_term n) value (grind_qf only (count, is_term, length-somes arguments)) written
+      (rw added has_value)
+
+pub may_run_out : (f : Function) (tree : Computation) (callers : List Caller)
+    → AfterReserves IsRunningOut (resumed (prologue f tree) callers)
+may_run_out f tree callers =
+    let next = reserving (builds_tables f) for_tables tree in
+    let top = root-node (op (inl (reserve for_frame)) λ _. next) in
+    already (inl (ap (λ n. runs_out (at_node n callers)) top))

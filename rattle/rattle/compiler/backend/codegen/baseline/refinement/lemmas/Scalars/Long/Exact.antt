@@ -1,0 +1,328 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Exact sums, differences and products of 128-bit integers, in four words.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Bytes use Writes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdx
+from Rattle.x64_refinement.specs.Internal.Long use
+    LongProduct, OnWords, Widen, WidenOperand, factor_words, four_words, widened
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, go, the_context
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Chains use
+    Chain, Chained, first_of, rest_of, run_chain
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Multiplying use
+    rows, run_rows, same_below, scratch
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use
+    long_sign, run_load_bool, run_load_long
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Places use carryless_halves, carryless_quarters
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use
+    HasSlots, deeper_bound, deeper_room, pair_at, room_of, same_rbp, spills_of, still_has,
+    then_stores
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Temporaries use
+    IsWidened, run_widen_in, start_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use HasWords, still_ready
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Digits use word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use
+    EndsAt, ends_in_four, joined, long, long_ends, natural_ends_in_four, word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Products use product_is_small
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use
+    magnitude, modulo, negative_part, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleIntegers.Proofs.Modulo use modulo-mul
+from RattleLanguage.Bits use carryless_product
+from RattleLanguage.Syntax use Operand
+from RattleLanguage.Value use bool, fits, int
+from RattleMachine.Thread use Computation
+from native.Nat use mul-le-mul
+from std.Bool use Bool, false, true
+from std.Option use some
+from std.Path use ap₂, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the results end
+
+long_parts : (signed : Bool) (a : ℤ)
+    → fits (long signed) a ≡ true
+    → (negative_part a ≤ 2 ^ 127) × (positive_part a < 2 ^ 128)
+long_parts true (pos _) does_fit = grind_qf only does_fit
+long_parts _ (pos _) does_fit = grind_qf only does_fit
+long_parts _ (negsuc _) does_fit = grind_qf only does_fit
+
+signed_magnitude : (a : ℤ) → fits (long true) a ≡ true → magnitude a ≤ 2 ^ 127
+signed_magnitude (pos _) does_fit = grind_qf only does_fit
+signed_magnitude (negsuc _) does_fit = grind_qf only does_fit
+
+pub difference_ends : (signed : Bool) (a b : ℤ)
+    → fits (long signed) a ≡ true
+    → fits (long signed) b ≡ true
+    → EndsAt true 3 (a -ℤ b)
+difference_ends signed a b p q =
+    ends_in_four (a -ℤ b) (omega only (integers, long_parts signed a p, long_parts signed b q))
+
+pub sum_ends : (signed : Bool) (a b : ℤ)
+    → fits (long signed) a ≡ true
+    → fits (long signed) b ≡ true
+    → EndsAt signed 3 (a +ℤ b)
+sum_ends true a b p q =
+    ends_in_four (a +ℤ b) (omega only (integers, long_parts true a p, long_parts true b q))
+sum_ends false (pos m) (pos n) p q = natural_ends_in_four (m + n) (grind_qf only (p, q))
+sum_ends false (negsuc _) _ never _ = absurd (grind_qf only never)
+sum_ends false _ (negsuc _) _ never = absurd (grind_qf only never)
+
+pub product_ends : (signed : Bool) (a b : ℤ)
+    → fits (long signed) a ≡ true
+    → fits (long signed) b ≡ true
+    → EndsAt signed 3 (a *ℤ b)
+product_ends true a b p q = ends_in_four (a *ℤ b) (
+    omega only
+      (product_is_small a b (2 ^ 127) (2 ^ 127) (signed_magnitude a p) (signed_magnitude b q)))
+product_ends false (pos m) (pos n) p q =
+    let bounds : (m ≤ 2 ^ 128 - 1) × (n ≤ 2 ^ 128 - 1) = grind_qf only (p, q) in
+    natural_ends_in_four (m * n) (omega only (mul-le-mul bounds.0 bounds.1))
+product_ends false (negsuc _) _ never _ = absurd (grind_qf only never)
+product_ends false _ (negsuc _) _ never = absurd (grind_qf only never)
+
+-- ## What the rows add up to
+
+abbrev four : (ℕ → ℕ) → ℕ
+four x = x 3 * 2 ^ 192 + x 2 * 2 ^ 128 + x 1 * 2 ^ 64 + x 0
+
+joined_four : (a : ℤ) → four (word a) ≡ modulo a (2 ^ 256)
+joined_four (pos _) = omega only
+joined_four (negsuc _) = omega only
+
+all_rows : (x y : ℕ → ℕ) → rows true x y 4 % 2 ^ 256 ≡ four x * four y % 2 ^ 256
+all_rows _ _ = omega only
+
+pub product_words : (a b : ℤ) (index : ℕ)
+    → index < 4
+    → word (pos (rows true (word a) (word b) 4)) index ≡ word (a *ℤ b) index
+product_words a b index = same_below _ (a *ℤ b) 4 index (
+    all_rows (word a) (word b)
+    ∙ ap₂ (λ x y. x * y % 2 ^ 256) (joined_four a) (joined_four b)
+    ∙ sym (modulo-mul (2 ^ 256) (omega only) a b))
+
+pub carryless_rows : (a b : ℤ)
+    → rows false (word a) (word b) 2 % 2 ^ 128
+      ≡ carryless_product 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128))
+carryless_rows a b =
+    carryless_halves (word a 0) (word a 1) (word b 0) (word b 1)
+      (word-lt (2 ^ 64) (omega only) a 0, word-lt (2 ^ 64) (omega only) b 0)
+    ∙ ap₂ (carryless_product 128) (joined a) (joined b)
+
+pub whole_carryless_rows : (a b : ℤ)
+    → rows false (word a) (word b) 2
+      ≡ carryless_product 256 (modulo a (2 ^ 128)) (modulo b (2 ^ 128))
+whole_carryless_rows a b =
+    let is_word = word-lt (2 ^ 64) (omega only) in
+    carryless_quarters (word a 0) (word a 1) (word b 0) (word b 1)
+      (is_word a 0, is_word a 1, is_word b 0, is_word b 1)
+    ∙ ap₂ (carryless_product 256) (joined a) (joined b)
+
+-- ## The code
+
+pub slots_of : {linked : Linked} {this : Activation linked} {depth : ℕ} {n : ℤ} {bytes : ℕ → ℕ}
+    → IsWidened this depth n bytes
+    → HasSlots (start_of this depth) 4 (word n) bytes
+slots_of is_widened = record { each = is_widened.each }
+
+-- The goal is reached once only the temporary at this depth has changed, to hold this number.
+abbrev pub WithWidened : {linked : Linked} {this : Activation linked}
+    → Aim this
+    → Computation
+    → Heap
+    → (to : ℕ) → Scope this
+    → Locals
+    → (depth : ℕ) (s : Core) → ℤ
+    → Type 0
+WithWidened {this} aim tree h to scope locals depth s n =
+    (t : Core)
+    → Ready scope scope.bottom locals h.shared (kept t)
+    → Writes (start_of this depth) 32 s.bytes t.bytes
+    → IsWidened this depth n t.bytes
+    → At aim tree h to t
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (depth : ℕ)
+    (is_deep : scope.depth ≤ depth) where
+  run_widen_loaded : (signed : Bool) (n : ℤ)
+      → Widen this.plan depth signed at from to
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → EndsAt signed 1 n
+      → WithWidened aim tree h to scope locals depth s n
+      → At aim tree h from s
+  run_widen_loaded signed n code has_words ends rest = assuming λ well_formed _.
+      let room = room_of ready well_formed depth is_deep in
+      let has_room = code.first.fact in
+      run_widen_in at to depth room ready.has_rbp signed n code has_words ends λ t stores has.
+        rest t
+          (still_ready well_formed is_deep
+            (spills_of this depth stores
+              (omega only (room.is_inside, has_room, deeper_bound depth 32)))
+            ready)
+          stores.writes (record { has_room = has_room; each = has.each })
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (depth : ℕ)
+    (is_deep : scope.depth ≤ depth) where
+  pub run_widen_operand : (source : Operand) (signed : Bool) (n : ℤ)
+      → WidenOperand this.plan depth source at from to
+      → Expressions.read (the_context this) locals source ≡ some (int (long signed) n)
+      → WithWidened aim tree h to scope locals depth s n
+      → At aim tree h from s
+  run_widen_operand source signed n code is_read rest =
+      run_load_long at _ ready Rax Rdx source (long signed) n code.first (refl, refl) is_read
+        λ _ (does_fit, same_sign).
+          run_widen_loaded at to ready depth is_deep _ n code.rest (refl, refl)
+            (subst⁻¹ (λ it. EndsAt it 1 n) (same_sign ∙ long_sign signed)
+              (long_ends signed n does_fit))
+            rest
+
+  pub run_widen_bool : (source : Operand) (b : Bool)
+      → WidenOperand this.plan depth source at from to
+      → Expressions.read (the_context this) locals source ≡ some (bool b)
+      → WithWidened aim tree h to scope locals depth s (pos (bit b))
+      → At aim tree h from s
+  run_widen_bool source b code is_read rest =
+      run_load_bool at _ ready source b code.first is_read λ _.
+        run_widen_loaded at to ready depth is_deep _ (pos (bit b)) code.rest (grind_qf only)
+          (grind_qf only) rest
+
+  pub run_on_widened : {a b : ℤ} (other : ℕ) (chain : Chain) (result : ℤ)
+      → IsWidened this depth a s.bytes
+      → IsWidened this other b s.bytes
+      → widened depth ≤ other
+      → OnWords (first_of chain) (rest_of chain) (four_words depth) (four_words other) 4 at from to
+      → Chained chain (word a) (word b) (word result)
+      → WithWidened aim tree h to scope locals depth s result
+      → At aim tree h from s
+  run_on_widened other _ _ has_a has_b is_later code chained rest = assuming λ well_formed _.
+      let room = room_of ready well_formed depth is_deep in
+      let first = deeper_bound depth 32 in
+      let second = deeper_bound other 32 in
+      run_chain at (room.place (widened depth) 32 (first, has_a.has_room))
+        (room.place (widened other) 32 (omega only (first, second, is_later), has_b.has_room))
+        ready.has_rbp 4 (omega only) (omega only (second, is_later, has_b.has_room, room.is_inside))
+        chained (slots_of has_a) (slots_of has_b) code
+        λ t stores has.
+          rest t
+            (still_ready well_formed is_deep
+              (spills_of this depth stores (omega only (room.is_inside, has_a.has_room, first)))
+              ready)
+            stores.writes (record { has_room = has_a.has_room; each = has.each })
+
+  mod _ {a b : ℤ} (has_a : IsWidened this depth a s.bytes)
+      (has_b : IsWidened this (widened depth) b s.bytes) where
+    pub run_product : (carries : Bool)
+        → let third = widened (widened depth) in
+          LongProduct this.plan third
+            (four_words depth)
+            (four_words (widened depth))
+            carries at from to
+          → ((t : Core)
+              → Ready scope scope.bottom locals h.shared (kept t)
+              → IsWidened this third
+                  (pos (rows carries (word a) (word b) (factor_words carries)))
+                  t.bytes
+              → At aim tree h to t)
+          → At aim tree h from s
+    run_product carries code rest = assuming λ well_formed _.
+        let room = room_of ready well_formed depth is_deep in
+        let third = widened (widened depth) in
+        let fourth = widened third in
+        let has_total = code.rest.rest.first.first.fact in
+        let has_part = code.rest.rest.rest.first.first.fact in
+        let depths : (depth + 32 ≤ widened depth)
+            × (widened depth + 32 ≤ third)
+            × (third + 32 ≤ fourth)
+            × (fourth + 32 ≤ widened fourth)
+            × (widened fourth ≤ this.plan.greatest_depth) =
+          (deeper_bound depth 32, deeper_bound (widened depth) 32, deeper_bound third 32,
+            deeper_bound fourth 32, has_part) in
+        let p = start_of this third in
+        let q = start_of this fourth in
+        let span = p + 32 - q in
+        go code.first tt tt refl (
+          go code.rest.first tt tt refl (
+            run_widen_in at _ third (deeper_room room third (omega only depths)) ready.has_rbp false
+              (pos 0) code.rest.rest.first (refl, refl) refl
+              λ t first has_zero.
+                let has_rbp = same_rbp first ∙ ready.has_rbp in
+                run_widen_in at _ fourth (deeper_room room fourth (omega only depths)) has_rbp false
+                  (pos 0) code.rest.rest.rest.first (first.others Rax refl, first.others Rdx refl)
+                  refl
+                  λ u second is_clear.
+                    let both =
+                      then_stores q span scratch first second (omega only (depths, room.is_inside))
+                        λ _ is_other. grind_qf only is_other in
+                    run_rows at {span = span} (room.place (widened depth) 32 (omega only depths))
+                      (room.place third 32 (omega only depths))
+                      (room.place fourth 32 (omega only depths))
+                      (room.place (widened fourth) 32 (omega only depths))
+                      (same_rbp second ∙ has_rbp) (omega only (depths, room.is_inside)) carries
+                      (still_has both.writes (omega only (depths, room.is_inside)) (slots_of has_a))
+                      (still_has both.writes (omega only (depths, room.is_inside)) (slots_of has_b))
+                      _ _ to code.rest.rest.rest.rest
+                      (record {
+                        stores = record {
+                          keeps = refl;
+                          others = λ _ _. refl;
+                          writes = record { keeps = λ _ _. refl };
+                        };
+                        has_total =
+                            still_has second.writes (omega only (depths, room.is_inside)) has_zero;
+                        is_clear = pair_at is_clear 2 _ (omega only);
+                      })
+                      λ v totals.
+                        rest v
+                          (still_ready well_formed is_deep
+                            (spills_of this depth
+                              (then_stores q span scratch both totals.stores (omega only)
+                                λ _ is_other. (is_other, is_other))
+                              (omega only (depths, room.is_inside)))
+                            ready)
+                          (record { has_room = has_total; each = totals.has_total.each })))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} (signed : Bool)
+    (left right : Operand) {a b : ℤ} (ready : Ready scope scope.bottom locals h.shared (kept s))
+    (is_a : Expressions.read (the_context this) locals left ≡ some (int (long signed) a))
+    (is_b : Expressions.read (the_context this) locals right ≡ some (int (long signed) b)) where
+  pub run_widen_both : (Rest : Fragment)
+      → (WidenOperand this.plan scope.depth left
+            ▹ WidenOperand this.plan (widened scope.depth) right
+            ▹ Rest)
+          at from to
+      → ((middle : ℕ) (t : Core)
+          → Rest at middle to
+          → Ready scope scope.bottom locals h.shared (kept t)
+          → IsWidened this scope.depth a t.bytes
+          → IsWidened this (widened scope.depth) b t.bytes
+          → At aim tree h middle t)
+      → At aim tree h from s
+  run_widen_both _ code rest =
+      let first = deeper_bound scope.depth 32 in
+      let second = deeper_bound (widened scope.depth) 32 in
+      run_widen_operand at _ ready scope.depth (omega only) left signed a code.first is_a
+        λ _ now _ has_a.
+          run_widen_operand at _ now (widened scope.depth) (omega only first) right signed b
+            code.rest.first is_b
+            λ u last writes has_b.
+              rest _ u code.rest.rest last
+                (record {
+                  has_room = has_a.has_room;
+                  each =
+                      (still_has writes
+                        (omega only (second, has_b.has_room, scope.places.is_ordered))
+                        (slots_of has_a)).each;
+                })
+                has_b

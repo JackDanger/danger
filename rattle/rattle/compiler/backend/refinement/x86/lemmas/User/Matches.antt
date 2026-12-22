@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the model's memory, which has physical addresses, relates to `Buffered`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x86_processor.specs.Instruction use is_code, physical
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, IsWithin, Patch, Store, no_patch
+from RattleThreads.Machine use code_bytes
+from RattleX86Process.Memory use AllPrefetched
+from X86.Base.Address use Bytes, Bytes-loc, PAddr, byteAfter
+from X86.Base.Bits use Byte, toNat
+use X86.Base.Table
+from X86.Init use ◌∈◌
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, BufferEntry-isWrite, Memory, StoreKind
+from X86.State.Translation use AccessKind
+from X86User.Machine.AddressSpace use AddressSpace, lookup
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The bytes that a process has, and where they are.
+pub record Pages : Type 0 where
+  pub image : Image
+  pub is_present : (address : ℕ) → Bool
+  pub is_writable : (address : ℕ) → Bool
+  pub frame_of : (page : ℕ) → ℕ
+  pub is_spare : (frame : ℕ) → Bool  -- it is unused, and holds zeros
+
+abbrev pub place_of : Pages → (address : ℕ) → PAddr
+place_of pages = physical pages.frame_of
+
+pub record AreValid (pages : Pages) : Type 0 where
+  pub has_no_aliases : (a b : ℕ)
+      → pages.is_present a ≡ true
+      → pages.is_present b ≡ true
+      → place_of pages a ≡ place_of pages b
+      → a ≡ b
+  pub in_user_space :
+      (address : ℕ) → pages.is_present address ≡ true → 64 ≤ address × address + 64 < 2 ^ 47
+  pub writable_is_present :
+      (address : ℕ) → pages.is_writable address ≡ true → pages.is_present address ≡ true
+  pub none_is_spare : (address : ℕ)
+      → pages.is_present address ≡ true
+      → pages.is_spare (pages.frame_of (address / 4096)) ≡ false
+  pub image_is_constant : (address : ℕ)
+      → is_some (code_bytes pages.image address) ≡ true
+      → (pages.is_present address ≡ true) × (pages.is_writable address ≡ false)
+
+abbrev pub has_right : Pages → AccessKind → (address : ℕ) → Bool
+has_right pages AccessKind.read address = pages.is_present address
+has_right pages AccessKind.write address = pages.is_writable address
+has_right pages AccessKind.execute address = is_code pages.image address
+has_right _ _ _ = false
+
+pub record HasPages (space : AddressSpace) (pages : Pages) : Type 0 where
+  pub are_valid : AreValid pages
+  pub looks_up : (kind : AccessKind) (address : ℕ)
+      → has_right pages kind address ≡ true
+      → lookup space kind address ≡ some (place_of pages address)
+
+mod _ (pages : Pages) where
+  -- The same bytes, by physical and by virtual address.
+  pub record IsPatchFor (bytes : Bytes) (patch : Patch) : Type 0 where
+    pub is_present : IsWithin patch pages.is_present
+    pub has_all : (it : PAddr)
+        → it ∈ Bytes-loc bytes
+        → (address : ℕ) × (place_of pages address ≡ it) × (is_some (patch address) ≡ true)
+    pub has_only : (address n : ℕ)
+        → patch address ≡ some n
+        → place_of pages address ∈ Bytes-loc bytes
+          × ((old : Byte) → toNat (byteAfter (place_of pages address) old bytes) ≡ n)
+
+  -- A buffered fence is a store of nothing.
+  pub record IsStoreFor (entry : BufferEntry) (it : Store) : Type 0 where
+    pub patch : IsPatchFor (BufferEntry-bytes entry) it.patch
+    pub is_writable : IsWithin it.patch pages.is_writable
+    pub is_ordered : BufferEntry-isWrite StoreKind.nonTemporal entry ≡ false
+    pub is_unordered : BufferEntry-isWrite StoreKind.string entry ≡ true → it.is_unordered ≡ true
+
+  pub data BufferMatches : List BufferEntry → List Store → Type 0 where
+    both_empty : BufferMatches [] []
+    same_store : {entry : BufferEntry} {it : Store} {entries : List BufferEntry} {rest : List Store}
+        → IsStoreFor entry it
+        → BufferMatches entries rest
+        → BufferMatches (entry ∷ entries) (it ∷ rest)
+    -- What is left of a store that landed early.
+    leftover : {entries : List BufferEntry} {rest : List Store}
+        → BufferMatches entries rest
+        → BufferMatches entries (record { patch = no_patch; is_unordered = true } ∷ rest)
+
+  abbrev pub IsCurrent : PAddr × Byte → Type 0
+  IsCurrent copy =
+      (address n : ℕ)
+      → code_bytes pages.image address ≡ some n
+      → place_of pages address ≡ copy.0
+      → toNat copy.1 ≡ n
+
+  -- `seat` says which thread is in each of the model's slots.
+  pub record MemoryMatches (seat : ℕ → Option ThreadId) (real : Memory ℕ) (middle : Buffered)
+      : Type 0 where
+    pub ram : (address : ℕ)
+        → pages.is_present address ≡ true
+        → toNat (Table.get real.contents (place_of pages address)) ≡ middle.ram address
+    pub has_image : Holds middle.ram (code_bytes pages.image)
+    pub copies : AllPrefetched IsCurrent real.prefetched
+    pub one_seat : (a b : ℕ) (id : ThreadId) → seat a ≡ some id → seat b ≡ some id → a ≡ b
+    pub buffers : (slot : ℕ) (id : ThreadId)
+        → seat slot ≡ some id
+        → BufferMatches (Table.get real.buffer (Agent.processor slot)) (middle.buffers id)
+    pub drained : (slot : ℕ) (id : ThreadId)
+        → seat slot ≡ some id
+        → Table.get real.buffer (Agent.processor slot) ≡ []
+        → middle.buffers id ≡ []
+    pub free_slots :
+        (slot : ℕ) → seat slot ≡ none → Table.get real.buffer (Agent.processor slot) ≡ []
+    pub devices : (device : ℕ) → Table.get real.buffer (Agent.device device) ≡ []
+    pub unseated : (id : ThreadId) → ((slot : ℕ) → seat slot ≢ some id) → middle.buffers id ≡ []
+    pub spare_frames :
+        (it : PAddr) → pages.is_spare (it / 4096) ≡ true → toNat (Table.get real.contents it) ≡ 0

@@ -1,0 +1,707 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The process follows each step that a thread of the model takes in user mode.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, Host, IsAllowed, IsOrdinary, MayResume, Registers, at_first, control_state, grants,
+    has_byte, is_access, is_code, is_kernel_entry, physical, registers_of, registers_with
+from Rattle.x86_processor.specs.Lemmas.Attempt use is_usual
+from Rattle.x86_processor.specs.Lemmas.Entry use enters
+from Rattle.x86_processor.specs.Lemmas.Fetching use IsFetching, code_read, starts_by_fetching
+from Rattle.x86_processor.specs.Lemmas.SystemCall use IsSystemCall
+from Rattle.x86_processor.specs.Lemmas.Text use IsTrapFault, trap_byte
+from Rattle.x86_processor.specs.Lemmas.User.Alone use
+    Effect, attempt_continues, faulted, fenced, granted_is_readable, new_attempt, nothing, updated
+from Rattle.x86_processor.specs.Lemmas.User.Answer use
+    IsJustified, IsMatched, answer_is_matched, held_pages, is_justified, nothing_can_act,
+    tied_is_sound, tied_pages
+from Rattle.x86_processor.specs.Lemmas.User.Control use
+    keeps_privileged, stays_in_ring_3, stays_ordinary
+from Rattle.x86_processor.specs.Lemmas.User.Executing use
+    HasStablePages, access_is_permitted, attempt_is_safe, code_has_rights, goes_on, has_stepped,
+    is_tame_after, may_retire, permitted_reads, silent_does_nothing, starts_executing, was_alone,
+    will_retry
+from Rattle.x86_processor.specs.Lemmas.User.Following use
+    ChangesCalmly, IsFollowed, stands_still, takes_step
+from Rattle.x86_processor.specs.Lemmas.User.Matches use MemoryMatches
+from Rattle.x86_processor.specs.Lemmas.User.Memory use assigned_other, assigned_own
+from Rattle.x86_processor.specs.Lemmas.User.Modeled use
+    EachExecutes, last_access_retires, patched_in_vain, update_is_calm
+from Rattle.x86_processor.specs.Lemmas.User.Thread use
+    Enters, Follows, InAttempt, InUserMode, IsBetween, IsContext, IsExecuting, IsRunning, IsTied,
+    after_last_access, before_instruction, before_retry, by_interrupt, by_page_fault, by_syscall,
+    by_trap, code_only, enters_the_kernel, for_entry, for_instruction, in_entry, in_instruction,
+    is_between, stays_in_user_mode
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Cpu, Rights
+from RattleLanguage.Options use is_some
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, CanAct, Holds, IsPlain, Log, after_action, assigned, patched, seen_by, through
+from RattleThreads.Kernel use Service, found_in
+from RattleThreads.Machine use
+    Host as Executable, Label, MayBeAlone, Phase, Process, ProcessStep, Task, UserStep as TaskStep
+from RattleThreads.Runs use ProcessSteps
+from RattleX86Words.Proofs.Equality use get-set_of_ne
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Cycle use instructionCycle
+from X86.Init use Fin
+from X86.Isa use x86Isa
+from X86.Machine.Memory use Fence, Memory
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use PlatformReq-Ans, Req, Req-Ans
+use X86.Sem.Sem
+from X86.State.Interrupt use Exception
+from X86.State.Mode use Regs-inUserMode
+from X86.State.Regs use Gpr, Regs, UserRegs, eqGpr
+from X86.State.Translation use Access as PageAccess, AccessKind, PageFaultCause, Translation
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt
+use X86User.Machine.AddressSpace
+from X86User.Machine.Entry use NothingPending, syscallContext
+from X86User.Machine.Interface use Interface, SampleSource
+from X86User.Machine.Kernel use Kernel, KernelEntry
+from X86User.Machine.Step use Activity, SampleSource-req, StepLabel, UserAnswer, UserStep
+from X86User.Machine.UserConfig use UserMode
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use Pins-empty, Thread, UserMachine
+from X86User.Proofs.Plain use UserMode-cycle
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+has_retired_or_not :
+    (rest : Prog Regs) → ((r : Regs) × (rest ≡ Prog.ret r)) ⊎ ((r : Regs) → rest ≢ Prog.ret r)
+has_retired_or_not (Prog.ret r) = inl (r, refl)
+has_retired_or_not _ = inr λ _ never. cc never
+
+fetch_faults : (space : AddressSpace.AddressSpace) (rip : Bits 64)
+    → AddressSpace.lookup space AccessKind.execute (toNat rip) ≡ none
+    → AddressSpace.translate space rip code_read ≡ Translation.pageFault PageFaultCause.notPresent
+unfolding AddressSpace.translate
+fetch_faults _ _ missing = rw missing grind_qf
+
+is_context : {start r : Regs} {resumes : Bool}
+    → IsSystemCall start r
+    → toNat start.rip < 2 ^ 47
+    → IsContext (registers_with resumes start.user) (syscallContext start r)
+unfolding BitVec.add BitVec.toNat BitVec.ofNat
+is_context {start} called low = record {
+  is_ordinary = called.is_ordinary;
+  is_next = ap (λ (it : Registers). toNat it.rip) called.registers ∙ omega low;
+  same_gpr = λ name not_rcx not_r11.
+      ap (λ (it : Registers). Table.get it.gpr name) called.registers
+      ∙ get-set_of_ne _ Gpr.r11 name _ not_r11
+      ∙ get-set_of_ne _ Gpr.rcx name _ not_rcx;
+  same_vectors = (ap (λ (it : Registers). it.vec) called.registers,
+      ap (λ (it : Registers). it.mask) called.registers);
+}
+
+mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : Interface}
+    {κ : Type 0} {K : Kernel I κ} {real : UserMachine I κ} {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool}
+    {seat : ℕ → Option ThreadId} {now : Process (x86 machine abi)} {slot : ℕ} {id : ThreadId}
+    (tied : IsTied machine abi host K real frame_of is_spare seat now slot id) where
+  abbrev Runs : Regs → Bool → Prog Regs → Task (x86 machine abi) → Bool → Type 0
+  Runs = IsRunning machine abi host frame_of now.mapped (now.stable id)
+
+  -- ## An attempt starts
+
+  follows_beginning : (core : Fin (suc machine.config.lastCore)) (r : Regs) {resumes : Bool}
+      → IsOrdinary r.user × UserMode machine.config r.system × NothingPending r.hidden
+      → MayResume resumes r.user
+      → now.tasks id ≡ Task.ready (registers_with resumes r.user)
+      → (service : Option Service)
+      → host.kernel.service_at (registers_with resumes r.user) ≡ service
+      → IsFollowed tied false
+          (Activity.progress slot)
+          (Thread.running r false (Sem.run instructionCycle (machine.config.cfg.cpu core) r))
+          real.mem
+  follows_beginning core r {resumes} ordinary may is_task (some service) asks =
+      let valid = tied.has_pages.are_valid in
+      let current =
+        λ (address : ℕ). toNat (Table.get real.mem.contents (physical frame_of address)) in
+      stands_still tied is_task tied.matches
+        (stays_in_user_mode (
+          by_test (is_kernel_entry host.image (toNat r.rip))
+            (λ is_entry. InUserMode.is_running (
+              in_entry (record { registers = registers_with resumes r.user; bytes = current })
+                service asks is_entry
+                λ may_page _.
+                  new_attempt valid (code_has_rights valid) machine core r ordinary may current
+                    (λ _. toNat_lt _)
+                    (λ address byte found.
+                      tied.matches.ram address
+                        (valid.image_is_constant address (ap is_some found)).0
+                      ∙ tied.matches.has_image address byte found)
+                    may_page))
+            λ is_outside. InUserMode.is_fetching service asks is_outside ordinary.0 (
+              starts_by_fetching (machine.config.cfg.cpu core) r
+                (is_usual r ordinary.1 ordinary.0 ordinary.2)
+                (tied.emulates _ _ asks is_outside).0)))
+        λ never. cc never
+  follows_beginning core r {resumes} ordinary may is_task none asks =
+      let task : Task (x86 machine abi) = Task.executing (registers_with resumes r.user) [] in
+      let held : HasStablePages machine abi host frame_of is_spare now.mapped now.mapped = record {
+        are_valid = tied.has_pages.are_valid;
+        are_mapped = λ _ mapped. mapped;
+      } in
+      record {
+        labels = [ Label.other_step ];
+        task = task;
+        stable = now.mapped;
+        memory = now.memory;
+        has_retired = false;
+        advances = record {
+          tasks = assigned now.tasks id task;
+          all_stable = assigned now.stable id now.mapped;
+          steps =
+              ProcessSteps.then_steps id tied.is_running
+                (ProcessStep.by_user is_task (TaskStep.begins asks)) ProcessSteps.stays;
+          other_buffers = λ _ _. refl;
+          ram = λ _. inl refl;
+          own = (assigned_own now.tasks id task, assigned_own now.stable id now.mapped);
+          others = λ other differs. (assigned_other now.tasks id task other differs,
+              assigned_other now.stable id now.mapped other differs);
+        };
+        matches = tied.matches;
+        becomes = stays_in_user_mode (InUserMode.is_running (
+              in_instruction held.are_mapped λ _ _ may_page alone _.
+                starts_executing held alone core r ordinary may at_first
+                  (λ address. (alone.has_bytes address, λ _. refl)) may_page));
+        on_retiring = λ never. never;
+        on_commit = λ never. absurd (cc never);
+      }
+
+  follows_start : (core : Fin (suc machine.config.lastCore)) (r : Regs)
+      → UserMode machine.config r.system
+      → NothingPending r.hidden
+      → (task : Task (x86 machine abi)) → now.tasks id ≡ task
+      → IsBetween machine abi host frame_of now.mapped (now.stable id) r.user task
+      → IsFollowed tied false
+          (Activity.progress slot)
+          (Thread.running r false (Sem.run instructionCycle (machine.config.cfg.cpu core) r))
+          real.mem
+  follows_start core r mode settled _ is_task (before_instruction ordinary may) =
+      follows_beginning core r (ordinary, mode, settled) may is_task _ refl
+  follows_start core r mode settled _ is_task (before_retry ordinary may within retries) =
+      stands_still tied is_task tied.matches
+        (stays_in_user_mode (InUserMode.is_running (
+            in_instruction within λ rights bytes may_page alone _.
+              starts_executing (held_pages tied within) alone core r (ordinary, mode, settled) may
+                (retries rights bytes alone).0 (retries rights bytes alone).1 may_page)))
+        λ never. cc never
+
+  -- ## A request is answered
+
+  entry_goes_on :
+      {cpu : Cpu Registers} {saved new_saved : Regs} {may_page has_fenced : Bool} {request : Req}
+      {next : Req-Ans request → Prog Regs} {answer : Req-Ans request}
+      → InAttempt machine host.image frame_of code_only cpu cpu.bytes saved may_page
+          (Prog.ask request next)
+          has_fenced
+      → Effect machine (tied_pages tied) may_page saved request answer new_saved nothing
+      → is_kernel_entry host.image (toNat cpu.registers.rip) ≡ true
+      → InAttempt machine host.image frame_of code_only cpu cpu.bytes new_saved may_page
+          (next answer)
+          (is_access request || has_fenced)
+  entry_goes_on old effect is_entry =
+      attempt_continues tied.has_pages.are_valid (code_has_rights tied.has_pages.are_valid) old
+        effect (enters old.attempt is_entry _ old.gets).1
+        (λ address byte found.
+          (old.attempt.has_image address byte (grind_qf only found) (grind_qf only found)).0)
+        λ _ _ never. cc never
+
+  drain_does_nothing : {saved new_saved : Regs} {action : Action}
+      → Effect machine (tied_pages tied) true saved (Req.fence Fence.drain) tt new_saved action
+      → action ≡ nothing
+  drain_does_nothing fenced = refl
+
+  runs_on :
+      {saved new_saved : Regs} {delayed has_retired : Bool} {request : Req}
+      {next : Req-Ans request → Prog Regs} {answer : Req-Ans request}
+      {task : Task (x86 machine abi)} (now_delayed : Bool)
+      → (delayed ≡ true → now_delayed ≡ true)
+      → is_access request ≡ false
+      → ((may_page : Bool)
+          → (now_delayed ≡ true → may_page ≡ true)
+          → Effect machine (tied_pages tied) may_page saved request answer new_saved nothing)
+      → Runs saved delayed (Prog.ask request next) task has_retired
+      → Runs new_saved now_delayed (next answer) task false
+  runs_on _ stays_delayed silent effect (in_instruction within each) =
+      in_instruction within λ rights bytes may_page alone paging.
+        let old = each rights bytes may_page alone λ delayed. paging (stays_delayed delayed) in
+        record {
+          last = old.last;
+          retries = old.retries;
+          has_accessed = _;
+          inside =
+              goes_on (held_pages tied within) alone old (effect may_page paging)
+                λ _ _ never. cc never;
+          tame = old.tame;
+          is_plain = λ accessed. old.is_plain (ap (◌|| old.has_accessed) (sym silent) ∙ accessed);
+        }
+  runs_on _ stays_delayed _ effect (in_entry cpu service asks is_entry each) =
+      in_entry cpu service asks is_entry λ may_page paging.
+        entry_goes_on (each may_page λ delayed. paging (stays_delayed delayed))
+          (effect may_page paging) is_entry
+
+  mod _ (within : (address : ℕ) → now.stable id address ≡ true → now.mapped address ≡ true)
+      {start : Registers} {log : Log} (is_task : now.tasks id ≡ Task.executing start log) where
+    changes_calmly :
+        {saved new_saved : Regs} {request : Req} {answer : Req-Ans request} {action : Action}
+        (next : Req-Ans request → Prog Regs)
+        → Effect machine (tied_pages tied) true saved request answer new_saved action
+        → EachExecutes tied start log saved (Prog.ask request next)
+        → CanAct now.memory id action
+        → ChangesCalmly tied action
+    changes_calmly _ (updated {new} reading is_patch) each can address =
+        by_equality (patched new now.memory.ram address) (now.memory.ram address) (λ same. inl same)
+          λ differs. inr (
+            update_is_calm tied within is_task each reading is_patch can.finds
+              (λ _ unchanged. differs (
+                patched_in_vain new now.memory.ram
+                  (subst (λ it. Holds (through it now.memory.ram) new) (can.is_drained tt)
+                    unchanged)
+                  address))
+              address (grind_qf only differs))
+    changes_calmly _ (fenced {fence = Fence.buffered _}) _ _ _ = inl refl
+    changes_calmly _ _ _ _ _ = inl refl
+
+    follows_access :
+        {saved new_saved : Regs} {request : Req} {next : Req-Ans request → Prog Regs}
+        {answer : Req-Ans request} {new_memory : Memory ℕ} (delayed : Bool)
+        → ((rights : Rights) (bytes : ℕ → ℕ) (may_page : Bool)
+            → MayBeAlone host (now.stable id) start log rights bytes
+            → (delayed ≡ true → may_page ≡ true)
+            → IsExecuting machine host.image frame_of rights start bytes log saved may_page
+                (Prog.ask request next))
+        → is_access request ≡ true
+        → IsMatched tied saved request answer new_saved new_memory
+        → IsFollowed tied false
+            (Activity.progress slot)
+            (Thread.running new_saved delayed (next answer))
+            new_memory
+    follows_access {saved} {new_saved} {request} {next} {answer} delayed all accesses
+          (action, effect, can, matches) =
+        let held = held_pages tied within in
+        let each : EachExecutes tied start log saved (Prog.ask request next) =
+          λ rights bytes alone. all rights bytes true alone λ _. refl in
+        let calm = changes_calmly next (effect true) each can in
+        elim (has_retired_or_not (next answer)) [
+          | inl (r, retired) ↦
+              let witness = (tied_is_sound tied).instruction _ _ is_task in
+              let under_way = each _ _ witness.2 in
+              let reads =
+                permitted_reads _ _
+                  (access_is_permitted held witness.2 under_way (effect true) accesses).0 in
+              let ended = goes_on held witness.2 under_way (effect true) λ address byte found.
+                witness.5 address (reads address (ap is_some found))
+                ∙ can.finds address byte found in
+              let safe = attempt_is_safe held witness.2 under_way.retries ended in
+              let kept = subst (IsAllowed ended.attempt) retired safe.1 in
+              takes_step tied (Label.advancing id) action (Task.ready (registers_of r.user)) is_task
+                (TaskStep.retires action _ can (
+                  last_access_retires tied within each (effect true) accesses can.writes_bytes r
+                    retired))
+                calm matches
+                (stays_in_user_mode (InUserMode.is_running (
+                    subst⁻¹
+                      (λ rest. Runs new_saved delayed rest (Task.ready (registers_of r.user)) true)
+                      retired
+                      (after_last_access (stays_ordinary ended.attempt r kept)
+                        (stays_in_ring_3 ended.attempt r kept)
+                        (keeps_privileged ended.attempt r kept new_saved safe.0)))))
+                (λ _ never. cc never) (inl refl)
+          | inr goes_further ↦
+              let permitted =
+                λ (rights : Rights) (bytes : ℕ → ℕ)
+                    (alone : MayBeAlone host (now.stable id) start log rights bytes).
+                  access_is_permitted held alone (each rights bytes alone) (effect true) accesses in
+              let is_plain : (rights : Rights) (bytes : ℕ → ℕ)
+                  → MayBeAlone host (now.stable id) start log rights bytes
+                  → IsPlain rights =
+                λ rights bytes alone. elim ((permitted rights bytes alone).1) [
+                  | inl it ↦ it
+                  | inr (r, retired) ↦ absurd (goes_further r retired)
+                ] in
+              takes_step tied Label.other_step action (Task.executing start (action ∷ log)) is_task
+                (TaskStep.acts action can λ rights bytes alone.
+                  (is_plain rights bytes alone, (permitted rights bytes alone).0))
+                calm matches
+                (stays_in_user_mode (InUserMode.is_running (
+                    in_instruction within λ rights bytes may_page later paging.
+                      let alone = was_alone later in
+                      let old = all rights bytes may_page alone paging in
+                      record {
+                        last = old.last;
+                        retries = old.retries;
+                        has_accessed = _;
+                        inside = goes_on held alone old (effect may_page) later.replays.0;
+                        tame = is_tame_after held alone old (effect may_page) can.writes_bytes;
+                        is_plain = λ _. is_plain rights bytes alone;
+                      })))
+                (λ _ never. cc never) (inr (refl, λ never. cc never))
+        ]
+
+  follows_answer :
+      {saved new_saved : Regs} {delayed had_retired : Bool} {request : Req}
+      {next : Req-Ans request → Prog Regs} {answer : Req-Ans request} {new_memory : Memory ℕ}
+      (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → (accesses : Bool) → is_access request ≡ accesses
+      → Runs saved delayed (Prog.ask request next) task had_retired
+      → IsMatched tied saved request answer new_saved new_memory
+      → IsFollowed tied had_retired
+          (Activity.progress slot)
+          (Thread.running new_saved delayed (next answer))
+          new_memory
+  follows_answer {saved} {new_saved} {delayed} {request} {answer} {new_memory} _ is_task false
+        silent runs (action, effect, _, matches) =
+      let is_nothing = silent_does_nothing (effect true) silent in
+      stands_still tied is_task
+        (subst
+          (λ it. MemoryMatches (tied_pages tied) seat new_memory (after_action now.memory id it))
+          is_nothing matches)
+        (stays_in_user_mode (InUserMode.is_running (
+            runs_on delayed (λ same. same) silent
+              (λ may_page _.
+                subst (Effect machine (tied_pages tied) may_page saved request answer new_saved)
+                  is_nothing (effect may_page))
+              runs)))
+        λ never. cc never
+  follows_answer {delayed} _ is_task true accesses (in_instruction within each) matched =
+      follows_access within is_task delayed each accesses matched
+  follows_answer {request = Req.fence Fence.drain} {new_memory} _ is_task true _
+        (in_entry cpu service asks is_entry each) (_, effect, _, matches) =
+      stands_still tied is_task
+        (subst
+          (λ it. MemoryMatches (tied_pages tied) seat new_memory (after_action now.memory id it))
+          (drain_does_nothing (effect true)) matches)
+        (stays_in_user_mode (InUserMode.is_running (
+            in_entry cpu service asks is_entry λ may_page paging.
+              entry_goes_on (each may_page paging)
+                (rw (drain_does_nothing (effect true)) at effect may_page) is_entry)))
+        λ never. cc never
+  follows_answer {request} _ _ true accesses (in_entry _ _ _ is_entry each) _ =
+      let inside = each true λ _. refl in
+      absurd (grind_qf only ((enters inside.attempt is_entry _ inside.gets).2, accesses))
+
+  -- ## An attempt ends
+
+  abbrev after_commit : (saved r : Regs) (in_user : Bool) → Thread I κ
+  after_commit _ r true = Thread.ready r.user
+  after_commit saved r false =
+      Thread.inKernel Pins-empty (K.enter slot (syscallContext saved r) KernelEntry.syscall)
+
+  follows_commit : {saved r : Regs} {delayed had_retired : Bool} (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → Runs saved delayed (Prog.ret r) task had_retired
+      → (in_user : Bool) × (Regs-inUserMode r ≡ in_user)
+        × IsFollowed tied had_retired (Activity.commit slot) (after_commit saved r in_user) real.mem
+  follows_commit _ is_task (after_last_access ordinary in_user _) = (true, in_user,
+      stands_still tied is_task tied.matches
+        (stays_in_user_mode (is_between (before_instruction ordinary λ set. set))) λ _. refl)
+  follows_commit {r} _ is_task (in_instruction within each) =
+      let held = held_pages tied within in
+      let witness = (tied_is_sound tied).instruction _ _ is_task in
+      let ended = each _ _ true witness.2 λ _. refl in
+      let kept = (attempt_is_safe held witness.2 ended.retries ended.inside).1 in
+      (true, stays_in_ring_3 ended.inside.attempt r kept,
+        takes_step tied (Label.advancing id) nothing (Task.ready (registers_of r.user)) is_task
+          (TaskStep.retires nothing _ (nothing_can_act _ _) λ rights bytes alone.
+            let own = each rights bytes true alone λ _. refl in
+            (may_retire held alone own,
+              λ _. has_stepped held alone own.retries own.inside λ address. (own.tame address).1))
+          (λ _. inl refl) tied.matches
+          (stays_in_user_mode (is_between
+              (before_instruction (stays_ordinary ended.inside.attempt r kept) λ set. set)))
+          (λ never. absurd (false≢true never)) (inl refl))
+  follows_commit {saved} {r} _ is_task (in_entry cpu service asks is_entry each) =
+      let inside = each true λ _. refl in
+      let entering = enters inside.attempt is_entry _ inside.gets in
+      let second = toNat cpu.registers.rip + 1 in
+      let in_code : is_code host.image second ≡ true = grind_qf only entering.1 in
+      let low : toNat inside.attempt.start.rip < 2 ^ 47 =
+        omega
+          ((inside.attempt.has_bytes second
+              (granted_is_readable host.image code_only AccessKind.execute second in_code)).2,
+            ap (λ (it : Registers). toNat it.rip) inside.attempt.has_registers) in
+      let context : IsContext cpu.registers (syscallContext saved r) =
+        subst⁻¹ (λ it. IsContext cpu.registers (syscallContext it r)) entering.0
+          (subst (λ it. IsContext it (syscallContext inside.attempt.start r))
+            inside.attempt.has_registers (is_context entering.2 low)) in
+      (false, entering.2.leaves_user_mode,
+        takes_step tied (Label.advancing id) nothing
+          (Task.in_kernel cpu.registers (found_in (seen_by now.memory id) service) Phase.entered)
+          is_task (TaskStep.enters asks) (λ _. inl refl) tied.matches
+          (enters_the_kernel (by_syscall (seen_by now.memory id) asks is_entry entering.1 context))
+          (λ never. absurd (false≢true never)) (inl refl))
+
+  follows_trap :
+      {activity : Activity} (is_panic : Bool) (fault : Exception)
+      (is_fault : IsTrapFault is_panic fault) (registers : Registers) (service : Service)
+      (u : UserRegs)
+      → now.tasks id ≡ Task.ready registers
+      → host.kernel.service_at registers ≡ some service
+      → is_kernel_entry host.image (toNat registers.rip) ≡ true
+      → has_byte host.image (toNat registers.rip + 1) (trap_byte is_panic) ≡ true
+      → registers_with registers.resumes u ≡ registers
+      → IsOrdinary u
+      → IsFollowed tied false activity
+          (Thread.inKernel Pins-empty (K.enter slot u (KernelEntry.fault fault)))
+          real.mem
+  follows_trap is_panic _ is_fault registers service u is_task asks is_entry is_trap same ordinary =
+      let own_service = ap host.kernel.service_at same ∙ asks in
+      takes_step tied (Label.advancing id) nothing
+        (Task.in_kernel (registers_with registers.resumes u)
+          (found_in (seen_by now.memory id) service) Phase.entered)
+        (is_task ∙ λ i. Task.ready (sym same i)) (TaskStep.enters own_service) (λ _. inl refl)
+        tied.matches
+        (enters_the_kernel (
+          by_trap (seen_by now.memory id) is_panic is_fault own_service
+            (ap (λ (it : Registers). is_kernel_entry host.image (toNat it.rip)) same ∙ is_entry)
+            (ap (λ (it : Registers). has_byte host.image (toNat it.rip + 1) (trap_byte is_panic))
+                same
+              ∙ is_trap)
+            ordinary))
+        (λ never. absurd (false≢true never)) (inl refl)
+
+  is_page_fault :
+      {rights : Rights} {cpu : Cpu Registers} (attempt : Attempt machine host.image rights cpu)
+      (fault : Exception)
+      → IsAllowed attempt (Prog.exit (Exit.raise fault))
+      → (address : Bits 64) × (access : PageAccess) × (cause : PageFaultCause) × (fault
+          ≡ Exception.pageFault address access cause)
+        × (grants host.image rights access.kind (toNat address) ≡ true)
+        × (attempt.may_page ≡ true)
+  is_page_fault _ (Exception.pageFault address access cause) allowed =
+      (address, access, cause, refl, allowed.0, allowed.1)
+  is_page_fault _ _ never = absurd never
+
+  follows_entry_fault :
+      {saved : Regs} {delayed has_fenced : Bool} (activity : Activity) (fault : Exception)
+      (cpu : Cpu Registers) (service : Service)
+      (inside : InAttempt machine host.image frame_of code_only cpu cpu.bytes saved delayed
+        (Prog.exit (Exit.raise fault))
+        has_fenced)
+      → now.tasks id ≡ Task.ready cpu.registers
+      → host.kernel.service_at cpu.registers ≡ some service
+      → is_kernel_entry host.image (toNat cpu.registers.rip) ≡ true
+      → (delayed ≡ true → activity ≢ Activity.commit slot)
+      → IsFollowed tied false activity
+          (Thread.inKernel Pins-empty (K.enter slot saved.user (KernelEntry.fault fault)))
+          real.mem
+  follows_entry_fault {saved} activity fault cpu service inside is_task asks is_entry is_delay =
+      let entering = enters inside.attempt is_entry _ inside.gets in
+      let same : registers_with cpu.registers.resumes saved.user ≡ cpu.registers =
+        ap (λ (it : Regs). registers_with cpu.registers.resumes it.user) entering.0
+        ∙ inside.attempt.has_registers in
+      let may_resume : MayResume cpu.registers.resumes saved.user =
+        subst⁻¹ (λ (it : Regs). MayResume cpu.registers.resumes it.user) entering.0
+          inside.attempt.resumes in
+      let ordinary = stays_ordinary inside.attempt saved (ap control_state entering.0) in
+      let Goal = λ (it : Exception).
+        IsFollowed tied false activity
+          (Thread.inKernel Pins-empty (K.enter slot saved.user (KernelEntry.fault it))) real.mem in
+      elim (entering.1) [
+        | inl allowed ↦
+            let (address, access, cause, is_fault, may, paged) =
+              is_page_fault inside.attempt fault allowed in
+            subst⁻¹ Goal is_fault (
+              stands_still tied (is_task ∙ λ i. Task.ready (sym same i)) tied.matches
+                (enters_the_kernel
+                  (by_page_fault (before_instruction ordinary may_resume) (for_entry may)))
+                λ commits. absurd (is_delay (sym inside.paging ∙ paged) commits))
+        | inr (is_panic, is_fault, is_trap) ↦
+            follows_trap is_panic fault is_fault cpu.registers service saved.user is_task asks
+              is_entry is_trap same ordinary
+      ]
+
+  -- A page fault comes only after a delay, so it never counts as a commit.
+  follows_fault :
+      {saved : Regs} {delayed had_retired : Bool} (activity : Activity) (fault : Exception)
+      (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → Runs saved delayed (Prog.exit (Exit.raise fault)) task had_retired
+      → (delayed ≡ true → activity ≢ Activity.commit slot)
+      → IsFollowed tied had_retired activity
+          (Thread.inKernel Pins-empty (K.enter slot saved.user (KernelEntry.fault fault)))
+          real.mem
+  follows_fault {saved} {delayed} _ (Exception.pageFault _ _ _) _ is_task
+        (in_instruction within each) is_delay =
+      let held = held_pages tied within in
+      let witness = (tied_is_sound tied).instruction _ _ is_task in
+      let ended = each _ _ delayed witness.2 λ same. same in
+      let safe = attempt_is_safe held witness.2 ended.retries ended.inside in
+      stands_still tied is_task tied.matches
+        (enters_the_kernel (
+          by_page_fault
+            (before_retry (stays_ordinary ended.inside.attempt saved safe.0) (λ set. set) within
+              λ rights bytes alone.
+                let own = each rights bytes true alone λ _. refl in
+                (will_retry held alone own, own.tame))
+            (for_instruction λ rights bytes alone.
+              let own = each rights bytes true alone λ _. refl in
+              (attempt_is_safe held alone own.retries own.inside).1.0)))
+        λ commits. absurd (is_delay (sym ended.inside.paging ∙ safe.1.1) commits)
+  follows_fault _ _ _ is_task (in_instruction within each) _ =
+      let witness = (tied_is_sound tied).instruction _ _ is_task in
+      let ended = each _ _ true witness.2 λ _. refl in
+      absurd (attempt_is_safe (held_pages tied within) witness.2 ended.retries ended.inside).1
+  follows_fault {saved} {delayed} activity fault _ is_task (in_entry cpu service asks is_entry each)
+        is_delay =
+      follows_entry_fault activity fault cpu service (each delayed λ same. same) is_task asks
+        is_entry is_delay
+
+  -- ## A call of emulated code
+
+  mod _ {saved : Regs} {resumes : Bool} (service : Service)
+      (is_task : now.tasks id ≡ Task.ready (registers_with resumes saved.user))
+      (asks : host.kernel.service_at (registers_with resumes saved.user) ≡ some service)
+      (is_outside : is_kernel_entry host.image (toNat saved.rip) ≡ false)
+      (ordinary : IsOrdinary saved.user) where
+    fetches_on : (activity : Activity) (delayed : Bool) (rest : Prog Regs)
+        → IsFetching saved.rip rest
+        → activity ≢ Activity.commit slot
+        → IsFollowed tied false activity (Thread.running saved delayed rest) real.mem
+    fetches_on _ _ _ fetching goes_on =
+        stands_still tied is_task tied.matches
+          (stays_in_user_mode (InUserMode.is_fetching service asks is_outside ordinary fetching))
+          λ commits. absurd (goes_on commits)
+
+    follows_fetch :
+        {new_saved : Regs} {request : Req} {answer : Req-Ans request} {memory : Memory ℕ}
+        (delayed : Bool) (next : Req-Ans request → Prog Regs)
+        → UserAnswer machine.config K real slot saved request answer new_saved memory
+        → IsFetching saved.rip (Prog.ask request next)
+        → IsFollowed tied false
+            (Activity.progress slot)
+            (Thread.running new_saved delayed (next answer))
+            memory
+    unfolding UserMachine.space
+    follows_fetch delayed next (UserAnswer.translate {la} {acc}) fetching =
+        let faults : AddressSpace.translate (K.space real.kernel) la acc
+            ≡ Translation.pageFault PageFaultCause.notPresent =
+          rw (fetching.0, fetching.1)
+            (fetch_faults _ saved.rip (tied.emulates _ _ asks is_outside).1) in
+        fetches_on _ delayed _
+          (subst⁻¹ (λ found. IsFetching saved.rip (next found)) faults (fetching.2 _))
+          λ never. cc never
+    follows_fetch _ _ (UserAnswer.unpromised strays) fetching =
+        absurd
+          (cc only ((tied.emulates _ _ asks is_outside).2, rw (fetching.0, fetching.1) at strays.1))
+    follows_fetch _ _ _ never = absurd never
+
+    follows_call : (activity : Activity) (fault : Exception)
+        → IsFetching {A = Regs} saved.rip (Prog.exit (Exit.raise fault))
+        → IsFollowed tied false activity
+            (Thread.inKernel Pins-empty (K.enter slot saved.user (KernelEntry.fault fault)))
+            real.mem
+    follows_call activity _ (cause, is_fault) =
+        subst⁻¹
+          (λ it.
+            IsFollowed tied false activity
+              (Thread.inKernel Pins-empty (K.enter slot saved.user (KernelEntry.fault it)))
+              real.mem)
+          is_fault
+          (takes_step tied (Label.advancing id) nothing
+            (Task.in_kernel (registers_with resumes saved.user)
+              (found_in (seen_by now.memory id) service) Phase.entered)
+            is_task (TaskStep.enters asks) (λ _. inl refl) tied.matches
+            (enters_the_kernel
+              (Enters.by_fetch (seen_by now.memory id) cause asks is_outside ordinary))
+            (λ never. absurd (false≢true never)) (inl refl))
+
+  -- ## Any step
+
+  no_samples :
+      (saved : Regs) (source : SampleSource)
+      (next : PlatformReq-Ans (SampleSource-req source) → Prog Regs)
+      → ¬ IsJustified tied saved (Req.platform (SampleSource-req source)) next
+  no_samples _ _ _ why = why.allowed
+
+  pub follows_user_step :
+      {old new : Thread I κ} {label : StepLabel I} {new_memory : Memory ℕ} {had_retired : Bool}
+      → UserStep x86Isa machine.config K real slot old label new new_memory
+      → InUserMode machine abi host frame_of now.mapped
+          (now.stable id)
+          old
+          (now.tasks id)
+          had_retired
+      → label.0 ≢ Activity.signal slot
+      → (label.1 ≡ none)
+        × Follows machine abi host K frame_of is_spare seat now slot id had_retired label.0 new
+            new_memory
+  follows_user_step step = by_task step _ refl
+    where
+      by_task :
+          {old new : Thread I κ} {label : StepLabel I} {new_memory : Memory ℕ} {had_retired : Bool}
+          → UserStep x86Isa machine.config K real slot old label new new_memory
+          → (task : Task (x86 machine abi)) → now.tasks id ≡ task
+          → InUserMode machine abi host frame_of now.mapped (now.stable id) old task had_retired
+          → label.0 ≢ Activity.signal slot
+          → (label.1 ≡ none) × IsFollowed tied had_retired label.0 new new_memory
+      by_task (UserStep.start {r} core (mode, _) settled) _ is_task (is_between between) _ = (refl,
+          subst⁻¹
+            (λ rest.
+              IsFollowed tied false (Activity.progress slot) (Thread.running r false rest) real.mem)
+            (UserMode-cycle r mode _) (follows_start core r mode settled _ is_task between))
+      by_task (UserStep.answer {k} answered) _ is_task (InUserMode.is_running runs) _ =
+          let why = is_justified tied _ is_task runs in
+          (refl,
+            follows_answer _ is_task _ refl runs (answer_is_matched tied k answered why.0 why.1))
+      by_task (UserStep.sample _) _ is_task (InUserMode.is_running runs) _ =
+          absurd (no_samples _ _ _ (is_justified tied _ is_task runs).0)
+      by_task (UserStep.pageFault _) _ is_task (InUserMode.is_running runs) _ = (refl,
+          stands_still tied is_task tied.matches
+            (stays_in_user_mode (InUserMode.is_running
+                (runs_on true (λ _. refl) refl (λ _ paging. faulted λ _. paging refl) runs)))
+            λ never. cc never)
+      by_task {had_retired} (UserStep.commit {saved} {r} in_user) _ is_task
+            (InUserMode.is_running runs) _ =
+          let ended = follows_commit _ is_task runs in
+          (refl,
+            subst
+              (λ it.
+                IsFollowed tied had_retired (Activity.commit slot) (after_commit saved r it)
+                  real.mem)
+              (sym ended.1 ∙ in_user) ended.2)
+      by_task {had_retired} (UserStep.syscall {saved} {r} in_user) _ is_task
+            (InUserMode.is_running runs) _ =
+          let ended = follows_commit _ is_task runs in
+          (refl,
+            subst
+              (λ it.
+                IsFollowed tied had_retired (Activity.commit slot) (after_commit saved r it)
+                  real.mem)
+              (sym ended.1 ∙ in_user) ended.2)
+      by_task UserStep.fault _ is_task (InUserMode.is_running runs) _ =
+          (refl, follows_fault _ _ _ is_task runs λ never. absurd (false≢true never))
+      by_task UserStep.delayedFault _ is_task (InUserMode.is_running runs) _ =
+          (refl, follows_fault _ _ _ is_task runs λ _ never. cc never)
+      by_task (UserStep.answer {d} {k} answered) _ is_task
+            (InUserMode.is_fetching service asks is_outside ordinary fetching) _ =
+          (refl, follows_fetch service is_task asks is_outside ordinary d k answered fetching)
+      by_task (UserStep.pageFault cause) _ is_task
+            (InUserMode.is_fetching service asks is_outside ordinary fetching) _ =
+          (refl,
+            fetches_on service is_task asks is_outside ordinary _ true _ (fetching.2 cause)
+              λ never. cc never)
+      by_task UserStep.fault _ is_task
+            (InUserMode.is_fetching {saved} service asks is_outside ordinary fetching) _ =
+          (refl, follows_call {saved = saved} service is_task asks is_outside ordinary _ _ fetching)
+      by_task UserStep.delayedFault _ is_task
+            (InUserMode.is_fetching {saved} service asks is_outside ordinary fetching) _ =
+          (refl, follows_call {saved = saved} service is_task asks is_outside ordinary _ _ fetching)
+      by_task UserStep.interrupt _ is_task (is_between between) _ = (refl,
+          stands_still tied is_task tied.matches (enters_the_kernel (by_interrupt between))
+            λ never. cc never)
+      by_task (UserStep.signal _) _ _ _ no_signal = absurd (no_signal refl)
+      by_task _ _ _ (InUserMode.is_fetching _ _ _ _ never) _ = absurd never

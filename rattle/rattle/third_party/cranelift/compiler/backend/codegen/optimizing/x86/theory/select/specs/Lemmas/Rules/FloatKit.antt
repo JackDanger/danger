@@ -1,0 +1,521 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- What the rules for floats share: a word of Mid in the low half of a vector register, the
+-- operations on such a register, and what a comparison of floats leaves in the flags.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.ids.types use Class
+from Rattle.machine.specs.Sizes use format, size
+from Rattle.machine.types use Float, Reg as XReg, Size, Vreg
+from Rattle.mid.specs.Graph use Graph as MidGraph, Line
+from Rattle.mid.specs.Meaning use effect, set
+from Rattle.mid.specs.Ops use compare_floats
+from Rattle.mid.types use FloatCond, Inst as MidInst, Reg-Type as Reg
+from Rattle.selected.specs.Lemmas.FloatOrder use
+    eq_comm, nan-lt, nan_eq, nan_swap, or_left_false, or_right_false, total
+from Rattle.selected.specs.Lemmas.Kit use
+    Keeps, Keeps-then, Runs-append, Runs-map, StaysVector, Tidy, free_own, runs-op
+from Rattle.selected.specs.Lemmas.Lines use Gives, Value, sets
+from Rattle.selected.specs.Lemmas.Memory use load-some
+from Rattle.selected.specs.Lemmas.Registers use
+    Lone, Only-Keeps, Only-wrote, OnlyX, free_own_x, mov_x, mov_x_lem, only_x_Keeps, only_x_then,
+    only_x_wrote, put_only_x
+from Rattle.selected.specs.Selected use Becomes, Holds, Live, Moment, Runs
+from Rattle.wide_low.specs.Meaning use core, from_core, put_both
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use AreBytes, Mem, load
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst, Regs
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.Floats use arith as float_arith, compare_flags, fused, to_int
+from Rattle.x64.specs.Meaning use exec_op, meaning as row
+from Rattle.x64.specs.Places use put as put_of, rm, xm
+use Rattle.x64.specs.State as X
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use
+    AluOp, Cond, FloatOp, Mem-Type as Address, Op-Type as Op, Rm, Xm, vector-PackedOp as PackedOp,
+    vector-Whole as Whole
+from Rattle.x64_select_theory.specs.At use Choice
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg, vxmm
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Alu use alu_answer, cut-lt, low-lt
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Choose use Answers, Says, apart, same, when
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Stores use bind-some
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_val_cut
+from Rattle.x64_theory.specs.Lemmas.Floats use compare_flags_is, of_int_is, to_format_is
+from Rattle.x64_theory.specs.Lemmas.Packed use xor_law
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Float use Float as IFloat, Format, is_nan
+from RattleLanguage.Options use only_if
+from RattleLemmas.Floats use convert, from_int, negated, other_format
+from RattleLemmas.Instructions use mem, perform, read
+from RattleLemmas.Processor use set_flags, set_gpr, set_vec, store
+from RattleLemmas.Proofs.Bits.Masks use bit_xor_parts
+from RattleLemmas.Proofs.Memory use load_bytes-lt, update_same
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits, bytes, of_bool, w32, w8, width_of
+from RattleLemmas.Words use low_part, replace_low
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is
+from native.Bits use bit_xor-lt-two-pow, bit_xor-zero, bit_xor_self, two-pow-pos
+from native.Decide use dec_lt
+from native.Nat use div-add-mod', div-eq_of_lt, mod-eq_of_lt, mod-lt, mul-suc, one-le-pow
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none-ne-some, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub exec_from_xmm : (s : Size) (g : XReg) (x : Vreg) (c : Core)
+    → exec_op (Op.FromXmm s g x) c
+      ≡ some (set_gpr (set_flags c c.flags) g.n (c.vec x.n % 2 ^ bits (size s)))
+unfolding row perform
+exec_from_xmm s g x c = refl
+
+-- the register of either class that stands for d takes the word: cx::move_result_xmm
+abbrev pub take_of : Class → Reg → Vreg → List LowInst
+take_of Class.Int d t = [ Inst.Op (Op.FromXmm Size.S64 (vreg d) t) ]
+take_of Class.Float d t = mov_x (vxmm d) t
+take_of Class.Low d t = []
+take_of Class.High d t = []
+
+-- ---- a word that lands in the low half of d's vector register
+mod _ (π : ℕ → Places) (G : MidGraph) (L : Graph) (κ : Choice) where
+  -- the operation leaves in g a word whose low half is v
+  abbrev pub WorkedX : Live → ℕ → ℕ → Regs → Op → ℕ → Regs → Mem → Type 0
+  WorkedX after d g t op v t₁ m₁ =
+      Keeps κ after d t t₁
+      × (f : Flags) × (x : ℕ) × (x % 2 ^ 64 ≡ v)
+      × (exec_op op (core t₁ m₁) ≡ some (set_vec (set_flags (core t₁ m₁) f) g x))
+
+  pub lands_x :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (c : Class) (i : MidInst) (f : Value)
+      (d : Reg) (acc : Vreg) (pre : List LowInst) (op : Op)
+      → d.id < κ.regs
+      → κ.class d.id ≡ c
+      → Lone c
+      → ¬ (StaysVector κ after d.id acc.n)
+      → Gives i d.id f
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first.
+        effect area ρ m i ≡ some (set d.id (f area ρ m))
+        → Runs pre t m λ t₁ m₁. (m₁ ≡ m) × WorkedX after d.id acc.n t op (f area ρ m) t₁ m₁)
+      → Becomes π G L κ past live i (pre ++ (Inst.Op op ∷ take_of c d acc)) after
+  unfolding Runs
+  lands_x past live after tidy Class.Float i f d acc pre op l c one free gives more work =
+      sets π G L κ past live after i f (pre ++ (Inst.Op op ∷ mov_x (vxmm d) acc)) d.id gives more
+        λ area ρ m t first p st q.
+          let v = f area ρ m in
+          let goal : Regs → Mem → Type 0 = λ t' m'.
+            (m' ≡ m)
+            × Keeps κ after d.id t t'
+            × (Passes (after d.id) → Holds π G L κ (κ.class d.id) t' d.id v) in
+          Runs-append pre (Inst.Op op ∷ mov_x (vxmm d) acc) t m goal (
+            Runs-map pre t m _ _
+              (λ t₁ m₁ x. runs-op op (mov_x (vxmm d) acc) t₁ m₁ goal _ x.1.4 (
+                Runs-map (mov_x (vxmm d) acc) _ _ _ goal
+                  (λ t₃ m₃ z. (z.0 ∙ x.0,
+                    Keeps-then κ after d.id x.1.0 (
+                      Keeps-then κ after d.id
+                        (only_x_Keeps κ after d.id acc.n free
+                          (only_x_wrote t₁ m₁ acc.n x.1.2 x.1.1))
+                        (only_x_Keeps κ after d.id (32 + d.id) (free_own_x κ after d.id c) z.2)),
+                    λ here. rw c (rw (z.1, update_same t₁.vec acc.n x.1.2) x.1.3)))
+                  (mov_x_lem (vxmm d) acc _ _)))
+              (work area ρ m t first p st q))
+  lands_x past live after tidy Class.Int i f d acc pre op l c one free gives more work =
+      sets π G L κ past live after i f
+        (pre ++ [ Inst.Op op, Inst.Op (Op.FromXmm Size.S64 (vreg d) acc) ]) d.id gives more
+        λ area ρ m t first p st q.
+          let v = f area ρ m in
+          let goal : Regs → Mem → Type 0 = λ t' m'.
+            (m' ≡ m)
+            × Keeps κ after d.id t t'
+            × (Passes (after d.id) → Holds π G L κ (κ.class d.id) t' d.id v) in
+          Runs-append pre [ Inst.Op op, Inst.Op (Op.FromXmm Size.S64 (vreg d) acc) ] t m goal (
+            Runs-map pre t m _ _
+              (λ t₁ m₁ x.
+                let t₂ = from_core t₁ (set_vec (set_flags (core t₁ m₁) x.1.1) acc.n x.1.2) in
+                let y = t₂.vec acc.n % 2 ^ 64 in
+                runs-op op [ Inst.Op (Op.FromXmm Size.S64 (vreg d) acc) ] t₁ m₁ goal _ x.1.4 (
+                  runs-op (Op.FromXmm Size.S64 (vreg d) acc) [] t₂ m₁ goal _
+                    (exec_from_xmm Size.S64 (vreg d) acc (core t₂ m₁)) (x.0,
+                      Keeps-then κ after d.id x.1.0 (
+                        Keeps-then κ after d.id
+                          (only_x_Keeps κ after d.id acc.n free
+                            (only_x_wrote t₁ m₁ acc.n x.1.2 x.1.1))
+                          (Only-Keeps κ after d.id (32 + d.id) (free_own κ tidy after d.id l)
+                            (Only-wrote t₂ m₁ (32 + d.id) y t₂.flags))),
+                      λ here. rw c (
+                        update_same t₂.gpr (32 + d.id) y
+                        ∙ rw (update_same t₁.vec acc.n x.1.2) x.1.3))))
+              (work area ρ m t first p st q))
+  lands_x past live after tidy Class.Low i f d acc pre op l c one free gives more work = absurd one
+  lands_x past live after tidy Class.High i f d acc pre op l c one free gives more work = absurd one
+
+-- the low half of a vector register holds a word; below it, the bits of a float
+pub low_of_low : (f : Float) (a : ℕ)
+    → a % 2 ^ 64 % 2 ^ bits (width_of (format f)) ≡ a % 2 ^ bits (width_of (format f))
+low_of_low Float.F32 a = omega
+low_of_low Float.F64 a = omega
+
+pub merge_low : (f : Float) (a v : ℕ)
+    → a % 2 ^ 64 < 2 ^ bits (width_of (format f))
+    → v < 2 ^ bits (width_of (format f))
+    → replace_low (width_of (format f)) a v % 2 ^ 64 ≡ v
+merge_low Float.F32 a v h k = omega
+merge_low Float.F64 a v h k = omega
+
+abbrev sign_bit' : Float → ℕ
+sign_bit' f = 2 ^ (bits (width_of (format f)) - 1)
+
+-- a number of k + 1 bits with its top bit set
+pub mul-one_high : (l k hi : ℕ)
+    → hi * 2 ^ k + l % 2 ^ k ≡ l
+    → l % 2 ^ k < 2 ^ k
+    → ¬ (l < 2 ^ k)
+    → l < 2 * 2 ^ k
+    → hi ≡ 1
+mul-one_high l k zero e f n h = absurd (n omega)
+mul-one_high l k (suc zero) e f n h = refl
+mul-one_high l k (suc (suc x)) e f n h = absurd (omega (mul-suc (suc x) (2 ^ k), mul-suc x (2 ^ k)))
+
+-- the top bit of a number of k + 1 bits, flipped
+pub flip : (k l : ℕ)
+    → l < 2 * 2 ^ k
+    → ((r : ℕ) → r < 2 ^ k → (2 ^ k + r + 2 ^ k) % (2 * 2 ^ k) ≡ r)
+    → bit_xor l (2 ^ k) ≡ (l + 2 ^ k) % (2 * 2 ^ k)
+flip k l h around =
+    let pk = one-le-pow k 2 omega in
+    let hi = l / 2 ^ k in
+    let r = l % 2 ^ k in
+    let split : hi * 2 ^ k + r ≡ l = div-add-mod' l (2 ^ k) in
+    let fits : r < 2 ^ k = mod-lt l pk in
+    let top_is : 1 * 2 ^ k + 0 ≡ 2 ^ k = omega in
+    let block : bit_xor l (2 ^ k) ≡ bit_xor hi 1 * 2 ^ k + bit_xor r 0 =
+      ap₂ bit_xor (sym split) (sym top_is) ∙ bit_xor_parts k hi 1 r 0 fits pk in
+    elim (dec_lt l (2 ^ k)) [
+      | yes s ↦
+          let none_high : hi ≡ 0 = div-eq_of_lt s in
+          block ∙ rw (none_high, bit_xor-zero r, mod-eq_of_lt s) (omega ∙ sym (mod-eq_of_lt omega))
+      | no s ↦
+          let one_high : hi ≡ 1 = omega (split, fits, mul-one_high l k hi split fits s h) in
+          let high_split : 1 * 2 ^ k + r ≡ l = rw one_high at split in
+          let low_is : l ≡ 2 ^ k + r = omega high_split in
+          block
+          ∙ rw (one_high, bit_xor-zero r)
+              (omega ∙ sym (ap (λ (z : ℕ). (z + 2 ^ k) % (2 * 2 ^ k)) low_is ∙ around r fits))
+    ]
+
+-- the sign of a word in a register of any size
+pub neg_low : (f : Float) (x : ℕ)
+    → x < 2 ^ bits (width_of (format f))
+    → bit_xor x (sign_bit' f) ≡ negated (format f) x
+unfolding negated
+neg_low Float.F32 x h = flip 31 x h λ r l. omega
+neg_low Float.F64 x h = flip 63 x h λ r l. omega
+
+pub sign_small : (f : Float) → sign_bit' f < 2 ^ 64
+sign_small Float.F32 = omega
+sign_small Float.F64 = omega
+
+pub neg_bits : (f : Float) (a x : ℕ)
+    → a % 2 ^ 64 ≡ x
+    → x < 2 ^ bits (width_of (format f))
+    → bit_xor a (sign_bit' f % 2 ^ 64) % 2 ^ 64 ≡ negated (format f) x
+neg_bits f a x e h =
+    let small = sign_small f in
+    let Y = bit_xor (a % 2 ^ 64) (sign_bit' f) in
+    let y_fits : Y < 2 ^ 64 = bit_xor-lt-two-pow 64 _ _ (mod-lt a (two-pow-pos 64)) small in
+    let shape : 0 * 2 ^ 64 + sign_bit' f ≡ sign_bit' f = omega in
+    let block : bit_xor a (sign_bit' f) ≡ a / 2 ^ 64 * 2 ^ 64 + Y =
+      ap₂ bit_xor (sym (div-add-mod' a (2 ^ 64))) (sym shape)
+      ∙ bit_xor_parts 64 (a / 2 ^ 64) 0 (a % 2 ^ 64) (sign_bit' f) (mod-lt a (two-pow-pos 64)) small
+      ∙ ap (λ (z : ℕ). z * 2 ^ 64 + Y) (bit_xor-zero (a / 2 ^ 64)) in
+    let low_is : Y ≡ negated (format f) x = rw e (neg_low f x h) in
+    rw (mod-eq_of_lt small, block) ((omega) ∙ low_is)
+
+-- a line of Mid that reads a float that fits is stuck where it does not
+pub fits_guard : {X : Type 0} (b : Bool) (x y : X) → only_if b x ≡ some y → Passes b
+fits_guard true x y e = tt
+fits_guard false x y e = absurd (none-ne-some _ e)
+
+pub exec_arith : (op : FloatOp) (f : Float) (g h : Vreg) (p : Xm) (c : Core) (b : ℕ)
+    → read c (xm (format f) p) ≡ some b
+    → exec_op (Op.FloatArith op f g h p) c
+      ≡ some (
+          set_vec (set_flags c c.flags) g.n (
+            replace_low (width_of (format f)) (c.vec h.n) (
+              float_arith op
+                (format f)
+                (c.vec h.n % 2 ^ bits (width_of (format f)))
+                (b % 2 ^ bits (width_of (format f))))))
+unfolding row perform
+exec_arith op f g h p c b e = rw e
+
+pub exec_fused : (f : Float) (g h : Vreg) (p : Xm) (c : Core) (b : ℕ)
+    → read c (xm (format f) p) ≡ some b
+    → exec_op (Op.Fma f g h p) c
+      ≡ some (
+          set_vec (set_flags c c.flags) g.n (
+            replace_low (width_of (format f)) (c.vec g.n) (
+              fused
+                (format f)
+                (c.vec h.n % 2 ^ bits (width_of (format f)))
+                (b % 2 ^ bits (width_of (format f)))
+                (c.vec g.n % 2 ^ bits (width_of (format f))))))
+unfolding row perform
+exec_fused f g h p c b e = rw e
+
+pub exec_Float-store : (f : Float) (a : Address) (x : Vreg) (c : Core)
+    → exec_op (Op.FloatStore f a x) c
+      ≡ store
+          (set_flags c c.flags)
+          (bytes (width_of (format f)))
+          (X.address c.gpr a)
+          (c.vec x.n % 2 ^ bits (width_of (format f)))
+unfolding perform row
+exec_Float-store f a x c = bind-some _
+
+-- what a store of a float's bytes keeps
+pub store_low : (f : Float) (a : ℕ)
+    → a % 2 ^ bits (width_of (format f)) % 256 ^ bytes (width_of (format f))
+      ≡ a % 2 ^ 64 % 256 ^ bytes (width_of (format f))
+store_low Float.F32 a = omega
+store_low Float.F64 a = omega
+
+pub exec_Float_load : (f : Float) (g : Vreg) (a : Address) (c : Core) (v : ℕ)
+    → read c (mem a (bytes (width_of (format f)))) ≡ some v
+    → exec_op (Op.FloatLoad f g a) c ≡ some (set_vec (set_flags c c.flags) g.n v)
+unfolding row perform
+exec_Float_load f g a c v e = rw e
+
+pub exec_to_xmm : (s : Size) (g : Vreg) (r : XReg) (c : Core)
+    → exec_op (Op.ToXmm s g r) c
+      ≡ some (set_vec (set_flags c c.flags) g.n (low_part (size s) (c.gpr r.n)))
+unfolding row perform
+exec_to_xmm s g r c = refl
+
+abbrev pub xorps : Vreg → Vreg → Op
+xorps g h = Op.Vector (Whole.Packed PackedOp.Xorps) g g (Xm.Xmm h)
+
+pub exec_xorps : (g h : Vreg) (c : Core)
+    → c.vec g.n < 2 ^ 128
+    → c.vec h.n < 2 ^ 128
+    → exec_op (xorps g h) c
+      ≡ some (set_vec (set_flags c c.flags) g.n (bit_xor (c.vec g.n) (c.vec h.n)))
+unfolding row perform
+exec_xorps g h c p q = rw (xor_law _ _ p q)
+
+-- a load of a float's bytes is a word
+pub load_fits : (f : Float) (m : Mem) (a v : ℕ)
+    → AreBytes m.at
+    → load m (bytes (width_of (format f))) a ≡ some v
+    → v < 2 ^ 64
+load_fits Float.F32 m a v b e = rw (← load-some m _ a v e) (omega (load_bytes-lt m.at b 4 a))
+load_fits Float.F64 m a v b e = rw (← load-some m _ a v e) (load_bytes-lt m.at b 8 a)
+
+-- a register cleared as cx::materialize_xmm does
+abbrev pub clear_code : Vreg → List LowInst
+clear_code g = [ Inst.Havoc (Loc.Xmm g), Inst.Op (xorps g g) ]
+
+pub cleared : (g : Vreg) (t : Regs) (m : Mem)
+    → Runs (clear_code g) t m λ t' m'. (m' ≡ m) × (t'.vec g.n ≡ 0) × OnlyX g.n t t'
+unfolding Runs
+cleared g t m = λ z.
+    let v = z 0 % 2 ^ 128 in
+    let t₁ = put_both t (Loc.Xmm g) v (z 1) in
+    let w = bit_xor (t₁.vec g.n) (t₁.vec g.n) in
+    let fit : t₁.vec g.n < 2 ^ 128 = rw (update_same t.vec g.n v) omega in
+    runs-op (xorps g g) [] t₁ m (λ t' m'. (m' ≡ m) × (t'.vec g.n ≡ 0) × OnlyX g.n t t')
+      (set_vec (set_flags (core t₁ m) t₁.flags) g.n w) (exec_xorps g g (core t₁ m) fit fit) (refl,
+        update_same t₁.vec g.n w ∙ bit_xor_self (t₁.vec g.n),
+        only_x_then (put_only_x t g v (z 1)) (only_x_wrote t₁ m g.n w t₁.flags))
+
+pub exec_ucomis : (f : Float) (a : Vreg) (p : Xm) (c : Core) (b : ℕ)
+    → read c (xm (format f) p) ≡ some b
+    → exec_op (Op.Ucomis f a p) c
+      ≡ some (
+          set_flags c (
+            compare_flags
+              (format f)
+              (c.vec a.n % 2 ^ bits (width_of (format f)))
+              (b % 2 ^ bits (width_of (format f)))))
+unfolding row perform
+exec_ucomis f a p c b e = rw e
+
+-- ---- what a comparison of floats says
+abbrev pub says_of : FloatCond → Says
+says_of FloatCond.Eq = same
+says_of FloatCond.Ne = apart
+says_of FloatCond.Lt = when Cond.A
+says_of FloatCond.Le = when Cond.Ae
+
+pub not-not : (b : Bool) → not (not b) ≡ b
+not-not true = refl
+not-not false = refl
+
+pub and-true : (b : Bool) → (b && true) ≡ b
+and-true true = refl
+and-true false = refl
+
+pub or-false : (b : Bool) → (b || false) ≡ b
+or-false true = refl
+or-false false = refl
+
+-- what the flags come to, by whether a NaN stands
+pub answer_eq :
+    (u : Bool) (x y : IFloat) → (is_nan x || is_nan y) ≡ u → ((u || eq x y) && not u) ≡ eq y x
+answer_eq true x y e = sym (nan_eq y x (nan_swap (is_nan x) (is_nan y) e))
+answer_eq false x y e = and-true _ ∙ eq_comm x y
+
+pub answer_ne :
+    (u : Bool) (x y : IFloat) → (is_nan x || is_nan y) ≡ u → (not (u || eq x y) || u) ≡ ne y x
+unfolding ne
+answer_ne true x y e = rw (nan_eq y x (nan_swap (is_nan x) (is_nan y) e))
+answer_ne false x y e = rw (or-false (not (eq x y)), eq_comm x y)
+
+pub answer_lt : (u : Bool) (x y : IFloat)
+    → (is_nan x || is_nan y) ≡ u
+    → not ((u || lt x y) || (u || eq x y)) ≡ lt y x
+answer_lt true x y e = sym (nan-lt y x (nan_swap (is_nan x) (is_nan y) e))
+answer_lt false x y e =
+    rw (total x y (or_left_false (is_nan x) (is_nan y) e) (or_right_false (is_nan x) (is_nan y) e))
+      (not-not (lt y x))
+
+pub answer_le : (u : Bool) (x y : IFloat) → (is_nan x || is_nan y) ≡ u → not (u || lt x y) ≡ le y x
+unfolding le
+answer_le true x y e =
+    rw
+      (nan-lt y x (nan_swap (is_nan x) (is_nan y) e), nan_eq y x (nan_swap (is_nan x) (is_nan y) e))
+answer_le false x y e =
+    sym (total y x (or_right_false (is_nan x) (is_nan y) e) (or_left_false (is_nan x) (is_nan y) e))
+
+-- ucomis of the second word with the first: a is the second of the test, and b the first
+pub ucomis_Answers : (c : FloatCond) (g : Format) (a b : ℕ)
+    → a < 2 ^ bits (width_of g)
+    → b < 2 ^ bits (width_of g)
+    → Answers (says_of c) (compare_flags g a b) (compare_floats c g b a)
+unfolding compare_floats holds
+ucomis_Answers FloatCond.Eq g a b p q =
+    rw (compare_flags_is g a b p q, nan_bits_is g a, nan_bits_is g b) (_, _, refl, refl,
+        answer_eq (is_nan (of_bits g a) || is_nan (of_bits g b)) (of_bits g a) (of_bits g b) refl)
+ucomis_Answers FloatCond.Ne g a b p q =
+    rw (compare_flags_is g a b p q, nan_bits_is g a, nan_bits_is g b) (_, _, refl, refl,
+        answer_ne (is_nan (of_bits g a) || is_nan (of_bits g b)) (of_bits g a) (of_bits g b) refl)
+ucomis_Answers FloatCond.Lt g a b p q =
+    rw (compare_flags_is g a b p q, nan_bits_is g a, nan_bits_is g b)
+      (ap some
+        (answer_lt (is_nan (of_bits g a) || is_nan (of_bits g b)) (of_bits g a) (of_bits g b) refl))
+ucomis_Answers FloatCond.Le g a b p q =
+    rw (compare_flags_is g a b p q, nan_bits_is g a, nan_bits_is g b)
+      (ap some
+        (answer_le (is_nan (of_bits g a) || is_nan (of_bits g b)) (of_bits g a) (of_bits g b) refl))
+
+-- a float beside itself
+abbrev pub says_alone : FloatCond → Says
+says_alone FloatCond.Eq = when Cond.Np
+says_alone FloatCond.Ne = when Cond.P
+says_alone c = says_of c
+
+not_below : (a b : Bool) → (a || b) ≡ not a → true ≡ b
+not_below true b e = absurd (true≢false e)
+not_below false b e = sym e
+
+answer_alone : (u : Bool) (x : IFloat) → (is_nan x || is_nan x) ≡ u → not u ≡ eq x x
+answer_alone true x e = sym (nan_eq x x e)
+answer_alone false x e =
+    let number = or_left_false (is_nan x) (is_nan x) e in
+    not_below (lt x x) (eq x x) (total x x number number)
+
+pub alone_Answers : (c : FloatCond) (g : Format) (a : ℕ)
+    → a < 2 ^ bits (width_of g)
+    → Answers (says_alone c) (compare_flags g a a) (compare_floats c g a a)
+unfolding compare_floats holds ne
+alone_Answers FloatCond.Eq g a p =
+    let x = of_bits g a in
+    rw (compare_flags_is g a a p p, nan_bits_is g a)
+      (ap some (answer_alone (is_nan x || is_nan x) x refl))
+alone_Answers FloatCond.Ne g a p =
+    let x = of_bits g a in
+    let u = is_nan x || is_nan x in
+    rw (compare_flags_is g a a p p, nan_bits_is g a)
+      (ap some (sym (not-not u) ∙ ap not (answer_alone u x refl)))
+alone_Answers FloatCond.Lt g a p = ucomis_Answers FloatCond.Lt g a a p p
+alone_Answers FloatCond.Le g a p = ucomis_Answers FloatCond.Le g a a p p
+
+pub exec_from_int : (f : Float) (s : Size) (g : Vreg) (p : Rm) (c : Core) (b : ℕ)
+    → read c (rm (size s) p) ≡ some b
+    → b < 2 ^ 64
+    → exec_op (Op.IntToFloat f s g g p) c
+      ≡ some (
+          set_vec (set_flags c c.flags) g.n (
+            replace_low
+              (width_of (format f))
+              (c.vec g.n)
+              (from_int (format f) (size s) (low_part (size s) b))))
+unfolding row perform
+exec_from_int f s g p c b e h = rw (e, of_int_is (format f) (size s) _ (low-lt s b h))
+
+pub exec_convert : (f : Float) (g h : Vreg) (p : Xm) (c : Core) (b : ℕ)
+    → read c (xm (other_format (format f)) p) ≡ some b
+    → exec_op (Op.FloatToFloat f g h p) c
+      ≡ some (
+          set_vec (set_flags c c.flags) g.n (
+            replace_low
+              (width_of (format f))
+              (c.vec h.n)
+              (convert (format f) (b % 2 ^ bits (width_of (other_format (format f)))))))
+unfolding row perform
+exec_convert f g h p c b e =
+    rw (e, to_format_is (format f) _ (cut-lt (width_of (other_format (format f))) b))
+
+-- the number 0, in the low bits of a float
+pub zero-fits : (f : Float) → 0 % 2 ^ 64 < 2 ^ bits (width_of (format f))
+zero-fits Float.F32 = omega
+zero-fits Float.F64 = omega
+
+pub low_of_other : (f : Float) (a : ℕ)
+    → a % 2 ^ 64 % 2 ^ bits (width_of (other_format (format f)))
+      ≡ a % 2 ^ bits (width_of (other_format (format f)))
+low_of_other Float.F32 a = omega
+low_of_other Float.F64 a = omega
+
+pub put_byte : (v : Bool) (n : ℕ) → n ≡ 0 → put_of w8 n (of_bool v) ≡ of_bool v
+put_byte true n e = rw e
+put_byte false n e = rw e
+
+-- what the lines of 32 bits on two flags' words give
+pub and_word : (x y : Bool) → alu_answer AluOp.And w32 (of_bool x) (of_bool y) ≡ of_bool (x && y)
+and_word true true = alu_val_cut AluOp.And false w32 _ _
+and_word true false = alu_val_cut AluOp.And false w32 _ _
+and_word false true = alu_val_cut AluOp.And false w32 _ _
+and_word false false = alu_val_cut AluOp.And false w32 _ _
+
+pub or_word : (x y : Bool) → alu_answer AluOp.Or w32 (of_bool x) (of_bool y) ≡ of_bool (x || y)
+or_word true true = alu_val_cut AluOp.Or false w32 _ _
+or_word true false = alu_val_cut AluOp.Or false w32 _ _
+or_word false true = alu_val_cut AluOp.Or false w32 _ _
+or_word false false = alu_val_cut AluOp.Or false w32 _ _
+
+-- the two forms of a choice on ZF and PF
+pub swap_cond : (p q : Bool) (y n : ℕ) → cond (not p || q) n y ≡ cond (p && not q) y n
+swap_cond true true y n = refl
+swap_cond true false y n = refl
+swap_cond false true y n = refl
+swap_cond false false y n = refl
+
+pub both_cond : (p q : Bool) (s v : ℕ) → cond q s (cond (not p) s v) ≡ cond (not p || q) s v
+both_cond true true s v = refl
+both_cond true false s v = refl
+both_cond false true s v = refl
+both_cond false false s v = refl
+
+pub exec_to_int : (f : Float) (s : Size) (g : XReg) (p : Xm) (c : Core) (b : ℕ)
+    → read c (xm (format f) p) ≡ some b
+    → exec_op (Op.FloatToInt f s g p) c
+      ≡ some (
+          set_gpr
+            (set_flags c c.flags)
+            g.n
+            (to_int (format f) (size s) (b % 2 ^ bits (width_of (format f)))))
+unfolding row perform
+exec_to_int f s g p c b e = rw e

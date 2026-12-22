@@ -1,0 +1,403 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How cuts of the parts make a cut of the whole.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use as_bits, as_bool
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, normally, or_fault, returning, run_arms,
+    run_body
+from RattleDenotation.Expressions use Locals, read
+from RattleLanguage.Options use any, bind, find, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Statement, arm, block, loop, skip, switch, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Agreement use guarded_unless
+from RattleMirOptimizer.Proofs.Copying.Guarded use
+    Guarded, good_if_left, guarded_at, guarded_bad, guarded_bind, guarded_iterate, guarded_pure,
+    plain_then_guarded
+from RattleMirOptimizer.Proofs.Refinement use Either, then
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root
+from RattleMirOptimizer.Proofs.Renaming use kept_then, mapped
+from RattleRecursion.Owed use Owed, elsewhere
+from RattleRecursion.Proofs.Locals use agree_forgets, at_top
+from RattleRecursion.Proofs.Owing use comes_out_of_block, comes_out_of_loop, comes_then
+from RattleRecursion.Proofs.Setup use
+    Agree, Case, Comes, Cut, IsResult, Restarts, Stop, Stops, calls, flows, is_good, resume,
+    setting_of, types
+from RattleRecursion.Proofs.Stale.Expressions use kept_read
+from RattleRecursion.Proofs.Stale.Statements use Flows, run_first, stays_statement, with_destination
+from RattleRecursion.Turning use Scope, before, every_inside, inside, may_stay
+from RattleTrees.Node use choose, fin, graft, ret
+from RattleTrees.Proofs.Tree use
+    Follows, again, bind-pure, bind_assoc, follows_unique, iterate_unfold, node-bind, pure-bind,
+    root-bind, root-node, step-bind
+from RattleTrees.Tree use grow_iterate, iterate, pure, root, step, ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A loop has one meaning: whatever goes round as it does, and ends as it does, is equal to it.
+mod _ {A B C : Type 0} (body : A → Code (A ⊎ B)) (finish : B → Code C) where
+  follows_body : (next : A ⊎ B → Code C)
+      → ((a : A) → next (inl a) ≡ step (body a >>= next))
+      → ((b : B) → next (inr b) ≡ finish b)
+      → Follows (grow_iterate body) finish λ t. t >>= next
+  follows_body next repeats leaves t = root-bind t next ∙ by_root (root t)
+    where
+      by_root : (n : Root (A ⊎ B))
+          → then n next
+            ≡ graft
+                (λ b. root (finish b))
+                (λ u. u >>= next)
+                (graft (⊎_elim (λ a. choose (fin 0) λ _. body a) ret) (λ u. u) n)
+      by_root (ret (inl a)) = ap root (repeats a) ∙ root-node _
+      by_root (ret (inr b)) = ap root (leaves b)
+      by_root _ = refl
+
+  is_the_loop : (other : A → Code C)
+      → ((a : A) → other a ≡ (body a >>= ⊎_elim (λ it. step (other it)) finish))
+      → (a : A) → other a ≡ (iterate body a >>= finish)
+  is_the_loop other unfolds a =
+      unfolds a
+      ∙ follows_unique (grow_iterate body) finish _ _
+          (follows_body (⊎_elim (λ it. step (other it)) finish) (λ it. ap step (unfolds it))
+            λ _. refl)
+          (follows_body after (λ it. step-bind _ finish ∙ ap step (outer it))
+            λ b. pure-bind b finish)
+          (body a)
+      ∙ sym (outer a)
+    where
+      after : A ⊎ B → Code C
+      after it = again body it >>= finish
+
+      outer : (it : A) → (iterate body it >>= finish) ≡ (body it >>= after)
+      outer it =
+          (λ i. iterate_unfold body it i >>= finish) ∙ bind_assoc (body it) (again body) finish
+
+mod _ (c : Case) where
+  abbrev pub body : Body → Locals → Code Flow
+  body = run_body c.context (types c)
+
+  abbrev pub statement : Statement → Locals → Code Flow
+  statement = run_first c.context (types c)
+
+  abbrev pub CutBody : Scope → (new old : Body) → Type 1
+  CutBody scope new old = Cut c scope scope.assigned (body new) (body old)
+
+  abbrev pub CutArms : Scope → (new old : Arms) → Type 1
+  CutArms scope new old =
+      (bits : ℕ)
+      → Cut c scope scope.assigned (run_arms c.context (types c) new bits)
+          (run_arms c.context (types c) old bits)
+
+  abbrev Follow : Scope → (so_far : Value) (after : List Local) → Code Flow → Code Stop → Type 1
+  Follow scope so_far after = Guarded (setting_of c.source) (is_good c) (Stops c scope so_far after)
+
+  restarts_outside :
+      {inner outer : Scope} {so_far : Value} {new : Locals} {values : List Value}
+      {next : Value → Code Flow} (later : Flow → Code Flow)
+      → ((start : Locals) (answer : Value) (typed : IsResult c answer) (owed : Owed)
+            (code : Code Flow)
+          → Comes c start answer owed inner.next inner.exits code
+          → Comes c start answer owed outer.next outer.exits (code >>= later))
+      → Restarts c inner so_far new values next
+      → Restarts c outer so_far new values λ answer. next answer >>= later
+  restarts_outside {next} _ comes it = record {
+    later = it.later;
+    agree = it.agree;
+    before = it.before;
+    owed = it.owed;
+    takes_over = it.takes_over;
+    comes =
+        λ answer typed. comes it.before answer typed it.owed (next answer) (it.comes answer typed);
+  }
+
+  -- More code runs after the part that is cut. `cut_later` is the cut of `old_later`.
+  mod _ (old_later : Flow → Code Flow) (cut_later : Flow → Code Stop) where
+    abbrev going_on : Stop → Code Stop
+    going_on (flows flow) = cut_later flow
+    going_on (calls values result next) =
+        pure (calls values result λ answer. next answer >>= old_later)
+
+    cut_then :
+        {inner outer : Scope} {between after : List Local} {new old : Locals → Code Flow}
+        (new_later : Flow → Code Flow)
+        → inner.assigned ≡ outer.assigned
+        → ((flow : Flow) → old_later flow ≡ (cut_later flow >>= resume c))
+        → ((value : Value) → cut_later (returning value) ≡ pure (flows (returning value)))
+        → ((so_far : Value) (flow : Flow) (stop : Stop)
+            → Stops c inner so_far between flow stop
+            → Follow outer so_far after (new_later flow) (going_on stop))
+        → Cut c inner between new old
+        → Cut c outer after (λ t. new t >>= new_later) λ s. old s >>= old_later
+    cut_then {outer} {after} _ same resumes returns follows it = record {
+      first = λ s. it.first s >>= going_on;
+      splits = λ s.
+          (λ i. it.splits s i >>= old_later)
+          ∙ bind_assoc (it.first s) (resume c) old_later
+          ∙ (λ i. it.first s >>= λ stop. commutes stop i)
+          ∙ sym (bind_assoc (it.first s) going_on (resume c));
+      refines = λ so_far t s agree.
+          guarded_bind (it.refines so_far t s (coe 1 0 (i. Agree c so_far (same i) t s) agree))
+            (follows so_far) (bad so_far);
+    }
+      where
+        commutes : (stop : Stop) → (resume c stop >>= old_later) ≡ (going_on stop >>= resume c)
+        commutes (flows flow) = pure-bind flow old_later ∙ resumes flow
+        commutes (calls _ _ _) = node-bind _ old_later ∙ sym (pure-bind _ (resume c))
+
+        bad : (so_far : Value) (stop : Stop)
+            → is_good c stop ≡ false
+            → (t : Code Flow) → Follow outer so_far after t (going_on stop)
+        bad _ (flows (returning value)) p _ =
+            guarded_at refl (returns value) (guarded_bad (flows (returning value)) p)
+        bad _ (flows (normally _)) never _ = absurd (false≢true (sym never))
+        bad _ (flows (exiting _ _)) never _ = absurd (false≢true (sym never))
+        bad _ (calls _ _ _) p _ = guarded_bad _ p
+
+  mod _ (scope : Scope) where
+    -- Both read the same test, and then run the code that it picks.
+    cut_by_test :
+        {A : Type 0} (test : Operand) (as_key : Value → Option A) (new old : A → Locals → Code Flow)
+        → ((key : A) → Cut c scope scope.assigned (new key) (old key))
+        → Cut c scope scope.assigned
+            (λ t. or_fault (bind (read c.context t test) as_key) >>= λ key. new key t)
+            λ s. or_fault (bind (read c.context s test) as_key) >>= λ key. old key s
+    cut_by_test test as_key _ _ each = record {
+      first = λ s. or_fault (bind (read c.context s test) as_key) >>= λ key. (each key).first s;
+      splits = λ s.
+          (λ i. or_fault (bind (read c.context s test) as_key) >>= λ key. (each key).splits s i)
+          ∙ sym (bind_assoc _ _ (resume c));
+      refines = λ so_far t s agree.
+          guarded_unless
+            (mapped or_fault (kept_then as_key (kept_read c.context s t agree.carries test)))
+            λ key. (each key).refines so_far t s agree;
+    }
+
+    cut_either : (test : Bool) {a a' b b' : Locals → Code Flow}
+        → Cut c scope scope.assigned a' a
+        → Cut c scope scope.assigned b' b
+        → Cut c scope scope.assigned (λ t. cond test (a' t) (b' t)) λ s. cond test (a s) (b s)
+    cut_either true first _ = first
+    cut_either false _ second = second
+
+    pub cut_skip : CutBody scope skip skip
+    cut_skip = record {
+      first = λ s. pure (flows (normally s));
+      splits = λ s. sym (pure-bind (flows (normally s)) (resume c));
+      refines = λ _ t s agree. guarded_pure (normally t) (flows (normally s)) agree;
+    }
+
+    pub cut_staying : (it : Statement)
+        → may_stay c.join c.id c.f it && every_inside (may_stay c.join c.id c.f) it ≡ true
+        → Cut c scope (with_destination it scope.assigned) (statement it) (statement it)
+    cut_staying it may = record {
+      first = λ s. statement it s >>= λ flow. pure (flows flow);
+      splits = λ s. sym (
+          bind_assoc (statement it s) _ (resume c)
+          ∙ (λ i. statement it s >>= λ flow. pure-bind (flows flow) (resume c) i)
+          ∙ bind-pure (statement it s));
+      refines = λ so_far t s agree. guarded_at (sym (bind-pure (statement it t))) refl (
+          plain_then_guarded (stays_statement c so_far (at_top c) it scope.assigned t s may agree)
+            λ new old q. guarded_pure new (flows old) (stops so_far new old q));
+    }
+      where
+        stops : (so_far : Value) (new old : Flow)
+            → Flows c so_far
+                (length (types c))
+                scope.assigned
+                (with_destination it scope.assigned)
+                new old
+            → Stops c scope so_far (with_destination it scope.assigned) new (flows old)
+        stops _ (normally _) (normally _) q = q
+        stops _ (exiting _ _) (exiting _ _) q = q
+        stops so_far (returning _) (returning old) (same, plain) =
+            (λ i. RattleRecursion.Proofs.Setup.total (plain i) so_far old) ∙ ap some (sym same)
+        stops _ _ _ never = absurd never
+
+    pub cut_sequence : (new old : Statement) (new_rest old_rest : Body) (assigned : List Local)
+        → ((x : Local) → any (eqb x) scope.assigned ≡ true → any (eqb x) assigned ≡ true)
+        → Cut c (before c.join c.id c.f scope old_rest) assigned (statement new) (statement old)
+        → CutBody (record scope { assigned = assigned }) new_rest old_rest
+        → CutBody scope (new ⨾ new_rest) (old ⨾ old_rest)
+    cut_sequence _ _ new_rest old_rest assigned more first rest =
+        cut_then (and_then (body old_rest)) later (and_then (body new_rest)) refl resumes
+          (λ _. refl) follows first
+      where
+        later : Flow → Code Stop
+        later (normally s) = rest.first s
+        later flow = pure (flows flow)
+
+        resumes : (flow : Flow) → and_then (body old_rest) flow ≡ (later flow >>= resume c)
+        resumes (normally s) = rest.splits s
+        resumes flow = sym (pure-bind (flows flow) (resume c))
+
+        forgets : (so_far : Value) (flow : Flow) (stop : Stop)
+            → Stops c (record scope { assigned = assigned }) so_far assigned flow stop
+            → Stops c scope so_far scope.assigned flow stop
+        forgets _ (normally _) (flows (normally _)) q = agree_forgets c scope.assigned more q
+        forgets _ (exiting _ _) (flows (exiting _ _)) q =
+            (q.0, agree_forgets c scope.assigned more q.1)
+        forgets _ (returning _) (flows (returning _)) q = q
+        forgets _ (exiting _ _) (calls _ _ _) (p, q) = (p,
+            record {
+              later = q.later;
+              agree = q.agree;
+              before = q.before;
+              owed = q.owed;
+              takes_over = q.takes_over;
+              comes = q.comes;
+            })
+        forgets _ _ _ never = absurd never
+
+        follows : (so_far : Value) (flow : Flow) (stop : Stop)
+            → Stops c (before c.join c.id c.f scope old_rest) so_far assigned flow stop
+            → Follow scope so_far scope.assigned
+                (and_then (body new_rest) flow)
+                (going_on (and_then (body old_rest)) later stop)
+        follows so_far (normally t) (flows (normally s)) q = record {
+          out =
+              RattleMirOptimizer.Proofs.Refinement.refines_weaken (forgets so_far)
+                (rest.refines so_far t s q).out;
+        }
+        follows _ (exiting _ _) (flows (exiting _ _)) q = guarded_pure _ _ q
+        follows _ (returning _) (flows (returning _)) q = guarded_pure _ _ q
+        follows _ (exiting _ _) (calls _ _ _) (p, q) = guarded_pure _ _ (p,
+            restarts_outside (and_then (body old_rest))
+              (λ start answer typed owed.
+                comes_then c start answer typed owed scope.next scope.exits old_rest)
+              q)
+        follows _ _ _ never = absurd never
+
+    pub cut_cond : (test : Operand) (new_true new_false old_true old_false : Body)
+        → CutBody scope new_true old_true
+        → CutBody scope new_false old_false
+        → Cut c scope scope.assigned
+            (statement (Statement.cond test new_true new_false))
+            (statement (Statement.cond test old_true old_false))
+    cut_cond test _ _ _ _ on_true on_false =
+        cut_by_test test as_bool _ _ λ holds. cut_either holds on_true on_false
+
+    pub cut_switch : (test : Operand) (new old : Arms)
+        → CutArms scope new old
+        → Cut c scope scope.assigned (statement (switch test new)) (statement (switch test old))
+    cut_switch test _ _ arms = cut_by_test test as_bits _ _ arms
+
+    pub cut_arm : (keys : List ℕ) (new old : Body) (new_rest old_rest : Arms)
+        → CutBody scope new old
+        → CutArms scope new_rest old_rest
+        → CutArms scope (arm keys new new_rest) (arm keys old old_rest)
+    cut_arm keys _ _ _ _ first rest bits =
+        cut_either (is_some (find (eqb bits) keys)) first (rest bits)
+
+    pub cut_block : (new old : Body)
+        → CutBody (inside c.join c.id c.f scope scope.next) new old
+        → Cut c scope scope.assigned (statement (block new)) (statement (block old))
+    cut_block _ _ inner =
+        cut_then leaving (λ flow. pure (flows (after_block flow))) leaving refl
+          (λ flow. sym (pure-bind (flows (after_block flow)) (resume c))) (λ _. refl) follows inner
+      where
+        leaving : Flow → Code Flow
+        leaving flow = pure (after_block flow)
+
+        follows : (so_far : Value) (flow : Flow) (stop : Stop)
+            → Stops c (inside c.join c.id c.f scope scope.next) so_far scope.assigned flow stop
+            → Follow scope so_far scope.assigned
+                (leaving flow)
+                (going_on leaving (λ it. pure (flows (after_block it))) stop)
+        follows _ (normally _) (flows (normally _)) q = guarded_pure _ _ q
+        follows _ (exiting zero _) (flows (exiting zero _)) q = guarded_pure _ _ q.1
+        follows _ (exiting (suc _) _) (flows (exiting (suc _) _)) q =
+            guarded_pure _ _ (omega only q.0, q.1)
+        follows _ (exiting zero _) (flows (exiting (suc _) _)) q = absurd (omega only q.0)
+        follows _ (exiting (suc _) _) (flows (exiting zero _)) q = absurd (omega only q.0)
+        follows _ (returning _) (flows (returning _)) q = guarded_pure _ _ q
+        follows _ (exiting zero _) (calls _ _ _) q = absurd (omega only q.0)
+        follows _ (exiting (suc _) _) (calls _ _ _) (p, q) = guarded_pure _ _ (omega only p,
+            restarts_outside leaving
+              (λ start answer typed owed.
+                comes_out_of_block c start answer typed owed scope.next scope.exits)
+              q)
+        follows _ _ _ never = absurd never
+
+    pub cut_loop : (new old : Body)
+        → CutBody (inside c.join c.id c.f scope elsewhere) new old
+        → Cut c scope scope.assigned (statement (loop new)) (statement (loop old))
+    cut_loop new old inner = record {
+      first = iterate cut_round;
+      splits = is_the_loop cut_round (resume c) (iterate round) unfolds;
+      refines = λ so_far.
+          guarded_iterate _ cut_round λ t s agree.
+            guarded_bind (inner.refines so_far t s agree) (follows so_far) (bad so_far);
+    }
+      where
+        round : Locals → Code (Locals ⊎ Flow)
+        round s = body old s >>= λ flow. pure (after_iteration flow)
+
+        going_round : Flow → Code Flow
+        going_round flow = again round (after_iteration flow)
+
+        sorted : Stop → Locals ⊎ Stop
+        sorted (flows flow) = ⊎_elim inl (λ it. inr (flows it)) (after_iteration flow)
+        sorted (calls values result next) =
+            inr (calls values result λ answer. next answer >>= going_round)
+
+        cut_round : Locals → Code (Locals ⊎ Stop)
+        cut_round s = inner.first s >>= λ stop. pure (sorted stop)
+
+        after : Locals ⊎ Stop → Code Flow
+        after = ⊎_elim (λ it. step (iterate round it)) (resume c)
+
+        commutes : (stop : Stop) → (resume c stop >>= going_round) ≡ after (sorted stop)
+        commutes (flows (normally s)) = pure-bind (normally s) going_round
+        commutes (flows (exiting zero s)) = pure-bind (exiting zero s) going_round
+        commutes (flows (exiting (suc depth) s)) = pure-bind (exiting (suc depth) s) going_round
+        commutes (flows (returning value)) = pure-bind (returning value) going_round
+        commutes (calls _ _ _) = node-bind _ going_round
+
+        unfolds : (s : Locals) → iterate round s ≡ (cut_round s >>= after)
+        unfolds s =
+            iterate_unfold round s
+            ∙ bind_assoc (body old s) _ (again round)
+            ∙ (λ i. inner.splits s i >>= λ flow. pure-bind (after_iteration flow) (again round) i)
+            ∙ bind_assoc (inner.first s) (resume c) going_round
+            ∙ (λ i.
+                inner.first s >>= λ stop. (commutes stop ∙ sym (pure-bind (sorted stop) after)) i)
+            ∙ sym (bind_assoc (inner.first s) _ after)
+
+        Sorted : (so_far : Value) → Code (Locals ⊎ Flow) → Code (Locals ⊎ Stop) → Type 1
+        Sorted so_far =
+            Guarded (setting_of c.source) (good_if_left (is_good c))
+              (Either (Agree c so_far scope.assigned) (Stops c scope so_far scope.assigned))
+
+        follows : (so_far : Value) (flow : Flow) (stop : Stop)
+            → Stops c (inside c.join c.id c.f scope elsewhere) so_far scope.assigned flow stop
+            → Sorted so_far (pure (after_iteration flow)) (pure (sorted stop))
+        follows _ (normally _) (flows (normally _)) q = guarded_pure _ _ q
+        follows _ (exiting zero _) (flows (exiting zero _)) q = guarded_pure _ _ q.1
+        follows _ (exiting (suc _) _) (flows (exiting (suc _) _)) q =
+            guarded_pure _ _ (omega only q.0, q.1)
+        follows _ (exiting zero _) (flows (exiting (suc _) _)) q = absurd (omega only q.0)
+        follows _ (exiting (suc _) _) (flows (exiting zero _)) q = absurd (omega only q.0)
+        follows _ (returning _) (flows (returning _)) q = guarded_pure _ _ q
+        follows _ (exiting zero _) (calls _ _ _) q = absurd (omega only q.0)
+        follows _ (exiting (suc _) _) (calls _ _ _) (p, q) = guarded_pure _ _ (omega only p,
+            restarts_outside going_round
+              (λ start answer typed owed.
+                comes_out_of_loop c start answer typed owed scope.next scope.exits round)
+              q)
+        follows _ _ _ never = absurd never
+
+        bad : (so_far : Value) (stop : Stop)
+            → is_good c stop ≡ false
+            → (t : Code (Locals ⊎ Flow)) → Sorted so_far t (pure (sorted stop))
+        bad _ (flows (returning value)) p _ = guarded_bad (inr (flows (returning value))) p
+        bad _ (flows (normally _)) never _ = absurd (false≢true (sym never))
+        bad _ (flows (exiting _ _)) never _ = absurd (false≢true (sym never))
+        bad _ (calls _ _ _) p _ = guarded_bad _ p

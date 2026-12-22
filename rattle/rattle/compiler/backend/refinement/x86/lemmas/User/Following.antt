@@ -1,0 +1,130 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the process follows a step of a thread: by standing still, or by one step of its task.
+
+from Prim.Native.Nat use ℕ
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Lemmas.User.Answer use tied_pages
+from Rattle.x86_processor.specs.Lemmas.User.Matches use MemoryMatches
+from Rattle.x86_processor.specs.Lemmas.User.Memory use assigned_other, assigned_own
+from Rattle.x86_processor.specs.Lemmas.User.Thread use Becomes, Follows, IsTied
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleLanguage.Options use any
+from RattleLemmas.Proofs.Tests use eqb_self
+from RattleLists.Cases use by_test
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Action, Buffered, after_action, assigned
+from RattleThreads.Machine use
+    Host as Executable, Label, Process, ProcessStep, Task, UserStep as TaskStep, with_action,
+    with_task
+from RattleThreads.Runs use MayWrite, ProcessSteps, is_advance_of
+from X86.Machine.Memory use Memory
+from X86User.Machine.Interface use Interface
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.Step use Activity
+from X86User.Machine.UserMachine use Thread, UserMachine
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+leaves_other_buffers : (memory : Buffered) (id : ThreadId) (action : Action) (other : ThreadId)
+    → other ≢ id
+    → (after_action memory id action).buffers other ≡ memory.buffers other
+leaves_other_buffers memory id (Action.stores _) other differs =
+    assigned_other memory.buffers id _ other differs
+leaves_other_buffers _ _ _ _ _ = refl
+
+mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {I : Interface}
+    {κ : Type 0} {K : Kernel I κ} {real : UserMachine I κ} {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool}
+    {seat : ℕ → Option ThreadId} {now : Process (x86 machine abi)} {slot : ℕ} {id : ThreadId}
+    (tied : IsTied machine abi host K real frame_of is_spare seat now slot id) where
+  abbrev pub IsNext : Task (x86 machine abi) → Thread I κ → Bool → Type 0
+  IsNext = Becomes machine abi host K frame_of is_spare seat now slot id (now.stable id)
+
+  abbrev pub IsFollowed : (had_retired : Bool) → Activity → Thread I κ → Memory ℕ → Type 0
+  IsFollowed = Follows machine abi host K frame_of is_spare seat now slot id
+
+  abbrev pub ChangesCalmly : Action → Type 0
+  ChangesCalmly action =
+      (address : ℕ)
+      → ((after_action now.memory id action).ram address ≡ now.memory.ram address)
+        ⊎ MayWrite host now id address
+
+  pub stands_still :
+      {had_retired : Bool} {activity : Activity} {thread : Thread I κ} {new_memory : Memory ℕ}
+      {task : Task (x86 machine abi)}
+      → now.tasks id ≡ task
+      → MemoryMatches (tied_pages tied) seat new_memory now.memory
+      → IsNext task thread false
+      → (activity ≡ Activity.commit slot → had_retired ≡ true)
+      → IsFollowed had_retired activity thread new_memory
+  stands_still {task} is_task matches becomes was_early = record {
+    labels = [];
+    task = task;
+    stable = now.stable id;
+    memory = now.memory;
+    has_retired = false;
+    advances = record {
+      tasks = now.tasks;
+      all_stable = now.stable;
+      steps = ProcessSteps.stays;
+      other_buffers = λ _ _. refl;
+      ram = λ _. inl refl;
+      own = (is_task, refl);
+      others = λ _ _. (refl, refl);
+    };
+    matches = matches;
+    becomes = becomes;
+    on_retiring = λ never. never;
+    on_commit = λ commits. (refl, ap (◌|| false) (was_early commits));
+  }
+
+  pub takes_step :
+      {had_retired has_retired : Bool} {activity : Activity} {thread : Thread I κ}
+      {new_memory : Memory ℕ} {old : Task (x86 machine abi)} (label : Label) (action : Action)
+      (task : Task (x86 machine abi))
+      → now.tasks id ≡ old
+      → TaskStep host now id old label (with_task (with_action now id action) id task)
+      → ChangesCalmly action
+      → MemoryMatches (tied_pages tied) seat new_memory (after_action now.memory id action)
+      → IsNext task thread has_retired
+      → (has_retired ≡ true → activity ≢ Activity.commit slot)
+      → (label ≡ Label.advancing id) ⊎ ((has_retired ≡ false) × (activity ≢ Activity.commit slot))
+      → IsFollowed had_retired activity thread new_memory
+  takes_step {had_retired} {has_retired} label action task is_task step calm matches becomes
+        is_early is_fair =
+      let advances : label ≡ Label.advancing id → any (is_advance_of id) [ label ] ≡ true =
+        λ same. rw same (ap (◌|| false) (eqb_self id)) in
+      record {
+        labels = [ label ];
+        task = task;
+        stable = now.stable id;
+        memory = after_action now.memory id action;
+        has_retired = has_retired;
+        advances = record {
+          tasks = assigned now.tasks id task;
+          all_stable = now.stable;
+          steps =
+              ProcessSteps.then_steps id tied.is_running (ProcessStep.by_user is_task step)
+                ProcessSteps.stays;
+          other_buffers = leaves_other_buffers now.memory id action;
+          ram = calm;
+          own = (assigned_own now.tasks id task, refl);
+          others = λ other differs. (assigned_other now.tasks id task other differs, refl);
+        };
+        matches = matches;
+        becomes = becomes;
+        on_retiring = λ early. elim is_fair [
+          | inl same ↦ advances same
+          | inr (late, _) ↦ absurd (false≢true (sym late ∙ early))
+        ];
+        on_commit = λ commits.
+            (by_test has_retired (λ early. absurd (is_early early commits)) λ late. late,
+              elim is_fair [
+                | inl same ↦ grind_qf only (advances same)
+                | inr (_, differs) ↦ absurd (differs commits)
+              ]);
+      }

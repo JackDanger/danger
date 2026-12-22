@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The parts of `Place.antt`'s fragments that `src/place.rt` has functions for. The pass goes through
+-- a place's projections from the first, while a MIR place nests from the last.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ForEach, Fragment, Is, Nothing, Placement, When, ◌▹◌
+from Rattle.assembler.types use
+    instruction-Address as Address, instruction-Instruction as Instruction,
+    instruction-Register as Register, instruction-Width as Width
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Shape use offsets_in, tags_in
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Projection as Projection
+from Rattle.x64_backend.types use
+    place-Known as Known, place-open-Form as Form, place-run-Run as Run
+from Rattle.x64_refinement.specs.Internal.Codegen use CopyFrom, LoadScalar, LoadWord
+use Rattle.x64_refinement.specs.Internal.Forms
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, ShapeId
+from Rattle.x64_refinement.specs.Internal.Generic use CheckLayout
+use Rattle.x64_refinement.specs.Internal.Place
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Operand, Term
+from RattleTables.Requests use FieldPath
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub known_from : Known → Place.Known
+known_from (Known.Shape shape) = Place.known_shape shape
+known_from (Known.Term term) = Place.known_path term []
+known_from Known.Nothing = Place.known_nothing
+
+abbrev pub known_at : Known → FieldPath → Place.Known
+known_at (Known.Term term) path = Place.known_path term path
+known_at (Known.Shape shape) _ = Place.known_shape shape
+known_at Known.Nothing _ = Place.known_nothing
+
+abbrev pub next_path : FieldPath → Projection → FieldPath
+next_path path (Projection.Field variant index) = path ++ [ (variant, index) ]
+next_path path (Projection.Element _) = path ++ [ (0, 0) ]
+next_path path _ = path
+
+abbrev pub last_path : FieldPath → List Projection → FieldPath
+last_path path [] = path
+last_path path (first ∷ rest) = last_path (next_path path first) rest
+
+abbrev pub or_field : Bool → Projection → Bool
+or_field _ (Projection.Field _ _) = true
+or_field earlier _ = earlier
+
+abbrev pub any_field : (earlier : Bool) → List Projection → Bool
+any_field earlier [] = earlier
+any_field earlier (first ∷ rest) = any_field (or_field earlier first) rest
+
+abbrev pub form_at : List Term → (position : ℕ) → Option Forms.Form
+form_at [] _ = none
+form_at (first ∷ rest) position =
+    cond (eqb position 0) (Forms.form_of first) (form_at rest (position - 1))
+
+-- The code may find a field of this variant as the form says.
+abbrev pub Allows : Option Forms.Form → (variant : ℕ) → Form → Type 0
+Allows actual variant Form.Named = (actual ≡ some Forms.named_form) × (variant ≡ 0)
+Allows actual _ Form.Elements = actual ≡ some Forms.elements_form
+Allows actual _ (Form.Const n) = actual ≡ some (Forms.const_form n)
+Allows _ _ Form.Unknown = Unit
+
+abbrev pub run_from : Run → Place.Run
+run_from run = record { first = run.first; lowest = run.lowest; count = run.count }
+
+-- Whether the code lays out the type that these projections start from.
+abbrev pub lays_out_root : (lays_out : Bool) → List Projection → Bool
+lays_out_root lays_out [] = lays_out
+lays_out_root lays_out (Projection.Unaligned ∷ rest) = lays_out_root lays_out rest
+lays_out_root _ _ = true
+
+-- `CopyFrom`, with any number of moves that is enough.
+pub record CopyRest (to from : Address) (size done : ℕ) (at : Placement) (start stop : ℕ)
+    : Type 0 where
+  pub code : (count : ℕ) → size ≤ done + count → CopyFrom to from size count done at start stop
+
+abbrev pub count_in : Shape → ℕ
+count_in shape = length (offsets_in shape.parts)
+
+abbrev pub tag_in : Shape → (variant : ℕ) → Option ℕ
+tag_in shape variant = bind (get_elem? (tags_in shape.parts) variant) λ tag. tag
+
+abbrev pub IsRunIn : Shape → (limit : ℕ) → Run → Type 0
+IsRunIn shape limit run =
+    Place.IsRun (tag_in shape) (to_maybe shape.untagged) limit (run_from run) (count_in shape)
+
+abbrev pub CountTags : Width → (from : Address) → Place.Run → (untagged : Option ℕ) → Fragment
+CountTags width from run untagged =
+    Is (Instruction.Load Register.Rax width from)
+    ▹ Place.SubtractFirst width run.first
+    ▹ Place.PickCounted run untagged
+
+mod _ (plan : Plan) where
+  abbrev pub Project : (base : Register) → Address → Place.Known → Projection → Fragment
+  Project _ address known (Projection.Field variant index) =
+      Place.FieldCode plan address known variant index
+  Project base _ known (Projection.Element index) =
+      Place.ElementCode plan base known (operand_of index)
+  Project base _ known (Projection.Further count) =
+      Place.FurtherCode plan base known (operand_of count)
+  Project _ _ _ Projection.Unaligned = Nothing
+
+  abbrev pub next_address : (base : Register) → Address → Place.Known → Projection → Address
+  next_address _ address known (Projection.Field variant index) =
+      Place.field_address plan address known variant index
+  next_address _ address _ _ = address
+
+  abbrev pub next_known : Place.Known → Projection → Place.Known
+  next_known known (Projection.Field variant index) = Place.field_known plan known variant index
+  next_known known (Projection.Element _) = Place.element_known plan known
+  next_known known _ = known
+
+  abbrev pub Follow : (base : Register) → Address → Place.Known → List Projection → Fragment
+  Follow _ _ _ [] = Nothing
+  Follow base address known (first ∷ rest) =
+      Project base address known first
+      ▹ Follow base (next_address base address known first) (next_known known first) rest
+
+  abbrev pub last_address : (base : Register) → Address → Place.Known → List Projection → Address
+  last_address _ address _ [] = address
+  last_address base address known (first ∷ rest) =
+      last_address base (next_address base address known first) (next_known known first) rest
+
+  abbrev pub last_known : Place.Known → List Projection → Place.Known
+  last_known known [] = known
+  last_known known (first ∷ rest) = last_known (next_known known first) rest
+
+  abbrev pub Stride : (base : Register) (term : ℕ) → FieldPath → Projection → Fragment
+  Stride base term path (Projection.Element index) =
+      Place.Skip plan base term path (operand_of index)
+  Stride base term path (Projection.Further count) =
+      Place.Skip plan base term path (operand_of count)
+  Stride _ _ _ _ = Nothing
+
+  abbrev pub Walk : (base : Register) (term : ℕ) → FieldPath → List Projection → Fragment
+  Walk _ _ _ [] = Nothing
+  Walk base term path (first ∷ rest) =
+      Stride base term (next_path path first) first ▹ Walk base term (next_path path first) rest
+
+  abbrev pub Locate : (base : Register) (pointer : Operand) (term : ℕ)
+      → List Projection
+      → (lays_out : Bool) → Fragment
+  Locate base pointer term projections lays_out =
+      When lays_out (CheckLayout plan term)
+      ▹ (LoadScalar plan base pointer ▹ Walk base term [] projections)
+      ▹ When (any_field false projections)
+          (Place.AddOffset plan base term (last_path [] projections))
+
+  abbrev pub ReadTag : (start : Address) → ShapeId → Fragment
+  ReadTag start shape =
+      cond (eqb (Place.tag_size plan shape) 0)
+        (LoadWord Register.Rax (Place.or_zero (plan.shapes.variant_of_tag shape 0)))
+        (Place.AtTag plan start shape (Place.DecodeTag plan shape))
+
+  -- These two are for an enum's first `count` variants.
+
+  abbrev pub TestTags : ShapeId → (count : ℕ) → Fragment
+  TestTags shape count =
+      ForEach count λ variant. Place.TestTag variant (plan.shapes.tag_of_variant shape variant)
+
+  abbrev pub CompareTags : ShapeId → (count : ℕ) → Width → (from : Address) → Fragment
+  CompareTags shape count width from =
+      Is (Instruction.Load Register.Rsi width from)
+      ▹ LoadWord Register.Rax (Place.or_zero (plan.shapes.untagged shape))
+      ▹ TestTags shape count

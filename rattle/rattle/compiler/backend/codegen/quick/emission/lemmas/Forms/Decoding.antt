@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model's decoder reads the bytes that `x86`'s encoder doesn't write.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.flat_emission.specs.Lemmas.Forms.Rows use calling_through, exchanging, popping, pushing
+from Rattle.machine.types use Reg
+from Rattle.parts.specs.Lay use lay, lay_disp, lay_head, lay_rm, little
+from Rattle.parts.specs.Lemmas.Check use Holds, all1, alu_ops, below, checked, claim, holds
+from Rattle.parts.specs.Lemmas.Constants use constant, i8, nothing
+from Rattle.parts.specs.Lemmas.Form use at, computes, rms
+from Rattle.parts.specs.Lemmas.Known use known
+from Rattle.parts.specs.Lemmas.Length use lay-Puts
+from Rattle.parts.specs.Lemmas.View use Bounds, Distance, Known, place
+from Rattle.parts.specs.Spells use Encodes, Real, RealRm
+from Rattle.parts.specs.Table use parts, parts_of
+from Rattle.parts.types use Operands, Parts, Prefix, Trailer
+from Rattle.x64.specs.Needs use needs
+from Rattle.x64.specs.Operand use byte, reg
+from Rattle.x64.types use AluOp, Coding, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm
+from RattleIntegers.Integer use negsuc
+from RattleX86Decoding.Decoding use Decodes, user_dialect
+from RattleX86Decoding.Proofs.Heads use head_parser
+from X86.Base.Bits use Byte
+from X86.Config.Config use CpuModel
+from X86.Decode.Decoder use decode
+from X86.Decode.Head use maxLength
+from X86.Decode.Parser use upTo
+from X86.Decode.Unmodelled use unlessOmitted
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.Syntax.Instr use Instr
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Whole registers and no constant
+
+abbrev whole_registers : Known
+whole_registers = record {
+  regMax = 16;
+  rmMax = 16;
+  vvMax = 16;
+  lowReg = false;
+  lowRm = false;
+  constant = constant false 0 0 0;
+}
+
+abbrev bare : (is_wide : Bool) (opcode : ℕ) → Operands → Parts
+bare is_wide opcode operands = parts Prefix.Bare false is_wide opcode operands Trailer.None
+
+mod _ (model : CpuModel) where
+  abbrev Claims : Parts → Instr → Type 0
+  Claims it instruction = (apx : Bool) → Holds (claim model apx [] whole_registers it instruction)
+
+  reads_bare :
+      (is_wide : Bool) (opcode : ℕ) (operands : Operands) (instruction : Instr) (bytes : List ℕ)
+      → Claims (bare is_wide opcode operands) instruction
+      → Real operands
+      → Bounds whole_registers false operands
+      → Distance (place operands) whole_registers.constant
+      → lay (bare is_wide opcode operands) [] ≡ bytes
+      → Decodes model (map byte bytes) instruction
+  reads_bare is_wide opcode operands instruction _ claims is_real bounds distance laid =
+      let it = bare is_wide opcode operands in
+      subst (λ bytes. Decodes model (map byte bytes) instruction) laid
+        (checked model [] whole_registers it instruction claims is_real
+          (record { bounds = bounds; spelt = nothing; distance = distance }) refl
+          (omega only ((lay-Puts it (grind_qf only)).1 [])))
+
+abbrev pub with_register : (opcode register : ℕ) → List ℕ
+with_register opcode register = cond (ltb register 8) [] [ 0x41 ] ++ [ opcode + register % 8 ]
+
+lays_with_register : (opcode register : ℕ)
+    → opcode + 7 < 256
+    → register < 16
+    → lay (bare false opcode (Operands.InOpcode register)) [] ≡ with_register opcode register
+unfolding lay_head
+lays_with_register _ _ is_short is_real = grind_qf only (is_short, is_real)
+
+abbrev pub exchange_bytes : (first second : ℕ) → List ℕ
+exchange_bytes first second =
+    [ 0x48 + first / 8 * 4 + second / 8, 0x87, 0xC0 + first % 8 * 8 + second % 8 ]
+
+lays_exchange : (first second : ℕ)
+    → lay (bare true 0x87 (Operands.ModRm first (Rm.Reg (reg second)))) []
+      ≡ exchange_bytes first second
+unfolding lay_head lay_rm
+lays_exchange _ _ = grind_qf only
+
+mod _ (model : CpuModel) where
+  push_claims : (apx : Bool) (register : ℕ)
+      → register < 16
+      → Holds (
+          claim model apx [] whole_registers
+            (bare false 0x50 (Operands.InOpcode register))
+            (pushing register))
+  unfolding computes
+  push_claims _ = below 16 _ (holds refl)
+
+  pop_claims : (apx : Bool) (register : ℕ)
+      → register < 16
+      → Holds (
+          claim model apx [] whole_registers
+            (bare false 0x58 (Operands.InOpcode register))
+            (popping register))
+  unfolding computes
+  pop_claims _ = below 16 _ (holds refl)
+
+  mod _ (register : ℕ) (is_real : register < 16) where
+    pub reads_push : Decodes model (map byte (with_register 0x50 register)) (pushing register)
+    reads_push =
+        reads_bare model false 0x50 _ _ _ (λ apx. push_claims apx register is_real) is_real
+          (grind_qf only is_real) tt (lays_with_register 0x50 register (omega only) is_real)
+
+    pub reads_pop : Decodes model (map byte (with_register 0x58 register)) (popping register)
+    reads_pop =
+        reads_bare model false 0x58 _ _ _ (λ apx. pop_claims apx register is_real) is_real
+          (grind_qf only is_real) tt (lays_with_register 0x58 register (omega only) is_real)
+
+  pub reads_exchange : (first second : ℕ)
+      → (first < 16) × (second < 16)
+      → Decodes model (map byte (exchange_bytes first second)) (exchanging first second)
+  unfolding computes
+  reads_exchange first second are_real =
+      reads_bare model true 0x87 (Operands.ModRm first (Rm.Reg (reg second))) _ _ (λ _. holds refl)
+        are_real (grind_qf only are_real) tt (lays_exchange first second)
+
+  pub reads_call : Decodes model (map byte [ 0x41, 0xFF, 0x52, 0xF8 ]) (calling_through 10)
+  unfolding computes lay_disp lay_head lay_rm little
+  reads_call =
+      reads_bare model false 0xFF (Operands.ModRm 2 (Rm.Mem (Mem.Base (reg 10) (negsuc 7)))) _ _
+        (λ _. holds refl) (grind_qf only) (grind_qf only) tt refl
+
+-- ## A REX prefix that isn't needed
+
+abbrev pub with_rex : Inst → Parts
+with_rex it = record (parts_of it) { force_rex = true }
+
+abbrev pub on_byte : AluOp → Rm → (immediate : ℕ) → Inst
+on_byte operator operand immediate =
+    Inst.Op Coding.Plain (Op.AluImm operator operand (Imm.I8 immediate))
+
+abbrev pub from_byte : (to from : Reg) → Inst
+from_byte to from = Inst.Op Coding.Plain (Op.Movzx Narrow.N8 to (Rm.Reg from))
+
+mod _ (model : CpuModel) (apx : Bool) where
+  on_byte_claims : (immediate : ℕ) (operand : Rm) (operator : AluOp)
+      → let it = on_byte operator operand immediate in Holds (at model apx it (with_rex it))
+  unfolding computes
+  on_byte_claims _ = rms _ (λ _. all1 _ (holds refl)) λ _. all1 _ (holds refl)
+
+  from_byte_claims :
+      (to from : Reg) → Holds (at model apx (from_byte to from) (with_rex (from_byte to from)))
+  unfolding computes
+  from_byte_claims _ _ = holds refl
+
+pub on_byte_with_rex : (operator : AluOp) (operand : Rm) (immediate : ℕ)
+    → RealRm operand
+    → let it = on_byte operator operand immediate in Encodes (lay (with_rex it) []) it
+on_byte_with_rex operator operand immediate is_real model has =
+    let it = on_byte operator operand immediate in
+    checked model (needs it) (known it (with_rex it)) (with_rex it) _
+      (λ apx. on_byte_claims model apx immediate operand operator) (grind_qf only is_real, is_real)
+      (record { bounds = grind_qf only is_real; spelt = i8 immediate; distance = grind_qf only })
+      has (omega only ((lay-Puts (with_rex it) tt).1 []))
+
+pub from_byte_with_rex : (to from : Reg)
+    → (to.n < 16) × (from.n < 16)
+    → Encodes (lay (with_rex (from_byte to from)) []) (from_byte to from)
+from_byte_with_rex to from are_real model has =
+    let it = from_byte to from in
+    checked model (needs it) (known it (with_rex it)) (with_rex it) _
+      (λ apx. from_byte_claims model apx to from) are_real
+      (record { bounds = grind_qf only are_real; spelt = nothing; distance = tt }) has
+      (omega only ((lay-Puts (with_rex it) tt).1 []))
+
+-- ## The order of prefixes
+
+lock_and_size_commute : (model : CpuModel) (apx : Bool) (rest : List Byte)
+    → Parser-feed (decode (user_dialect model apx)) (byte 0x66 ∷ byte 0xF0 ∷ rest)
+      ≡ Parser-feed (decode (user_dialect model apx)) (byte 0xF0 ∷ byte 0x66 ∷ rest)
+unfolding decode head_parser maxLength unlessOmitted upTo
+lock_and_size_commute _ _ _ = refl
+
+pub size_before_lock :
+    (rest : List ℕ) (it : Inst) → Encodes (0xF0 ∷ 0x66 ∷ rest) it → Encodes (0x66 ∷ 0xF0 ∷ rest) it
+size_before_lock rest _ encodes model has = record {
+  out = λ apx. lock_and_size_commute model apx (map byte rest) ∙ (encodes model has).out apx;
+}

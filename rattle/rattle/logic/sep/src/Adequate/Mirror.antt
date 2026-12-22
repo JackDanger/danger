@@ -1,0 +1,614 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Each state of the real machine has a copy in adequacy's, which takes the same steps.
+mod Mirror {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Request, wait
+from RattleDenotation.Platform use spawn_refused
+from RattleDenotation.Program use Program
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleMachine.Fairness use missed_writes, passed_over
+from RattleMachine.History use learn
+from RattleMachine.Machine use awaken, is_asleep, running
+use RattleMachine.Machine as Real
+from RattleMachine.Thread use Caller, Thread as RealThread, ThreadStep
+from RattleMachine.World use Sleeper, World
+from RattleMemory.Memory use ThreadId
+from RattleSep.Adequate.Machine use
+    Root, State, Step, StepBy, Steps, Thread, after_request, as_real, at_node, awaiting, awake,
+    dozing, first_step, halted, is_blocked, live, missed_by, new_thread, no_steps, only_sleeps,
+    schedules, sets_back
+from RattleSep.Adequate.Sleepers use
+    IsWithin, after_any, any_tally, is_of, joins, none_are_left, none_to_remove, one_if, tally,
+    tally-without, tally_split
+use RattleSep.Conclusion as Claimed
+from RattleSep.State.Threads {𝓁} use call_keeps
+from RattleTrees.Tree use root
+from RattleTriples.Outside use Outside
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists of threads
+
+-- Whether its wait has a timeout, if it dozes.
+abbrev pub doze : Option Thread → Option Bool
+doze (some (dozing it _ _)) = some it
+doze _ = none
+
+pub by_set :
+    (P : ThreadId → Option Thread → Type 0) (inner : List Thread) (me : ThreadId) (new : Thread)
+    → me < length inner
+    → P me (some new)
+    → ((t : ThreadId) → ¬ (t ≡ me) → P t (get_elem? inner t))
+    → (t : ThreadId) → P t (get_elem? (set inner me new) t)
+by_set P [] me new inside mine others t = absurd omega
+by_set P (_ ∷ _) zero new inside mine others zero = mine
+by_set P (_ ∷ _) zero new inside mine others (suc t) = others (suc t) omega
+by_set P (_ ∷ _) (suc me) new inside mine others zero = others zero omega
+by_set P (_ ∷ rest) (suc me) new inside mine others (suc t) =
+    by_set (λ u. P (suc u)) rest me new omega mine (λ u differ. others (suc u) omega) t
+
+map-set : (inner : List Thread) (me : ThreadId) (new : Thread)
+    → map as_real (set inner me new) ≡ set (map as_real inner) me (as_real new)
+map-set [] _ _ = refl
+map-set (_ ∷ _) zero _ = refl
+map-set (x ∷ rest) (suc me) new = λ i. as_real x ∷ map-set rest me new i
+
+looks_the_same : (inner : List Thread) (me : ThreadId) (old new : Thread)
+    → get_elem? inner me ≡ some old
+    → as_real new ≡ as_real old
+    → map as_real (set inner me new) ≡ map as_real inner
+looks_the_same [] _ _ _ _ _ = refl
+looks_the_same (x ∷ rest) zero old new found e =
+    let is : old ≡ x = cc in ap (λ y. y ∷ map as_real rest) (e ∙ ap as_real is)
+looks_the_same (x ∷ rest) (suc me) old new found e =
+    λ i. as_real x ∷ looks_the_same rest me old new found e i
+
+pub map-snoc : (inner : List Thread) (last : Thread)
+    → map as_real (inner ++ [ last ]) ≡ map as_real inner ++ [ as_real last ]
+map-snoc [] _ = refl
+map-snoc (x ∷ rest) last = λ i. as_real x ∷ map-snoc rest last i
+
+pub doze-snoc : (inner : List Thread) (n : Root) (callers : List Caller) (t : ThreadId)
+    → doze (get_elem? inner t) ≡ doze (get_elem? (inner ++ [ at_node n callers ]) t)
+doze-snoc [] _ _ zero = refl
+doze-snoc [] _ _ (suc _) = refl
+doze-snoc (_ ∷ _) _ _ zero = refl
+doze-snoc (_ ∷ rest) n callers (suc t) = doze-snoc rest n callers t
+
+pub snoc_nonempty : (inner : List Thread) (last : Thread) → 0 < length (inner ++ [ last ])
+snoc_nonempty [] _ = omega
+snoc_nonempty (_ ∷ _) _ = omega
+
+as_long : (inner : List Thread) → length inner ≡ length (map as_real inner)
+as_long [] = refl
+as_long (_ ∷ rest) = ap suc (as_long rest)
+
+found_in : (inner : List Thread) (t : ThreadId) (thread : RealThread)
+    → get_elem? (map as_real inner) t ≡ some thread
+    → (x : Thread) × (get_elem? inner t ≡ some x) × (as_real x ≡ thread)
+found_in [] _ _ e = absurd cc
+found_in (x ∷ _) zero thread e = (x, refl, std.Option.some-injective _ _ e)
+found_in (_ ∷ rest) (suc t) thread e = found_in rest t thread e
+
+found_out : (inner : List Thread) (t : ThreadId) (x : Thread)
+    → get_elem? inner t ≡ some x
+    → get_elem? (map as_real inner) t ≡ some (as_real x)
+found_out [] _ _ e = absurd cc
+found_out (y ∷ _) zero x e = λ i. some (as_real (std.Option.some-injective y x e i))
+found_out (_ ∷ rest) (suc t) x e = found_out rest t x e
+
+-- ---- Every sleeper dozes.
+
+abbrev pub of_kind : (has_timeout : Bool) → ThreadId → Sleeper → Bool
+of_kind b t s = eqb s.thread t && cond b s.has_timeout (not s.has_timeout)
+
+abbrev pub room : (has_timeout : Bool) → Option Bool → ℕ
+room b (some it) = one_if (cond b it (not it))
+room _ none = 0
+
+abbrev pub Accounts : List Sleeper → ThreadId → Option Bool → Type 0
+Accounts sleepers t o = (b : Bool) → tally (of_kind b t) sleepers ≤ room b o
+
+abbrev pub Mirrors : List Sleeper → List Thread → Type 0
+Mirrors sleepers inner = (t : ThreadId) → Accounts sleepers t (doze (get_elem? inner t))
+
+both_kinds : (t : ThreadId) (all : List Sleeper)
+    → tally (is_of t) all ≡ tally (of_kind true t) all + tally (of_kind false t) all
+both_kinds t = tally_split _ _ _ λ s. one (eqb s.thread t) s.has_timeout
+  where
+    one : (a b : Bool) → one_if a ≡ one_if (a && b) + one_if (a && not b)
+    one true true = refl
+    one true false = refl
+    one false _ = refl
+
+abbrev pub Dozes : Option Thread → Type 0
+Dozes found =
+    (it : Bool) × (n : Root) × (callers : List Caller) × (found ≡ some (dozing it n callers))
+
+pub dozes? : (found : Option Thread) → (doze found ≡ none) ⊎ Dozes found
+dozes? (some (dozing it n callers)) = inr (it, n, callers, refl)
+dozes? _ = inl refl
+
+-- The threads from `unsure` on doze only if they are asleep.
+pub record Copy (threads : List RealThread) (w : World) (unsure : ℕ) : Type 0 where
+  pub inner : List Thread
+  pub same : map as_real inner ≡ threads
+  pub mirrors : Mirrors w.sleepers inner
+  pub nonempty : 0 < length inner
+  pub exact :
+      (t : ThreadId) → unsure ≤ t → is_asleep w t ≡ false → doze (get_elem? inner t) ≡ none
+
+abbrev pub any_copy : {threads : List RealThread} {w : World} (inner : List Thread)
+    → map as_real inner ≡ threads
+    → Mirrors w.sleepers inner
+    → 0 < length inner
+    → Copy threads w (length inner)
+any_copy inner same mirrors nonempty = record {
+  inner = inner;
+  same = same;
+  mirrors = mirrors;
+  nonempty = nonempty;
+  exact = λ t late _. elim (dozes? (get_elem? inner t)) [
+    | inl e ↦ e
+    | inr h ↦ let early = index_in_bounds inner t _ h.3 in absurd omega
+  ];
+}
+
+abbrev pub first_copy : (main : RattleDenotation.Operations.Invocation) (w : World)
+    → w.sleepers ≡ []
+    → Copy [ RattleMachine.Thread.new_thread main ] w 1
+first_copy main w e =
+    any_copy [ new_thread main ] refl
+      (subst (λ all. Mirrors all [ new_thread main ]) (sym e)
+        (elim [ zero ↦ λ _. omega | suc _ ↦ λ _. omega ]))
+      omega
+
+mod _ {threads : List RealThread} {w : World} {unsure : ℕ} (c : Copy threads w unsure) where
+  pub same_length : length c.inner ≡ length threads
+  same_length = as_long c.inner ∙ ap length c.same
+
+  pub copy_of : (t : ThreadId) (thread : RealThread)
+      → get_elem? threads t ≡ some thread
+      → (x : Thread) × (get_elem? c.inner t ≡ some x) × (as_real x ≡ thread)
+  copy_of t thread found = found_in c.inner t thread (ap (λ all. get_elem? all t) c.same ∙ found)
+
+  pub original_of : (t : ThreadId) (x : Thread)
+      → get_elem? c.inner t ≡ some x
+      → get_elem? threads t ≡ some (as_real x)
+  original_of t x found = ap (λ all. get_elem? all t) (sym c.same) ∙ found_out c.inner t x found
+
+  has_no_bed : (t : ThreadId)
+      → doze (get_elem? c.inner t) ≡ none
+      → (b : Bool) → tally (of_kind b t) w.sleepers ≤ 0
+  has_no_bed t e = subst (Accounts w.sleepers t) e (c.mirrors t)
+
+  sleeper_dozes : (t : ThreadId) → 0 < tally (is_of t) w.sleepers → Dozes (get_elem? c.inner t)
+  sleeper_dozes t h = elim (dozes? (get_elem? c.inner t)) [
+    | inr it ↦ it
+    | inl e ↦
+        let a = has_no_bed t e true in
+        let b = has_no_bed t e false in let sum = both_kinds t w.sleepers in absurd omega
+  ]
+
+  pub asleep_dozes : (t : ThreadId) → is_asleep w t ≡ true → Dozes (get_elem? c.inner t)
+  asleep_dozes t h =
+      let e = sym (any_tally (is_of t) w.sleepers) ∙ h in sleeper_dozes t (grind only e)
+
+  pub is_up : (t : ThreadId) (n : Root) (callers : List Caller)
+      → get_elem? c.inner t ≡ some (at_node n callers)
+      → is_asleep w t ≡ false
+  is_up t n callers found = by_state (is_asleep w t) refl
+    where
+      by_state : (b : Bool) → is_asleep w t ≡ b → is_asleep w t ≡ false
+      by_state false e = e
+      by_state true e =
+          let clash = ap doze (sym found ∙ (asleep_dozes t e).3) in absurd (cc only clash)
+
+  mod _ (t : ThreadId) (it : Bool) (n : Root) (callers : List Caller)
+      (found : get_elem? c.inner t ≡ some (dozing it n callers)) where
+    its_account : Accounts w.sleepers t (some it)
+    its_account = subst (λ o. Accounts w.sleepers t (doze o)) found (c.mirrors t)
+
+    pub blocked_alike : Real.is_blocked w t ≡ is_blocked w t (dozing it n callers)
+    blocked_alike =
+        any_tally (of_kind false t) w.sleepers
+        ∙ by_kind it _ _ _ (its_account true) (its_account false) (both_kinds t w.sleepers)
+        ∙ ap (λ b. not it && b) (sym (any_tally (is_of t) w.sleepers))
+      where
+        by_kind : (b : Bool) (timed untimed all : ℕ)
+            → timed ≤ one_if b
+            → untimed ≤ one_if (not b)
+            → all ≡ timed + untimed
+            → ltb 0 untimed ≡ (not b && ltb 0 all)
+        by_kind true timed untimed all x y e = let z : untimed ≡ 0 = omega in ap (ltb 0) z
+        by_kind false timed untimed all x y e = let z : untimed ≡ all = omega in ap (ltb 0) z
+
+    pub once_up : Mirrors (awaken t w).sleepers (set c.inner t (at_node n callers))
+    once_up =
+        let left = (awaken t w).sleepers in
+        by_set (λ u o. Accounts left u (doze o)) c.inner t _ (index_in_bounds c.inner t _ found)
+          (let nobody = none_are_left (is_of t) w.sleepers in
+            let sum = both_kinds t left in elim [ true ↦ omega | false ↦ omega ])
+          λ u _ b.
+            let old = c.mirrors u b in
+            let fewer = tally-without (of_kind b u) (is_of t) w.sleepers in omega
+
+    pub still_same : map as_real (set c.inner t (at_node n callers)) ≡ threads
+    still_same = looks_the_same c.inner t _ _ found refl ∙ c.same
+
+  pub still_nonempty : (t : ThreadId) (new : Thread) → 0 < length (set c.inner t new)
+  still_nonempty t new = let a = length-set c.inner t new in let b = c.nonempty in omega
+
+mod _ {threads : List RealThread} {w : World} (c : Copy threads w 0) (t : ThreadId) where
+  pub dozer_sleeps : (it : Bool) (n : Root) (callers : List Caller)
+      → get_elem? c.inner t ≡ some (dozing it n callers)
+      → is_asleep w t ≡ true
+  dozer_sleeps it n callers found = by_state (is_asleep w t) refl
+    where
+      by_state : (b : Bool) → is_asleep w t ≡ b → is_asleep w t ≡ true
+      by_state true e = e
+      by_state false e =
+          let clash = ap doze (sym found) ∙ c.exact t omega e in absurd (cc only clash)
+
+  pub found_awake : (thread : RealThread)
+      → get_elem? threads t ≡ some thread
+      → is_asleep w t ≡ false
+      → get_elem? c.inner t ≡ some (awake thread)
+  found_awake thread found up =
+      let it = copy_of c t thread found in by_form it.0 it.1 ∙ ap (λ x. some (awake x)) it.2
+    where
+      by_form : (x : Thread)
+          → get_elem? c.inner t ≡ some x
+          → get_elem? c.inner t ≡ some (awake (as_real x))
+      by_form (at_node _ _) e = e
+      by_form (dozing it n callers) e =
+          let clash = sym (dozer_sleeps it n callers e) ∙ up in absurd (cc only clash)
+
+-- ---- Steps
+
+-- P holds of some copy of the real state.
+abbrev pub OfCopy : (State → Type 0) → Real.State → Type 0
+OfCopy P (running threads w) = (unsure : ℕ) × (c : Copy threads w unsure) × P (live c.inner w)
+OfCopy P (Real.halted how trace) = P (halted how trace)
+
+pub of_copy : (P Q : State → Type 0)
+    → ((s : State) → P s → Q s)
+    → (real : Real.State) → OfCopy P real
+    → OfCopy Q real
+of_copy P Q f (running _ _) h = (h.0, h.1, f _ h.2)
+of_copy P Q f (Real.halted _ _) h = f _ h
+
+pub looks_awake : (request : Request) (n : Root) (callers : List Caller)
+    → as_real (after_request request n callers) ≡ RealThread.at_node n callers
+looks_awake (wait _ _ _) _ _ = refl
+looks_awake _ _ _ = refl
+
+pub elsewhere : (b : Bool) (t me : ThreadId)
+    → ¬ (t ≡ me)
+    → (request : Request) → joins (of_kind b t) me request ≡ 0
+elsewhere b t me differ (wait _ _ x) =
+    let e : eqb me t ≡ false = grind in λ i. one_if (e i && cond b x (not x))
+elsewhere _ _ _ _ _ = refl
+
+mod _ {threads : List RealThread} {w : World} (c : Copy threads w 0) (me : ThreadId) where
+  mod _ (thread : RealThread) (found : get_elem? c.inner me ≡ some (awake thread)) where
+    pub was_up : (x : RealThread)
+        → get_elem? c.inner me ≡ some (awake x)
+        → (b : Bool) → tally (of_kind b me) w.sleepers ≤ 0
+    was_up (RealThread.at_node _ _) e = has_no_bed c me (ap doze e)
+
+    pub mirrored : (sleepers : List Sleeper) (new : Thread)
+        → ((b : Bool) (t : ThreadId)
+            → ¬ (t ≡ me)
+            → tally (of_kind b t) sleepers ≤ tally (of_kind b t) w.sleepers)
+        → Accounts sleepers me (doze (some new))
+        → Mirrors sleepers (set c.inner me new)
+    mirrored sleepers new fewer mine =
+        by_set (λ t o. Accounts sleepers t (doze o)) c.inner me new
+          (index_in_bounds c.inner me _ found) mine
+          λ t differ b. let x = fewer b t differ in let y = c.mirrors t b in omega
+
+    pub replaced : (new : Thread)
+        → map as_real (set c.inner me new) ≡ set threads me (as_real new)
+    replaced new = map-set c.inner me new ∙ ap (λ all. set all me (as_real new)) c.same
+
+    pub stays_up : (n : Root) (callers : List Caller)
+        → Mirrors w.sleepers (set c.inner me (at_node n callers))
+    stays_up n callers =
+        mirrored w.sleepers (at_node n callers) (λ _ _ _. omega) (was_up thread found)
+
+    abbrev pub moved : (n : Root) (callers : List Caller) (v : World)
+        → w.sleepers ≡ v.sleepers
+        → Copy
+            (set threads me (RealThread.at_node n callers))
+            v
+            (length (set c.inner me (at_node n callers)))
+    moved n callers v e =
+        any_copy (set c.inner me (at_node n callers)) (replaced _)
+          (subst (λ all. Mirrors all (set c.inner me (at_node n callers))) e (stays_up n callers))
+          (still_nonempty c me _)
+
+  pub own_account : (request : Request) (n : Root) (callers : List Caller) (sleepers : List Sleeper)
+      → ((b : Bool) → tally (of_kind b me) sleepers ≤ joins (of_kind b me) me request)
+      → Accounts sleepers me (doze (some (after_request request n callers)))
+  own_account (wait _ _ x) _ _ sleepers h =
+      let e : eqb me me ≡ true = grind in
+      λ b. subst (λ y. tally (of_kind b me) sleepers ≤ one_if (y && cond b x (not x))) e (h b)
+  own_account _ _ _ _ h = h
+
+abbrev own_misses :
+    {program : Program} {threads : List RealThread} {w : World} {me : ThreadId}
+    {thread : RealThread} {after : Real.State}
+    → Real.StepBy program threads w me thread after
+    → List RattleMachine.History.Message
+own_misses {w} (Real.performs request _ _ choice _ _ _) = passed_over w request choice
+own_misses _ = []
+
+misses_alike :
+    {program : Program} {threads : List RealThread} {w : World} {me : ThreadId}
+    {thread : RealThread} {after : Real.State}
+    (step : Real.StepBy program threads w me thread after)
+    (found : get_elem? threads me ≡ some thread) (up : is_asleep w me ≡ false)
+    → own_misses step ≡ missed_writes (Real.schedules threads w me thread found up step)
+misses_alike (Real.performs _ _ _ _ _ _ _) _ _ = refl
+misses_alike _ _ _ = refl
+
+mod _ (program : Program) (outside : Outside) where
+  pub record Hop (inner : List Thread) (w : World) (back : Bool)
+      (missed : List RattleMachine.History.Message) (after : State) : Type 0 where
+    pub who : ThreadId
+    pub thread : Thread
+    pub found : get_elem? inner who ≡ some thread
+    pub step : StepBy program inner w who thread after
+    pub backs : sets_back outside step ≡ back
+    pub misses : missed_by step ≡ missed
+
+  abbrev pub hop :
+      {inner : List Thread} {w : World} {who : ThreadId} {thread : Thread} {after : State}
+      → get_elem? inner who ≡ some thread
+      → (step : StepBy program inner w who thread after)
+      → Hop inner w (sets_back outside step) (missed_by step) after
+  hop {who} {thread} found step = record {
+    who = who;
+    thread = thread;
+    found = found;
+    step = step;
+    backs = refl;
+    misses = refl;
+  }
+
+  pub standing_still :
+      (inner : List Thread) (w : World) → 0 < length inner → Hop inner w false [] (live inner w)
+  standing_still [] w h = absurd omega
+  standing_still (x ∷ _) w _ = hop {who = 0} refl (StepBy.stays x)
+
+  -- The last unsure thread gets up, if it has been woken.
+  pub one_surer : {threads : List RealThread} {w : World} (t : ℕ) (c : Copy threads w (suc t))
+      → (d : Copy threads w t) × ((c.inner ≡ d.inner)
+          ⊎ ((h : Hop c.inner w false [] (live d.inner w)) × (only_sleeps h.step ≡ false)))
+  one_surer {threads} {w} t c = by_state (is_asleep w t) refl (dozes? (get_elem? c.inner t))
+    where
+      as_it_is : (is_asleep w t ≡ false → doze (get_elem? c.inner t) ≡ none) → Copy threads w t
+      as_it_is sure = record {
+        inner = c.inner;
+        same = c.same;
+        mirrors = c.mirrors;
+        nonempty = c.nonempty;
+        exact = λ u late. elim (ℕ_discrete t u) [
+          | yes e ↦ subst (λ x. is_asleep w x ≡ false → doze (get_elem? c.inner x) ≡ none) e sure
+          | no differ ↦ c.exact u omega
+        ];
+      }
+
+      by_state : (b : Bool)
+          → is_asleep w t ≡ b
+          → (doze (get_elem? c.inner t) ≡ none) ⊎ Dozes (get_elem? c.inner t)
+          → (d : Copy threads w t) × ((c.inner ≡ d.inner)
+              ⊎ ((h : Hop c.inner w false [] (live d.inner w)) × (only_sleeps h.step ≡ false)))
+      by_state true asleep _ =
+          (as_it_is λ up. let clash = sym asleep ∙ up in absurd (cc only clash), inl refl)
+      by_state false _ (inl e) = (as_it_is λ _. e, inl refl)
+      by_state false up (inr (it, n, callers, found)) =
+          let kept = none_to_remove (is_of t) w.sleepers up in
+          (record {
+            inner = set c.inner t (at_node n callers);
+            same = still_same c t it n callers found;
+            mirrors =
+                subst (λ all. Mirrors all (set c.inner t (at_node n callers))) kept
+                  (once_up c t it n callers found);
+            nonempty = still_nonempty c t _;
+            exact =
+                by_set (λ u o. t ≤ u → is_asleep w u ≡ false → doze o ≡ none) c.inner t _
+                  (index_in_bounds c.inner t _ found) (λ _ _. refl)
+                  λ u differ late. c.exact u omega;
+          },
+            inr
+              (hop found (StepBy.gets_up it n callers w λ i. record w { sleepers = kept i }), refl))
+
+  mod _ {threads : List RealThread} {w : World} (c : Copy threads w 0) (me : ThreadId) where
+    abbrev IsOwn : (only_sleeps : Bool) → ThreadId → Type 0
+    IsOwn sleeps who = (sleeps ≡ false) × (who ≡ me)
+
+    own_step :
+        {thread : RealThread} {after : Real.State}
+        (step : Real.StepBy program threads w me thread after)
+        → get_elem? c.inner me ≡ some (awake thread)
+        → OfCopy
+            (λ s.
+              (h : Hop c.inner w (Claimed.own_setback outside step) (own_misses step) s) × IsOwn
+                (only_sleeps h.step)
+                h.who)
+            after
+    own_step {thread} (Real.moves (ThreadStep.chooses arity next callers x)) found = (_,
+        moved c me thread found _ _ w refl,
+        (hop found (StepBy.moves (ThreadStep.chooses arity next callers x)), (refl, refl)))
+    own_step {thread} (Real.moves (ThreadStep.calls i next callers)) found = (_,
+        moved c me thread found _ _ w refl,
+        (hop found (StepBy.moves (ThreadStep.calls i next callers)), (refl, refl)))
+    own_step {thread} (Real.moves (ThreadStep.returns v caller callers)) found = (_,
+        moved c me thread found _ _ w refl,
+        (hop found (StepBy.moves (ThreadStep.returns v caller callers)), (refl, refl)))
+    own_step {thread} (Real.moves (ThreadStep.reserves room next callers)) found = (_,
+        moved c me thread found _ _ w refl,
+        (hop found (StepBy.moves (ThreadStep.reserves room next callers)), (refl, refl)))
+    own_step (Real.halts thread how e) found = (hop found (StepBy.halts thread how e), (refl, refl))
+    own_step {thread} (Real.performs request next callers choice answer v e) found =
+        let n = root (next answer) in
+        let new = after_request request n callers in
+        let bound = λ (test : Sleeper → Bool).
+          subst (IsWithin test (tally test w.sleepers + joins test me request)) e (
+            after_any test (tally test w.sleepers + joins test me request)
+              program.declarations.target me w request choice omega) in
+        (_,
+          any_copy (set c.inner me new)
+            (replaced c me thread found new ∙ ap (set threads me) (looks_awake request n callers))
+            (mirrored c me thread found v.sleepers new
+              (λ b t differ.
+                let x = bound (of_kind b t) in let y = elsewhere b t me differ request in omega)
+              (own_account c me request n callers v.sleepers λ b.
+                let x = bound (of_kind b me) in
+                let y = was_up c me thread found thread found b in omega))
+            (still_nonempty c me new),
+          (hop found (StepBy.performs_request request next callers choice answer v e), (refl,
+          refl)))
+    own_step (Real.violates request next callers choice e) found =
+        (hop found (StepBy.violates request next callers choice e), (refl, refl))
+    own_step {thread} (Real.calls_platform name operands next callers junk it v e) found =
+        (elim it.row.exits
+            as (λ stops.
+              it.row.exits ≡ stops
+              → OfCopy (λ s. (h : Hop c.inner w false [] s) × IsOwn (only_sleeps h.step) h.who)
+                  (cond stops (Real.halted Real.stopped v.trace)
+                    (Real.running (set threads me (as_real (awaiting it next callers))) v))) [
+                      | true ↦ λ stops.
+                          (hop found
+                              (StepBy.is_stopped name operands next callers junk it v e stops),
+                            (refl, refl))
+                      | false ↦ λ goes_on. (_,
+                          moved c me thread found _ _ v
+                            (call_keeps program.declarations.target me w (program.system_calls name)
+                              name operands junk it v e).0,
+                          (hop found
+                            (StepBy.calls_platform name operands next callers junk it v e goes_on),
+                          (refl, refl)))
+                    ])
+          refl
+    own_step (Real.misuses_platform name operands next callers junk e) found =
+        (hop found (StepBy.misuses_platform name operands next callers junk e), (refl, refl))
+    own_step (Real.exhausts thread may) found =
+        (hop found (StepBy.exhausts thread may), (refl, refl))
+    own_step {thread} (Real.cleans_up value id o e) found = (_, moved c me thread found _ _ w refl,
+        (hop found (StepBy.cleans_up value id o e), (refl, refl)))
+    own_step {thread} (Real.spawn_fails {stack_size} i next callers) found = (_,
+        moved c me thread found _ _ (record w { trace = w.trace ++ [ spawn_refused stack_size ] })
+          refl,
+        (hop found (StepBy.spawn_fails i next callers), (refl, refl)))
+    own_step {thread} (Real.spawns i next callers) found =
+        let n = root (next true) in
+        let old = set c.inner me (at_node n callers) in
+        (_,
+          any_copy (old ++ [ new_thread i ])
+            (map-snoc old _
+              ∙ ap (λ all. all ++ [ RattleMachine.Thread.new_thread i ])
+                  (replaced c me thread found _))
+            (λ t.
+              subst (Accounts w.sleepers t) (doze-snoc old _ [] t)
+                (stays_up c me thread found n callers t))
+            (snoc_nonempty old _),
+          subst
+            (λ child.
+              (h : Hop c.inner w false [] (
+                live (old ++ [ new_thread i ])
+                  (record w { history = learn child (w.history.views me) w.history })))
+              × IsOwn (only_sleeps h.step) h.who)
+            (same_length c) (hop found (StepBy.spawns_thread i next callers), (refl, refl)))
+
+  abbrev pub IsLike : {before after : Real.State}
+      → Real.Step program before after
+      → (only_sleeps : Bool) → ThreadId
+      → Type 0
+  IsLike (Real.schedules _ _ me _ _ _ _) sleeps who = (sleeps ≡ false) × (who ≡ me)
+  IsLike (Real.wakes_up _ _ _ _) sleeps _ = sleeps ≡ false
+  IsLike (Real.pauses _) _ _ = Unit {0}
+
+  abbrev pub Copies : {before after : Real.State}
+      → Real.Step program before after
+      → List Thread
+      → World
+      → State
+      → Type 0
+  Copies step inner w s =
+      (h : Hop inner w (Claimed.sets_back outside step) (missed_writes step) s) × IsLike step
+        (only_sleeps h.step) h.who
+
+  pub copy_step :
+      {threads : List RealThread} {w : World} {after : Real.State}
+      (step : Real.Step program (running threads w) after) (c : Copy threads w 0)
+      → OfCopy (Copies step c.inner w) after
+  copy_step {w} {after} (Real.schedules _ _ me thread found up step) c =
+      subst
+        (λ missed.
+          OfCopy
+            (λ s.
+              (h : Hop c.inner w (Claimed.own_setback outside step) missed s) × IsOwn c me
+                (only_sleeps h.step) h.who)
+            after)
+        (misses_alike step found up) (own_step c me step (found_awake c me thread found up))
+  copy_step {w} (Real.pauses _) c = (0, c, (standing_still c.inner w c.nonempty, tt))
+  copy_step (Real.wakes_up _ _ id asleep) c =
+      let (it, n, callers, found) = asleep_dozes c id asleep in
+      (_,
+        any_copy (set c.inner id (at_node n callers)) (still_same c id it n callers found)
+          (once_up c id it n callers found) (still_nonempty c id _),
+        (hop found (StepBy.gets_up it n callers _ refl), refl))
+
+  -- ---- Finite runs
+
+  one_more : {a b c : State} → Steps program a b → Step program b c → Steps program a c
+  one_more (no_steps _) last = first_step last (no_steps _)
+  one_more (first_step step rest) last = first_step step (one_more rest last)
+
+  abbrev taken :
+      {inner : List Thread} {w : World} {back : Bool} {missed : List RattleMachine.History.Message}
+      {after : State}
+      → Hop inner w back missed after
+      → Step program (live inner w) after
+  taken h = schedules _ _ h.who h.thread h.found h.step
+
+  pub made_sure :
+      {threads : List RealThread} {w : World} {start : State} (unsure : ℕ)
+      (c : Copy threads w unsure)
+      → Steps program start (live c.inner w)
+      → (d : Copy threads w 0) × Steps program start (live d.inner w)
+  made_sure zero c steps = (c, steps)
+  made_sure {w} {start} (suc t) c steps =
+      let next = one_surer t c in
+      made_sure t next.0 (elim next.1 [
+        | inl e ↦ subst (λ all. Steps program start (live all w)) e steps
+        | inr h ↦ one_more steps (taken h.0)
+      ])
+
+  further : (start : State) (a b : Real.State) (step : Real.Step program a b)
+      → OfCopy (Steps program start) a
+      → OfCopy (Steps program start) b
+  further _ (Real.halted _ _) _ (Real.pauses _) so_far = so_far
+  further start (running _ w) b step so_far =
+      let sure = made_sure so_far.0 so_far.1 so_far.2 in
+      of_copy (Copies step sure.0.inner w) (Steps program start)
+        (λ _ h. one_more sure.1 (taken h.0)) b (copy_step step sure.0)
+
+  pub copy_steps : (start : State) {a b : Real.State} (steps : Real.Steps program a b)
+      → OfCopy (Steps program start) a
+      → OfCopy (Steps program start) b
+  copy_steps _ (Real.no_steps _) so_far = so_far
+  copy_steps start (Real.first_step step rest) so_far =
+      copy_steps start rest (further start _ _ step so_far)

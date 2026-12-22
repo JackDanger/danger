@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where each symbol is, and the bytes at each address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasFragment
+from Rattle.assembler.specs.Lemmas.Detours use loaded_directly
+from Rattle.assembler.specs.Loaded use HasText, IsLoaded, Linked, Text
+from Rattle.assembler.specs.Machine use load
+from Rattle.o3_witness.specs.Lemmas.Linking.Listing use
+    AreBytes, assembled, assembled_bytes, has_listing, joined_bytes, length-assembled,
+    little_endian_bytes, tested_bytes, total_size
+from Rattle.o3_witness.specs.Lemmas.Linking.Routines use routine_fits, routine_in, slot_size
+from Rattle.o3_witness.specs.Witness use HasNoStubs, IsSmall, sample_limits
+from Rattle.object.specs.Code use Code, distance, fill, is_close, overwrite, relocate
+from Rattle.object.specs.Lemmas.Relocate use length-relocate
+from Rattle.object.types use
+    AddressOrStub, Compare, Fill, Function, Overflow, Panic, Remainder, Runtime, Settings, Table,
+    relocation-Field as Field, relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from Rattle.tables.specs.Listings use AreListed
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId
+from RattleTables.BuiltIn use built_in_bytes
+from RattleTables.Format use first_power
+from RattleTables.Table use or_zero
+from native.Bool use eqb, ltb
+from native.List use
+    drop, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, length, lengths, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub code_address : ℕ
+code_address = 2 ^ 28
+
+-- No byte of the distance to the second trap, from a jump at the code's start, begins an
+-- instruction.
+abbrev pub trap_address : ℕ
+trap_address = code_address + 3 + 0x06060606
+
+-- Nor does a byte of the distance to this.
+abbrev pub others_address : ℕ
+others_address = code_address + 5 + 0x07070707
+
+abbrev pub cache_address : ℕ
+cache_address = 2 ^ 29
+
+abbrev pub cache_bytes : ℕ
+cache_bytes = 2 ^ 28
+
+abbrev pub stack_address : ℕ
+stack_address = 2 ^ 40
+
+abbrev pub stack_bytes : ℕ
+stack_bytes = 2 ^ 24
+
+abbrev pub trap : List ℕ
+trap = [ 0x0f, 0x0b, 0x0f, 0x0b ]
+
+-- A return, and then the settings: the cache's address and size.
+abbrev last_bytes : List ℕ
+last_bytes = [ 0xc3, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0 ]
+
+-- ## Lists of bytes
+
+overwritten_bytes :
+    (offset word : ℕ) (bytes : List ℕ) → AreBytes bytes → AreBytes (overwrite offset word bytes)
+unfolding overwrite
+overwritten_bytes offset word bytes are_bytes =
+    joined_bytes _ (drop (offset + 4) bytes)
+      (joined_bytes (take offset bytes) _ (λ i. grind (lengths, elements, are_bytes i))
+        (little_endian_bytes 4 word))
+      λ i. grind (lengths, elements, are_bytes (offset + 4 + i))
+
+filled_bytes : (field : Field) (offset place target : ℕ) (bytes : List ℕ)
+    → AreBytes bytes
+    → AreBytes (fill field offset place target bytes)
+filled_bytes (AddressOrStub gap) offset place target bytes are_bytes =
+    let direct = overwrite (offset + 3) (distance (place + 7) target) bytes in
+    let jump = overwrite (offset + 1) gap (overwrite offset 0xE9 bytes) in
+    elim (is_close (place + 7) target) as (λ close. AreBytes (cond close direct jump)) [
+      | true ↦ overwritten_bytes _ _ bytes are_bytes
+      | false ↦ overwritten_bytes _ gap _ (overwritten_bytes offset 0xE9 bytes are_bytes)
+    ]
+filled_bytes _ _ _ _ bytes are_bytes = overwritten_bytes _ _ bytes are_bytes
+
+relocated_bytes :
+    (address : Symbol → ℕ) (base : ℕ) (relocations : List (Relocation Symbol)) (bytes : List ℕ)
+    → AreBytes bytes
+    → AreBytes (relocate address base relocations bytes)
+relocated_bytes _ _ [] _ are_bytes = are_bytes
+relocated_bytes address base (r ∷ rest) bytes are_bytes =
+    relocated_bytes address base rest _ (filled_bytes r.field r.offset _ _ bytes are_bytes)
+
+found_byte : (bytes : List ℕ) (i n : ℕ)
+    → AreBytes bytes
+    → get_elem? bytes i ≡ some n
+    → (i < length bytes) × (n < 256)
+found_byte bytes i n are_bytes found =
+    grind (get_elem?-eq-none bytes {n = i}, get_elem?-eq-get_or bytes 0 {n = i}, are_bytes i)
+
+either_bytes : (test : Bool) (first second : List ℕ)
+    → AreBytes first
+    → AreBytes second
+    → AreBytes (cond test first second)
+either_bytes true _ _ are_bytes _ = are_bytes
+either_bytes false _ _ _ are_bytes = are_bytes
+
+-- The runtime's constants have the place of a routine.
+abbrev constants_slot : ℕ
+constants_slot = 258
+
+pub constants_fit :
+    AreBytes built_in_bytes
+    × (8 * first_power ≤ length built_in_bytes)
+    × (length built_in_bytes ≤ slot_size)
+unfolding built_in_bytes
+constants_fit = (tested_bytes built_in_bytes refl, omega only, omega only)
+
+mod _ (id : FunctionId) where
+  -- Every other function only returns. A symbol that nothing defines is at the start.
+  abbrev pub address_of : Symbol → ℕ
+  address_of (Function other) = cond (eqb other id) code_address others_address
+  address_of (Runtime Overflow) = trap_address
+  address_of (Runtime Panic) = trap_address + 2
+  address_of (Runtime Settings) = others_address + 1
+  address_of (Runtime Fill) = slot_size * 2
+  address_of (Runtime Compare) = slot_size * 3
+  address_of (Runtime Remainder) = slot_size * 4
+  address_of (Runtime (Table index)) = slot_size * suc (suc (suc (suc (suc (index % 256)))))
+  address_of _ = slot_size
+
+  pub is_inside :
+      (symbol : Symbol) → (slot_size ≤ address_of symbol) × (address_of symbol ≤ cache_address)
+  is_inside (Function _) = grind_qf
+  is_inside (Runtime Overflow) = omega
+  is_inside (Runtime Panic) = omega
+  is_inside _ = omega
+
+  abbrev slot_bytes : (slot : ℕ) → List ℕ
+  slot_bytes slot =
+      cond (eqb slot constants_slot) built_in_bytes
+        (assembled address_of (routine_in slot) (slot_size * slot))
+
+  in_a_slot :
+      (slot offset n : ℕ) → get_elem? (slot_bytes slot) offset ≡ some n → (0 < slot) × (n < 256)
+  unfolding routine_in assembled
+  in_a_slot zero _ _ found = absurd (cc only found)
+  in_a_slot (suc slot) offset n found = (omega only,
+      (found_byte _ offset n
+        (either_bytes (eqb (suc slot) constants_slot) _ _ constants_fit.0 (
+          assembled_bytes address_of (routine_in (suc slot)) _
+            (grind_qf only (routine_fits (suc slot)))))
+        found).1)
+
+  mod _ (code : Code) where
+    abbrev code_bytes : List ℕ
+    code_bytes = relocate address_of code_address code.relocations code.bytes
+
+    pub text : Text
+    text address =
+        cond (ltb address code_address)
+          (get_elem? (slot_bytes (address / slot_size)) (address % slot_size))
+          (cond (ltb address trap_address) (get_elem? code_bytes (address - code_address)) (
+            cond (ltb address others_address) (get_elem? trap (address - trap_address))
+              (get_elem? last_bytes (address - others_address))))
+
+    abbrev pub linked : Linked
+    linked = record {
+      text = text;
+      address = address_of;
+      start = slot_size;
+      end = cache_address;
+      has_symbol = is_inside;
+      in_user_space = omega;
+    }
+
+    pub has_routine : (slot : ℕ)
+        → (0 < slot) × (slot < 4096) × ¬ (slot ≡ constants_slot)
+        → HasFragment linked
+            (slot_size * slot)
+            (AreListed sample_limits (λ name. name) (routine_in slot))
+    unfolding text
+    has_routine slot is_slot =
+        let base = slot_size * slot in
+        let fits : total_size (routine_in slot) ≤ slot_size = grind_qf only (routine_fits slot) in
+        let size = length-assembled address_of (routine_in slot) base in
+        has_listing linked (routine_in slot) base (grind_qf only (routine_fits slot)) (omega only)
+          (omega only (is_slot, fits))
+          (record {
+            in_user_space = omega only (is_slot, fits, size);
+            byte = λ i inside.
+                let is_early : ltb (base + i) code_address ≡ true =
+                  grind_qf only (is_slot, fits, size, inside) in
+                let has_slot : (base + i) / slot_size ≡ slot = omega only (fits, size, inside) in
+                let has_offset : (base + i) % slot_size ≡ i = omega only (fits, size, inside) in
+                let is_code : eqb slot constants_slot ≡ false = grind_qf only is_slot in
+                rw (is_early, has_slot, has_offset, is_code)
+                  (get_elem?-eq-get_or (assembled address_of (routine_in slot) base) 0 inside);
+          })
+
+    pub has_constants : (index n : ℕ)
+        → get_elem? built_in_bytes index ≡ some n
+        → text (address_of (Runtime (Table 253)) + index) ≡ some n
+    unfolding text
+    has_constants index n found =
+        let address = slot_size * constants_slot + index in
+        let inside = (found_byte built_in_bytes index n constants_fit.0 found).0 in
+        let is_early : ltb address code_address ≡ true = grind_qf only (inside, constants_fit.2) in
+        let has_slot : address / slot_size ≡ constants_slot =
+          omega only (inside, constants_fit.2) in
+        let has_offset : address % slot_size ≡ index = omega only (inside, constants_fit.2) in
+        rw (is_early, has_slot, has_offset) found
+
+    pub has_trap : HasText text trap_address trap
+    unfolding text
+    has_trap = record {
+      in_user_space = omega;
+      byte = λ i inside.
+          let is_late : (ltb (trap_address + i) code_address ≡ false)
+              × (ltb (trap_address + i) trap_address ≡ false)
+              × (ltb (trap_address + i) others_address ≡ true) =
+            grind_qf only inside in
+          let has_offset : trap_address + i - trap_address ≡ i = omega only in
+          rw (is_late.0, is_late.1, is_late.2, has_offset) (get_elem?-eq-get_or trap 0 inside);
+    }
+
+    pub has_return : HasText text others_address [ 0xc3 ]
+    unfolding text
+    has_return = record {
+      in_user_space = omega;
+      byte = λ i inside. let is_first : i ≡ 0 = omega only inside in rw is_first;
+    }
+
+    pub settings_are_there : (address : ℕ)
+        → others_address ≤ address
+        → address < others_address + 17
+        → is_some (text address) ≡ true
+    unfolding text
+    settings_are_there address above below =
+        let is_last : (ltb address code_address ≡ false)
+            × (ltb address trap_address ≡ false)
+            × (ltb address others_address ≡ false) =
+          grind_qf only above in
+        let inside : address - others_address < length last_bytes = omega only (above, below) in
+        rw (is_last.0, is_last.1, is_last.2, get_elem?-eq-get_or last_bytes 0 inside)
+
+    pub settings_hold :
+        (load 8 (others_address + 1) (λ address. or_zero (text address)) ≡ cache_address)
+        × (load 8 (others_address + 1 + 8) (λ address. or_zero (text address)) ≡ cache_bytes)
+    unfolding text load
+    settings_hold = (refl, refl)
+
+    mod _ (is_small : IsSmall code) where
+      length-code_bytes : length code_bytes ≡ length code.bytes
+      length-code_bytes =
+          length-relocate address_of code_address code.relocations code.bytes is_small.are_inside
+
+      code_at : (i : ℕ) → i ≤ length code.bytes → text (code_address + i) ≡ get_elem? code_bytes i
+      unfolding text
+      code_at i inside =
+          let is_between : (ltb (code_address + i) code_address ≡ false)
+              × (ltb (code_address + i) trap_address ≡ true) =
+            grind_qf only (inside, is_small.is_short) in
+          let has_offset : code_address + i - code_address ≡ i = omega only in
+          rw (is_between.0, is_between.1, has_offset)
+
+      pub has_no_stubs : HasNoStubs linked code_address code
+      has_no_stubs =
+          (record {
+            in_user_space = omega only (is_small.is_short, length-code_bytes);
+            byte = λ i inside.
+                code_at i (omega only (inside, length-code_bytes))
+                ∙ get_elem?-eq-get_or code_bytes 0 inside;
+          },
+            omega only)
+
+      pub has_code : IsLoaded linked code_address code
+      has_code =
+          loaded_directly code (omega only is_small.is_short) has_no_stubs.0 λ _. has_no_stubs.1
+
+      pub nothing_follows : text (code_address + length code.bytes) ≡ none
+      nothing_follows =
+          code_at _ omega ∙ get_elem?-eq-none code_bytes (omega only length-code_bytes)
+
+      pub text_is_low : (address n : ℕ)
+          → text address ≡ some n
+          → (4096 ≤ address) × (address < cache_address) × (n < 256)
+      unfolding text
+      text_is_low address n found = grind_qf only (found,
+          in_a_slot (address / slot_size) (address % slot_size) n,
+          found_byte code_bytes (address - code_address) n (
+            relocated_bytes address_of code_address code.relocations code.bytes is_small.are_bytes),
+          found_byte trap (address - trap_address) n (tested_bytes trap refl),
+          found_byte last_bytes (address - others_address) n (tested_bytes last_bytes refl))

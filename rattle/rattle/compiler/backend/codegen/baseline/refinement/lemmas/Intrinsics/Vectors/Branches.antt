@@ -1,0 +1,94 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that goes one of two ways in each lane.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use Fragment, Placement, ◌▹◌
+from Rattle.assembler.specs.Machine use
+    Core, compared, is_known, set_flags, source_access, source_word, test
+from Rattle.x64_refinement.specs.Instructions use Condition, Equal, Rax, Register, Source
+from Rattle.x64_refinement.specs.Internal.Codegen use JumpWhen, small
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use Either, IfActive
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayAccess, at_address, go, go_branch, go_jump, the_context
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Fetching use AtLane
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Masks use run_test_mask
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Vectors use is_active
+from RattleLanguage.Syntax use Mask, Ty
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (to : ℕ) where
+  abbrev pub Rejoins : (end : ℕ) → Type 0
+  Rejoins end =
+      (tree : Computation) (h : Heap) (t : Core) → At aim tree h to t → At aim tree h end t
+
+  -- The code is at the start of this way, which ends by going on.
+  abbrev pub Takes : Computation → Heap → Fragment → Core → Type 0
+  Takes tree h way t = (start end : ℕ) → way at start end → Rejoins end → At aim tree h start t
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_either :
+      (before first second : Fragment) (left : Register) (condition : Condition) (right : Source)
+      → Either
+          (λ otherwise. before ▹ JumpWhen left condition right otherwise)
+          first second at from to
+      → ((middle : ℕ)
+          → before at from middle
+          → ((t : Core)
+              → MayAccess this h (source_access right t)
+              → let flags = compared (t.register left) (source_word right t) in
+                is_known condition flags ≡ true
+                → (test condition flags ≡ false → Takes at aim to tree h first (set_flags flags t))
+                → (test condition flags ≡ true → Takes at aim to tree h second (set_flags flags t))
+                → At aim tree h middle t)
+          → At aim tree h from s)
+      → At aim tree h from s
+  run_either _ _ _ _ condition _ labeled rest =
+      let code = labeled.code.code in
+      let jumps = code.first.rest in
+      let after_first = code.rest.rest in
+      let otherwise = after_first.rest in
+      let finished = otherwise.rest.rest in
+      rest _ code.first.first λ t may_read known if_not if_so. go jumps.first tt may_read refl (
+        go_branch condition labeled.label jumps.rest known
+          (λ holds.
+            at_address (otherwise.first.0 ∙ sym otherwise.first.1)
+              (if_so holds _ _ otherwise.rest.first λ _ _ _ next. at_address finished.0 next))
+          λ fails. if_not fails _ _ code.rest.first λ _ _ _ next.
+            go_jump labeled.code.label after_first.first
+              (at_address (finished.0 ∙ sym finished.1) next))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} {loop count lane : ℕ}
+    (here : AtLane aim scope locals loop count lane)
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) where
+  pub run_if_active :
+      (destination : Ty) (nans : ℕ) (mask : Mask) (first second : Fragment) (active : Bool)
+      → IfActive this.plan loop mask first second at from to
+      → is_active (the_context this) locals destination nans mask count lane ≡ some active
+      → ((t : Core)
+          → Ready scope scope.bottom locals h.shared (kept t)
+          → Takes at aim to tree h (cond active first second) t)
+      → At aim tree h from s
+  run_if_active destination nans mask first second active code is_it rest =
+      run_either at to _ first second Rax Equal (small 0) code λ middle tests goes.
+        run_test_mask at middle here ready active
+          (λ t still has_bit.
+            let tested = set_flags (compared (t.register Rax) 0) t in
+            goes t tt refl
+              (λ differs.
+                let is_on : active ≡ true = grind_qf only (differs, has_bit) in
+                subst (λ it. Takes at aim to tree h (cond it first second) tested) is_on
+                  (rest tested still))
+              λ same.
+                let is_off : active ≡ false = grind_qf only (same, has_bit) in
+                subst (λ it. Takes at aim to tree h (cond it first second) tested) is_off
+                  (rest tested still))
+          destination nans mask tests is_it

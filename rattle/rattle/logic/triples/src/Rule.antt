@@ -1,0 +1,327 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The fold that gives a tree's triple: one rule for each kind of node.
+
+mod Rule {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use
+    Assertion, Objective, Resources, emp, exists₁, seen, upd, ◌-∗◌, ◌at◌, ◌∗◌
+from RattleAssertions.Derived {𝓁} use never, ◌or◌
+from RattleAssertions.Quantifiers use exists, for_any, given, truth
+from RattleAssertions.Views use no_accesses, ◌⊆◌
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Request, RequestAnswer, abort, await_reply, on_memory, on_world, reserve,
+    spawn, system_call, wait
+from RattleDenotation.Platform use OpenCall
+from RattleGuarantees.Calls use calls_of
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use bind
+from RattleLanguage.Target use is_report
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Fairness use passed_over
+from RattleMachine.Machine use awaken
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.World use RequestChoice, World, perform, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, done, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Tree use Node, Tree, choose, fault, op, ret, ◌⊕◌
+from RattleTriples.Fold use Allows, CanCall, Fold, Includes, MayAbort, counts_as, may_deadlock
+from RattleTriples.Measure use Measure
+from RattleTriples.Memory {𝓁} use
+    Machine, Sleep, all_joined, enrolled, has_stake, obligations, thread_start, vacant
+from RattleTriples.Milestones {𝓁} use free, may_end, visible
+from RattleTriples.Outside use ExitsAs, is_setback, with_result
+from RattleTriples.State {𝓁} use machine_state
+from RattleTriples.State.Sleep {𝓁} use ticket
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A function's tree, with its calls left open.
+abbrev pub Code : Type 0 → Type 0
+Code = Tree (Op ⊕ Call)
+
+abbrev pub Operation : Type 0
+Operation = (Op ⊕ Call).Operation
+
+abbrev pub Answer : Operation → Type 0
+Answer = (Op ⊕ Call).Answer
+
+-- Who runs some code, and which kind of triple is claimed of it.
+pub record Claim : Type 0 where
+  pub thread : ThreadId
+  pub fold : Fold
+
+-- What all of a program's proofs share: its invariants, and its table of contracts.
+pub record Logic ⦃R : Resources⦄ : Type (𝓁 + 2) where
+  -- What holds between steps: borrows and invariants, and then stored laws, which are about them.
+  pub world : Assertion
+  pub outer : Assertion
+  pub objective : Objective (world ∗ outer)
+  -- Each ghost of a call is one contract that the caller may pick.
+  pub Ghost : Invocation → Type (𝓁 + 1)
+  pub fold : (invocation : Invocation) → Ghost invocation → Fold
+  pub pre : ThreadId → (invocation : Invocation) → Ghost invocation → Assertion
+  pub post : ThreadId → (invocation : Invocation) → Ghost invocation → Value → Assertion
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub IsDefined : ThreadId → Request → World → Type 0
+  IsDefined me request w =
+      (choice : RequestChoice request) → ¬ (perform D.target me request choice w ≡ undefined)
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ where
+  -- One way for the machine to answer a request.
+  pub record Reply (me : ThreadId) (request : Request) (w : World) : Type 0 where
+    pub choice : RequestChoice request
+    pub answer : RequestAnswer request
+    pub after : World
+    pub performed : perform D.target me request choice w ≡ done (answer, after)
+    pub grows : w.history.views me ⊆ after.history.views me
+
+  -- With n setbacks left, an answer that is one uses it up.
+  mod _ (n : ℕ) (request : Request) (choice : RequestChoice request) where
+    -- A setback is an answer that is assumed to come only finitely often, and n of them are left.
+    abbrev pub CanAfford : Type 0
+    CanAfford = cond (is_setback M.outside request choice) (0 < n) (Unit {0})
+
+    abbrev pub left_after : ℕ
+    left_after = cond (is_setback M.outside request choice) (n - 1) n
+
+  mod _ (me : ThreadId) (name : String) (operands : List Value) (w : World) where
+    abbrev pub started : (junk : ℕ → ℕ) → Result (OpenCall × World)
+    started junk = start_call D.target me (M.system_calls name) name operands junk w
+
+    abbrev pub IsDefinedCall : Type 0
+    IsDefinedCall = (junk : ℕ → ℕ) → ¬ (started junk ≡ undefined)
+
+    -- One way for a system call's request to go.
+    pub record CallStart : Type 0 where
+      pub junk : ℕ → ℕ
+      pub call : OpenCall
+      pub after : World
+      pub performed : started junk ≡ done (call, after)
+      pub grows : w.history.views me ⊆ after.history.views me
+
+-- One thing that a thread may do with its thread locals, once it has returned.
+pub record Cleanup (me : ThreadId) (w : World) : Type 0 where
+  pub block : BlockId
+  pub operation : MemoryOp
+  pub chosen : bind (get_elem? w.memory block) (cleanup me block) ≡ some operation
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  -- All that no thread owns.
+  abbrev pub everything : World → ℕ → Assertion
+  everything w n = (L.world ∗ L.outer) ∗ machine_state w n
+
+  -- P, after a ghost step.
+  unfoldable pub shift : Assertion → Assertion
+  shift P = for_any λ (s : World × ℕ). everything s.0 s.1 -∗ upd (everything s.0 s.1 ∗ P)
+
+  -- The request is defined, and each answer restores everything and leaves Φ. Only answers that pass
+  -- over no write below `horizon` count.
+  abbrev pub fresh_replies : (horizon : ℕ)
+      → ThreadId
+      → (request : Request) → World
+      → ℕ
+      → (RequestAnswer request → Assertion)
+      → Assertion
+  fresh_replies horizon me request w n Φ = given (IsDefined me request w) (
+      for_any
+        λ (z : (r : Reply me request w) × NoneBelow horizon (passed_over w request r.choice)
+            × CanAfford n request r.choice).
+          upd (
+            everything z.0.after (left_after n request z.0.choice)
+            ∗ Φ z.0.answer at z.0.after.history.views me))
+
+  abbrev pub performs_from :
+      (horizon : ℕ) → Claim → (request : Request) → (RequestAnswer request → Assertion) → Assertion
+  performs_from horizon c request Φ = exists λ V.
+      (for_any λ (s : (w : World) × ℕ × V ⊆ w.history.views c.thread).
+          everything s.0 s.1 -∗ upd (fresh_replies horizon c.thread request s.0 s.1 Φ))
+        at no_accesses
+      ∗ seen V
+
+  -- In any state, the request is defined and every answer leaves Φ at the thread's new view.
+  unfoldable pub acts :
+      Claim → (request : Request) → (RequestAnswer request → Assertion) → Assertion
+  acts c request Φ = exists λ horizon. visible horizon ∗ performs_from horizon c request Φ
+
+  -- ---- Sleeping
+
+  -- Partial code may sleep for good, if its thread owes nothing.
+  abbrev pub AllowsResting : Claim → Sleep → Type 0
+  AllowsResting c s = (may_deadlock c.fold ≡ true) × (s.owes ≡ [])
+
+  -- It is owed a wake, or else it may stay at this wait for good.
+  abbrev pub may_sleep : Claim → Assertion
+  may_sleep c =
+      exists
+        λ (z : Sleep × Bool). ticket c.thread z.0 z.1 ∗ cond z.1 emp (truth (AllowsResting c z.0))
+
+  -- It didn't fall asleep at all.
+  abbrev pub stays_awake : ThreadId → Assertion
+  stays_awake me = exists (obligations me)
+
+  abbrev pub on_waking : ThreadId → Assertion → Assertion
+  on_waking me P =
+      for_any λ (s : World × ℕ). everything s.0 s.1 -∗ upd (everything (awaken me s.0) s.1 ∗ P)
+
+  -- What a thread needs after a wait: P once it wakes, and with no timeout, the right to sleep.
+  abbrev pub dozes : Claim → (has_timeout : Bool) → Assertion → Assertion
+  dozes c has_timeout P = for_any λ (side : Option (has_timeout ≡ false)). elim side [
+    | none ↦ on_waking c.thread P
+    | some _ ↦ stays_awake c.thread or may_sleep c
+  ]
+
+  abbrev pub afterwards : Claim → Request → Assertion → Assertion
+  afterwards c (wait _ _ has_timeout) P = dozes c has_timeout P
+  afterwards _ _ P = P
+
+  -- The thread may wait for a reply for good, since it owes no wake-up.
+  abbrev pub rests_in_call : Claim → Assertion
+  rests_in_call c = given (may_deadlock c.fold ≡ true) (obligations c.thread [])
+
+  abbrev pub beforehand : Claim → Request → Assertion → Assertion
+  beforehand c (await_reply call) P =
+      for_any λ (side : Option (M.outside.may_hang call.request ≡ true)). elim side [
+        | none ↦ P
+        | some _ ↦ rests_in_call c
+      ]
+  beforehand _ _ P = P
+
+  unfoldable pub performs :
+      Claim → (request : Request) → (RequestAnswer request → Assertion) → Assertion
+  performs c request Φ =
+      beforehand c request (acts c request λ answer. afterwards c request (Φ answer))
+
+  abbrev pub meets_row :
+      ThreadId → (invocation : Invocation) → L.Ghost invocation → (Value → Assertion) → Assertion
+  meets_row runner invocation z Φ =
+      L.pre runner invocation z ∗ for_any λ v. L.post runner invocation z v -∗ Φ v
+
+  -- A callee with no measure may recur for good, so its thread has to owe nothing.
+  abbrev pub entering : ThreadId → (callee : Option Measure) → Assertion → Assertion
+  entering runner none P = free runner P
+  entering _ (some _) P = P
+
+  -- The thread `runner` makes a call, by one of the callee's contracts.
+  abbrev pub calls : Fold → (runner : ThreadId) → Invocation → (Value → Assertion) → Assertion
+  calls fold runner invocation Φ = exists₁ λ (z : L.Ghost invocation).
+      given (CanCall fold (L.fold invocation z))
+        (entering runner (L.fold invocation z).measure (meets_row runner invocation z Φ))
+
+  -- A new thread's first call, which may be partial under a total parent.
+  abbrev pub starts : Fold → (runner : ThreadId) → Invocation → (Value → Assertion) → Assertion
+  starts fold runner invocation Φ = exists₁ λ (z : L.Ghost invocation).
+      given (Includes fold (L.fold invocation z)) (meets_row runner invocation z Φ)
+
+  -- ---- System calls
+
+  -- A request stops the program, or else the thread waits for its reply.
+  abbrev pub after_request : Claim → World → (ℤ → Assertion) → OpenCall → Assertion
+  after_request c w Φ call =
+      cond call.row.exits (truth (ExitsAs M.Final w.trace)) (performs c (await_reply call) Φ)
+
+  mod _ (c : Claim) (name : String) (operands : List Value) where
+    abbrev pub call_starts : World → ℕ → (ℤ → Assertion) → Assertion
+    call_starts w n Φ = given (IsDefinedCall c.thread name operands w) (
+        for_any λ (r : CallStart c.thread name operands w). upd (
+          everything r.after n
+          ∗ after_request c r.after Φ r.call at r.after.history.views c.thread))
+
+    -- Like `acts`, for a system call's request.
+    unfoldable pub asks : (ℤ → Assertion) → Assertion
+    asks Φ = exists λ V.
+        (for_any λ (s : (w : World) × ℕ × V ⊆ w.history.views c.thread).
+            everything s.0 s.1 -∗ upd (call_starts s.0 s.1 Φ))
+          at no_accesses
+        ∗ seen V
+
+  -- `once_allowed` adds the case for a spawn, which is defined with this.
+  abbrev pub unless_spawn : Claim → (o : Operation) → (Answer o → Assertion) → Assertion
+  unless_spawn c (inl (abort kind)) Φ = truth (MayAbort c.fold kind)
+  -- A program that may not panic never reaches a report.
+  unless_spawn c (inl (system_call name operands)) Φ =
+      for_any λ (_ : is_report name ≡ true → M.fold.may_abort ≡ true). asks c name operands Φ
+  unless_spawn c (inl (on_world request)) Φ = performs c request Φ
+  unless_spawn c (inl (reserve _)) Φ = Φ tt
+  unless_spawn c (inl (spawn _ _)) Φ = never
+  unless_spawn c (inr invocation) Φ = calls c.fold c.thread invocation Φ
+
+  -- ---- The end of a thread
+
+  abbrev pub may_return : Value → World → Assertion
+  may_return result w =
+      for_any λ n. everything w n -∗ truth (M.Final (with_result result) (calls_of w.trace))
+
+  -- `main` may end the program now and has handed in every share. A thread owes at most a farewell.
+  abbrev pub may_stop : Claim → Value → World → Assertion
+  may_stop c result w =
+      cond (eqb c.thread 0) (may_return result w ∗ all_joined) emp ∗ may_end c.thread
+
+  abbrev pub stops_or_cleans : (c : Claim)
+      → Value
+      → (rest : Assertion) (w : World) → ℕ
+      → Option (Cleanup c.thread w)
+      → Assertion
+  stops_or_cleans c result rest w n none = machine_state w n ∗ may_stop c result w
+  stops_or_cleans c result rest w n (some next) = upd (
+      machine_state w n
+      ∗ shift (
+          given (Allows c.fold (on_memory next.operation))
+            (unless_spawn c (inl (on_memory next.operation)) λ _. rest)))
+
+  -- It may stop now, or free a thread local and go on, at most this many times.
+  abbrev pub finishes_in : (cleanups : ℕ) → Claim → Value → Assertion
+  finishes_in zero c result = never
+  finishes_in (suc more) c result = shift (
+      for_any λ (s : (w : World) × ℕ × Option (Cleanup c.thread w)).
+        machine_state s.0 s.1 -∗ stops_or_cleans c result (finishes_in more c result) s.0 s.1 s.2)
+
+  -- What a thread needs once its first function has returned.
+  unfoldable pub finishes : Claim → Value → Assertion
+  finishes c result = exists λ cleanups. finishes_in cleanups c result
+
+  -- ---- The fold
+
+  -- The child gets the callee's precondition, and is enrolled. A spawn may fail, and then the parent
+  -- keeps everything.
+  abbrev pub spawns :
+      Fold → Invocation → (Bool → Assertion) → Option ((child : ThreadId) × 0 < child) → Assertion
+  spawns fold invocation Φ none = Φ false
+  spawns fold invocation Φ (some (child, _)) =
+      thread_start child ∗ has_stake child vacant
+      -∗ shift (
+          (enrolled child
+            ∗ starts fold child invocation (finishes (record { thread = child; fold = fold })))
+          ∗ Φ true)
+
+  abbrev pub once_allowed : Claim → (o : Operation) → (Answer o → Assertion) → Assertion
+  once_allowed c (inl (spawn invocation _)) Φ = for_any (spawns c.fold invocation Φ)
+  once_allowed c o Φ = unless_spawn c o Φ
+
+  abbrev pub MayDo : Fold → Operation → Type 0
+  MayDo fold (inl o) = Allows fold (counts_as o)
+  MayDo _ (inr _) = Unit {0}
+
+  -- The fold allows the operation, and the thread owns what it takes.
+  abbrev pub operation_rule : Claim → (o : Operation) → (Answer o → Assertion) → Assertion
+  operation_rule c o Φ = given (MayDo c.fold o) (once_allowed c o Φ)
+
+  abbrev pub node_rule : {A : Type 0}
+      → Claim
+      → (post : A → Assertion) (child : Code A → Assertion) → Node (Op ⊕ Call) A (Code A)
+      → Assertion
+  node_rule c post child (ret a) = post a
+  node_rule c post child fault = never
+  node_rule c post child (choose _ next) = for_any λ choice. child (next choice)
+  node_rule c post child (op o next) = operation_rule c o λ answer. child (next answer)

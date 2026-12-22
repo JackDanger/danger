@@ -1,0 +1,442 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls and returns.
+
+pub mod Sending
+pub mod Resuming
+pub mod Leaving
+pub mod Handing
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.flat_emission.specs.Internal use
+    Call, Holds, IsOpen, Never, StepsFrom, frame, function, scene, stopped, stuck
+from Rattle.flat_emission.specs.Lemmas.Calls.Handing use
+    Called, IsAtCallee, calls_descriptor, calls_pointer, calls_symbol, jumps_to_symbol,
+    jumps_to_trap, tests_stack
+from Rattle.flat_emission.specs.Lemmas.Calls.Leaving use leaving_leads
+from Rattle.flat_emission.specs.Lemmas.Calls.Resuming use keys, resumes, returned
+from Rattle.flat_emission.specs.Lemmas.Calls.Sending use HasSent, acts_once_sent, sends, settling
+from Rattle.flat_emission.specs.Lemmas.Keys use keyed_is_word, sent_is_keyed
+from Rattle.flat_emission.specs.Lemmas.Lines use
+    AreAt, back_is_at, front_is_at, head_is_at, processor
+from Rattle.flat_emission.specs.Lemmas.Processor use Leads, ShownAt
+from Rattle.flat_emission.specs.Lemmas.Seeing use Matches, matches_shown
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, after_call, calls, returns, stack_words, step, word_for
+from Rattle.flat_ir.specs.Program use
+    indirect_call, jump, nothing, op_at, parameter_keys, result_keys, symbol_at, symbol_call
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Selected use
+    EndsWith, Sends, call_lines, calling_from_frame, checking, due, epilogue, moving_rsp, sent_word
+from Rattle.flat_machine.specs.Internal.Shows use Waiting
+from Rattle.flat_machine.specs.Lines use Line, call_to, jump_to
+from Rattle.flat_machine.specs.Live use goes_on, is_last, is_unreachable, returns_here
+from Rattle.flat_rules.specs.Lemmas.Giving use found_at
+from Rattle.o3_emission.specs.Lemmas.Runs use runs_then
+from Rattle.o3_interface.specs.Boundary use HasReturned, IsReadyFor
+from Rattle.o3_interface.specs.Emitted use Performs, Runs
+from Rattle.o3_interface.specs.Frame use GrantsSpills
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.o3_interface.specs.Names use
+    Action, atomic, barrier, is_jump, may_overflow, thread_offset, to_descriptor, to_pointer,
+    to_symbol
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Bytes, Junk, call
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use Flags
+from Rattle.x64.types use AluOp
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLanguage.Options use any
+from RattleLemmas.Processor use IsWellFormed, set_flags
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub any_at : (test : Op → Bool) (ops : List Op) (position : ℕ)
+    → position < length ops
+    → test (get_or ops position nothing) ≡ true
+    → any test ops ≡ true
+any_at _ [] _ never _ = absurd (omega only never)
+any_at _ (_ ∷ _) zero _ holds = grind_qf only holds
+any_at test (_ ∷ rest) (suc position) inside holds =
+    grind_qf only (any_at test rest position (omega only inside) holds)
+
+only_unreachable :
+    (kind : Kind) → is_unreachable (record nothing { kind = kind }) ≡ true → kind ≡ Kind.Unreachable
+only_unreachable Kind.Unreachable _ = refl
+only_unreachable _ never = absurd (cc only never)
+
+mod _ (it : Call) (rank : ℕ) (held : Held) (bytes : Bytes) (cpu : Cpu Registers) (number stack : ℕ)
+    (words : List ℕ) (next : List ℕ → State) (Then : Cpu Registers → Type 0) where
+  -- The code gets to the callee, and the invariant holds once the callee is back.
+  performs_jump : (action : Action)
+      → is_jump action ≡ true
+      → (scene it).names.callee number ≡ jump action stack
+      → ((readable writable : ℕ → Bool)
+          → GrantsSpills (frame it) readable writable
+          → IsReadyFor (frame it) (jump action stack) words action readable bytes
+          → Runs (scene it) readable writable (IsAtCallee it action stack words bytes Then) 0 cpu)
+      → ((results : List ℕ) (before after : Cpu Registers)
+          → Then before
+          → HasReturned (frame it) (jump action stack) words before results after
+          → AreBytes after.bytes
+          → (new_rank : ℕ) × Holds it (Never it) new_rank (next results) after.bytes after)
+      → Performs
+          (frame it)
+          (function it)
+          (Holds it (Never it))
+          rank held bytes cpu
+          (call number words λ results _. next results)
+  performs_jump (atomic _ _) never _ _ _ = cc
+  performs_jump thread_offset never _ _ _ = cc
+  performs_jump barrier never _ _ _ = cc
+  performs_jump _ _ named leads comes_back = rw named λ readable writable grants ready.
+      runs_then (leads readable writable grants ready) λ _ before _ (moved, shows, jumped, then).
+        Runs.arrives (
+          inr ((shows, jumped), λ _. moved,
+            λ results after _ back _ _ _. Runs.assumes λ sane _.
+              let (new_rank, holds) = comes_back results before after then back sane.has_bytes in
+              Runs.arrives (λ _. 0, new_rank, inl omega, holds)))
+
+still_open :
+    {it : Call} {core : Core} → IsOpen it core → (flags : Flags) → IsOpen it (set_flags core flags)
+still_open opened _ = record {
+  entered = opened.entered;
+  sane = opened.sane;
+  has_rsp = opened.has_rsp;
+  is_above_limit = opened.is_above_limit;
+  reserved = opened.reserved;
+  has_return_address = opened.has_return_address;
+  has_saved = opened.has_saved;
+  keeps_others = opened.keeps_others;
+}
+
+sent_are_words : (it : Call) (core : Core)
+    → IsWellFormed core
+    → (list : List ℕ) → AreWords (map (sent_word it.setup core) list)
+sent_are_words _ _ _ [] _ = omega only
+sent_are_words it core fits (key ∷ _) zero =
+    rw (sent_is_keyed it.setup core key) (keyed_is_word core (core.gpr 4) key fits)
+sent_are_words it core fits (_ ∷ rest) (suc index) = sent_are_words it core fits rest index
+
+mod _ (it : Call) (now : State) where
+  abbrev op : Op
+  op = op_at it.setup.program now.position
+
+  abbrev before : Waiting
+  before = it.selected.waiting now.position
+
+  abbrev lines : List Line
+  lines = it.selected.own now.position
+
+  abbrev after : Waiting
+  after = it.selected.waiting (suc now.position)
+
+  abbrev stack : ℕ
+  stack = stack_words now.outgoing
+
+  abbrev callee : ℕ
+  callee =
+      cond (eqb op.x 1 || eqb op.x 2) (indirect_call (eqb op.x 2) stack) (symbol_call op.c stack)
+
+  abbrev resumes_at : ℕ
+  resumes_at = cond (eqb op.x 3) (length it.setup.program.ops) (suc now.position)
+
+  -- What the call does once its words are settled in `state`.
+  abbrev calling : State → List ℕ → Move
+  calling state words = calls callee words λ results.
+      record (after_call it.setup.program it.setup.placement state) {
+        position = resumes_at;
+        incoming = word_for result_keys results;
+      }
+
+  mod _ (kind : op.kind ≡ Kind.Call) (inside : now.position < length it.setup.program.ops) where
+    may_call : eqb op.x 3 ≡ false → it.setup.placement.may_call ≡ true
+    may_call comes_back =
+        it.setup.is_allocated.is_laid_out.may_call
+        ∙ any_at returns_here it.setup.program.ops now.position inside (rw (kind, comes_back) refl)
+
+    is_allowed : eqb op.x 3 || it.setup.placement.may_call ≡ true
+    is_allowed = grind_qf only may_call
+
+    is_framed :
+        eqb op.x 3 ≡ false
+        → (is_last it.setup.program now.position ≡ false) ⊎ (eqb op.x 0 ≡ false)
+        → it.setup.layout.is_framed ≡ true
+    is_framed comes_back needs =
+        it.setup.is_allocated.is_laid_out.frames_calls now.position (rw (kind, comes_back) refl)
+          (grind_qf only needs)
+
+    symbol_fits : op.c < 2 ^ 32
+    symbol_fits =
+        let shaped = it.setup.is_shaped in
+        let first : (op_at it.setup.program 0).kind ≡ Kind.Constant =
+          ap (λ (own : Op). own.kind) (found_at it.setup.program 0 _ shaped.starts_with_any) in
+        let later : 0 < now.position = elim (ℕ_discrete now.position 0) [
+          | yes same ↦ absurd (cc only (same, first, kind))
+          | no other ↦ omega only other
+        ] in
+        grind_qf only (shaped.are_valid now.position later)
+
+  names_pointer : eqb op.x 1 ≡ true → (scene it).names.callee callee ≡ jump to_pointer stack
+  names_pointer is_it =
+      let other : eqb op.x 2 ≡ false = grind_qf only is_it in
+      let number = 2 + 4 * (0 + 2 * stack) in
+      let parts : (number % 4 ≡ 2) × (number / 4 % 2 ≡ 0) × (number / 4 / 2 ≡ stack) = omega in
+      rw (is_it, other, parts.0, parts.1, parts.2)
+
+  names_descriptor : eqb op.x 2 ≡ true → (scene it).names.callee callee ≡ jump to_descriptor stack
+  names_descriptor is_it =
+      let other : eqb op.x 1 ≡ false = grind_qf only is_it in
+      let number = 2 + 4 * (1 + 2 * stack) in
+      let parts : (number % 4 ≡ 2) × (number / 4 % 2 ≡ 1) × (number / 4 / 2 ≡ stack) = omega in
+      rw (is_it, other, parts.0, parts.1, parts.2)
+
+  names_symbol :
+      eqb op.x 1 ≡ false
+      → eqb op.x 2 ≡ false
+      → op.c < 2 ^ 32
+      → (scene it).names.callee callee ≡ jump (to_symbol (symbol_at it.setup.program op.c)) stack
+  names_symbol not_pointer not_descriptor fits =
+      let number = 1 + 4 * (op.c + 2 ^ 32 * stack) in
+      let parts : (number % 4 ≡ 1) × (number / 4 % 2 ^ 32 ≡ op.c) × (number / 4 / 2 ^ 32 ≡ stack) =
+        omega only fits in
+      rw (not_pointer, not_descriptor, parts.0, parts.1, parts.2)
+
+  mod _ (kind : op.kind ≡ Kind.Call) (waits : goes_on op ≡ true → after ≡ due it.setup now.position)
+      (junk : Junk) (line : ℕ) (core : Core) (cpu : Cpu Registers)
+      (shown : ShownAt (processor it) (it.behaves.address line) core cpu) (rank : ℕ) (held : Held)
+      (bytes : Bytes) (matches : Matches it bytes core) where
+    abbrev words : List ℕ
+    words = map (sent_word it.setup core) (keys it now)
+
+    abbrev Sent : List Line → Type 0
+    Sent last = HasSent it now (keys it now) junk line last core
+
+    abbrev Calls : Type 0
+    Calls =
+        Performs (frame it) (function it) (Holds it (Never it)) rank held bytes cpu
+          (call callee words λ results _. returned it now junk resumes_at results)
+
+    -- Nothing follows a call that never returns.
+    stops : {last : List Line} (results : List ℕ) (back : Cpu Registers)
+        → Sent last
+        → eqb op.x 3 ≡ true
+        → (new_rank : ℕ) × Holds it
+            (Never it)
+            new_rank
+            (returned it now junk resumes_at results)
+            back.bytes back
+    stops _ _ sent is_last =
+        rw is_last (40, (λ _ _. refl, inl (omega, stopped (omega, sent.does_not_give_up))))
+
+    ends_here : {last : List Line} (results : List ℕ) (back : Cpu Registers)
+        → Sent last
+        → eqb op.x 3 || is_last it.setup.program now.position ≡ true
+        → (new_rank : ℕ) × Holds it
+            (Never it)
+            new_rank
+            (returned it now junk resumes_at results)
+            back.bytes back
+    ends_here results back sent ends = by_cases (eqb op.x 3) (stops results back sent) λ comes_back.
+        (2 * (length it.setup.program.ops - suc now.position) + 40,
+          rw comes_back (λ _ _. refl,
+            inl (omega only,
+              stuck
+                (only_unreachable _ (grind_qf only (ends, comes_back)), sent.does_not_give_up))))
+
+    calls_by : (action : Action) (last : Line)
+        → Sent [ last ]
+        → is_jump action ≡ true
+        → (scene it).names.callee callee ≡ jump action stack
+        → ((readable writable : ℕ → Bool)
+            → GrantsSpills (frame it) readable writable
+            → IsReadyFor (frame it) (jump action stack) words action readable bytes
+            → Leads
+                (processor it)
+                readable writable
+                (IsAtCallee it action stack words bytes
+                  (Called it (it.behaves.address (suc line)) core))
+                0
+                (it.behaves.address line)
+                core)
+        → Calls
+    calls_by action last sent jumps named leads =
+        performs_jump it rank held bytes cpu callee stack words _ _ action jumps named
+          (λ readable writable grants ready.
+            (leads readable writable grants ready).out 0 cpu omega shown)
+          λ results at_callee back called has_returned are_bytes.
+            by_cases (eqb op.x 3) (stops results back sent) λ comes_back.
+              (2 * (length it.setup.program.ops - suc now.position) + 40,
+                rw comes_back (
+                  by_cases (is_last it.setup.program now.position)
+                    (λ ends. (λ _ _. refl,
+                      inl (omega only, stuck (only_unreachable _ ends, sent.does_not_give_up))))
+                    λ is_followed.
+                      resumes it now junk line last core sent kind comes_back is_followed action
+                        words results at_callee back called has_returned are_bytes
+                        (waits (grind_qf only (kind, comes_back)))))
+
+    -- Such a call is direct.
+    is_early : (eqb op.x 3 ≡ false) × (eqb op.x 0 ≡ false) → it.setup.layout.checks_late ≡ false
+    is_early indirect =
+        by_cases it.setup.layout.checks_late
+          (λ late.
+            let waits = (it.setup.is_allocated.is_laid_out.waits late).1 now.position in
+            absurd (grind_qf only (rw kind at waits, indirect)))
+          λ early. early
+
+    calls_late :
+        let symbol = symbol_at it.setup.program op.c in
+        it.setup.layout.is_framed ≡ true
+        → it.setup.layout.checks_late ≡ true
+        → (scene it).names.callee callee ≡ jump (to_symbol symbol) stack
+        → Sent (calling_from_frame true symbol)
+        → Calls
+    calls_late framed late named sent =
+        let symbol = symbol_at it.setup.program op.c in
+        let waits = rw kind at ((it.setup.is_allocated.is_laid_out.waits late).1 now.position) in
+        let are_words = sent_are_words it core sent.fits (keys it now) in
+        rw named λ readable writable grants _.
+          by_cases (may_overflow (to_symbol symbol))
+            (λ may.
+              let listed = rw may at sent.are_at in
+              let two_on : line + 2 ≡ suc (suc line) = omega only in
+              (tests_stack it core sent.is_open sent.fits readable writable _ line 0
+                  (front_is_at it line (checking 4) [ call_to symbol ] listed)
+                  (λ _ _ over. inl (record { are_words = are_words; is_at = inl (may, over) }))
+                  λ above flags. record {
+                    out = λ more at_call later there.
+                        runs_then
+                          ((calls_symbol it (set_flags core flags) (still_open sent.is_open flags)
+                              sent.fits bytes matches stack sent.showed.has_slots readable writable
+                              grants framed above (suc (suc line)) 2 symbol
+                              (head_is_at it _ _ [] (
+                                subst (λ at. AreAt it at [ call_to symbol ]) two_on
+                                  (back_is_at it line (checking 4) [ call_to symbol ] listed)))).out
+                            more at_call later there)
+                          λ _ _ _ (moved, shows, jumped, _). Runs.arrives (
+                            inr ((shows, jumped), λ _. moved,
+                              λ results back _ _ _ _ _. Runs.assumes λ _ _.
+                                let (new_rank, holds) =
+                                  ends_here results back sent (grind_qf only waits) in
+                                Runs.arrives (λ _. 0, new_rank, inl omega, holds)));
+                  }).out
+                0 cpu omega shown)
+            λ never.
+              (jumps_to_trap it core sent.is_open sent.fits readable writable _ line 0 symbol
+                  (head_is_at it line _ [] (rw never at sent.are_at))
+                  λ _ _ there. inl (record {
+                    are_words = are_words;
+                    is_at = inr (grind_qf only (waits, never), there);
+                  })).out
+                0 cpu omega shown
+
+    calls_directly : (framed : Bool)
+        → let symbol = symbol_at it.setup.program op.c in
+          it.setup.layout.is_framed ≡ framed
+          → (scene it).names.callee callee ≡ jump (to_symbol symbol) stack
+          → Sent (
+              cond framed
+                (calling_from_frame it.setup.layout.checks_late symbol)
+                (moving_rsp AluOp.Add (8 * length it.setup.layout.saved) ++ [ jump_to symbol ]))
+          → Calls
+    calls_directly true framed named sent =
+        by_cases it.setup.layout.checks_late
+          (λ late. calls_late framed late named (rw late at sent))
+          λ early.
+            let own = rw early at sent in
+            calls_by _ _ own refl named λ readable writable grants _.
+              calls_symbol it core own.is_open own.fits bytes matches stack own.showed.has_slots
+                readable writable grants framed (own.is_open.is_above_limit framed early) line 0 _
+                (head_is_at it line _ [] own.are_at)
+    calls_directly false bare named sent =
+        performs_jump it rank held bytes cpu callee stack words _ (λ _. Unit) _ refl named
+          (λ readable writable _ _.
+            (jumps_to_symbol it core sent.is_open sent.fits bytes matches stack
+                sent.showed.has_slots readable writable line 0 _ bare sent.are_at).out
+              0 cpu omega shown)
+          λ results _ back _ _ _. by_cases (eqb op.x 3) (stops results back sent) λ comes_back.
+            (2 * (length it.setup.program.ops - suc now.position) + 40,
+              rw comes_back (
+                by_cases (is_last it.setup.program now.position)
+                  (λ ends. (λ _ _. refl,
+                    inl (omega only, stuck (only_unreachable _ ends, sent.does_not_give_up))))
+                  λ is_followed.
+                    absurd
+                      (cc only (bare, is_framed kind sent.is_inside comes_back (inl is_followed)))))
+
+    calls_callee : Sent (call_lines it.setup op) → Calls
+    calls_callee sent =
+        by_cases (eqb op.x 1)
+          (λ is_pointer.
+            let own = rw is_pointer at sent in
+            calls_by to_pointer _ own refl (names_pointer is_pointer) λ readable writable grants.
+              calls_pointer it core own.is_open own.fits bytes matches stack own.showed.has_slots
+                readable writable grants
+                (is_framed kind own.is_inside (grind_qf only is_pointer)
+                  (inr (grind_qf only is_pointer)))
+                (own.is_open.is_above_limit
+                  (is_framed kind own.is_inside (grind_qf only is_pointer)
+                    (inr (grind_qf only is_pointer)))
+                  (is_early (grind_qf only is_pointer)))
+                line 0 (head_is_at it line _ [] own.are_at))
+          λ not_pointer.
+            by_cases (eqb op.x 2)
+              (λ is_descriptor.
+                let own = rw (not_pointer, is_descriptor) at sent in
+                calls_by to_descriptor _ own refl (names_descriptor is_descriptor)
+                  λ readable writable grants.
+                    calls_descriptor it core own.is_open own.fits bytes matches stack
+                      own.showed.has_slots readable writable grants
+                      (is_framed kind own.is_inside (grind_qf only is_descriptor)
+                        (inr (grind_qf only is_descriptor)))
+                      (own.is_open.is_above_limit
+                        (is_framed kind own.is_inside (grind_qf only is_descriptor)
+                          (inr (grind_qf only is_descriptor)))
+                        (is_early (grind_qf only is_descriptor)))
+                      line 0 (head_is_at it line _ [] own.are_at))
+              λ not_descriptor.
+                calls_directly _ refl
+                  (names_symbol not_pointer not_descriptor (symbol_fits kind sent.is_inside))
+                  (rw (not_pointer, not_descriptor) at sent)
+
+  pub at_call :
+      op.kind ≡ Kind.Call
+      → EndsWith it.setup lines
+          (call_lines it.setup op)
+          (Sends it.setup now.position before λ state. parameter_keys (stack_words state.outgoing))
+      → (goes_on op ≡ true → after ≡ due it.setup now.position)
+      → StepsFrom it now
+  unfolding step
+  at_call kind (first, split, runs) waits =
+      sends it now (keys it) first (call_lines it.setup op) (calling now) split runs (rw kind refl)
+        (λ inside _. rw (kind, is_allowed kind inside) refl)
+        λ junk line core cpu sent shown rank held bytes _ shows _.
+          rw
+            (acts_once_sent it now (keys it now) _ (calling (settling it now (keys it now) junk))
+              sent (rw kind refl) λ _. rw (kind, is_allowed kind sent.is_inside) refl)
+            (calls_callee kind waits junk line core cpu shown rank held bytes
+              (matches_shown it shown shows) sent)
+
+  pub at_return :
+      op.kind ≡ Kind.Return
+      → EndsWith it.setup lines
+          (epilogue it.setup)
+          (Sends it.setup now.position before λ _. result_keys)
+      → StepsFrom it now
+  unfolding step
+  at_return kind (first, split, runs) =
+      sends it now (λ _. result_keys) first (epilogue it.setup) returns split runs (rw kind refl)
+        (λ _ _. rw kind refl)
+        λ junk line core cpu sent shown rank held bytes _ shows _.
+          rw (acts_once_sent it now result_keys _ returns sent (rw kind refl) λ _. rw kind refl)
+            λ readable writable grants.
+              (leaving_leads it core sent.is_open readable writable grants bytes
+                  (matches_shown it shown shows) line 0 sent.fits sent.are_at).out
+                0 cpu omega shown

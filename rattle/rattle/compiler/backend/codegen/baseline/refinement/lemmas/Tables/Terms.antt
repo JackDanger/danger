@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How an environment grows as terms are added.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Internal.Forms use
+    Form, const_form, elements_form, form_of, named_form, uninit_form
+from Rattle.x64_refinement.specs.Internal.Shapes use IsArrayOf
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Term, TermIndex, Ty, TypeId, array_term, const_term, generic, maybe_uninit, named_term,
+    simd_term, type_term
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use
+    Concrete, Environment, GenericArgs, a_const, add_terms, array_of, as_const, concrete_term,
+    concrete_type, instance_of, lookup, maybe_uninit_of, simd_of, to_args
+from RattleLists.Elements use at_below, still_at
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub HasForm : Option Form → Concrete → Type 0
+HasForm (some named_form) ty =
+    (id : TypeId) × (arguments : GenericArgs) × (ty ≡ instance_of id arguments)
+HasForm (some uninit_form) ty = (inner : Concrete) × (ty ≡ maybe_uninit_of inner)
+HasForm (some elements_form) ty = (element : Concrete) × (count : ℕ) × IsArrayOf ty element count
+HasForm (some (const_form n)) ty = ty ≡ a_const n
+HasForm none _ = Unit
+
+-- The types that a term names have the values that its own is made of.
+abbrev pub HasParts : Target → Environment → Term → Concrete → Type 0
+HasParts target environment (type_term own) ty = concrete_type target environment own ≡ some ty
+HasParts _ environment (simd_term lane _) ty =
+    (own : Concrete) × (count : ℕ) × (ty ≡ simd_of own count) × (lookup environment lane ≡ some own)
+HasParts _ _ _ _ = Unit
+
+made_by : {A : Type 0} (option : Option A) (make : A → Concrete) (ty : Concrete)
+    → bind option (λ it. some (make it)) ≡ some ty
+    → (it : A) × (ty ≡ make it)
+made_by option make ty found =
+    let (it, _, same) = bind_found option (λ own. some (make own)) found in
+    (it, sym (some-injective (make it) ty same))
+
+makes_form :
+    (target : Target) (part : Concrete → ℕ → Option Concrete) (earlier : Environment) (term : Term)
+    (ty : Concrete)
+    → concrete_term target part earlier term ≡ some ty
+    → HasForm (form_of term) ty
+makes_form _ _ earlier (named_term id indices) ty found =
+    let (arguments, same) =
+      made_by (traverse (lookup earlier) indices) (λ it. instance_of id (to_args it)) ty found in
+    (id, to_args arguments, same)
+makes_form target _ earlier (type_term (maybe_uninit inner)) ty found =
+    made_by (concrete_type target earlier inner) (λ it. maybe_uninit_of it) ty found
+makes_form target _ earlier (type_term (Ty.array inner count)) ty found =
+    let (element, same) =
+      made_by (concrete_type target earlier inner) (λ it. array_of it count) ty found in
+    (element, count, inl same)
+makes_form target _ earlier (type_term (Ty.simd inner count)) ty found =
+    let (lane, same) =
+      made_by (concrete_type target earlier inner) (λ it. simd_of it count) ty found in
+    (lane, count, inr same)
+makes_form _ _ earlier (array_term inner size) ty found =
+    let (element, _, rest) = bind_found (lookup earlier inner) _ found in
+    let (count, same) =
+      made_by (bind (lookup earlier size) as_const) (λ it. array_of element it) ty rest in
+    (element, count, inl same)
+makes_form _ _ earlier (simd_term inner size) ty found =
+    let (lane, _, rest) = bind_found (lookup earlier inner) _ found in
+    let (count, same) =
+      made_by (bind (lookup earlier size) as_const) (λ it. simd_of lane it) ty rest in
+    (lane, count, inr same)
+makes_form target _ _ (const_term n) ty found =
+    sym (only_if_found (ltb n (2 ^ 32) || ltb n (address_space target)) (a_const n) found).1
+makes_form _ _ _ _ _ _ = tt
+
+makes_parts :
+    (target : Target) (part : Concrete → ℕ → Option Concrete) (earlier : Environment) (term : Term)
+    (ty : Concrete)
+    → concrete_term target part earlier term ≡ some ty
+    → HasParts target earlier term ty
+makes_parts _ _ _ (type_term _) _ found = found
+makes_parts _ _ earlier (simd_term inner size) ty found =
+    let (lane, is_lane, rest) = bind_found (lookup earlier inner) _ found in
+    let (count, same) =
+      made_by (bind (lookup earlier size) as_const) (λ it. simd_of lane it) ty rest in
+    (lane, count, same, is_lane)
+makes_parts _ _ _ _ _ _ = tt
+
+mod _ {A : Type 0} where
+  pub added_last : (list : List A) (a : A)
+      → (get_elem? (list ++ [ a ]) (length list) ≡ some a)
+        × (length (list ++ [ a ]) ≡ length list + 1)
+  added_last [] _ = (refl, refl)
+  added_last (_ ∷ rest) a = let (found, longer) = added_last rest a in (found, omega only longer)
+
+  pub length-somes : (list : List A) → length (map {B = Option A} some list) ≡ length list
+  length-somes [] = refl
+  length-somes (_ ∷ rest) = omega only (length-somes rest)
+
+mod _ (target : Target) (part : Concrete → ℕ → Option Concrete) where
+  pub keeps_earlier :
+      (terms : List Term) (earlier : Environment) (index : ℕ) (found : Option Concrete)
+      → get_elem? earlier index ≡ some found
+      → get_elem? (add_terms target part terms earlier) index ≡ some found
+  keeps_earlier [] _ _ _ is_there = is_there
+  keeps_earlier (_ ∷ rest) earlier index found is_there =
+      keeps_earlier rest _ index found (still_at earlier _ index is_there)
+
+  first_is_made : (term : Term) (rest : List Term) (earlier : Environment) (position : ℕ)
+      → position ≡ length earlier + 0
+      → concrete_term target part earlier term
+        ≡ lookup (add_terms target part (term ∷ rest) earlier) position
+  first_is_made term rest earlier position is_at =
+      let made = concrete_term target part earlier term in
+      let is_kept =
+        keeps_earlier rest (earlier ++ [ made ]) (length earlier) made
+          (added_last earlier made).0 in
+      sym (ap (λ (found : Option (Option Concrete)). bind found λ it. it) is_kept)
+      ∙ ap (lookup (add_terms target part rest (earlier ++ [ made ]))) {x = length earlier}
+          {y = position} (omega only is_at)
+
+  pub term_has_form :
+      (terms : List Term) (earlier : Environment) (index position : ℕ) (inner : Term)
+      (ty : Concrete)
+      → position ≡ length earlier + index
+      → get_elem? terms index ≡ some inner
+      → lookup (add_terms target part terms earlier) position ≡ some ty
+      → HasForm (form_of inner) ty
+  term_has_form [] _ _ _ _ _ _ is_term _ = absurd (cc only is_term)
+  term_has_form (term ∷ rest) earlier (suc index) position inner ty is_at is_term has_value =
+      term_has_form rest _ index position inner ty
+        (omega only (is_at, (added_last earlier (concrete_term target part earlier term)).1))
+        is_term has_value
+  term_has_form (term ∷ rest) earlier zero position inner ty is_at is_term has_value =
+      makes_form target part earlier inner ty (
+        ap (concrete_term target part earlier) (sym (some-injective term inner is_term))
+        ∙ first_is_made term rest earlier position is_at
+        ∙ has_value)
+
+  pub length-add_terms : (terms : List Term) (earlier : Environment)
+      → length (add_terms target part terms earlier) ≡ length earlier + length terms
+  length-add_terms [] _ = omega
+  length-add_terms (term ∷ rest) earlier =
+      let made = concrete_term target part earlier term in
+      omega only (length-add_terms rest (earlier ++ [ made ]), (added_last earlier made).1)
+
+mod _ {A : Type 0} where
+  pub in_which : (first second : List A) (index : ℕ) (a : A)
+      → get_elem? (first ++ second) index ≡ some a
+      → (get_elem? first index ≡ some a)
+        ⊎ ((later : ℕ) × (index ≡ length first + later) × (get_elem? second later ≡ some a))
+  in_which [] _ index _ found = inr (index, omega, found)
+  in_which (_ ∷ _) _ zero _ found = inl found
+  in_which (_ ∷ rest) second (suc index) a found = elim (in_which rest second index a found) [
+    | inl early ↦ inl early
+    | inr (later, is_at, late) ↦ inr (later, omega only is_at, late)
+  ]
+
+abbrev pub StartsWith : (longer shorter : Environment) → Type 0
+StartsWith longer shorter =
+    (index : TermIndex) (found : Option Concrete)
+    → get_elem? shorter index ≡ some found
+    → get_elem? longer index ≡ some found
+
+mod _ (target : Target) (longer shorter : Environment) (starts : StartsWith longer shorter) where
+  pub same_lookup :
+      (index : TermIndex) → index < length shorter → lookup longer index ≡ lookup shorter index
+  same_lookup index inside =
+      let (found, is_at) = at_below shorter index inside in rw (is_at, starts index found is_at)
+
+  pub keeps_type : (ty : Ty) (own : Concrete)
+      → concrete_type target shorter ty ≡ some own
+      → concrete_type target longer ty ≡ some own
+  keeps_type (generic index) _ is_own =
+      let (found, is_at, same) = bind_found (get_elem? shorter index) _ is_own in
+      rw (starts index found is_at) same
+  keeps_type (Ty.array ty _) _ is_own =
+      let (inner, is_inner, same) = bind_found (concrete_type target shorter ty) _ is_own in
+      rw (keeps_type ty inner is_inner) same
+  keeps_type (Ty.simd ty _) _ is_own =
+      let (inner, is_inner, same) = bind_found (concrete_type target shorter ty) _ is_own in
+      rw (keeps_type ty inner is_inner) same
+  keeps_type (maybe_uninit ty) _ is_own =
+      let (inner, is_inner, same) = bind_found (concrete_type target shorter ty) _ is_own in
+      rw (keeps_type ty inner is_inner) same
+  keeps_type _ _ is_own = is_own
+
+  pub keeps_parts : (term : Term) (ty : Concrete)
+      → HasParts target shorter term ty
+      → HasParts target longer term ty
+  keeps_parts (type_term own) ty has = keeps_type own ty has
+  keeps_parts (simd_term lane _) _ (own, count, same, is_lane) =
+      (own, count, same, keeps_type (generic lane) own is_lane)
+  keeps_parts _ _ _ = tt
+
+pub term_has_parts :
+    (target : Target) (part : Concrete → ℕ → Option Concrete) (terms : List Term)
+    (earlier : Environment) (index position : ℕ) (inner : Term) (ty : Concrete)
+    → position ≡ length earlier + index
+    → get_elem? terms index ≡ some inner
+    → lookup (add_terms target part terms earlier) position ≡ some ty
+    → HasParts target (add_terms target part terms earlier) inner ty
+term_has_parts _ _ [] _ _ _ _ _ _ is_term _ = absurd (cc only is_term)
+term_has_parts target part (term ∷ rest) earlier (suc index) position inner ty is_at is_term
+      has_value =
+    term_has_parts target part rest _ index position inner ty
+      (omega only (is_at, (added_last earlier (concrete_term target part earlier term)).1)) is_term
+      has_value
+term_has_parts target part (term ∷ rest) earlier zero position inner ty is_at is_term has_value =
+    keeps_parts target _ earlier (keeps_earlier target part (term ∷ rest) earlier) inner ty (
+      makes_parts target part earlier inner ty (
+        ap (concrete_term target part earlier) (sym (some-injective term inner is_term))
+        ∙ first_is_made target part term rest earlier position is_at
+        ∙ has_value))

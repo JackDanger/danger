@@ -1,0 +1,947 @@
+use super::body::Renderer;
+use super::program::{Process, Program, SharedKind, Temporal};
+use super::{Errors, Refusal, newlines, refuse, text_at};
+use syntax::{BodyText, Item, ItemKind, List, Member};
+
+#[derive(Drop)]
+pub(crate) struct Arm {
+    pub(crate) pattern: String,
+    pub(crate) sender: Option<String>,
+    pub(crate) guard: Option<String>,
+    pub(crate) body: String,
+}
+
+pub(crate) fn receive(
+    process: &Process,
+    arms: &[Arm],
+    defers: &[String],
+    timeout: &Option<(Option<String>, String)>,
+    is_model: bool,
+) -> String {
+    let message = process.message_type();
+    let filter = if defers.is_empty() {
+        String::from("|__dg_m: &__DgMessage| true")
+    } else {
+        let mut deferred = String::new();
+        for pattern in defers {
+            deferred.push_str(format!("{pattern} => false, ").as_str());
+        }
+        format!(
+            "|__dg_m: &__DgMessage| match <{message} as __DgEnvelope>::__dg_peek(__dg_m) {{ {deferred}_ => true }}"
+        )
+    };
+    let wait = match timeout {
+        None => String::from("None"),
+        Some((None, _)) if is_model => String::from("Some(::std::time::Duration::ZERO)"),
+        Some((None, _)) => String::from("Some(::std::time::Duration::from_millis(20))"),
+        Some((Some(delay), _)) => format!("Some({delay})"),
+    };
+    let mut out = format!(
+        "match __dg_boxes.receive(__dg_me, {filter}, {wait}) {{ Some((__dg_from, __dg_m)) => match <{message} as __DgEnvelope>::__dg_unwrap(__dg_m) {{ "
+    );
+    for arm in arms {
+        let from = match &arm.sender {
+            Some(sender) => match &process.reply {
+                Some(reply) => format!(
+                    "let {sender}: ::std::danger::Pid<{reply}> = ::std::danger::Pid::new(__dg_from); "
+                ),
+                None => format!(
+                    "let {sender}: ::std::danger::Sender = ::std::danger::Sender::new(__dg_from); "
+                ),
+            },
+            None => String::new(),
+        };
+        let guard = match &arm.guard {
+            Some(guard) => format!(" if {{ {from}{guard} }}"),
+            None => String::new(),
+        };
+        out.push_str(format!("{}{guard} => {{ {from}{} }} ", arm.pattern, arm.body).as_str());
+    }
+    out.push_str(
+        format!(
+            "_ => panic!(\"{} received a message no arm handles\"), }}, ",
+            process.name
+        )
+        .as_str(),
+    );
+    match timeout {
+        Some((_, body)) => out.push_str(format!("None => {body} ").as_str()),
+        None => out.push_str("None => unreachable!(), "),
+    }
+    out.push('}');
+    out
+}
+
+fn header(process: &Process) -> String {
+    let index = match &process.index {
+        Some(name) => format!(", {name}: usize"),
+        None => String::new(),
+    };
+    let wait = if process.is_dormant { "__dg_gates.wait(__dg_me); " } else { "" };
+    format!(
+        "fn proc_{}(__dg_g: &'static __DgGlobals, __dg_boxes: &'static ::std::danger::Mailboxes<__DgMessage>, __dg_gates: &'static ::std::danger::Gates, __dg_me: usize{index}) {{ {wait}let me = ::std::danger::Pid::<{}>::new(__dg_me); ",
+        process.name,
+        process.message_type()
+    )
+}
+
+#[derive(Drop)]
+struct State {
+    entry: Option<String>,
+    arms: Vec<Arm>,
+    defers: Vec<String>,
+    timeout: Option<(Option<String>, String)>,
+}
+
+fn rendered(
+    body: BodyText<'_>,
+    program: &Program,
+    index: usize,
+    states: &[String],
+    fresh: &mut usize,
+    errors: &mut Errors,
+) -> String {
+    let mut renderer = Renderer::new(body.as_str(), body.span().start(), program, Some(index), *fresh);
+    for state in states {
+        renderer.states.push(state.clone());
+    }
+    renderer.in_handler = !states.is_empty();
+    let text = renderer.whole_body();
+    *fresh = renderer.fresh;
+    errors.append(&mut renderer.errors);
+    text
+}
+
+fn state_words(members: List<'_, Member<'_>>) -> Vec<String> {
+    let mut names = Vec::new();
+    for index in 0..members.len() {
+        if let ItemKind::State { name, .. } = members.element(index).kind() {
+            names.push(String::from(name.as_str()));
+        }
+    }
+    names
+}
+
+fn machine(
+    text: &str,
+    item: Item<'_>,
+    members: List<'_, Member<'_>>,
+    program: &Program,
+    index: usize,
+    fresh: &mut usize,
+    errors: &mut Errors,
+) -> String {
+    let names = state_words(members);
+    let mut locals = String::new();
+    let mut states: Vec<State> = Vec::new();
+    let mut start = None;
+    for at in 0..members.len() {
+        let member = members.element(at);
+        match member.kind() {
+            ItemKind::StateVar { name, ty, value } => match value {
+                Some(value) => locals.push_str(
+                    format!(
+                        "let mut {}: {} = {}; ",
+                        name.as_str(),
+                        text_at(text, ty.span()),
+                        text_at(text, value.span())
+                    )
+                    .as_str(),
+                ),
+                None => refuse(errors, name.span(), Refusal::MissingInitializer),
+            },
+            ItemKind::State { words, name, members: inner } => {
+                for word in 0..words.len() {
+                    if words.element(word).as_str() == "start" {
+                        if start.is_some() {
+                            refuse(errors, name.span(), Refusal::TwoStartStates);
+                        }
+                        start = Some(states.len());
+                    }
+                }
+                let mut state = State {
+                    entry: None,
+                    arms: Vec::new(),
+                    defers: Vec::new(),
+                    timeout: None,
+                };
+                for position in 0..inner.len() {
+                    let part = inner.element(position);
+                    match part.kind() {
+                        ItemKind::Entry { body } => {
+                            state.entry = Some(rendered(body, program, index, &names, fresh, errors));
+                        }
+                        ItemKind::Handler { pattern, sender, guard, body, .. } => {
+                            let guard = guard.map(|it| format!("({})", text_at(text, it.span())));
+                            let body = rendered(body, program, index, &names, fresh, errors);
+                            state.arms.push(Arm {
+                                pattern: String::from(text_at(text, pattern.span())),
+                                sender: sender.map(|it| String::from(it.as_str())),
+                                guard,
+                                body,
+                            });
+                        }
+                        ItemKind::Defer { pattern } => {
+                            state.defers.push(String::from(text_at(text, pattern.span())))
+                        }
+                        ItemKind::Timeout { delay, body } => {
+                            if state.timeout.is_some() {
+                                refuse(errors, part.span(), Refusal::SecondElse);
+                            }
+                            let delay = delay.map(|it| format!("({})", text_at(text, it.span())));
+                            let body = rendered(body, program, index, &names, fresh, errors);
+                            state.timeout = Some((delay, body));
+                        }
+                        _ => {}
+                    }
+                }
+                states.push(state);
+            }
+            _ => {}
+        }
+    }
+    let Some(start) = start else {
+        refuse(errors, item.span(), Refusal::NoStartState);
+        return String::new();
+    };
+    let process = &program.processes[index];
+    let mut entries = String::new();
+    let mut dispatch = String::new();
+    for (at, state) in states.iter().enumerate() {
+        if let Some(entry) = &state.entry {
+            if !entries.is_empty() {
+                entries.push_str(" else ");
+            }
+            entries.push_str(format!("if __dg_state == {at} {entry}").as_str());
+        }
+        if !dispatch.is_empty() {
+            dispatch.push_str(" else ");
+        }
+        let run = if state.arms.is_empty() && state.defers.is_empty() && state.timeout.is_none() {
+            String::from("return;")
+        } else {
+            receive(process, &state.arms, &state.defers, &state.timeout, program.is_model)
+        };
+        dispatch.push_str(format!("if __dg_state == {at} {{ {run} }}").as_str());
+    }
+    format!(
+        "{}{locals}let mut __dg_state: u32 = {start}; let mut __dg_entered: bool = false; loop {{ if !__dg_entered {{ __dg_entered = true; {entries} }} else {{ {dispatch} }} }} }}",
+        header(process)
+    )
+}
+
+pub(crate) fn process(
+    text: &str,
+    item: Item<'_>,
+    program: &Program,
+    index: usize,
+    fresh: &mut usize,
+    errors: &mut Errors,
+) -> String {
+    match item.kind() {
+        ItemKind::Proc { body, .. } => {
+            let before = &text[item.span().start() as usize..body.span().start() as usize];
+            let mut out = header(&program.processes[index]);
+            for _ in 0..newlines(before) {
+                out.push('\n');
+            }
+            out.push_str(rendered(body, program, index, &[], fresh, errors).as_str());
+            if program.is_model {
+                out.push_str(" ::std::danger::model::finish(&__dg_g.__dg_model, __dg_me);");
+            }
+            out.push_str(" }");
+            out
+        }
+        ItemKind::Machine { members, .. } => machine(text, item, members, program, index, fresh, errors),
+        _ => String::new(),
+    }
+}
+
+/// What a model build adds to the program, each predicate rendered.
+#[derive(Default, Drop)]
+pub(crate) struct ModelParts {
+    pub(crate) invariants: Vec<(String, String)>,
+    pub(crate) transitions: Vec<(String, String)>,
+    pub(crate) properties: Vec<PropertyPart>,
+    pub(crate) monitors: Vec<Vec<String>>,
+    pub(crate) monitor_entries: Vec<Vec<Option<String>>>,
+    pub(crate) refinements: Vec<(String, Vec<(String, String)>)>,
+}
+
+#[derive(Drop)]
+pub(crate) struct PropertyPart {
+    pub(crate) name: String,
+    pub(crate) temporal: Temporal,
+    pub(crate) instance: Option<(String, u64)>,
+    pub(crate) holds: String,
+    pub(crate) target: Option<String>,
+}
+
+impl PropertyPart {
+    fn suffix(&self) -> String {
+        match &self.instance {
+            Some((_, value)) => format!("{}__{value}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// A function that judges `body` in the published state, or gives `unpublished` before `main`
+/// publishes it.
+fn judging(program: &Program, signature: &str, bound: &str, unpublished: &str, body: &str) -> String {
+    let judged = if program.aux.is_empty() {
+        format!("{{ {bound}{body} }}")
+    } else {
+        format!(
+            "__dg_g.__dg_aux.peek(|__dg_aux: &mut __DgAux| {{ let _ = &__dg_aux; {bound}{body} }}).unwrap_or({unpublished})"
+        )
+    };
+    format!(
+        "{signature} {{ let Some(__dg_g) = __DG_PUBLISHED.get() else {{ return {unpublished}; }}; let __dg_g: &'static __DgGlobals = *__dg_g; {judged} }}\n"
+    )
+}
+
+fn violated(program: &Program, model: &ModelParts) -> String {
+    let mut checks = String::new();
+    for (name, holds) in &model.invariants {
+        checks.push_str(format!("if !({holds}) {{ return Some(\"{name}\"); }} ").as_str());
+    }
+    checks.push_str("None");
+    let mut out = String::from(
+        "static __DG_PUBLISHED: ::std::sync::OnceLock<&'static __DgGlobals> = ::std::sync::OnceLock::new();\n",
+    );
+    out.push_str(judging(program, "fn __dg_violated() -> Option<&'static str>", "", "None", checks.as_str()).as_str());
+    out
+}
+
+/// One function per invariant and per side of each property, which the explorer's options name.
+fn properties(program: &Program, model: &ModelParts) -> String {
+    let mut out = String::new();
+    for (name, holds) in &model.invariants {
+        out.push_str(judging(program, format!("pub fn __dg_invariant__{name}() -> bool").as_str(), "", "true", holds.as_str()).as_str());
+    }
+    for property in &model.properties {
+        let suffix = property.suffix();
+        let bound = match &property.instance {
+            Some((name, value)) => format!("let {name}: usize = {value}; let _ = {name}; "),
+            None => String::new(),
+        };
+        let (from, from_unpublished, to) = match property.temporal {
+            Temporal::LeadsTo => (property.holds.clone(), "false", property.target.clone().unwrap_or_default()),
+            Temporal::AlwaysEventually => (String::from("true"), "false", property.holds.clone()),
+            Temporal::Eventually => (String::from("false"), "true", property.holds.clone()),
+            Temporal::EventuallyAlways => (String::new(), "false", property.holds.clone()),
+        };
+        if !from.is_empty() {
+            out.push_str(
+                judging(program, format!("pub fn __dg_from__{suffix}() -> bool").as_str(), bound.as_str(), from_unpublished, from.as_str()).as_str(),
+            );
+        }
+        out.push_str(judging(program, format!("pub fn __dg_to__{suffix}() -> bool").as_str(), bound.as_str(), "false", to.as_str()).as_str());
+    }
+    out
+}
+
+/// The explorer options that the model's properties and fairness ask for.
+fn explore_options(program: &Program, model: &ModelParts, name: &str) -> String {
+    let mut options = vec![String::from("--opaque heap,global,alloc,std::sync::arc,std::sync::once_lock,std::danger_aux,std::lang::rust::sync,std::sync::mutex,os::lock")];
+    for (invariant, _) in &model.invariants {
+        options.push(format!("--invariant {name}::__dg_invariant__{invariant}"));
+    }
+    for property in &model.properties {
+        let suffix = property.suffix();
+        match property.temporal {
+            Temporal::EventuallyAlways => options.push(format!("--eventually-always {name}::__dg_to__{suffix}")),
+            _ => options.push(format!("--leads-to {name}::__dg_from__{suffix},{name}::__dg_to__{suffix}")),
+        }
+    }
+    let daemons: Vec<&str> = program.processes.iter().filter(|it| it.is_daemon).map(|it| it.name.as_str()).collect();
+    if !daemons.is_empty() {
+        options.push(format!("--daemon {}", daemons.join(",")));
+    }
+    if !model.transitions.is_empty() {
+        options.push(format!("--refines {name}::__dg_view,{name}::__dg_init,{name}::__dg_next"));
+    }
+    for (spec_name, _) in &model.refinements {
+        options.push(format!(
+            "--refines {name}::__dg_refines_map__{spec_name},{name}::__dg_refines_init__{spec_name},{name}::__dg_refines_next__{spec_name}"
+        ));
+    }
+    if !program.strong.is_empty() && !model.properties.is_empty() {
+        let strong: Vec<&str> = program.strong.iter().map(|(name, _)| name.as_str()).collect();
+        options.push(format!("--strong {}", strong.join(",")));
+    }
+    if program.processes.iter().any(|it| it.is_unfair) {
+        let fair: Vec<&str> = program.processes.iter().filter(|it| !it.is_unfair).map(|it| it.name.as_str()).collect();
+        options.push(format!("--fair {}", fair.join(",")));
+    }
+    options.join(" ")
+}
+
+/// For `transition`s: the shared atomics as plain data, and whether a step from one view to the
+/// next keeps every transition.
+fn transitions(program: &Program, model: &ModelParts) -> String {
+    if model.transitions.is_empty() {
+        return String::new();
+    }
+    let mut fields = String::new();
+    let mut defaults = String::new();
+    let mut values = String::new();
+    for shared in &program.shared {
+        if let SharedKind::Atomic { atomic } = &shared.kind {
+            let name = shared.name.as_str();
+            fields.push_str(format!("pub {name}: <{atomic} as ::std::danger_aux::Peek>::Value, ").as_str());
+            defaults.push_str(format!("{name}: ::std::default::Default::default(), ").as_str());
+            let unwrapped = if shared.align.is_some() { ".0" } else { "" };
+            values.push_str(format!("{name}: ::std::danger_aux::peek(&__dg_g.{name}{unwrapped}), ").as_str());
+        }
+    }
+    let mut checks = String::new();
+    for (name, holds) in &model.transitions {
+        checks.push_str(format!("if !({holds}) {{ return Some(\"{name}\"); }} ").as_str());
+    }
+    format!(
+        "#[derive(Drop)] pub struct __DgView {{ pub __dg_published: bool, {fields}}}\npub fn __dg_view() -> __DgView {{ let Some(__dg_g) = __DG_PUBLISHED.get() else {{ return __DgView {{ __dg_published: false, {defaults}}}; }}; let __dg_g: &'static __DgGlobals = *__dg_g; __DgView {{ __dg_published: true, {values}}} }}\npub fn __dg_transition_violated(old: &__DgView, __dg_new: &__DgView) -> Option<&'static str> {{ if !old.__dg_published || !__dg_new.__dg_published {{ return None; }} {checks}None }}\npub fn __dg_next(old: &__DgView, new: &__DgView) -> bool {{ __dg_transition_violated(old, new).is_none() }}\npub fn __dg_init(_: &__DgView) -> bool {{ true }}\n"
+    )
+}
+
+/// Each monitor's state and `var`s, the function its handlers make, and the `announce` of the type
+/// it observes. Supports `hot` states, `entry` blocks, and multiple monitors observing one type.
+fn monitors(program: &Program, model: &ModelParts) -> String {
+    let mut out = String::from("pub trait __DgObserve { fn __dg_observe(self, __dg_aux: &mut __DgAux); }\n");
+    for (at, monitor) in program.monitors.iter().enumerate() {
+        let name = monitor.name.as_str();
+        let mut fields = String::from("pub __dg_state: usize, ");
+        let mut values = format!("__dg_state: {}, ", monitor.start);
+        let mut names = String::from("__dg_state, ");
+        let mut rebinds = String::from("let mut __dg_state = __dg_state; ");
+        for var in &monitor.vars {
+            fields.push_str(format!("pub {}: {}, ", var.name, var.ty).as_str());
+            values.push_str(format!("{}: {}, ", var.name, var.init).as_str());
+            names.push_str(format!("{}, ", var.name).as_str());
+            rebinds.push_str(format!("let mut {0} = {0}; ", var.name).as_str());
+        }
+        let hot_expr = if monitor.hot_states.is_empty() {
+            String::from("false")
+        } else {
+            let mut parts = Vec::new();
+            for state in &monitor.hot_states {
+                parts.push(format!("self.__dg_state == {state}"));
+            }
+            parts.join(" || ")
+        };
+        let mut entry_arms = String::new();
+        if let Some(entries) = model.monitor_entries.get(at) {
+            for (state, entry) in entries.iter().enumerate() {
+                if let Some(body) = entry {
+                    entry_arms.push_str(format!("{state} => {body} ").as_str());
+                }
+            }
+        }
+        let entry_loop = if entry_arms.is_empty() {
+            String::from("let _ = __dg_entered;")
+        } else {
+            format!("while !__dg_entered {{ __dg_entered = true; match __dg_state {{ {entry_arms}_ => {{}} }} }}")
+        };
+        let mut arms = String::new();
+        for (index, handler) in monitor.handlers.iter().enumerate() {
+            let guard = match &handler.guard {
+                Some(guard) => format!(" if {guard}"),
+                None => String::new(),
+            };
+            let body = model.monitors.get(at).and_then(|it| it.get(index)).cloned().unwrap_or_default();
+            arms.push_str(
+                format!("({}, {}){guard} => {body} ", handler.state, handler.pattern).as_str(),
+            );
+        }
+        out.push_str(
+            format!(
+                "pub struct __DgMonitor_{name} {{ {fields}}}\nimpl __DgMonitor_{name} {{ fn __dg_new() -> __DgMonitor_{name} {{ __DgMonitor_{name} {{ {values}}} }} pub fn __dg_is_hot(&self) -> bool {{ {hot_expr} }} }}\nfn __dg_enter_{name}(__dg_aux: &mut __DgAux) {{ let __DgMonitor_{name} {{ {names}}} = ::std::mem::replace(&mut __dg_aux.{name}, __DgMonitor_{name}::__dg_new()); {rebinds}let mut __dg_entered = false; {entry_loop} __dg_aux.{name} = __DgMonitor_{name} {{ {names}}}; }}\nfn __dg_on_{name}(__dg_aux: &mut __DgAux, __dg_event: {observes}) {{ let __DgMonitor_{name} {{ {names}}} = ::std::mem::replace(&mut __dg_aux.{name}, __DgMonitor_{name}::__dg_new()); {rebinds}let mut __dg_entered = true; match (__dg_state, __dg_event) {{ {arms}_ => {{}} }} {entry_loop} __dg_aux.{name} = __DgMonitor_{name} {{ {names}}}; }}\n",
+                observes = monitor.observes
+            )
+            .as_str(),
+        );
+    }
+    let mut seen_types: Vec<String> = Vec::new();
+    for monitor in &program.monitors {
+        if seen_types.iter().any(|it| it == &monitor.observes) {
+            continue;
+        }
+        seen_types.push(monitor.observes.clone());
+        let matching: Vec<&str> = program
+            .monitors
+            .iter()
+            .filter(|it| it.observes == monitor.observes)
+            .map(|it| it.name.as_str())
+            .collect();
+        let mut calls = String::new();
+        for (idx, name) in matching.iter().enumerate() {
+            if idx + 1 == matching.len() {
+                calls.push_str(format!("__dg_on_{name}(__dg_aux, self); ").as_str());
+            } else {
+                calls.push_str(format!("__dg_on_{name}(__dg_aux, self.clone()); ").as_str());
+            }
+        }
+        out.push_str(
+            format!(
+                "impl __DgObserve for {} {{ fn __dg_observe(self, __dg_aux: &mut __DgAux) {{ {calls}}} }}\n",
+                monitor.observes
+            )
+            .as_str(),
+        );
+    }
+    out
+}
+
+fn spec_struct(spec: &super::program::Spec) -> String {
+    let n = spec.name.as_str();
+    let mut fields = String::new();
+    let mut inits = String::new();
+    let mut rebuild = String::new();
+    let mut by_ref = String::new();
+    let mut clones = String::new();
+    let mut encodes = String::new();
+    let mut decodes = String::new();
+    for var in &spec.vars {
+        let v = var.name.as_str();
+        fields.push_str(format!("pub {v}: {}, ", var.ty).as_str());
+        inits.push_str(format!("{v}: {}, ", var.init).as_str());
+        rebuild.push_str(format!("{v}, ").as_str());
+        by_ref.push_str(format!("let {v} = &self.{v}; ").as_str());
+        clones.push_str(format!("let mut {v} = self.{v}.clone(); ").as_str());
+        encodes.push_str(format!("::std::danger_aux::spec_encode(&self.{v}, &mut __dg_out); ").as_str());
+        decodes.push_str(format!("{v}: ::std::danger_aux::spec_decode(__dg_bytes, &mut __dg_at), ").as_str());
+    }
+    let mut actions = String::new();
+    let mut all_succ = String::new();
+    for action in &spec.actions {
+        let a = action.name.as_str();
+        let mut loops_open = String::new();
+        let mut loops_close = String::new();
+        for (k, (param, domain)) in action.bindings.iter().enumerate() {
+            loops_open.push_str(
+                format!(
+                    "let __dg_dom_{k}: ::std::vec::Vec<_> = {{ {by_ref}({domain}).into_iter().map(|__dg_x| __dg_x.clone()).collect() }}; for {param} in __dg_dom_{k} {{ "
+                )
+                .as_str(),
+            );
+            loops_close.push_str("} ");
+        }
+        let guard = match &action.guard {
+            Some(guard) => guard.as_str(),
+            None => "true",
+        };
+        actions.push_str(
+            format!(
+                "pub fn __dg_action_{a}(&self) -> ::std::vec::Vec<Self> {{ let mut __dg_out = ::std::vec::Vec::new(); {loops_open}{clones}if {guard} {{ {} __dg_out.push(__DgSpec_{n} {{ {rebuild}}}); }} {loops_close}__dg_out }}\n",
+                action.body
+            )
+            .as_str(),
+        );
+        all_succ.push_str(format!("__dg_all.extend(self.__dg_action_{a}()); ").as_str());
+    }
+    format!(
+        "#[derive(Clone, PartialEq, Eq, Drop)] pub struct __DgSpec_{n} {{ {fields}}}\nimpl __DgSpec_{n} {{ pub fn __dg_init() -> Self {{ __DgSpec_{n} {{ {inits}}} }} {actions}pub fn __dg_successors(&self) -> ::std::vec::Vec<Self> {{ let mut __dg_all = ::std::vec::Vec::new(); {all_succ}__dg_all }} pub fn __dg_encode(&self) -> ::std::vec::Vec<u8> {{ let mut __dg_out = ::std::vec::Vec::new(); __dg_out.push(1u8); {encodes}__dg_out }} pub fn __dg_decode(__dg_bytes: &[u8]) -> Self {{ let mut __dg_at: usize = 0; __DgSpec_{n} {{ {decodes}}} }} }}\n"
+    )
+}
+
+fn refinements(program: &Program, model: &ModelParts) -> String {
+    if model.refinements.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut emitted_specs: Vec<String> = Vec::new();
+    for (spec_name, mapped) in &model.refinements {
+        if !emitted_specs.iter().any(|it| it == spec_name)
+            && let Some(spec) = program.specs.iter().find(|it| it.name == *spec_name)
+        {
+            out.push_str(spec_struct(spec).as_str());
+            emitted_specs.push(spec_name.clone());
+        }
+        let mut fields = String::new();
+        for (field, expr) in mapped {
+            fields.push_str(format!("{field}: {{ {expr} }}, ").as_str());
+        }
+        let body = format!("::std::danger_aux::SpecImage::from_vec((__DgSpec_{spec_name} {{ {fields}}}).__dg_encode())");
+        out.push_str(
+            judging(
+                program,
+                format!("pub fn __dg_refines_map__{spec_name}() -> ::std::danger_aux::SpecImage").as_str(),
+                "",
+                "::std::danger_aux::SpecImage::empty()",
+                body.as_str(),
+            )
+            .as_str(),
+        );
+        out.push_str(
+            format!(
+                "pub fn __dg_refines_init__{spec_name}(__dg_ptr: *const u8, __dg_len: u64) -> bool {{ if __dg_len == 0 {{ return true; }} let __dg_bytes = unsafe {{ ::core::slice::from_raw_parts(__dg_ptr, __dg_len as usize) }}; __DgSpec_{spec_name}::__dg_decode(&__dg_bytes[1..]) == __DgSpec_{spec_name}::__dg_init() }}\n"
+            )
+            .as_str(),
+        );
+        out.push_str(
+            format!(
+                "pub fn __dg_refines_next__{spec_name}(__dg_ap: *const u8, __dg_al: u64, __dg_bp: *const u8, __dg_bl: u64) -> bool {{ if __dg_bl == 0 {{ return true; }} let __dg_b = unsafe {{ ::core::slice::from_raw_parts(__dg_bp, __dg_bl as usize) }}; let __dg_new = __DgSpec_{spec_name}::__dg_decode(&__dg_b[1..]); if __dg_al == 0 {{ return __dg_new == __DgSpec_{spec_name}::__dg_init(); }} let __dg_a = unsafe {{ ::core::slice::from_raw_parts(__dg_ap, __dg_al as usize) }}; let __dg_old = __DgSpec_{spec_name}::__dg_decode(&__dg_a[1..]); __dg_old == __dg_new || __dg_old.__dg_successors().iter().any(|__dg_s| __dg_s == &__dg_new) }}\n"
+            )
+            .as_str(),
+        );
+    }
+    out
+}
+
+/// Standalone TLA+ `spec` model build (`--feature danger_spec_<NAME>`): explores the spec's
+/// actions with `fair` / `strong` fairness and checks its `invariant` and `property` declarations.
+pub(crate) fn spec_tail(program: &Program, crate_name: &str, model: &ModelParts) -> String {
+    let Some(idx) = program.selected_spec else {
+        return String::new();
+    };
+    let spec = &program.specs[idx];
+    let n = spec.name.as_str();
+    let is_plain = crate_name.chars().all(|it| it.is_ascii_alphanumeric() || it == '_' || it == '-' || it == ':');
+    let crate_name = if is_plain && !crate_name.is_empty() { crate_name } else { "danger" };
+    let mut out = String::new();
+    if program.has_state() {
+        out.push_str(globals(program).as_str());
+        if !program.monitors.is_empty() {
+            out.push_str(monitors(program, model).as_str());
+        }
+    }
+    out.push_str(spec_struct(spec).as_str());
+    out.push_str(
+        format!(
+            "static __DG_SPEC_PUBLISHED: ::std::sync::OnceLock<&'static ::std::danger_aux::SpecCell<__DgSpec_{n}>> = ::std::sync::OnceLock::new();\n"
+        )
+        .as_str(),
+    );
+    let mut bind_vars = String::new();
+    for var in &spec.vars {
+        bind_vars.push_str(format!("let {0} = __dg_s.{0}.clone(); let _ = &{0}; ", var.name).as_str());
+    }
+    let mut options = vec![String::from("--opaque heap,global,alloc,std::sync::arc,std::sync::once_lock,std::danger_aux,std::lang::rust::sync,std::sync::mutex,os::lock")];
+    for inv in &spec.invariants {
+        let name = inv.name.as_str();
+        out.push_str(
+            format!(
+                "pub fn __dg_spec_inv__{name}() -> bool {{ let Some(__dg_g) = __DG_SPEC_PUBLISHED.get() else {{ return true; }}; __dg_g.peek(|__dg_s| {{ {bind_vars}{} }}).unwrap_or(true) }}\n",
+                inv.holds
+            )
+            .as_str(),
+        );
+        options.push(format!("--invariant {crate_name}::__dg_spec_inv__{name}"));
+    }
+    for prop in &spec.properties {
+        let pname = prop.name.as_str();
+        let (from, from_unpub, to) = match prop.temporal {
+            Temporal::LeadsTo => (prop.holds.holds.clone(), "false", prop.target.as_ref().map(|it| it.holds.clone()).unwrap_or_default()),
+            Temporal::AlwaysEventually => (String::from("true"), "false", prop.holds.holds.clone()),
+            Temporal::Eventually => (String::from("false"), "true", prop.holds.holds.clone()),
+            Temporal::EventuallyAlways => (String::new(), "false", prop.holds.holds.clone()),
+        };
+        if !from.is_empty() {
+            out.push_str(
+                format!(
+                    "pub fn __dg_spec_from__{pname}() -> bool {{ let Some(__dg_g) = __DG_SPEC_PUBLISHED.get() else {{ return {from_unpub}; }}; __dg_g.peek(|__dg_s| {{ {bind_vars}{from} }}).unwrap_or({from_unpub}) }}\n"
+                )
+                .as_str(),
+            );
+        }
+        out.push_str(
+            format!(
+                "pub fn __dg_spec_to__{pname}() -> bool {{ let Some(__dg_g) = __DG_SPEC_PUBLISHED.get() else {{ return false; }}; __dg_g.peek(|__dg_s| {{ {bind_vars}{to} }}).unwrap_or(false) }}\n"
+            )
+            .as_str(),
+        );
+        match prop.temporal {
+            Temporal::EventuallyAlways => options.push(format!("--eventually-always {crate_name}::__dg_spec_to__{pname}")),
+            _ => options.push(format!("--leads-to {crate_name}::__dg_spec_from__{pname},{crate_name}::__dg_spec_to__{pname}")),
+        }
+    }
+    let mut daemons = Vec::new();
+    let mut fairs = Vec::new();
+    let mut strongs = Vec::new();
+    let mut spawns = String::new();
+    for action in &spec.actions {
+        let a = action.name.as_str();
+        daemons.push(a);
+        if action.is_fair {
+            fairs.push(a);
+        }
+        if action.is_strong {
+            strongs.push(a);
+        }
+        out.push_str(
+            format!(
+                "fn proc_{a}(__dg_g: &'static ::std::danger_aux::SpecCell<__DgSpec_{n}>) {{ loop {{ ::std::danger::model::operation(|| __dg_g.step(|__dg_s| __dg_s.__dg_action_{a}())); }} }}\n"
+            )
+            .as_str(),
+        );
+        spawns.push_str(
+            format!(
+                "let __dg_h_{a} = ::std::thread::Builder::new().name(\"{a}[0]\".to_string()).spawn(move || proc_{a}(__dg_g)).unwrap(); __dg_handles.push(__dg_h_{a}); "
+            )
+            .as_str(),
+        );
+    }
+    if !daemons.is_empty() {
+        options.push(format!("--daemon {}", daemons.join(",")));
+    }
+    if !fairs.is_empty() {
+        options.push(format!("--fair {}", fairs.join(",")));
+    }
+    if !strongs.is_empty() {
+        options.push(format!("--strong {}", strongs.join(",")));
+    }
+    let opt_str = options.join(" ");
+    let entry_sig = if program.is_root { "fn main()" } else { "pub fn __dg_model_main()" };
+    out.push_str(
+        format!(
+            "fn __dg_total() -> usize {{ {} }}\n{entry_sig} {{ let __dg_g: &'static ::std::danger_aux::SpecCell<__DgSpec_{n}> = ::std::boxed::Box::leak(::std::boxed::Box::new(::std::danger_aux::SpecCell::new(__DgSpec_{n}::__dg_init()))); let _ = __DG_SPEC_PUBLISHED.set(__dg_g); ::std::danger::model::explore(\"{opt_str}\"); let mut __dg_handles: ::std::vec::Vec<::std::thread::JoinHandle<()>> = ::std::vec::Vec::new(); {spawns}for __dg_h in __dg_handles {{ let _ = __dg_h.join(); }} }}\n",
+            spec.actions.len()
+        )
+        .as_str(),
+    );
+    out
+}
+
+fn expectations(program: &Program) -> String {
+    let mut out = String::new();
+    for expect in &program.expects {
+        if expect.model != program.model_name {
+            continue;
+        }
+        let mut condition = String::from("true");
+        for variant in &program.variants {
+            let wanted = expect.variants.iter().any(|it| it == variant);
+            let negation = if wanted { "" } else { "!" };
+            condition.push_str(format!(" && {negation}cfg!(feature = \"{variant}\")").as_str());
+        }
+        let property = match &expect.property {
+            Some(property) => format!("Some(\"{property}\")"),
+            None => String::from("None"),
+        };
+        out.push_str(
+            format!("if {condition} {{ ::std::danger::model::expect(\"{}\", {property}); }} ", expect.verdict)
+                .as_str(),
+        );
+    }
+    out
+}
+
+fn globals(program: &Program) -> String {
+    let mut fields = String::new();
+    let mut values = String::new();
+    let mut wrappers = String::new();
+    if program.is_model {
+        let per_process = program.observed_per_process();
+        let mut aux_fields = String::new();
+        let mut aux_values = String::new();
+        for aux in &program.aux {
+            aux_fields.push_str(format!("pub {}: {}, ", aux.name, aux.ty).as_str());
+            aux_values.push_str(format!("{}: {}, ", aux.name, aux.init).as_str());
+        }
+        wrappers.push_str(format!("pub struct __DgAux {{ {aux_fields}}}\n").as_str());
+        fields.push_str("pub __dg_aux: ::std::danger_aux::Aux<__DgAux>, pub __dg_model: ::std::danger::model::Model, ");
+        values.push_str(
+            format!(
+                "__dg_aux: ::std::danger_aux::Aux::new(__DgAux {{ {aux_values}}}), __dg_model: ::std::danger::model::Model::new(__dg_total(), {per_process}), "
+            )
+            .as_str(),
+        );
+    }
+    for shared in &program.shared {
+        let name = shared.name.as_str();
+        let init = shared.init.as_str();
+        let (ty, value) = match &shared.kind {
+            SharedKind::Atomic { atomic } => (atomic.clone(), format!("{atomic}::new({init})")),
+            SharedKind::Array { atomic, element, length } => {
+                let value = if shared.is_by_index {
+                    format!("::std::array::from_fn(|__dg_k| {atomic}::new(({init})(__dg_k)))")
+                } else {
+                    format!("{{ let __dg_values: [{element}; {length}] = {init}; __dg_values.map({atomic}::new) }}")
+                };
+                (format!("[{atomic}; {length}]"), value)
+            }
+            SharedKind::Mutex { inner } => {
+                fields.push_str(format!("pub __dg_released_{name}: ::std::sync::Condvar, ").as_str());
+                values.push_str(format!("__dg_released_{name}: ::std::sync::Condvar::new(), ").as_str());
+                (format!("::std::sync::Mutex<{inner}>"), format!("::std::sync::Mutex::new({init})"))
+            }
+        };
+        let (ty, value) = match &shared.align {
+            Some(align) => {
+                wrappers.push_str(
+                    format!("#[repr(align({align}))] pub struct __DgAligned_{name}<T>(pub T);\n").as_str(),
+                );
+                (format!("__DgAligned_{name}<{ty}>"), format!("__DgAligned_{name}({value})"))
+            }
+            None => (ty, value),
+        };
+        fields.push_str(format!("pub {name}: {ty}, ").as_str());
+        values.push_str(format!("{name}: {value}, ").as_str());
+    }
+    let singleton = if !program.is_root {
+        "static __DG_GLOBALS: ::std::sync::OnceLock<__DgGlobals> = ::std::sync::OnceLock::new();\npub fn __dg_globals() -> &'static __DgGlobals { __DG_GLOBALS.get_or_init(|| __DgGlobals::__dg_new()) }\n"
+    } else {
+        ""
+    };
+    format!(
+        "{wrappers}pub struct __DgGlobals {{ {fields}}}\nimpl __DgGlobals {{ fn __dg_new() -> __DgGlobals {{ __DgGlobals {{ {values}}} }} }}\n{singleton}"
+    )
+}
+
+fn envelope(program: &Program) -> String {
+    let mut variants = String::new();
+    for (at, message) in program.messages.iter().enumerate() {
+        variants.push_str(format!("__Dg{at}({message}), ").as_str());
+    }
+    let mut out = format!(
+        "pub enum __DgMessage {{ {variants}}}\npub trait __DgEnvelope: Sized {{ fn __dg_wrap(self) -> __DgMessage; fn __dg_peek(m: &__DgMessage) -> &Self; fn __dg_unwrap(m: __DgMessage) -> Self; }}\n"
+    );
+    let others = if program.messages.len() > 1 { "_ => unreachable!()," } else { "" };
+    for (at, message) in program.messages.iter().enumerate() {
+        out.push_str(
+            format!(
+                "impl __DgEnvelope for {message} {{ fn __dg_wrap(self) -> __DgMessage {{ __DgMessage::__Dg{at}(self) }} fn __dg_peek(m: &__DgMessage) -> &Self {{ match m {{ __DgMessage::__Dg{at}(x) => x, {others} }} }} fn __dg_unwrap(m: __DgMessage) -> Self {{ match m {{ __DgMessage::__Dg{at}(x) => x, {others} }} }} }}\n"
+            )
+            .as_str(),
+        );
+    }
+    out.push_str("fn __dg_addressed<M: __DgEnvelope>(to: ::std::danger::Pid<M>, message: M) -> (usize, __DgMessage) { (to.index(), message.__dg_wrap()) }\n");
+    out
+}
+
+fn pids(program: &Program) -> String {
+    let mut out = String::new();
+    let mut base = String::from("0");
+    for process in &program.processes {
+        let name = process.name.as_str();
+        let message = process.message_type();
+        out.push_str(format!("fn __dg_count_{name}() -> usize {{ {} }}\n", process.count()).as_str());
+        out.push_str(format!("fn __dg_base_{name}() -> usize {{ {base} }}\n").as_str());
+        match &process.index {
+            Some(_) => out.push_str(
+                format!(
+                    "fn __dg_pid_{name}(__dg_i: usize) -> ::std::danger::Pid<{message}> {{ let __dg_k = __dg_i - (({}) as usize); assert!(__dg_k < __dg_count_{name}(), \"no such {name}\"); ::std::danger::Pid::new(__dg_base_{name}() + __dg_k) }}\n",
+                    process.low
+                )
+                .as_str(),
+            ),
+            None => out.push_str(
+                format!(
+                    "fn __dg_pid_{name}() -> ::std::danger::Pid<{message}> {{ ::std::danger::Pid::new(__dg_base_{name}()) }}\n"
+                )
+                .as_str(),
+            ),
+        }
+        base = format!("__dg_base_{name}() + __dg_count_{name}()");
+    }
+    out.push_str(format!("fn __dg_total() -> usize {{ {base} }}\n").as_str());
+    out
+}
+
+fn main_function(program: &Program, name: &str, model: &ModelParts) -> String {
+    let is_plain = name.chars().all(|it| it.is_ascii_alphanumeric() || it == '_' || it == '-' || it == ':');
+    let name = if is_plain && !name.is_empty() { name } else { "danger" };
+    let entry_sig = if program.is_root {
+        "fn main()"
+    } else if program.is_model {
+        "pub fn __dg_model_main()"
+    } else {
+        "pub fn __dg_run()"
+    };
+    let init_globals = if program.is_root {
+        "let __dg_g: &'static __DgGlobals = ::std::boxed::Box::leak(::std::boxed::Box::new(__DgGlobals::__dg_new())); "
+    } else {
+        "let __dg_g: &'static __DgGlobals = __dg_globals(); "
+    };
+    let mut out = format!(
+        "{entry_sig} {{ let __dg_started = ::std::time::Instant::now(); {init_globals}"
+    );
+    if program.is_model {
+        if !program.monitors.is_empty() {
+            let mut enters = String::new();
+            for monitor in &program.monitors {
+                if monitor.entries.iter().any(|it| it.is_some()) {
+                    enters.push_str(format!("__dg_enter_{}(__dg_aux); ", monitor.name).as_str());
+                }
+            }
+            if !enters.is_empty() {
+                out.push_str(
+                    format!("__dg_g.__dg_aux.with(|__dg_aux: &mut __DgAux| {{ {enters}}}); ").as_str(),
+                );
+            }
+        }
+        out.push_str("let _ = __DG_PUBLISHED.set(__dg_g); ::std::danger::model::publish(__dg_violated); ");
+        out.push_str(expectations(program).as_str());
+        let options = explore_options(program, model, name);
+        if !options.is_empty() {
+            out.push_str(format!("::std::danger::model::explore(\"{options}\"); ").as_str());
+        }
+    }
+    out.push_str(
+        "let __dg_boxes: &'static ::std::danger::Mailboxes<__DgMessage> = ::std::boxed::Box::leak(::std::boxed::Box::new(::std::danger::Mailboxes::new(__dg_total()))); let __dg_gates: &'static ::std::danger::Gates = ::std::boxed::Box::leak(::std::boxed::Box::new(::std::danger::Gates::new(__dg_total()))); let mut __dg_waited: ::std::vec::Vec<::std::thread::JoinHandle<()>> = ::std::vec::Vec::new(); let mut __dg_dormant: ::std::vec::Vec<(usize, ::std::thread::JoinHandle<()>)> = ::std::vec::Vec::new(); ",
+    );
+    for process in &program.processes {
+        let name = process.name.as_str();
+        let call = match &process.index {
+            Some(_) => format!(
+                "proc_{name}(__dg_g, __dg_boxes, __dg_gates, __dg_base_{name}() + __dg_k, (({}) as usize) + __dg_k)",
+                process.low
+            ),
+            None => format!("proc_{name}(__dg_g, __dg_boxes, __dg_gates, __dg_base_{name}() + __dg_k)"),
+        };
+        let call = if !process.may_panic {
+            call
+        } else if program.is_model {
+            format!(
+                "if ::std::danger::may_panic(move || {call}) {{ ::std::danger::model::end_in_panic(&__dg_g.__dg_model, __dg_base_{name}() + __dg_k) }}"
+            )
+        } else {
+            format!("{{ let _ = ::std::danger::may_panic(move || {call}); }}")
+        };
+        let keep = if process.is_daemon && !program.is_model {
+            String::from("let _ = __dg_handle; ")
+        } else if process.is_dormant {
+            format!("__dg_dormant.push((__dg_base_{name}() + __dg_k, __dg_handle)); ")
+        } else {
+            String::from("__dg_waited.push(__dg_handle); ")
+        };
+        out.push_str(
+            format!(
+                "for __dg_k in 0..__dg_count_{name}() {{ let __dg_handle = ::std::thread::Builder::new().name(format!(\"{name}[{{}}]\", __dg_k)).spawn(move || {call}).unwrap(); {keep}}} "
+            )
+            .as_str(),
+        );
+    }
+    out.push_str("for __dg_handle in __dg_waited { __dg_handle.join().expect(\"a process panicked\"); } while let Some(__dg_at) = __dg_dormant.iter().position(|(__dg_pid, _)| __dg_gates.is_open(*__dg_pid)) { __dg_dormant.swap_remove(__dg_at).1.join().expect(\"a process panicked\"); } ");
+    let finish_tail = if program.is_root {
+        format!("eprintln!(\"{name}: all non-daemon processes finished in {{:?}}\", __dg_started.elapsed()); ::std::process::exit(0); }}\n")
+    } else {
+        String::from("let _ = __dg_started; }\n")
+    };
+    out.push_str(finish_tail.as_str());
+    out
+}
+
+pub(crate) fn tail(program: &Program, name: &str, model: &ModelParts) -> String {
+    let mut out = globals(program);
+    if program.is_model {
+        out.push_str(violated(program, model).as_str());
+        out.push_str(properties(program, model).as_str());
+        out.push_str(transitions(program, model).as_str());
+        if !program.monitors.is_empty() {
+            out.push_str(monitors(program, model).as_str());
+        }
+        if !model.refinements.is_empty() {
+            out.push_str(refinements(program, model).as_str());
+        }
+    }
+    if program.has_processes() {
+        out.push_str(envelope(program).as_str());
+        out.push_str(pids(program).as_str());
+        out.push_str(main_function(program, name, model).as_str());
+    } else {
+        out.push_str("pub fn __dg_total() -> usize { 0 }\n");
+    }
+    out
+}

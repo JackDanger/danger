@@ -1,0 +1,439 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A jump by a table, whose rows are read from the code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.ids.types use Label
+from Rattle.machine.types use Reg, Scale, Width
+from Rattle.o3_bytes.specs.Behaves use HasConstant
+from Rattle.o3_bytes.specs.Lines use byte_of
+from Rattle.o3_emission.specs.Internal.Holds use Does, Holds
+from Rattle.o3_emission.specs.Internal.Setup use
+    CodeAt, IsKnown, Setup, ShownAt, Stands, address_at, body_rsp, frame, limit_register, low,
+    measure, opened_rsp, raised, rsp_at, seen, thread_register
+from Rattle.o3_emission.specs.Internal.Tracks use Tracks
+from Rattle.o3_emission.specs.Lemmas.Entering use each_at, enters
+from Rattle.o3_emission.specs.Lemmas.Operations use tracks_continue
+from Rattle.o3_emission.specs.Lemmas.Positions use item_behaves
+from Rattle.o3_emission.specs.Lemmas.Quiet use label_is_at, label_is_empty, tracks_under
+from Rattle.o3_emission.specs.Lemmas.Runs use granted, recount, run_from, runs_then
+from Rattle.o3_emission.specs.Lemmas.Single.Shifting use updates_swap
+from Rattle.o3_emission.specs.Lemmas.Standing use
+    Flows, base_stays, flows_need_no_switch, flows_on, framed_is_below, is_not_between, known_flows,
+    plain_is_written, raised_fits, raised_other, raised_rsp, sets_nothing, shown_alike, stance
+from Rattle.o3_emission.specs.Lemmas.Stepping use GetsTo, HasOperation, runs_operation
+from Rattle.o3_emission.specs.Rewritten use IsOrdinary, SparesReserved
+from Rattle.o3_emission.specs.Stances use Level, base_register, framed
+from Rattle.o3_interface.specs.Emitted use Performs, Runs
+from Rattle.o3_interface.specs.Frame use IsSane
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.wide_low.specs.Graph use jmp, table
+from Rattle.wide_low.specs.Meaning use finish, step
+from Rattle.wide_run.specs.Run use Bytes, Junk
+from Rattle.wide_x64_low.specs.Low use Code, Regs, any_flags
+from Rattle.x64.specs.Exec use exec, meaning
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64.specs.Values use Flags, alu_flags
+from Rattle.x64.types use AluOp, Coding, Inst as Machine, Mem-Type as Mem, Op-Type as Op, Rm
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Laid use Dispatch, Item_at
+from Rattle.x64_layout_theory.specs.Lemmas.Coded use plain_ran
+from Rattle.x64_layout_theory.specs.Lemmas.Junk use junk, junk-flags
+from Rattle.x64_layout_theory.specs.Lemmas.Tables use
+    add_row, before, dispatched, keeps_agreeing, landed, row_back, row_read, update_twice, wide,
+    wide-lt
+from Rattle.x86_processor.specs.Instruction use Registers
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows, permissions
+from RattleFunction.Processor use Cpu, plain
+from RattleIntegers.Integer use pos
+from RattleLemmas.Memory use allowed, can_read, load_bytes, update
+from RattleLemmas.Processor use IsWellFormed, at, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use allowed_of_each, load_bytes_of_digits, update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from RattleLemmas.Proofs.Tests use Passes-ltb, true_of_Passes
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use displace
+from native.Decide use ℕ_discrete
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- Junk that gives the two registers and the flags these values.
+has_junk : (base target : ℕ) (flags : Flags)
+    → base < 2 ^ 64
+    → target < 2 ^ 64
+    → (dealt : Junk) × (dealt 0 % 2 ^ 64 ≡ base)
+      × (dealt 1 % 2 ^ 64 ≡ target)
+      × (any_flags dealt ≡ flags)
+has_junk base target flags base_fits target_fits =
+    let values : Regs = record {
+      gpr = λ _. base;
+      vec = λ _. target;
+      high = λ _. 0;
+      mask = λ _. 0;
+      flags = flags;
+      ins = λ _. 0;
+      outs = λ _. 0;
+    } in
+    let has_base : base % 2 ^ 64 ≡ base = omega in
+    let has_target : (target + 2 ^ 128 * 0) % 2 ^ 64 ≡ target = omega in
+    (junk values, has_base, has_target, junk-flags values)
+
+mod _ (it : Setup) where
+  -- Row `k` lies `4 * k` bytes past the table's label.
+  row_is_at : {label : Label} (blocks : List ℕ) (j : ℕ) (to : ℕ → Label)
+      → Item_at it.items j (Item.Here label)
+      → ((k block : ℕ)
+          → get_elem? blocks k ≡ some block
+          → Item_at it.items (suc j + k) (Item.Entry label (to k)))
+      → (k block : ℕ) → get_elem? blocks k ≡ some block
+      → address_at it (suc j + k) ≡ it.label label.id + 4 * k
+  row_is_at _ j _ here rows zero block found =
+      let first : suc j + 0 ≡ suc j = omega in
+      let flowing = (it.rewritten.fits _ _ (rows 0 block found) j here).0 in
+      ap (address_at it) first
+      ∙ omega only
+          (label_is_at it j here, label_is_empty it j here (flows_need_no_switch _ _ _ flowing.0))
+  row_is_at blocks j to here rows (suc k) block found =
+      let (earlier, is_listed) = before blocks (suc k) k block found omega in
+      let next : suc j + suc k ≡ suc (suc j + k) = omega in
+      let row : address_at it (suc (suc j + k)) ≡ address_at it (suc j + k) + 4 =
+        (item_behaves it (suc j + k) _ (rows k earlier is_listed) refl (inl refl)).0 in
+      ap (address_at it) next
+      ∙ omega only (row, row_is_at blocks j to here rows k earlier is_listed)
+
+  mod _ {i : ℕ} {index base target : Reg} {label : Label}
+      (dispatch : Dispatch it.items i index base target label) where
+    reads_plainly :
+        let own = Op.Movsxd target (Rm.Mem (Mem.Indexed base index Scale.X4 (pos 0))) in
+        HasOperation it (address_at it (suc i)) (address_at it (suc (suc i))) Coding.Plain own
+        × (¬ (stance it (suc i) ≡ framed) → ¬ (index.n ≡ rsp))
+    unfolding meaning
+    reads_plainly =
+        let (has, _, spares) =
+          plain_is_written it (suc i) _ _ dispatch.row refl refl
+            ((dispatch.base_real.1, tt), (tt, tt)) in
+        (has, λ other. (spares other).0.0.1)
+
+    adds_plainly :
+        HasOperation it
+          (address_at it (suc (suc i)))
+          (address_at it (suc (suc (suc i))))
+          Coding.Plain
+          (Op.Alu AluOp.Add Width.W64 target (Rm.Reg base))
+        × Flows it (suc (suc i)) (suc (suc (suc i)))
+    unfolding meaning
+    adds_plainly =
+        let (has, flowing, _) =
+          plain_is_written it (suc (suc i)) _ _ dispatch.added refl refl
+            ((tt, (tt, tt)), (tt, tt)) in
+        (has, flowing)
+
+    has_index : (core : Core) (level : Level)
+        → IsKnown it i level
+        → core.gpr rsp ≡ body_rsp it
+        → (raised it level core).gpr index.n ≡ core.gpr index.n
+    has_index core level known has_rsp = elim (ℕ_discrete index.n rsp) [
+      | no other ↦ raised_other it level core index.n other
+      | yes same ↦
+          let next = known_flows it (it.rewritten.fits i _ dispatch.address).1 known in
+          let by_place : (place : Level)
+              → level ≡ place
+              → (raised it place core).gpr rsp ≡ core.gpr rsp =
+            elim [
+              | Level.below ↦ λ _. raised_rsp it Level.below core ∙ sym has_rsp
+              | Level.above ↦ λ is_above. absurd (
+                  (reads_plainly).1
+                    (λ is_framed. cc only (is_above, framed_is_below it next is_framed)) same)
+              | Level.between height ↦ λ is_between.
+                  absurd
+                    (is_not_between it i height _ dispatch.address refl (rw is_between at known))
+            ] in
+          rw same (by_place _ refl)
+    ]
+
+  mod _ (readable writable : ℕ → Bool) where
+    mod _ (address word : ℕ)
+        (is_constant : (k : ℕ)
+          → k < 4
+          → HasConstant it.x86.machine it.x86.setting.image (address + k) (byte_of word k)) where
+      row_is_readable :
+          allowed can_read (permissions it.x86.setting.image (plain readable writable)) 4 address
+          ≡ true
+      row_is_readable = true_of_Passes _ (
+          allowed_of_each can_read _ 4 address λ k small.
+            rw ((permission_allows _ _ _).0, (is_constant k small).0, (is_constant k small).1)
+              grind_qf)
+
+      row_holds : (bytes : Bytes)
+          → IsSane it.x86.setting bytes
+          → word < 2 ^ 32
+          → load_bytes bytes 4 address ≡ word
+      row_holds bytes sane small =
+          load_bytes_of_digits bytes 4 address word small
+            λ k below. sane.has_image _ _ (is_constant k below).0
+
+    mod _ {index base target : Reg} {label : Label} (to : Label) (i row home : ℕ) (core : Core)
+        (dispatch : Dispatch it.items i index base target label) (fits : IsWellFormed core) where
+      abbrev start : ℕ
+      start = it.label label.id
+
+      abbrev goal : ℕ
+      goal = it.label to.id
+
+      abbrev distance : ℕ
+      distance = wide goal start
+
+      -- The core after each of the first three instructions.
+      abbrev based : Core
+      based = set_gpr (granted it readable writable core) base.n start
+
+      abbrev read : Core
+      read = set_gpr based target.n distance
+
+      abbrev added : Core
+      added = landed (granted it readable writable core) base target goal start
+
+      based_fits : IsWellFormed based
+      based_fits =
+          IsWellFormed-set_gpr core base.n start fits (omega only (it.behaves.are_low label.id).1)
+
+      read_fits : IsWellFormed read
+      read_fits = IsWellFormed-set_gpr based target.n distance based_fits (wide-lt goal start)
+
+      has_base : based.gpr base.n ≡ start
+      has_base = update_same core.gpr base.n start
+
+      reads_row : (count : ℕ) (cpu : Cpu Registers)
+          → Item_at it.items row (Item.Entry label to)
+          → address_at it row ≡ start + 4 * core.gpr index.n
+          → IsSane it.x86.setting cpu.bytes
+          → ShownAt it (address_at it (suc i)) based cpu
+          → GetsTo it readable writable (address_at it (suc (suc i))) read count cpu
+      reads_row count cpu entry is_row sane shown =
+          let has_index : based.gpr index.n ≡ core.gpr index.n =
+            update_other core.gpr base.n start index.n λ same. dispatch.base_index (sym same) in
+          let is_low : address_at it row < 2 ^ 47 = (it.behaves.are_low _).0 in
+          let names_row : displace (based.gpr base.n + based.gpr index.n * 4) (pos 0)
+              ≡ address_at it row =
+            omega only (has_base, has_index, is_row, is_low) in
+          let is_constant = (item_behaves it row _ entry refl (inl refl)).1 in
+          let has_row : load_bytes based.mem 4 (address_at it row) ≡ _ =
+            ap (λ bytes. load_bytes bytes 4 (address_at it row)) (sym (fun_ext shown.bytes))
+            ∙ row_holds _ _ is_constant cpu.bytes sane omega in
+          runs_operation it readable writable _ _ count based cpu based_fits shown Coding.Plain _
+            read (reads_plainly dispatch).0
+            (plain_ran _ based read tt (
+              row_read based target base index _ _ names_row (row_is_readable _ _ is_constant)
+                has_row))
+
+      adds_start : (count : ℕ) (cpu : Cpu Registers)
+          → ShownAt it (address_at it (suc (suc i))) read cpu
+          → GetsTo it readable writable (address_at it (suc (suc (suc i)))) added count cpu
+      adds_start count cpu shown =
+          let keeps_base : read.gpr base.n ≡ start =
+            update_other based.gpr target.n distance base.n dispatch.base_target ∙ has_base in
+          let has_distance : read.gpr target.n ≡ distance =
+            update_same based.gpr target.n distance in
+          runs_operation it readable writable _ _ count read cpu read_fits shown Coding.Plain _
+            added (adds_plainly dispatch).0
+            (plain_ran _ read added tt
+              (rw (has_distance, keeps_base) at (add_row read target base)))
+
+      jumps_home : (count : ℕ) (cpu : Cpu Registers)
+          → Item_at it.items home (Item.Here to)
+          → ShownAt it (address_at it (suc (suc (suc i)))) added cpu
+          → GetsTo it readable writable (address_at it home) added count cpu
+      unfolding exec
+      jumps_home count cpu is_home shown =
+          let lands : added.gpr target.n ≡ address_at it home =
+            update_same read.gpr target.n _
+            ∙ row_back goal start (omega only (it.behaves.are_low to.id).1)
+                (omega only (it.behaves.are_low label.id).1) (it.behaves.are_near to.id label.id)
+                (it.behaves.are_near label.id to.id)
+            ∙ label_is_at it home is_home in
+          let is_low : address_at it home < 2 ^ 47 = (it.behaves.are_low _).0 in
+          run_from it (exec (Machine.JmpTo target) (address_at it (suc (suc (suc (suc i)))))) added
+            cpu (at (address_at it home) added)
+            (item_behaves it (suc (suc (suc i))) _ dispatch.jump refl (inl refl)).0
+            (IsWellFormed-set_gpr read target.n ((distance + start) % 2 ^ 64) read_fits omega) shown
+            (rw (lands, true_of_Passes _ (Passes-ltb _ _ is_low)) refl)
+            λ _ _ last there. Runs.arrives (last, there)
+
+      dispatches : (cpu : Cpu Registers)
+          → Item_at it.items row (Item.Entry label to)
+          → address_at it row ≡ start + 4 * core.gpr index.n
+          → Item_at it.items home (Item.Here to)
+          → ShownAt it (address_at it i) core cpu
+          → GetsTo it readable writable (address_at it home) added 0 cpu
+      dispatches cpu entry is_row is_home shown =
+          run_from it (λ now. some (at (address_at it (suc i)) (set_gpr now base.n start))) core cpu
+            (at (address_at it (suc i)) based)
+            (item_behaves it i _ dispatch.address refl (inl refl)) fits shown refl
+            λ count₁ cpu₁ _ shown₁. Runs.assumes λ sane _.
+              runs_then (reads_row count₁ cpu₁ entry is_row sane shown₁)
+                λ count₂ cpu₂ _ (_, shown₂).
+                  runs_then (adds_start count₂ cpu₂ shown₂) λ count₃ cpu₃ _ (_, shown₃).
+                    runs_then (jumps_home count₃ cpu₃ is_home shown₃)
+                      λ _ _ _ (moved, there). Runs.arrives (omega only moved, there)
+
+  target_is_ordinary : {i : ℕ} {index base target : Reg} {label : Label}
+      → Dispatch it.items i index base target label
+      → IsOrdinary target.n
+  unfolding meaning
+  target_is_ordinary {i} dispatch =
+      (each_at SparesReserved it.items (suc i) _ it.rewritten.spares_reserved dispatch.row).0
+
+  keeps_base : {i : ℕ} {index base target : Reg} {label : Label}
+      → Dispatch it.items i index base target label
+      → (registers : ℕ → ℕ) (start distance sum : ℕ) → (it.rewritten.known i).is_based ≡ true
+      → update (update (update registers base.n start) target.n distance) target.n sum base_register
+        ≡ registers base_register
+  unfolding meaning
+  keeps_base {i} {base = base} {target} dispatch registers start distance sum is_based =
+      let (not_base, reading, _) = it.rewritten.keeps_base i _ dispatch.address is_based in
+      let not_target = (reading _ dispatch.row).0.0 in
+      update_twice _ target.n distance sum base_register
+      ∙ update_other _ target.n sum base_register (λ same. not_target (sym same))
+      ∙ update_other registers base.n start base_register λ same. not_base (sym same)
+
+  tracks_landed :
+      {i : ℕ} {index base target : Reg} {label : Label} {registers : Regs} {first : ℕ → ℕ}
+      {bytes : Bytes} {core : Core} (start distance sum : ℕ) (flags : Flags)
+      → Dispatch it.items i index base target label
+      → Tracks it registers first bytes core
+      → start < 2 ^ 64
+      → distance < 2 ^ 64
+      → sum < 2 ^ 64
+      → Tracks it (dispatched registers base.n target.n start sum flags) first bytes (
+          set_gpr
+            (set_flags (set_gpr (set_gpr core base.n start) target.n distance) flags)
+            target.n sum)
+  tracks_landed {i} {base = base} {target} {core = core} start distance sum flags dispatch tracks
+        start_fits distance_fits sum_fits =
+      let kept =
+        keeps_agreeing tracks.agrees base.n target.n start distance sum flags dispatch.base_real.0
+          dispatch.base_real.1 dispatch.target_real.0 dispatch.target_real.1 start_fits
+          distance_fits sum_fits in
+      let base_spares : IsOrdinary base.n =
+        each_at SparesReserved it.items i _ it.rewritten.spares_reserved dispatch.address in
+      let target_spares = target_is_ordinary dispatch in
+      let spared : (number : ℕ)
+          → ¬ (base.n ≡ number)
+          → ¬ (target.n ≡ number)
+          → update (update (update core.gpr base.n start) target.n distance) target.n sum number
+            ≡ core.gpr number =
+        λ number not_base not_target.
+          update_twice _ target.n distance sum number
+          ∙ update_other _ target.n sum number (λ same. not_target (sym same))
+          ∙ update_other core.gpr base.n start number λ same. not_base (sym same) in
+      tracks_continue it tracks kept
+        (spared thread_register base_spares.0 target_spares.0 ∙ tracks.reserved.0,
+          spared limit_register base_spares.1 target_spares.1 ∙ tracks.reserved.1)
+        core.perm
+
+pub table_does :
+    (it : Setup) {i rank : ℕ} {blocks : List ℕ} {index base target : Reg} {label : Label} (j : ℕ)
+    (to : ℕ → Label) (home : ℕ → ℕ)
+    → Dispatch it.items i index base target label
+    → Item_at it.items j (Item.Here label)
+    → ((k block : ℕ)
+        → get_elem? blocks k ≡ some block
+        → Item_at it.items (suc j + k) (Item.Entry label (to k)))
+    → ((k block : ℕ)
+        → get_elem? blocks k ≡ some block
+        → Item_at it.items (home k) (Item.Here (to k)))
+    → ((k block : ℕ) → get_elem? blocks k ≡ some block → CodeAt it (home k) [] (jmp block))
+    → Does it i [] (table index.n base.n target.n blocks) rank
+unfolding step finish
+table_does it {i} {rank} {blocks} {index} {base} {target} {label} j to home dispatch here rows homes
+      jumps =
+    record {
+      out = λ registers first bytes core cpu held _ tracks shown _.
+          by_block registers first bytes core cpu held tracks shown _ refl;
+    }
+  where
+    by_block :
+        (registers : Regs) (first : ℕ → ℕ) (bytes : Bytes) (core : Core) (cpu : Cpu Registers)
+        (held : Held)
+        → Tracks it registers first bytes core
+        → Stands it i core cpu
+        → (listed : Option ℕ) → get_elem? blocks (registers.gpr index.n) ≡ listed
+        → Performs (frame it) (low it) (Holds it) rank held bytes cpu (
+            step it.places it.function []
+              (table index.n base.n target.n blocks)
+              registers first
+              (seen it held bytes))
+    by_block _ _ _ _ _ _ _ _ none unlisted = rw unlisted tt
+    by_block registers first bytes core cpu held tracks shown (some block) listed =
+        let k = registers.gpr index.n in
+        let start = it.label label.id in
+        let distance = wide (it.label (to k).id) start in
+        let sum = (distance + start) % 2 ^ 64 in
+        let flags = alu_flags AluOp.Add 0 w64 distance start in
+        let start_fits : start < 2 ^ 64 = omega only (it.behaves.are_low label.id).1 in
+        let (dealt, has_base, has_target, has_flags) = has_junk start sum flags start_fits omega in
+        let real = raised it shown.level core in
+        let is_row : address_at it (suc j + k) ≡ start + 4 * real.gpr index.n =
+          rw (has_index it dispatch core shown.level shown.is_known tracks.has_rsp,
+              tracks.agrees.gprs index.n dispatch.index_real)
+            (row_is_at it blocks j to here rows k block listed) in
+        let flowing : Flows it i (home k) =
+          flows_on it ((it.rewritten.fits i _ dispatch.address).0 j here)
+            (sets_nothing it j _ here refl)
+            ((it.rewritten.fits _ _ (rows k block listed) j here).1 (home k)
+              (homes k block listed)) in
+        let pointer = rsp_at it shown.level in
+        let not_base = λ (same : rsp ≡ base.n). dispatch.base_real.1 (sym same) in
+        let not_target = λ (same : rsp ≡ target.n). dispatch.target_real.1 (sym same) in
+        let swapped =
+          ap (λ (all : ℕ → ℕ). update (update all target.n distance) target.n sum)
+            (updates_swap core.gpr rsp base.n pointer start not_base)
+          ∙ ap (λ (all : ℕ → ℕ). update all target.n sum)
+              (updates_swap (update core.gpr base.n start) rsp target.n pointer distance not_target)
+          ∙ updates_swap (update (update core.gpr base.n start) target.n distance) rsp target.n
+              pointer sum not_target in
+        let by_code : (found : Option Code)
+            → get_elem? it.function.blocks block ≡ found
+            → Performs (frame it) (low it) (Holds it) rank held bytes cpu (
+                step it.places it.function [] (table index.n base.n target.n blocks) registers first
+                  (seen it held bytes)) =
+          elim [
+            | none ↦ λ missing. rw (listed, missing) tt
+            | some code ↦ λ found.
+                rw (listed, found)
+                  λ readable writable _ _.
+                    runs_then
+                      (dispatches it readable writable (to k) i (suc j + k) (home k) real dispatch
+                        (raised_fits it shown.level core tracks.room tracks.agrees.fits) cpu
+                        (rows k block listed) is_row (homes k block listed) shown.is_shown)
+                      λ count later _ (moved, there).
+                        recount count
+                          (λ _ _ _ above _ (new_rank, _, holds). (dealt, new_rank,
+                            inl (omega only (moved, above)),
+                            rw (has_base, has_target, has_flags) holds))
+                          (enters it {rank = measure it (home k) (jumps k block listed)}
+                            (jumps k block listed) omega code _ first bytes _ later readable
+                            writable found
+                            (tracks_landed it start distance sum flags dispatch
+                              (tracks_under it registers first bytes _ tracks) start_fits
+                              (wide-lt _ start) omega)
+                            (record {
+                              level = shown.level;
+                              is_known = known_flows it flowing shown.is_known;
+                              has_base =
+                                  base_stays it flowing.2
+                                    (sets_nothing it i _ dispatch.address refl)
+                                    (λ was _.
+                                      keeps_base it dispatch core.gpr start distance sum was)
+                                    shown.has_base;
+                              is_shown =
+                                  shown_alike it _ _
+                                    (λ number. ap (λ (all : ℕ → ℕ). all number) swapped) there;
+                            }))
+          ] in
+        by_code _ refl

@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Which events wait, reach the guest or exit. SDM 3C 28.2, 28.4.1 and 29.7.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{Bool, eqBits, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌==◌, ◌||◌}
+use X86.Machine.Guest.Arrival.{Arrival, Route, Route-divertIf, Route-unless}
+use X86.Machine.Guest.Arrival.Arrival.{
+  doorbell, init, interrupt, nmi, owed, preemption, sipi, user, virtualNmi,
+}
+use X86.Machine.Guest.Arrival.Route.{deliver, divert}
+use X86.State.Apic.{PreemptionTimer, eqPreemptionTimer}
+use X86.State.Mode.{Regs-trapDue}
+use X86.State.Regs.{InterruptShadow, Regs, eqInterruptShadow}
+use X86.State.Vmcs
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has, VmxControl}
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.Option
+
+unfoldable pub VmxGuest-trapDue : (g : VmxGuest) (r : Regs) → Bool
+VmxGuest-trapDue g r =
+    (Regs-trapDue r || g.stepTrap || g.breakTrap) && r.interruptShadow != InterruptShadow.movSs
+
+-- With virtual NMIs, `nmiBlocked` is the virtual blocking.
+unfoldable pub VmxGuest-awaitsNmiWindow : (g : VmxGuest) (r : Regs) → Bool
+VmxGuest-awaitsNmiWindow g r = Vmcs-has g.vmcs VmxControl.nmiWindow && ! r.nmiBlocked
+
+unfoldable pub VmxGuest-nmiWindowOpen : (g : VmxGuest) (r : Regs) → Bool
+VmxGuest-nmiWindowOpen g r =
+    VmxGuest-awaitsNmiWindow g r && r.interruptShadow == InterruptShadow.none
+
+unfoldable pub VmxGuest-awaitsInterruptWindow : (g : VmxGuest) → Bool
+VmxGuest-awaitsInterruptWindow g = Vmcs-has g.vmcs VmxControl.interruptWindow || g.recognized
+
+unfoldable pub VmxGuest-takesInterruptWindow : (g : VmxGuest) (r : Regs) → Bool
+VmxGuest-takesInterruptWindow g r =
+    VmxGuest-awaitsInterruptWindow g
+    && r.systemFlags.ie
+    && r.interruptShadow == InterruptShadow.none
+
+-- Expired, unless a deep wait may have stopped it.
+unfoldable pub VmxGuest-timerDue : (g : VmxGuest) (timer : PreemptionTimer) → Bool
+VmxGuest-timerDue g timer = timer == PreemptionTimer.expired && Option.isNone g.deepWait
+
+-- Something more urgent than the named event is due. SDM 3C 28.2.
+
+unfoldable pub VmxGuest-beforeInit : (g : VmxGuest) → Bool
+VmxGuest-beforeInit g =
+    g.injecting
+    || g.oneElement
+    || Option.isSome g.apicWrite
+    || Option.isSome g.trapExit
+    || g.lockExit
+
+unfoldable pub VmxGuest-beforeTimer : (g : VmxGuest) (r : Regs) → Bool
+VmxGuest-beforeTimer g r = VmxGuest-beforeInit g || g.mtfExit || VmxGuest-trapDue g r
+
+unfoldable pub VmxGuest-beforeNmi : (g : VmxGuest) (r : Regs) (timer : PreemptionTimer) → Bool
+VmxGuest-beforeNmi g r timer =
+    VmxGuest-beforeTimer g r || VmxGuest-timerDue g timer || VmxGuest-nmiWindowOpen g r
+
+unfoldable pub VmxGuest-beforeInterrupt : (g : VmxGuest) (r : Regs) (timer : PreemptionTimer) → Bool
+VmxGuest-beforeInterrupt g r timer =
+    VmxGuest-beforeNmi g r timer || VmxGuest-takesInterruptWindow g r
+
+-- ## Routes
+
+unfoldable pub VmxGuest-unlessEarly :
+    (g : VmxGuest) (r : Regs) (timer : PreemptionTimer) (waits : Bool) → Bool
+VmxGuest-unlessEarly g r timer waits =
+    if g.exitsEarly then VmxGuest-beforeTimer g r || VmxGuest-timerDue g timer else waits
+
+unfoldable pub VmxGuest-exitsWait : (g : VmxGuest) (r : Regs) → Bool
+VmxGuest-exitsWait g r = g.delaysExits && r.interruptShadow != InterruptShadow.none
+
+unfoldable pub VmxGuest-exitDelayed : (g : VmxGuest) (r : Regs) (c : VmxControl) → Bool
+VmxGuest-exitDelayed g r c = Vmcs-has g.vmcs c && VmxGuest-exitsWait g r
+
+-- SDM 3C 32.6.
+unfoldable pub VmxGuest-notifies : (g : VmxGuest) (vector : Bits 8) → Bool
+VmxGuest-notifies g vector =
+    Vmcs-has g.vmcs VmxControl.postedInterrupts
+    && Bits.zext 64 vector == Vmcs.get g.vmcs Vmcs.notificationVector
+
+module _ (g : VmxGuest) (r : Regs) (timer : PreemptionTimer) where
+  unfoldable pub VmxGuest-route : Arrival → Route
+  VmxGuest-route init = Route-unless divert (VmxGuest-beforeInit g || VmxGuest-exitsWait g r)
+  VmxGuest-route sipi = Route-unless divert (VmxGuest-beforeInit g)
+  VmxGuest-route nmi = Route-unless (Route-divertIf (Vmcs-has g.vmcs VmxControl.nmiExiting)) (
+      VmxGuest-unlessEarly g r timer (
+        VmxGuest-beforeNmi g r timer
+        || VmxGuest-exitDelayed g r VmxControl.nmiExiting
+        || (r.nmiBlocked && ! Vmcs-has g.vmcs VmxControl.virtualNmis)))
+  VmxGuest-route interrupt =
+      Route-unless (Route-divertIf (Vmcs-has g.vmcs VmxControl.interruptExiting)) (
+        VmxGuest-unlessEarly g r timer (
+          VmxGuest-beforeInterrupt g r timer
+          || VmxGuest-exitDelayed g r VmxControl.interruptExiting))
+  VmxGuest-route doorbell =
+      Route-unless (Route-divertIf (Vmcs-has g.vmcs VmxControl.interruptExiting)) (
+        VmxGuest-unlessEarly g r timer (
+          VmxGuest-beforeInterrupt g r timer
+          || VmxGuest-exitDelayed g r VmxControl.interruptExiting))
+  VmxGuest-route user = Route-unless deliver (VmxGuest-beforeInterrupt g r timer)
+  VmxGuest-route virtualNmi = Route-unless divert (! VmxGuest-nmiWindowOpen g r)
+  VmxGuest-route owed =
+      Route-unless divert (! (VmxGuest-beforeTimer g r || VmxGuest-takesInterruptWindow g r))
+  VmxGuest-route preemption = divert

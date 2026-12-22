@@ -1,0 +1,654 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The scope in which a `dyn`'s hidden type has a name. Its lemmas hold for every such type, and its goals
+//! mention none, so facts leave it as they leave a block.
+
+use crate::builder::{Builder, Holes};
+use crate::callees::bounds::{Called, Need};
+use crate::certificate::tables::CalleeRow;
+use crate::flow::control::Fork;
+use crate::handles::{Callee, CalleeId, Operand, Statement, Ty, Variable};
+use crate::ownership::places::{CURSOR, TABLE};
+use crate::ownership::values::{Typed, Value};
+use crate::terms::expr::{Expr, Hole, Node, count, plus};
+use crate::terms::instances::{Type, with_all_parts};
+use crate::{Role, Unsupported};
+use statements::{Constraint, Terms, all_constraints, opened_variable};
+use std::mem::swap;
+use types::{Head, LangItem};
+
+const MISPLACED: &str = "an opened `dyn` that can't be lowered";
+
+const BORROWED_AGAIN: &str =
+    "a loan that an opened `dyn` had, and that begins again later in its branch (make that call in a function of its own)";
+
+/// The logic writes `main`'s contract, which asks only that every thread local is alive.
+const MAIN_CONSTRAINTS: usize = 1;
+
+/// A hidden type. A witness for each of its `dyn`'s bounds follows it among the body's generics.
+#[derive(Clone, Copy)]
+pub(crate) struct Hidden<'a> {
+    pub(crate) parameter: u32,
+    bound_count: u32,
+    pub(crate) ty: Ty<'a>,
+    pub(crate) object: Ty<'a>,
+}
+
+/// One `with_witness`. The body may have several for one hidden type.
+#[derive(Drop)]
+pub(crate) struct Opening<'a> {
+    pub(crate) site: Site<'a>,
+    pub(crate) code: lower::Scope,
+    pub(crate) numbering: lower::Numbering,
+    /// The fields of the checker's `Opening` that its statement gives.
+    pub(crate) fields: Vec<(&'static str, Expr<'a>)>,
+    /// The labels outside that it jumps to.
+    pub(crate) labels: Vec<Expr<'a>>,
+    /// While it is the innermost, these are those of the scope around it.
+    rows: Rows<'a>,
+}
+
+/// What each scope has a table of.
+#[derive(Default, Drop)]
+struct Rows<'a> {
+    callees: Vec<CalleeRow<'a>>,
+    with_io: Vec<(Hole, CalleeRow<'a>)>,
+    changing: Vec<(Hole, CalleeRow<'a>)>,
+    hand_infos: Vec<Expr<'a>>,
+    hand_clauses: Vec<Expr<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Site<'a> {
+    pub(crate) number: usize,
+    pub(crate) outer: Option<usize>,
+    pub(crate) hidden: Hidden<'a>,
+    pub(crate) reveals: Reveals<'a>,
+    /// The `dyn`'s own lifetime.
+    pub(crate) region: Expr<'a>,
+    pub(crate) pointer: Ty<'a>,
+    pub(crate) bundled: usize,
+    first_label: u32,
+    pub(crate) inside: Holes,
+    /// The proof of the goals before its first label.
+    pub(crate) start: Expr<'a>,
+    /// The proof of the checker's `MayOpen`.
+    pub(crate) may_open: Expr<'a>,
+}
+
+/// The pointer that an opening gives.
+#[derive(Clone, Copy)]
+pub(crate) enum Reveals<'a> {
+    Reference { is_mut: bool },
+    /// With its type, and the checker's `Boxing`.
+    Box(Ty<'a>, Expr<'a>),
+}
+
+#[derive(Drop)]
+pub(crate) struct Openings<'a> {
+    pub(crate) hidden: Vec<Hidden<'a>>,
+    pub(crate) unopened: Option<&'a lower::Unopened>,
+    pub(crate) all: Vec<Opening<'a>>,
+    /// While a table is made, each hidden type in it, and its tag as goals name it.
+    tags: Vec<(u32, Expr<'a>)>,
+    innermost: Option<usize>,
+    /// Those whose scopes haven't ended.
+    forks: Vec<Fork<'a>>,
+    /// If those after so many have no code left.
+    pub(crate) ending_after: Option<usize>,
+}
+
+impl<'a> Openings<'a> {
+    pub(crate) fn new() -> Self {
+        Openings {
+            hidden: Vec::new(),
+            unopened: None,
+            all: Vec::new(),
+            tags: Vec::new(),
+            innermost: None,
+            forks: Vec::new(),
+            ending_after: None,
+        }
+    }
+
+    pub(crate) fn start_from(&mut self, unopened: Option<&'a lower::Unopened>) {
+        self.unopened = unopened;
+    }
+
+    pub(crate) fn current(&self) -> Option<&Opening<'a>> {
+        self.all.get(self.innermost?)
+    }
+
+    /// The number of the innermost.
+    pub(crate) fn here(&self) -> Option<usize> {
+        self.innermost
+    }
+
+    /// The outermost is first.
+    pub(crate) fn around(&self) -> Vec<Site<'a>> {
+        let (mut sites, mut next) = (Vec::new(), self.innermost);
+        while let Some(number) = next
+            && let Some(it) = self.all.get(number)
+        {
+            sites.push(it.site);
+            next = it.site.outer;
+        }
+        sites.reverse();
+        sites
+    }
+
+    pub(crate) fn numbering(&self) -> Option<&lower::Numbering> {
+        match self.current() {
+            Some(it) => Some(&it.numbering),
+            None => Some(self.unopened?.outermost()),
+        }
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.forks.len()
+    }
+}
+
+impl<'a> Builder<'a> {
+    // Before the walk
+
+    pub(crate) fn find_openings(&mut self) -> Result<(), Unsupported> {
+        if self.openings.unopened.is_none() {
+            return Ok(());
+        }
+        let mut all = Vec::new();
+        for point in self.function.body().points() {
+            if let Statement::Call(_, callee, _) = self.function.statement(point)
+                && let Some(it) = self.opened_by(callee)
+            {
+                all.push(it);
+            }
+        }
+
+        let mut next = count(self.own.item().generics().parameters().len());
+        while let Some(it) = all.iter().find(|it| it.parameter == next).copied() {
+            self.openings.hidden.push(it);
+            next = plus(plus(next, it.bound_count), 1);
+        }
+        if next as usize != self.function.generics().parameters().len() {
+            return self.unsupported("opening a `dyn` only in dead code");
+        }
+        // The body has a lifetime of its own for each of them.
+        if self.function.generics().lifetimes().len()
+            > self.own.item().generics().lifetimes().len()
+        {
+            return self.unsupported("opening a `dyn` that has a lifetime in one of its bounds");
+        }
+        self.enter_scope(self.own)
+    }
+
+    pub(crate) fn own_parameter_count(&self) -> usize {
+        match self.openings.hidden.first() {
+            Some(it) => it.parameter as usize,
+            None => self.function.generics().parameters().len(),
+        }
+    }
+
+    pub(crate) fn has_openings(&self) -> bool {
+        !self.openings.hidden.is_empty()
+    }
+
+    pub(crate) fn is_opened(&self, parameter: u32) -> bool {
+        self.openings
+            .hidden
+            .iter()
+            .any(|it| it.parameter == parameter)
+    }
+
+    pub(crate) fn opened_by(&self, callee: CalleeId<'a>) -> Option<Hidden<'a>> {
+        let table = self.function.table();
+        if let Callee::Function(function, arguments) = self.function.callee(callee)
+            && matches!(
+                function.item().lang(),
+                Some(LangItem::OpenRef | LangItem::OpenMut | LangItem::OpenBox)
+            )
+            && let &[ty, object] = self.function.terms(arguments).as_slice()
+            && let Head::Parameter(parameter) = table.head(ty)
+        {
+            return Some(Hidden {
+                parameter,
+                bound_count: count(table.children(object).len()),
+                ty,
+                object,
+            });
+        }
+        None
+    }
+
+    pub(crate) fn note_opened_types(&mut self, terms: &mut Terms<'a>) -> Result<(), Unsupported> {
+        for it in self.openings.hidden.clone() {
+            let object = self.plain_type(it.object);
+            let value = self.evaluate(terms, &object, &mut Vec::new())?;
+            self.stated(terms.open(&value, self.is_total()))?;
+        }
+        Ok(())
+    }
+
+    // What exists here
+
+    pub(crate) fn is_visible(&self, ty: &Type<'a>) -> bool {
+        let around = self.openings.around();
+        for hidden in &self.openings.hidden {
+            if around
+                .iter()
+                .any(|it| it.hidden.parameter == hidden.parameter)
+            {
+                continue;
+            }
+            let last = plus(hidden.parameter, hidden.bound_count);
+            for part in &with_all_parts(ty) {
+                if matches!(part.head, Head::Parameter(index) if hidden.parameter <= index && index <= last)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn term_here(&self, ty: Ty<'a>) -> Option<u32> {
+        match self.openings.numbering() {
+            Some(it) => it.term(ty.term()?),
+            None => ty.term(),
+        }
+    }
+
+    pub(crate) fn ty_here(&self, generic: mir::Ty) -> Option<mir::Ty> {
+        match self.openings.numbering() {
+            Some(it) => it.ty(generic),
+            None => Some(generic),
+        }
+    }
+
+    /// They follow the function's own.
+    pub(crate) fn opened_constraint(
+        &mut self,
+        need: &Need<'a>,
+    ) -> Option<(Expr<'a>, Constraint<'a>)> {
+        self.openings.current()?;
+        let (own, mut terms) = (self.itself(), self.own_scope.clone());
+        let mut position = self
+            .stated(all_constraints(&mut terms, self.plan.summaries()))
+            .ok()?
+            .len();
+        if self.is_main() {
+            position = MAIN_CONSTRAINTS;
+        }
+        for site in &self.openings.around() {
+            for constraint in &terms.opened_constraints(site.hidden.parameter) {
+                let other = self.need_of(&mut terms, constraint, &own).ok()?;
+                if self.is_same_need(need, &other) {
+                    return Some((self.exprs.number(count(position)), constraint.clone()));
+                }
+                position = position.saturating_add(1);
+            }
+        }
+        None
+    }
+
+    /// Lets a coercion's goals read the models of a type that has hidden ones in it.
+    pub(crate) fn name_tags(&mut self, ty: &Type<'a>) {
+        let (x, parts) = (self.exprs, with_all_parts(ty));
+        self.openings.tags.clear();
+        for site in &self.openings.around() {
+            let parameter = site.hidden.parameter;
+            let last = plus(parameter, site.hidden.bound_count);
+            if parts.iter().any(
+                |it| matches!(it.head, Head::Parameter(index) if parameter <= index && index <= last),
+            ) {
+                let (entry, tag) = (
+                    self.begin_entry("opened"),
+                    x.field(x.the(&opened_variable(parameter)), "tag"),
+                );
+                let named = self.add_part(entry, "tag", x.library("Model"), tag);
+                self.openings.tags.push((parameter, named));
+            }
+        }
+    }
+
+    pub(crate) fn at_named_tags(&self, mut source: Expr<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        for &(parameter, tag) in &self.openings.tags {
+            let each = x.function(&[opened_variable(parameter).as_str()], source);
+            source = x.call("with_its_tag", &[tag, each]);
+        }
+        source
+    }
+
+    /// Such a bound's `ensures` says nothing of the values that goals see.
+    pub(crate) fn is_blind(&self, witness: &Type<'a>) -> bool {
+        self.openings.current().is_some()
+            && matches!(&self.in_own_scope(witness), Ok((terms, value, _)) if terms.is_blind(self.plan.summaries(), value))
+    }
+
+    /// Whether it is a hidden type's, in a function that shows what the `dyn`'s tag promises.
+    pub(crate) fn is_relied_on(&self, witness: &Type<'a>) -> bool {
+        self.is_total() && self.is_of_hidden_type(witness)
+    }
+
+    pub(crate) fn is_of_hidden_type(&self, witness: &Type<'a>) -> bool {
+        self.openings.current().is_some()
+            && matches!(&self.in_own_scope(witness), Ok((terms, value, _)) if terms.opened_by(value).is_some())
+    }
+
+    pub(crate) fn calls_blindly(&self, called: &Called<'a>) -> bool {
+        matches!(&called.bound, Some((witness, _)) if self.is_blind(witness))
+    }
+
+    /// It has to be directly inside the innermost.
+    pub(crate) fn enter_opening(&mut self, number: usize) {
+        self.openings.innermost = Some(number);
+        self.swap_callees();
+    }
+
+    pub(crate) fn leave_opening(&mut self) {
+        self.swap_callees();
+        self.openings.innermost = self.openings.current().and_then(|it| it.site.outer);
+    }
+
+    fn swap_callees(&mut self) {
+        if let Some(number) = self.openings.innermost
+            && let Some(it) = self.openings.all.get_mut(number)
+        {
+            let (rows, own) = (&mut it.rows, &mut self.resources);
+            swap(&mut rows.callees, &mut self.tables.callees);
+            swap(&mut rows.with_io, &mut own.io_tables.callees);
+            swap(&mut rows.changing, &mut own.lock_tables.callees);
+            swap(&mut rows.hand_infos, &mut own.hands.infos);
+            swap(&mut rows.hand_clauses, &mut own.hands.clauses);
+        }
+    }
+
+    // The walk
+
+    pub(crate) fn begin_opening(
+        &mut self,
+        hidden: Hidden<'a>,
+        variable: Variable<'a>,
+        ty: &Type<'a>,
+        operands: &[Operand<'a>],
+        name: &str,
+    ) -> Result<(), Unsupported> {
+        let Some(&operand) = operands.first() else {
+            return self.unsupported(MISPLACED);
+        };
+        let (x, pointer) = (self.exprs, self.opened_pointer(operand, ty)?);
+        let (Some(object), Some((opening, code, numbering))) = (
+            pointer.object(),
+            self.lowered_opening(hidden),
+        ) else {
+            return self.unsupported(MISPLACED);
+        };
+        let region = self.outer_lifetime(object)?;
+        self.may_open(hidden, object)?;
+        self.check_plain_methods(object)?;
+        self.check_code_lasts(object, &self.lifetimes_in(object))?;
+
+        let (number, rest, start, after) = (
+            self.openings.all.len(),
+            self.state.rest,
+            self.new_label(),
+            self.new_label(),
+        );
+        let record = self.stop_at(start);
+        // A box's local has a number only inside.
+        let owner = x.hole();
+        let reveals = match operands.get(1) {
+            Some(&allocator) => self.boxing(variable, x.at(owner), allocator)?,
+            None => Reveals::Reference {
+                is_mut: self.object_access(&pointer)?,
+            },
+        };
+        let (address, boxing) = match reveals {
+            Reveals::Box(_, it) => (x.number(self.scratch(CURSOR)), x.call("some", &[it])),
+            Reveals::Reference { .. } => (self.local(variable), x.library("none")),
+        };
+        let first_entry = self.asked.parts.entry_count();
+        let (source, value) = self.argument(operand)?;
+        let may_open = self.ask_may_open(reveals, value, name);
+        let fields = vec![
+            ("source", source),
+            ("source_kind", self.kind(&pointer)),
+            ("variable", address),
+            ("boxing", boxing),
+            ("fixed_keys", self.local_keys_in(region)),
+            ("kind", self.kind(ty)),
+            ("table", x.number(self.scratch(TABLE))),
+            (
+                "trait",
+                self.import(&quote::quote_id(opening.trait_id()), &[])
+            ),
+            ("start", x.number(start.number)),
+        ];
+
+        let fork = Fork {
+            label: after,
+            record,
+            start: self.state.copy(),
+            ends: Vec::new(),
+            steps: x.hole(),
+            lemma: x.hole(),
+        };
+        let step = [
+            self.cite(&format!("opening-{number}")),
+            self.cite(&format!("body-{number}")),
+            x.number(after.number),
+            x.at(fork.steps),
+        ];
+        x.fill(rest.steps, x.call("opening", &step));
+        x.fill(rest.lemmas, x.at(fork.lemma));
+
+        if pointer.is_pinned_object() {
+            return self.unsupported("a pinned `dyn`'s method that names `Self` or is generic");
+        }
+        let inside = Holes::new(x);
+        let site = Site {
+            number,
+            outer: self.openings.innermost,
+            hidden,
+            reveals,
+            region,
+            pointer: self.function.operand_type(operand),
+            bundled: opening.bundled(),
+            first_label: count(self.cuts.len()),
+            inside,
+            may_open: x.function(
+                &["sizes", "ends", "models", "known"],
+                x.add(Node::LemmaProof(first_entry, may_open)),
+            ),
+            start: x.function(
+                &["sizes", "ends", "models", "known", "tagged"],
+                x.add(Node::LemmaProof(self.asked.parts.entry_count(), x.at(inside.proof))),
+            ),
+        };
+        self.openings.all.push(Opening {
+            site,
+            code,
+            numbering,
+            fields,
+            labels: Vec::new(),
+            rows: Rows::default(),
+        });
+        self.openings.forks.push(fork);
+        self.declare(
+            &format!("body-{number}"),
+            Role::Abbreviation,
+            x.library("Steps"),
+            x.at(inside.steps),
+        );
+        self.enter_opening(number);
+        self.state.rest = inside;
+        x.fill(owner, self.local(variable));
+
+        let opened = self.opened_value(hidden, &pointer, value, ty, name);
+        self.define(variable, ty, opened);
+        Ok(())
+    }
+
+    /// A reference is opened for as long as the new one lasts.
+    fn opened_pointer(
+        &mut self,
+        operand: Operand<'a>,
+        opened: &Type<'a>,
+    ) -> Result<Type<'a>, Unsupported> {
+        let (Operand::Copy(from) | Operand::Move(from)) = operand else {
+            return self.unsupported(MISPLACED);
+        };
+        let mut draft = self.binding(from).ty.draft();
+        draft.lifetimes = opened.lifetimes.clone();
+        Ok(self.instance(draft))
+    }
+
+    fn boxing(
+        &mut self,
+        owner: Variable<'a>,
+        local: Expr<'a>,
+        allocator: Operand<'a>,
+    ) -> Result<Reveals<'a>, Unsupported> {
+        let ty = self.plain_type(self.function.operand_type(allocator));
+        let fields = [
+            ("owner", local),
+            ("allocator", self.argument(allocator)?.0),
+            ("allocator_kind", self.kind(&ty)),
+        ];
+        Ok(Reveals::Box(
+            self.function.operand_type(Operand::Move(owner)),
+            self.exprs.value(&fields),
+        ))
+    }
+
+    /// A total function has the goal `NAME-ends`. Each of the hidden type's methods then ends without panicking.
+    fn ask_may_open(&mut self, reveals: Reveals<'a>, pointer: Value<'a>, name: &str) -> Expr<'a> {
+        let x = self.exprs;
+        if !self.is_total() {
+            return self.never_total();
+        }
+        let object = match reveals {
+            Reveals::Reference { is_mut: true } => pointer.typed.field(x, "old"),
+            Reveals::Reference { is_mut: false } => pointer.typed.field(x, "now"),
+            Reveals::Box(..) => pointer.typed,
+        };
+        let claim = Typed::apply(
+            x,
+            x.library("CallsEnd"),
+            &[self.state.this_call.typed, object],
+        );
+        self.ask(&format!("{name}-ends"), claim)
+    }
+
+    fn local_keys_in(&self, region: Expr<'a>) -> Expr<'a> {
+        let mut keys = Vec::new();
+        for &key in &self.keys_in(region) {
+            if self.is_local_key(key) {
+                keys.push(key);
+            }
+        }
+        self.exprs.list(&keys)
+    }
+
+    fn may_open(&mut self, hidden: Hidden<'a>, object: &Type<'a>) -> Result<(), Unsupported> {
+        self.check_none_projects()?;
+        if self
+            .openings
+            .around()
+            .iter()
+            .any(|it| it.hidden.parameter == hidden.parameter)
+        {
+            return self.unsupported(MISPLACED);
+        }
+        if self.is_total() && !self.may_always_return(object) {
+            return self.unsupported(
+                "opening a `dyn` with ghost members or a method's `spec`, in a function that promises to end",
+            );
+        }
+        Ok(())
+    }
+
+    fn lowered_opening(
+        &self,
+        hidden: Hidden<'a>,
+    ) -> Option<(&'a lower::Opening, lower::Scope, lower::Numbering)> {
+        self.openings.unopened?.enter(
+            self.openings.numbering()?,
+            self.function.parameter_term(hidden.parameter)?,
+        )
+    }
+
+    /// If goals can see the hidden value, it is the one that they saw of the `dyn`.
+    fn opened_value(
+        &mut self,
+        hidden: Hidden<'a>,
+        pointer: &Type<'a>,
+        old: Value<'a>,
+        ty: &Type<'a>,
+        name: &str,
+    ) -> Value<'a> {
+        let (x, model) = (self.exprs, self.exprs.call("right_of", &[old.model]));
+        if !self.own_scope.is_seen(hidden.parameter) {
+            let entry = self.begin_entry(name);
+            return self.add_unknown(entry, "", ty, model);
+        }
+
+        let untagged = x.along(self.decode(pointer, x.on(x.the("tagged"))));
+        let path = x.on(x.call("equal_in_turn", &[untagged, x.along(old.typed.path)]));
+        Value {
+            model,
+            typed: Typed {
+                term: old.typed.term,
+                path,
+            },
+        }
+    }
+
+    pub(crate) fn note_label(&mut self, label: u32) {
+        let number = self.exprs.number(label);
+        for site in &self.openings.around() {
+            if label < site.first_label
+                && let Some(it) = self.openings.all.get_mut(site.number)
+                && !it.labels.contains(&number)
+            {
+                it.labels.push(number);
+            }
+        }
+    }
+
+    /// How many openings are around the outermost that fixes a key.
+    pub(crate) fn depth_that_fixes(&self, key: Expr<'a>) -> Option<usize> {
+        for (depth, site) in self.openings.around().iter().enumerate() {
+            if self.keys_in(site.region).contains(&key) {
+                return Some(depth);
+            }
+        }
+        None
+    }
+
+    /// So that a key which they fix can begin again.
+    pub(crate) fn end_openings_early(&mut self, depth: usize) -> Result<(), Unsupported> {
+        let ending_after = self.openings.ending_after;
+        if !matches!(ending_after, Some(outer) if outer <= depth) {
+            return self.unsupported(BORROWED_AGAIN);
+        }
+        self.end_openings(depth)?;
+        self.openings.ending_after = ending_after;
+        Ok(())
+    }
+
+    /// Ends all but the first `depth`. Each lasts until the end of the MIR body that it is in.
+    pub(crate) fn end_openings(&mut self, depth: usize) -> Result<(), Unsupported> {
+        self.openings.ending_after = None;
+        while self.openings.depth() > depth
+            && let Some(mut fork) = self.openings.forks.pop()
+        {
+            self.end_arm(&mut fork);
+            self.leave_opening();
+            self.join(fork, "scope")?;
+        }
+        Ok(())
+    }
+}

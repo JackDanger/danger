@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An array's elements lie one after another from its start.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from RattleDenotation.Context use
+    Action, Context, as_pointer, concrete, gives, performs, type_layout
+from RattleDenotation.Expressions use Locals, evaluate, offset_by, with_field
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Operations use abort
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use if_small, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, Shape, aggregate_layout, array_shape, elements
+from RattleLanguage.Options use bind, is_some, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl
+from RattleLanguage.Syntax use
+    Local, Operand, Place, Ty, address_of, copy, deref, field_of, intrinsic, type_overflow,
+    with_addr
+from RattleLanguage.Types use Concrete, array_of, variants_of
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleMirOptimizer.Proofs.Locals.Numbers use gives_injective, word_of
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleMirOptimizer.Proofs.Locals.Places use arrived, place_arrives, stopped, stops_never_gives
+from RattleMirOptimizer.Proofs.Locals.Simulation use Reads
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found
+from RattleMirOptimizer.Proofs.Promote.Layouts use layout_of_part
+from RattleMirOptimizer.Propagate use HasSize, IsArray, IsPlaceOf
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub repeat_at : {A : Type 0} (a : A) (count index : ℕ)
+    → index < count
+    → get_elem? (repeat count a) index ≡ some a
+repeat_at _ zero _ inside = absurd (omega only inside)
+repeat_at _ (suc _) zero _ = refl
+repeat_at a (suc count) (suc index) inside = repeat_at a count index (omega only inside)
+
+abbrev lying_at : Layout → (offset : ℕ) → Option Field
+lying_at layout offset = some (record { offset = offset; layout = layout })
+
+elements_at : (layout : Layout) (start count index : ℕ)
+    → index < count
+    → get_elem? (elements layout start count) index ≡ lying_at layout (start + index * layout.size)
+elements_at _ _ zero _ inside = absurd (omega only inside)
+elements_at layout start (suc _) zero _ =
+    let same : start ≡ start + 0 * layout.size = omega in ap (lying_at layout) same
+elements_at layout start (suc count) (suc index) inside =
+    let same : start + layout.size + index * layout.size ≡ start + suc index * layout.size =
+      grind in
+    elements_at layout (start + layout.size) count index (omega only inside)
+    ∙ ap (lying_at layout) same
+
+pub sum_of_offsets :
+    (start first more size : ℕ) → start + first * size + more * size ≡ start + (first + more) * size
+sum_of_offsets _ _ _ _ = grind
+
+mod _ (context : Context) (locals : Locals) where
+  pub at_element :
+      (next : Next) (pointer : Pointer) (own : Concrete) (count index : ℕ) (whole : Layout)
+      → layout_of context.declarations (array_of own count) ≡ some whole
+      → index < count
+      → (layout : Layout) × (layout_of context.declarations own ≡ some layout)
+        × (with_field context locals 0 index next pointer (array_of own count)
+            ≡ next (offset_by pointer (index * layout.size)) own)
+  at_element next pointer own count index whole has_whole inside =
+      let declarations = context.declarations in
+      let ty : Concrete = array_of own count in
+      let (_, is_small, _) =
+        bind_found (bind (shape_of declarations ty) (if_small declarations))
+          (λ shape. some (aggregate_layout declarations.target ty shape)) has_whole in
+      let (_, has_shape, _) =
+        bind_found (shape_of declarations ty) (if_small declarations) is_small in
+      let (layout, has_layout, is_shape) =
+        bind_found (layout_within declarations declarations.limits.max_type_depth own)
+          (λ it. some (array_shape it count)) has_shape in
+      let same : 0 + index * layout.size ≡ index * layout.size = omega in
+      (layout, layout_of_part declarations own layout has_layout,
+        at_field ty (array_shape layout count) [ repeat count own ]
+          (record { offset = index * layout.size; layout = layout }) has_whole
+          (has_shape ∙ sym is_shape)
+          (elements_at layout 0 count index inside ∙ ap (lying_at layout) same) refl
+          (repeat_at own count index inside))
+    where
+      at_field : (ty : Concrete) (shape : Shape) (types : List (List Concrete)) (field : Field)
+          → layout_of context.declarations ty ≡ some whole
+          → shape_of context.declarations ty ≡ some shape
+          → bind (get_elem? shape.variants 0) (λ fields. get_elem? fields index) ≡ some field
+          → variants_of context.declarations ty ≡ some types
+          → bind (get_elem? types 0) (λ row. get_elem? row index) ≡ some own
+          → with_field context locals 0 index next pointer ty
+            ≡ next (offset_by pointer field.offset) own
+      at_field _ _ _ _ has_layout has_shape has_field has_types has_type =
+          rw (has_layout, has_shape, has_field, has_types, has_type)
+
+  pub at_first_element : (next : Next) {outer inner : Ty} {count : ℕ}
+      → IsArray context outer inner (suc count)
+      → is_some (type_layout context outer) ≡ true
+      → (pointer : Pointer)
+      → bind (concrete context inner) (next pointer)
+        ≡ bind (concrete context outer) (with_field context locals 0 0 next pointer)
+  at_first_element next {count = count} it has_layout pointer =
+      let (whole, has_whole) =
+        some_found (layout_of context.declarations (array_of it.own (suc count))) (
+          ap (λ (found : Option Concrete). is_some (bind found (layout_of context.declarations)))
+            (sym it.of_array)
+          ∙ has_layout) in
+      let (layout, _, arrives) =
+        at_element next pointer it.own (suc count) 0 whole has_whole omega in
+      let same : pointer ≡ offset_by pointer (0 * layout.size) =
+        ap (λ address. record pointer { address = address }) {x = pointer.address}
+          {y = pointer.address + 0 * layout.size} omega in
+      ap (λ found. bind found (next pointer)) it.of_element
+      ∙ ap (λ start. next start it.own) same
+      ∙ sym arrives
+      ∙ ap (λ found. bind found (with_field context locals 0 0 next pointer)) (sym it.of_array)
+
+  abbrev its_address : Next
+  its_address pointer _ = gives (ptr pointer)
+
+  -- Without a layout it would have aborted.
+  layout_of_given : (found : Option Layout) (rest : Option Action) (value : Value)
+      → (elim found as (λ _. Option Action) [
+        | some _ ↦ rest
+        | none ↦ performs (abort type_overflow) absurd
+      ])
+        ≡ gives value
+      → (layout : Layout) × (found ≡ some layout)
+  layout_of_given (some layout) _ _ _ = (layout, refl)
+  layout_of_given none _ value given =
+      absurd (stops_never_gives (performs (abort type_overflow) absurd) value tt given)
+
+  later_in_array : (base p : Pointer) (own : Concrete) (layout : Layout) (count first more : ℕ)
+      → layout_of context.declarations own ≡ some layout
+      → first + more < count
+      → with_field context locals 0 first its_address base (array_of own count) ≡ gives (ptr p)
+      → with_field context locals 0 (first + more) its_address base (array_of own count)
+        ≡ gives (ptr (offset_by p (more * layout.size)))
+  later_in_array base p own layout count first more has_layout inside given =
+      let (whole, has_whole) =
+        layout_of_given (layout_of context.declarations (array_of own count)) _ (ptr p) given in
+      let address_at : (index : ℕ)
+          → index < count
+          → with_field context locals 0 index its_address base (array_of own count)
+            ≡ gives (ptr (offset_by base (index * layout.size))) =
+        λ index within.
+          let (other, has_other, arrives) =
+            at_element its_address base own count index whole has_whole within in
+          arrives
+          ∙ ap (λ (it : Layout). gives (ptr (offset_by base (index * it.size))))
+              (some-injective other layout (sym has_other ∙ has_layout)) in
+      address_at (first + more) inside
+      ∙ ap (λ address. gives (ptr (record base { address = address })))
+          (sym (sum_of_offsets base.address first more layout.size))
+      ∙ ap (λ value. bind (as_pointer value) λ it. gives (ptr (offset_by it (more * layout.size))))
+          (gives_injective (ptr (offset_by base (first * layout.size))) (ptr p)
+            (sym (address_at first (omega only inside)) ∙ given))
+
+  pub later_element :
+      {q : Place} {array element : Ty} {count size : ℕ} (first more : ℕ) (p : Pointer)
+      → IsPlaceOf context q array
+      → IsArray context array element count
+      → HasSize context element size
+      → first + more < count
+      → evaluate context locals (address_of (field_of q 0 first)) ≡ gives (ptr p)
+      → evaluate context locals (address_of (field_of q 0 (first + more)))
+        ≡ gives (ptr (offset_by p (more * size)))
+  later_element {q} {count = count} first more p typed it sized inside given =
+      let at = λ (index : ℕ). with_field context locals 0 index its_address in
+      elim (place_arrives context locals q) [
+        | stopped result stops same ↦
+            absurd (stops_never_gives result (ptr p) stops (sym (same (at first)) ∙ given))
+        | arrived base ty has_ty same ↦
+            let is_array : ty ≡ array_of it.own count =
+              some-injective ty (array_of it.own count)
+                (sym (typed.has_type ty has_ty) ∙ it.of_array) in
+            let has_layout : layout_of context.declarations it.own ≡ some sized.layout =
+              ap (λ (found : Option Concrete). bind found (layout_of context.declarations))
+                (sym it.of_element)
+              ∙ sized.of_type in
+            same (at (first + more))
+            ∙ ap (at (first + more) base) is_array
+            ∙ later_in_array base p it.own sized.layout count first more has_layout inside
+                (sym (same (at first) ∙ ap (at first base) is_array) ∙ given)
+            ∙ ap (λ (bytes : ℕ). gives (ptr (offset_by p (more * bytes)))) sized.of_layout
+      ]
+
+  pub address_behind : (a : Operand) (ty : Ty) (p : Pointer) (own : Concrete)
+      → Reads context locals a (ptr p)
+      → concrete context ty ≡ some own
+      → evaluate context locals (address_of (deref a ty)) ≡ gives (ptr p)
+  address_behind _ _ _ _ has_p has_own =
+      ap₂
+        (λ (held : Option Value) (ty : Option Concrete).
+          bind (bind held as_pointer) λ start. bind ty (its_address start))
+        has_p.is_read has_own
+
+  pub with_address : (a : Operand) (sum : Local) (p : Pointer) (address : ℕ)
+      → Reads context locals a (ptr p)
+      → locals sum ≡ some (int (word_of context) (pos address))
+      → evaluate context locals (intrinsic with_addr [ a, copy sum ])
+        ≡ gives (ptr (record p { address = address }))
+  with_address _ _ p address has_p has_sum =
+      ap₂
+        (λ (u v : Option Value).
+          bind (bind u λ c. bind (bind v λ d. some [ d ]) λ rest. some (c ∷ rest))
+            (intrinsic_action context with_addr))
+        has_p.is_read has_sum
+      ∙ ap
+          (λ is_word.
+            bind (only_if is_word address) λ (it : ℕ). gives (ptr (record p { address = it })))
+          (eqb_IntTy_refl (word_of context))

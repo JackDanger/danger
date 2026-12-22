@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Adding an array of scalars to MIR's first memory, and what its bytes stand for.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.runtime_theory.specs.Lemmas.Bounds use HoldsEach
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleBehavior.Proofs.Arrays use array_layout, has_array_layout
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes, has_byte
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, overwrite, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use scalar_layout
+from RattleLanguage.Layout.Shapes use elements, encode_fields
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Constant, Static, StaticId, Ty
+from RattleLanguage.Target use Target, max_type_size, x86_64
+from RattleLanguage.Types use Concrete, array_of, concrete_type, same_type, scalar
+from RattleLanguage.Value use Pointer, Provenance, Value, Values, aggregate, next_value, uninit
+from RattleLinuxInputs.Inputs use constants_of, read_only_array
+from RattleMachine.Statics use Placement, add_static, value_of_constant, values_of_constants
+from RattleMemory.Memory use Block, Memory, allocate, holds_static, is_clear_of, new_block, static
+from RattleMemory.Result use Result, done, require, required, undefined, ◌>>=◌
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub data UnlessFaulty {A : Type 0} (Holds : A → Type 0) : Result A → Type 0 where
+  faults : UnlessFaulty Holds undefined
+  gives : {it : A} → Holds it → UnlessFaulty Holds (done it)
+
+pub and_then :
+    {A B : Type 0} {First : A → Type 0} {Second : B → Type 0} {first : Result A}
+    (rest : A → Result B)
+    → UnlessFaulty First first
+    → ((it : A) → First it → UnlessFaulty Second (rest it))
+    → UnlessFaulty Second (first >>= rest)
+and_then _ faults _ = faults
+and_then _ (gives holds) next = next _ holds
+
+pub weakened : {A : Type 0} {First Second : A → Type 0} {result : Result A}
+    → UnlessFaulty First result
+    → ((it : A) → First it → Second it)
+    → UnlessFaulty Second result
+weakened faults _ = faults
+weakened (gives holds) next = gives (next _ holds)
+
+if_passed : {Holds : Memory → Type 0} (test : Bool) (rest : Result Memory)
+    → (test ≡ true → UnlessFaulty Holds rest)
+    → UnlessFaulty Holds (require test >>= λ _. rest)
+if_passed true _ next = next refl
+if_passed false _ _ = faults
+
+if_found : {A : Type 0} {Holds : Memory → Type 0} (found : Option A) (rest : A → Result Memory)
+    → ((it : A) → found ≡ some it → UnlessFaulty Holds (rest it))
+    → UnlessFaulty Holds (required found >>= rest)
+if_found none _ _ = faults
+if_found (some it) _ next = next it refl
+
+abbrev pub context_of : Program → Context
+context_of program = record { declarations = program.declarations; environment = [] }
+
+when_chosen : (test : Bool) (found : Option Bytes) (bytes : Bytes)
+    → cond test (bind found λ it. some it) none ≡ some bytes
+    → found ≡ some bytes
+when_chosen true (some _) _ same = same
+when_chosen true none _ same = same
+when_chosen false _ bytes never = absurd (none-ne-some bytes never)
+
+-- An array that has room at its address.
+pub record Array : Type 0 where
+  pub id : StaticId
+  pub start : ℕ
+  pub element : Ty
+  pub one : Layout
+  pub constants : List Constant
+  pub is_scalar : (target : Target) → concrete_type target [] element ≡ some (scalar element)
+  pub has_layout : scalar_layout x86_64 element ≡ some one
+  pub is_low : (0 < start) × (start + length constants * one.size < 2 ^ 47)
+  pub is_aligned : start % one.align ≡ 0
+
+mod _ (it : Array) where
+  abbrev pub range_of : Range
+  range_of = range it.start (length it.constants * it.one.size)
+
+  abbrev pub static_of : Static
+  static_of = read_only_array it.id it.element it.constants
+
+  abbrev pub whole_layout : Layout
+  whole_layout = array_layout x86_64 it.element it.one (length it.constants)
+
+  abbrev pub block_with : Bytes → Block
+  block_with bytes =
+      record (new_block (static it.id) range_of (overwrite range_of bytes λ _. uninit)) {
+        writable = false;
+      }
+
+  pub adds_array :
+      (program : Program) (placement : Placement program.declarations.target)
+      (contents : Static → Context → Layout → Option Bytes) (memory : Memory)
+      → let is_new = all (λ old. not (holds_static it.id old)) memory in
+        program.declarations.target ≡ x86_64
+        → placement.of_static it.id ≡ it.start
+        → (is_new ≡ true → all (is_clear_of range_of) memory ≡ true)
+        → UnlessFaulty
+            (λ after.
+              (bytes : Bytes) × (contents static_of (context_of program) whole_layout ≡ some bytes)
+              × (memory ++ [ block_with bytes ] ≡ after)
+              × (is_new ≡ true))
+            (add_static program placement contents static_of memory)
+  adds_array program placement contents memory is_for_x86 is_at is_clear =
+      let target = program.declarations.target in
+      let context = context_of program in
+      let count = length it.constants in
+      let placing = λ (on : Target) (start : ℕ) (layout : Layout) (bytes : Bytes).
+        let own = range start layout.size in
+        allocate on
+          (record (new_block (static it.id) own (overwrite own bytes λ _. uninit)) {
+            writable = false;
+          })
+          layout.align memory
+        >>= λ (placed : Pointer × Memory). done placed.1 in
+      let filling = λ (layout : Layout).
+        required (contents static_of context layout)
+        >>= placing target (placement.of_static it.id) layout in
+      let is_above : ltb 0 it.start ≡ true = grind_qf only it.is_low in
+      let is_below : ltb (end_of range_of) (2 ^ 64) ≡ true = grind_qf only it.is_low in
+      if_passed (all (λ old. not (holds_static it.id old)) memory)
+        (required (type_layout context static_of.type) >>= filling)
+        λ is_new. if_found (type_layout context static_of.type) filling λ layout has_layout.
+          let is_whole : layout ≡ whole_layout =
+            sym
+              (only_if_found
+                (ltb 0 program.declarations.limits.max_type_depth
+                  && leb (count * it.one.size) (max_type_size target))
+                (array_layout target it.element it.one count)
+                (sym (
+                    has_array_layout program.declarations it.element it.one count
+                      (ap (λ on. scalar_layout on it.element) is_for_x86 ∙ it.has_layout))
+                  ∙ sym (λ i.
+                    bind (bind (it.is_scalar target i) λ element. some (array_of element count))
+                      (layout_of program.declarations))
+                  ∙ has_layout)).1
+            ∙ λ i. array_layout (is_for_x86 i) it.element it.one count in
+          if_found (contents static_of context layout)
+            (placing target (placement.of_static it.id) layout)
+            λ bytes has_bytes.
+              let is_placed : placing x86_64 it.start whole_layout bytes
+                  ≡ done (memory ++ [ block_with bytes ]) =
+                rw (is_above, it.is_aligned, is_below, is_clear is_new) in
+              subst⁻¹ (UnlessFaulty _)
+                ((λ i. placing (is_for_x86 i) (is_at i) (is_whole i) bytes) ∙ is_placed)
+                (gives
+                  (bytes, ap (contents static_of context) (sym is_whole) ∙ has_bytes, refl, is_new))
+
+  mod _ (Describes : Provenance → Type 0) (memory : Memory) (ram : ℕ → ℕ) (program : Program)
+      (placement : Placement program.declarations.target) where
+    abbrev pub StandsFor : Constant → (word : ℕ) → Type 0
+    StandsFor constant word =
+        (value : Value) (nans i : ℕ) (bytes : Bytes)
+        → value_of_constant program placement it.id (context_of program) constant ≡ some value
+        → it.one.encode nans value ≡ some bytes
+        → Encodes Describes memory (bytes i) (word_bytes word i)
+
+    abbrev pub EachStands : List Constant → (words : List ℕ) → Type 0
+    EachStands [] _ = Unit
+    EachStands (first ∷ rest) (word ∷ words) = StandsFor first word × EachStands rest words
+    EachStands _ _ = ⊥
+
+    elements_agree :
+        (nans i : ℕ) (constants : List Constant) (words : List ℕ) (offset at : ℕ) (values : Values)
+        (bytes : Bytes)
+        → at ≡ it.start + offset
+        → values_of_constants program placement it.id (context_of program) (constants_of constants)
+          ≡ some values
+        → encode_fields nans (elements it.one offset (length constants)) values ≡ some bytes
+        → EachStands constants words
+        → HoldsEach it.one.size ram words at
+        → Encodes Describes memory (bytes i) (ram (it.start + i))
+    elements_agree nans i [] _ _ _ values bytes _ has_values found _ _ =
+        subst (λ (own : Bytes). Encodes Describes memory (own i) (ram (it.start + i)))
+          (some-injective _ bytes
+            (ap (encode_fields nans []) (some-injective _ values has_values) ∙ found))
+          tt
+    elements_agree _ _ (_ ∷ _) [] _ _ _ _ _ _ _ never _ = absurd never
+    elements_agree nans i (constant ∷ rest) (_ ∷ words) offset at values bytes is_at has_values
+          found stands holds =
+        let size = it.one.size in
+        let context = context_of program in
+        let (value, has_value, after) =
+          bind_found (value_of_constant program placement it.id context constant) _ has_values in
+        let (others, has_others, is_all) =
+          bind_found (values_of_constants program placement it.id context (constants_of rest)) _
+            after in
+        let (first, has_first, more) = bind_found (it.one.encode (nans / 256 ^ offset) value) _ (
+          ap (encode_fields nans (elements it.one offset (suc (length rest))))
+            (some-injective (next_value value others) values is_all)
+          ∙ found) in
+        let (later, has_later, is_whole) =
+          bind_found (encode_fields nans (elements it.one (offset + size) (length rest)) others) _
+            more in
+        subst (λ (own : Bytes). Encodes Describes memory (own i) (ram (it.start + i)))
+          (some-injective (overwrite (range offset size) first later) bytes is_whole)
+          (by_test (in_range (range offset size) i)
+            (λ inside.
+              let facts : (i - offset < size) × (at + (i - offset) ≡ it.start + i) =
+                grind_qf only (inside, is_at) in
+              rw inside (
+                subst (Encodes Describes memory (first (i - offset)))
+                  (sym (holds.0 (i - offset) facts.0) ∙ ap ram facts.1)
+                  (stands.0 value (nans / 256 ^ offset) (i - offset) first has_value has_first)))
+            λ outside. rw outside (
+              elements_agree nans i rest words (offset + size) (at + size) others later
+                (omega only is_at) has_others has_later stands.1 holds.1))
+
+    pub array_agrees : (words : List ℕ) (nans : ℕ) (bytes : Bytes)
+        → bind
+            (value_of_constant program placement it.id (context_of program) static_of.initial)
+            (whole_layout.encode nans)
+          ≡ some bytes
+        → EachStands it.constants words
+        → HoldsEach it.one.size ram words it.start
+        → (address : ℕ) → has_byte address (block_with bytes) ≡ true
+        → Encodes Describes memory ((block_with bytes).contents address) (ram address)
+    array_agrees words nans bytes has_bytes stands holds address has =
+        let type = array_of (scalar it.element) (length it.constants) in
+        let fields =
+          values_of_constants program placement it.id (context_of program)
+            (constants_of it.constants) in
+        let encoding = λ (element : Option Concrete) (found : Option Values).
+          bind
+            (bind (bind element λ one. some (array_of one (length it.constants)))
+              λ own. bind found λ all. some (aggregate own 0 all))
+            (whole_layout.encode nans) in
+        let (values, has_values, found) =
+          (elim fields
+              as (λ own.
+                encoding (some (scalar it.element)) own ≡ some bytes
+                → (all : Values) × (own ≡ some all)
+                  × (whole_layout.encode nans (aggregate type 0 all) ≡ some bytes)) [
+                    | some all ↦ λ same. (all, refl, same)
+                    | none ↦ λ never. absurd (none-ne-some bytes never)
+                  ])
+            (sym (λ i. encoding (it.is_scalar program.declarations.target i) fields) ∙ has_bytes) in
+        let inside : in_range range_of address ≡ true = grind_qf only has in
+        let is_at : it.start + (address - it.start) ≡ address = grind_qf only inside in
+        rw inside (
+          subst (λ at. Encodes Describes memory (bytes (address - it.start)) (ram at)) is_at
+            (elements_agree nans (address - it.start) it.constants words 0 it.start values bytes
+              (omega only) has_values (when_chosen (same_type type type) _ bytes found) stands
+              holds))

@@ -1,0 +1,188 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An `RwLock` of a `dyn`. It has no level.
+
+use core::marker::Owns;
+use core::object::tail::{FromSizedCell, LendCell, RefTail};
+use core::object::{DynDrop, FromSized, MutDyn, RefDyn, Table};
+use core::ops::{DerefUnsized, DerefUnsizedMut};
+use crate::intrinsics;
+use crate::sync::TryLockError;
+use os::lock::RawLock;
+use os::semaphore;
+use super::guards::{LESS_READER, LESS_WRITER};
+use super::{MAX_READERS, READER, RwLock, WRITER};
+
+/// `&'a RwLock<dyn Trait>`
+pub struct RefRwLock<'a, D>(RefTail<'a, D, RwLock<D>>);
+
+impl<D> Copy for RefRwLock<'_, D> {}
+
+impl<D> Clone for RefRwLock<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, 'b: 'a, D> DerefUnsized<'a> for RefRwLock<'b, D> {
+    type Ref = Self;
+
+    #[inline]
+    fn deref(&'a self) -> Self {
+        *self
+    }
+}
+
+unsafe impl<'a, #[may_dangle] D> LendCell<'a, D> for RwLock<D> {
+    type Ref = RefRwLock<'a, D>;
+
+    #[inline]
+    fn lend(cell: RefTail<'a, D, Self>) -> RefRwLock<'a, D> {
+        RefRwLock(cell)
+    }
+}
+
+impl<'a, T, D: DynDrop> FromSized<&'a RwLock<T>> for RefRwLock<'a, D> {
+    type Value = T;
+    type Bounds = D;
+
+    ghost coerces = { λ _ _ _. ⊤ };
+
+    #[inline]
+    fn from_sized(source: &'a RwLock<T>, table: Table<T, D>) -> RefRwLock<'a, D> {
+        RefRwLock(RefTail::new(source, table, <RwLock<D> as FromSizedCell<RwLock<T>>>::tail()))
+    }
+}
+
+impl<'a, D> RefRwLock<'a, D> {
+    #[partial]
+    #[inline]
+    pub fn read(self) -> RwLockReadGuardDyn<'a, D>
+        panics_only_if { ⊥ }
+    {
+        read_guard(self.0)
+    }
+
+    pub fn try_read(self) -> Result<RwLockReadGuardDyn<'a, D>, TryLockError> {
+        try_read_guard(self.0).ok_or(TryLockError::WouldBlock)
+    }
+
+    #[partial]
+    #[inline]
+    pub fn write(self) -> RwLockWriteGuardDyn<'a, D>
+        panics_only_if { ⊥ }
+    {
+        write_guard(self.0)
+    }
+
+    pub fn try_write(self) -> Result<RwLockWriteGuardDyn<'a, D>, TryLockError> {
+        try_write_guard(self.0).ok_or(TryLockError::WouldBlock)
+    }
+}
+
+// ---- A reader
+
+#[partial]
+#[inline]
+fn read_guard<D>(cell: RefTail<'_, D, RwLock<D>>) -> RwLockReadGuardDyn<'_, D>
+    panics_only_if { ⊥ }
+{
+    let lock: *mut RawLock = unsafe { intrinsics::retype(cell.data()) };
+    unsafe { semaphore::acquire(lock, READER, MAX_READERS, MAX_READERS) };
+    RwLockReadGuardDyn { lock, value: unsafe { cell.value_after::<RawLock>() } }
+}
+
+fn try_read_guard<D>(cell: RefTail<'_, D, RwLock<D>>) -> Option<RwLockReadGuardDyn<'_, D>> {
+    let lock: *mut RawLock = unsafe { intrinsics::retype(cell.data()) };
+    if unsafe { semaphore::try_acquire(lock, READER, MAX_READERS) } {
+        return Some(RwLockReadGuardDyn { lock, value: unsafe { cell.value_after::<RawLock>() } });
+    }
+    None
+}
+
+/// `RwLockReadGuard<'b, dyn Trait>`
+pub struct RwLockReadGuardDyn<'b, D> {
+    lock: *mut RawLock,
+    value: RefDyn<'b, D>,
+}
+
+unsafe impl<'b, D> Owns for RwLockReadGuardDyn<'b, D> {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.rw_lock.dyn_reader_definition Self-mir D-name lifetime-b };
+}
+
+impl<'a, 'b: 'a, D> DerefUnsized<'a> for RwLockReadGuardDyn<'b, D> {
+    type Ref = RefDyn<'a, D>;
+
+    #[inline]
+    fn deref(&'a self) -> RefDyn<'a, D> {
+        self.value
+    }
+}
+
+impl<D> Drop for RwLockReadGuardDyn<'_, D> {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe { semaphore::release(self.lock, LESS_READER) }
+    }
+}
+
+// ---- A writer
+
+#[partial]
+#[inline]
+fn write_guard<D>(cell: RefTail<'_, D, RwLock<D>>) -> RwLockWriteGuardDyn<'_, D>
+    panics_only_if { ⊥ }
+{
+    let lock: *mut RawLock = unsafe { intrinsics::retype(cell.data()) };
+    unsafe { semaphore::acquire(lock, WRITER, 0, 0) };
+    RwLockWriteGuardDyn { lock, value: unsafe { cell.value_after::<RawLock>() } }
+}
+
+fn try_write_guard<D>(cell: RefTail<'_, D, RwLock<D>>) -> Option<RwLockWriteGuardDyn<'_, D>> {
+    let lock: *mut RawLock = unsafe { intrinsics::retype(cell.data()) };
+    if unsafe { semaphore::try_acquire(lock, WRITER, 0) } {
+        return Some(RwLockWriteGuardDyn { lock, value: unsafe { cell.value_after::<RawLock>() } });
+    }
+    None
+}
+
+/// `RwLockWriteGuard<'b, dyn Trait>`
+pub struct RwLockWriteGuardDyn<'b, D> {
+    lock: *mut RawLock,
+    /// It is unique, but it has no destructor.
+    value: RefDyn<'b, D>,
+}
+
+unsafe impl<'b, D> Owns for RwLockWriteGuardDyn<'b, D> {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.rw_lock.dyn_writer_definition Self-mir D-name lifetime-b };
+}
+
+impl<'a, 'b: 'a, D> DerefUnsized<'a> for RwLockWriteGuardDyn<'b, D> {
+    type Ref = RefDyn<'a, D>;
+
+    #[inline]
+    fn deref(&'a self) -> RefDyn<'a, D> {
+        self.value
+    }
+}
+
+impl<'a, 'b: 'a, D> DerefUnsizedMut<'a> for RwLockWriteGuardDyn<'b, D> {
+    type Mut = MutDyn<'a, D>;
+
+    #[inline]
+    fn deref_mut(&'a mut self) -> MutDyn<'a, D> {
+        unsafe { MutDyn::from_ref(self.value) }
+    }
+}
+
+impl<D> Drop for RwLockWriteGuardDyn<'_, D> {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe { semaphore::release(self.lock, LESS_WRITER) }
+    }
+}

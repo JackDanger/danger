@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- A VM exit saves the guest and loads the host. SDM 3C 30.4 to 30.7.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size.{Size16To32}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel-signExtend}
+use X86.Config.Vmx.{Vmcs, VmcsFields}
+use X86.Delivery.EventKind.{VectorOf-nmi, VectorOf-x87Error}
+use X86.Init.{
+  Bool, Nat, [], addNat, eqBits, eqNat, false, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌,
+  ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.PageEntry
+use X86.Msr.VmxSupport
+use X86.Sem.Breakpoint.{resetDue}
+use X86.Sem.PageRoot.{badPdptes, checkShortRoot, pdptes}
+use X86.Sem.Progress.{clearResumeFlag}
+use X86.Sem.Registers.{setGpr, usuallyKeepUpperHalves, writeApic}
+use X86.Sem.SegmentLoad.{mayDropUpperRsp, setSegment}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyOf, cpu, maybe, modifyRegs, onFault, pure, regs, startRegs, void, when, ◌>>=◌,
+  ◌>>◌,
+}
+use X86.State.Apic.{PreemptionTimer}
+use X86.State.Control.{
+  Cr0-ofBits, Cr3-ofBits, Cr3-toBits, Cr4-ofBits, Flags-ofBits, SystemFlags-ofBits,
+}
+use X86.State.Debug.{DebugCtl-ofBits, Dr7-ofBits}
+use X86.State.Mode.{Regs-in64BitMode, Regs-paging, Regs-stepsInstructions}
+use X86.State.Paging
+use X86.State.Regs.{Gpr, Gpr-ofNumber, InterruptShadow, Regs, Seg, eqGpr, eqInterruptShadow, eqSeg}
+use X86.State.Regs.Seg.{cs, ds, es, fs, gs, ss}
+use X86.State.Segment
+use X86.State.Segment.{
+  Segment, Selector, Selector-isNull, Selector-null, Selector-ofBits, SystemSegment-empty, ring0,
+}
+use X86.State.Virt.{Lease, VirtMode}
+use X86.State.Vmcs
+use X86.State.Vmcs.{
+  exitMsrLoad, exitMsrLoadCount, exitMsrStore, exitMsrStoreCount, holdsGuest, hostCr0, hostCr3,
+  hostCr4, hostFsBase, hostGdtrBase, hostGsBase, hostIdtrBase, hostRip, hostRsp, hostSysenterCs,
+  hostSysenterEip, hostSysenterEsp, hostTrBase, hostTrSelector, pmlAddress, pmlIndex, virtualApic,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxExit.{VmxExit}
+use X86.State.VmxState.{VmxGuest, VmxRoot}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{ActivityState, Virt-ExitContext, Virt-resume, Virt-setMode, Virt-setVirt}
+use X86.Virt.ControlMemory.{Virt-checkLeases, Virt-release, Virt-setLeases, Virt-storePhysical}
+use X86.Virt.Space.{Virt-closeLog, Virt-leaveSpace}
+use X86.Virt.VirtualApic
+use X86.Virt.VirtualApic.{VirtualApic}
+use X86.Virt.Vmx.Field.{VmxRoot-hold}
+use X86.Virt.Vmx.Format.{
+  Vmcs-hostSelector, VmxAbort-leavingLongMode, VmxAbort-loadingMsrs, VmxAbort-pdptes,
+  VmxAbort-storingMsrs,
+}
+use X86.Virt.Vmx.Save.{VmxExit-byVector, VmxGuest-anyFields, VmxGuest-guestState, VmxGuest-report}
+use X86.Virt.Vmx.Space.{Vmcs-space}
+use X86.Virt.Vmx.Swap.{
+  Vmcs-loadMsr, Vmcs-loadPlace, Vmcs-lostGuest, Vmcs-msrEntries, Vmcs-select, Vmcs-storeMsr,
+  Vmcs-sysenter, VmcsRegister-clearedAtExit, VmcsRegister-loadedAtExit, VmcsRegister-write,
+}
+
+-- The lease is on a VMXON region or an active VMCS, and so outlasts the guest's run.
+unfoldable pub VmxRoot-makes : (x : VmxRoot) (y : Lease) → Bool
+VmxRoot-makes x y =
+    List.any (x.region ∷ List.map (λ z. z.0) x.active) λ a. a ≤ᵇ y.start && y.start ≤ᵇ a + 8
+
+-- An unusable segment with any limit.
+unfoldable pub anyUnusable : (s : Selector) (base : Bits 64) → Sem Segment
+anyUnusable s base = do
+  pure (record (Segment.null (← anyBits 2)) {
+    selector = s;
+    base = base;
+    limit = (← anyBits 32);
+    spareBits = (← anyBits 16);
+  })
+
+-- The processor touches memory no more, so it keeps no leases and walks no tables.
+unfoldable pub VmxGuest-abort : {α : Type 0} (g : VmxGuest) (indicator : Bits 32) → Sem α
+VmxGuest-abort g indicator = do
+  Virt-storePhysical (g.address + 4) indicator
+  Virt-setLeases λ _. []
+  Virt-setMode VirtMode.vmxAborted
+  modifyRegs λ r. record r { cr0.pg = false }
+  Virt-resume ActivityState.shutdown
+
+unfoldable pub VmxGuest-selectorIn : (v : Vmcs) (field : Nat) → Selector
+VmxGuest-selectorIn v field = Selector-ofBits (Bits.zext 16 (Vmcs.get v field))
+
+unfoldable pub VmxGuest-hostRegs : (v : Vmcs) (r : Regs) → Regs
+VmxGuest-hostRegs v r =
+    let long = Vmcs-has v VmxControl.host64 in
+    let cr4 = Cr4-ofBits (Vmcs.get v hostCr4) in
+    let code = VmxGuest-selectorIn v (Vmcs-hostSelector cs) in
+    record (resetDue false r) {
+      cr0 = record (Cr0-ofBits (Vmcs.get v hostCr0)) { cd = r.cr0.cd; nw = r.cr0.nw };
+      cr3 = Cr3-ofBits (Vmcs.get v hostCr3);
+      cr4 = record cr4 {
+        pae = cr4.pae || long;
+        pcide = cr4.pcide && long;
+        fred = cr4.fred && long;
+      };
+      efer = record r.efer { lma = long; lme = long };
+      debug = record r.debug { dr7 = Dr7-ofBits (0 # 64); debugCtl = DebugCtl-ofBits (0 # 64) };
+      sysenter = Vmcs-sysenter v hostSysenterCs hostSysenterEsp hostSysenterEip;
+      cs = if long then Segment.flatCode64 code ring0 else Segment.flatCode32 code ring0;
+      cpl = ring0;
+      tr = record {
+        toSystemSegment = record {
+          selector = VmxGuest-selectorIn v hostTrSelector;
+          table = record { base = Vmcs.get v hostTrBase; limit = 0x67 # 32 };
+          accessRights = 0x8B # 16;
+        };
+        size = Size16To32.b32;
+      };
+      ldtr = SystemSegment-empty (Selector-null ring0);
+      gdtr = record { base = Vmcs.get v hostGdtrBase; limit = 0xFFFF # 16 };
+      idtr = record { base = Vmcs.get v hostIdtrBase; limit = 0xFFFF # 16 };
+      gpr = Table.set r.gpr Gpr.rsp (Vmcs.get v hostRsp);
+      rip = Vmcs.get v hostRip;
+      flags = Flags-ofBits (0 # 64);
+      systemFlags = SystemFlags-ofBits (0 # 64);
+      interruptShadow = InterruptShadow.none;
+      delivering = none;
+      monitored = [];
+    }
+
+unfoldable pub VmxGuest-loadHostData : (v : Vmcs) (seg : Seg) → Sem Unit
+VmxGuest-loadHostData v seg = do
+  let s = VmxGuest-selectorIn v (Vmcs-hostSelector seg)
+  let given = Option.map (Vmcs.get v) (List.lookup seg [ (fs, hostFsBase), (gs, hostGsBase) ])
+  if ! Selector-isNull s
+      then setSegment seg (record (Segment.flatData s ring0) { base = Option.getD given (0 # 64) })
+      else do
+        let other = CpuModel-signExtend (← cpu) (← anyBits 64)
+        x ←
+            anyUnusable s
+              (Option.getD (Option.filter (λ _. Vmcs-has v VmxControl.host64) given) other)
+        setSegment seg (if seg == ss then record x { dpl = ring0 } else x)
+
+-- The check may be skipped if the same tables were in use.
+unfoldable pub VmxGuest-checkHostPdptes : (g : VmxGuest) (before : Regs) → Sem Unit
+VmxGuest-checkHostPdptes g before = do
+  r ← regs
+  checkShortRoot (Regs-paging r)
+  bad ← badPdptes (Regs-paging r) (← pdptes (Regs-paging r))
+  let same = Paging.usesPae (Regs-paging before) && Cr3-toBits before.cr3 == Cr3-toBits r.cr3
+  let fail = VmxGuest-abort g VmxAbort-pdptes
+  when (List.any bad PageEntry.present) (if same then maybe fail else fail)
+
+unfoldable pub VmxGuest-withLog : (v : Vmcs) → Sem Vmcs
+VmxGuest-withLog v = do
+  if Vmcs-has v VmxControl.pml
+      then do
+        pure (Vmcs.set v pmlIndex (← Virt-closeLog (Vmcs.get v pmlAddress) (Vmcs.get v pmlIndex)))
+      else pure v
+
+-- Also ends an entry that fails. SDM 3C 29.8.
+unfoldable pub VmxGuest-loadHost : {α : Type 0} (g : VmxGuest) (saved : Vmcs) → Sem α
+VmxGuest-loadHost g saved = do
+  v ← VmxGuest-withLog saved
+  before ← regs
+  Virt-setLeases (List.filter (VmxRoot-makes g.root))
+  writeApic λ a. record a { preemptionTimer = PreemptionTimer.stopped }
+  modifyRegs (VmxGuest-hostRegs v)
+  Sem.forM (VmxGuest-loadHostData v) [ es, ss, ds, fs, gs ]
+  Sem.forM (Vmcs-loadPlace v) (Vmcs-select v VmcsRegister-loadedAtExit)
+  Sem.forM (VmcsRegister-write (0 # 64)) (Vmcs-select v VmcsRegister-clearedAtExit)
+  Virt-setVirt
+      λ s. record s { mode = VirtMode.vmxRoot (VmxRoot-hold g.root g.address v); injected = none }
+  Virt-leaveSpace (some (Vmcs-space v (← startRegs) (VmxSupport.eptVpid (← cpu).vmx)))
+  VmxGuest-checkHostPdptes g before
+  Sem.forM (λ a. onFault (void (Vmcs-loadMsr a)) λ _. VmxGuest-abort g VmxAbort-loadingMsrs)
+      (← Vmcs-msrEntries v exitMsrLoad exitMsrLoadCount)
+  Virt-resume ActivityState.active
+
+unfoldable pub VmxGuest-apic : (g : VmxGuest) → VirtualApic
+VmxGuest-apic g = Bits.toNat (Vmcs.get g.vmcs virtualApic)
+
+unfoldable pub VmxGuest-delivers : (g : VmxGuest) → Bool
+VmxGuest-delivers g = Vmcs-has g.vmcs VmxControl.interruptDelivery
+
+unfoldable pub VmxGuest-savePpr : (g : VmxGuest) → Sem Unit
+VmxGuest-savePpr g = VirtualApic.write (VmxGuest-apic g) VirtualApic.ppr (Bits.zext 32 g.priority)
+
+-- The guest's own write to the virtual APIC breaks no lease.
+unfoldable pub VmxGuest-excuseWrite : (g : VmxGuest) (during : Virt-ExitContext) → Sem Unit
+VmxGuest-excuseWrite g during =
+    when (Option.isSome during.apicWrite) (Virt-release [ VmxGuest-apic g ])
+
+-- FRED 11.6.3 says that a delivery cut short changes no state, unlike SDM 3C 30.1. While stepping,
+-- blocking by STI is not restored, as the exit need not save the pending step that goes with it.
+unfoldable pub VmxGuest-mayUndoBlocking : Sem Unit
+VmxGuest-mayUndoBlocking = do
+  start ← startRegs
+  when (start.interruptShadow == InterruptShadow.sti && ! Regs-stepsInstructions start)
+      (maybe (modifyRegs λ r. record r { interruptShadow = InterruptShadow.sti }))
+  maybe (modifyRegs λ r. record r { nmiBlocked = start.nmiBlocked })
+
+-- After a time-out that reports the guest as lost, the guest fields that the exit writes and the
+-- general registers hold any value. SDM 3C 30.2.1.
+unfoldable pub VmxGuest-loseGuest : (fields : VmcsFields) → Sem VmcsFields
+VmxGuest-loseGuest fields = do
+  Sem.forM (λ k. do setGpr (Gpr-ofNumber k) (← anyBits 64)) (List.range 32)
+  VmxGuest-anyFields (List.filter holdsGuest (List.map (λ x. x.0) fields))
+
+-- An instruction that exits clears RF. A delivery or #MF ends the delay after STI or MOV SS.
+unfoldable pub VmxGuest-exit :
+    {α : Type 0} (g : VmxGuest) (x : VmxExit) (during : Virt-ExitContext) → Sem α
+VmxGuest-exit g x during = do
+  VmxGuest-excuseWrite g during
+  Virt-checkLeases
+  when (VmxGuest-delivers g) (VmxGuest-savePpr g)
+  when (Option.isSome x.nextRip) clearResumeFlag
+  let delivering = Option.isSome during.event || Option.isSome (← regs).delivering
+  when (delivering || VmxExit-byVector x VectorOf-x87Error)
+      (modifyRegs λ r. record r { interruptShadow = InterruptShadow.none })
+  when (delivering && (← regs).cr4.fred) VmxGuest-mayUndoBlocking
+  when (! Regs-in64BitMode (← regs)) (usuallyKeepUpperHalves Choice.exitLosesUpperHalves)
+  mayDropUpperRsp
+  let kept = (← cpu).vmx.kept
+  let fields = (← VmxGuest-report g x during) ++ (← VmxGuest-guestState g x during) ++ x.details
+  lost ← if Vmcs-lostGuest (Vmcs.setAll g.vmcs fields) then VmxGuest-loseGuest fields else pure []
+  let v = Vmcs.setAll g.vmcs (List.map (λ f. (f.0, f.1 &&& kept f.0)) (fields ++ lost))
+  Sem.forM (λ a. onFault (Vmcs-storeMsr v a) λ _. VmxGuest-abort g VmxAbort-storingMsrs)
+      (← Vmcs-msrEntries v exitMsrStore exitMsrStoreCount)
+  when ((← regs).efer.lma && ! Vmcs-has v VmxControl.host64)
+      do VmxGuest-abort g (← anyOf VmxAbort-pdptes [ VmxAbort-leavingLongMode ])
+  modifyRegs λ r. record r {
+    nmiBlocked =
+        VmxExit-byVector x VectorOf-nmi || (r.nmiBlocked && ! Vmcs-has v VmxControl.virtualNmis);
+  }
+  let left = (g.address, v) ∷ List.filter (λ y. y.0 != g.address) g.root.left
+  VmxGuest-loadHost (record g { root.left = left }) v

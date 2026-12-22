@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The order of a body's terms. MIR has only those that it has to name, in order of first use.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.body.specs.Storage use Stored, stored, within
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.types use
+    function-Node as Node, handle-CalleeId as CalleeId, place-Entry as Entry,
+    statement-Callee as Callee, statement-Rvalue as Rvalue, statement-Statement as Statement
+from Rattle.lower.specs.Known use Known, trait_in
+from Rattle.lower.specs.Terms use
+    Listing, child, children, head, is_marker, is_marker_trait, parameter_at
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.types use
+    head-Head as Head, item-Generics as Generics, item-parameters-Parameter as Parameter,
+    lang-LangItem as LangItem, table-Ty as Ty
+from RattleLanguage.Options use any, is_some, without
+from RattleLemmas.Lists use filter_map, flat_map
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], foldl, map, ◌++◌, ◌∷◌
+from std.Option use none as None, some as Some
+
+abbrev pub has : List Ty → Ty → Bool
+has types ty = any (λ (it : Ty). eqb it.index ty.index) types
+
+abbrev pub is_bare_pointer : Known → (id : ℕ) → Bool
+is_bare_pointer known id = any (eqb id) (filter_map known.lang [ LangItem.NonNull, LangItem.Table ])
+
+-- MIR can write such a type with no term.
+abbrev pub is_scalar : Table → Ty → Bool
+is_scalar table ty = elim (head table ty) [
+  | Head.Scalar _ ↦ true
+  | Head.Reference _ ↦ true
+  | Head.Pointer _ ↦ true
+  | _ ↦ false
+]
+
+-- What the types of values use.
+abbrev pub values_use : Table → List Ty → List Ty
+values_use table = without (is_scalar table)
+
+mod _ (known : Known) (generics : Generics) (table : Table) where
+  -- The entries whose terms come before this one's. A built-in impl takes its type's own arguments.
+  unfoldable pub reads : Ty → List Ty
+  reads ty = cond (is_marker known generics table ty) [] (elim (head table ty) [
+    | Head.Parameter _ ↦ []
+    | Head.Scalar _ ↦ []
+    | Head.Reference _ ↦ []
+    | Head.Pointer _ ↦ []
+    | Head.Function _ _ ↦ []
+    | Head.Dyn ↦ []
+    | Head.Bound _ _ _ ↦ []
+    | Head.Binding _ ↦ []
+    | Head.Named id ↦ cond (is_bare_pointer known id) [] (children table ty)
+    | Head.BuiltIn _ ↦ children table ty ++ children table (child table ty 0)
+    | _ ↦ children table ty
+  ])
+
+  abbrev pub visit_within : (fuel : ℕ) (seen : List Ty) → Ty → List Ty
+  visit_within zero seen _ = seen
+  visit_within (suc fuel) seen ty = elim (has seen ty) [
+    | true ↦ seen
+    | false ↦ foldl (λ so_far it. visit_within fuel so_far it) seen (reads ty) ++ [ ty ]
+  ]
+
+  -- Adds what is new of an entry, with what it reads first.
+  unfoldable pub visit : (seen : List Ty) → Ty → List Ty
+  visit seen ty = visit_within (suc ty.index) seen ty
+
+  abbrev pub reached_from : List Ty → List Ty
+  reached_from = foldl visit []
+
+  abbrev pub is_parameter : Ty → Bool
+  is_parameter ty = is_some (parameter_at known generics table ty)
+
+  abbrev pub terms_among : List Ty → List Ty
+  terms_among = without λ ty. is_parameter ty || is_marker known generics table ty
+
+abbrev pub entries_below : ℕ → List Ty
+entries_below zero = []
+entries_below (suc index) = entries_below index ++ [ record { index = index } ]
+
+mod _ (it : Stored) where
+  abbrev pub uses_of : Callee → List Ty
+  uses_of (Callee.Function _ arguments) = within it.types arguments.terms
+  uses_of (Callee.DynMethod _ _ _ arguments) = within it.types arguments.terms
+  uses_of (Callee.Method witness _ _ arguments) = witness ∷ within it.types arguments.terms
+  uses_of (Callee.Indirect _) = []
+
+  abbrev pub callee_uses : CalleeId → List Ty
+  callee_uses id = elim (get_elem? it.callees id.field-0) [
+    | Some callee ↦ uses_of callee
+    | None ↦ []
+  ]
+
+  abbrev pub rvalue_uses : Rvalue → List Ty
+  rvalue_uses (Rvalue.ConstValue ty) = [ ty ]
+  rvalue_uses (Rvalue.ToSlice _ count) = [ count ]
+  rvalue_uses (Rvalue.ToTable witness _) = [ witness ]
+  rvalue_uses (Rvalue.ToPointer callee) = callee_uses callee
+  rvalue_uses _ = []
+
+  -- Without those of its places, and of the statements inside it.
+  abbrev pub statement_uses : Statement → List Ty
+  statement_uses (Statement.Assign _ value) = rvalue_uses value
+  statement_uses (Statement.Call _ callee _) = callee_uses callee
+  statement_uses (Statement.Replace _ _ witness) = [ witness ]
+  statement_uses (Statement.Drop _ witness) = [ witness ]
+  statement_uses (Statement.Await its _) = [ its.witness ]
+  statement_uses _ = []
+
+abbrev pub function_uses : Function → List Ty
+function_uses f =
+    let it = stored f.tables in
+    values_use f.table (f.result ∷ map (λ (place : Entry). place.ty) it.places)
+    ++ flat_map (λ (node : Node). statement_uses it node.statement) it.nodes
+
+abbrev pub past_bindings_within : Table → (fuel : ℕ) → Ty → Ty
+past_bindings_within _ zero ty = ty
+past_bindings_within table (suc fuel) ty = elim (head table ty) [
+  | Head.Binding _ ↦
+      cond (eqb (length (children table ty)) 1) (past_bindings_within table fuel (child table ty 0))
+        ty
+  | _ ↦ ty
+]
+
+-- An argument of a bound, or the type that a binding gives.
+abbrev pub past_bindings : Table → Ty → Ty
+past_bindings table ty = past_bindings_within table (suc ty.index) ty
+
+-- `uses` lists the types that need terms.
+abbrev pub listing_of :
+    Known → Generics → Table → (uses : List Ty) (spare : List Types.Term) → Listing
+listing_of known generics table uses spare =
+    let used = terms_among known generics table (reached_from known generics table uses) in
+    record {
+      used = used;
+      spare = spare;
+      unused =
+          without (λ ty. is_parameter known generics table ty || has used ty)
+            (entries_below (length table.entries));
+    }
+
+-- The frame is a declaration, whose first terms are those of its bounds.
+abbrev pub bounds_among : Known → Table → List Parameter → List Ty
+bounds_among known table = flat_map λ (parameter : Parameter). elim parameter [
+  | Parameter.Witness bound ↦
+      cond (is_marker_trait known (trait_in table bound)) []
+        (map (past_bindings table) (children table bound))
+  | _ ↦ []
+]
+
+abbrev pub coroutine_uses : Known → Coroutine → List Ty
+coroutine_uses known c =
+    bounds_among known c.function.table c.function.generics.parameters
+    ++ function_uses c.function
+    ++ c.frame ∷ c.poll ∷ values_use c.function.table (map (λ slot. slot.0) c.shared)

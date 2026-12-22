@@ -1,0 +1,311 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What threads share: memory, its history, futexes, and the trace so far.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Request, RequestAnswer, atomic, atomic_load, atomic_store, await_reply,
+    advise_file, compare_exchange, fence, find_thread_local, map_file, plain, remap_pages, swap,
+    update, update_if, wait, wake
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, OpenCall, SystemCall, SystemRequest, map_refused, replied, requested
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, free_stack, free_thread_local, load, map_pages, store,
+    unmap_pages
+from RattleLanguage.Options use all, bind, is_some, only_if, without
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Endianness, Target, signed_word
+from RattleLanguage.Value use Pointer, Value, byte, fits, no_provenance, uninit
+from RattleMachine.History use
+    Access, History, Message, after_fence, after_wake, insert_message, join, learn, message_at_age,
+    messages_at, publish, record_access, set_messages, view_if
+from RattleMemory.Memory use
+    Memory, MemoryChoice, ThreadId, access, block_id, is_pages, load_bytes, mark_read_only, perform_memory,
+    store_bytes
+from RattleMemory.Result use Result, assume, assumed, done, require, required, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use own_copy
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A thread that waits on the futex at an address, and hasn't been woken.
+pub record Sleeper : Type 0 where
+  pub thread : ThreadId
+  pub address : ℕ
+  pub has_timeout : Bool
+
+pub record World : Type 0 where
+  pub memory : Memory
+  pub history : History
+  pub sleepers : List Sleeper
+  pub trace : List Event
+
+abbrev pub access_at : Pointer → (size : ℕ) (writes is_atomic : Bool) → Option Access
+access_at pointer size writes is_atomic = bind (block_id pointer) λ id. some (record {
+  location = record { block = id; addresses = range pointer.address size };
+  writes = writes;
+  is_atomic = is_atomic;
+})
+
+-- Freeing memory, or getting it on the stack or by mapping, counts as writing it.
+abbrev pub plain_access : (o : MemoryOp) → MemoryAnswer o → Option Access
+plain_access (load pointer size _) _ = access_at pointer size false false
+plain_access (store pointer size _ _) _ = access_at pointer size true false
+plain_access (allocate_stack size _) pointer = access_at pointer size true false
+plain_access (map_pages size) (some pointer) = access_at pointer size true false
+plain_access (free_stack pointer size) _ = access_at pointer size true false
+plain_access (free_thread_local pointer size) _ = access_at pointer size true false
+plain_access (unmap_pages pointer size) _ = access_at pointer size true false
+plain_access _ _ = none
+
+abbrev pub refusals : (o : MemoryOp) → MemoryAnswer o → List Event → List Event
+refusals (map_pages size) none trace = trace ++ [ map_refused size ]
+refusals _ _ trace = trace
+
+abbrev pub is_file_advice : (advice : ℕ) → Bool
+is_file_advice advice = eqb advice 2 || eqb advice 3 || eqb advice 4
+
+abbrev pub reads : AtomicOp → Bool
+reads (atomic_store _) = false
+reads _ = true
+
+abbrev pub sent_numbers : (size : ℕ) → Bytes → (junk : ℕ → ℕ) → List ℕ
+sent_numbers zero _ _ = []
+sent_numbers (suc size) bytes junk =
+    elim (bytes 0) [ byte n _ ↦ n | uninit ↦ junk 0 % 256 ]
+    ∷ sent_numbers size (λ i. bytes (suc i)) λ i. junk (suc i)
+
+abbrev pub may_write : AtomicOp → Bool
+may_write atomic_load = false
+may_write _ = true
+
+abbrev pub needs_a_number : AtomicOp → Bool
+needs_a_number (compare_exchange _ _) = true
+needs_a_number (update _) = true
+needs_a_number (update_if _ _) = true
+needs_a_number _ = false
+
+abbrev pub written : Endianness → AtomicOp → (size : ℕ) (old : Bytes) → Option Bytes
+written _ atomic_load _ _ = none
+written _ (atomic_store new) _ _ = some new
+written _ (swap new) _ _ = some new
+written order (compare_exchange expected new) size old =
+    bind (read_number order size old) λ n. only_if (eqb n expected) new
+written _ (update change) _ old = some (change old)
+written order (update_if expected change) size old =
+    bind (read_number order size old) λ n. only_if (eqb n expected) (change old)
+
+abbrev pub atomic_answer : (o : AtomicOp) (old : Bytes) → AtomicAnswer o
+atomic_answer (atomic_store _) _ = tt
+atomic_answer _ old = old
+
+-- What the machine chooses at each request. For an atomic or a wait it is the age of a message.
+abbrev pub RequestChoice : Request → Type 0
+RequestChoice (plain o) = MemoryChoice o
+RequestChoice (remap_pages _ _ _) = Option ℕ  -- an address, or a refusal
+RequestChoice (map_file _ _ _) = Option (ℕ × List ℕ)
+RequestChoice (atomic _ _ _ _) = ℕ
+RequestChoice (find_thread_local _ _ _) = ℕ  -- an address
+RequestChoice (wait _ _ _) = ℕ
+RequestChoice (wake _ _) = ℕ → ℕ  -- which sleepers
+RequestChoice (await_reply _) = List (List ℕ) × ℤ  -- what is received, and the result
+RequestChoice _ = Unit
+
+-- Removes `count` sleepers, or all of them if there are fewer.
+abbrev pub left_asleep : (count : ℕ) (pick : ℕ → ℕ) → List Sleeper → List Sleeper
+left_asleep (suc count) pick (first ∷ rest) =
+    let index = min (pick count) (length rest) in
+    left_asleep count pick (take index (first ∷ rest) ++ drop index rest)
+left_asleep _ _ sleepers = sleepers
+
+abbrev pub latest_writes : World → Pointer → (size count : ℕ) → List Message
+latest_writes w p size count = elim (access_at p size false true) [
+  | some it ↦ take count (w.history.messages it.location)
+  | none ↦ []
+]
+
+abbrev pub skips_nothing_fenced : World → Pointer → (size age : ℕ) → Bool
+skips_nothing_fenced w p size age =
+    all (λ (newer : Message). not (w.history.fenced newer.access)) (latest_writes w p size age)
+
+mod _ (target : Target) (me : ThreadId) where
+  abbrev pub perform_plain :
+      (o : MemoryOp) → MemoryChoice o → World → Result (MemoryAnswer o × World)
+  perform_plain o choice world = do
+    result ← perform_memory target o choice world.memory
+    history ← elim (plain_access o result.0) as (λ _. Result History) [
+      | some new ↦ record_access me new world.history
+      | none ↦ done world.history
+    ]
+    let trace = refusals o result.0 world.trace
+    done (result.0, record world { memory = result.1; history = history; trace = trace })
+
+  -- Memory always holds a location's latest message.
+  abbrev pub perform_atomic :
+      (o : AtomicOp) → Pointer → (size age : ℕ) → World → Result (Bytes × World)
+  perform_atomic o pointer size age world = do
+    current ← load_bytes world.memory pointer size size
+    as_read ← required (access_at pointer size false true)
+    let messages = messages_at as_read.location current world.history
+    found ← message_at_age (world.history.views me) age messages
+    require (not (needs_a_number o) || is_some (read_number target.endianness size found.bytes))
+    let acquired = cond (reads o) (learn me found.view world.history) world.history
+    -- A compare-exchange needs writable memory even when it fails.
+    _ ← cond (may_write o) (store_bytes world.memory pointer size size current) (done world.memory)
+    elim (written target.endianness o size found.bytes) [
+      | none ↦ do
+        history ← record_access me as_read acquired
+        done (found.bytes, record world { history = history })
+      | some bytes ↦ do
+        _ ← insert_message found age messages  -- an impossible place can't race
+        history ← record_access me (record as_read { writes = true }) acquired
+        let new : Message = record {
+          access = length world.history.accesses;
+          bytes = overwrite (range 0 size) bytes λ _. uninit;
+          view = history.views me;
+          is_update = reads o;
+        }
+        inserted ← insert_message new age messages
+        memory ← store_bytes world.memory pointer size size (cond (eqb age 0) bytes current)
+        done (found.bytes,
+            record world {
+              memory = memory;
+              history = set_messages as_read.location inserted history;
+            })
+    ]
+
+  -- A `SeqCst` read acquires what fences have published, and a write publishes as a fence does.
+  -- A read publishes nothing, since x86's plain load can overtake the thread's release stores.
+  abbrev pub before_seq_cst : AtomicOp → World → World
+  before_seq_cst o world = record world {
+    history = learn me (view_if (reads o) world.history.fenced) world.history;
+  }
+
+  abbrev pub after_seq_cst : (wrote : Bool) → World → World
+  after_seq_cst wrote world = record world {
+    history = publish (view_if wrote (world.history.views me)) world.history;
+  }
+
+  -- An uninitialized byte, such as padding, is sent as whatever `junk` has for its address.
+  abbrev pub send_buffers : (junk : ℕ → ℕ) → List Buffer → World → Result (List (List ℕ) × World)
+  send_buffers _ [] world = done ([], world)
+  send_buffers junk (buffer ∷ rest) world = do
+    loaded ← perform_plain (load buffer.start buffer.size 1) tt world
+    let numbers = sent_numbers buffer.size loaded.0 λ i. junk (buffer.start.address + i)
+    others ← send_buffers junk rest loaded.1
+    done (numbers ∷ others.0, others.1)
+
+  -- Each buffer counts as written in full.
+  abbrev pub fill_buffers : List Buffer → (received : List (List ℕ)) → World → Result World
+  fill_buffers [] received world = assume (eqb (length received) 0) >> done world
+  fill_buffers (buffer ∷ rest) received world = do
+    let new = map (λ n. byte n no_provenance) (get_or received 0 [])
+    assume (leb (length new) buffer.size && all is_byte new)
+    old ← load_bytes world.memory buffer.start buffer.size 1
+    let bytes = overwrite (range 0 (length new)) (from_list new) old
+    stored ← perform_plain (store buffer.start buffer.size 1 bytes) tt world
+    fill_buffers rest (drop 1 received) stored.1
+
+  -- A system call makes plain accesses as the calling thread, and synchronizes with nothing. So a
+  -- conflicting access during it races with the request or with the reply.
+  abbrev pub start_call :
+      Option SystemCall
+      → (name : String) (operands : List Value) (junk : ℕ → ℕ) → World
+      → Result (OpenCall × World)
+  start_call found name operands junk world = do
+    row ← required found
+    let load_all = λ (it : Buffer). perform_plain (load it.start it.size 1) tt
+    header ← load_all (row.header operands) world
+    list ← load_all (row.list header.0 operands) header.1
+    footprint ← required (row.footprint header.0 list.0 operands)
+    sent ← send_buffers junk footprint.sent list.1
+    require (row.accepts sent.0)
+    let it : SystemRequest = record { name = name; arguments = footprint.arguments; sent = sent.0 }
+    done (record { row = row; request = it; filled = footprint.filled },
+        record sent.1 { trace = world.trace ++ [ requested me it ] })
+
+  abbrev pub perform :
+      (request : Request) → RequestChoice request → World → Result (RequestAnswer request × World)
+  perform (plain o) choice world = perform_plain o choice world
+  -- The bytes move to a new block, even at the same address. Any that it gains are uninitialized.
+  perform (remap_pages _ _ _) none world = done (none, world)
+  perform (remap_pages pointer size new_size) (some address) world = do
+    found ← access world.memory pointer size
+    require found.1.writable
+    loaded ← perform_plain (load pointer size 1) tt world
+    freed ← perform_plain (unmap_pages pointer size) tt loaded.1
+    mapped ← perform_plain (map_pages new_size) (some address) freed.1
+    moved ← assumed mapped.0
+    stored ← perform_plain (store moved new_size 1 loaded.0) tt mapped.1
+    done (some moved, stored.1)
+  perform (map_file _ _ _) none world = done (none, world)
+  perform (map_file _ offset size) (some (address, contents)) world = do
+    let bytes = map (λ n. byte n no_provenance) contents
+    assume (
+        ltb 0 size
+        && eqb (offset % target.page_size) 0
+        && eqb (length bytes) size
+        && all is_byte bytes)
+    mapped ← perform_plain (map_pages size) (some address) world
+    pointer ← assumed mapped.0
+    stored ← perform_plain (store pointer size 1 (from_list bytes)) tt mapped.1
+    done (some pointer,
+        record stored.1 { memory = mark_read_only (block_id pointer) stored.1.memory })
+  perform (advise_file pointer size advice) _ world = do
+    found ← access world.memory pointer size
+    require (
+        is_file_advice advice
+        && not found.1.writable
+        && is_pages found.1.kind
+        && eqb (pointer.address % target.page_size) 0)
+    done (tt, world)
+  perform (atomic acquire_release o pointer size) age world = do
+    result ← perform_atomic o pointer size age world
+    done (atomic_answer o result.0, result.1)
+  perform (atomic seq_cst o pointer size) age world = do
+    assume (skips_nothing_fenced world pointer size age)
+    result ← perform_atomic o pointer size age (before_seq_cst o world)
+    done (atomic_answer o result.0,
+        after_seq_cst (is_some (written target.endianness o size result.0)) result.1)
+  perform (find_thread_local id size align) address world = do
+    found ← own_copy target me id size align address world.memory
+    done (found.0, record world { memory = found.1 })
+  perform fence _ world = done (tt, record world { history = after_fence me world.history })
+  -- A wait may compare with an old value, but none older than a waker or the global view has. It
+  -- acquires nothing.
+  perform (wait pointer expected has_timeout) age world = do
+    assume (skips_nothing_fenced world pointer 4 age)
+    current ← load_bytes world.memory pointer 4 4
+    new ← required (access_at pointer 4 false true)
+    let view = join (world.history.views me) (world.history.woken pointer.address)
+    found ← message_at_age view age (messages_at new.location current world.history)
+    held ← required (read_number target.endianness 4 found.bytes)
+    history ← record_access me new world.history
+    let sleeper : Sleeper = record {
+      thread = me;
+      address = pointer.address;
+      has_timeout = has_timeout;
+    }
+    let sleepers = cond (eqb held expected) (sleeper ∷ world.sleepers) world.sleepers
+    done (tt, record world { history = history; sleepers = sleepers })
+  perform (wake address count) pick world = do
+    let here = without (λ (it : Sleeper). not (eqb it.address address)) world.sleepers
+    let elsewhere = without (λ (it : Sleeper). eqb it.address address) world.sleepers
+    let sleepers : List Sleeper = elim count [
+      | some n ↦ left_asleep n pick here ++ elsewhere
+      | none ↦ elsewhere
+    ]
+    done (tt, record world { history = after_wake me address world.history; sleepers = sleepers })
+  perform (await_reply call) (received, result) world = do
+    filled ← fill_buffers call.filled received world
+    let it : Exchange = record { request = call.request; received = received; result = result }
+    assume (fits (signed_word target) result && call.row.allows world.trace it)
+    done (result, record filled { trace = world.trace ++ [ replied me it ] })

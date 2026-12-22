@@ -1,0 +1,157 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How errors pass through one operation.
+
+use Prim.Native.Nat as Nat
+from Rattle.lemmas.specs.Floats use
+    IsFinite, Rounds, add_rounds, cast_rounds, div_rounds, huge, int_rounds, limits, mul_add_rounds,
+    mul_rounds, rat-neg, real, rounding_error, sqrt_rounds, sub_rounds, tiny
+from Rattle.lemmas.specs.Prelude use
+    Float, Format, In, abs, abs-≤, ap, atom, down, false, fin, follows, linear, multiple, neg,
+    of_int, of_≡, prec, rat, rounded, sqrt, sqrt-mul-sqrt_of_nonneg, sqrt_nonneg, up, whole, ℕ, ℝ,
+    ℝ_algebra, ℝ_field, ℤ, ≤_of_≡, ≤±-abs, ≤±_cancel, 𝟘, 𝟙, ◌&◌, ◌*◌, ◌+◌, ◌-◌, ◌//◌, ◌∙◌, ◌≤±◌,
+    ◌≤◌, ◌≺◌, ◌✕◌
+from Rattle.lemmas.specs.Reals use bit, gap_of_squares, ◌✕±◌
+from RattleFloats.Proofs.FloatOps use neg_val
+from RattleFloats.Proofs.Whole use int
+from RattleFloats.Value use val
+use RattleIeee.Arithmetic as Ieee
+from reals.Solver.Order use abs-mul
+
+-- The float a stands for the real x.
+pub record Near (size error : ℝ) (a : Float) (x : ℝ) : Type 0 where
+  pub 0 : IsFinite a
+  pub 1 : (x ≤± size) × (real a - x ≤± error)
+
+-- What one rounding adds to the error, for each unit of size. It has an eighth to spare,
+abbrev pub ulp : Format → ℝ
+ulp f = bit (prec f) * rat (9 // 8)
+
+-- which covers underflow, and the rounding of the error itself.
+abbrev pub Fits : (size error : ℝ) → Type 0
+Fits size error = In (whole 8 * error + tiny) huge size
+
+mod _ where
+  unfolding follows
+
+  -- Any float stands for its own value.
+  pub Near-self : (size : ℝ) (a : Float) → IsFinite a → real a ≤± size → Near size 𝟘 a (real a)
+  Near-self size a finite small = (finite, linear small (reify atom))
+
+  pub Near-literal : (f : Format) (m : ℕ) (e : ℤ) (x : ℝ)
+      → (𝟘 ≤ x) × (rat ((m Nat.* up e) // down e) - x ≤± ulp f * x)
+      → Near x (ulp f * x) (fin false m e) x
+  unfolding val
+  Near-literal f m e x h = (tt, linear h (reify atom))
+
+  pub Near-round : {f : Format} {a : Float} {y : ℝ}
+      → Rounds f a y
+      → {s e x : ℝ} → (x ≤± s) × (y - x ≤± e)
+      → Fits s e
+      → Near s (e + ulp f * s) a x
+  Near-round {f} step {s} {e} h fits =
+      let (finite, error) = rounding_error step (s + e) (linear (h & fits) (reify atom)) in
+      (finite, linear (h & error & (limits f).0 ✕ fits.0) (reify atom))
+
+  pub Near-int : (f : Format) (n : ℤ) (s : ℝ)
+      → (rat (int n) ≤± s) × Fits s 𝟘
+      → Near s (𝟘 + ulp f * s) (of_int f n) (rat (int n))
+  Near-int f n s (small, fits) = Near-round (int_rounds f n) (linear small (reify atom)) fits
+
+mod _ (f : Format) {s e : ℝ} {a : Float} {x : ℝ} (h : Near s e a x) where
+  unfolding follows
+
+  pub Near-neg : Near s e (RattleIeee.Float.neg a) (neg x)
+  Near-neg =
+      let (finite, value) = neg_val a h.0 in
+      (finite, linear (h.1 & of_≡ (ap rat value ∙ rat-neg (val a))) (reify atom))
+
+  pub Near-cast : Fits s e → Near s (e + ulp f * s) (rounded f a) x
+  Near-cast = Near-round (cast_rounds f a h.0) h.1
+
+  -- A root or a quotient z is checked by multiplying back. The caller says how good it is to be.
+  pub Near-sqrt : (size error z : ℝ)
+      → (In 𝟘 size z × (tiny ≤ error))
+        × ((e ≤ x) × (x - z * z ≤± (error - tiny) * z - e))
+        × Fits size error
+      → Near size (error + ulp f * size) (Ieee.sqrt f a) z
+  Near-sqrt size error z (signs, back, fits) =
+      let sign : 𝟘 ≤ real a = linear (h.1 & back) (reify atom) in
+      let (_, cut, step) = sqrt_rounds f a h.0 sign in
+      let root = sqrt_nonneg (real a) in
+      let gap : sqrt (real a) - z ≤± error - tiny =
+        gap_of_squares (linear (root & signs) (reify atom)) (
+          linear (h.1 & back & root ✕ signs.1 & of_≡ (sqrt-mul-sqrt_of_nonneg _ sign))
+            (reify atom)) in
+      Near-round step (linear (signs & cut & gap) (reify atom)) fits
+
+  -- A quotient by a small number may be far off, but multiplying it back comes close.
+  pub div_undone : (b : Float)
+      → IsFinite b
+      → In (bit 60) (whole 2) (abs (real b)) × (s * bit 60 ≤ 𝟙) × Fits s (e + tiny)
+      → IsFinite (Ieee.div f a b) × (real b * real (Ieee.div f a b) - x ≤± e + ulp f * s)
+  div_undone b finite (divisor, small, fits) =
+      let (k, inverse, step) = div_rounds f a b h.0 finite λ is_zero.
+        linear (divisor & abs-≤ (real b) 𝟘 (linear (of_≡ is_zero) (reify atom))) (reify atom) in
+      let cancels : abs (real b) * abs k ≤ 𝟙 =
+        rw (← abs-mul ℝ_algebra (real b) k) (abs-≤ _ _ (linear (of_≡ inverse) (reify atom))) in
+      let top : real a ≤± s + e = linear h.1 (reify atom) in
+      let most : abs k * bit 60 ≤ 𝟙 = linear (cancels & divisor.0 ✕ ≤±-abs k) (reify atom) in
+      let (finite, error) =
+        rounding_error step ((s + e) * abs k)
+          (top ✕± ≤±-abs k, linear (top ✕ most & small & fits) (reify atom)) in
+      (finite,
+        linear
+          (h.1.1
+            & multiple (real a) (of_≡ inverse)
+            & ≤±-abs (real b) ✕± error
+            & (limits f).0
+            & (limits f).0 ✕ (top ✕ cancels & divisor & fits.0))
+          (reify atom))
+
+mod _ (f : Format) {s e t g : ℝ} {a b : Float} {x y : ℝ} (h : Near s e a x) (k : Near t g b y) where
+  unfolding follows
+
+  pub Near-add :
+      Fits (s + t) (e + g) → Near (s + t) (e + g + ulp f * (s + t)) (Ieee.add f a b) (x + y)
+  Near-add = Near-round (add_rounds f a b h.0 k.0) (linear (h.1 & k.1) (reify atom))
+
+  pub Near-sub :
+      Fits (s + t) (e + g) → Near (s + t) (e + g + ulp f * (s + t)) (Ieee.sub f a b) (x - y)
+  Near-sub = Near-round (sub_rounds f a b h.0 k.0) (linear (h.1 & k.1) (reify atom))
+
+  pub Near-mul :
+      let error = e * (t + g) + s * g in
+      Fits (s * t) error → Near (s * t) (error + ulp f * (s * t)) (Ieee.mul f a b) (x * y)
+  Near-mul =
+      Near-round (mul_rounds f a b h.0 k.0)
+        (h.1.0 ✕± k.1.0, linear (h.1.0 ✕± k.1.1 & h.1.1 ✕± k.1.0 & h.1.1 ✕± k.1.1) (reify atom))
+
+  pub Near-mul_add : {u d z : ℝ} {c : Float}
+      → Near u d c z
+      → let error = e * (t + g) + s * g + d in
+        Fits (s * t + u) error
+        → Near (s * t + u) (error + ulp f * (s * t + u)) (Ieee.mul_add f a b c) (x * y + z)
+  Near-mul_add {c} term = Near-round (mul_add_rounds f a b h.0 k.0 c term.0) (
+      linear (term.1 & h.1.0 ✕± k.1.0 & h.1.0 ✕± k.1.1 & h.1.1 ✕± k.1.0 & h.1.1 ✕± k.1.1)
+        (reify atom))
+
+  pub Near-add_product : {u d z : ℝ} {c : Float}
+      → Near u d c z
+      → let error = e * (t + g) + s * g + d in
+        Fits (s * t + u) error
+        → Near (s * t + u) (error + ulp f * (s * t + u)) (Ieee.mul_add f a b c) (z + x * y)
+  Near-add_product term fits = let it = Near-mul_add term fits in (it.0, linear it.1 (reify atom))
+
+  pub Near-div : (size error z : ℝ)
+      → ((x ≤± s → z ≤± size) × (𝟘 ≤ error))
+        × ((g ≺ y) × (x - z * y ≤± error * (y - g) - e - size * g))
+        × Fits size error
+      → Near size (error + ulp f * size) (Ieee.div f a b) z
+  Near-div size error z ((small, sign), back, fits) =
+      let positive : 𝟘 ≺ real b = linear (k.1 & back.0) (reify atom) in
+      let (_, inverse, step) = div_rounds f a b h.0 k.0 λ is_zero. positive (≤_of_≡ _ _ is_zero) in
+      let facts =
+        h.1.1 & back.1 & multiple (real a) (of_≡ inverse) & small h.1.0 ✕± k.1.1 & sign ✕ k.1.1 in
+      Near-round step (small h.1.0, ≤±_cancel _ _ _ positive (linear facts (reify atom))) fits

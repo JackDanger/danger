@@ -1,0 +1,669 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which terms and locals exist at a point, and their numbers there.
+
+ghost { from Rattle.lower.specs.Internal.Renumbering use Gives };
+ghost { from Rattle.mir.specs.Items use written_function_of };
+ghost { from Rattle.mir.types use ty-Term as Term_variants_, ty-Ty as Ty };
+
+use super::Opening;
+use crate::checked::{put, to_u32};
+use mir::{
+    BodyBuf, Function, FunctionRef, GenericArg, Intrinsic, List, Local, Operand, Place, Projection,
+    Rvalue, Statement, Term, TermBuf, TermIndex, Ty,
+};
+
+/// For each term and local of the generic function.
+#[derive(Clone, Drop)]
+pub struct Numbering {
+    terms: Vec<Option<TermIndex>>,
+    locals: Vec<Option<Local>>,
+    next_term: TermIndex,
+    next_local: Local,
+}
+
+/// What a function or a `with_witness` declares.
+#[derive(Drop)]
+pub struct Scope {
+    pub terms: TermBuf,
+    pub variables: Vec<Ty>,
+}
+
+impl Scope {
+    fn new() -> Self
+        ensures terms { result.terms ≡ [] }
+        ensures variables { result.variables ≡ [] }
+    {
+        Scope {
+            terms: TermBuf::new(),
+            variables: Vec::new(),
+        }
+    }
+}
+
+impl Numbering {
+    ghost {
+      from Rattle.body.specs.Opening use number, outermost_locals, outermost_terms, pass_over
+    };
+    ghost {
+      from Rattle.lower.specs.Internal.Renumbering use
+        AddsStatement, AddsTerm, Gives, IsFlat, arguments_in, new_argument, new_assignment,
+        new_callee, new_entry, new_intrinsic, new_local, new_operand, new_owner, new_place,
+        new_rvalue, new_statement, new_step, new_term, new_type, step_of
+    };
+    ghost {
+      from Rattle.lower.specs.Internal.Scoping use
+        Covers, Declares, Enters, KeepsLocals, KeepsTerms, NamesParameters, terms_of
+    };
+    ghost { from Rattle.mir.specs.Bodies use statement_of };
+    ghost { from Rattle.mir.specs.Items use written_function_of };
+    ghost {
+      from Rattle.mir.specs.Meaning use
+        function_ref_of, generic_arg_of, intrinsic_of, operand_of, place_of, rvalue_of, term_of,
+        ty_of
+    };
+    ghost { from Rattle.mir.types use ty-Term as Term_variants_ };
+    ghost { from Rattle.mir.types use ty-Ty as Ty };
+    ghost { from RattleLemmas.Tests use IsTrue };
+    ghost { from std.List use map };
+    ghost { from RattleLanguage.Options use traverse };
+    ghost { from std.Option use some };
+
+    /// Whatever needs only the first `own` parameters keeps its number, and `()` holds each other's place.
+    pub(super) fn outermost(generic: &Function<'_>, own: u32) -> (Scope, Numbering)
+        requires { own ≤ generic.now.generics.parameter_count }
+        ensures declares {
+            let function = written_function_of generic.now in
+            let terms = outermost_terms function own in
+            Declares function terms (outermost_locals function terms.1) result.0 result.1
+        }
+        ensures count { length generic.now.parameters ≤ length result.0.variables }
+    {
+        let mut it = Numbering {
+            terms: Vec::new(),
+            locals: Vec::new(),
+            next_term: 0,
+            next_local: 0,
+        };
+        let mut scope = Scope::new();
+        for parameter in 0..generic.generics.parameter_count {
+            it.keep_term(parameter < own, &mut scope.terms);
+        }
+        for term in generic.generics.terms.clone() {
+            let exists = it.add_term(term, &mut scope.terms).is_some();
+            it.keep_term(exists, &mut scope.terms);
+        }
+
+        for &ty in &locals_of(generic) {
+            let (known, local) = (it.ty(ty), it.new_local());
+            it.locals.push(known.is_some().then_some(local));
+            scope.variables.push(known.unwrap_or(Ty::Unit));
+        }
+        (scope, it)
+    }
+
+    fn keep_term(&mut self, exists: bool, terms: &mut TermBuf)
+        ensures numbers {
+            terms_of self.new
+            ≡ cond exists
+                (number (length self.old.terms) (terms_of self.old))
+                (pass_over (terms_of self.old))
+        }
+        ensures count { length self.new.terms ≡ length self.old.terms + 1 }
+        ensures next { self.new.next_term ≡ self.old.next_term + 1 }
+        ensures fits { self.new.next_term ≤ 4294967295 }
+        ensures terms { terms.new ≡ cond exists terms.old (terms.old ++ [ Term_variants_.«Type» Ty.Unit ]) }
+        ensures locals { KeepsLocals self.old self.new }
+    {
+        let term = self.new_term();
+        self.terms.push(exists.then_some(term));
+        if !exists {
+            terms.push(&Term::Type(Ty::Unit));
+        }
+    }
+
+    /// The scope has its table's parts, and then every term and local that waited only for those.
+    pub(super) fn enter(&self, generic: &Function<'_>, opening: &Opening) -> (Scope, Numbering)
+        requires covers { Covers (written_function_of generic.now) self.now }
+        requires names { NamesParameters generic.now.generics.parameter_count opening.now }
+        ensures { Enters (written_function_of generic.now) opening.now self.now result.0 result.1 }
+    {
+        let (mut scope, mut it) = (Scope::new(), self.clone());
+        let table = it.new_term();
+        if let Some(witness) = opening.whole {
+            put(&mut it.terms, witness as usize, Some(table));
+        }
+
+        let mut part = 0;
+        scope.terms.push(&Term::Part(table, part));
+        it.number_term(opening.ty);
+        for &witness in &opening.parts {
+            part += 1;
+            scope.terms.push(&Term::Part(table, part));
+            it.number_term(witness);
+        }
+
+        let mut index = generic.generics.parameter_count;
+        for term in generic.generics.terms.clone() {
+            if it.term(index).is_none() && it.add_term(term, &mut scope.terms).is_some() {
+                it.number_term(index);
+            }
+            index += 1;
+        }
+
+        let mut local = 0;
+        for &ty in &locals_of(generic) {
+            if it.local(local).is_none()
+                && let Some(known) = it.ty(ty)
+            {
+                let number = it.new_local();
+                put(&mut it.locals, local as usize, Some(number));
+                scope.variables.push(known);
+            }
+            local += 1;
+        }
+        (scope, it)
+    }
+
+    pub fn term_count(&self) -> u32 {
+        self.next_term
+    }
+
+    /// Whether it has a place for each term and each local of this function.
+    pub(super) fn covers(&self, generic: &Function<'_>) -> bool
+        ensures { IsTrue result → Covers (written_function_of generic.now) self.now }
+    {
+        let (terms, locals) = (self.terms.len(), self.locals.len());
+        terms <= u32::MAX as usize
+            && locals <= u32::MAX as usize
+            && terms.checked_sub(generic.generics.terms.len())
+                == Some(generic.generics.parameter_count as usize)
+            && locals.checked_sub(generic.variables.len()) == Some(generic.parameters.len())
+    }
+
+    fn number_term(&mut self, term: TermIndex)
+        requires { term < length self.old.terms }
+        ensures numbers { terms_of self.new ≡ number term (terms_of self.old) }
+        ensures count { length self.new.terms ≡ length self.old.terms }
+        ensures next { self.new.next_term ≡ self.old.next_term + 1 }
+        ensures fits { self.new.next_term ≤ 4294967295 }
+        ensures locals { KeepsLocals self.old self.new }
+    {
+        let number = self.new_term();
+        put(&mut self.terms, term as usize, Some(number));
+    }
+
+    fn new_term(&mut self) -> TermIndex
+        ensures value { result ≡ self.old.next_term }
+        ensures next { self.new.next_term ≡ self.old.next_term + 1 }
+        ensures fits { self.new.next_term ≤ 4294967295 }
+        ensures terms { self.new.terms ≡ self.old.terms }
+        ensures locals { KeepsLocals self.old self.new }
+    {
+        let term = self.next_term;
+        self.next_term = to_u32(term as usize + 1);
+        term
+    }
+
+    fn new_local(&mut self) -> Local
+        ensures value { result ≡ self.old.next_local }
+        ensures next { self.new.next_local ≡ self.old.next_local + 1 }
+        ensures fits { self.new.next_local ≤ 4294967295 }
+        ensures locals { self.new.locals ≡ self.old.locals }
+        ensures terms { KeepsTerms self.old self.new }
+    {
+        let local = self.next_local;
+        self.next_local = to_u32(local as usize + 1);
+        local
+    }
+
+    // Each of these fails if it meets a term or a local that doesn't exist here.
+
+    pub fn term(&self, term: TermIndex) -> Option<TermIndex>
+        ensures { Gives (new_term self.now term) (λ it. it) result }
+    {
+        *self.terms.get(term as usize)?
+    }
+
+    pub fn local(&self, local: Local) -> Option<Local>
+        ensures { Gives (new_local self.now local) (λ it. it) result }
+    {
+        *self.locals.get(local as usize)?
+    }
+
+    pub fn ty(&self, ty: Ty) -> Option<Ty>
+        ensures { Gives (new_type self.now (ty_of ty)) ty_of result }
+    {
+        match ty {
+            Ty::Term(term) => Some(Ty::Term(self.term(term)?)),
+            scalar => Some(scalar),
+        }
+    }
+
+    pub fn operand(&self, operand: Operand) -> Option<Operand>
+        ensures { Gives (new_operand self.now (operand_of operand)) operand_of result }
+    {
+        Some(match operand {
+            Operand::Copy(local) => Operand::Copy(self.local(local)?),
+            Operand::Constant(ty, bits) => Operand::Constant(self.ty(ty)?, bits),
+            Operand::WideConstant(ty, bits) => Operand::WideConstant(self.ty(ty)?, bits),
+        })
+    }
+
+    fn argument(&self, argument: GenericArg) -> Option<GenericArg>
+        ensures { Gives (new_argument self.now (generic_arg_of argument)) generic_arg_of result }
+    {
+        Some(match argument {
+            GenericArg::Known(term) => GenericArg::Known(self.term(term)?),
+            GenericArg::FromTable(table) => GenericArg::FromTable(self.operand(table)?),
+            GenericArg::TablePart(table, index) => GenericArg::TablePart(
+                self.operand(table)?,
+                index,
+            ),
+        })
+    }
+
+    fn all_terms(&self, terms: List<'_, TermIndex>) -> Option<Vec<TermIndex>>
+        ensures { Gives (traverse (new_term self.now) terms) (λ it. it) result }
+    {
+        let mut all = Vec::new();
+        for term in terms {
+            all.push(self.term(term)?);
+        }
+        Some(all)
+    }
+
+    pub fn types(&self, types: List<'_, Ty>) -> Option<Vec<Ty>>
+        ensures {
+            Gives
+              (traverse (new_type self.now) (map ty_of types))
+              (λ it. map ty_of it)
+              result
+        }
+    {
+        let mut all = Vec::new();
+        for ty in types {
+            all.push(self.ty(ty)?);
+        }
+        Some(all)
+    }
+
+    pub fn operands(&self, operands: List<'_, Operand>) -> Option<Vec<Operand>>
+        ensures {
+            Gives
+              (traverse (new_operand self.now) (map operand_of operands))
+              (λ it. map operand_of it)
+              result
+        }
+    {
+        let mut all = Vec::new();
+        for operand in operands {
+            all.push(self.operand(operand)?);
+        }
+        Some(all)
+    }
+
+    fn arguments_of(&self, function: &FunctionRef<'_>) -> Option<Vec<GenericArg>>
+        ensures {
+            Gives
+              (traverse (new_argument self.now) (arguments_in function.now))
+              (λ it. map generic_arg_of it)
+              result
+        }
+    {
+        let mut all = Vec::new();
+        if let FunctionRef::Function(_, arguments)
+        | FunctionRef::Method(_, _, _, arguments) = function
+        {
+            for argument in arguments.clone() {
+                all.push(self.argument(argument)?);
+            }
+        }
+        Some(all)
+    }
+
+    fn projections_of(&self, place: &Place<'_>) -> Option<Vec<Projection>>
+        ensures {
+            Gives
+              (traverse (new_step self.now) place.now.projections)
+              (λ it. map step_of it)
+              result
+        }
+    {
+        let mut all = Vec::new();
+        for projection in place.projections.clone() {
+            all.push(match projection {
+                Projection::Element(index) => Projection::Element(self.operand(index)?),
+                Projection::Further(count) => Projection::Further(self.operand(count)?),
+                Projection::Field(..) | Projection::Unaligned => projection,
+            });
+        }
+        Some(all)
+    }
+
+    fn function<'a>(
+        &self,
+        function: &FunctionRef<'_>,
+        arguments: &'a [GenericArg],
+    ) -> Option<FunctionRef<'a>>
+        ensures {
+            traverse (new_argument self.now) (arguments_in function.now)
+              ≡ some (map generic_arg_of arguments.now)
+            → Gives (new_callee self.now (function_ref_of function.now)) function_ref_of result
+        }
+    {
+        Some(match *function {
+            FunctionRef::Function(id, _) => FunctionRef::Function(id, List::new(arguments)),
+            FunctionRef::Method(witness, trait_id, index, _) => FunctionRef::Method(
+                self.argument(witness)?,
+                trait_id,
+                index,
+                List::new(arguments),
+            ),
+            FunctionRef::Indirect(pointer) => FunctionRef::Indirect(self.operand(pointer)?),
+            FunctionRef::IndirectC(pointer) => FunctionRef::IndirectC(self.operand(pointer)?),
+        })
+    }
+
+    fn place<'a>(&self, place: &Place<'_>, projections: &'a [Projection]) -> Option<Place<'a>>
+        ensures {
+            traverse (new_step self.now) place.now.projections ≡ some (map step_of projections.now)
+            → Gives (new_place self.now (place_of place.now)) place_of result
+        }
+    {
+        Some(Place {
+            pointer: self.operand(place.pointer)?,
+            ty: self.ty(place.ty)?,
+            projections: List::new(projections),
+        })
+    }
+
+    fn add_term(&self, term: Term<'_>, out: &mut TermBuf) -> Option<u32>
+        ensures { AddsTerm (new_entry self.now (term_of term)) out.old out.new result }
+    {
+        Some(match term {
+            Term::Type(ty) => out.push(&Term::Type(self.ty(ty)?)),
+            Term::FixedArray(ty, length) => out.push(&Term::FixedArray(self.ty(ty)?, length)),
+            Term::FixedSimd(ty, lanes) => out.push(&Term::FixedSimd(self.ty(ty)?, lanes)),
+            Term::MaybeUninit(ty) => out.push(&Term::MaybeUninit(self.ty(ty)?)),
+            Term::Named(id, arguments) => out.push(&Term::Named(
+                id,
+                List::new(&self.all_terms(arguments)?),
+            )),
+            Term::Const(value) => out.push(&Term::Const(value)),
+            Term::Array(ty, length) => out.push(&Term::Array(self.term(ty)?, self.term(length)?)),
+            Term::Simd(ty, lanes) => out.push(&Term::Simd(self.term(ty)?, self.term(lanes)?)),
+            Term::Impl(id, arguments) => out.push(&Term::Impl(
+                id,
+                List::new(&self.all_terms(arguments)?),
+            )),
+            Term::Part(witness, index) => out.push(&Term::Part(self.term(witness)?, index)),
+            Term::Apply(family, arguments) => out.push(&Term::Apply(
+                self.term(family)?,
+                List::new(&self.all_terms(arguments)?),
+            )),
+        })
+    }
+
+    /// A box's type has the hidden one in it, so it is built inside the scope, around its pointer.
+    pub fn add_owner(
+        &self,
+        generic: &Function<'_>,
+        owner: Local,
+        pointer: Local,
+        others: &[Operand],
+        out: &mut BodyBuf,
+    ) -> Option<()>
+        ensures {
+            AddsStatement
+              (new_owner self.now
+                (written_function_of generic.now)
+                owner pointer
+                (map operand_of others.now))
+              out.old out.new result
+        }
+    {
+        let ty = self.ty(*locals_of(generic).get(owner as usize)?)?;
+        let mut fields = vec![Operand::Copy(pointer)];
+        fields.extend_from_slice(others);
+        assign(
+            out,
+            self.local(owner)?,
+            Rvalue::Construct(ty, 0, List::new(&fields)),
+        );
+        Some(())
+    }
+
+    /// For a statement that has no body. Lowering writes no `Vector` yet.
+    pub fn add_statement(&self, statement: Statement<'_>, out: &mut BodyBuf) -> Option<()>
+        ensures {
+            AddsStatement
+              (new_statement self.now (statement_of statement))
+              out.old out.new result
+        }
+    {
+        match statement {
+            Statement::Assign(local, rvalue) => {
+                self.add_assignment(self.local(local)?, rvalue, out)?
+            }
+            Statement::Store(place, value) => {
+                let projections = self.projections_of(&place)?;
+                out.push(&Statement::Store(
+                    self.place(&place, &projections)?,
+                    self.operand(value)?,
+                ));
+            }
+            Statement::Bulk(local, op, operands) => {
+                let values = self.operands(operands)?;
+                out.push(&Statement::Bulk(self.local(local)?, op, List::new(&values)));
+            }
+            Statement::Call(local, function, operands) => {
+                let (arguments, values) = (self.arguments_of(&function)?, self.operands(operands)?);
+                out.push(&Statement::Call(
+                    self.local(local)?,
+                    self.function(&function, &arguments)?,
+                    List::new(&values),
+                ));
+            }
+            Statement::ReadConstant(local, witness, trait_id, index) => out.push(
+                &Statement::ReadConstant(
+                    self.local(local)?,
+                    self.argument(witness)?,
+                    trait_id,
+                    index,
+                ),
+            ),
+            Statement::Return(value) => out.push(&Statement::Return(self.operand(value)?)),
+            Statement::Exit(depth) => out.push(&Statement::Exit(depth)),
+            Statement::Abort(kind) => out.push(&Statement::Abort(kind)),
+            Statement::Unreachable => out.push(&Statement::Unreachable),
+            Statement::Vector(..)
+            | Statement::Label(_)
+            | Statement::WithStorage(..)
+            | Statement::WithWitness(..)
+            | Statement::Cond(..)
+            | Statement::Switch(..)
+            | Statement::Block(_)
+            | Statement::Loop(_) => return None,
+        }
+        Some(())
+    }
+
+    fn add_assignment(&self, local: Local, rvalue: Rvalue<'_>, out: &mut BodyBuf) -> Option<()>
+        ensures {
+            AddsStatement
+              (new_assignment self.now local (rvalue_of rvalue))
+              out.old out.new result
+        }
+    {
+        match rvalue {
+            Rvalue::Construct(ty, variant, operands) => {
+                let fields = self.operands(operands)?;
+                assign(
+                    out,
+                    local,
+                    Rvalue::Construct(self.ty(ty)?, variant, List::new(&fields)),
+                );
+            }
+            Rvalue::Intrinsic(intrinsic, operands) => {
+                let values = self.operands(operands)?;
+                assign(
+                    out,
+                    local,
+                    Rvalue::Intrinsic(self.intrinsic(intrinsic)?, List::new(&values)),
+                );
+            }
+            Rvalue::FunctionPointer(function) => {
+                let arguments = self.arguments_of(&function)?;
+                assign(
+                    out,
+                    local,
+                    Rvalue::FunctionPointer(self.function(&function, &arguments)?),
+                );
+            }
+            Rvalue::Load(place) => {
+                let projections = self.projections_of(&place)?;
+                assign(out, local, Rvalue::Load(self.place(&place, &projections)?));
+            }
+            Rvalue::AddressOf(place) => {
+                let projections = self.projections_of(&place)?;
+                assign(
+                    out,
+                    local,
+                    Rvalue::AddressOf(self.place(&place, &projections)?),
+                );
+            }
+            Rvalue::VariantAt(place) => {
+                let projections = self.projections_of(&place)?;
+                assign(
+                    out,
+                    local,
+                    Rvalue::VariantAt(self.place(&place, &projections)?),
+                );
+            }
+            flat => assign(out, local, self.flat_rvalue(&flat)?),
+        }
+        Some(())
+    }
+
+    /// For an rvalue that has no list.
+    fn flat_rvalue(&self, rvalue: &Rvalue<'_>) -> Option<Rvalue<'static>>
+        ensures {
+            IsFlat rvalue.now → Gives (new_rvalue self.now (rvalue_of rvalue.now)) rvalue_of result
+        }
+    {
+        Some(match *rvalue {
+            Rvalue::Operand(a) => Rvalue::Operand(self.operand(a)?),
+            Rvalue::Unary(op, ty, a) => Rvalue::Unary(op, self.ty(ty)?, self.operand(a)?),
+            Rvalue::Binary(op, ty, a, b) => Rvalue::Binary(
+                op,
+                self.ty(ty)?,
+                self.operand(a)?,
+                self.operand(b)?,
+            ),
+            Rvalue::MulAdd(mode, ty, a, b, c) => Rvalue::MulAdd(
+                mode,
+                self.ty(ty)?,
+                self.operand(a)?,
+                self.operand(b)?,
+                self.operand(c)?,
+            ),
+            Rvalue::Cast(from, to, a) => Rvalue::Cast(
+                self.ty(from)?,
+                self.ty(to)?,
+                self.operand(a)?,
+            ),
+            Rvalue::TruncatingCast(from, to, a) => Rvalue::TruncatingCast(
+                self.ty(from)?,
+                self.ty(to)?,
+                self.operand(a)?,
+            ),
+            Rvalue::SaturatingCast(from, to, a) => Rvalue::SaturatingCast(
+                self.ty(from)?,
+                self.ty(to)?,
+                self.operand(a)?,
+            ),
+            Rvalue::BitCast(from, to, a) => Rvalue::BitCast(
+                self.ty(from)?,
+                self.ty(to)?,
+                self.operand(a)?,
+            ),
+            Rvalue::RoundingCast(mode, from, to, a) => Rvalue::RoundingCast(
+                mode,
+                self.ty(from)?,
+                self.ty(to)?,
+                self.operand(a)?,
+            ),
+            Rvalue::ChooseBits(format, a) => Rvalue::ChooseBits(format, self.operand(a)?),
+            Rvalue::Extract(a, variant, index) => Rvalue::Extract(self.operand(a)?, variant, index),
+            Rvalue::VariantOf(a) => Rvalue::VariantOf(self.operand(a)?),
+            Rvalue::SizeOf(ty) => Rvalue::SizeOf(self.ty(ty)?),
+            Rvalue::AlignOf(ty) => Rvalue::AlignOf(self.ty(ty)?),
+            Rvalue::SizeFrom(table) => Rvalue::SizeFrom(self.argument(table)?),
+            Rvalue::AlignFrom(table) => Rvalue::AlignFrom(self.argument(table)?),
+            Rvalue::ConstValue(term) => Rvalue::ConstValue(self.term(term)?),
+            Rvalue::IsSame(a, b) => Rvalue::IsSame(self.argument(a)?, self.argument(b)?),
+            Rvalue::CFunctionPointer(id) => Rvalue::CFunctionPointer(id),
+            Rvalue::TablePointer(term) => Rvalue::TablePointer(self.term(term)?),
+            Rvalue::StaticPointer(id) => Rvalue::StaticPointer(id),
+            Rvalue::ThreadLocalPointer(id) => Rvalue::ThreadLocalPointer(id),
+            Rvalue::Construct(..)
+            | Rvalue::Intrinsic(..)
+            | Rvalue::FunctionPointer(_)
+            | Rvalue::Load(_)
+            | Rvalue::AddressOf(_)
+            | Rvalue::VariantAt(_) => return None,
+        })
+    }
+
+    fn intrinsic<'a>(&self, intrinsic: Intrinsic<'a>) -> Option<Intrinsic<'a>>
+        ensures {
+            Gives (new_intrinsic self.now (intrinsic_of intrinsic)) intrinsic_of result
+        }
+    {
+        Some(match intrinsic {
+            Intrinsic::Wide(op, ty) => Intrinsic::Wide(op, self.ty(ty)?),
+            Intrinsic::Select(ty) => Intrinsic::Select(self.ty(ty)?),
+            Intrinsic::Repeat(ty) => Intrinsic::Repeat(self.ty(ty)?),
+            Intrinsic::BlackBox(ty) => Intrinsic::BlackBox(self.ty(ty)?),
+            Intrinsic::Transmute(from, to) => Intrinsic::Transmute(self.ty(from)?, self.ty(to)?),
+            Intrinsic::AtomicLoad(ordering, ty) => Intrinsic::AtomicLoad(ordering, self.ty(ty)?),
+            Intrinsic::AtomicStore(ordering, ty) => Intrinsic::AtomicStore(ordering, self.ty(ty)?),
+            Intrinsic::Swap(ordering, ty) => Intrinsic::Swap(ordering, self.ty(ty)?),
+            Intrinsic::CompareExchange(ordering, ty) => Intrinsic::CompareExchange(
+                ordering,
+                self.ty(ty)?,
+            ),
+            Intrinsic::Fetch(op, ordering, ty) => Intrinsic::Fetch(op, ordering, self.ty(ty)?),
+            untyped => untyped,
+        })
+    }
+}
+
+ghost { from Rattle.mir.specs.Bodies use append, body_of };
+ghost { from Rattle.mir.specs.Meaning use rvalue_of };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLanguage.Syntax use skip, ◌⨾◌ };
+
+fn assign(out: &mut BodyBuf, local: Local, rvalue: Rvalue<'_>)
+    ensures {
+        body_of out.new
+        ≡ append (body_of out.old) (Mir.assign local (rvalue_of rvalue) ⨾ skip)
+    }
+{
+    out.push(&Statement::Assign(local, rvalue));
+}
+
+fn locals_of(function: &Function<'_>) -> Vec<Ty>
+    ensures { result ≡ function.now.parameters ++ function.now.variables }
+{
+    let mut types = Vec::new();
+    for ty in function.parameters.clone() {
+        types.push(ty);
+    }
+    for ty in function.variables.clone() {
+        types.push(ty);
+    }
+    types
+}

@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- How the interrupt controller takes in, offers and ends interrupts.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, Nat, Option, eqBits, false, none, some, subBits, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌,
+  ◌-◌, ◌==◌, ◌||◌,
+}
+use X86.State.Apic.{
+  Apic, ApicError, ApicError-bit, ApicSignal, Countdown, DeliveryMode, LvtSource, PreemptionTimer,
+  Timer, Trigger, VectorSet-highest, eqDeliveryMode, eqTrigger, idle as Apic-idle, legalVector,
+  priorityClass,
+}
+use X86.State.Apic.ApicSignal.{doorbell, extInt, fixed, init, nmi, sipi, timer}
+use X86.State.Apic.Countdown.{counting, deadline}
+use X86.State.Apic.PreemptionTimer.{due, expired}
+use X86.State.Apic.Trigger.{edge, level}
+use X86.Std.Option
+
+unfoldable pub Countdown-hasDeadline : Countdown → Bool
+Countdown-hasDeadline (counting _ _ _) = false
+Countdown-hasDeadline (deadline time) = time != 0 # 64
+
+unfoldable pub Countdown-expires : (now : Nat) → Countdown → Bool
+Countdown-expires now (counting _ _ current) = current == 1 # 32
+Countdown-expires now (deadline time) = time != 0 # 64 && Bits.toNat time ≤ᵇ now
+
+-- One step of the timer's own clock, whose rate is not specified.
+unfoldable pub Countdown-step : (c : Countdown) (now : Nat) → Countdown
+Countdown-step c now = elim c as (λ _. Countdown) [
+  | counting periodic initial current ↦
+      if current == 0 # 32
+      then c
+      else counting periodic initial
+          (if periodic && Countdown-expires now c then initial else current - 1 # 32)
+  | deadline _ ↦ if Countdown-expires now c then deadline (0 # 64) else c
+]
+
+-- The timer will not interrupt.
+unfoldable pub Timer-silent : (t : Timer) → Bool
+Timer-silent t = elim t.countdown [
+  | counting _ _ current ↦ t.masked || current == 0 # 32
+  | deadline time ↦ t.masked || time == 0 # 64
+]
+
+-- The highest requested vector, if its class beats the one in service.
+unfoldable pub Apic-deliverable : (a : Apic) → Option (Bits 8)
+Apic-deliverable a =
+    Option.filter
+      (λ vector.
+        Option.all (λ busy. Bits.ult (priorityClass busy) (priorityClass vector))
+          (VectorSet-highest a.isr))
+      (VectorSet-highest a.irr)
+
+unfoldable pub Apic-request : (a : Apic) (vector : Bits 8) (trigger : Trigger) → Apic
+Apic-request a vector trigger = record a {
+  irr = Bits.setBit a.irr (Bits.toNat vector) true;
+  tmr = Bits.setBit a.tmr (Bits.toNat vector) (trigger == level);
+  offered =
+      Option.getD (Option.map (λ v. Bits.setBit a.offered (Bits.toNat v) true) (Apic-deliverable a))
+        a.offered;
+}
+
+-- Vectors below 16 name a source; any other counts as source 0.
+unfoldable pub Apic-requestNmi : (a : Apic) (vector : Bits 8) → Apic
+Apic-requestNmi a vector =
+    let source = if legalVector vector then 0 else Bits.toNat vector in
+    record a { nmiPending = true; nmiSources = Bits.setBit a.nmiSources source true }
+
+unfoldable pub Apic-note : (a : Apic) (e : ApicError) → Apic
+Apic-note a e = record a { newErrors = Bits.setBit a.newErrors (ApicError-bit e) true }
+
+-- The first error since the error register was written raises an interrupt. An interrupt for a
+-- later error is left to `Machine.Step.deviceInterrupt`.
+unfoldable pub Apic-fail : (a : Apic) (e : ApicError) → Apic
+Apic-fail a e =
+    let entry = Table.get a.lvt LvtSource.error in
+    let noted = Apic-note a e in
+    if entry.masked || a.newErrors != 0 # 8 then noted
+    else if entry.mode == DeliveryMode.nmi then Apic-requestNmi noted entry.vector
+    else if legalVector entry.vector then Apic-request noted entry.vector edge
+    else Apic-note noted ApicError.receivedIllegal
+
+unfoldable pub Apic-admit : (a : Apic) (vector : Bits 8) (trigger : Trigger) → Apic
+Apic-admit a vector trigger =
+    if legalVector vector
+    then Apic-request a vector trigger
+    else Apic-fail a ApicError.receivedIllegal
+
+unfoldable pub Apic-admitTimer : (a : Apic) → Apic
+Apic-admitTimer a = elim a.timerPending [
+  | some vector ↦ Apic-admit (record a { timerPending = none }) vector edge
+  | none ↦ a
+]
+
+-- A disabled controller drops `fixed` interrupts. SDM 3B 25.27.1, APM 2 16.3.1.
+unfoldable pub Apic-receive : (a : Apic) → ApicSignal → Apic
+Apic-receive a (fixed vector trigger) = if a.enabled then Apic-admit a vector trigger else a
+Apic-receive a (extInt vector) = record a { extIntPending = some vector }
+Apic-receive a (nmi vector) = Apic-requestNmi a vector
+Apic-receive a init = record a { initPending = true; sipiVector = none }
+Apic-receive a (sipi page) = record a { sipiVector = some page }
+Apic-receive a timer = Apic-admitTimer a
+Apic-receive a doorbell = record a { doorbell = true }
+
+-- After `priorityRaced` a spurious interrupt may come, unless the highest request waits for one in
+-- service.
+unfoldable pub Apic-raced : (a : Apic) → Bool
+Apic-raced a = a.priorityRaced && (Option.isSome (Apic-deliverable a) || a.irr == 0 # 256)
+
+-- A pending NMI or startup signal stays. SDM 3A 13.4.7.3 and 13.12.5.
+unfoldable pub Apic-afterInit : (a : Apic) → Apic
+Apic-afterInit a = record Apic-idle {
+  enabled = false;
+  nmiPending = a.nmiPending;
+  sipiVector = a.sipiVector;
+  nmiSources = a.nmiSources;
+  bsp = a.bsp;
+  x2Mode = a.x2Mode;
+  priorityReset = true;
+  priorityRaced = a.priorityRaced || Option.isSome (Apic-deliverable a);
+}
+
+unfoldable pub Apic-dispatch : (a : Apic) (vector : Bits 8) → Apic
+Apic-dispatch a vector =
+    let rest = Bits.setBit a.irr (Bits.toNat vector) false in
+    record a {
+      irr = rest;
+      isr = Bits.setBit a.isr (Bits.toNat vector) true;
+      offered = 0 # 256;
+      priorityRaced = a.priorityRaced && rest != 0 # 256;
+    }
+
+unfoldable pub Apic-afterNmi : (a : Apic) → Apic
+Apic-afterNmi a = record a { nmiPending = false; nmiSources = 0 # 16 }
+
+unfoldable pub Apic-eoi : (a : Apic) → Apic
+Apic-eoi a = elim (VectorSet-highest a.isr) [
+  | some vector ↦ record a { isr = Bits.setBit a.isr (Bits.toNat vector) false }
+  | none ↦ a
+]
+
+-- What the timer signals at its next step. The error interrupt for an illegal vector is left to
+-- `Machine.Step.deviceInterrupt`.
+unfoldable pub Apic-timerSignal : (a : Apic) (now : Nat) → Option ApicSignal
+Apic-timerSignal a now =
+    if Countdown-expires now a.timer.countdown && ! a.timer.masked && legalVector a.timer.vector
+    then some timer
+    else none
+
+-- At most one timer interrupt is on its way: it has arrived once the next sets out. SDM 3A 13.5.1,
+-- APM 2 16.4.
+unfoldable pub Apic-timerStep : (a : Apic) (now : Nat) → Apic
+Apic-timerStep a now =
+    let b = record a { timer.countdown = Countdown-step a.timer.countdown now } in
+    if Option.isSome (Apic-timerSignal a now)
+    then record (Apic-admitTimer b) { timerPending = some a.timer.vector }
+    else b
+
+unfoldable pub PreemptionTimer-step : (now : Nat) → PreemptionTimer → PreemptionTimer
+PreemptionTimer-step now (due time) = if time ≤ᵇ now then expired else due time
+PreemptionTimer-step now p = p
+
+unfoldable pub Apic-preemptionStep : (a : Apic) (time : Nat) → Apic
+Apic-preemptionStep a time = record a {
+  preemptionTimer = PreemptionTimer-step time a.preemptionTimer;
+}

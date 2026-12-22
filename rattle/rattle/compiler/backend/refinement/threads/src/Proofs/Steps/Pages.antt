@@ -1,0 +1,656 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mapping and unmapping, for MIR and for threads' regions.
+
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use Ledger
+from RattleBehavior.Budget use Resource, asks, bytes_for, mapped_bytes, unmappings
+from RattleDenotation.Denotation use goes_on
+from RattleDenotation.Operations use Invocation, on_memory, plain, spawn
+from RattleDenotation.Platform use Event, map_refused, spawn_refused
+from RattleFunction.Agreement use block_is, is_real
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Processor use Processor
+from RattleFunction.Simulation use InSync
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory, ThreadId, pointer_into
+from RattleThreads.Buffers use assigned
+from RattleThreads.Build use ArePages, pages_under, setting_of, source_in
+from RattleThreads.Kernel use Service, advises, claims_stack, discards, maps, unmaps, whole_pages
+from RattleThreads.Machine use
+    Process, answered, charged, cost, in_kernel, pages_from, with_task, working
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Protocol use
+    Serves, Spare, after_map, being_mapped, discarded, for_advice, for_discard, for_end, for_map,
+    for_release, for_reserve, for_unmap, for_unreserve, fresh, left_over, may_advise, no_spare,
+    reserved
+from RattleThreads.Proofs.SharingLaws use
+    AreFreePages, HasGot, Local, OnceRenewed, as_spare, renewed, with_local, without_pages
+from RattleThreads.Proofs.Steps.Accounts use
+    Affords, Excuses, advance_is_asked, excuses_more, in_advance, in_arrears, leftovers,
+    never_unmaps_early, region_of, same_pages
+from RattleThreads.Proofs.Steps.Cleaning use cleaned, cleans_up_safely
+from RattleThreads.Proofs.Steps.Invariant use
+    Books, Core, Delay, Ghost, IsIn, IsPoised, MayResume, Premises, Slice, WereBuilt, advising,
+    in_service, is_plain_answer, leaving, living, local_of, mapping, scene_of, sequel_of, slice_of,
+    unranked, whole_of
+from RattleThreads.Proofs.Steps.Mir use does_not_spawn, gets_to
+from RattleThreads.Proofs.Steps.Moves use
+    Followed, advance_renewed, assigned_elsewhere, assigned_here, defined_of, followed,
+    followed_owing, inside_of, moves_then, no_moves, own_built, plain_of, same_calls_of, sets_local,
+    sets_spare, still_owes, sync_of
+from RattleThreads.Proofs.Steps.Owing use
+    IsAway, Owes, StaysAway, owed_by, owes_discarded, owes_nothing, owes_released
+from RattleThreads.Proofs.Steps.Serving use
+    Answers, Offers, WillContinue, answers_after_step, answers_with_mapping, is_served,
+    no_new_calls, performing, plainly_answered, poised, resumes_from, still_excused
+from RattleThreads.Proofs.Steps.Sleepers use is_awake, naps_of
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) {now : Process processor}
+    {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) {registers : processor.Registers}
+    (it : IsPoised given id (delays id) (slice_of ghost id) registers) where
+  abbrev pub granted : Range → Process processor
+  granted part = record now {
+    mapped = λ address. in_range (whole_pages part) address || now.mapped address;
+    memory.ram = λ address. cond (in_range (whole_pages part) address) 0 (now.memory.ram address);
+  }
+
+  abbrev AreInUse : Range → Type 0
+  AreInUse part =
+      (address : ℕ) → in_range (whole_pages part) address ≡ true → now.leaving address ≡ false
+
+  grant_spares : (part : Range)
+      → AreInUse part
+      → StaysAway now.mapped now.leaving (granted part).mapped now.leaving
+  grant_spares _ in_use address away = (away.0, grind_qf only (away, in_use address))
+
+  owes_as_before : (mapped idle : ℕ → Bool) (new_spare : Spare)
+      → owed_by (some new_spare) ≡ none
+      → StaysAway now.mapped now.leaving mapped idle
+      → Owes mapped idle (assigned ghost.spares id (some new_spare))
+  owes_as_before mapped idle new_spare owes_none =
+      still_owes given id core mapped idle (assigned ghost.spares id (some new_spare))
+        (assigned_elsewhere ghost.spares id (some new_spare))
+        (owes_nothing (ap owed_by (assigned_here ghost.spares id (some new_spare)) ∙ owes_none))
+
+  -- The thread's spare changes, and its MIR stands still.
+  changes_spare :
+      (after : Process processor) (service : Service) (result : ℤ) {thread : Thread}
+      (spare new_spare : Spare)
+      → (leftovers (some new_spare) ≡ 0) × (owed_by (some new_spare) ≡ none)
+      → it.now.thread ≡ thread
+      → it.spare ≡ spare
+      → (after.tasks ≡ now.tasks)
+        × (after.stable ≡ now.stable)
+        × (now.task_count ≡ after.task_count)
+        × (now.trace ≡ after.trace)
+      → Owes after.mapped after.leaving (assigned ghost.spares id (some new_spare))
+      → Excuses given.build.source.config after.ledger ghost.world.trace
+      → ((resource : Resource)
+          → after.ledger.asked resource
+              + in_arrears id (some new_spare) resource
+              + in_advance given.build.source.config (some thread) (some spare) resource
+            ≤ now.ledger.asked resource
+              + in_arrears id (some spare) resource
+              + in_advance given.build.source.config (some thread) (some new_spare) resource)
+      → given.Shared (
+          with_local given.build
+            (whole_of (scene_of after tags) ghost)
+            id
+            (local_of it.region new_spare it.now))
+      → MayResume given id it.region new_spare
+          (in_service it.code)
+          it.now.cpu.registers result it.now
+      → ((address : ℕ)
+          → pages_from service result address ≡ true
+          → HasGot (local_of it.region new_spare it.now) address)
+        × ((probe : ℕ) → ¬ (service ≡ claims_stack probe))
+      → Answers given id core it after service result
+  changes_spare after service result _ new_spare none_left is_at has_spare same owes excused affords
+        shared goes_on gives =
+      let own = local_of it.region new_spare it.now in
+      let one =
+        sets_spare given id core.books tags (some new_spare) ghost.kept
+          (it.is_in.thread ∙ ap some is_at) (it.is_in.has_spare ∙ ap some has_spare) after.ledger
+          excused (λ resource. omega (affords resource)) (omega only none_left.0)
+          core.books.balances.has_spawned none_left.1 in
+      let two =
+        sets_local given id one.0 tags (some own) ghost.tables core.books.tables_built
+          λ found is_own.
+            subst (λ (found : Local processor). WereBuilt given found.tables)
+              (some-injective own found is_own) (own_built given id (poised given id core it)) in
+      let later = record ghost {
+        spares = assigned ghost.spares id (some new_spare);
+        locals = assigned ghost.locals id (some own);
+      } in
+      let moves = moves_then given id one.1 two.1 in
+      followed_owing given id core false after tags (in_kernel registers service (answered result))
+        (in_service it.code) moves.leads moves.others
+        (subst (λ count. Books given count after.trace after.ledger later) same.2
+          (subst (λ trace. Books given now.task_count trace after.ledger later) same.3 two.0))
+        shared (λ other _. (λ i. same.0 i other, λ i. same.1 i other)) owes
+        (living (record {
+          region = it.region;
+          spare = new_spare;
+          now = it.now;
+          held = it.now.touched;
+          is_in = record {
+            thread = it.is_in.thread;
+            own = assigned_here ghost.locals id (some own);
+            frames = it.is_in.frames;
+            has_spare = assigned_here ghost.spares id (some new_spare);
+          };
+          awake = λ _. it.awake;
+          goes_on = λ new went. goes_on new (resumes_from given id core it went);
+          lets_go = inl refl;
+          has_got = gives.0;
+          is_no_claim = gives.1;
+        }))
+        (inr (inr (inr (sym it.has_delay, refl))))
+
+  -- MIR's next step will pay for these pages.
+  covers_pages : {size : ℕ}
+      → Offers given id core it (maps size)
+      → (it.spare ≡ no_spare)
+        × cost (maps size) mapped_bytes ≤ asks given.build.source.config it.now.thread mapped_bytes
+  covers_pages (for_map size _ _ _ is_at _ has_none _ _) =
+      (has_none, rw is_at (omega (same_pages size)))
+  covers_pages (for_reserve _ _ _ _ is_at _ has_none may _ _) = (has_none, rw is_at may.1)
+
+  pub follows_request : {size : ℕ}
+      → Offers given id core it (maps size)
+      → Followed given id tags delays ghost false
+          (with_task
+            (record now { ledger = charged now.ledger (maps size) })
+            id
+            (in_kernel registers (maps size) working))
+          tags
+  follows_request {size} offer =
+      let (has_none, covered) = covers_pages offer in
+      let after = record now { ledger = charged now.ledger (maps size) } in
+      let changed =
+        sets_spare given id core.books tags (some being_mapped) ghost.kept it.is_in.thread
+          (it.is_in.has_spare ∙ ap some has_none) after.ledger
+          (still_excused given id core (maps size) refl)
+          (elim [ mapped_bytes ↦ omega covered | _ ↦ omega ]) omega core.books.balances.has_spawned
+          refl in
+      followed given id core false after tags (in_kernel registers (maps size) working) (delays id)
+        changed.1 changed.0 core.shared (λ _ _. (refl, refl)) (λ _ away. away)
+        (living (
+          inl (no_spare, being_mapped,
+            record {
+              region = it.region;
+              spare = being_mapped;
+              now = it.now;
+              code = it.code;
+              mir = it.mir;
+              is_in = record {
+                thread = it.is_in.thread;
+                own = it.is_in.own ∙ ap (λ spare. some (local_of it.region spare it.now)) has_none;
+                frames = it.is_in.frames;
+                has_spare = assigned_here ghost.spares id (some being_mapped);
+              };
+              awake = it.awake;
+              has_registers = it.has_registers;
+              has_delay = it.has_delay;
+            },
+            (mapping, refl),
+            subst
+              (λ spare.
+                Serves given.build id it.region (sequel_of given id it.region it.code it.mir) spare
+                  it.now (maps size))
+              has_none offer)))
+        (inr (inr (inr (refl, refl))))
+
+  pub follows_grant : {size : ℕ}
+      → Serves given.build id it.region
+          (sequel_of given id it.region it.code it.mir)
+          no_spare it.now
+          (maps size)
+      → it.spare ≡ being_mapped
+      → (start : ℕ)
+      → AreFreePages given.build (whole_of (scene_of now tags) ghost) (range start size)
+      → AreInUse (range start size)
+      → Answers given id core it (granted (range start size)) (maps size) (pos start)
+  follows_grant (for_map size will_advise next callers is_at in_sync _ _ continues) has_asked start
+        free in_use =
+      let reached =
+        gets_to (source_in given.build) given.is_x86 ghost.threads ghost.world id
+          (is_awake id ghost.world it.awake) core.books.is_safe (it.is_in.thread ∙ ap some is_at)
+          refl in
+      let inside =
+        inside_of given id core
+          (subst (λ spare. IsIn (slice_of ghost id) it.region spare it.now) has_asked it.is_in) in
+      let made =
+        (sync_of given id inside in_sync).on_map size start free
+          (defined_of given id inside it.awake (plain (map_pages size)) next callers is_at) in
+      let pointer = pointer_into made.0 start in
+      let does =
+        performing given id core (plain (map_pages size)) tt next callers (some pointer) made.1
+          made.2 in
+      let IsNext = λ (memory : Memory) (thread : Thread).
+        (block_is is_real memory made.0 ≡ true)
+        × (thread ≡ resumed (next (some pointer)) callers) in
+      let excused =
+        subst (Excuses given.build.source.config now.ledger) (sym does.1) core.books.few_failures in
+      let after = granted (range start (max 1 size)) in
+      elim will_advise
+          as (λ will.
+            WillContinue given id core it (pos start) (after_map will) IsNext
+            → Answers given id core it after (maps (max 1 size)) (pos start)) [
+              | true ↦ λ goes_on.
+                  answers_with_mapping given id core it after (maps (max 1 size)) may_advise made.0
+                    (range start size) is_at does.0 (refl, refl, refl)
+                    (grant_spares (range start (max 1 size)) in_use,
+                      owes_nothing {old = some it.spare} {new = some may_advise} refl)
+                    (same_calls_of given id core.books does.1) does.2
+                    (rw has_asked (record {
+                      excused = excused;
+                      tries = omega;
+                      paid = elim [ mapped_bytes ↦ omega | unmappings ↦ omega | _ ↦ omega ];
+                    }))
+                    made.3 goes_on (refl, λ _ never. cc only never)
+              | false ↦ λ goes_on.
+                  answers_with_mapping given id core it after (maps (max 1 size)) no_spare made.0
+                    (range start size) is_at does.0 (refl, refl, refl)
+                    (grant_spares (range start (max 1 size)) in_use,
+                      owes_nothing {old = some it.spare} {new = some no_spare} refl)
+                    (same_calls_of given id core.books does.1) does.2
+                    (rw has_asked (record {
+                      excused = excused;
+                      tries = omega;
+                      paid = elim [ mapped_bytes ↦ omega | unmappings ↦ omega | _ ↦ omega ];
+                    }))
+                    made.3 goes_on (refl, λ _ never. cc only never)
+            ]
+        (continues reached start made.0 free.0 free.1 (omega free.2))
+  follows_grant (for_reserve size _ _ _ is_at _ _ may _ goes_on) has_asked start free in_use =
+      let part = range start size in
+      let is_region : ArePages given.build part = (free.0, free.1, omega free.2, may.0) in
+      changes_spare (granted part) (maps size) (pos start) being_mapped (reserved (fresh part))
+        (refl, refl) is_at has_asked (refl, refl, refl, refl)
+        (owes_as_before _ _ (reserved (fresh part)) refl (grant_spares part in_use))
+        core.books.few_failures (elim [ mapped_bytes ↦ omega | _ ↦ omega ])
+        ((plain_of given id (poised given id core it)).on_reserve part (ap region_of has_asked)
+          is_region free)
+        (λ new. goes_on start new is_region)
+        (λ _ inside. as_spare (fresh part) refl inside, λ _ never. cc only never)
+
+  pub follows_advice : {part : Range}
+      → Offers given id core it (advises part)
+      → Followed given id tags delays ghost false
+          (with_task
+            (record now { ledger = charged now.ledger (advises part) })
+            id
+            (in_kernel registers (advises part) working))
+          tags
+  follows_advice {part} (for_advice _ size has_earned reached goes_on) =
+      let after = record now { ledger = charged now.ledger (advises part) } in
+      let changed =
+        sets_spare given id core.books tags (some no_spare) ghost.kept it.is_in.thread
+          (it.is_in.has_spare ∙ ap some has_earned) after.ledger
+          (still_excused given id core (advises part) refl)
+          (elim [ unmappings ↦ omega | _ ↦ omega ]) omega core.books.balances.has_spawned refl in
+      followed given id core false after tags (in_kernel registers (advises part) working)
+        (delays id) changed.1 changed.0 core.shared (λ _ _. (refl, refl)) (λ _ away. away)
+        (living (
+          inl (may_advise, no_spare,
+            record {
+              region = it.region;
+              spare = no_spare;
+              now = it.now;
+              code = it.code;
+              mir = it.mir;
+              is_in = record {
+                thread = it.is_in.thread;
+                own =
+                    it.is_in.own ∙ ap (λ spare. some (local_of it.region spare it.now)) has_earned;
+                frames = it.is_in.frames;
+                has_spare = assigned_here ghost.spares id (some no_spare);
+              };
+              awake = it.awake;
+              has_registers = it.has_registers;
+              has_delay = it.has_delay;
+            },
+            (advising, refl), for_advice part size refl reached goes_on)))
+        (inr (inr (inr (refl, refl))))
+
+  pub follows_advised : {part : Range}
+      → Serves given.build id it.region
+          (sequel_of given id it.region it.code it.mir)
+          may_advise it.now
+          (advises part)
+      → it.spare ≡ no_spare
+      → (result : ℤ) → Answers given id core it now (advises part) result
+  follows_advised {part} (for_advice _ _ _ _ goes_on) has_none result =
+      followed given id core false now tags (in_kernel registers (advises part) (answered result))
+        (in_service it.code) (no_moves given id tags ghost) core.books core.shared
+        (λ _ _. (refl, refl)) (λ _ away. away)
+        (living (
+          plainly_answered given id (advises part) result refl (record {
+            region = it.region;
+            spare = no_spare;
+            now = it.now;
+            is_in =
+                subst (λ spare. IsIn (slice_of ghost id) it.region spare it.now) has_none it.is_in;
+            awake = λ _. it.awake;
+            goes_on = λ found is_result new went. goes_on result new (
+                resumes_from given id core it (
+                  subst (λ answer. given.build.host.kernel.Resumes registers answer new) is_result
+                    went));
+          })))
+        (inr (inr (inr (sym it.has_delay, refl))))
+
+  abbrev refused : Event → World
+  refused event = record ghost.world { trace = ghost.world.trace ++ [ event ] }
+
+  once_refused : (event : Event)
+      → InSync processor (setting_of given.build it.region) it.now
+      → OnceRenewed given.build given.Shared
+          (whole_of (scene_of now tags) (record ghost { world = refused event }))
+          id
+          (local_of it.region it.spare it.now)
+          λ _. Unit
+  once_refused event in_sync =
+      let once = (sync_of given id (poised given id core it) in_sync).on_nothing in
+      (once.0,
+        given.laws.ignores
+          (with_local given.build (whole_of (scene_of now tags) ghost) id
+            (renewed given.build once.0))
+          ghost.world.sleepers (refused event).trace once.1,
+        tt)
+
+  pub fails_to_spawn :
+      {asked : ℕ} (service : Service) (result : ℤ) (ledger : Ledger) (new_spare : Spare)
+      (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → it.now.thread ≡ at_builtin (spawn invocation asked) next callers
+      → InSync processor (setting_of given.build it.region) it.now
+      → region_of it.spare ≡ region_of new_spare
+      → owed_by (some new_spare) ≡ none
+      → Affords given.build.source.config id now.ledger ledger
+          (ghost.world.trace ++ [ spawn_refused asked ])
+          (at_builtin (spawn invocation asked) next callers)
+          it.spare new_spare
+      → WillContinue given id core it result new_spare
+          (λ _ thread. thread ≡ resumed (next false) callers)
+      → is_plain_answer service result ≡ true
+      → Answers given id core it (record now { ledger = ledger }) service result
+  fails_to_spawn {asked} service result ledger new_spare invocation next callers is_at in_sync
+        same_region owes_none affords continues is_plain =
+      let once =
+        subst
+          (λ region.
+            OnceRenewed given.build given.Shared
+              (whole_of (scene_of now tags)
+                (record ghost { world = refused (spawn_refused asked) }))
+              id (record (local_of it.region it.spare it.now) { spare = region }) λ _. Unit)
+          same_region (once_refused (spawn_refused asked) in_sync) in
+      answers_after_step given id core it (record now { ledger = ledger }) service result new_spare
+        (λ _ thread. thread ≡ resumed (next false) callers) is_at
+        (does_not_spawn invocation next callers) (refl, refl, refl)
+        (λ _ away. away, owes_nothing {old = some it.spare} {new = some new_spare} owes_none)
+        (no_new_calls ghost.world.trace [ spawn_refused asked ] refl ∙ core.books.same_trace) refl
+        affords (once.0, once.1, refl) continues is_plain
+
+  abbrev pub without_grant : (size : ℕ) → Ledger
+  without_grant size = record (charged now.ledger (maps size)) {
+    refused_maps = λ has_size.
+        now.ledger.refused_maps has_size
+        + cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0;
+  }
+
+  pub follows_refusal : {size : ℕ}
+      → Offers given id core it (maps size)
+      → (error : ℕ)
+      → Answers given id core it
+          (record now { ledger = without_grant size })
+          (maps size)
+          (negsuc error)
+  follows_refusal (for_map size _ next callers is_at in_sync has_none continues _) error =
+      let once = once_refused (map_refused size) in_sync in
+      let does =
+        performing given id core (plain (map_pages size)) tt next callers none
+          (refused (map_refused size))
+          (none, refl, λ _ write never. absurd (none-ne-some write never)) in
+      let excused =
+        excuses_more core.books.few_failures (without_grant (max 1 size)) (map_refused size)
+          (λ _. rw (same_pages size) omega) λ _. rw (same_pages size) omega in
+      answers_after_step given id core it (record now { ledger = without_grant (max 1 size) })
+        (maps (max 1 size)) (negsuc error) it.spare
+        (λ _ thread. thread ≡ resumed (next none) callers) is_at does.0 (refl, refl, refl)
+        (λ _ away. away, λ _ same. same)
+        (no_new_calls ghost.world.trace [ map_refused size ] refl ∙ core.books.same_trace) refl
+        (rw has_none (record {
+          excused = excused;
+          tries = omega;
+          paid = elim [ mapped_bytes ↦ omega (same_pages size) | unmappings ↦ omega | _ ↦ omega ];
+        }))
+        (once.0, once.1, refl) (continues error) refl
+  follows_refusal
+        (for_reserve {asked} size invocation next callers is_at in_sync has_none may continues _)
+        error =
+      let ledger = without_grant size in
+      let excused =
+        excuses_more core.books.few_failures ledger (spawn_refused asked) (λ _. omega)
+          λ _. grind_qf only (may.1, may.2) in
+      fails_to_spawn (maps size) (negsuc error) ledger no_spare invocation next callers is_at
+        in_sync (ap region_of has_none) refl
+        (rw has_none (record {
+          excused = excused;
+          tries = omega;
+          paid = elim [ mapped_bytes ↦ omega may.1 | _ ↦ omega ];
+        }))
+        (continues error) refl
+
+  abbrev pub unmapped : (removes : Bool) → Range → Process processor
+  unmapped removes part = record now {
+    ledger = charged now.ledger (unmaps part);
+    mapped = without_pages removes part now.mapped;
+    leaving = without_pages removes part now.leaving;
+  }
+
+  others_stay : (removes : Bool) (part : Range) (address : ℕ)
+      → in_range (whole_pages part) address ≡ false
+      → IsAway now.mapped now.leaving address
+      → IsAway (unmapped removes part).mapped (unmapped removes part).leaving address
+  others_stay true _ _ outside away = (grind_qf only (outside, away), grind_qf only away)
+  others_stay false _ _ _ away = away
+
+  mapped_spares : (removes : Bool) (part : Range)
+      → ((address : ℕ) → in_range (whole_pages part) address ≡ true → now.mapped address ≡ true)
+      → StaysAway now.mapped now.leaving
+          (unmapped removes part).mapped
+          (unmapped removes part).leaving
+  mapped_spares removes part are_mapped address away =
+      others_stay removes part address (grind_qf only (away, are_mapped address)) away
+
+  still_mapped : (removes : Bool) (part : Range)
+      → ((address : ℕ) → in_range (whole_pages part) address ≡ true → now.mapped address ≡ false)
+      → now.mapped ≡ without_pages removes part now.mapped
+  still_mapped true _ are_gone = fun_ext λ address. grind_qf only (are_gone address)
+  still_mapped false _ _ = refl
+
+  pub follows_unmap : {part : Range}
+      → Offers given id core it (unmaps part)
+      → (removes : Bool) (result : ℤ) → now.memory.buffers id ≡ []
+      → Answers given id core it (unmapped removes part) (unmaps part) result
+  follows_unmap (for_unmap pointer size next callers is_at in_sync continues) removes result
+        drained =
+      let inside = poised given id core it in
+      let part = range pointer.address size in
+      let laws = (sync_of given id inside in_sync).on_unmap pointer size (
+        defined_of given id inside it.awake (plain (unmap_pages pointer size)) next callers
+          is_at) in
+      let made = laws.1 removes λ _. drained in
+      let does =
+        performing given id core (plain (unmap_pages pointer size)) tt next callers tt made.0
+          made.1 in
+      let thread = at_builtin (on_memory (unmap_pages pointer size)) next callers in
+      answers_after_step given id core it (unmapped removes part) (unmaps part) result it.spare
+        (λ _ thread. thread ≡ resumed (next tt) callers) is_at does.0 (refl, refl, refl)
+        (mapped_spares removes part laws.0, λ _ same. same)
+        (same_calls_of given id core.books does.1) does.2
+        (record {
+          excused = still_excused given id core (unmaps part) does.1;
+          tries = omega;
+          paid = elim [
+            | unmappings ↦ omega (never_unmaps_early given.build.source.config thread it.spare)
+            | resource ↦
+                omega (advance_is_asked given.build.source.config thread (some it.spare) resource)
+          ];
+        })
+        (made.2.0, made.2.1, refl) (continues result) refl
+  follows_unmap (for_unreserve part has_spare goes_on) removes result drained =
+      changes_spare (unmapped removes part.pages) (unmaps part.pages) result (left_over part)
+        no_spare (refl, refl) refl has_spare (refl, refl, refl, refl)
+        (owes_as_before _ _ no_spare refl (
+          mapped_spares removes part.pages λ address.
+            (plain_of given id (poised given id core it)).has_regions part.pages address
+              (inl (part, ap region_of has_spare, refl))))
+        (still_excused given id core (unmaps part.pages) refl)
+        (elim [ unmappings ↦ omega | _ ↦ omega ])
+        ((plain_of given id (poised given id core it)).on_unreserve part removes
+          (ap region_of has_spare) drained)
+        (goes_on result) (λ _ never. absurd (false≢true never), λ _ never. cc only never)
+  follows_unmap (for_release part _ _ has_spare _ goes_on) removes result _ =
+      let had = ap owed_by (it.is_in.has_spare ∙ ap some has_spare) in
+      let is_own = it.is_in.own ∙ ap (λ spare. some (local_of it.region spare it.now)) has_spare in
+      changes_spare (unmapped removes part) (unmaps part) result (discarded part) no_spare
+        (refl, refl) refl has_spare (refl, refl, refl, refl)
+        (owes_released core.owes id part (assigned ghost.spares id (some no_spare))
+          (assigned_elsewhere ghost.spares id (some no_spare)) _ _ had
+          (ap owed_by (assigned_here ghost.spares id (some no_spare))) (others_stay removes part))
+        (still_excused given id core (unmaps part) refl) (elim [ unmappings ↦ omega | _ ↦ omega ])
+        (subst
+          (λ locals.
+            given.Shared
+              (record (whole_of (scene_of (unmapped removes part) tags) ghost) { locals = locals }))
+          (still_has ghost.locals (local_of it.region no_spare it.now) is_own)
+          (subst
+            (λ mapped.
+              given.Shared (record (whole_of (scene_of now tags) ghost) { mapped = mapped }))
+            (still_mapped removes part
+              λ address inside. (core.owes.away id address (part, had, inside)).1)
+            core.shared))
+        (goes_on result) (λ _ never. absurd (false≢true never), λ _ never. cc only never)
+    where
+      still_has : {A : Type 0} (table : ThreadId → Option A) (own : A)
+          → table id ≡ some own
+          → table ≡ assigned table id (some own)
+      still_has _ _ found = fun_ext λ other. grind_qf only found
+  follows_unmap (for_end value not_main is_at in_sync has_none owns_nothing goes_on) removes result
+        drained =
+      let part = pages_under given.build it.region in
+      let found = it.is_in.thread ∙ ap some is_at in
+      let had = it.is_in.has_spare ∙ ap some has_none in
+      let made =
+        (sync_of given id (poised given id core it) in_sync).on_end removes not_main
+          (ap region_of has_none) drained owns_nothing
+          (cleans_up_safely given id tags now.task_count now.trace now.ledger ghost value core.books
+            found had it.awake) in
+      let last =
+        cleaned given id tags now.task_count now.trace now.ledger ghost value core.books found had
+          it.awake made.1 in
+      let paid =
+        sets_spare given id last.books tags none ghost.kept last.found last.has_spare
+          (charged now.ledger (unmaps part))
+          (record { maps = last.books.few_failures.maps; both = last.books.few_failures.both })
+          (elim [ unmappings ↦ omega not_main | _ ↦ omega ]) omega last.books.balances.has_spawned
+          refl in
+      let gone =
+        sets_local given id paid.0 tags none ghost.tables last.books.tables_built
+          λ own never. absurd (none-ne-some own never) in
+      followed given id core false (unmapped removes part) tags
+        (in_kernel registers (unmaps part) (answered result)) (delays id)
+        (moves_then given id last.so_far (moves_then given id paid.1 gone.1)) gone.0 made.2
+        (λ _ _. (refl, refl))
+        (mapped_spares removes part λ address.
+          (plain_of given id (poised given id core it)).has_regions part address
+            (inr (refl, not_main)))
+        (leaving value not_main last.found last.awake
+          (refl, λ new went. goes_on result new (resumes_from given id core it went)))
+        (inr (inr (inr (refl, refl))))
+
+  abbrev pub set_aside : Range → Process processor
+  set_aside part = record now {
+    mapped = without_pages true part now.mapped;
+    leaving = λ address. in_range (whole_pages part) address || now.leaving address;
+  }
+
+  -- MIR unmaps the pages here.
+  pub follows_discard : {part : Range}
+      → Offers given id core it (discards part)
+      → now.memory.buffers id ≡ []
+      → Followed given id tags delays ghost false
+          (with_task (set_aside part) id (in_kernel registers (discards part) working))
+          tags
+  follows_discard (for_discard pointer size next callers is_at in_sync has_none continues) drained =
+      let inside = poised given id core it in
+      let part = range pointer.address size in
+      let after = set_aside part in
+      let reached =
+        gets_to (source_in given.build) given.is_x86 ghost.threads ghost.world id
+          (is_awake id ghost.world it.awake) core.books.is_safe (it.is_in.thread ∙ ap some is_at)
+          refl in
+      let laws = (sync_of given id inside in_sync).on_unmap pointer size (
+        defined_of given id inside it.awake (plain (unmap_pages pointer size)) next callers
+          is_at) in
+      let made = laws.1 true λ _. drained in
+      let does =
+        performing given id core (plain (unmap_pages pointer size)) tt next callers tt made.0
+          made.1 in
+      let once =
+        subst
+          (λ region.
+            OnceRenewed given.build given.Shared
+              (whole_of (scene_of after tags) (record ghost { world = made.0 })) id
+              (record (local_of it.region it.spare it.now) { spare = region }) λ _. Unit)
+          (ap region_of has_none) made.2 in
+      let renewal =
+        advance_renewed given id inside it.awake (scene_of after tags) (discarded part)
+          (λ _. resumed (next tt) callers ≡ resumed (next tt) callers) is_at does.0 refl
+          (same_calls_of given id core.books does.1)
+          (rw has_none (record {
+            excused =
+                subst (Excuses given.build.source.config now.ledger) (sym does.1)
+                  core.books.few_failures;
+            tries = omega;
+            paid = elim [ unmappings ↦ omega | _ ↦ omega ];
+          }))
+          (once.0, once.1, refl) in
+      let later = renewal.advanced.later in
+      let others : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → slice_of later other ≡ slice_of ghost other =
+        λ other differs.
+          renewal.advanced.others other differs
+          ∙ ap (λ sleepers. record (slice_of ghost other) { naps = naps_of other sleepers })
+              does.2 in
+      let awake =
+        ap (λ (world : World). naps_of id world.sleepers) renewal.advanced.has_world
+        ∙ ap (naps_of id) does.2
+        ∙ it.awake in
+      followed_owing given id core false after tags (in_kernel registers (discards part) working)
+        unranked renewal.advanced.leads others renewal.advanced.is_inside.books
+        renewal.advanced.is_inside.shared (λ _ _. (refl, refl))
+        (owes_discarded core.owes id part later.spares
+          (λ other differs. ap (λ (slice : Slice processor). slice.spare) (others other differs))
+          (ap owed_by renewal.advanced.is_inside.is_in.has_spare) laws.0)
+        (living (
+          inr (part, refl,
+            is_served given id core it (λ _ thread. thread ≡ resumed (next tt) callers) renewal
+              (λ _. Unit) (λ _. awake) λ result _. continues reached result,
+            renewal.advanced.is_inside.is_in.has_spare, awake)))
+        (inl refl)

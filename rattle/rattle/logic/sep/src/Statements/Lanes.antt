@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A vector's lanes, as a function of the lane's index, and what the semantics reads of them.
+mod Lanes {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from RattleDenotation.Context use Action, as_bool, gives, has_type, type_layout
+from RattleDenotation.Denotation use run_action, run_actions
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Vectors use
+    Vector, as_vector, for_lanes, is_active, lane_of, read_lane, read_lane_as, read_vector
+from RattleIntegers.Integer use pos
+from RattleLanguage.Floats use forget_nan, is_pattern
+from RattleLanguage.Layout use has_overlaid_fields, layout_of
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Syntax use IntTy, Operand, Ty, constant, copy, true_lanes
+from RattleLanguage.Target use address_space, signed_word, unsigned_word
+from RattleLanguage.Types use Concrete, Declarations, scalar, simd_of
+from RattleLanguage.Value use
+    Value, Values, aggregate, from_bits, from_values, next_value, no_provenance, to_values, width
+pub from RattleOwnership.Builtin.Simd {𝓁} use lane_list
+from RattleOwnership.Values use
+    FieldValues, HasLayout, HasType, HasVariants, hides_niche, layout_for, or_else, valid_range
+from RattleSep.Places.Typing use
+    aggregate_typed, is_aggregate, layout_found, the_variant, type_checks
+from RattleSep.Statements.Control {𝓁} use Knows, context_for
+from RattleSep.Statements.Operands {𝓁} use ReadsAs, bind_as, operand_reads, passes
+from RattleSep.Statements.Rules {𝓁} use knows_more, knows_nothing
+from RattleSep.Statements.Scalars use bool_of, typed_bool
+from RattleSep.Statements.Symbolic use
+    Assigned, Frame, Typed, constant_in, int_constant_in, local_value, operand_in, type_in
+from RattleSep.Typing use HaveTypes, field_values
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub vector_type : (lane : Ty) (count : ℕ) → Concrete
+vector_type lane count = simd_of (scalar lane) count
+
+abbrev pub listed : (count : ℕ) → ((lane : ℕ) → Value) → List Value
+listed zero _ = []
+listed (suc count) lanes = lanes 0 ∷ listed count λ lane. lanes (suc lane)
+
+abbrev pub vector_of : (lane : Ty) (count : ℕ) → ((lane : ℕ) → Value) → Value
+vector_of lane count lanes = aggregate (vector_type lane count) 0 (to_values (listed count lanes))
+
+abbrev pub lane_in : Value → (lane : ℕ) → Value
+lane_in vector lane = or_else Value.unit (get_elem? (lane_list vector) lane)
+
+-- What one lane sees of a local: its own part of a vector, or all of a scalar.
+abbrev pub seen_from : (count lane : ℕ) → Typed → Option Typed
+seen_from count lane (simd_of (scalar ty) own, vector) =
+    only_if (eqb own count) (scalar ty, lane_in vector lane)
+seen_from _ _ (scalar ty, value) = some (scalar ty, value)
+seen_from _ _ _ = none
+
+-- This doesn't compute when the count is unknown.
+pub own_lane : (ty : Ty) (count lane : ℕ) (vector : Value)
+    → seen_from count lane (vector_type ty count, vector) ≡ some (scalar ty, lane_in vector lane)
+own_lane ty count lane vector =
+    let same : eqb count count ≡ true = grind_qf in
+    λ j. only_if {A = Typed} (same j) (scalar ty, lane_in vector lane)
+
+abbrev pub with_entry : (local : ℕ) → Option Typed → Assigned → Assigned
+with_entry local (some found) rest = (local, found) ∷ rest
+with_entry _ none rest = rest
+
+abbrev pub lane_view : Assigned → (count lane : ℕ) → List Operand → Assigned
+lane_view _ _ _ [] = []
+lane_view A count lane (copy x ∷ rest) =
+    with_entry x (bind (local_value A x) (seen_from count lane)) (lane_view A count lane rest)
+lane_view A count lane (_ ∷ rest) = lane_view A count lane rest
+
+abbrev pub lane_locals : Locals → (count lane : ℕ) → Locals
+lane_locals l count lane local = bind (l local) (lane_of count lane)
+
+abbrev part_of : (count lane : ℕ) → Value → Option Vector → Option Value
+part_of count lane value found = elim found [
+  | some it ↦ cond (eqb (length it.values) count) (get_elem? it.values lane) none
+  | none ↦ some value
+]
+
+pub pure_lanes : (count : ℕ) (action : ℕ → Option Action) (lanes : ℕ → Value)
+    → ((i : ℕ) → i < count → action i ≡ gives (lanes i))
+    → run_actions (for_lanes count action) ≡ pure (listed count lanes)
+pure_lanes zero _ _ _ = refl
+pure_lanes (suc count) action lanes each =
+    let later = λ (i : ℕ). lanes (suc i) in
+    let rest = pure_lanes count (λ i. action (suc i)) later λ i below. each (suc i) omega in
+    (λ j. run_action (each 0 omega j) >>= λ value. rest j >>= λ values. pure (value ∷ values))
+    ∙ pure-bind (lanes 0) (λ value. pure (listed count later) >>= λ values. pure (value ∷ values))
+    ∙ pure-bind (listed count later) λ values. pure (lanes 0 ∷ values)
+
+only_types : (own types : List Concrete) (k : ℕ) → get_elem? [ own ] k ≡ some types → own ≡ types
+only_types own types zero found = some-injective own types found
+only_types _ types (suc _) found = absurd (none-ne-some types found)
+
+mod _ ⦃D : Declarations⦄ where
+  pub vector_variants :
+      (lane : Concrete) (count : ℕ) → HasVariants (simd_of lane count) false [ repeat count lane ]
+  unfolding hides_niche valid_range
+  vector_variants _ _ = record { variants_are = refl; hides_is = refl; unrestricted = refl }
+
+  as_fields : (c : Concrete) (count : ℕ) (lanes : ℕ → Value)
+      → ((i : ℕ) → i < count → HasType c (lanes i))
+      → (values : FieldValues (repeat count c)) × (field_values (repeat count c) values
+          ≡ to_values (listed count lanes))
+        × HaveTypes (repeat count c) values
+  as_fields _ zero _ _ = (tt, refl, tt)
+  as_fields c (suc count) lanes each =
+      let rest = as_fields c count (λ i. lanes (suc i)) λ i below. each (suc i) omega in
+      ((lanes 0, rest.0), ap (next_value (lanes 0)) rest.1, (each 0 omega, rest.2))
+
+  pub vector_typed : {lane : Ty} {count : ℕ} (lanes : ℕ → Value)
+      → HasLayout (vector_type lane count)
+      → ((i : ℕ) → i < count → HasType (scalar lane) (lanes i))
+      → HasType (vector_type lane count) (vector_of lane count lanes)
+  vector_typed {lane} {count} lanes laid each =
+      let c = vector_type lane count in
+      let fields = as_fields (scalar lane) count lanes each in
+      subst (λ values. HasType c (aggregate c 0 values)) fields.1
+        (aggregate_typed laid (the_variant (vector_variants (scalar lane) count) 0 refl) refl
+          fields.0 fields.2)
+
+  abbrev AreLanes : Concrete → (count : ℕ) → List Value → Type 0
+  AreLanes c count values =
+      (length values ≡ count)
+      × ((i : ℕ)
+          → i < count
+          → let value = or_else Value.unit (get_elem? values i) in
+            (get_elem? values i ≡ some value) × HasType c value)
+
+  fields_are_lanes : (c : Concrete) (count : ℕ) (values : FieldValues (repeat count c))
+      → HaveTypes (repeat count c) values
+      → AreLanes c count (from_values (field_values (repeat count c) values))
+  fields_are_lanes _ zero _ _ = (refl, λ _ below. absurd (omega only below))
+  fields_are_lanes c (suc count) values typed =
+      let rest = fields_are_lanes c count values.1 typed.1 in
+      (ap suc rest.0,
+        elim [ zero ↦ λ _. (refl, typed.0) | suc i ↦ λ below. rest.1 i (omega only below) ])
+
+  pub record IsVector (lane : Ty) (count : ℕ) (v : Value) : Type 0 where
+    pub is : as_vector v ≡ some (record { lane_type = lane; values = lane_list v })
+    pub counted : length (lane_list v) ≡ count
+    pub each : (i : ℕ)
+        → i < count
+        → (get_elem? (lane_list v) i ≡ some (lane_in v i)) × HasType (scalar lane) (lane_in v i)
+
+  pub is_vector : {lane : Ty} {count : ℕ} {v : Value}
+      → HasType (vector_type lane count) v
+      → IsVector lane count v
+  is_vector {lane} {count} typed =
+      let it = is_aggregate (vector_variants (scalar lane) count) refl typed in
+      let lanes =
+        subst
+          (λ types.
+            (values : FieldValues types)
+            → HaveTypes types values
+            → AreLanes (scalar lane) count (from_values (field_values types values)))
+          (only_types _ it.types it.variant it.found) (fields_are_lanes (scalar lane) count)
+          it.values it.typed in
+      subst (IsVector lane count) it.is (record { is = refl; counted = lanes.0; each = lanes.1 })
+
+  -- The lanes of a vector or an array, which also make one of the other kind.
+  pub record AreItems (c element : Concrete) (count : ℕ) (v : Value) : Type 0 where
+    pub fields : FieldValues (repeat count element)
+    pub is : aggregate c 0 (field_values (repeat count element) fields) ≡ v
+    pub counted : length (from_values (field_values (repeat count element) fields)) ≡ count
+    pub retyped : (other : Concrete)
+        → HasVariants other false [ repeat count element ]
+        → HasLayout other
+        → has_overlaid_fields D other ≡ false
+        → HasType other (aggregate other 0 (field_values (repeat count element) fields))
+
+  pub are_items : {c element : Concrete} {count : ℕ} {v : Value}
+      → HasVariants c false [ repeat count element ]
+      → has_overlaid_fields D c ≡ false
+      → HasType c v
+      → AreItems c element count v
+  are_items {c} {element} {count} {v} declared flat typed =
+      let it = is_aggregate declared flat typed in
+      of_variant it.variant it.types it.found it.values it.typed it.is
+    where
+      Suffices : (variant : ℕ) → List Concrete → Type 0
+      Suffices k types =
+          (values : FieldValues types)
+          → HaveTypes types values
+          → aggregate c k (field_values types values) ≡ v
+          → AreItems c element count v
+
+      of_variant : (k : ℕ) (types : List Concrete)
+          → get_elem? [ repeat count element ] k ≡ some types
+          → Suffices k types
+      of_variant zero types found =
+          subst (Suffices 0) (some-injective _ types found) λ values each is. record {
+            fields = values;
+            is = is;
+            counted = (fields_are_lanes element count values each).0;
+            retyped =
+                λ _ variants laid flat_too.
+                  aggregate_typed laid (the_variant variants 0 refl) flat_too values each;
+          }
+      of_variant (suc _) types found = absurd (none-ne-some types found)
+
+  abbrev IsNoVector : Option Typed → Type 0
+  IsNoVector (some (simd_of _ _, _)) = ⊥
+  IsNoVector _ = Unit {0}
+
+  scalar_or : (test : Bool) (ty : Ty) (v : Value) (other : Option Typed)
+      → IsNoVector other
+      → IsNoVector (cond test (some (scalar ty, v)) other)
+  scalar_or true _ _ _ _ = tt
+  scalar_or false _ _ _ it = it
+
+  no_integer : (t : IntTy) (bits : ℕ) → IsNoVector (int_constant_in t bits)
+  no_integer t bits =
+      scalar_or (ltb bits (2 ^ width t)) (Ty.int t) (Value.int t (from_bits t bits)) none tt
+
+  no_constant : (ty : Ty) (bits : ℕ) → IsNoVector (constant_in ty bits)
+  no_constant Ty.unit zero = tt
+  no_constant Ty.bool bits = scalar_or (ltb bits 2) Ty.bool (Value.bool (eqb bits 1)) none tt
+  no_constant (Ty.int t) bits = no_integer t bits
+  no_constant (Ty.float f) bits =
+      scalar_or (is_pattern f bits) (Ty.float f) (Value.float f bits) none tt
+  no_constant (Ty.maybe_nan f) bits =
+      scalar_or (is_pattern f bits) (Ty.maybe_nan f) (forget_nan f bits) none tt
+  no_constant Ty.usize bits =
+      let t = unsigned_word D.target in
+      scalar_or (ltb bits (2 ^ 32)) (Ty.int t) (Value.int t (pos bits)) (int_constant_in t bits)
+        (no_integer t bits)
+  no_constant Ty.isize bits =
+      let t = signed_word D.target in
+      scalar_or (ltb bits (2 ^ 31)) (Ty.int t) (Value.int t (pos bits)) (int_constant_in t bits)
+        (no_integer t bits)
+  no_constant Ty.raw_pointer bits =
+      scalar_or (ltb bits (2 ^ 32) || ltb bits (address_space D.target)) Ty.raw_pointer
+        (Value.ptr (record { address = bits; provenance = no_provenance })) none tt
+  no_constant _ _ = tt
+
+  lane_found : {lane : Ty} {count : ℕ} {v : Value}
+      → IsVector lane count v
+      → (i : ℕ) → i < count
+      → lane_of count i v ≡ some (lane_in v i)
+  lane_found {count} {v} it i below =
+      let counted : eqb (length (lane_list v)) count ≡ true = grind_qf only it.counted in
+      ap (part_of count i v) it.is
+      ∙ ap (λ b. cond b (get_elem? (lane_list v) i) none) counted
+      ∙ (it.each i below).0
+
+  no_aggregate : (ty : Ty) {c : Concrete} {k : ℕ} {values : Values}
+      → HasType (scalar ty) (aggregate c k values)
+      → ⊥
+  no_aggregate Ty.unit typed = false≢true (type_checks typed)
+  no_aggregate _ typed = false≢true (type_checks typed)
+
+  no_vector : (ty : Ty) (v : Value) → HasType (scalar ty) v → as_vector v ≡ none
+  no_vector ty (aggregate _ _ _) typed = absurd (no_aggregate ty typed)
+  no_vector _ _ _ = refl
+
+  mod _ (l : Locals) (count lane : ℕ) (below : lane < count) where
+    entry_known : {rest : Assigned} (x : ℕ) (c : Concrete) (v : Value)
+        → l x ≡ some v
+        → HasType c v
+        → Knows rest (lane_locals l count lane)
+        → Knows (with_entry x (seen_from count lane (c, v)) rest) (lane_locals l count lane)
+    entry_known {rest} x (simd_of (scalar ty) own) v is typed others =
+        (elim (eqb own count)
+            as (λ b.
+              eqb own count ≡ b
+              → Knows (with_entry x (only_if b (scalar ty, lane_in v lane)) rest)
+                  (lane_locals l count lane)) [
+                    | false ↦ λ _. others
+                    | true ↦ λ test.
+                        let it =
+                          subst (λ n. IsVector ty n v) {y = count} (grind_qf only test)
+                            (is_vector typed) in
+                        knows_more x (scalar ty, lane_in v lane)
+                          (bind_as (lane_of count lane) is ∙ lane_found it lane below)
+                          (it.each lane below).1 others
+                  ])
+          refl
+    entry_known x (scalar ty) v is typed others =
+        knows_more x (scalar ty, v)
+          (bind_as (lane_of count lane) is ∙ ap (part_of count lane v) (no_vector ty v typed)) typed
+          others
+    entry_known _ _ _ _ _ others = others
+
+    pub lane_knows : {A : Assigned}
+        → Knows A l
+        → (sources : List Operand)
+        → Knows (lane_view A count lane sources) (lane_locals l count lane)
+    lane_knows _ [] = knows_nothing _
+    lane_knows {A} knows (copy x ∷ rest) =
+        let others = lane_knows knows rest in
+        (elim (local_value A x)
+            as (λ o.
+              local_value A x ≡ o
+              → Knows (with_entry x (bind o (seen_from count lane)) (lane_view A count lane rest))
+                  (lane_locals l count lane)) [
+                    | some a ↦ λ found.
+                        entry_known x a.0 a.1 (knows.each x a found).0 (knows.each x a found).1
+                          others
+                    | none ↦ λ _. others
+                  ])
+          refl
+    lane_knows knows (_ ∷ rest) = lane_knows knows rest
+
+  mod _ (F : Frame) where
+    pub lane_type : (ty : Ty) → HasLayout (scalar ty) → type_in F ty ≡ some (scalar ty)
+    lane_type Ty.unit _ = refl
+    lane_type Ty.bool _ = refl
+    lane_type (Ty.int _) _ = refl
+    lane_type (Ty.float _) _ = refl
+    lane_type (Ty.maybe_nan _) _ = refl
+    lane_type Ty.raw_pointer _ = refl
+    lane_type Ty.non_null _ = refl
+    lane_type _ laid = absurd (none-ne-some _ (layout_found laid))
+
+    pub lane_layout : (ty : Ty)
+        → HasLayout (scalar ty)
+        → type_layout (context_for F) ty ≡ some (layout_for (scalar ty))
+    lane_layout ty laid = bind_as (layout_of D) (lane_type ty laid) ∙ layout_found laid
+
+    mod _ (l : Locals) (source : Operand) (count : ℕ) (v : Value) where
+      pub vector_read : (ty : Ty)
+          → ReadsAs F l source (vector_type ty count, v)
+          → read_vector (context_for F) l Ty.unit 0 source
+            ≡ some (record { lane_type = ty; values = lane_list v })
+      vector_read _ reads = bind_as as_vector reads.0 ∙ (is_vector reads.1).is
+
+      pub lane_read : (ty : Ty)
+          → ReadsAs F l source (vector_type ty count, v)
+          → (i : ℕ) → i < count
+          → read_lane (context_for F) l Ty.unit 0 source count i ≡ some (lane_in v i)
+      lane_read ty reads i below =
+          bind_as (lane_of count i) reads.0 ∙ lane_found (is_vector reads.1) i below
+
+      pub typed_lane_read : (ty : Ty)
+          → ReadsAs F l source (vector_type ty count, v)
+          → (i : ℕ) → i < count
+          → read_lane_as (context_for F) l Ty.unit 0 ty source count i ≡ some (lane_in v i)
+      typed_lane_read ty reads i below =
+          let typed = ((is_vector reads.1).each i below).1 in
+          bind_as (λ w. only_if (has_type (context_for F) w ty) w) (lane_read ty reads i below)
+          ∙ ap (λ b. only_if b (lane_in v i))
+              (passes F ty (scalar ty) (lane_in v i) (lane_type ty typed.has_layout) typed)
+
+      pub mask_read :
+          ReadsAs F l source (vector_type Ty.bool count, v)
+          → (i : ℕ) → i < count
+          → is_active (context_for F) l Ty.unit 0 (true_lanes source) count i
+            ≡ some (bool_of (lane_in v i))
+      mask_read reads i below = bind_as as_bool (
+          lane_read Ty.bool reads i below
+          ∙ ap some (typed_bool ((is_vector reads.1).each i below).1))
+
+    -- What a scalar operator reads of a vector in one lane.
+    pub lane_operand : {A : Assigned} {lane : Ty} {count : ℕ} {v : Value} (l : Locals)
+        → Knows A l
+        → (source : Operand) → operand_in A source ≡ some (vector_type lane count, v)
+        → (i : ℕ) → i < count
+        → read (context_for F) (lane_locals l count i) source ≡ some (lane_in v i)
+    lane_operand {count} l knows (copy x) found i below =
+        let reads = operand_reads F l knows (copy x) _ found in
+        bind_as (lane_of count i) reads.0 ∙ lane_found (is_vector reads.1) i below
+    lane_operand _ _ (constant ty bits) found _ _ =
+        absurd (subst IsNoVector found (no_constant ty bits))
+
+    -- Every lane reads all of a scalar.
+    pub whole_operand : {A : Assigned} {ty : Ty} {v : Value} (l : Locals)
+        → Knows A l
+        → (source : Operand) → operand_in A source ≡ some (scalar ty, v)
+        → (count i : ℕ) → i < count
+        → read (context_for F) (lane_locals l count i) source ≡ some v
+    whole_operand {ty} {v} l knows (copy x) found count i _ =
+        let reads = operand_reads F l knows (copy x) _ found in
+        bind_as (lane_of count i) reads.0 ∙ ap (part_of count i v) (no_vector ty v reads.1)
+    whole_operand l knows (constant ty bits) found _ _ _ =
+        (operand_reads F l knows (constant ty bits) _ found).0

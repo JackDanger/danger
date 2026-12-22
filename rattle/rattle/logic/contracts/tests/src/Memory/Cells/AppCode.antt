@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR of two programs that use cells.
+mod AppCode {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Memory.Cells.CellInterface {𝓁} use
+    cell_new_id, cell_replace_id, cell_swap_id
+from RattleContractsTests.Memory.Cells.RcInterface {𝓁} use
+    rc_clone_id, rc_deref_id, rc_drop_id, rc_new_id
+from RattleContractsTests.Memory.Cells.RefCellInterface {𝓁} use
+    borrow_id, borrow_mut_id, guarded_id, reading_drop_id, refcell_new_id, writing_drop_id
+from RattleContractsTests.Queue.Mir.Ids use drop_trait
+from RattleLanguage.Syntax use
+    Body, Function, Generics, Impl, Operand, Statement, TypeDefinition, arm, call, constant,
+    construct, copy, extract, function, generic, impl_term, int, known, load, named_term, non_null,
+    otherwise, return, skip, store, switch, type_term, u32, u8, unit, variant_of, with_storage, ◌⨾◌
+from RattleLanguageTests.Layouts use enum
+from RattleMachineTests.Build use at, fn, generic_fn, over, ◌≔◌
+from std.List use List, [], ◌∷◌
+
+-- A call of a function at the type that a term names.
+abbrev call_at : (result id term : ℕ) → List Operand → Statement
+call_at result id term = call result (function id [ known term ])
+
+-- ---- A type that recurs through a cell
+--
+--     struct Node<'a>(Cell<Option<&'a Node<'a>>>);
+--
+--     let (a, b) = (Node(Cell::new(None)), Node(Cell::new(None)));
+--     a.0.replace(Some(&b));
+--     a.0.swap(&b.0);                  // b now points to itself
+--     if let Some(next) = b.0.replace(Some(&a)) { next.0.replace(None); }
+
+abbrev pub link_definition : TypeDefinition
+link_definition = enum [ [], [ non_null ] ]
+
+-- 0 = Option<&Node>, 1 = Node
+abbrev pub knot : Function
+knot =
+    generic_fn (over 0 [ named_term 915 [], named_term 910 [ 0 ] ]) [] unit
+      [ non_null, non_null, generic 0, generic 1, int u32, non_null, unit ]
+      λ a b link node variant next nothing.
+        let make = λ (place : ℕ) (rest : Body).
+          link ≔ construct (generic 0) 0 []
+          ⨾ call_at node cell_new_id 0 [ copy link ]
+          ⨾ store (at place (generic 1)) (copy node)
+          ⨾ rest in
+        let both =
+          link ≔ construct (generic 0) 1 [ copy b ]
+          ⨾ call_at link cell_replace_id 0 [ copy a, copy link ]
+          ⨾ call_at nothing cell_swap_id 0 [ copy a, copy b ]
+          ⨾ link ≔ construct (generic 0) 1 [ copy a ]
+          ⨾ call_at link cell_replace_id 0 [ copy b, copy link ]
+          ⨾ variant ≔ variant_of (copy link)
+          ⨾ switch (copy variant) (
+              arm [ 0 ] skip (
+                otherwise (
+                  next ≔ extract (copy link) 1 0
+                  ⨾ link ≔ construct (generic 0) 0 []
+                  ⨾ call_at link cell_replace_id 0 [ copy next, copy link ]
+                  ⨾ skip)))
+          ⨾ return (constant unit 0)
+          ⨾ skip in
+        with_storage a (generic 1) (with_storage b (generic 1) (make a (make b both)) ⨾ skip) ⨾ skip
+
+-- ---- Rc<RefCell<u8>>
+--
+--     let a = Rc::new(RefCell::new(1));
+--     let b = a.clone();
+--     *b.borrow_mut() = 2;
+--     drop(b);
+--     let byte = *a.borrow();
+
+abbrev pub forget_id : ℕ
+forget_id = 923
+
+abbrev pub no_glue : Function
+no_glue = fn [ non_null ] unit [] λ _. return (constant unit 0) ⨾ skip
+
+abbrev pub drop_for_refcell : Impl
+drop_for_refcell = record {
+  trait = drop_trait;
+  generics = over 0 [ type_term (int u8), named_term 911 [ 0 ] ];
+  parts = [ 1 ];
+  constants = [];
+  methods = [ (forget_id, []) ];
+}
+
+-- 0 = u8, 1 = RefCell<u8>, 2 = a guard, 3 = Rc<RefCell<u8>>, 4 = RefCell<u8>: Drop
+abbrev byte_terms : Generics
+byte_terms = over 0 [ type_term (int u8), named_term 911 [ 0 ], named_term 912 [ 0 ],
+    named_term 914 [ 1 ], impl_term 910 [] ]
+
+-- Takes a guard of the cell in a `&Rc`, uses its byte, and drops it.
+abbrev with_guard : (take drop : ℕ) → ((pointer byte : ℕ) → Statement) → Function
+with_guard take drop access =
+    generic_fn byte_terms [ non_null ] unit
+      [ non_null, non_null, generic 2, non_null, int u8, unit ]
+      λ rc slot cell guard pointer byte nothing.
+        with_storage slot (generic 2) (
+          call_at cell rc_deref_id 1 [ copy rc ]
+          ⨾ call_at guard take 0 [ copy cell ]
+          ⨾ store (at slot (generic 2)) (copy guard)
+          ⨾ call_at pointer guarded_id 0 [ copy slot ]
+          ⨾ access pointer byte
+          ⨾ call_at nothing drop 0 [ copy slot ]
+          ⨾ return (constant unit 0)
+          ⨾ skip)
+        ⨾ skip
+
+abbrev pub set_byte : Function
+set_byte =
+    with_guard borrow_mut_id writing_drop_id
+      λ pointer _. store (at pointer (int u8)) (constant (int u8) 2)
+
+abbrev pub get_byte : Function
+get_byte = with_guard borrow_id reading_drop_id λ pointer byte. byte ≔ load (at pointer (int u8))
+
+abbrev pub two_owners : Function
+two_owners =
+    generic_fn byte_terms [] unit [ non_null, non_null, generic 1, generic 3, unit ]
+      λ a b cell rc nothing.
+        let drop =
+          λ (place : ℕ). call nothing (function rc_drop_id [ known 1, known 4 ]) [ copy place ] in
+        with_storage a (generic 3) (
+          with_storage b (generic 3) (
+            call_at cell refcell_new_id 0 [ constant (int u8) 1 ]
+            ⨾ call_at rc rc_new_id 1 [ copy cell ]
+            ⨾ store (at a (generic 3)) (copy rc)
+            ⨾ call_at rc rc_clone_id 1 [ copy a ]
+            ⨾ store (at b (generic 3)) (copy rc)
+            ⨾ call nothing (function 924 []) [ copy b ]
+            ⨾ drop b
+            ⨾ call nothing (function 925 []) [ copy a ]
+            ⨾ drop a
+            ⨾ return (constant unit 0)
+            ⨾ skip)
+          ⨾ skip)
+        ⨾ skip
+
+abbrev pub both_programs : Function
+both_programs = fn [] unit [ unit ] λ nothing.
+    call nothing (function 926 []) []
+    ⨾ call nothing (function 927 []) []
+    ⨾ return (constant unit 0)
+    ⨾ skip

@@ -1,0 +1,409 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for loads and stores. However the machine tears and orders an access, it reads or
+-- writes the bytes that a flat memory would.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Tests use by_order
+from RattleX86Execution.Accesses use CanAccess, IsLockable
+from RattleX86Execution.Environment use
+    CanFaultAfterStores, CanPage, Environment, HasBytes, Permits, Post, Wp, context_of, places_of
+from RattleX86Execution.Proofs.Addresses use
+    Yields-linearAligned, Yields-noteBusLock, Yields-programAccess
+from RattleX86Execution.Proofs.Loads use
+    Contents-read-places_of, Finds-load, Finds-loadLinear, Finds_repeated_loads
+from RattleX86Execution.Proofs.Places use
+    Every-places_of, Permits-IsReadable, Permits_at, Permits_ends_low, length-places_of,
+    load_bytes_fits, places_of_aligned
+from RattleX86Execution.Proofs.Rules use
+    Wp-Yields, Wp-bind, Wp-cpu, Wp-lift, Wp-pure, Wp-raise, Wp-shows, Wp-void, Wp_of_same_tree
+from RattleX86Execution.Proofs.Sharing use
+    FromNowOn-read_only, SharedWp-attempt, SharedWp-par, Wp-Finds, Wp-SharedWp
+from RattleX86Execution.Proofs.Stores use
+    Contents-write-places_of, HasBytes-store_bytes, StoresAll-store, StoresAll-storeLinear,
+    toNat-lane-store_bytes
+from RattleX86Execution.Proofs.Translation use Finds-locate
+from RattleX86Execution.Proofs.Trees use TreeWp-bind, TreeWp-request, TreeWp-ret
+from RattleX86Execution.Proofs.Yields use
+    Yields-bind, Yields-cpu, Yields-pure, Yields-regs, Yields-when, bind_of_Yields
+from RattleX86Execution.Sharing use Finds, PagesOr, StoresAll, read_only
+from RattleX86Execution.Trees use IsOrdered
+from RattleX86Execution.User use Yields, user_access
+from RattleX86Words.Lists use Every
+from RattleX86Words.Proofs.Lanes use lane-lane, lane-zext
+from RattleX86Words.Proofs.Numbers use two-pow-bytes
+from RattleX86Words.Proofs.Words use zext-ofNat_of_lt
+from X86.Base.Address use Contents, Contents-read, Loc
+from X86.Base.Bits use Bits, lane, ofLanes, ofNat, toNat, zext
+use X86.Base.Size as Sizes
+from X86.Base.Size use Size
+from X86.Config.Choice use Choice
+from X86.Init use Bool, false, inl, inr, true, ◌⊎◌
+from X86.Machine.Memory use RmwKind, StoreKind
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Monad use Prog-bind_assoc, Prog-bind_done
+use X86.Sem.Access
+from X86.Sem.BusLock use detectsBusLocks
+from X86.Sem.Interleave use Prog-par
+from X86.Sem.Order use inTurnUnder
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>=◌
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs, Seg
+from X86.State.Translation use AccessKind
+from X86.Std.List use length, map, range
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## Actions that only run a tree
+
+mod _ {context : Sem.Env} {regs : Regs} where
+  abbrev pub RunsTree : {A : Type 0} → Sem A → Prog A → Type 0
+  RunsTree action tree = action context regs ≡ Sem.lift tree context regs
+
+  pub Yields-detach : {A : Type 0} (action : Sem A) (tree : Prog A)
+      → RunsTree action tree
+      → Yields context regs (Sem.detach action) tree
+  unfolding Sem.detach Sem.lift Prog.bind
+  Yields-detach _ tree runs = record { out = rw (runs, Prog-bind_assoc tree, Prog-bind_done tree) }
+
+  mod _ {env : Environment} {segment : Seg} {offset : Bits 64} {address size : ℕ} where
+    pub Yields-CanAccess : {kind : AccessKind}
+        → CanAccess env regs segment offset kind address size
+        → Yields context regs (Access.linearAligned segment offset size kind) offset
+    Yields-CanAccess {kind} access =
+        Yields-linearAligned access.is_user access.is_flat offset size kind
+          (omega (access.is_at, Permits_ends_low access.permitted access.not_empty))
+
+    mod _ (atomicity : Atomicity) (width : ℕ) (has_size : width / 8 ≡ size) where
+      pub RunsTree-loadAt :
+          CanAccess env regs segment offset AccessKind.read address size
+          → RunsTree
+              (Access.loadAt atomicity segment offset width)
+              (Physical.loadLinear context.cpu atomicity (user_access AccessKind.read) offset width)
+      unfolding Access.loadAt
+      RunsTree-loadAt access = rw has_size (
+          bind_of_Yields (Yields-CanAccess access) _
+          ∙ bind_of_Yields Yields-cpu _
+          ∙ bind_of_Yields (Yields-programAccess access.is_user _) _)
+
+      RunsTree-storeAt : (kind : StoreKind) (value : Bits width)
+          → CanAccess env regs segment offset AccessKind.write address size
+          → RunsTree (Access.storeAt atomicity kind segment offset value) (
+              Physical.storeLinear context.cpu atomicity kind
+                (user_access AccessKind.write)
+                offset value)
+      unfolding Access.storeAt
+      RunsTree-storeAt _ _ access = rw has_size (
+          bind_of_Yields (Yields-CanAccess access) _
+          ∙ bind_of_Yields Yields-cpu _
+          ∙ bind_of_Yields (Yields-programAccess access.is_user _) _)
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} where
+  Wp-parUnder :
+      {A B : Type 0} {first : Sem A} {second : Sem B} {one : Prog A} {other : Prog B}
+      {order : Choice} {Then : Post (A × B)}
+      → Yields (context_of env) regs (Sem.detach first) one
+      → Yields (context_of env) regs (Sem.detach second) other
+      → Wp env (Sem.lift (Prog-par order one other)) regs memory Then
+      → Wp env (Sem.parUnder order first second) regs memory Then
+  unfolding Sem.parUnder
+  Wp-parUnder is_one is_other holds =
+      Wp-bind (Wp-Yields is_one (Wp-bind (Wp-Yields is_other holds)))
+
+  -- ## Finding the places
+
+  pub Wp-locate :
+      {segment : Seg} {offset : Bits 64} {kind : AccessKind} {address size : ℕ} {Then : Post Loc}
+      → CanAccess env regs segment offset kind address size
+      → CanPage env memory
+      → Then (places_of env address size) regs memory
+      → Wp env (Access.locate segment offset size kind) regs memory Then
+  unfolding Access.locate
+  Wp-locate {offset} {kind} access can_page rest =
+      let finds =
+        Finds-locate (FromNowOn-read_only (CanPage env) can_page) offset access.is_at
+          access.permitted access.not_empty access.fits_page in
+      Wp-bind (
+        Wp-Yields (Yields-CanAccess access)
+          (Wp-bind (Wp-Yields (Yields-programAccess access.is_user kind) (Wp-Finds finds rest))))
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} {bytes : ℕ → ℕ}
+    (has_bytes : HasBytes env bytes memory) {address : ℕ} where
+  Wp-StoresAll : {tree : Prog Unit} {Then : Post Unit} (is_written : ℕ → Bool) (size value : ℕ)
+      → StoresAll env is_written (store_bytes bytes size address value) address size tree memory
+      → ((new : Contents)
+          → HasBytes env (store_bytes bytes size address value) new
+          → Then tt regs new)
+      → Wp env (Sem.lift tree) regs memory Then
+  Wp-StoresAll is_written size value stores rest = Wp-SharedWp stores λ _ new step stored.
+      rest new (HasBytes-store_bytes is_written size address value has_bytes step stored)
+
+  -- ## Using places that have been found, which can't fault
+
+  pub Wp-load : {kind : AccessKind} {size width : ℕ} {Then : Post (Bits width)}
+      → Permits env kind address size
+      → Then (ofNat width (load_bytes bytes size address)) regs memory
+      → Wp env (Access.load width (places_of env address size)) regs memory Then
+  unfolding Access.load Access.loadAs
+  Wp-load {width} permitted rest =
+      Wp-bind (Wp-cpu (Wp-Finds (Finds-load has_bytes permitted env.cpu _ width) rest))
+
+  pub Wp-store : {size width : ℕ} (value : Bits width) {Then : Post Unit}
+      → Permits env AccessKind.write address size
+      → ((new : Contents)
+          → HasBytes env (store_bytes bytes size address (toNat value)) new
+          → Then tt regs new)
+      → Wp env (Access.store (places_of env address size) value) regs memory Then
+  unfolding Access.store Access.storeAs
+  Wp-store {size} value permitted rest = Wp-bind (Wp-cpu (
+        Wp-StoresAll (λ _. true) size (toNat value)
+          (StoresAll-store (λ _. true) _ permitted (λ _ _. refl) StoreKind.plain tt value
+            (toNat-lane-store_bytes bytes size address value) env.cpu _)
+          rest))
+
+  Wp-rmw : {size width : ℕ} (update : Bits width → Bits width) {Then : Post (Bits width)}
+      → Permits env AccessKind.write address size
+      → (let old = ofNat width (load_bytes bytes size address) in
+          (new : Contents)
+          → HasBytes env (store_bytes bytes size address (toNat (update old))) new
+          → Then old regs new)
+      → Wp env
+          (Sem.lift (Physical.rmw RmwKind.lock (places_of env address size) update))
+          regs memory Then
+  unfolding Physical.rmw
+  Wp-rmw {size} {width} update permitted rest =
+      let places = places_of env address size in
+      let old = ofNat width (load_bytes bytes size address) in
+      let reads : zext width (Contents-read memory (8 * length places) places) ≡ old =
+        rw (Contents-read-places_of has_bytes permitted) (
+          zext-ofNat_of_lt width _ _
+            (rw (length-places_of, two-pow-bytes) (load_bytes_fits permitted has_bytes))) in
+      let writes =
+        Contents-write-places_of (λ _. true) (store_bytes bytes size address (toNat (update old)))
+          permitted (λ _ _. refl) (zext (8 * length places) (update old)) memory
+          λ index inside.
+            rw
+              (lane-zext (8 * length places) 8 index (update old)
+                (omega (length-places_of env address size)))
+              (toNat-lane-store_bytes bytes size address (update old) index inside) in
+      let allowed : Every places
+          (λ place. env.space.IsReadable place × env.space.IsWritable place) =
+        Every-places_of env _ address size λ index inside.
+          (Permits-IsReadable permitted index inside,
+            env.writable _ (Permits_at permitted index inside)) in
+      Wp-lift (TreeWp-bind (
+        TreeWp-request (Req.rmw RmwKind.lock places _) (refl, allowed)
+          λ _ is_read. TreeWp-ret (
+            rw (← is_read, reads)
+              (rest _
+                (HasBytes-store_bytes (λ _. true) size address _ has_bytes writes.0 writes.1)))))
+
+  pub Wp-lockedRmw : {size width : ℕ} (update : Bits width → Bits width) {Then : Post (Bits width)}
+      → Permits env AccessKind.write address size
+      → IsLockable size
+      → address % size ≡ 0
+      → (let old = ofNat width (load_bytes bytes size address) in
+          (new : Contents)
+          → HasBytes env (store_bytes bytes size address (toNat (update old))) new
+          → Then old regs new)
+      → Wp env (Access.lockedRmw (places_of env address size) update) regs memory Then
+  unfolding Access.lockedRmw detectsBusLocks
+  Wp-lockedRmw update permitted is_lockable is_aligned rest =
+      let no_bus_lock =
+        Yields-noteBusLock is_lockable _ (places_of_aligned env address is_lockable is_aligned) in
+      Wp-bind (
+        Wp-Yields (Yields-bind Yields-regs (Yields-bind Yields-cpu (Yields-pure refl))) (
+          Wp-bind (
+            Wp-Yields (Yields-when _ (rw length-places_of no_bus_lock))
+              (Wp-rmw update permitted rest))))
+
+  -- A broadcast may load its element once for each lane.
+  pub Wp_load_repeatedly :
+      (width : ℕ) (element : Size) (atomicity : Atomicity) (choice : Choice)
+      {Then : Post (Bits width)}
+      → let size = Sizes.bytes element in
+        let lanes = width / Sizes.bits element in
+        Permits env AccessKind.read address size
+        → Sizes.bits element * lanes ≡ width
+        → Then
+            (ofLanes width
+              (Sizes.bits element)
+              λ _. ofNat (Sizes.bits element) (load_bytes bytes size address))
+            regs memory
+        → Wp env
+            (◌>>=◌
+              (Sem.lift (
+                Physical.unordered env.cpu atomicity false choice (
+                  map
+                    (λ index. record { offset = index * size; loc = places_of env address size })
+                    (range lanes))))
+              λ pieces. Sem.lift (Physical.loadPieces width pieces))
+            regs memory Then
+  Wp_load_repeatedly width element atomicity choice permitted fills rest = Wp-bind (
+      Wp-SharedWp (Finds_repeated_loads width element atomicity choice has_bytes permitted fills)
+        λ _ _ unchanged loads. rw (← unchanged.out) (Wp-Finds loads rest))
+
+  -- ## Vectors, whose pieces may each be translated just before they are used
+
+  mod _ {segment : Seg} {size width : ℕ} (atomicity : Atomicity) (has_size : 8 * size ≡ width) where
+    pub Finds-CanAccess : {offset : Bits 64} {first : ℕ}
+        → CanAccess env regs segment offset AccessKind.read first size
+        → CanPage env memory
+        → Finds env read_only memory
+            (Physical.loadLinear env.cpu atomicity (user_access AccessKind.read) offset width)
+            (◌≡ ofNat width (load_bytes bytes size first))
+    Finds-CanAccess {offset} access =
+        Finds-loadLinear has_bytes access.permitted env.cpu atomicity width offset omega
+          access.is_at access.not_empty access.fits_page
+
+    pub Wp-loadAt : {offset : Bits 64} {Then : Post (Bits width)}
+        → CanAccess env regs segment offset AccessKind.read address size
+        → CanPage env memory
+        → Then (ofNat width (load_bytes bytes size address)) regs memory
+        → Wp env (Access.loadAt atomicity segment offset width) regs memory Then
+    Wp-loadAt access can_page rest =
+        Wp_of_same_tree {other = Sem.lift _} (RunsTree-loadAt atomicity width omega access)
+          (Wp-Finds (Finds-CanAccess access can_page) rest)
+
+    -- The two halves of a vector, whose requests may interleave.
+    pub Wp_load_halves :
+        {find_low find_high : Sem (Bits 64)} {low high : Bits 64} {order faults : Choice}
+        {Then : Post (Bits width × Bits width)}
+        → Yields (context_of env) regs find_low low
+        → Yields (context_of env) regs find_high high
+        → CanAccess env regs segment low AccessKind.read address size
+        → CanAccess env regs segment high AccessKind.read (address + size) size
+        → CanPage env memory
+        → Then
+            (ofNat width (load_bytes bytes size address),
+              ofNat width (load_bytes bytes size (address + size)))
+            regs memory
+        → let half = λ (offset : Bits 64). Access.loadAt atomicity segment offset width in
+          Wp env
+            (inTurnUnder order faults (◌>>=◌ find_low half) (◌>>=◌ find_high half))
+            regs memory Then
+    unfolding inTurnUnder Sem.attempt
+    Wp_load_halves {order} {faults} {Then} finds_low finds_high can_low can_high can_page rest =
+        let half = λ (offset : Bits 64). Access.loadAt atomicity segment offset width in
+        let is_low =
+          Yields-detach (◌>>=◌ _ half) _
+            (bind_of_Yields finds_low half ∙ RunsTree-loadAt atomicity width omega can_low) in
+        let is_high =
+          Yields-detach (◌>>=◌ _ half) _
+            (bind_of_Yields finds_high half ∙ RunsTree-loadAt atomicity width omega can_high) in
+        let loads_low = Finds-CanAccess can_low can_page in
+        let loads_high = Finds-CanAccess can_high can_page in
+        Wp-bind (
+          Wp-shows faults (elim [
+            | true ↦ Wp-parUnder is_low is_high (
+                Wp-SharedWp (SharedWp-par order loads_low loads_high)
+                  λ _ _ unchanged found. rw (← unchanged.out) (rw (← found.0, ← found.1) at rest))
+            | false ↦ Wp-bind (
+                Wp-parUnder is_low
+                  (Yields-detach _ _ (bind_of_Yields is_high λ tree. Sem.lift (Prog.attempt tree)))
+                  (Wp-SharedWp (SharedWp-par order loads_low (SharedWp-attempt loads_high))
+                    λ both _ unchanged found.
+                      rw (← unchanged.out)
+                        (raise_or_return both.0 both.1 found.0 (rw (← unchanged.out) at found.1))))
+          ]))
+      where
+        raise_or_return : (first : Bits width) (second : Exception ⊎ Bits width)
+            → first ≡ ofNat width (load_bytes bytes size address)
+            → PagesOr env
+                (λ it _. it ≡ ofNat width (load_bytes bytes size (address + size)))
+                second memory
+            → Wp env
+                (elim second as (λ _. Sem (Bits width × Bits width)) [
+                  | inl fault ↦ Sem.raise fault
+                  | inr it ↦ Sem.pure (first, it)
+                ])
+                regs memory Then
+        raise_or_return _ (inl _) _ is_paging = Wp-raise is_paging
+        raise_or_return _ (inr _) is_low is_high = Wp-pure _ (rw (is_low, is_high) rest)
+
+    mod _ (kind : StoreKind) (is_ordered : IsOrdered kind) {is_written : ℕ → Bool} where
+      StoresAll-CanAccess : {offset : Bits 64} {first : ℕ} (goal : ℕ → ℕ) (value : Bits width)
+          → CanAccess env regs segment offset AccessKind.write first size
+          → CanFaultAfterStores env is_written memory
+          → ((index : ℕ) → index < size → is_written (first + index) ≡ true)
+          → ((index : ℕ) → index < size → toNat (lane value 8 index) ≡ goal (first + index))
+          → StoresAll env is_written goal first size
+              (Physical.storeLinear env.cpu atomicity kind
+                (user_access AccessKind.write)
+                offset value)
+              memory
+      StoresAll-CanAccess {offset} goal value access can_fault is_listed are_final =
+          StoresAll-storeLinear is_written goal access.permitted is_listed kind is_ordered value
+            are_final env.cpu atomicity offset omega access.is_at access.not_empty access.fits_page
+            can_fault
+
+      pub Wp-storeAt : {Then : Post Unit} {offset : Bits 64} (value : Bits width)
+          → CanAccess env regs segment offset AccessKind.write address size
+          → CanFaultAfterStores env is_written memory
+          → ((it : ℕ) → address ≤ it → it < address + size → is_written it ≡ true)
+          → ((new : Contents)
+              → HasBytes env (store_bytes bytes size address (toNat value)) new
+              → Then tt regs new)
+          → Wp env (Access.storeAt atomicity kind segment offset value) regs memory Then
+      Wp-storeAt value access can_fault is_listed rest =
+          let stores =
+            StoresAll-CanAccess (store_bytes bytes size address (toNat value)) value access
+              can_fault (λ index inside. is_listed (address + index) omega omega)
+              (toNat-lane-store_bytes bytes size address value) in
+          Wp_of_same_tree {other = Sem.lift _}
+            (RunsTree-storeAt atomicity width omega kind value access)
+            (Wp-StoresAll is_written size (toNat value) stores rest)
+
+      pub Wp_store_halves :
+          {Then : Post Unit} {find_low find_high : Sem (Bits 64)} {low high : Bits 64}
+          {order : Choice} {whole : ℕ} (value : Bits whole)
+          → Yields (context_of env) regs find_low low
+          → Yields (context_of env) regs find_high high
+          → CanAccess env regs segment low AccessKind.write address size
+          → CanAccess env regs segment high AccessKind.write (address + size) size
+          → CanFaultAfterStores env is_written memory
+          → ((it : ℕ) → address ≤ it → it < address + (size + size) → is_written it ≡ true)
+          → ((new : Contents)
+              → HasBytes env (store_bytes bytes (size + size) address (toNat value)) new
+              → Then tt regs new)
+          → let half = λ (index : ℕ) (offset : Bits 64).
+            Access.storeAt atomicity kind segment offset (lane value width index) in
+            Wp env
+              (Sem.void (Sem.parUnder order (◌>>=◌ find_low (half 0)) (◌>>=◌ find_high (half 1))))
+              regs memory Then
+      Wp_store_halves {order} value finds_low finds_high can_low can_high can_fault is_listed rest =
+          let goal = store_bytes bytes (size + size) address (toNat value) in
+          let half = λ (index : ℕ) (offset : Bits 64).
+            Access.storeAt atomicity kind segment offset (lane value width index) in
+          let is_low = Yields-detach (◌>>=◌ _ (half 0)) _ (
+            bind_of_Yields finds_low (half 0)
+            ∙ RunsTree-storeAt atomicity width omega kind _ can_low) in
+          let is_high = Yields-detach (◌>>=◌ _ (half 1)) _ (
+            bind_of_Yields finds_high (half 1)
+            ∙ RunsTree-storeAt atomicity width omega kind _ can_high) in
+          let is_final = toNat-lane-store_bytes bytes (size + size) address value in
+          let stores_low =
+            StoresAll-CanAccess goal (lane value width 0) can_low can_fault
+              (λ index inside. is_listed (address + index) omega omega)
+              λ index inside.
+                grind_qf only
+                  (lane-lane value width 8 size 0 index omega inside, is_final index omega) in
+          let stores_high =
+            StoresAll-CanAccess goal (lane value width 1) can_high can_fault
+              (λ index inside. is_listed (address + size + index) omega omega)
+              λ index inside. grind_qf only (lane-lane value width 8 size 1 index omega inside,
+                is_final (size + index) omega) in
+          Wp-void (
+            Wp-parUnder is_low is_high (
+              Wp-SharedWp (SharedWp-par order stores_low stores_high) λ _ new step stored.
+                rest new (
+                  HasBytes-store_bytes is_written (size + size) address (toNat value) has_bytes step
+                    λ index inside.
+                      by_order index size (stored.0 index)
+                        λ is_high. grind_qf only (is_high, stored.1 (index - size) omega))))

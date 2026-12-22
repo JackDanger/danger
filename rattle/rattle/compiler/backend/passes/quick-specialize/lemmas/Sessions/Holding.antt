@@ -1,0 +1,590 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each kind of change keeps what a specializer holds.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.specializer.specs.Internal.Core use
+    Bodies, Core, HasBodies, Links, Rest, Seen, lasting_in, with_bodies
+from Rattle.specializer.specs.Internal.Graph use
+    Adds, Develops, Follows, Given, Holds, IsDecoded, IsRecord, IsStock, IsWaiting, Moves, Opens,
+    ReadsOnce, Steps, StoreGrows
+from Rattle.specializer.specs.Internal.Links use AreLinked
+from Rattle.specializer.specs.Internal.Results use CanAdd
+from Rattle.specializer.specs.Internal.Terms.Meaning use has_record
+use Rattle.specializer.specs.Internal.Terms.Steps as Terms
+from Rattle.specializer.specs.Internal.Terms.Steps use Grows, IsBefore, SetsRecord
+from Rattle.specializer.specs.Internal.Terms.Table use IsTable, graph_of, no_index
+from Rattle.specializer.specs.Lemmas.Sessions.Lending use lent_before
+from Rattle.specializer.specs.Lemmas.Sessions.Records use
+    QueuesNone, decoded_lasts, develops_itself, fixed_lasts, follows_itself, follows_twice,
+    links_last, owes_the_same, reads_last, record_lasts, same_store, same_terms, still_stock,
+    terms_grow, values_last, waiting_lasts
+from Rattle.specializer.specs.Lemmas.Terms.Growing use
+    head_at, lasts_itself, same_shapes, still_callee, still_function
+from Rattle.specializer.specs.Lemmas.Terms.Lists use
+    at_below, at_end, at_other, at_set, before_both, before_itself, before_more, before_same,
+    front_or_end, is_below, no_shorter, none_beyond, same_found, same_or_set, still_at
+from Rattle.specializer.specs.Lending use LendsMore
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, graph-Record as Record, graph-Template as Template, lender-Lender as Lender,
+    terms-Node as Node
+from RattleDenotation.Program use Program
+from RattleLists.Cases use same_or_not
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length, length-append, length-set, set
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none as None, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Steps compose
+
+pub stays : (it : Core) {P : Program → Type 0}
+    → ((program : Program) → Holds it program → P program)
+    → Steps it it P
+stays it holds = record { at = λ program held _. (held, follows_itself it, holds program held) }
+
+pub then : {a b c : Core} {P Q R : Program → Type 0}
+    → Steps a b P
+    → Steps b c Q
+    → ((program : Program) → Holds b program → Follows b c → P program → Q program → R program)
+    → Steps a c R
+then first second both = record {
+  at = λ program held _.
+      let (middle, follows, p) = first.at program held tt in
+      let (last, follows_too, q) = second.at program middle tt in
+      (last, follows_twice follows follows_too, both program middle follows_too p q);
+}
+
+-- The second step's premise follows from the first step.
+pub then_given : {a b c : Core} {P Premise Q R : Program → Type 0}
+    → Steps a b P
+    → Given b c Premise Q
+    → ((program : Program) → Holds a program → Holds b program → P program → Premise program)
+    → ((program : Program) → Holds b program → Follows b c → P program → Q program → R program)
+    → Steps a c R
+then_given first second premise both = record {
+  at = λ program held _.
+      let (middle, follows, p) = first.at program held tt in
+      let (last, follows_too, q) = second.at program middle (premise program held middle p) in
+      (last, follows_twice follows follows_too, both program middle follows_too p q);
+}
+
+pub gives : {a b : Core} {P Q : Program → Type 0}
+    → Steps a b P
+    → ((program : Program)
+        → Holds a program
+        → Holds b program
+        → Follows a b
+        → P program
+        → Q program)
+    → Steps a b Q
+gives it implies = record {
+  at = λ program held _.
+      let (after, follows, p) = it.at program held tt in
+      (after, follows, implies program held after follows p);
+}
+
+pub opens : {a b : Core} {IsLent P : Program → Type 0}
+    → b.rest.lasting ≡ a.rest.lasting
+    → Steps a b P
+    → Given a b
+        (λ program. (a.rest.lasting ≡ None) × IsLent program)
+        λ program. (b.rest.lasting ≡ None) × P program
+opens same steps = record {
+  at = λ program held (is_open, _).
+      let (after, follows, p) = steps.at program held tt in (after, follows, (same ∙ is_open, p));
+}
+
+-- The second step may have borrowed more.
+pub goes_on : {early late : Lender} {a b c : Core} {P Q : Program → Type 0}
+    → LendsMore early late
+    → Opens early a b P
+    → Opens late b c Q
+    → Opens late a c λ _. Unit
+goes_on more first second = record {
+  at = λ program held (is_open, lent).
+      let (middle, follows, (still, _)) = first.at program held (is_open, lent_before more lent) in
+      let (last, follows_too, (is, _)) = second.at program middle (still, lent) in
+      (last, follows_twice follows follows_too, (is, tt));
+}
+
+pub adds_nothing : (it : Core) → Adds it it
+adds_nothing _ = record { records = before_itself _; evaluated = refl; visits = refl }
+
+pub adds_twice : {a b c : Core} → Adds a b → Adds b c → Adds a c
+adds_twice p q = record {
+  records = before_both p.records q.records;
+  evaluated = q.evaluated ∙ p.evaluated;
+  visits = q.visits ∙ p.visits;
+}
+
+pub adds_then :
+    {a b c : Core} → Steps a b (λ _. Adds a b) → Steps b c (λ _. Adds b c) → Steps a c λ _. Adds a c
+adds_then first second = then first second λ _ _ _. adds_twice
+
+-- ## Other bodies
+
+pub holds_with : {it : Core} {program : Program} (bodies : Bodies)
+    → Holds it program
+    → Holds it (with_bodies program bodies)
+holds_with _ held = record {
+  table = held.table;
+  stock = held.stock;
+  are_few = held.are_few;
+  records = λ id own found.
+      let it = held.records id own found in
+      record {
+        placed = it.placed;
+        values = it.values;
+        code = λ is_set.
+            let has = it.code is_set in
+            record { code = has.code; has_code = has.has_code; is_finished = has.is_finished };
+        was_explored = it.was_explored;
+        is_bought = it.is_bought;
+        fixed = it.fixed;
+      };
+  memos = held.memos;
+  templates = λ item template found is_set.
+      let it = held.templates item template found is_set in
+      record {
+        id = it.id;
+        has_id = it.has_id;
+        code = it.code;
+        has_code = it.has_code;
+        lists_terms = it.lists_terms;
+        lists_sites = it.lists_sites;
+        covers_calls = it.covers_calls;
+        seen = it.seen;
+        stands = it.stands;
+        is_template = it.is_template;
+      };
+  have_items = held.have_items;
+  read = held.read;
+  queue = λ entry listed.
+      let it = held.queue entry listed in
+      record { own = it.own; is_listed = it.is_listed; is_bought = it.is_bought };
+  links = held.links;
+}
+
+-- The same program, with each body that has been read.
+pub with_own_bodies : {it : Core} {program : Program}
+    → Holds it program
+    → (bodies : Bodies) × Holds it (with_bodies program bodies)
+      × HasBodies it (with_bodies program bodies)
+with_own_bodies held = (held.read.bodies, holds_with held.read.bodies held, held.read.has_each)
+
+-- ## What is new has to be shown
+
+abbrev pub HasMemos : Core → Type 0
+HasMemos it =
+    (term : ℕ) (node : Node)
+    → get_elem? it.terms.nodes term ≡ some node
+    → has_record node.kind ≡ true
+    → ¬ (node.memo ≡ no_index)
+    → (own : Record) × (get_elem? it.records node.memo ≡ some own) × (own.term ≡ term)
+
+pub record IsChange (old new : Core) (program : Program) : Type 1 where
+  pub moves : Moves old new
+  pub table : IsTable program.declarations new.terms
+  pub stock : IsStock program.declarations (graph_of new.terms) new.rest.store
+  pub are_few : length new.records ≤ no_index
+  pub records : (id : ℕ) (own : Record)
+      → get_elem? new.records id ≡ some own
+      → (get_elem? old.records id ≡ some own) ⊎ IsRecord new program id own
+  pub memos : HasMemos new
+  pub templates : (item : ℕ) (template : Template)
+      → get_elem? new.templates item ≡ some template
+      → ¬ (template.code ≡ no_index)
+      → (get_elem? old.templates item ≡ some template) ⊎ IsDecoded new program item template
+  pub have_items : length new.templates ≤ length new.terms.items
+  pub read : (new.read ≡ old.read) ⊎ ReadsOnce new
+  pub queue :
+      (entry : ℕ) → IsIn entry new.queue → IsIn entry old.queue ⊎ IsWaiting new program entry
+  pub links : AreLinked new.terms new.records new.links
+
+pub still_holds : {old new : Core} {program : Program}
+    → Holds old program
+    → IsChange old new program
+    → Holds new program
+still_holds {new = new} held it = record {
+  table = it.table;
+  stock = it.stock;
+  are_few = it.are_few;
+  records = λ id own found. elim (it.records id own found) [
+    | inl was ↦
+        record_lasts held.are_few it.moves
+          (λ unset. omega only (unset, it.are_few, is_below new.records id found))
+          (held.records id own was)
+    | inr is ↦ is
+  ];
+  memos = it.memos;
+  templates = λ item template found is_set. elim (it.templates item template found is_set) [
+    | inl was ↦ decoded_lasts held.are_few it.moves (held.templates item template was is_set)
+    | inr is ↦ is
+  ];
+  have_items = it.have_items;
+  read = elim it.read [ inl same ↦ reads_last held.are_few it.moves same held.read | inr is ↦ is ];
+  queue = λ entry listed. elim (it.queue entry listed) [
+    | inl was ↦ waiting_lasts held.are_few it.moves (held.queue entry was)
+    | inr is ↦ is
+  ];
+  links = it.links;
+}
+
+pub quiet_change : {old new : Core} {program : Program}
+    → Holds old program
+    → IsChange old new program
+    → new.queue ≡ old.queue
+    → QueuesNone old.records new.records
+    → Holds new program × Follows old new
+quiet_change held it same_queue quiet =
+    let after = still_holds held it in
+    (after, record { moves = it.moves; owes = owes_the_same held after it.moves same_queue quiet })
+
+queues_none : (records : List Record) → QueuesNone records records
+queues_none _ _ later found = inr (later, found, refl)
+
+-- ## Terms, the store and the values grow
+
+pub writes : {old : Core} {program : Program} (rest : Rest) (terms : Terms) (evaluated : List ℕ)
+    → let new = record old { rest = rest; terms = terms; evaluated = evaluated } in
+      Holds old program
+      → IsTable program.declarations terms × Grows old.terms terms
+      → StoreGrows (lasting_in old) (lasting_in new)
+      → IsStock program.declarations (graph_of terms) rest.store
+      → IsBefore old.rest.sites rest.sites
+      → IsBefore old.evaluated evaluated
+      → Holds new program × Follows old new
+writes {old} rest terms evaluated held (table, grows) store flags sites more =
+    let moves : Moves old (record old { rest = rest; terms = terms; evaluated = evaluated }) =
+      record {
+        crate_id = refl;
+        terms = terms_grow grows;
+        store = store;
+        sites = sites;
+        read = before_itself _;
+        codes = before_itself _;
+        evaluated = more;
+        templates = λ _ _ found _. found;
+        template_count = omega only;
+        records = λ _ own found. (own, found, develops_itself own);
+      } in
+    quiet_change held
+      (record {
+        moves = moves;
+        table = table;
+        stock = flags;
+        are_few = held.are_few;
+        records = λ _ _ found. inl found;
+        memos = λ term node found has is_set. elim (grows.new_nodes term node found has) [
+          | inl inside ↦
+              let (earlier, was) = at_below old.terms.nodes term inside in
+              let (later, is, lasts, keeps) = grows.nodes term earlier was in
+              let same = same_found is found in
+              let had : has_record earlier.kind ≡ true = rw (← lasts.kind, same) has in
+              let memo : node.memo ≡ earlier.memo = rw (← same) (keeps had) in
+              rw memo (held.memos term earlier was had λ unset. is_set (memo ∙ unset))
+          | inr unset ↦ absurd (is_set unset)
+        ];
+        templates = λ _ _ found _. inl found;
+        have_items = omega only (held.have_items, no_shorter grows.items);
+        read = inl refl;
+        queue = λ _ listed. inl listed;
+        links = links_last held moves;
+      })
+      refl (queues_none old.records)
+
+pub on_terms : (old : Core) {terms : Terms} {P : _} {Q : Program → Type 0}
+    → Terms.Steps old.terms terms P
+    → ((program : Program)
+        → Holds old program
+        → Holds (record old { terms = terms }) program
+        → P program.declarations
+        → Q program)
+    → Steps old (record old { terms = terms }) Q
+on_terms old {terms} steps implies = record {
+  at = λ program held _.
+      let (table, grows, p) = steps.at program.declarations held.table in
+      let (after, follows) =
+        writes old.rest terms old.evaluated held (table, grows) (same_store _)
+          (still_stock grows held.stock) (before_itself _) (before_itself _) in
+      (after, follows, implies program held after p);
+}
+
+-- ## Records
+
+pub adds_record : (old : Core) {terms : Terms} (own : Record)
+    → let new = record old { terms = terms; records = old.records ++ [ own ] } in
+      let id = length old.records in
+      (sets : SetsRecord old.terms terms own.term id)
+      → id < no_index
+      → Given old new
+          (λ program. CanAdd old program.declarations own)
+          λ _. Adds old new × (get_elem? new.records id ≡ some own)
+adds_record old {terms} own sets is_few = record {
+  at = λ program held can.
+      let new = record old { terms = terms; records = old.records ++ [ own ] } in
+      let id = length old.records in
+      let (unmarked, is_unmarked, has, was_none) = can.had_none in
+      let had_none : sets.node.memo ≡ no_index = rw (same_found sets.was is_unmarked) was_none in
+      let marked = record sets.node { memo = id } in
+      let nodes : terms.nodes ≡ set old.terms.nodes own.term marked = sets.nodes in
+      let is_marked : get_elem? terms.nodes own.term ≡ some marked =
+        rw nodes (at_set _ _ marked (is_below old.terms.nodes own.term sets.was)) in
+      let more = before_more [ own ] refl in
+      let moves : Moves old new = record {
+        crate_id = refl;
+        terms = record {
+          graph = before_same sets.graph;
+          items = before_same sets.same.1;
+          shapes = same_shapes sets.same.2;
+          nodes = λ term node found. elim (same_or_not term own.term) [
+            | inl same ↦
+                let is_own : node ≡ sets.node = same_found found (rw same sets.was) in
+                (marked, rw same is_marked,
+                  rw is_own (record {
+                    kind = refl;
+                    payload = refl;
+                    arguments = refl;
+                    is_open = refl;
+                    hash = refl;
+                    depth = refl;
+                  }),
+                  λ _ is_set. absurd (is_set (rw is_own had_none)))
+            | inr differs ↦ (node, rw nodes (at_other _ _ _ marked differs ∙ found),
+                lasts_itself node, λ _ _. refl)
+          ];
+        };
+        store = same_store _;
+        sites = before_itself _;
+        read = before_itself _;
+        codes = before_itself _;
+        evaluated = before_itself _;
+        templates = λ _ _ found _. found;
+        template_count = omega only;
+        records = λ other it found. (it, still_at other more found, develops_itself it);
+      } in
+      let table =
+        sets.table program.declarations (rw (same_found sets.was is_unmarked) has) held.table in
+      let (function, has_function, lasts, _) =
+        moves.terms.nodes own.instance can.function can.has_function in
+      let (head, has_head, is_callee) = can.is_callee in
+      let is_new : IsRecord new program id own = record {
+        placed = record {
+          node = marked;
+          has_node = is_marked;
+          is_callee = rw (same_found has_head (head_at old.terms own.term sets.was)) at is_callee;
+          points_back = refl;
+          function = function;
+          has_function = has_function;
+          is_function = lasts.kind ∙ can.is_function;
+          has_template = rw lasts.payload can.has_template;
+          callee = can.callee;
+          has_callee = still_function moves.terms.graph own.instance can.has_callee;
+          calls = still_callee old.terms terms own.term moves.terms.graph can.calls;
+        };
+        values = λ usable. values_last held.are_few moves (can.values usable);
+        code = λ is_set. absurd (is_set can.is_blank.0);
+        was_explored = can.was_explored;
+        is_bought = can.is_bought;
+        fixed =
+            λ usable. fixed_lasts held.are_few moves (can.values usable).found (can.fixed usable);
+      } in
+      let (after, follows) =
+        quiet_change held
+          (record {
+            moves = moves;
+            table = table;
+            stock = rw sets.graph held.stock;
+            are_few = omega only (is_few, length-append old.records [ own ]);
+            records = λ other it found. elim (front_or_end old.records own other found) [
+              | inl was ↦ inl was
+              | inr (last, same) ↦ inr (rw (last, ← same) is_new)
+            ];
+            memos = λ term node found has is_set.
+                elim (same_or_set old.terms.nodes own.term term marked (rw nodes at found)) [
+                  | inl (same, is) ↦ (own, rw (← is) (at_end old.records own), sym same)
+                  | inr (_, was) ↦
+                      let (it, listed, has_term) = held.memos term node was has is_set in
+                      (it, still_at node.memo more listed, has_term)
+                ];
+            templates = λ _ _ found _. inl found;
+            have_items = omega only (held.have_items, no_shorter moves.terms.items);
+            read = inl refl;
+            queue = λ _ listed. inl listed;
+            links = links_last held moves;
+          })
+          refl
+          λ other it found. elim (front_or_end old.records own other found) [
+            | inl was ↦ inr (it, was, refl)
+            | inr (last, same) ↦
+                inl (rw (← same) can.is_blank.1, none_beyond old.records other (omega only last))
+          ] in
+      (after, follows, (record { records = more; evaluated = refl; visits = refl },
+        at_end old.records own));
+}
+
+pub replaces_record :
+    {old : Core} {program : Program} (id : ℕ) (own later : Record) (codes : List Code)
+    (queue : List ℕ)
+    → let new = record old { records = set old.records id later; codes = codes; queue = queue } in
+      Holds old program
+      → get_elem? old.records id ≡ some own
+      → Develops own later
+      → IsBefore old.codes codes
+      → (Moves old new → IsRecord new program id later)
+      → ((entry : ℕ) → IsIn entry queue → IsIn entry old.queue ⊎ IsWaiting new program entry)
+      → IsChange old new program
+replaces_record {old} id own later codes queue held was develops more is_record waits =
+    let new = record old { records = set old.records id later; codes = codes; queue = queue } in
+    let is_set = at_set old.records id later (is_below old.records id was) in
+    let moves : Moves old new = record {
+      crate_id = refl;
+      terms = same_terms _;
+      store = same_store _;
+      sites = before_itself _;
+      read = before_itself _;
+      codes = more;
+      evaluated = before_itself _;
+      templates = λ _ _ found _. found;
+      template_count = omega only;
+      records = λ other it found. elim (same_or_not other id) [
+        | inl same ↦ (later, rw same is_set, rw (same_found (rw same at found) was) develops)
+        | inr differs ↦
+            (it, at_other old.records id other later differs ∙ found, develops_itself it)
+      ];
+    } in
+    record {
+      moves = moves;
+      table = held.table;
+      stock = held.stock;
+      are_few = omega only (held.are_few, length-set old.records id later);
+      records = λ other it found. elim (same_or_set old.records id other later found) [
+        | inl (same, is) ↦ inr (rw (same, ← is) (is_record moves))
+        | inr (_, earlier) ↦ inl earlier
+      ];
+      memos = λ term node found has is_index.
+          let (it, listed, has_term) = held.memos term node found has is_index in
+          let (after, stays, develops) = moves.records node.memo it listed in
+          (after, stays, develops.term ∙ has_term);
+      templates = λ _ _ found _. inl found;
+      have_items = held.have_items;
+      read = inl refl;
+      queue = waits;
+      links = links_last held moves;
+    }
+
+pub replaces_quietly :
+    {old : Core} {program : Program} (id : ℕ) (own later : Record) (codes : List Code)
+    → let new = record old { records = set old.records id later; codes = codes } in
+      Holds old program
+      → get_elem? old.records id ≡ some own
+      → Develops own later × (later.is_queued ≡ own.is_queued)
+      → IsBefore old.codes codes
+      → (Moves old new → IsRecord new program id later)
+      → Holds new program × Follows old new
+replaces_quietly {old} id own later codes held was (develops, same) more is_record =
+    quiet_change held
+      (replaces_record id own later codes old.queue held was develops more is_record
+        λ _ listed. inl listed)
+      refl
+      λ other it found. elim (same_or_set old.records id other later found) [
+        | inl (here, is) ↦ inr (own, rw here was, rw (← is) same)
+        | inr (_, earlier) ↦ inr (it, earlier, refl)
+      ]
+
+-- ## Templates
+
+pub changes_templates :
+    {old : Core} {program : Program} (templates : List Template) (codes : List Code)
+    (read : List (ℕ × Seen))
+    → let new = record old { templates = templates; codes = codes; read = read } in
+      Holds old program
+      → IsBefore old.codes codes × IsBefore old.read read
+      → (length old.templates ≤ length templates) × (length templates ≤ length old.terms.items)
+      → ((item : ℕ) (template : Template)
+          → get_elem? old.templates item ≡ some template
+          → ¬ (template.code ≡ no_index)
+          → get_elem? templates item ≡ some template)
+      → ((item : ℕ) (template : Template)
+          → get_elem? templates item ≡ some template
+          → ¬ (template.code ≡ no_index)
+          → (get_elem? old.templates item ≡ some template) ⊎ IsDecoded new program item template)
+      → (Moves old new → (read ≡ old.read) ⊎ ReadsOnce new)
+      → Holds new program × Follows old new
+changes_templates {old} templates all bodies held (codes, read) (more, few) kept added once =
+    let moves : Moves old (record old { templates = templates; codes = all; read = bodies }) =
+      record {
+        crate_id = refl;
+        terms = same_terms _;
+        store = same_store _;
+        sites = before_itself _;
+        read = read;
+        codes = codes;
+        evaluated = before_itself _;
+        templates = kept;
+        template_count = more;
+        records = λ _ own found. (own, found, develops_itself own);
+      } in
+    quiet_change held
+      (record {
+        moves = moves;
+        table = held.table;
+        stock = held.stock;
+        are_few = held.are_few;
+        records = λ _ _ found. inl found;
+        memos = held.memos;
+        templates = added;
+        have_items = few;
+        read = once moves;
+        queue = λ _ listed. inl listed;
+        links = links_last held moves;
+      })
+      refl (queues_none old.records)
+
+-- ## Links
+
+pub relinked : {old : Core} {program : Program} {links : Links}
+    → Holds old program
+    → AreLinked old.terms old.records links
+    → Holds (record old { links = links }) program × Follows old (record old { links = links })
+relinked {old} held linked =
+    quiet_change held
+      (record {
+        moves = record {
+          crate_id = refl;
+          terms = same_terms _;
+          store = same_store _;
+          sites = before_itself _;
+          read = before_itself _;
+          codes = before_itself _;
+          evaluated = before_itself _;
+          templates = λ _ _ found _. found;
+          template_count = omega only;
+          records = λ _ own found. (own, found, develops_itself own);
+        };
+        table = held.table;
+        stock = held.stock;
+        are_few = held.are_few;
+        records = λ _ _ found. inl found;
+        memos = held.memos;
+        templates = λ _ _ found _. inl found;
+        have_items = held.have_items;
+        read = inl refl;
+        queue = λ _ listed. inl listed;
+        links = linked;
+      })
+      refl (queues_none old.records)
+
+pub relinks : (old : Core) (links : Links) {P : Program → Type 0}
+    → ((program : Program) → Holds old program → AreLinked old.terms old.records links × P program)
+    → Steps old (record old { links = links }) P
+relinks _ _ are_linked = record {
+  at = λ program held _.
+      let (linked, p) = are_linked program held in
+      let (after, follows) = relinked held linked in (after, follows, p);
+}

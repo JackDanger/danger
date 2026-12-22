@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What other threads and the kernel leave true of a thread in user mode.
+
+from Prim.Native.Nat use ℕ
+from Rattle.x86_processor.specs.Instruction use Host, Registers, grants, physical
+from Rattle.x86_processor.specs.Lemmas.Entry use clobber_is_harmless
+from Rattle.x86_processor.specs.Lemmas.User.Alone use granted_has_right
+from Rattle.x86_processor.specs.Lemmas.User.Executing use
+    HasStablePages, alone_has_rights, code_has_rights
+from Rattle.x86_processor.specs.Lemmas.User.Matches use AreValid, has_right
+from Rattle.x86_processor.specs.Lemmas.User.Thread use
+    InAttempt, InUserMode, IsBetween, IsRunning, Needs, after_last_access, before_instruction,
+    before_retry, for_entry, for_instruction, in_entry, in_instruction, is_between, pages_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Log, lets_read, lets_write
+from RattleThreads.Machine use Host as Executable, MayBeAlone, Process, Task
+from RattleThreads.Runs use IsSound
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Machine.Prog use Prog
+from X86.State.Regs use Regs, UserRegs
+from X86.State.Translation use AccessKind
+from X86User.Machine.Entry use clobber
+from X86User.Machine.Interface use Interface
+from X86User.Machine.UserMachine use Thread
+from std.Bool use Bool, true, ◌||◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+with_frames :
+    {machine : Host} {image : Image} {frame_of : ℕ → ℕ} {rights : Rights} {last : Cpu Registers}
+    {current : ℕ → ℕ} {saved : Regs} {may_page has_accessed : Bool} {rest : Prog Regs} (new : ℕ → ℕ)
+    → ((address : ℕ)
+        → grants image rights AccessKind.read address ≡ true
+        → physical new address ≡ physical frame_of address)
+    → InAttempt machine image frame_of rights last current saved may_page rest has_accessed
+    → InAttempt machine image new rights last current saved may_page rest has_accessed
+with_frames new same inside = record {
+  attempt = inside.attempt;
+  paging = inside.paging;
+  contents = inside.contents;
+  gets = inside.gets;
+  same_frames = λ address may. inside.same_frames address may ∙ sym (same address may);
+  holds = λ address may.
+      ap (λ it. toNat (Table.get inside.contents it)) (same address may) ∙ inside.holds address may;
+}
+
+stable_pages :
+    (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) (frame_of : ℕ → ℕ)
+    (is_spare mapped : ℕ → Bool) {stable : ℕ → Bool}
+    → AreValid (pages_of machine abi host frame_of is_spare mapped)
+    → ((address : ℕ) → stable address ≡ true → mapped address ≡ true)
+    → HasStablePages machine abi host frame_of is_spare mapped stable
+stable_pages _ _ _ _ _ _ valid within = record { are_valid = valid; are_mapped = within }
+
+mod _ (machine : Host) (abi : Abi) (host : Executable (x86 machine abi)) where
+  mod _ {stable : ℕ → Bool} (new_stable : ℕ → Bool)
+      (shrinks : (address : ℕ) → new_stable address ≡ true → stable address ≡ true) where
+    alone_before : {start : Registers} {log : Log} {rights : Rights} {bytes : ℕ → ℕ}
+        → MayBeAlone host new_stable start log rights bytes
+        → MayBeAlone host stable start log rights bytes
+    alone_before {rights} alone =
+        let reading : (address : ℕ)
+            → lets_read rights address ≡ true
+            → host.is_loaded address || stable address ≡ true =
+          λ address may. grind_qf only (alone.can_read address may, shrinks address) in
+        let writing : (address : ℕ)
+            → lets_write rights address ≡ true
+            → host.is_loaded_writable address || stable address ≡ true =
+          λ address may. grind_qf only (alone.can_write address may, shrinks address) in
+        assumption (reading, writing, alone)
+
+    pub still_needs : {kind : AccessKind} {address : ℕ} {task : Task (x86 machine abi)}
+        → Needs machine abi host stable kind address task
+        → Needs machine abi host new_stable kind address task
+    still_needs (for_entry may) = for_entry may
+    still_needs (for_instruction may) =
+        for_instruction λ rights bytes alone. may rights bytes (alone_before alone)
+
+    -- Pages come and go, but the stable ones stay where they are.
+    mod _ {frame_of : ℕ → ℕ} {mapped : ℕ → Bool} (new_frame_of : ℕ → ℕ) (new_mapped : ℕ → Bool)
+        (remain : (address : ℕ)
+          → new_stable address ≡ true
+          → mapped address ≡ true
+          → new_mapped address ≡ true) where
+      pub still_between : {u : UserRegs} {task : Task (x86 machine abi)}
+          → IsBetween machine abi host frame_of mapped stable u task
+          → IsBetween machine abi host new_frame_of new_mapped new_stable u task
+      still_between (before_instruction ordinary may) = before_instruction ordinary may
+      still_between (before_retry ordinary may within retries) =
+          before_retry ordinary may
+            (λ address kept. remain address kept (within address (shrinks address kept)))
+            λ rights bytes alone. retries rights bytes (alone_before alone)
+
+      mod _ (is_spare : ℕ → Bool)
+          (valid : AreValid (pages_of machine abi host frame_of is_spare mapped))
+          (new_spare : ℕ → Bool)
+          (new_valid : AreValid (pages_of machine abi host new_frame_of new_spare new_mapped))
+          (unmoved : (address : ℕ)
+            → host.is_loaded address || mapped address ≡ true
+            → host.is_loaded address || new_mapped address ≡ true
+            → physical new_frame_of address ≡ physical frame_of address) where
+        still_running :
+            {saved : Regs} {delayed has_retired : Bool} {rest : Prog Regs}
+            {task : Task (x86 machine abi)}
+            → IsRunning machine abi host frame_of mapped stable saved delayed rest task has_retired
+            → IsRunning machine abi host new_frame_of new_mapped new_stable saved delayed rest task
+                has_retired
+        still_running (in_instruction within each) =
+            in_instruction
+              (λ address kept. remain address kept (within address (shrinks address kept)))
+              λ rights bytes may_page alone paging.
+                let old = each rights bytes may_page (alone_before alone) paging in
+                record {
+                  last = old.last;
+                  retries = old.retries;
+                  has_accessed = old.has_accessed;
+                  inside =
+                      with_frames new_frame_of
+                        (λ address may.
+                          unmoved address
+                            ((alone_has_rights
+                                (stable_pages machine abi host frame_of is_spare mapped valid
+                                  within)
+                                (alone_before alone)).to_read
+                              address may)
+                            ((alone_has_rights
+                                (stable_pages machine abi host new_frame_of new_spare new_mapped
+                                  {stable = new_stable} new_valid
+                                  λ other kept.
+                                    remain other kept (within other (shrinks other kept)))
+                                alone).to_read
+                              address may))
+                        old.inside;
+                  tame = old.tame;
+                  is_plain = old.is_plain;
+                }
+        still_running (in_entry cpu service asks is_entry each) =
+            in_entry cpu service asks is_entry λ may_page paging.
+              with_frames new_frame_of
+                (λ address may.
+                  unmoved address ((code_has_rights valid).to_read address may)
+                    ((code_has_rights new_valid).to_read address may))
+                (each may_page paging)
+        still_running (after_last_access ordinary in_user unchanged) =
+            after_last_access ordinary in_user unchanged
+
+        pub still_in_user_mode :
+            {I : Interface} {κ : Type 0} {thread : Thread I κ} {task : Task (x86 machine abi)}
+            {has_retired : Bool}
+            → InUserMode machine abi host frame_of mapped stable thread task has_retired
+            → InUserMode machine abi host new_frame_of new_mapped new_stable thread task has_retired
+        still_in_user_mode (is_between between) = is_between (still_between between)
+        still_in_user_mode (InUserMode.is_running inside) =
+            InUserMode.is_running (still_running inside)
+        still_in_user_mode (InUserMode.is_fetching service asks is_outside ordinary fetching) =
+            InUserMode.is_fetching service asks is_outside ordinary fetching
+
+  mod _ {frame_of : ℕ → ℕ} {mapped stable : ℕ → Bool} {u : UserRegs} where
+    pub between_after_clobber : {task : Task (x86 machine abi)} (junk : Bits 896)
+        → IsBetween machine abi host frame_of mapped stable u task
+        → IsBetween machine abi host frame_of mapped stable (clobber u junk) task
+    unfolding clobber
+    between_after_clobber junk (before_instruction ordinary may) =
+        let kept = clobber_is_harmless u junk ordinary in before_instruction kept.0 (kept.1 _ may)
+    between_after_clobber junk (before_retry ordinary may within retries) =
+        let kept = clobber_is_harmless u junk ordinary in
+        before_retry kept.0 (kept.1 _ may) within retries
+
+  mod _ {frame_of : ℕ → ℕ} {is_spare : ℕ → Bool} {now : Process (x86 machine abi)} {id : ThreadId}
+      (sound : IsSound host now id)
+      (valid : AreValid (pages_of machine abi host frame_of is_spare now.mapped)) where
+    -- With `HasPages.looks_up`, the kernel finds the page that the thread faulted on.
+    pub needed_is_mapped :
+        {u : UserRegs} {kind : AccessKind} {address : ℕ} (task : Task (x86 machine abi))
+        → now.tasks id ≡ task
+        → Needs machine abi host (now.stable id) kind address task
+        → IsBetween machine abi host frame_of now.mapped (now.stable id) u task
+        → has_right (pages_of machine abi host frame_of is_spare now.mapped) kind address ≡ true
+    needed_is_mapped {kind} {address} _ _ (for_entry may) _ =
+        granted_has_right (code_has_rights valid) kind address may
+    needed_is_mapped {kind} {address} _ is_task (for_instruction may) (before_retry _ _ within _) =
+        let witness = sound.instruction _ _ is_task in
+        granted_has_right
+          (alone_has_rights
+            (stable_pages machine abi host frame_of is_spare now.mapped valid within) witness.2)
+          kind address (may _ _ witness.2)

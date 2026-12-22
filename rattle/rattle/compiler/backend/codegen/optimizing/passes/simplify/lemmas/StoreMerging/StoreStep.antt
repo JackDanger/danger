@@ -1,0 +1,269 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One merge of two stores keeps the function, graph by graph: a walk, a fused store, a swept line
+-- and a dropped Nop.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.bits_theory.specs.Lemmas.Loops use either
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code, End, Graph, Line
+from Rattle.mid.specs.Tags.Inst use the_tag
+from Rattle.mid.types use Addr, Operand
+from Rattle.simplify.specs.Lemmas.StoreMerging.StoreWalk use stored
+from Rattle.simplify.specs.Lemmas.StoreMerging.Tracing use inst_of
+from Rattle.simplify.specs.Lemmas.Walking.Blocks.Spread use Spread, sp_end, sp_same
+from Rattle.simplify.specs.Lemmas.Walking.Edges.ScopedRows use NoMove, ReadsAt, Rows
+from Rattle.simplify_theory.specs.Uses use of_addr
+from Rattle.walk_theory.specs.Defined use Scoped
+from Rattle.walk_theory.specs.Formed use LineAt, Names, Starts, WrittenAt, line, param, skeleton
+from Rattle.walk_theory.specs.Walked use Above, writes, ◌∈◌
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, length-append
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- a list with two lines changed
+pub one_at : (pre post : List Line) (x x' z : Line) (i : ℕ)
+    → get_elem? (pre ++ (x' ∷ post)) i ≡ some z
+    → (get_elem? (pre ++ (x ∷ post)) i ≡ some z) ⊎ ((i ≡ length pre) × (z ≡ x'))
+one_at [] post x x' z zero e = inr (refl, sym (some-injective x' z e))
+one_at [] post x x' z (suc i) e = inl e
+one_at (l ∷ ls) post x x' z zero e = inl e
+one_at (l ∷ ls) post x x' z (suc i) e =
+    ⊎_elim (λ u. inl u) (λ v. inr (rw v.0 omega, v.1)) (one_at ls post x x' z i e)
+
+pub two_at : (pre mid post : List Line) (x x' y y' z : Line) (i : ℕ)
+    → get_elem? (pre ++ (x' ∷ (mid ++ (y' ∷ post)))) i ≡ some z
+    → (get_elem? (pre ++ (x ∷ (mid ++ (y ∷ post)))) i ≡ some z)
+      ⊎ (((i ≡ length pre) × (z ≡ x')) ⊎ ((i ≡ length pre + 1 + length mid) × (z ≡ y')))
+two_at pre mid post x x' y y' z i e =
+    ⊎_elim
+      (λ u.
+        ⊎_elim (λ v. inl (rw (append_assoc pre (x ∷ mid) (y ∷ post)) at v))
+          (λ v. inr (inr (omega (v.0, length-append pre (x ∷ mid)), v.1)))
+          (one_at (pre ++ (x ∷ mid)) post y y' z i (rw (append_assoc pre (x ∷ mid) (y' ∷ post)) u)))
+      (λ v. inr (inl v)) (one_at pre (mid ++ (y' ∷ post)) x x' z i e)
+
+-- the same lines before a spread
+pub sp_after :
+    {d : ℕ} {hs ls : List Line} (xs : List Line) → Spread d hs ls → Spread d (xs ++ hs) (xs ++ ls)
+sp_after [] s = s
+sp_after (x ∷ xs) s = sp_same x (sp_after xs s)
+
+pub sp_stay : {d : ℕ} (ls : List Line) → Spread d ls ls
+sp_stay [] = sp_end
+sp_stay (x ∷ xs) = sp_same x (sp_stay xs)
+
+pub at_length :
+    (xs : List Line) (y : Line) (ys : List Line) → get_elem? (xs ++ (y ∷ ys)) (length xs) ≡ some y
+at_length [] y ys = refl
+at_length (x ∷ xs) y ys = at_length xs y ys
+
+-- what a store of another operand reads
+addr_or : (a : Addr) (s S o : Operand) → o ∈ of_addr a (S ∷ []) → (o ∈ of_addr a [ s ]) ⊎ (o ≡ S)
+addr_or a s S o m = elim (Memᴰ.cases_cons m) [
+  | inl e ↦ inl (Memᴰ.head e)
+  | inr m₂ ↦ elim (Memᴰ.cases_cons m₂) [
+    | inl e ↦ inl (Memᴰ.tail (Memᴰ.head e))
+    | inr m₃ ↦ elim (Memᴰ.cases_cons m₃) [ inl e ↦ inr e | inr m₄ ↦ absurd (Memᴰ.not-nil m₄) ]
+  ]
+]
+
+pub at_pre : (xs ys : List Line) (i : ℕ) → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+at_pre [] ys i h = absurd omega
+at_pre (x ∷ xs) ys zero h = refl
+at_pre (x ∷ xs) ys (suc i) h = at_pre xs ys i omega
+
+pub at_after : (xs ys : List Line) (i : ℕ) → get_elem? (xs ++ ys) (length xs + i) ≡ get_elem? ys i
+at_after [] ys i = let e : 0 + i ≡ i = omega in rw e refl
+at_after (x ∷ xs) ys i =
+    let e : length (x ∷ xs) + i ≡ suc (length xs + i) = omega in rw e (at_after xs ys i)
+
+pub second_at : (pre : List Line) (x : Line) (mid : List Line) (y : Line) (post : List Line)
+    → get_elem? (pre ++ (x ∷ (mid ++ (y ∷ post)))) (length pre + 1 + length mid) ≡ some y
+second_at pre x mid y post =
+    let e : length pre + 1 + length mid ≡ length pre + (1 + length mid) = omega in
+    let e₂ : 1 + length mid ≡ suc (length mid) = omega in
+    rw (e, at_after pre (x ∷ (mid ++ (y ∷ post))) (1 + length mid), e₂) (at_length mid y post)
+
+-- a row of the source that writes, and its row in the walked lines
+mod _ (pre xs mid post : List Line) (A B A' U B' : Line) where
+  abbrev src : List Line
+  src = pre ++ (A ∷ (mid ++ (B ∷ post)))
+
+  abbrev walk : List Line
+  walk = pre ++ (xs ++ (A' ∷ (U ∷ (mid ++ (B' ∷ post)))))
+
+  pub up_first : (i r : ℕ) (y : Line)
+      → i < length pre
+      → get_elem? src i ≡ some y
+      → r ∈ writes y
+      → (i₂ : ℕ) × (i₂ < length pre) × (get_elem? walk i₂ ≡ some y)
+  up_first i r y low e m = (i, low, at_pre pre _ i low ∙ sym (at_pre pre _ i low) ∙ e)
+
+  pub up_second :
+      writes A ≡ []
+      → (i r : ℕ) (y : Line) → i < length pre + 1 + length mid
+      → get_elem? src i ≡ some y
+      → r ∈ writes y
+      → (i₂ : ℕ) × (i₂ < length pre + (length xs + (1 + (1 + length mid))))
+        × (get_elem? walk i₂ ≡ some y)
+  up_second quiet i r y low e m =
+      either
+        ((i₂ : ℕ) × (i₂ < length pre + (length xs + (1 + (1 + length mid))))
+          × (get_elem? walk i₂ ≡ some y))
+        i (length pre) (λ l. (i, omega, at_pre pre _ i l ∙ sym (at_pre pre _ i l) ∙ e))
+        λ l.
+          either
+            ((i₂ : ℕ) × (i₂ < length pre + (length xs + (1 + (1 + length mid))))
+              × (get_elem? walk i₂ ≡ some y))
+            (length pre) i
+            (λ l₂.
+              let k = i - length pre - 1 in
+              let is_i : i ≡ length pre + suc k = omega in
+              let in_mid : k < length mid = omega in
+              let e₁ : get_elem? (mid ++ (B ∷ post)) k ≡ some y =
+                rw (is_i, at_after pre (A ∷ (mid ++ (B ∷ post))) (suc k)) at e in
+              let e₂ : get_elem? (mid ++ (B' ∷ post)) k ≡ some y =
+                at_pre mid _ k in_mid ∙ sym (at_pre mid _ k in_mid) ∙ e₁ in
+              let is_i₂ : length pre + (length xs + suc (suc k))
+                  ≡ length pre + (length xs + suc (suc k)) =
+                refl in
+              (length pre + (length xs + suc (suc k)), omega,
+                at_after pre _ (length xs + suc (suc k)) ∙ at_after xs _ (suc (suc k)) ∙ e₂))
+            λ l₂.
+              let same : i ≡ length pre = omega in
+              let is_y : A ≡ y =
+                some-injective A y (sym (at_length pre A (mid ++ (B ∷ post))) ∙ rw same at e) in
+              absurd (Memᴰ.not-nil (rw (← is_y, quiet) at m))
+
+pub store_no_move : (w : Width) (a : Addr) (o : Operand) → NoMove (stored w a o)
+store_no_move w a o d s z = omega (ap the_tag (ap inst_of z))
+
+mod _ (G H : Graph) (j : ℕ → Option (ℕ × ℕ)) (O : List ℕ) (P : ℕ → Option ℕ) (F : Scoped G j O P)
+    (β d₁ : ℕ) (pre mid post : List Line) (e : End) (w w' : Width) (ad ad₂ : Addr)
+    (s s₂ S : Operand) (lf : Line)
+    (at_G : get_elem? G.blocks β
+      ≡ some (pre ++ (stored w ad s ∷ (mid ++ (stored w ad₂ s₂ ∷ post))), e))
+    (at_H : get_elem? H.blocks β ≡ some (pre ++ (lf ∷ (mid ++ (stored w' ad S ∷ post))), e))
+    (inside : β ∈ O) (same_params : H.params ≡ G.params)
+    (to_H : (b : ℕ) (c : Code)
+      → b ∈ O
+      → ¬ (b ≡ β)
+      → get_elem? G.blocks b ≡ some c
+      → get_elem? H.blocks b ≡ some c)
+    (to_G : (b : ℕ) (c : Code)
+      → b ∈ O
+      → ¬ (b ≡ β)
+      → get_elem? H.blocks b ≡ some c
+      → get_elem? G.blocks b ≡ some c)
+    (lf_move : NoMove lf) where
+  abbrev source : List Line
+  source = pre ++ (stored w ad s ∷ (mid ++ (stored w ad₂ s₂ ∷ post)))
+
+  abbrev final : List Line
+  final = pre ++ (lf ∷ (mid ++ (stored w' ad S ∷ post)))
+
+  abbrev p₁ : ℕ
+  p₁ = length pre
+
+  abbrev p₂ : ℕ
+  p₂ = length pre + 1 + length mid
+
+  news₀ : (b i : ℕ) (y : Line)
+      → b ∈ O
+      → LineAt H b i y
+      → LineAt G b i y
+        ⊎ (((b ≡ β) × (i ≡ p₁) × (y ≡ lf)) ⊎ ((b ≡ β) × (i ≡ p₂) × (y ≡ stored w' ad S)))
+  news₀ b i y m row =
+      let (c, at, e₀) = row in
+      elim (ℕ_discrete b β) [
+        | yes same ↦
+            let is_c : c ≡ (final, e) = some-injective c (final, e) (sym at ∙ rw same at_H) in
+            ⊎_elim (λ u. inl ((source, e), rw same at_G, u))
+              (⊎_elim (λ v. inr (inl (same, v.0, v.1))) λ v. inr (inr (same, v.0, v.1)))
+              (two_at pre mid post (stored w ad s) lf (stored w ad₂ s₂) (stored w' ad S) y i
+                (rw is_c at e₀))
+        | no other ↦ inl (c, to_G b c m other at, e₀)
+      ]
+
+  pub olds₀ :
+      (b i : ℕ) (x : Line) → b ∈ O → LineAt G b i x → LineAt H b i x ⊎ ((writes x ≡ []) × NoMove x)
+  olds₀ b i x m row =
+      let (c, at, e₀) = row in
+      elim (ℕ_discrete b β) [
+        | yes same ↦
+            let is_c : c ≡ (source, e) = some-injective c (source, e) (sym at ∙ rw same at_G) in
+            ⊎_elim (λ u. inl ((final, e), rw same at_H, u))
+              (⊎_elim (λ v. inr (rw v.1 refl, rw v.1 (store_no_move w ad s)))
+                λ v. inr (rw v.1 refl, rw v.1 (store_no_move w ad₂ s₂)))
+              (two_at pre mid post lf (stored w ad s) (stored w' ad S) (stored w ad₂ s₂) x i
+                (rw is_c at e₀))
+        | no other ↦ inl (c, to_H b c m other at, e₀)
+      ]
+
+  coded₀ : (b : ℕ) (c' : Code)
+      → b ∈ O
+      → get_elem? H.blocks b ≡ some c'
+      → (c : Code) × (get_elem? G.blocks b ≡ some c) × (c'.1 ≡ c.1)
+  coded₀ b c' m at = elim (ℕ_discrete b β) [
+    | yes same ↦
+        let is_c : c' ≡ (final, e) = some-injective c' (final, e) (sym at ∙ rw same at_H) in
+        ((source, e), rw same at_G, rw is_c refl)
+    | no other ↦ (c', to_G b c' m other at, refl)
+  ]
+
+  -- what G wrote H writes
+  pub written_in_H : (r a : ℕ) (q : Option ℕ) → WrittenAt G j O r a q → WrittenAt H j O r a q
+  written_in_H r a q (param m) = param (rw same_params m)
+  written_in_H r a q (line {b} {i} {x} m row w₀) =
+      ⊎_elim (λ g. line m g w₀) (λ v. absurd (Memᴰ.not-nil (rw v.0 at w₀))) (olds₀ b i x m row)
+
+  line_A : LineAt G β p₁ (stored w ad s)
+  line_A = ((source, e), at_G, at_length pre (stored w ad s) (mid ++ (stored w ad₂ s₂ ∷ post)))
+
+  no_start_A : ¬ Starts G j β (stored w ad s)
+  no_start_A st = let (d, s₀, z, is_r, has) = st.1 in store_no_move w ad s d (Operand.Reg s₀) z
+
+  -- what the merged store reads: the first store's address, and the operand that stands for the
+  -- word
+  pub reads₂ :
+      ((r : ℕ)
+        → Names S r
+        → (j r ≡ none)
+          × ((a : ℕ) × (q : Option ℕ) × WrittenAt H j O r a q
+              × Above (skeleton P) a β
+              × (a ≡ β → (k : ℕ) → q ≡ some k → k < p₂)))
+      → ReadsAt H j O P β p₂ (stored w' ad S)
+  reads₂ s_reads r o m names =
+      ⊎_elim
+        (λ k.
+          let (jr, (a, q, w₀, above, low)) =
+            F.reads β p₁ r (stored w ad s) o inside line_A no_start_A k names in
+          (jr, (a, q, written_in_H r a q w₀, above, λ z k₂ e₂. let l = low z k₂ e₂ in omega)))
+        (λ z. s_reads r (rw (← z) names)) (addr_or ad s S o m)
+
+  -- H stands as G did
+  pub rows_of_lem : (d₁_only : (r : ℕ) → r ∈ writes lf → r ≡ d₁)
+      → j d₁ ≡ none
+      → ((a : ℕ) (q : Option ℕ) → WrittenAt G j O d₁ a q → ⊥)
+      → ReadsAt H j O P β p₁ lf
+      → ReadsAt H j O P β p₂ (stored w' ad S)
+      → Rows G H j O P β p₁ p₂ d₁ lf (stored w' ad S)
+  rows_of_lem only free fresh r₁ r₂ = record {
+    params = same_params;
+    coded = coded₀;
+    news = news₀;
+    olds = olds₀;
+    move₁ = lf_move;
+    move₂ = store_no_move w' ad S;
+    only₁ = only;
+    none₂ = refl;
+    free₁ = free;
+    fresh₁ = fresh;
+    reads₁ = r₁;
+    reads₂ = r₂;
+  }

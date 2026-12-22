@@ -1,0 +1,346 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Slices of slots.
+//!
+//! A `size_of` whose result isn't used shows the logic that the type has a layout.
+
+use super::{MutSlice, RefSlice, empty, empty_mut};
+use crate::intrinsics;
+use crate::mem::size_of;
+use crate::slot::Slot;
+
+#[inline]
+pub fn values<'a, T>(slots: &'a [Slot<T>]) -> &'a [T]
+    requires { specs.slot.AreFull slots.now }
+    ensures { slots.now ≡ specs.slot.filled result.now }
+{
+    let RefSlice { start, len } = slots;
+    intrinsics::size_of::<Slot<T>>();
+    RefSlice { start: unsafe { intrinsics::retype(start) }, len }
+}
+
+#[inline]
+pub fn values_mut<'a, T>(slots: &'a mut [Slot<T>]) -> &'a mut [T]
+    requires { specs.slot.AreFull slots.old }
+    ensures before { slots.old ≡ specs.slot.filled result.old }
+    ensures after { slots.new ≡ specs.slot.filled result.new }
+{
+    let MutSlice { start, len } = slots;
+    intrinsics::size_of::<[T; 0]>();
+    MutSlice { start: unsafe { intrinsics::retype(start) }, len }
+}
+
+/// Moves `count` slots, full or not. The two ranges may overlap, and a value that is overwritten leaks.
+#[inline]
+pub fn move_within<T>(slots: &mut [Slot<T>], from: usize, to: usize, count: usize)
+    requires source_fits { from + count ≤ length slots.old }
+    requires target_fits { to + count ≤ length slots.old }
+    ensures gains { specs.slot.Gains slots.old slots.new from to count }
+    ensures empties {
+        (i : ℕ) → specs.slot.IsOutside i to count → from ≤ i → i < from + count
+        → specs.slot.get_elem? slots.new i ≡ Some None
+    }
+    ensures keeps {
+        (i : ℕ) → specs.slot.IsOutside i to count → specs.slot.IsOutside i from count
+        → specs.slot.get_elem? slots.new i ≡ specs.slot.get_elem? slots.old i
+    }
+{
+    let MutSlice { start, len: _ } = slots;
+    let size = intrinsics::size_of::<Slot<T>>();
+    unsafe {
+        let start: *const Slot<T> = intrinsics::retype(start);
+        let address = intrinsics::addr(start);
+
+        let source = intrinsics::with_addr(start, address + from * size);
+        let target = intrinsics::with_addr(start, address + to * size);
+        intrinsics::copy_bytes(target, source, count * size)
+    }
+}
+
+/// Moves every slot of `source`. A value that is overwritten leaks.
+#[inline]
+pub fn move_from<T>(target: &mut [Slot<T>], source: &mut [Slot<T>])
+    requires { length target.old ≡ length source.old }
+    ensures gains { target.new ≡ source.old }
+    ensures empties { source.new ≡ specs.slot.vacant (length source.old) }
+{
+    let MutSlice { start: to, len: _ } = target;
+    let MutSlice { start: from, len } = source;
+    unsafe {
+        let to: *mut Slot<T> = intrinsics::retype(to);
+        let from: *const Slot<T> = intrinsics::retype(from);
+        intrinsics::copy_nonoverlapping(to, from, len * intrinsics::size_of::<Slot<T>>())
+    }
+}
+
+/// Fills each slot with a copy. A value that is overwritten leaks.
+#[inline]
+pub fn copy_from<T: Copy>(target: &mut [Slot<T>], source: &[T])
+    requires { 0 < length source.now × (length target.old ≡ length source.now) }
+    ensures { target.new ≡ specs.slot.filled source.now }
+{
+    intrinsics::size_of::<[T; 0]>();
+    let MutSlice { start: to, len } = target;
+    let RefSlice { start: from, len: _ } = source;
+    unsafe {
+        let to: *mut T = intrinsics::retype(to);
+        let from: *const T = intrinsics::retype(from);
+        intrinsics::copy_nonoverlapping(to, from, len * intrinsics::size_of::<T>())
+    }
+}
+
+/// Lends the elements as slots, which `work` may empty as long as it fills them again.
+///
+/// To say how a captured `&mut` ends, `work` has to be only an `FnOnce`. `let order = order;` makes it one.
+#[inline]
+pub fn with_slots<T, R, F: FnOnce(&mut [Slot<T>]) -> R>(items: &mut [T], work: F) -> R
+    requires allowed {
+        (slots : specs.MutValue (List (Option T))) → slots.old ≡ specs.slot.filled items.old
+        → F-FnOnce.pre work slots
+    }
+    requires refills {
+        (slots : specs.MutValue (List (Option T))) (answer : R) → slots.old ≡ specs.slot.filled items.old
+        → F-FnOnce.post work slots answer → specs.slot.AreFull slots.new
+    }
+    ensures {
+        F-FnOnce.post work
+          (record { old = specs.slot.filled items.old; new = specs.slot.filled items.new }) result
+    }
+{
+    let MutSlice { start, len } = items;
+    intrinsics::size_of::<[Slot<T>; 0]>();
+    work(MutSlice { start: unsafe { intrinsics::retype(start) }, len })
+}
+
+#[inline]
+pub fn clone_from<T: Clone>(slots: &mut [Slot<T>], items: &[T])
+    requires { length slots.old ≡ length items.now }
+    ensures {
+        (made : List T) × (slots.new ≡ specs.slot.filled made) × specs.clone.AreClones T-Clone.is_clone items.now made
+    }
+{
+    if !T::clone_in_bulk(slots, items) {
+        put_clones(slots, items)
+    }
+}
+
+#[inline]
+pub(crate) fn put_clones<T: Clone>(slots: &mut [Slot<T>], items: &[T])
+    requires { length slots.old ≡ length items.now }
+    ensures {
+        (made : List T) × (slots.new ≡ specs.slot.filled made) × specs.clone.AreClones T-Clone.is_clone items.now made
+    }
+{
+    let len = items.len();
+    let mut index = 0;
+    while index != len {
+        slots[index].put(T::clone(&items[index]));
+        index += 1;
+    }
+}
+
+/// Whether `clone_in_bulk` is worth asking. A build that knows the type knows this.
+#[inline]
+pub fn clones_in_bulk<T: Clone>() -> bool
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    T::clone_in_bulk(empty_mut(), empty())
+}
+
+/// Fills as many slots with the items at once, if a clone is a copy.
+#[inline]
+pub fn clone_in_bulk<T: Clone>(slots: &mut [Slot<T>], items: &[T]) -> bool
+    ensures {
+        result ≡ true
+        → (made : List T) × (slots.new ≡ specs.slot.filled made) × specs.clone.AreClones T-Clone.is_clone items.now made
+    }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    T::clone_in_bulk(slots, items)
+}
+
+/// A shorter run doesn't repay the calls.
+pub(super) const LEAST_IN_BULK: usize = 16;
+
+const FIRST_PUT: usize = 16;
+
+/// Values of up to this many bytes are put in blocks at first.
+const MOST_IN_BLOCKS: usize = 4;
+
+const FIRST_BLOCKS: usize = 16;
+
+/// What a step reads stays in the processor's cache.
+const MOST_BYTES: usize = 8192;
+
+/// Fills each slot with a copy. A value that is overwritten leaks.
+///
+/// O3 stores vectors of such values without loading any. For other sizes, each step doubles what is full.
+pub(crate) fn fill_with_copies<T: Copy>(slots: &mut [Slot<T>], value: T)
+    ensures { slots.new ≡ specs.slice.replicate (length slots.old) (Some value) }
+{
+    if fits_lanes(size_of::<T>()) {
+        return put_copies(slots, value);
+    }
+
+    let len = slots.len();
+    let most = FIRST_PUT + MOST_BYTES / size_of::<T>().max(1);
+    let mut done = put_first(slots, value);
+    while done < len {
+        let step = done.min(len - done).min(most);
+        copy_front(slots, done, step);
+        done += step;
+    }
+}
+
+#[inline(always)]
+fn fits_lanes(size: usize) -> bool {
+    size == 2 || size == 4 || size == 8 || size == 16
+}
+
+/// Fills the first slots, and says how many.
+#[inline]
+fn put_first<T: Copy>(slots: &mut [Slot<T>], value: T) -> usize
+    ensures {
+        result ≤ length slots.old × (result < length slots.old → 0 < result)
+        × (take result slots.new ≡ specs.slice.replicate result (Some value))
+    }
+{
+    let len = slots.len();
+    if size_of::<T>() <= MOST_IN_BLOCKS && len >= FIRST_PUT {
+        return put_blocks(slots, value);
+    }
+    let count = len.min(FIRST_PUT);
+    put_copies(slots.split_at_mut(count).0, value);
+    count
+}
+
+/// The same, by blocks. This stands apart, so that only a fill of small values has a block on the stack.
+#[inline]
+fn put_blocks<T: Copy>(slots: &mut [Slot<T>], value: T) -> usize
+    requires { 16 ≤ length slots.old }
+    ensures {
+        result ≤ length slots.old × 0 < result × (take result slots.new ≡ specs.slice.replicate result (Some value))
+    }
+{
+    let (block, len) = ([value; FIRST_PUT], slots.len());
+    let mut done = 0;
+    while len - done >= FIRST_PUT && done < FIRST_BLOCKS * FIRST_PUT {
+        put_block(slots, done, &block);
+        done += FIRST_PUT;
+    }
+    done
+}
+
+/// A copy of a known, small size needs no call.
+#[inline]
+fn put_block<T: Copy>(slots: &mut [Slot<T>], start: usize, block: &[T; FIRST_PUT])
+    requires { start + 16 ≤ length slots.old }
+    ensures { slots.new ≡ take start slots.old ++ (specs.slot.filled block.now ++ drop (start + 16) slots.old) }
+{
+    copy_from(slots.split_at_mut(start).1.split_at_mut(FIRST_PUT).0, block);
+}
+
+#[inline]
+fn put_copies<T: Copy>(slots: &mut [Slot<T>], value: T)
+    ensures { slots.new ≡ specs.slice.replicate (length slots.old) (Some value) }
+{
+    let (mut done, len) = (0, slots.len());
+    while done < len {
+        slots[done].put(value);
+        done += 1;
+    }
+}
+
+/// Copies the first `count` values to `target`.
+#[inline]
+fn copy_front<T: Copy>(slots: &mut [Slot<T>], target: usize, count: usize)
+    requires { 0 < count × count ≤ target × target + count ≤ length slots.old }
+    requires full { specs.slot.AreFull (take count slots.old) }
+    ensures { slots.new ≡ take target slots.old ++ (take count slots.old ++ drop (target + count) slots.old) }
+{
+    let (front, rest) = slots.split_at_mut(target);
+    copy_from(rest.split_at_mut(count).0, values(front.split_at(count).0));
+}
+
+/// Fills each slot at once, if a clone is a copy and the run is long.
+#[inline]
+pub fn fill_in_bulk<T: Clone>(slots: &mut [Slot<T>], value: &T) -> bool
+    ensures {
+        result ≡ true
+        → (made : List T) × (slots.new ≡ specs.slot.filled made)
+          × specs.clone.AreClones T-Clone.is_clone (specs.slice.replicate (length made) value.now) made
+    }
+{
+    LEAST_IN_BULK <= slots.len() && T::fill_in_bulk(slots, value)
+}
+
+/// A value that is overwritten leaks.
+#[inline]
+pub fn fill<T: Clone>(slots: &mut [Slot<T>], value: &T)
+    ensures {
+        (made : List T) × (slots.new ≡ specs.slot.filled made) × (length made ≡ length slots.old)
+        × specs.clone.AreClones (specs.clone.or_itself T-Clone.is_clone)
+            (specs.slice.replicate (length slots.old) value.now) made
+    }
+{
+    if fill_in_bulk(slots, value) {
+        return;
+    }
+    put_clones_of(slots, value)
+}
+
+#[inline]
+fn put_clones_of<T: Clone>(slots: &mut [Slot<T>], value: &T)
+    ensures {
+        (made : List T) × (slots.new ≡ specs.slot.filled made) × (length made ≡ length slots.old)
+        × specs.clone.AreClones (specs.clone.or_itself T-Clone.is_clone)
+            (specs.slice.replicate (length slots.old) value.now) made
+    }
+{
+    let (mut index, end) = (0, slots.len());
+    while index != end {
+        slots[index].put(T::clone(value));
+        index += 1;
+    }
+}
+
+/// For a type whose clones are copies, since the old values aren't dropped.
+#[inline]
+pub(super) fn fill_over<T: Clone>(items: &mut [T], value: &T)
+    ensures {
+        specs.clone.AreClones (specs.clone.or_itself T-Clone.is_clone)
+            (specs.slice.replicate (length items.old) value.now) items.new
+    }
+{
+    with_slots(
+        items,
+        |slots: &mut [Slot<T>]|
+            ensures {
+                (made : List T) × (slots.new ≡ specs.slot.filled made) × (length made ≡ length slots.old)
+                × specs.clone.AreClones (specs.clone.or_itself T-Clone.is_clone)
+                    (specs.slice.replicate (length slots.old) value.now) made
+            }
+        { fill(slots, value) },
+    )
+}
+
+/// The same holds here.
+#[inline]
+pub(super) fn clone_over<T: Clone>(items: &mut [T], source: &[T])
+    requires { length items.old ≡ length source.now }
+    ensures { specs.clone.AreClones T-Clone.is_clone source.now items.new }
+{
+    with_slots(
+        items,
+        |slots: &mut [Slot<T>]|
+            requires { length slots.old ≡ length source.now }
+            ensures {
+                (made : List T) × (slots.new ≡ specs.slot.filled made)
+                × specs.clone.AreClones T-Clone.is_clone source.now made
+            }
+        { clone_from(slots, source) },
+    )
+}

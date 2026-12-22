@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The locals that a body may name.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use rvalue-Projection as Projection
+from Rattle.mir_optimizer.specs.Promote.Reading use passed_by, read_by, step_operands, tables_for
+from Rattle.mir_optimizer.specs.Traversal.Walking use Everywhere, Within
+from Rattle.mir_optimizer.specs.Traversal.Writing use text
+from Rattle.mir_optimizer.types use writer-Writer as Writer
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Body, FunctionRef, Local, Operand, Place, Rvalue, Statement, assign, copy, switch, with_storage
+from RattleMirOptimizer.Promote.Reads use callee_operands, operands_of, place_operands
+from RattlePlans.Checks use mentioned
+from native.Bool use eqb
+from native.List use length
+from std.Bool use true
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub IsAllowed : (Local → Type 0) → Operand → Type 0
+IsAllowed P (copy x) = P x
+IsAllowed _ _ = ⊤
+
+-- This says nothing of the statements inside it.
+abbrev pub NamesOnly : (Local → Type 0) → Statement → Type 0
+NamesOnly P it = All (IsAllowed P) (mentioned it) × All (IsAllowed P) (passed_by it)
+
+-- Likewise, without the local that it assigns.
+abbrev pub ReadsOnly : (Local → Type 0) → Statement → Type 0
+ReadsOnly P it = All (IsAllowed P) (read_by it) × All (IsAllowed P) (passed_by it)
+
+abbrev pub below : (count : ℕ) → Local → Type 0
+below count x = x < count
+
+-- A function with this many locals has each one that the body names.
+abbrev pub IsScoped : (count : ℕ) → Body → Type 0
+IsScoped count = Everywhere (NamesOnly (below count))
+
+abbrev pub HasItsLocals : Function → Type 0
+HasItsLocals it = IsScoped (length it.parameters + length it.variables) (body_of it.body)
+
+-- This holds of the local that it assigns, if any.
+abbrev pub AssignsOnly : (Local → Type 0) → Statement → Type 0
+AssignsOnly P (assign x _) = P x
+AssignsOnly P (Statement.vector x _) = P x
+AssignsOnly P (Statement.bulk x _ _) = P x
+AssignsOnly P (Statement.call x _ _) = P x
+AssignsOnly P (Statement.with_storage x _ _) = P x
+AssignsOnly _ _ = ⊤
+
+-- Each local in the list.
+abbrev pub Lists : (Local → Type 0) → List Local → Type 0
+Lists P locals = (x : Local) → any (eqb x) locals ≡ true → P x
+
+-- What a traversal's callbacks rely on: a fact about their state, and the locals that it has room for.
+pub record Needs (State : Type 0) : Type 1 where
+  pub IsSound : State → Type 0
+  pub Allows : State → Local → Type 0
+
+abbrev pub no_needs : (State : Type 0) → Needs State
+no_needs _ = record { IsSound = λ _. ⊤; Allows = λ _ _. ⊤ }
+
+abbrev pub StillMeets : {State : Type 0} → Needs State → (old new : State) → Type 0
+StillMeets needs old new =
+    needs.IsSound new × ((x : Local) → needs.Allows old x → needs.Allows new x)
+
+-- ## Rewriting
+
+abbrev pub PlaceNames : (Local → Type 0) → Place → Type 0
+PlaceNames P it = All (IsAllowed P) (place_operands it)
+
+abbrev pub StepsName : (Local → Type 0) → List Projection → Type 0
+StepsName P = All λ step. All (IsAllowed P) (step_operands step)
+
+abbrev pub CalleeNames : (Local → Type 0) → FunctionRef → Type 0
+CalleeNames P it = All (IsAllowed P) (callee_operands it) × All (IsAllowed P) (tables_for it)
+
+abbrev pub RvalueNames : (Local → Type 0) → Rvalue → Type 0
+RvalueNames P it = All (IsAllowed P) (operands_of it) × All (IsAllowed P) (passed_by (assign 0 it))
+
+-- With the statements inside it.
+abbrev pub WholeNames : (Local → Type 0) → Statement → Type 0
+WholeNames P it = NamesOnly P it × Within (NamesOnly P) it
+
+-- What a rewrite may be given.
+pub data Scope : Type 1 where
+  anything : Scope
+  up_to : (count : ℕ) → Scope
+  -- A leaf has a rule of its own, in place of the one for tests and storages.
+  apart : (Names : Local → Type 0) (Leaf : Statement → Type 0) → Scope
+
+abbrev pub within : Scope → Local → Type 0
+within anything _ = ⊤
+within (up_to count) x = x < count
+within (apart Names _) x = Names x
+
+abbrev pub ByKind : (Names : Local → Type 0) (Leaf : Statement → Type 0) → Statement → Type 0
+ByKind Names _ (Statement.cond test _ _) = IsAllowed Names test
+ByKind Names _ (switch test _) = IsAllowed Names test
+ByKind Names _ (with_storage pointer _ _) = Names pointer
+ByKind _ Leaf it = Leaf it
+
+-- This says nothing of the statements inside it.
+abbrev pub Admits : Scope → Statement → Type 0
+Admits (apart Names Leaf) = ByKind Names Leaf
+Admits anything = NamesOnly (within anything)
+Admits (up_to count) = NamesOnly (below count)
+
+-- The locals that a rewrite reads of, and those that it writes of.
+pub record Scoping (State : Type 0) : Type 1 where
+  pub IsSound : State → Type 0
+  -- What it never changes, which fixes the locals that it may be given.
+  pub Kept : Type 0
+  pub kept : State → Kept
+  pub given : Kept → Scope
+  -- This many locals are enough for all that it has written.
+  pub Suffices : ℕ → State → Type 0
+
+abbrev pub unscoped : (State : Type 0) → Scoping State
+unscoped _ = record {
+  IsSound = λ _. ⊤;
+  Kept = ⊤;
+  kept = λ _. tt;
+  given = λ _. anything;
+  Suffices = λ _ _. ⊥;
+}
+
+-- The scoping of a state that leaves it to one of its parts.
+abbrev pub scoped_by : {State Part : Type 0} → (State → Part) → Scoping Part → Scoping State
+scoped_by part it = record {
+  IsSound = λ state. it.IsSound (part state);
+  Kept = it.Kept;
+  kept = λ state. it.kept (part state);
+  given = it.given;
+  Suffices = λ count state. it.Suffices count (part state);
+}
+
+-- A rewrite that adds no local.
+abbrev pub fixed_scope : {State : Type 0} → (State → ℕ) → Scoping State
+fixed_scope size = record {
+  IsSound = λ _. ⊤;
+  Kept = ℕ;
+  kept = size;
+  given = up_to;
+  Suffices = λ count it. size it ≤ count;
+}
+
+mod _ {State : Type 0} (scoping : Scoping State) where
+  abbrev pub allowed : State → Local → Type 0
+  allowed it = within (scoping.given (scoping.kept it))
+
+  abbrev pub Takes : State → Statement → Type 0
+  Takes it = Admits (scoping.given (scoping.kept it))
+
+  -- With the statements inside it.
+  abbrev pub TakesWhole : State → Statement → Type 0
+  TakesWhole it statement = Takes it statement × Within (Takes it) statement
+
+  abbrev pub IsSteady : (old new : State) → Type 0
+  IsSteady old new = scoping.IsSound new × (scoping.kept new ≡ scoping.kept old)
+
+  abbrev pub Bounded : (old new : State) → (ℕ → Type 0) → Type 0
+  Bounded old new P =
+      (count : ℕ) → scoping.Suffices count new → scoping.Suffices count old × P count
+
+abbrev pub StaysScoped : (old new : Writer) (count : ℕ) → Type 0
+StaysScoped old new count = IsScoped count (text old) → IsScoped count (text new)

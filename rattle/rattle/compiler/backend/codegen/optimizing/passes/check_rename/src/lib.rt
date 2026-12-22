@@ -1,0 +1,213 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that a function of Mid does what it did before its registers got other names, and moves
+//! came and went.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod walk;
+
+ghost {
+  from Rattle.check_rename.specs.Tracks use Held, Marked, Ready as Ready_, SameFrame, StartsWell
+};
+ghost { from Rattle.equation_func.specs.Keeping use Listed, steady_rows };
+ghost {
+  from Rattle.equation_func.specs.Views use
+    EntriesOk, Opened, RunFits, StateFit, StateOk, entry_rows
+};
+ghost { from Rattle.mid.specs.Graph use graph };
+ghost { from Rattle.mid.specs.TheConstants use BLOCKS, REGS };
+ghost { from Rattle.simplify_theory.specs.Renamed use Renamed };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use equation::{Equation, Val};
+use equation_func::Tables;
+use equation_func::equations::Entries;
+use equation_func::locs::Limits;
+use equation_func::state::{State, same};
+use equation_func::steady::{Both, Steady};
+use ids::Label;
+use mid::{BLOCKS, Func, REGS, Reg};
+
+fn same_frame(source: &Func, target: &Func) -> bool
+    ensures { result ≡ true → SameFrame source.now target.now }
+{
+    source.nblocks == target.nblocks
+        && 0 < source.nblocks
+        && source.nblocks <= BLOCKS
+        && source.nregs <= REGS
+        && target.nregs <= REGS
+        && source.area == target.area
+        && !source.full
+        && !target.full
+}
+
+/// Makes the steady equations the first needs, row for row. Returns whether they fit their table,
+/// and their registers are the functions' and lead back to their rows.
+fn need_steady(st: &mut State, steady: &Steady) -> bool
+    requires { Ready_ st.old }
+    ensures { Ready_ st.new × (result ≡ true → Listed st.new steady.now) }
+{
+    if !steady.fits() {
+        return false;
+    }
+    st.needs.clear();
+    for k in 0..steady.len {
+        let both = steady.rows[k];
+        if both.before >= st.before.limits.gprs
+            || both.after >= st.after.limits.gprs
+            || !steady.is_found(k)
+        {
+            return false;
+        }
+        st.needs.push(same(both));
+    }
+    true
+}
+
+/// Whether each block needs no more than the steady equations and its own.
+fn blocks_hold(
+    st: &mut State,
+    entries: &Entries,
+    steady: &Steady,
+    source: &Func,
+    target: &Func,
+) -> bool
+    requires { Ready_ st.old × EntriesOk entries.now source.now.nblocks × Listed st.old steady.now }
+    ensures {
+        Ready_ st.new
+        × (result ≡ true → Held entries.now steady.now source.now target.now source.now.nblocks)
+    }
+{
+    for b in 0..source.nblocks {
+        let block = Label { id: b as u32 };
+        st.needs.load(steady.len, entries, block);
+        let had = st.needs.len;
+        if !walk::walk(st, entries, steady, source, target, block) || st.needs.len != had {
+            return false;
+        }
+    }
+    true
+}
+
+/// A register of the source holds any word where a call starts, so it may as well hold what one
+/// register of the target does. So block 0 may have one such equation for each, and no other. A
+/// constant in `before` marks a register that already has its equation.
+fn mark(st: &mut State, row: Equation) -> bool
+    requires { StateFit st.old }
+    ensures { Marked result st.old st.new row }
+{
+    let Equation::Same { before: x, .. } = row else {
+        return false;
+    };
+    if let Val::Const { .. } = st.before.get(x) {
+        return false;
+    }
+    st.before.set(x, Val::Const { value: 0 });
+    true
+}
+
+fn starts_well(st: &mut State, entries: &Entries, steady: &Steady) -> bool
+    requires { Ready_ st.old × RunFits entries.now 0 × (steady.now.len ≤ steady_rows) }
+    ensures { Ready_ st.new × (result ≡ true → StartsWell entries.now steady.now) }
+{
+    st.start(Label { id: 0 });
+    for k in 0..steady.len {
+        if !mark(st, same(steady.rows[k])) {
+            return false;
+        }
+    }
+    let run = entries.of[0];
+    for k in 0..run.len {
+        if !mark(st, entries.rows[(run.first + k) as usize]) {
+            return false;
+        }
+    }
+    st.is_sound()
+}
+
+/// Forgets the equations of a function of this many blocks, at most `BLOCKS`.
+pub fn begin(t: &mut Tables, nblocks: usize)
+    requires { nblocks ≤ BLOCKS }
+    ensures { (t.new.entries.len ≡ 0) × (t.new.state ≡ t.old.state) }
+{
+    t.entries.clear(nblocks);
+    t.steady.len = 0;
+}
+
+/// The equations that follow are this block's.
+pub fn open(t: &mut Tables, block: Label)
+    requires { (block.id < BLOCKS) × (t.old.entries.len ≤ entry_rows) }
+    ensures { Opened t.new.entries block.id × (t.new.state ≡ t.old.state) }
+{
+    t.entries.open(block);
+}
+
+/// Proposes that at the block's start `after` in the target holds what `before` does in the source.
+pub fn propose(t: &mut Tables, block: Label, before: Reg, after: Reg)
+    requires { (block.id < BLOCKS) × Opened t.old.entries block.id }
+    ensures { Opened t.new.entries block.id × (t.new.state ≡ t.old.state) }
+{
+    t.entries.append(
+        block,
+        Equation::Same {
+            before: walk::loc(before),
+            after: walk::loc(after),
+        },
+    );
+}
+
+/// Proposes that at the block's start `after` in the target holds the number.
+pub fn propose_number(t: &mut Tables, block: Label, after: Reg, value: u64)
+    requires { (block.id < BLOCKS) × Opened t.old.entries block.id }
+    ensures { Opened t.new.entries block.id × (t.new.state ≡ t.old.state) }
+{
+    let after = walk::loc(after);
+    t.entries.append(block, Equation::AfterIs { after, value });
+}
+
+/// As `propose`, for the start of every block. Returns whether the equation was taken. A
+/// block's own equations must not name `before`, or the check may refuse.
+pub fn propose_steady(t: &mut Tables, before: Reg, after: Reg) -> bool
+    ensures { (t.new.entries ≡ t.old.entries) × (t.new.state ≡ t.old.state) }
+{
+    t.steady.add(Both {
+        before: before.id,
+        after: after.id,
+    })
+}
+
+fn limits_of(f: &Func) -> Limits
+    requires { f.now.nregs ≤ REGS }
+    ensures {
+        (result.gprs ≡ f.now.nregs) × (result.xmms ≡ 0) × (result.ins ≡ 0) × (result.outs ≡ 0)
+    }
+{
+    Limits {
+        gprs: f.nregs as u32,
+        xmms: 0,
+        ins: 0,
+        outs: 0,
+    }
+}
+
+/// Whether the target does what the source does, by the equations that were proposed.
+pub fn holds(source: &Func, target: &Func, t: &mut Tables) -> bool
+    requires { StateOk t.old.state }
+    ensures state_ok { StateOk t.new.state }
+    ensures renamed { T result → Renamed (graph source.now) (graph target.now) }
+{
+    t.state.release();
+    if !same_frame(source, target) || !t.entries.fit(source.nblocks) {
+        return false;
+    }
+    t.state.before.limits = limits_of(source);
+    t.state.after.limits = limits_of(target);
+    t.state.before.limits.fit()
+        && t.state.after.limits.fit()
+        && need_steady(&mut t.state, &t.steady)
+        && blocks_hold(&mut t.state, &t.entries, &t.steady, source, target)
+        && starts_well(&mut t.state, &t.entries, &t.steady)
+}

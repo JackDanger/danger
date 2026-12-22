@@ -1,0 +1,528 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each block's walk is a simulation: from where its facts hold, the target matches the source.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Lemmas.Steady use write-space
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, assign, effect, finish, havoc, meaning, nothing, set, state, step, target, test,
+    write
+from Rattle.mid.types use Inst, Operand
+from Rattle.simplify_theory.specs.Blocks use
+    Arrived, Assert, From, SimulatesPlaced, next, regs_after
+from Rattle.simplify_theory.specs.Lemmas.Blocks use
+    SimulatesPlaced-refines, end_returns, go_both, go_left, source_does, source_goes, step_both,
+    step_call, step_left, step_right
+from Rattle.simplify_theory.specs.Lemmas.Uses use All-map, effect_writes
+from Rattle.simplify_theory.specs.Match use Begins, Placed, halts
+from Rattle.simplify_theory.specs.Uses use All, output
+from Rattle.walk_theory.specs.Facts use AllHold, Fact, Holds, Names, Sound, Stable, named, same
+from Rattle.walk_theory.specs.Leaves use After, Next, Under
+from Rattle.walk_theory.specs.Lemmas.Frames use
+    Holds-Stable, Holds-named, Holds-source, Holds-target, assign_source, assign_target,
+    assign_word, named_self, results_same, write_bytes
+from Rattle.walk_theory.specs.Walked use
+    Above, Edge, Ends, Leads, NameFree, SourceClear, SourceFree, Strict, TargetClear, TargetFree,
+    Tree, Visible, Walk, Walked, Wordy, writes, ◌∈◌
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Junk, Mem, refill, ◌⊑◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update-lt
+from RattleLemmas.Tests use Passes
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub member : {A : Type 0} (P : A → Type 0) (xs : List A) (x : A) → x ∈ xs → All P xs → P x
+member P [] x i h = absurd (Memᴰ.not-nil i)
+member P (y ∷ ys) x i h = elim (Memᴰ.cases_cons i) [
+  | inl p ↦ subst P (sym p) h.0
+  | inr j ↦ member P ys x j h.1
+]
+
+pub all_join :
+    {A : Type 0} (P : A → Type 0) (xs ys : List A) → All P xs → All P ys → All P (xs ++ ys)
+all_join P [] ys h k = k
+all_join P (x ∷ xs) ys h k = (h.0, all_join P xs ys h.1 k)
+
+pub All-split :
+    {A : Type 0} (P : A → Type 0) (xs ys : List A) → All P (xs ++ ys) → All P xs × All P ys
+All-split P [] ys h = (tt, h)
+All-split P (x ∷ xs) ys h = let r = All-split P xs ys h.1 in ((h.0, r.0), r.1)
+
+pub all_both : {A : Type 0} (P Q R : A → Type 0) (xs : List A)
+    → ((x : A) → P x → Q x → R x)
+    → All P xs
+    → All Q xs
+    → All R xs
+all_both P Q R [] f h k = tt
+all_both P Q R (x ∷ xs) f h k = (f x h.0 k.0, all_both P Q R xs f h.1 k.1)
+
+All-three_map : {A : Type 0} (P Q R S : A → Type 0) (xs : List A)
+    → ((x : A) → P x → Q x → R x → S x)
+    → All P xs
+    → All Q xs
+    → All R xs
+    → All S xs
+All-three_map P Q R S [] f h k l = tt
+All-three_map P Q R S (x ∷ xs) f h k l = (f x h.0 k.0 l.0, All-three_map P Q R S xs f h.1 k.1 l.1)
+
+All-three : {A : Type 0} (P Q R : A → Type 0) (xs : List A)
+    → All P xs
+    → All Q xs
+    → All R xs
+    → All (λ x. P x × Q x × R x) xs
+All-three P Q R [] h k l = tt
+All-three P Q R (x ∷ xs) h k l = ((h.0, k.0, l.0), All-three P Q R xs h.1 k.1 l.1)
+
+-- an instruction writes at most its output
+of_output : (Q : ℕ → Type 0) (o : Option ℕ) (d : ℕ)
+    → o ≡ some d
+    → All Q (elim o [ none ↦ [] | some r ↦ [ r ] ])
+    → Q d
+of_output Q none d e h = absurd (none-ne-some d e)
+of_output Q (some r) d e h = subst Q (some-injective r d e) h.0
+
+-- the target's end goes only where it has an edge
+pub leads : (T : Tree) (b : ℕ) (ρ : Regs) (e : End) (l : ℕ) → next e ρ ≡ some l → Leads T b e l
+leads T b ρ (jump x) l p = sym (some-injective x l p)
+leads T b ρ (branch t x y) l p = by (test ρ t) (some-injective _ l p)
+  where
+    by : (s : Bool) → cond s x y ≡ l → (l ≡ x) ⊎ (l ≡ y)
+    by true e = inl (sym e)
+    by false e = inr (sym e)
+leads T b ρ (switch r cases o) l p = found cases p
+  where
+    found : (cs : List (ℕ × ℕ))
+        → target cs o (ρ r % 2 ^ 64) ≡ some l
+        → (l ∈ map (λ c. c.1) cs) ⊎ (o ≡ some l)
+    found [] e = inr e
+    found (c ∷ cs) e = hit (eqb c.0 (ρ r % 2 ^ 64)) e (found cs)
+      where
+        hit : (s : Bool)
+            → cond s (some c.1) (target cs o (ρ r % 2 ^ 64)) ≡ some l
+            → (target cs o (ρ r % 2 ^ 64) ≡ some l → (l ∈ map (λ d. d.1) cs) ⊎ (o ≡ some l))
+            → (l ∈ map (λ d. d.1) (c ∷ cs)) ⊎ (o ≡ some l)
+        hit true e ih = inl (Memᴰ.head (sym (some-injective _ l e)))
+        hit false e ih = elim (ih e) [ inl i ↦ inl (Memᴰ.tail i) | inr q ↦ inr q ]
+leads T b ρ (return vs) l p = absurd (none-ne-some l p)
+leads T b ρ stuck l p = absurd (none-ne-some l p)
+
+-- what is in a list is in it with more before it
+after_List : {A : Type 0} (xs : List A) (f : A) (ys : List A) → f ∈ ys → f ∈ (xs ++ ys)
+after_List [] f ys i = i
+after_List (x ∷ xs) f ys i = Memᴰ.tail (after_List xs f ys i)
+
+-- a test, taken both ways
+choose : {A : Type 0} (t : Bool) → (Passes t → A) → (¬ (Passes t) → A) → A
+choose true y n = y tt
+choose false y n = n λ u. u
+
+-- what the target's lines keep of a state, as lines go by
+pub record Keeps (P : List Line → Regs → Type 0) : Type 0 where
+  pub same_line : (i : Inst) (ys : List Line) (τ : Regs) → P (plain i ∷ ys) τ → P ys τ
+  pub wrote : (i : Inst) (ys : List Line) (τ : Regs) (d v : ℕ)
+      → output i ≡ some d
+      → P (plain i ∷ ys) τ
+      → P ys (update τ d v)
+
+abbrev pub Words : Regs → Type 0
+Words ρ = (r : ℕ) → ρ r < 2 ^ 64
+
+-- a line gives a word where it reads words
+abbrev pub LineWord : Type 0
+LineWord =
+    (area : ℕ) (ρ : Regs) (m : Mem) (i : Inst) (d v : ℕ)
+    → Words ρ × AreBytes m.at
+    → Wordy (plain i)
+    → effect area ρ m i ≡ some (set d v)
+    → v < 2 ^ 64
+
+mod _ (G G' : Graph) (At : ℕ → ℕ → Assert) (word : LineWord) where
+  -- The target's lines run on their own, and then the code goes on.
+  pub run_target : (P : List Line → Regs → Type 0)
+      → Keeps P
+      → (area : ℕ) (ρ : Regs) (m : Mem) (c : Code) (e' : End) (ls ys : List Line) (ρ' : Regs)
+        (K : Regs → Type 0)
+      → AreBytes m.at × Placed area
+      → Words ρ'
+      → All Wordy ys
+      → P ys ρ'
+      → After area m ys ρ' K
+      → ((ρ₁ : Regs) → Words ρ₁ → P [] ρ₁ → K ρ₁ → From G G' At c (ls, e') area ρ ρ₁ m)
+      → From G G' At c (ys ++ ls, e') area ρ ρ' m
+  run_target P keeps area ρ m c e' ls [] ρ' K bytes words wordy p after more = more ρ' words p after
+  run_target P keeps area ρ m c e' ls (call g args results ∷ ys) ρ' K bytes words wordy p after
+        more =
+      absurd after
+  run_target P keeps area ρ m c e' ls (plain i ∷ ys) ρ' K bytes words wordy p after more =
+      on (effect area ρ' m i) refl after
+        λ τ w q a. run_target P keeps area ρ m c e' ls ys τ K bytes w wordy.1 q a more
+    where
+      on : (o : Option Effect)
+          → effect area ρ' m i ≡ o
+          → Next o ρ' (λ τ. After area m ys τ K)
+          → ((τ : Regs)
+              → Words τ
+              → P ys τ
+              → After area m ys τ K
+              → From G G' At c (ys ++ ls, e') area ρ τ m)
+          → From G G' At c (plain i ∷ ys ++ ls, e') area ρ ρ' m
+      on none e a ih = absurd a
+      on (some nothing) e a ih =
+          step_right G G' At area ρ ρ' m i c (ys ++ ls, e') nothing e refl
+            λ n. ih ρ' words (keeps.same_line i ys ρ' p) a
+      on (some (set d v)) e a ih =
+          step_right G G' At area ρ ρ' m i c (ys ++ ls, e') (set d v) e refl
+            λ n.
+              ih (update ρ' d v)
+                (update-lt ρ' d v (2 ^ 64) words (word area ρ' m i d v (words, bytes.0) wordy.0 e))
+                (keeps.wrote i ys ρ' d v (sym (effect_writes area ρ' m i (set d v) e)) p) a
+      on (some (havoc d)) e a ih =
+          step_right G G' At area ρ ρ' m i c (ys ++ ls, e') (havoc d) e refl
+            λ n.
+              ih (update ρ' d (n % 2 ^ 64)) (update-lt ρ' d (n % 2 ^ 64) (2 ^ 64) words omega)
+                (keeps.wrote i ys ρ' d _ (sym (effect_writes area ρ' m i (havoc d) e)) p) (a n)
+      on (some (write n)) e a ih = absurd a
+
+mod _ (G G' : Graph) (H : Walked G G') (word : LineWord) where
+  abbrev T : Tree
+  T = H.tree
+
+  abbrev Kept : ℕ → ℕ → Regs → Regs → Names → Mem → Type 0
+  Kept b area ρ ρ' ε m = (a : ℕ) → Strict T a b → AllHold area ρ ρ' ε m (T.facts a)
+
+  abbrev Here : ℕ → List Fact → ℕ → Regs → Regs → Names → Mem → Type 0
+  Here b local area ρ ρ' ε m = Sound area ρ' m × AllHold area ρ ρ' ε m local × Kept b area ρ ρ' ε m
+
+  abbrev pub At : ℕ → ℕ → Assert
+  At b b' area ρ ρ' m = (b' ≡ b) × (ε : Names) × Here b (T.entry b) area ρ ρ' ε m
+
+  abbrev Scoped : ℕ → List Line → List Line → Type 0
+  Scoped b xs ys =
+      (a : ℕ) → Strict T a b → All (λ f. SourceClear xs f × TargetClear ys f) (T.facts a)
+
+  Visible-Holds : {b : ℕ} {local : List Fact} (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+      → AllHold area ρ ρ' ε m local
+      → Kept b area ρ ρ' ε m
+      → (f : Fact) → Visible T b local f
+      → Holds area ρ ρ' ε m f
+  Visible-Holds {local = local} area ρ ρ' ε m h k f (Visible.now i) =
+      member (Holds area ρ ρ' ε m) local f i h
+  Visible-Holds area ρ ρ' ε m h k f (Visible.listed a s i) =
+      member (Holds area ρ ρ' ε m) _ f i (k a s)
+
+  seen_hold : (b : ℕ) (local fs : List Fact) (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+      → Here b local area ρ ρ' ε m
+      → All (Visible T b local) fs
+      → AllHold area ρ ρ' ε m fs
+  seen_hold b local fs area ρ ρ' ε m h seen =
+      All-map (Visible T b local) (Holds area ρ ρ' ε m) fs (Visible-Holds area ρ ρ' ε m h.1 h.2)
+        seen
+
+  -- ---- a line of the target leaves the facts that do not name what it writes
+  abbrev Facing : ℕ → List Fact → ℕ → Regs → Regs → Names → Mem → List Line → Type 0
+  Facing b local area ρ ρ' ε m ls =
+      AllHold area ρ ρ' ε m local
+      × Kept b area ρ ρ' ε m
+      × All (TargetClear ls) local
+      × ((a : ℕ) → Strict T a b → All (TargetClear ls) (T.facts a))
+
+  written : (i : Inst) (ys : List Line) (d : ℕ) (f : Fact)
+      → output i ≡ some d
+      → TargetClear (plain i ∷ ys) f
+      → TargetFree d f
+  written i ys d f e h = of_output (λ r. TargetFree r f) (output i) d e h.0
+
+  target_Keeps : (b : ℕ) (local : List Fact) (area : ℕ) (ρ : Regs) (ε : Names) (m : Mem)
+      → Keeps λ ls τ. Facing b local area ρ τ ε m ls
+  target_Keeps b local area ρ ε m = record {
+    same_line = λ i ys τ p. (p.0, p.1, All-map _ _ local (λ f h. h.1) p.2,
+        λ a s. All-map _ _ (T.facts a) (λ f h. h.1) (p.3 a s));
+    wrote = λ i ys τ d v e p.
+        (all_both _ _ _ local (λ f h c. Holds-target area ρ τ ε m d v f (written i ys d f e c) h)
+            p.0 p.2,
+          λ a s.
+            all_both _ _ _ (T.facts a)
+              (λ f h c. Holds-target area ρ τ ε m d v f (written i ys d f e c) h) (p.1 a s)
+              (p.3 a s),
+          All-map _ _ local (λ f h. h.1) p.2,
+          λ a s. All-map _ _ (T.facts a) (λ f h. h.1) (p.3 a s));
+  }
+
+  -- the source's step leaves the facts that do not name what it writes
+  source_keeps :
+      (x : Inst) (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m m' : Mem) (e : Effect) (n : ℕ) (f : Fact)
+      → effect area ρ m' x ≡ some e
+      → SourceClear [ plain x ] f
+      → Holds area ρ ρ' ε m f
+      → Holds area (regs_after ρ n e) ρ' ε m f
+  source_keeps x area ρ ρ' ε m m' nothing n f p c h = h
+  source_keeps x area ρ ρ' ε m m' (set d v) n f p c h =
+      Holds-source area ρ ρ' ε m d v f
+        (of_output (λ r. SourceFree r f) (output x) d (sym (effect_writes area ρ m' x (set d v) p))
+          c.0)
+        h
+  source_keeps x area ρ ρ' ε m m' (havoc d) n f p c h =
+      Holds-source area ρ ρ' ε m d _ f
+        (of_output (λ r. SourceFree r f) (output x) d (sym (effect_writes area ρ m' x (havoc d) p))
+          c.0)
+        h
+  source_keeps x area ρ ρ' ε m m' (write w) n f p c h = h
+
+  -- ---- the end of a block
+  Above-holds : {a b : ℕ} (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+      → Above T a b
+      → AllHold area ρ ρ' ε m (T.facts b)
+      → Kept b area ρ ρ' ε m
+      → AllHold area ρ ρ' ε m (T.facts a)
+  Above-holds area ρ ρ' ε m Above.here own kept = own
+  Above-holds {a} area ρ ρ' ε m (Above.up {p = p} of above) own kept =
+      kept a record { parent = p; of = of; above = above }
+
+  -- both sides go to l
+  meets_at : {b : ℕ} {local : List Fact} {e' : End}
+      → All (λ f. f ∈ local) (T.facts b)
+      → (l₀ : ℕ) → Edge T b local e' l₀
+      → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Here b local area ρ ρ' ε m
+      → (e : End) (c c' : Code) → next e ρ ≡ some l₀
+      → get_elem? G.blocks l₀ ≡ some c
+      → next e' ρ' ≡ some l₀
+      → get_elem? G'.blocks l₀ ≡ some c'
+      → From G G' At ([], e) ([], e') area ρ ρ' m
+  meets_at {b} {local} {e'} own l edge area ρ ρ' ε m h e c c' p q there found' =
+      let listed : AllHold area ρ ρ' ε m (T.facts b) =
+        All-map (λ f. f ∈ local) (Holds area ρ ρ' ε m) (T.facts b)
+          (λ f i. member (Holds area ρ ρ' ε m) local f i h.1) own in
+      go_both G G' At area ρ ρ' m e e' l l c c' p q there found' (refl, ε, (h.0,
+        edge.arrives area ρ ρ' ε m (h.0, seen_hold b local edge.from area ρ ρ' ε m h edge.seen)
+          there,
+        λ a s. Above-holds area ρ ρ' ε m (edge.covers a s) listed h.2))
+
+  ends_of : {b : ℕ} {local : List Fact} {e e' : End}
+      → Ends T b local e e'
+      → All (λ f. f ∈ local) (T.facts b)
+      → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Here b local area ρ ρ' ε m
+      → From G G' At ([], e) ([], e') area ρ ρ' m
+  unfolding step finish
+  ends_of {b} {local} (Ends.returns fs vs vs' seen passes) own area ρ ρ' ε m h =
+      end_returns G G' At area ρ ρ' m vs vs'
+        (passes area ρ ρ' ε m (h.0, seen_hold b local fs area ρ ρ' ε m h seen))
+  ends_of (Ends.sticks e') own area ρ ρ' ε m h = halts refl
+  ends_of {b} {local} {e} {e'} (Ends.goes fs le seen way edges) own area ρ ρ' ε m h =
+      source_goes G G' At area ρ ρ' m e ([], e') le
+        λ l c p q.
+          let there = way area ρ ρ' ε m (h.0, seen_hold b local fs area ρ ρ' ε m h seen) l p in
+          let (c', found', walk) = H.blocks l c q in
+          meets_at own l (edges l (leads T b ρ' e' l there)) area ρ ρ' ε m h e c c' p q there found'
+
+  -- a name that the block gives is not named above it
+  unnamed_here :
+      {b : ℕ} (a : ℕ) → Strict T a b → (n : ℕ) → n ∈ T.names b → All (NameFree n) (T.facts a)
+  unnamed_here {b} a s n own =
+      All-map _ _ (T.facts a) (λ f c. member (λ x. NameFree x f) (T.names b) n own c)
+        (H.unnamed a b s)
+
+  -- ---- a block, line by line
+  walks : {b : ℕ} {e' e : End} {local : List Fact} {xs ys : List Line}
+      → Walk T b G e' e local xs ys
+      → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Here b local area ρ ρ' ε m
+      → All Wordy ys
+      → Scoped b xs ys
+      → From G G' At (xs, e) (ys, e') area ρ ρ' m
+  walks {local = local} (Walk.forgets {kept = kept} sub w) area ρ ρ' ε m h wordy scope =
+      walks w area ρ ρ' ε m (h.0,
+          All-map (λ f. f ∈ local) (Holds area ρ ρ' ε m) kept
+            (λ f i. member (Holds area ρ ρ' ε m) local f i h.1) sub,
+          h.2)
+        wordy scope
+  walks {b} {e'} {e} {local} (Walk.line {x = x} {xs = xs} {ls = ls} fs gs ys seen rule sc tc more)
+        area ρ ρ' ε m h wordy scope =
+      source_does G G' At area ρ ρ' m x (xs, e) (ys ++ ls, e')
+        λ ef p.
+          let (quiet, after) =
+            rule area ρ ρ' ε m (h.0, seen_hold b local fs area ρ ρ' ε m h seen) ef p in
+          let parts = All-split Wordy ys ls wordy in
+          run_target G G' At word (λ l τ. Facing b local area ρ τ ε m l)
+            (target_Keeps b local area ρ ε m) area ρ m (plain x ∷ xs, e) e' ls ys ρ' _ h.0.1 h.0.0
+            parts.0 (h.1, h.2, tc,
+              λ a s. All-map _ _ (T.facts a) (λ f c. (All-split _ ys ls c.1).0) (scope a s))
+            after
+            λ ρ₁ w₁ p₁ k.
+              step_left G G' At area ρ ρ₁ m x (xs, e) (ls, e') ef k.0 p quiet
+                (walks more area _ ρ₁ ε m ((w₁, h.0.1),
+                    all_join (Holds area _ ρ₁ ε m) gs local k.1 (
+                      all_both _ _ _ local (λ f c u. source_keeps x area ρ ρ₁ ε m m ef k.0 f p c u)
+                        sc p₁.0),
+                    λ a s.
+                      all_both _ _ _ (T.facts a)
+                        (λ f c u. source_keeps x area ρ ρ₁ ε m m ef k.0 f p (c.0.0, tt) u)
+                        (scope a s) (p₁.1 a s))
+                  parts.1
+                  λ a s.
+                    All-map _ _ (T.facts a) (λ f c. (c.0.1, (All-split _ ys ls c.1).1)) (scope a s))
+  walks {b} {e'} {e} {local} {xs} (Walk.adds {ls = ls} fs gs ys seen adds tc more) area ρ ρ' ε m h
+        wordy scope =
+      let parts = All-split Wordy ys ls wordy in
+      run_target G G' At word (λ l τ. Facing b local area ρ τ ε m l)
+        (target_Keeps b local area ρ ε m) area ρ m (xs, e) e' ls ys ρ' _ h.0.1 h.0.0 parts.0 (h.1,
+          h.2, tc, λ a s. All-map _ _ (T.facts a) (λ f c. (All-split _ ys ls c.1).0) (scope a s))
+        (adds area ρ ρ' ε m (h.0, seen_hold b local fs area ρ ρ' ε m h seen))
+        λ ρ₁ w₁ p₁ k.
+          walks more area ρ ρ₁ ε m
+            ((w₁, h.0.1), all_join (Holds area ρ ρ₁ ε m) gs local k p₁.0, p₁.1) parts.1
+            λ a s. All-map _ _ (T.facts a) (λ f c. (c.0, (All-split _ ys ls c.1).1)) (scope a s)
+  walks {b} {e'} {e} {local}
+        (Walk.stores {x = x} {y = y} {xs = xs} {ls = ls} fs gs kept n own seen writes sub stable
+          free more)
+        area ρ ρ' ε m h wordy scope =
+      source_does G G' At area ρ ρ' m x (xs, e) (plain y ∷ ls, e')
+        λ ef p.
+          let (m', is_write, does, held) =
+            writes area ρ ρ' ε m (h.0, seen_hold b local fs area ρ ρ' ε m h seen) ef p in
+          step_both G G' At area ρ ρ' m x y (xs, e) (ls, e') (write m') (write m')
+            (rw is_write at p) does refl
+            λ q. (0,
+              walks more area ρ ρ' (named ε n m') m' ((h.0.0,
+                    (write_bytes area ρ' m m' y h.0.1.0 does, h.0.1.1)),
+                  (sym (named_self ε n m'),
+                    all_join (Holds area ρ ρ' (named ε n m') m') gs kept held (
+                      All-three_map (NameFree n) Stable (Holds area ρ ρ' ε m)
+                        (Holds area ρ ρ' (named ε n m') m') kept
+                        (λ f u t k.
+                          Holds-named area ρ ρ' ε m' m' n f u
+                            (Holds-Stable area ρ ρ' ε m m' (write-space m area ρ' m' y does) f t k))
+                        free stable
+                        (All-map (λ f. f ∈ local) (Holds area ρ ρ' ε m) kept
+                          (λ f i. member (Holds area ρ ρ' ε m) local f i h.1) sub))),
+                  λ a s.
+                    All-three_map (NameFree n) Stable (Holds area ρ ρ' ε m)
+                      (Holds area ρ ρ' (named ε n m') m') (T.facts a)
+                      (λ f u t k.
+                        Holds-named area ρ ρ' ε m' m' n f u
+                          (Holds-Stable area ρ ρ' ε m m' (write-space m area ρ' m' y does) f t k))
+                      (unnamed_here a s n own) (H.stable a) (h.2 a s))
+                wordy.1 λ a s. All-map _ _ (T.facts a) (λ f c. (c.0.1, c.1.1)) (scope a s))
+  walks {b} {local = local} (Walk.takes n own free more) area ρ ρ' ε m h wordy scope =
+      walks more area ρ ρ' (named ε n m) m (h.0, (sym (named_self ε n m),
+            all_both _ _ _ local (λ f u k. Holds-named area ρ ρ' ε m m n f u k) free h.1),
+          λ a s.
+            all_both _ _ _ (T.facts a) (λ f u k. Holds-named area ρ ρ' ε m m n f u k)
+              (unnamed_here a s n own) (h.2 a s))
+        wordy scope
+  walks {b} {e'} {e} {local}
+        (Walk.calls {xs = xs} {ls = ls} g args args' rs fs seen passes stable sc tc more) area ρ ρ'
+        ε m h wordy scope =
+      step_call G G' At area ρ ρ' m g args args' rs rs (xs, e) (ls, e')
+        (passes area ρ ρ' ε m (h.0, seen_hold b local fs area ρ ρ' ε m h seen))
+        λ ws at w words bytes.
+          let keep : (f : Fact)
+              → Stable f × SourceClear [ call g args rs ] f × TargetClear [ call g args' rs ] f
+              → Holds area ρ ρ' ε m f
+              → Holds area (assign ρ rs ws) (assign ρ' rs ws) ε (refill m at w) f =
+            λ f t u. Holds-Stable area _ _ ε m _ refl f t.0 (
+              assign_target area _ ρ' ε m rs ws f t.2.0
+                (assign_source area ρ ρ' ε m rs ws f t.1.0 u)) in
+          let keep_all : (fs' : List Fact)
+              → All Stable fs'
+              → All (SourceClear [ call g args rs ]) fs'
+              → All (TargetClear [ call g args' rs ]) fs'
+              → AllHold area ρ ρ' ε m fs'
+              → AllHold area (assign ρ rs ws) (assign ρ' rs ws) ε (refill m at w) fs' =
+            λ fs' t cs ct u.
+              all_both _ _ _ fs' keep
+                (All-three Stable (SourceClear [ call g args rs ]) (TargetClear [ call g args' rs ])
+                  fs' t cs ct)
+                u in
+          walks more area (assign ρ rs ws) (assign ρ' rs ws) ε (refill m at w)
+            ((assign_word ρ' rs ws h.0.0 words, (bytes, h.0.1.1)),
+              all_join (Holds area (assign ρ rs ws) (assign ρ' rs ws) ε (refill m at w))
+                (map (λ r. same r (Operand.Reg record { id = r })) rs) local
+                (results_same area ρ ρ' ε (refill m at w) rs ws) (keep_all local stable sc tc h.1),
+              λ a s.
+                keep_all (T.facts a) (H.stable a)
+                  (All-map _ _ (T.facts a) (λ f c. (c.0.0, tt)) (scope a s))
+                  (All-map _ _ (T.facts a) (λ f c. (c.1.0, tt)) (scope a s)) (h.2 a s))
+            wordy.1 λ a s. All-map _ _ (T.facts a) (λ f c. (c.0.1, c.1.1)) (scope a s)
+  walks (Walk.ends own end) area ρ ρ' ε m h wordy scope = ends_of end own area ρ ρ' ε m h
+  walks {b} {e'} {e} {local} (Walk.goes_in fs gs onward le seen own goes together below arms) area ρ
+        ρ' ε m h wordy scope =
+      let under : Under fs area ρ ρ' ε m = (h.0, seen_hold b local fs area ρ ρ' ε m h seen) in
+      source_goes G G' At area ρ ρ' m e ([], e') le
+        λ l c p q.
+          let (c', found', walk) = H.blocks l c q in
+          let leading = leads T b ρ e l p in
+          choose (onward l)
+            (λ t.
+              let (way, edge) = together l leading t in
+              let taken : Here b (gs l ++ local) area ρ ρ' ε m = (h.0,
+                all_join (Holds area ρ ρ' ε m) (gs l) local (goes l leading area ρ ρ' ε m under p)
+                  h.1,
+                h.2) in
+              meets_at
+                (All-map (λ f. f ∈ local) (λ f. f ∈ (gs l ++ local)) (T.facts b)
+                  (λ f i. after_List (gs l) f local i) own)
+                l edge area ρ ρ' ε m taken e c c' p q (way area ρ ρ' ε m under p) found')
+            λ t.
+              go_left G G' At area ρ ρ' m e l c ([], e') p q
+                (walks (arms l c leading t q) area ρ ρ' ε m (h.0,
+                    all_join (Holds area ρ ρ' ε m) (gs l) local
+                      (goes l leading area ρ ρ' ε m under p) h.1,
+                    h.2)
+                  tt
+                  λ a s.
+                    All-map _ _ (T.facts a) (λ f u. (u.0, tt))
+                      (H.clear a l c c' (below a l leading t s) q found'))
+  walks {local = local} (Walk.unreached i) area ρ ρ' ε m h wordy scope =
+      absurd (member (Holds area ρ ρ' ε m) local _ i h.1)
+
+  starts : (base : ℕ) (ws : List ℕ) (m : Mem) (z : Junk)
+      → AreWords ws
+      → AreBytes m.at × Placed base
+      → From G G' At
+          ([], jump 0)
+          ([], jump 0)
+          base
+          (assign (λ r. z r % 2 ^ 64) G.params ws)
+          (assign (λ r. z r % 2 ^ 64) G.params ws)
+          m
+  starts base ws m z words bytes =
+      let ρ = assign (λ r. z r % 2 ^ 64) G.params ws in
+      let sound : Sound base ρ m =
+        (assign_word (λ r. z r % 2 ^ 64) G.params ws (λ r. omega) words, bytes) in
+      source_goes G G' At base ρ ρ m (jump 0) ([], jump 0) tt
+        λ l c p q.
+          let (c', found', walk) = H.blocks l c q in
+          let zero : 0 ≡ l = some-injective 0 l p in
+          go_both G G' At base ρ ρ m (jump 0) (jump 0) l l c c' p q p found' (refl,
+            (H.first base ρ m sound).0, (sound, rw (← zero) (H.first base ρ m sound).1,
+            λ a s. absurd (none-ne-some _ (sym H.root ∙ rw (← zero) at s.of))))
+
+  pub walked_Simulates : SimulatesPlaced G G' At
+  walked_Simulates = record {
+    area = H.area;
+    entry = λ base ws m z' words bytes placed.
+        subst
+          (λ ps.
+            Begins (meaning G) (meaning G') (Arrived G G' At) ((meaning G).enter base ws)
+              (state ([], jump 0) (assign (λ r. z' r % 2 ^ 64) ps ws) base) m)
+          (sym H.params) (Begins.now z' (starts base ws m z' words (bytes, placed)));
+    blocks = λ b b' c c' found found'. record {
+      run = λ area ρ ρ' m at.
+          let (c'', found'', walk) = H.blocks b c found in
+          let same : c'' ≡ c' = some-injective c'' c' (sym found'' ∙ rw at.0 at found') in
+          subst (λ d. From G G' At c d area ρ ρ' m) same
+            (walks walk area ρ ρ' at.1 m at.2 (H.wordy b c'' found'')
+              λ a s. H.clear a b c c'' s found found'');
+    };
+  }
+
+pub Walked-refines : {G G' : Graph} → LineWord → Walked G G' → meaning G ⊑ meaning G'
+Walked-refines {G} {G'} word H =
+    SimulatesPlaced-refines G G' (At G G' H word) (walked_Simulates G G' H word)

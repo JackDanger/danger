@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ghost steps of spawning and working.
+mod Workers {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from Rattle.core.specs.Lemmas.Written use impossible
+from Rattle.tasks.crate.proofs.Log {𝓁} use
+    add_entry, add_no_entry, close_log, new_log, none_waiting, take_entry
+from Rattle.tasks.specs.Jobs use
+    Drains, Holder, Jobs, KeptFrom, a_task, a_worker, depth_of, entry_for, job_of, the_caller
+from Rattle.tasks.specs.Log use IsDone, flog
+from Rattle.tasks.specs.Workers use
+    Names, WasEmptied, Worker, fduty, fexclusive, fholder, fover, fpledge, fqueue, fquiet, fwatched,
+    only_atom, seen_by, spawns_at
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, seen, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update, never
+from RattleAssertions.Quantifiers use exists
+from RattleMachine.History use View
+from RattleOwnership.Alive {𝓁} use alive, dead
+from RattleOwnership.Formula.Binders use fobservation
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model, nil, number, number_of, pair
+from RattleOwnership.Observations.Observing use observed
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token, entire
+from RattleSep.Derived {𝓁} use acquire
+from RattleSep.Ghost {𝓁} use exclusive
+from RattleSep.Obtaining use learn
+from RattleSep.Script {𝓁} use refute, resuming, update_at, without_world, ◌▸◌
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    alone, assoc, assoc', at_objective, both_objective, emp_objective, first, itself, mono, same,
+    second, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right, release
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, exists_objective, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    basic, begin, by, cases, entailed, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Alive {𝓁} use alive_or_dead_at
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Observing use
+    observed_always, observed_both, observed_mono, observed_possible, observed_twice
+from RattleTypes.Rules.Borrows {𝓁} use end_lifetime, ghost
+from RattleTypes.Rules.Inclusion {𝓁} use extend
+from RattleTypes.Rules.Invariants {𝓁} use invariant_access, invariant_new, invariant_twice
+from RattleTypes.Rules.Loans {𝓁} use loan_close, new_atom, new_tracker, new_variable, promise_first
+from RattleTypes.Setting {𝓁} use invariant, owed
+from RattleTypes.Tracking {𝓁} use tracks_ends, tracks_set
+from RattleTypes.World {𝓁} use on_borrows
+from std.List use [], ◌∷◌
+from std.Logic use Lift
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  new_life : emp ⇛ exists λ a. alive (only_atom a)
+  unfolding alive
+  new_life = ghost _ new_atom ▸ entailed (for_each λ a. choosing _ a alone)
+
+  pub end_life : {W : Assertion} (a : ℕ) → Update W (alive (only_atom a)) (dead [ a ])
+  end_life a =
+      end_lifetime a (record { lifetime = []; portions = λ _. entire }) ▸ entailed (second _)
+
+  pub is_over : (a : ℕ) → dead [ a ] ⊢ mean (fover a)
+  is_over _ = release ⨾ for_each λ V. choosing _ V (first _)
+
+  not_over : (a : ℕ) (τ : Token) → τ.lifetime ⊑ [ a ] → mean (fover a) ∗ alive τ ⊢ never
+  not_over _ τ lasts = by do
+    from [ "over", "alive" ]
+    U ← obtain "over" itself
+    V ← obtain "alive" release
+    refute [ "over", "alive" ] (mono itself (first _) ⨾ alive_or_dead_at τ U V lasts)
+
+  pub new_queue : (jobs : Jobs {𝓁})
+      → emp ⇛ exists λ (q : Names).
+        mean (fqueue q jobs nil) ∗ alive (only_atom q.life) ∗ alive (only_atom q.setup)
+  new_queue jobs = by do
+    begin []
+    update [] [ "life" ] new_life
+    life ← obtain "life" itself
+    update [] [ "setup" ] new_life
+    setup ← obtain "setup" itself
+    update [] [ "turn" ] (ghost _ (new_variable nil))
+    turn ← obtain "turn" itself
+    update [] [ "emptied" ] (ghost _ (new_tracker nil))
+    emptied ← obtain "emptied" itself
+    update [] [ "log" ] (new_log [ life ] jobs)
+    log ← obtain "log" itself
+    let q : Names = record { log = log; turn = turn; emptied = emptied; life = life; setup = setup }
+    have [ "log", "emptied", "turn" ] [ "queue" ]
+        (mono itself (on_left _) ⨾ on_left _ ⨾ same (mean (fqueue q jobs nil)))
+    finish [ "queue", "life", "setup" ] (choosing _ q itself)
+
+  -- ---- One worker, which pledges the token σ
+
+  mod _ (q : Names) (w : Worker) (σ τ : Token) where
+    abbrev duty : Assertion
+    duty = invariant (fduty q w σ)
+
+    abbrev turn : Assertion
+    turn = mean (fexclusive q.turn)
+
+    pledge : τ.lifetime ⊑ [ w.life ] → duty ∗ turn ∗ alive τ ⇛ mean (fpledge q w σ) ∗ alive τ
+    pledge lasts = invariant_access τ (fduty q w σ) _ (variable_objective _ _ _ _) λ _ r. by do
+      begin [ "duty", "turn", "alive" ]
+      cases "duty" itself
+          (finish [ "turn", "duty", "alive" ] (mono (on_left _ ⨾ on_right _) itself))
+      cases "duty" itself (refute [ "duty", "turn" ] (exclusive _ _ _ _ _))
+      refute [ "duty", "alive" ]
+          (mono (second _) itself ⨾ not_over w.life (record τ { portions = r }) lasts)
+
+    relieve : duty ∗ mean (fpledge q w σ) ∗ alive τ ⇛ turn ∗ alive τ
+    relieve =
+        invariant_access τ (fduty q w σ) _
+          (both_objective (variable_objective _ _ _ _) (exists_objective λ _. at_objective _ _))
+          λ _ _. by do
+            begin [ "duty", "pledge", "alive" ]
+            cases "duty" itself
+                (refute [ "duty", "pledge" ] (mono (first _) (first _) ⨾ exclusive _ _ _ _ _))
+            cases "duty" itself (finish [ "pledge", "duty", "alive" ] (mono (on_left _) itself))
+            refute [ "duty", "pledge" ] (mono (first _) (first _) ⨾ exclusive _ _ _ _ _)
+
+    retire : (V : View)
+        → duty ∗ (turn ∗ alive (only_atom w.life) at V) ∗ alive τ
+          ⇛ (turn ∗ alive σ at w.view) ∗ alive τ
+    retire V =
+        invariant_access τ (fduty q w σ) _
+          (both_objective (variable_objective _ _ _ _) (at_objective _ _))
+          λ _ _. by do
+            begin [ "duty", "given", "alive" ]
+            have [ "given" ] [ "turn", "life" ] itself
+            cases "duty" itself do
+              have [ "duty" ] [ "id", "token" ]
+                  (mono itself (for_each λ _. same (alive σ at w.view)))
+              update [ "life" ] [ "over" ]
+                  (basic (without_world (update_at V emp_objective (end_life w.life))))
+              have [ "id", "over" ] [ "duty" ] (
+                  mono itself (choosing _ V itself)
+                  ⨾ on_right _
+                  ⨾ on_right _
+                  ⨾ same (mean (fduty q w σ)))
+              finish [ "duty", "turn", "token", "alive" ] (mono itself (assoc' _ _ _))
+            cases "duty" itself (refute [ "duty", "turn" ] (exclusive _ _ _ _ _))
+            U ← obtain "duty" (second _)
+            refute [ "duty", "life" ]
+                (alive_or_dead_at {κ = [ w.life ]} (only_atom w.life) U V ⊑_refl)
+
+  mod _ (q : Names) (jobs : Jobs {𝓁}) where
+    abbrev Queue : (entries : Model) → Assertion
+    Queue entries = mean (fqueue q jobs entries)
+
+    abbrev Log : (entries : Model) → Assertion
+    Log entries = mean (flog jobs q.log [ q.life ] entries)
+
+    -- ---- `spawn`
+
+    watched_by : (P : Assertion) (entries : Model) (τ : Token)
+        → mean (fquiet q) ∗ P ∗ alive τ ⇛ mean (fwatched q) ∗ alive τ
+        → Queue entries ∗ P ∗ alive τ ⇛ Log entries ∗ mean (fwatched q) ∗ alive τ
+    watched_by _ entries _ watch = by do
+      begin [ "queue", "holder", "alive" ]
+      cases "queue" itself (finish [ "queue", "alive" ] (assoc _ _ _))
+      have [ "queue" ] [ "log", "quiet" ] itself
+      update [ "log" ] [ "log" ] (none_waiting [ q.life ] jobs q.log entries)
+      update [ "quiet", "holder", "alive" ] [ "rest" ] watch
+      finish [ "log", "rest" ] itself
+
+    caller_watches : (β : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ β
+        → mean (fquiet q) ∗ mean (fholder q the_caller β) ∗ alive τ ⇛ mean (fwatched q) ∗ alive τ
+    caller_watches _ τ lasts = by do
+      begin [ "quiet", "included", "alive" ]
+      update [ "included", "alive" ] [ "alive" ] (on_borrows _ (extend [ q.setup ] τ lasts))
+      wider ← obtain "alive" itself
+      refute [ "quiet", "alive" ]
+          (mono (second _ ⨾ second _) (first _) ⨾ not_over q.setup wider.0 wider.1)
+
+    task_watches : (depth : ℕ) (β : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ β
+        → mean (fquiet q) ∗ mean (fholder q (a_task depth) β) ∗ alive τ
+          ⇛ mean (fwatched q) ∗ alive τ
+    task_watches _ _ τ lasts = by do
+      begin [ "quiet", "holder", "alive" ]
+      z ← obtain "holder" itself
+      have [ "quiet" ] [ "turn", "emptied" ] itself
+      have [ "holder" ] [ "included", "duty", "copy" ] (mono itself (invariant_twice _))
+      update [ "included", "alive" ] [ "alive" ] (on_borrows _ (extend [ z.0.life ] τ lasts))
+      wider ← obtain "alive" itself
+      have [ "alive" ] [ "alive", "back" ] itself
+      update [ "copy", "turn", "alive" ] [ "pledge", "alive" ] (pledge q z.0 z.1 wider.0 wider.1)
+      update [ "back", "alive" ] [ "alive" ] (on_borrows _ (resuming _))
+      have [ "emptied", "duty", "pledge" ] [ "watched" ]
+          (choosing _ z itself ⨾ on_right _ ⨾ same (mean (fwatched q)))
+      finish [ "watched", "alive" ] itself
+
+    logged : (depth : ℕ) (tag code task entries : Model) (τ : Token)
+        → Log entries ∗ mean (fwatched q) ∗ alive τ
+          ⇛ Queue (pair (entry_for depth tag code task) entries)
+            ∗ observed (λ π. KeptFrom jobs π (π q.log) depth → jobs.IsKept π (pair tag task))
+            ∗ alive τ
+    logged depth tag code task entries _ = by do
+      begin [ "log", "watched", "alive" ]
+      let entry = entry_for depth tag code task
+      update [ "log" ] [ "log", "is in" ] (add_entry [ q.life ] jobs q.log entry entries)
+      have [ "log", "watched" ] [ "queue" ] (on_left _ ⨾ same (Queue (pair entry entries)))
+      finish [ "queue", "is in", "alive" ]
+          (mono itself (mono (observed_mono λ _ inside kept. kept entry inside omega) itself))
+
+    pub push : (holder : Holder) (tag code task entries : Model) (β : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ β
+        → Queue entries ∗ mean (fholder q holder β) ∗ alive τ
+          ⇛ Queue (pair (entry_for (spawns_at holder) tag code task) entries)
+            ∗ observed (λ π. Drains jobs (seen_by q holder π) → jobs.IsKept π (pair tag task))
+            ∗ alive τ
+    push a_worker tag code task entries _ _ _ = by do
+      begin [ "queue", "_", "alive" ]
+      let entry = entry_for 0 tag code task
+      have [] [ "nothing" ]
+          (observed_always {P = λ π. Lift {0, 𝓁} ⊥ → jobs.IsKept π (pair tag task)}
+            λ _. impossible)
+      cases "queue" itself do
+        have [ "queue" ] [ "log", "watched" ] itself
+        update [ "log" ] [ "log" ] (add_no_entry [ q.life ] jobs q.log entry entries)
+        have [ "log", "watched" ] [ "queue" ] itself
+        finish [ "queue", "nothing", "alive" ] (mono (on_left _) itself)
+      finish [ "queue", "nothing", "alive" ] (mono (on_right _) itself)
+    push the_caller tag code task entries β τ lasts =
+        watched_by _ entries τ (caller_watches β τ lasts) ▸ logged 0 tag code task entries τ
+    push (a_task depth) tag code task entries β τ lasts =
+        watched_by _ entries τ (task_watches depth β τ lasts) ▸ logged depth tag code task entries τ
+
+    -- ---- `work` and `pop`
+
+    abbrev pub at_work : Worker → Token → Assertion
+    at_work w σ = invariant (fduty q w σ) ∗ seen w.view ∗ alive (only_atom w.life)
+
+    pub start_work : (σ : Token) → σ.lifetime ⊑ [ q.life ] → alive σ ⇛ exists λ w. at_work w σ
+    start_work σ lasts = by do
+      begin [ "token" ]
+      view ← obtain "token" release
+      have [ "token" ] [ "token", "seen" ] itself
+      update [] [ "id" ] (ghost _ (new_variable nil))
+      id ← obtain "id" itself
+      update [] [ "life" ] new_life
+      life ← obtain "life" itself
+      let w : Worker = record { id = id; life = life; view = view }
+      have [ "id", "token" ] [ "duty" ]
+          (mono itself (give lasts) ⨾ on_left _ ⨾ same (mean (fduty q w σ)))
+      update [ "duty" ] [ "duty" ] (invariant_new _ (fduty q w σ))
+      finish [ "duty", "seen", "life" ] (choosing _ w itself)
+
+    abbrev pub owes_task : (entry : Model) → Token → Assertion
+    owes_task entry = owed 0 [ q.life ] (fobservation (IsDone jobs q.log entry))
+
+    pub pop : (entry entries : Model) (τ : Token)
+        → τ.lifetime ⊑ [ q.life ]
+        → Queue (pair entry entries) ∗ alive τ ⇛ Queue entries ∗ owes_task entry τ
+    pop entry entries τ lasts = by do
+      begin [ "queue", "alive" ]
+      cases "queue" itself do
+        have [ "queue" ] [ "log", "watched" ] itself
+        update [ "log", "alive" ] [ "log", "owed" ]
+            (take_entry [ q.life ] jobs q.log entry entries τ lasts)
+        have [ "log", "watched" ] [ "queue" ] itself
+        finish [ "queue", "owed" ] (mono (on_left _) itself)
+      update [ "alive" ] [ "owed", "_" ]
+          (ghost _ (promise_first τ 0 (fobservation (IsDone jobs q.log entry)) lasts))
+      finish [ "queue", "owed" ] (mono (on_right _) itself)
+
+    -- The observation is what the task ensures.
+    pub task_returns : (entry : Model) (τ : Token)
+        → owes_task entry τ
+            ∗ observed (λ π.
+              Drains jobs (seen_by q (a_task (suc (depth_of entry))) π)
+              → jobs.IsKept π (job_of entry))
+          ⇛ alive τ
+    task_returns entry τ =
+        ghost _ (loan_close 0 [ q.life ] (fobservation (IsDone jobs q.log entry)) τ)
+        ▸ entailed (second _)
+
+    goes_quiet : (τ : Token)
+        → Queue nil ∗ mean (fover q.setup) ∗ alive τ ⇛ (Log nil ∗ mean (fquiet q)) ∗ alive τ
+    goes_quiet τ = by do
+      begin [ "queue", "over", "alive" ]
+      cases "queue" itself do
+        have [ "queue" ] [ "log", "watched" ] itself
+        cases "watched" itself do
+          have [ "watched" ] [ "emptied", "turn" ] itself
+          update [ "emptied" ] [ "emptied", "_" ] (tracks_set q.emptied nil nil (number 1))
+          have [ "emptied" ] [ "emptied" ] (tracks_ends q.emptied (number 1))
+          have [ "log", "turn", "emptied", "over" ] [ "queue" ] itself
+          finish [ "queue", "alive" ] itself
+        z ← obtain "watched" itself
+        have [ "watched" ] [ "emptied", "duty", "pledge" ] itself
+        update [ "duty", "pledge", "alive" ] [ "turn", "alive" ] (relieve q z.0 z.1 τ)
+        have [ "log", "turn", "emptied" ] [ "queue" ] itself
+        finish [ "queue", "alive" ] itself
+      finish [ "queue", "alive" ] itself
+
+    -- A worker that finds the list empty gets its token back.
+    pub leave : (w : Worker) (σ τ : Token)
+        → Queue nil ∗ at_work w σ ∗ mean (fover q.setup) ∗ alive τ
+          ⇛ Queue nil ∗ observed (WasEmptied q) ∗ alive σ ∗ alive τ
+    leave w σ τ = by do
+      begin [ "queue", "worker", "over", "alive" ]
+      have [ "worker" ] [ "duty", "seen", "life" ] itself
+      V ← obtain "life" release
+      update [ "queue", "over", "alive" ] [ "queue", "alive" ] (goes_quiet τ)
+      have [ "queue" ] [ "log", "turn", "emptied", "over" ] itself
+      have [ "turn", "life" ] [ "given" ] (mono itself (first _))
+      update [ "duty", "given", "alive" ] [ "given", "alive" ] (retire q w σ τ V)
+      have [ "given" ] [ "turn", "token" ] itself
+      have [ "token", "seen" ] [ "token" ] (acquire _)
+      have [ "emptied" ] [ "emptied", "copy" ] (observed_twice _)
+      have [ "log", "turn", "emptied", "over" ] [ "queue" ] (on_right _ ⨾ same (Queue nil))
+      finish [ "queue", "copy", "token", "alive" ] itself
+
+    -- ---- The end of `run`
+
+    pub has_drained : (entries : Model)
+        → Queue entries ∗ observed (WasEmptied q) ∗ dead [ q.life ]
+          ⇛ observed λ π. Drains jobs (seen_by q the_caller π)
+    has_drained _ = by do
+      begin [ "queue", "emptied", "dead" ]
+      cases "queue" itself do
+        cases "queue" (second _) do
+          have [ "queue" ] [ "never emptied" ] (first _ ⨾ first _ ⨾ tracks_ends q.emptied nil)
+          both ← learn [ "never emptied", "emptied" ] (observed_both _ _ ⨾ observed_possible _)
+          let clash : 0 ≡ 1 = ap number_of (sym (both.1).0 ∙ (both.1).1)
+          absurd (omega only clash)
+        z ← obtain "queue" itself
+        lasts ← obtain "queue" (second _ ⨾ second _ ⨾ second _)
+        U ← obtain "dead" (is_over q.life)
+        refute [ "dead", "queue" ] (alive_or_dead_at z.1 U z.0.view lasts)
+      have [ "queue" ] [ "log" ] (first _)
+      update [ "log", "dead" ] [ "kept" ] (close_log [ q.life ] jobs q.log)
+      finish [ "kept" ] itself
+
+  -- No step can forget a task. With one, a job that nobody can keep would be kept.
+  no_task_is_forgotten :
+      ((jobs : Jobs {𝓁}) (log : ℕ) (κ : Lifetime) (entry : Model)
+        → mean (flog jobs log κ (pair entry nil)) ⇛ mean (flog jobs log κ nil))
+      → emp ⇛ never
+  no_task_is_forgotten forgets = by do
+    begin []
+    let jobs : Jobs {𝓁} = record { IsReady = λ _ _. Unit {𝓁}; IsKept = λ _ _. Lift {0, 𝓁} ⊥ }
+    update [] [ "life" ] new_life
+    life ← obtain "life" itself
+    update [] [ "log" ] (new_log [ life ] jobs)
+    log ← obtain "log" itself
+    update [ "log" ] [ "log", "is in" ] (add_entry [ life ] jobs log nil nil)
+    update [ "log" ] [ "log" ] (forgets jobs log [ life ] nil)
+    update [ "life" ] [ "dead" ] (end_life life)
+    update [ "log", "dead" ] [ "kept" ] (close_log [ life ] jobs log)
+    both ← learn [ "kept", "is in" ] (observed_both _ _ ⨾ observed_possible _)
+    impossible ((both.1).0 nil (both.1).1 omega)

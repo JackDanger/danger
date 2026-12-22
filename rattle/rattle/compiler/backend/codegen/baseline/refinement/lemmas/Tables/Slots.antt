@@ -1,0 +1,185 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a type's layout in the function's own table.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Running use
+    has_aborted, has_faulted, pass_reserves, run_branch_out, symbol_is_low
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, Flags, set_flags, set_register
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Instructions use Rax, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use LoadSlot
+from Rattle.x64_refinement.specs.Internal.Generic use CheckLayout, LayOut, LoadType, OverflowIf
+from Rattle.x64_refinement.specs.Internal.TableRuntime use WillStop
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayStop, assuming, at_address, go, stays_behind, the_declarations,
+    world_at
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    IsAnswerTo, IsLaidOut, from_prepared, own_table_of, reading_layout, reads_below, run_load_known,
+    run_own_slot, run_required_table, same_declarations, seeing_cache
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Operations use HasFaulted, IsOverflowing, resumed
+from RattleFunction.Processor use overflow
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use TermIndex
+from RattleLanguage.Types use Concrete, lookup
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.Lists use inspect
+use RattleTables.Requests
+from RattleTables.Requests use FieldPath, Request, field_request
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) where
+  pub run_overflow_if : (s : Core) (r : Register) (value : ℕ)
+      → OverflowIf r value at from to
+      → value < 2 ^ 31
+      → (s.register r ≡ value → MayStop aim tree h)
+      → ((flags : Flags) → ¬ (s.register r ≡ value) → At aim tree h to (set_flags flags s))
+      → At aim tree h from s
+  run_overflow_if s r value code is_small may_stop rest = go code.first tt tt refl (record {
+    from =
+        run_branch_out code.rest (symbol_is_low at.image (Symbol.Runtime Runtime.Overflow)) refl
+          (λ is_equal _.
+            ((may_stop (grind_qf only (is_equal, is_small))).stops _ _
+              (this.host.is_linked.entry overflow)).from)
+          λ differs. (rest _ λ same. grind_qf only (differs, same, is_small)).from;
+  })
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {scope : Scope this} {rsp : ℕ} {locals : Locals} {s : Core}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  pub run_load_slot : (r : Register) (request : Request)
+      → LoadSlot this.plan r request at from to
+      → ((n : ℕ) → IsAnswerTo this h.shared request n → At aim tree h to (set_register r n s))
+      → At aim tree h from s
+  run_load_slot r request code rest =
+      assuming
+        λ well_formed _. run_own_slot at to (own_table_of h s ready well_formed) r request code rest
+
+  -- If the whole has no layout, this gives a table that says so.
+  run_type_slot : (r : Register) (term : TermIndex) (path : FieldPath) (ty : Concrete)
+      → LoadType this.plan r term path at from to
+      → lookup this.environment term ≡ some ty
+      → ((table : ℕ)
+          → ((last : ℕ × Concrete)
+              → Requests.along (the_declarations this) path ty ≡ some last
+              → IsLaidOut this h.shared table last.1)
+          → (layout_of (the_declarations this) ty ≡ none
+              → h.shared.tables.view.word (table - 16) ≡ some 0)
+          → At aim tree h to (set_register r table s))
+      → At aim tree h from s
+  run_type_slot r term path ty (inl code) has_value rest =
+      run_load_slot r (field_request term path) code λ table answers.
+        rest table
+          (λ last found. from_prepared this h.shared table last.1 (
+            (answers ty has_value).0 last
+              (ap (λ it. Requests.along it path ty) (same_declarations this) ∙ found)))
+          λ missing.
+            (answers ty has_value).1 (ap (λ it. layout_of it ty) (same_declarations this) ∙ missing)
+  run_type_slot r term _ ty (inr code) has_value rest = assuming λ well_formed _.
+      run_required_table at to (own_table_of h s ready well_formed) r term ty code.code
+        (inl code.fact.1) has_value
+        λ table it.
+          rest table
+            (λ last found.
+              subst (λ (one : ℕ × Concrete). IsLaidOut this h.shared table one.1)
+                (some-injective (0, ty) last
+                  (sym (ap (λ layout. bind layout λ _. some (0, ty)) it.words.has_layout)
+                    ∙ ap (λ own. Requests.along (the_declarations this) own ty) (sym code.fact.0)
+                    ∙ found))
+                it)
+            λ missing. absurd (none-ne-some it.words.layout (sym missing ∙ it.words.has_layout))
+
+  pub run_load_type :
+      (r : Register) (term : TermIndex) (path : FieldPath) (ty : Concrete) (last : ℕ × Concrete)
+      → LoadType this.plan r term path at from to
+      → lookup this.environment term ≡ some ty
+      → Requests.along (the_declarations this) path ty ≡ some last
+      → ((table : ℕ)
+          → IsLaidOut this h.shared table last.1
+          → At aim tree h to (set_register r table s))
+      → At aim tree h from s
+  run_load_type r term path ty last code has_value found rest =
+      run_type_slot r term path ty code has_value
+        λ table is_laid_out _. rest table (is_laid_out last found)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {scope : Scope this} {rsp : ℕ} {locals : Locals} {s : Core}
+    (ready : Ready scope rsp locals h.shared (kept s)) (term : TermIndex) (ty : Concrete) where
+  pub run_check_layout :
+      CheckLayout this.plan term at from to
+      → lookup this.environment term ≡ some ty
+      → (layout_of (the_declarations this) ty ≡ none → MayStop aim tree h)
+      → ((t : Core) (layout : Layout)
+          → kept t ≡ kept s
+          → layout_of (the_declarations this) ty ≡ some layout
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_check_layout (inl code) has_value _ rest =
+      let laid =
+        (ready.frame.has_own_table code.fact.1).1.laid_out term ty (inl code.fact.0) has_value in
+      let words = (from_prepared this h.shared laid.0 ty laid.1).words in
+      at_address code.code (rest s words.layout refl words.has_layout)
+  run_check_layout (inr code) has_value may_stop rest =
+      run_type_slot at code.middle ready Rax term [] ty code.first has_value
+        λ table is_laid_out is_zero.
+          let t = set_register Rax table s in
+          elim (inspect (layout_of (the_declarations this) ty)) [
+            | inl missing ↦ seeing_cache λ cache. assuming λ _ words.
+                run_load_known t 0 code.rest.first
+                  (reads_below t cache Rax 16 0 words (is_zero missing))
+                  (run_overflow_if at to (set_register Rax 0 t) Rax 0 code.rest.rest omega
+                    (λ _. may_stop missing) λ _ never. absurd (never refl))
+            | inr (layout, found) ↦
+                reading_layout {s = t} Rax ty
+                  (is_laid_out (0, ty) (ap (λ it. bind it λ _. some (0, ty)) found))
+                  λ shows. run_load_known t shows.info code.rest.first shows.has_info (
+                    run_overflow_if at to (set_register Rax shows.info t) Rax 0 code.rest.rest omega
+                      (λ wrong. absurd (omega only (wrong, shows.is_set)))
+                      λ _ _. rest _ layout refl found)
+          ]
+
+pub run_lay_out :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {scope : Scope this} {rsp : ℕ} {locals : Locals} {s : Core}
+    → Ready scope rsp locals h.shared (kept s)
+    → (term : TermIndex) (ty : Concrete) → LayOut this.plan term at from to
+    → lookup this.environment term ≡ some ty
+    → (layout_of (the_declarations this) ty ≡ none → MayStop aim tree h)
+    → ((t : Core)
+        → kept t ≡ kept s
+        → IsLaidOut this h.shared (t.register Rax) ty
+        → At aim tree h to t)
+    → At aim tree h from s
+run_lay_out at {h} to {scope} {rsp} {locals} ready term ty code has_value may_stop rest =
+    run_check_layout at code.middle ready term ty code.first has_value may_stop λ t _ same found.
+      run_load_type at to {s = t} (subst⁻¹ (Ready scope rsp locals h.shared) same ready) Rax term []
+        ty (0, ty) code.rest has_value (ap (λ it. bind it λ _. some (0, ty)) found)
+        λ table. rest (set_register Rax table t) same
+
+-- MIR aborts or faults once it has passed its reserves.
+pub will_stop :
+    {linked : Linked} {this : Activation linked} {aim : Aim this} {tree : Computation} {h : Heap}
+    → WillStop (resumed tree this.site.callers)
+    → MayStop aim tree h
+will_stop {this} {aim} {tree} {h} will = record {
+  stops = λ pc s is_at. record {
+    from =
+        pass_reserves aim.goal (world_at this aim.frames tree h) pc s _
+          (λ _. elim [
+            | inl aborting ↦ has_aborted is_at (inl aborting)
+            | inr faulted ↦ has_faulted faulted
+          ])
+          (stays_behind (λ it. IsOverflowing it ⊎ HasFaulted it) this.site.callers h.reserves tree
+            will);
+  };
+}
