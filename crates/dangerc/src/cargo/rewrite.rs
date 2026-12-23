@@ -2146,11 +2146,34 @@ fn rewrite_hcl_rs_edit(text: &str) -> String {
             && !text.contains("self.to_bits().signed()")
             && !text.contains("rlo.signed().wrapping_neg().unsigned()")
             && !text.contains("type SignedInt: Int\n")
+            && !text.contains("let range_slice: *const _ = &self[start..end];")
+            && !text.contains("impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP>")
+            && !text.contains("impl<const CAP: usize> PartialOrd for ArrayString<CAP>")
             && !text.contains("\nextern {\n"))
     {
         return text.to_string();
     }
     text.replace("\nextern {\n", "\nextern \"C\" {\n")
+    .replace(
+        "let range_slice: *const _ = &self[start..end];",
+        "let range_slice: *const [T] = &self[start..end];",
+    )
+    .replace(
+        "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP> where T: PartialOrd {\n    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(other)\n    }\n\n    fn lt(&self, other: &Self) -> bool {\n        (**self).lt(other)\n    }\n\n    fn le(&self, other: &Self) -> bool {\n        (**self).le(other)\n    }\n\n    fn ge(&self, other: &Self) -> bool {\n        (**self).ge(other)\n    }\n\n    fn gt(&self, other: &Self) -> bool {\n        (**self).gt(other)\n    }\n}",
+        "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP> where T: PartialOrd {\n    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_slice(), other.as_slice())\n    }\n\n    fn lt(&self, other: &Self) -> bool {\n        self.as_slice() < other.as_slice()\n    }\n\n    fn le(&self, other: &Self) -> bool {\n        self.as_slice() <= other.as_slice()\n    }\n\n    fn ge(&self, other: &Self) -> bool {\n        self.as_slice() >= other.as_slice()\n    }\n\n    fn gt(&self, other: &Self) -> bool {\n        self.as_slice() > other.as_slice()\n    }\n}",
+    )
+    .replace(
+        "impl<const CAP: usize> PartialOrd for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &Self) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(&**rhs)\n    }",
+        "impl<const CAP: usize> PartialOrd for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &Self) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
+    )
+    .replace(
+        "impl<const CAP: usize> PartialOrd<str> for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &str) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(rhs)\n    }",
+        "impl<const CAP: usize> PartialOrd<str> for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &str) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
+    )
+    .replace(
+        "impl<const CAP: usize> PartialOrd<ArrayString<CAP>> for str\n{\n    fn partial_cmp(&self, rhs: &ArrayString<CAP>) -> Option<cmp::Ordering> {\n        self.partial_cmp(&**rhs)\n    }",
+        "impl<const CAP: usize> PartialOrd<ArrayString<CAP>> for str\n{\n    fn partial_cmp(&self, rhs: &ArrayString<CAP>) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
+    )
     .replace(
         "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
         "    type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
