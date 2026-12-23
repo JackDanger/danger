@@ -878,6 +878,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_either_hrtb_iters(&rewritten);
         let rewritten = rewrite_aho_corasick_teddy(&rewritten);
         let rewritten = rewrite_regex_arc_from(&rewritten);
+        let rewritten = rewrite_generic_array_functional(&rewritten);
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 
@@ -1372,6 +1373,38 @@ fn rewrite_regex_arc_from(text: &str) -> String {
         "let patterns = Arc::from(self.pats.as_slice());",
         "let patterns: Arc<[String]> = Arc::from(self.pats.as_slice());",
     )
+}
+
+/// `generic-array` 0.14.7's `MappedGenericSequence` impls for `&'a S` and `&'a mut S`
+/// omit the explicit bound `<S as MappedGenericSequence<T, U>>::Mapped: GenericSequence<U, ...>`,
+/// and `FunctionalSequence::map` for `GenericArray` writes `FnMut(T) -> U` instead of
+/// `FnMut(Self::Item) -> U`.
+fn rewrite_generic_array_functional(text: &str) -> String {
+    if text.contains("fn rewrite_generic_array_functional") {
+        return text.to_string();
+    }
+    if text.contains("unsafe trait MappedGenericSequence<T, U>") {
+        return text
+            .replace(
+                "<S as GenericSequence<T>>::Length: ArrayLength<U>,\n{",
+                "<S as GenericSequence<T>>::Length: ArrayLength<U>,\n    <S as MappedGenericSequence<T, U>>::Mapped: GenericSequence<U, Length = <S as GenericSequence<T>>::Length>,\n{",
+            )
+            .replace(
+                "<S as GenericSequence<T>>::Length: ArrayLength<U>,\r\n{",
+                "<S as GenericSequence<T>>::Length: ArrayLength<U>,\r\n    <S as MappedGenericSequence<T, U>>::Mapped: GenericSequence<U, Length = <S as GenericSequence<T>>::Length>,\r\n{",
+            );
+    }
+    if text.contains("impl<T, N> FunctionalSequence<T> for GenericArray<T, N>") {
+        return text.replace(
+            "        Self: MappedGenericSequence<T, U>,\r\n        F: FnMut(T) -> U,",
+            "        Self: MappedGenericSequence<T, U>,\r\n        F: FnMut(Self::Item) -> U,",
+        )
+        .replace(
+            "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(T) -> U,",
+            "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(Self::Item) -> U,",
+        );
+    }
+    text.to_string()
 }
 
 /// `tokio/src/util/typeid.rs` implements a zero-copy `try_transmute` optimization via dtolnay's
