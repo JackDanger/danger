@@ -13,8 +13,8 @@ between runs.
 
 usage: python3 scripts/bench-proofs.py [--danger PATH] [--rounds N] [--models M1 M2 ...]
 default models: examples/even.dg and examples/s3_cleanup.dg (proved inductive
-by the checked changes). The production a shared table corpus lives in the
-engine checkout; pass its models explicitly with --models.
+by the checked changes). The production corpus lives in
+its engine checkout; pass its models explicitly with --models.
 """
 
 import argparse

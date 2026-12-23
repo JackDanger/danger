@@ -1,4 +1,4 @@
-//! Replay the observed a shared table-style traces against their models
+//! Replay observed implementation traces against their models
 //! through the real CLI. The expected first-illegal-transition reports come
 //! from the traces under examples/traces/.
 #![cfg(unix)]
