@@ -1916,6 +1916,54 @@ fn rewrite_hcl_edit(text: &str) -> String {
         "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
     )
     .replace(
+        "        self.into_boxed().into_vec()",
+        "        self.0.into_vec()",
+    )
+    .replace(
+        "        IntoKeys::new(self.into_entries())",
+        "        IntoKeys::new(self.0.into_vec())",
+    )
+    .replace(
+        "        IntoValues::new(self.into_entries())",
+        "        IntoValues::new(self.0.into_vec())",
+    )
+    .replace(
+        "        IntoIter::new(self.into_entries())",
+        "        IntoIter::new(self.0.into_vec())",
+    )
+    .replace(
+        "        Slice::from_boxed(self.as_entries().to_vec().into_boxed_slice())",
+        "        Slice::from_boxed(self.0.as_ref().to_vec().into_boxed_slice())",
+    )
+    .replace(
+        "        Slice::from_boxed(self.entries.to_vec().into_boxed_slice())",
+        "        Slice::from_boxed(self.0.as_ref().to_vec().into_boxed_slice())",
+    )
+    .replace(
+        "        Slice::from_boxed(Box::from(&slice.entries))",
+        "        Slice::from_boxed(slice.entries.to_vec().into_boxed_slice())",
+    )
+    .replace(
+        "        f.debug_list().entries(self).finish()",
+        "        f.debug_list().entries(self.iter()).finish()",
+    )
+    .replace(
+        "        <Self as PartialEq<[_]>>::eq(self, other)",
+        "        self.len() == other.len() && self.iter().zip(other.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1 == v2)",
+    )
+    .replace(
+        "        <[_] as PartialEq<_>>::eq(self, other)",
+        "        self.len() == other.len() && self.iter().zip(other.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1 == v2)",
+    )
+    .replace(
+        "        <Self as PartialEq<[U]>>::eq(self, other)",
+        "        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
+    )
+    .replace(
+        "        <[T] as PartialEq<Slice<U>>>::eq(self, other)",
+        "        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
+    )
+    .replace(
         "        unsafe { Box::from_raw(Box::into_raw(entries) as *mut Self) }",
         "        unsafe { core::mem::transmute(entries) }",
     )
