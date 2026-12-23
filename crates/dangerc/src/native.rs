@@ -606,14 +606,20 @@ impl Emitter<'_> {
     }
 
     fn stmt(&mut self, s: &Stmt) {
+        let is_first = self.proc.body.first().is_some_and(|first| std::ptr::eq(first, s));
         match &s.kind {
             StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) => {}
             StmtKind::Let { name, ty, mutable, rhs, .. } => {
                 let ty = ty.as_ref().map(|t| format!(": {}", render(t))).unwrap_or_default();
                 let value = match rhs {
-                    Rhs::Expr(e) if self.proc.body.first().is_some_and(|first| std::ptr::eq(first, s)) =>
-                        crate::fold::specialize(self.program, self.proc).unwrap_or_else(|| render(e)),
-                    Rhs::Expr(e) => render(e),
+                    Rhs::Expr(e) => {
+                        if is_first {
+                            crate::fold::specialize(self.program, self.proc)
+                                .unwrap_or_else(|| render(e))
+                        } else {
+                            render(e)
+                        }
+                    }
                     Rhs::Op(op) => self.op(op),
                 };
                 let binding = if *mutable { "let mut" } else { "let" };
@@ -744,41 +750,42 @@ impl Emitter<'_> {
                     self.block(&head, body);
                 }
             }
-            StmtKind::Loop { body } if polling_loop(body) => {
-                // Most probes finish quickly. A later retry can afford a longer
-                // pause while another core acquires the line. The parser
-                // reserves names beginning with __ for compiler temporaries.
-                self.line("#[cfg(target_arch = \"x86_64\")] let mut __dg_retries = 0u8;");
-                self.line("loop {");
-                self.depth += 1;
-                self.stmts(body);
-                self.line("#[cfg(target_arch = \"x86_64\")] {");
-                self.depth += 1;
-                let extra = "std::hint::spin_loop(); ".repeat(5);
-                self.line(&format!("if __dg_retries >= 4 {{ {extra}}} else {{ __dg_retries += 1; }}"));
-                self.line("std::hint::spin_loop(); std::hint::spin_loop();");
-                self.depth -= 1;
-                self.line("}");
-                // A single ARM hint after a complete miss. Long bursts of ISBs
-                // delay observation of a remote store on Apple silicon.
-                self.line("#[cfg(target_arch = \"aarch64\")] { std::hint::spin_loop(); }");
-                self.depth -= 1;
-                self.line("}");
-            }
             StmtKind::Loop { body } => {
-                let group = body.first().and_then(|first| match &first.kind {
-                    StmtKind::Let { rhs: Rhs::Op(op @ Op::Fetch { .. }), .. } =>
-                        crate::interleave::group(self.program, self.proc, s, &self.op(op)),
-                    _ => None,
-                });
-                if let Some(code) = group {
-                    self.line("if cfg!(debug_assertions) {");
-                    self.block("loop", body);
-                    self.line("} else {");
-                    self.line(&code);
+                if polling_loop(body) {
+                    // Most probes finish quickly. A later retry can afford a longer
+                    // pause while another core acquires the line. The parser
+                    // reserves names beginning with __ for compiler temporaries.
+                    self.line("#[cfg(target_arch = \"x86_64\")] let mut __dg_retries = 0u8;");
+                    self.line("loop {");
+                    self.depth += 1;
+                    self.stmts(body);
+                    self.line("#[cfg(target_arch = \"x86_64\")] {");
+                    self.depth += 1;
+                    let extra = "std::hint::spin_loop(); ".repeat(5);
+                    self.line(&format!("if __dg_retries >= 4 {{ {extra}}} else {{ __dg_retries += 1; }}"));
+                    self.line("std::hint::spin_loop(); std::hint::spin_loop();");
+                    self.depth -= 1;
+                    self.line("}");
+                    // A single ARM hint after a complete miss. Long bursts of ISBs
+                    // delay observation of a remote store on Apple silicon.
+                    self.line("#[cfg(target_arch = \"aarch64\")] { std::hint::spin_loop(); }");
+                    self.depth -= 1;
                     self.line("}");
                 } else {
-                    self.block("loop", body);
+                    let group = body.first().and_then(|first| match &first.kind {
+                        StmtKind::Let { rhs: Rhs::Op(op @ Op::Fetch { .. }), .. } =>
+                            crate::interleave::group(self.program, self.proc, s, &self.op(op)),
+                        _ => None,
+                    });
+                    if let Some(code) = group {
+                        self.line("if cfg!(debug_assertions) {");
+                        self.block("loop", body);
+                        self.line("} else {");
+                        self.line(&code);
+                        self.line("}");
+                    } else {
+                        self.block("loop", body);
+                    }
                 }
             }
             StmtKind::For { var, iter, body } => {

@@ -57,7 +57,10 @@ pub fn find<'a>(
     let StmtKind::While { body: original, .. } = &loop_stmt.kind else {
         return None;
     };
-    if !std::ptr::eq(original.as_slice(), body) || !program.rust_items.is_empty() {
+    if !std::ptr::eq(original.as_ptr(), body.as_ptr())
+        || original.len() != body.len()
+        || !program.rust_items.is_empty()
+    {
         return None;
     }
     let StmtKind::Let {
