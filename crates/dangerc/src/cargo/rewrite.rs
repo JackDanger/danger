@@ -876,6 +876,8 @@ impl Rewriter<'_> {
         let rewritten = rewrite_nonstatic_try_transmute(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
         let rewritten = rewrite_either_hrtb_iters(&rewritten);
+        let rewritten = rewrite_aho_corasick_teddy(&rewritten);
+        let rewritten = rewrite_regex_arc_from(&rewritten);
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 
@@ -1338,6 +1340,38 @@ fn rewrite_either_hrtb_iters(text: &str) -> String {
         out = out.replace(sig, "");
     }
     out
+}
+
+/// `aho-corasick`'s Teddy builder allocates a temporary outer `Vec` and calls
+/// `<[Vec<PatternID>; BUCKETS]>::try_from(...)`, which triggers a type-annotation
+/// limit in Rattle. `core::array::from_fn` builds the array directly.
+fn rewrite_aho_corasick_teddy(text: &str) -> String {
+    if text.contains("fn rewrite_aho_corasick_teddy") {
+        return text.to_string();
+    }
+    let needle = "<[Vec<PatternID>; BUCKETS]>::try_from(vec![vec![]; BUCKETS])\n                .unwrap()";
+    if text.contains(needle) {
+        text.replace(needle, "core::array::from_fn::<Vec<PatternID>, BUCKETS, _>(|_| Vec::new())")
+    } else {
+        text.to_string()
+    }
+}
+
+/// `regex`'s `builders.rs` binds `let pattern = Arc::from(self.pats[0].as_str());`
+/// and `let patterns = Arc::from(self.pats.as_slice());` without type annotations;
+/// Rattle infers `&str`/`&[String]` instead of `Arc<str>`/`Arc<[String]>`.
+fn rewrite_regex_arc_from(text: &str) -> String {
+    if text.contains("fn rewrite_regex_arc_from") || !text.contains("Error::from_meta_build_error") {
+        return text.to_string();
+    }
+    text.replace(
+        "let pattern = Arc::from(self.pats[0].as_str());",
+        "let pattern: Arc<str> = Arc::from(self.pats[0].as_str());",
+    )
+    .replace(
+        "let patterns = Arc::from(self.pats.as_slice());",
+        "let patterns: Arc<[String]> = Arc::from(self.pats.as_slice());",
+    )
 }
 
 /// `tokio/src/util/typeid.rs` implements a zero-copy `try_transmute` optimization via dtolnay's
