@@ -1650,7 +1650,7 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
             && !text.contains("#[unsafe_target_feature(")
             && !text.contains("type Owned: OwnedToRef<Borrowed<'a> = Self>")
-            && !text.contains("fn get_full_mut2<Q>(&mut self, key: &Q)")
+            && !text.contains("pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q)")
             && !text.contains("version_needed,"))
     {
         return text.to_string();
@@ -1690,8 +1690,16 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             "    type Owned: OwnedToRef<Borrowed<'a> = Self>;",
         ),
         (
-            "    fn get_full_mut2<Q>(&mut self, key: &Q) -> Option<(usize, &mut Self::Key, &mut Self::Value)>\n    where\n        Self::Key: Borrow<Q>,\n        Q: Eq + ?Sized;",
-            "    fn get_full_mut2<Q>(&mut self, key: Q) -> Option<(usize, &mut Self::Key, &mut Self::Value)>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<Self::Key>;",
+            "    pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q) -> bool\n    where\n        K: Borrow<Q>,\n        Q: Eq,\n    {\n        for existing in &self.keys {\n            if existing.borrow() == key {",
+            "    pub(crate) fn contains_key<Q>(&self, key: Q) -> bool\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<K>,\n    {\n        for existing in &self.keys {\n            if std::lang::rust::collections::LooseEquivalent::equivalent(&key, existing) {",
+        ),
+        (
+            "    pub(crate) fn get<Q: ?Sized>(&self, k: &Q) -> Option<&V>\n    where\n        K: Borrow<Q>,\n        Q: Eq,\n    {\n        for (index, existing) in self.keys.iter().enumerate() {\n            if existing.borrow() == k {",
+            "    pub(crate) fn get<Q>(&self, k: Q) -> Option<&V>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<K>,\n    {\n        for (index, existing) in self.keys.iter().enumerate() {\n            if std::lang::rust::collections::LooseEquivalent::equivalent(&k, existing) {",
+        ),
+        (
+            "    pub(crate) fn get_mut<Q: ?Sized>(&mut self, k: &Q) -> Option<&mut V>\n    where\n        K: Borrow<Q>,\n        Q: Eq,\n    {\n        for (index, existing) in self.keys.iter().enumerate() {\n            if existing.borrow() == k {",
+            "    pub(crate) fn get_mut<Q>(&mut self, k: Q) -> Option<&mut V>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<K>,\n    {\n        for (index, existing) in self.keys.iter().enumerate() {\n            if std::lang::rust::collections::LooseEquivalent::equivalent(&k, existing) {",
         ),
     ];
     let mut out = text.to_string();
