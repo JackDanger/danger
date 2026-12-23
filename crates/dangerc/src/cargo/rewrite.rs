@@ -1899,6 +1899,7 @@ fn rewrite_hcl_edit(text: &str) -> String {
             && !text.contains("let existing_span = lit.span().unwrap();")
             && !text.contains("preceded('#', till_line_ending)")
             && !text.contains("digit1.try_map(|s: &str| u64::from_str(s))")
+            && !text.contains("pub const fn split_at_mut_checked(&mut self, index: usize)")
             && !text.contains("EscapedMarker::Interpolation"))
     {
         return text.to_string();
@@ -1910,6 +1911,10 @@ fn rewrite_hcl_edit(text: &str) -> String {
     .replace(
         "cut_err(fail)",
         "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
+    )
+    .replace(
+        "    pub const fn split_at_mut_checked(&mut self, index: usize) -> Option<(&mut Self, &mut Self)> {",
+        "    pub fn split_at_mut_checked(&mut self, index: usize) -> Option<(&mut Self, &mut Self)> {",
     )
     .replace(
         "    digit1.try_map(|s: &str| u64::from_str(s)).parse_next(input)",
