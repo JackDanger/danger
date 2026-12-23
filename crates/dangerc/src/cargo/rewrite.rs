@@ -1900,6 +1900,7 @@ fn rewrite_hcl_edit(text: &str) -> String {
             && !text.contains("preceded('#', till_line_ending)")
             && !text.contains("digit1.try_map(|s: &str| u64::from_str(s))")
             && !text.contains("pub const fn split_at_mut_checked(&mut self, index: usize)")
+            && !text.contains("impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S>")
             && !text.contains("EscapedMarker::Interpolation"))
     {
         return text.to_string();
@@ -1911,6 +1912,10 @@ fn rewrite_hcl_edit(text: &str) -> String {
     .replace(
         "cut_err(fail)",
         "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
+    )
+    .replace(
+        "        impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S> {\n            fn index_mut(&mut self, range: $range) -> &mut Self::Output {\n                Slice::from_mut_slice(&mut self.as_entries_mut()[range])\n            }\n        }",
+        "        impl<K, V, S> core::ops::IndexMutCustomDst<$range, Slice<K, V>, Bucket<K, V>> for IndexMap<K, V, S> {\n            fn index_mut(&mut self, range: $range) -> &mut Slice<K, V> {\n                Slice::from_mut_slice(&mut self.as_entries_mut()[range])\n            }\n        }",
     )
     .replace(
         "    pub const fn split_at_mut_checked(&mut self, index: usize) -> Option<(&mut Self, &mut Self)> {",
