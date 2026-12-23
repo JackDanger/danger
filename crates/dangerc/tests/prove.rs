@@ -144,13 +144,15 @@ fn proof_rejects_unsupported_cases_and_wrongly_forwarded_options() {
     for args in [
         vec!["check", "broken.dg", "--prove"],
         vec!["check", "empty.dg", "--prove"],
-        vec!["check", "variant.dg", "--prove"],
-        vec!["check", "even.dg", "--prove", "--variant", "changed"],
         vec!["check", "even.dg", "--prove", "--spec", "incorrect"],
         vec!["check", "even.dg", "--prove", "--model", "missing"],
     ] {
         p.json(&args, false);
     }
+    // A variant selection is recorded in the report, never reused from one.
+    let selected = p.json(&["check", "variant.dg", "--prove", "--variant", "changed"], true);
+    assert!(selected.contains("proved with `--variant changed`"), "{selected}");
+    assert!(selected.contains("nothing from an earlier model, variant, mode or solver is reused"), "{selected}");
     for tail in [
         vec!["--", "--prove"],
         vec!["--prove", "--", "--spec", "other"],

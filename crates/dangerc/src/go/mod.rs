@@ -1687,6 +1687,7 @@ fn make_model_invocation(
         variants: variants.to_vec(),
         model: model.map(String::from),
         spec: spec.map(String::from),
+        trace: None,
         module: None,
         fine,
         quick,

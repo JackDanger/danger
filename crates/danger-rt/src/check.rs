@@ -14,6 +14,7 @@ pub mod packed;
 mod tests;
 use history::History;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -161,6 +162,8 @@ pub trait Model {
 pub struct Options {
     pub max_states: usize,
     pub check_liveness: bool,
+    /// `--trace PATH`: replay one observed schedule instead of exploring.
+    pub trace: Option<PathBuf>,
 }
 
 static FINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -179,7 +182,7 @@ pub fn splits_locks() -> bool {
     SPLITS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-const CHECKER_OPTIONS: &str = "the checker takes --max-states N, --no-liveness and --fine";
+const CHECKER_OPTIONS: &str = "the checker takes --max-states N, --no-liveness, --fine and --trace PATH";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -188,7 +191,7 @@ fn refuse_option(message: String) -> ! {
 
 impl Options {
     pub fn from_args() -> Self {
-        let mut options = Options { max_states: usize::MAX, check_liveness: true };
+        let mut options = Options { max_states: usize::MAX, check_liveness: true, trace: None };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -201,6 +204,14 @@ impl Options {
                 }
                 "--no-liveness" => options.check_liveness = false,
                 "--fine" => FINE.store(true, std::sync::atomic::Ordering::Relaxed),
+                "--trace" => {
+                    let value = args.next().unwrap_or_default();
+                    let path = PathBuf::from(&value);
+                    if value.is_empty() || !path.is_file() {
+                        refuse_option(format!("--trace needs the path of an observed trace file, got `{value}`"));
+                    }
+                    options.trace = Some(path);
+                }
                 other => refuse_option(format!("unknown checker option `{other}`")),
             }
         }
@@ -311,11 +322,11 @@ fn silence_panics() {
 }
 
 /// Whether a panic is Rust's report of an arithmetic overflow, which a release build would wrap.
-fn is_overflow(message: &str) -> bool {
+pub(crate) fn is_overflow(message: &str) -> bool {
     message.starts_with("attempt to ") && message.ends_with(" with overflow")
 }
 
-enum Verdict {
+pub(crate) enum Verdict {
     Pass,
     Fail,
     Incomplete,
@@ -326,8 +337,8 @@ enum Verdict {
 
 /// One successor of a step: the state, the sender it received from, and whether a `cas_weak`
 /// failed spuriously on the way.
-struct Successor<S> {
-    state: S,
+pub(crate) struct Successor<S> {
+    pub(crate) state: S,
     sender: u16,
     spurious: bool,
 }
@@ -335,12 +346,18 @@ struct Successor<S> {
 pub fn check<M: Model>(name: &str, options: Options) {
     silence_panics();
     let started = Instant::now();
-    let verdict = History::new()
-        .and_then(|history| Explorer::<M>::new(name, &options, history).run(&options))
-        .unwrap_or_else(|error| {
-            println!("State storage unavailable: {error}");
-            Verdict::Storage
-        });
+    let (verdict, why) = match &options.trace {
+        Some(path) => crate::trace::replay_trace::<M>(name, path, &options),
+        None => (
+            History::new()
+                .and_then(|history| Explorer::<M>::new(name, &options, history).run(&options))
+                .unwrap_or_else(|error| {
+                    println!("State storage unavailable: {error}");
+                    Verdict::Storage
+                }),
+            None,
+        ),
+    };
     let seconds = started.elapsed().as_secs_f64();
     let (word, code, next) = match verdict {
         Verdict::Pass => ("PASS", 0, "Every reachable state within the model’s bounds passed."),
@@ -371,7 +388,11 @@ pub fn check<M: Model>(name: &str, options: Options) {
         ),
     };
     println!("\nRESULT: {word} ({seconds:.2}s)");
-    println!("  {next}");
+    if let Some(why) = why {
+        println!("  {why}");
+    } else {
+        println!("  {next}");
+    }
     std::process::exit(code)
 }
 
@@ -383,12 +404,12 @@ fn replay_diverged() -> ! {
     std::process::exit(70)
 }
 
-enum StepError {
+pub(crate) enum StepError {
     Panic { message: String, choices: Vec<usize> },
     StepLimit,
 }
 
-enum Step<S> {
+pub(crate) enum Step<S> {
     Ran(Successor<S>),
     Stopped(Status),
 }
@@ -433,7 +454,7 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
 
 /// Produce a single successor at a time. Even the first step of a model
 /// may branch more ways than can be kept in memory at once.
-fn successors<'a, M: Model + 'a>(
+pub(crate) fn successors<'a, M: Model + 'a>(
     state: &'a M::State, pid: usize,
 ) -> impl Iterator<Item = Result<Step<M::State>, StepError>> + 'a {
     Successors::<M> { state, pid, prefix: Some(Vec::new()) }

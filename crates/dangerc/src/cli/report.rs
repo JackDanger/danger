@@ -474,8 +474,8 @@ pub(crate) fn checked_model(
         }
     };
     if inv.json {
-        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"fine\":{},\"options\":[{}],{}{details} }}",
-            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true));
+        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"trace\":{},\"fine\":{},\"options\":[{}],{}{details} }}",
+            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),string(inv.trace.as_ref().map(|p| p.to_string_lossy()).as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true));
         if output.exit_code == 0 && !matches!(result.status, "pass" | "replayed") {
             return ExitCode::from(2);
         }

@@ -52,6 +52,33 @@ the same repair twice has the same result. The Rust lowering and the choice
 of storage model remain assumptions. Run `proofs/check.sh` to check the
 theorems.
 
+## Replaying an observed trace
+
+`danger check model.dg --trace TRACE` replays a recorded sequence of
+implementation transitions against the model, in the selected variant and
+atomicity mode. The trace file is a JSON object: `description` and `mode`
+("coarse" or "fine", which must match the run's `--fine`) are optional and
+`steps` is required. Each step is an object whose `proc` names the process
+that made the transition, either an index or a name such as `worker[0]`,
+and whose optional `from` names the statement it moved from, in the
+checker's location format, such as `"line 31: ack the insert"`.
+
+The replay runs the same step relation the explorer searches, one recorded
+transition at a time. It reports the first illegal transition — a move from
+a statement the model does not have, a step the model refuses, a recorded
+step that only branches, or an invariant the recorded run breaks — with
+that transition's source location and the states before and after it. When
+the observation ends while processes still have steps available, the replay
+ends INCONCLUSIVE on purpose: the remaining transitions are badly missing
+observations, so a replay of a partial trace is never a pass. A replay is
+one recorded behavior; it explores no other schedule, so passing a trace is
+not a proof of all executions.
+
+`examples/quorum_ack.dg` and `examples/stale_generation.dg` are worked
+examples with traces under `examples/traces/`: quorum ACK replay (a delayed
+reply lands after the next insert was planned) and stale generation reuse
+(a delayed release must not clear the takeover).
+
 ## Interpreting the rest of the report
 
 The CLI analyzes the model files selected by the same package and module

@@ -21,6 +21,7 @@ pub mod dpor;
 pub mod durability;
 pub mod loc_prove;
 pub mod pack;
+pub mod progress;
 pub mod prob_timing;
 pub mod refinement;
 mod scalar;
@@ -287,15 +288,26 @@ impl Analysis {
             };
         }
         let synthesize = inv.optimize || inv.verbose;
+        // The progress argument the explorer must have machine-checked for
+        // the proof report: whether liveness ran, and the mode this run used.
+        let progress: Progress = if inv.prove {
+            Some((
+                !inv.passthrough.iter().any(|flag| flag == "--no-liveness"),
+                if inv.fine { "fine" } else { "coarse" },
+                inv.variants.clone(),
+            ))
+        } else {
+            None
+        };
         let antt = std::sync::Mutex::new(antt::Checks::default());
         let results: Vec<ModuleReport> = if prepared.len() > 1 {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = prepared
                     .iter()
                     .map(|(name, source, program)| {
-                        let antt = &antt;
+                        let (antt, progress) = (&antt, &progress);
                         scope.spawn(move || {
-                            if !inv.variants.is_empty() || inv.spec.is_some() {
+                            if (inv.spec.is_some() || !inv.variants.is_empty()) && !inv.prove {
                                 return ModuleReport {
                                     name: (*name).into(),
                                     path: source.file.clone(),
@@ -309,7 +321,7 @@ impl Analysis {
                                 };
                             }
                             let proof = inv.prove.then_some(antt);
-                            analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof)
+                            analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)))
                         })
                     })
                     .collect();
@@ -319,7 +331,7 @@ impl Analysis {
             prepared
                 .iter()
                 .map(|(name, source, program)| {
-                    if !inv.variants.is_empty() || inv.spec.is_some() {
+                    if (inv.spec.is_some() || !inv.variants.is_empty()) && !inv.prove {
                         return ModuleReport {
                             name: (*name).into(),
                             path: source.file.clone(),
@@ -333,7 +345,7 @@ impl Analysis {
                         };
                     }
                     let proof = inv.prove.then_some(&antt);
-                    analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof)
+                    analyze_program_with_options_sync(name, &source.file, program, model, synthesize, proof, progress.as_ref().map(|p| (p.0, p.1, &p.2)))
                 })
                 .collect()
         };
@@ -392,6 +404,8 @@ impl Analysis {
     }
 }
 
+type Progress = Option<(bool, &'static str, Vec<String>)>;
+
 fn analyze_program_with_options_sync(
     name: &str,
     path: &Path,
@@ -399,6 +413,7 @@ fn analyze_program_with_options_sync(
     model: MemoryModel,
     synthesize: bool,
     proof: Option<&std::sync::Mutex<antt::Checks>>,
+    progress: Option<(bool, &'static str, &Vec<String>)>,
 ) -> ModuleReport {
     let mut findings = Vec::new();
     let (wm_findings, orderings) = weak_mem::analyze(name, program, model, synthesize);
@@ -418,6 +433,26 @@ fn analyze_program_with_options_sync(
     };
     let lowered = proof.as_ref().map(|_| unbounded::lower_program(&induction));
     findings.extend(unbounded::analyze_with_smt(name, &induction, lowered.as_ref()));
+    if proof.is_some() {
+        if let Some((liveness_checked, mode, variants)) = progress.map(|p| (p.0, p.1, p.2.clone())) {
+            findings.extend(progress::analyze(name, program, liveness_checked, mode));
+            if !variants.is_empty() {
+                // The selection is recorded, not reused: this run derived its
+                // obligations fresh, under the transition relation that
+                // forgets branch conditions, so its verdict covers every
+                // declared variant's step without standing in for one.
+                findings.push(Finding::pass(
+                    name,
+                    "scope",
+                    None,
+                    format!(
+                        "proved with `--variant {}`: this run derived every obligation fresh from these model bytes, under a transition relation that covers every declared variant's steps; nothing from an earlier model, variant, mode or solver is reused",
+                        variants.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
     if let (Some(checks), Some(lowered)) = (proof, lowered) {
         let mut guard = checks.lock().expect("antt checks mutex poisoned");
         findings.extend(guard.analyze(name, path, &induction, &lowered));
@@ -443,7 +478,7 @@ pub fn analyze_program(
     model: MemoryModel,
     synthesize: bool,
 ) -> ModuleReport {
-    analyze_program_with_options_sync(name, path, program, model, synthesize, None)
+    analyze_program_with_options_sync(name, path, program, model, synthesize, None, None)
 }
 
 fn json_escape(s: &str) -> String {

@@ -3,7 +3,7 @@
 //! current and next predicates. See docs/formal-induction.md.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
 /// Returns whether `z3` is available on `PATH`, probed once per process.
@@ -60,6 +60,108 @@ pub fn prove_inductive(
         SmtResult::Counterexample(m) => SmtResult::Counterexample(format!("inductive step CTI: {m}")),
         other => other,
     }
+}
+
+/// The obligations of one batched solver session: the same four terms
+/// `prove_inductive` takes, without the declarations they share with the
+/// other obligations in that session.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchObligation<'a> {
+    pub init: &'a str,
+    pub trans: &'a str,
+    pub inv_cur: &'a str,
+    pub inv_next: &'a str,
+}
+
+/// Check several induction obligations in ONE solver session. Each
+/// obligation keeps both of its queries inside a `push`/`pop` segment of its
+/// own, so its assertions cannot reach another obligation's context and a
+/// verdict can never be reused across obligations. The session only shares
+/// the solver's process startup, logic selection and parsing.
+///
+/// The caller validates the same syntax `prove_inductive` accepts. An
+/// obligation the batch cannot answer needs its own `prove_inductive` run,
+/// which reports the counterexample it finds.
+pub fn prove_inductive_batch(
+    logic: &str,
+    declarations: &str,
+    obligations: &[BatchObligation<'_>],
+) -> Vec<SmtResult> {
+    let valid = !obligations.is_empty()
+        && !logic.is_empty()
+        && logic.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && forms(declarations).is_some_and(|decls| decls.iter().all(|d| declaration(d)))
+        && obligations
+            .iter()
+            .all(|o| [o.init, o.trans, o.inv_cur, o.inv_next].into_iter().all(single_term));
+    if !valid {
+        return obligations.iter().map(|_| SmtResult::Unavailable).collect();
+    }
+    let mut script = format!("(set-logic {logic})\n{declarations}\n");
+    for o in obligations {
+        script.push_str(&format!(
+            "(push)\n(assert (not {cur}))\n(assert {init})\n(check-sat)\n(echo \"done\")\n(pop)\n",
+            init = o.init,
+            cur = o.inv_cur
+        ));
+        script.push_str(&format!(
+            "(push)\n(assert {cur})\n(assert {trans})\n(assert (not {next}))\n(check-sat)\n(echo \"done\")\n(pop)\n",
+            cur = o.inv_cur,
+            trans = o.trans,
+            next = o.inv_next
+        ));
+    }
+    match run_batch(obligations.len(), &script) {
+        Some(results) => results,
+        None => obligations.iter().map(|_| SmtResult::Unavailable).collect(),
+    }
+}
+
+fn run_batch(obligations: usize, script: &str) -> Option<Vec<SmtResult>> {
+    if !z3_available() {
+        return None;
+    }
+    let Ok(mut child) = Command::new("z3")
+        .args(["-in", "-smt2", "-T:5"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return None;
+    };
+    let mut input = child.stdin.take().expect("piped z3 stdin");
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || input.write_all(script.as_bytes()));
+        let result = child.wait_with_output();
+        writer.join().ok()?.ok()?;
+        result.ok()
+    });
+    let Output { status, stderr, stdout } = output?;
+    stream_verdicts(status.success(), &stderr, &stdout, obligations)
+}
+
+/// Parse exactly `2 x obligations` interleaved answer-marker pairs. Anything
+/// else — a model, an error report, a diagnostic, a partial reply — defeats
+/// the batch: the whole session reads `None`, and each obligation falls back
+/// to its own `prove_inductive` run. No verdict from one obligation is ever
+/// reused to answer another.
+fn stream_verdicts(success: bool, stderr: &[u8], stdout: &[u8], obligations: usize) -> Option<Vec<SmtResult>> {
+    if !success || !stderr.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(stdout).ok()?.replace("\r\n", "\n");
+    let lines = text.strip_suffix("\n").filter(|lines| !lines.is_empty())?;
+    let lines: Vec<&str> = lines.split('\n').collect();
+    if lines.len() != 2 * obligations {
+        return None;
+    }
+    Some(
+        lines
+            .chunks(2)
+            .map(|pair| if pair == ["unsat", "done"] { SmtResult::Proved } else { SmtResult::Unavailable })
+            .collect(),
+    )
 }
 
 // Keep the solver protocol under our control. Accept a conservative subset
@@ -230,6 +332,65 @@ mod tests {
             prove_inductive("QF_LIA", "(assert false)", "true", "true", "false", "false"),
             SmtResult::Unavailable
         );
+    }
+
+    #[test]
+    fn a_batched_reply_stream_is_taken_verbatim_or_rejected() {
+        assert_eq!(
+            stream_verdicts(true, b"", b"unsat\ndone\nunsat\ndone\n", 2),
+            Some(vec![SmtResult::Proved, SmtResult::Proved])
+        );
+        // A model or any extra line defeats the pairing; an unknown answers
+        // only its own obligation.
+        for reply in [
+            "unsat\ndone\nextra\n",
+            "unsat\nsat\ndone\n",
+            "\nunsat\ndone\n",
+        ] {
+            assert_eq!(stream_verdicts(true, b"", reply.as_bytes(), 1), None, "{reply}");
+        }
+        assert_eq!(stream_verdicts(false, b"", b"unsat\ndone\n", 1), None);
+        assert_eq!(stream_verdicts(true, b"diagnostic", b"unsat\ndone\n", 1), None);
+    }
+
+    #[test]
+    fn batches_passing_and_failing_obligations_in_both_orders_with_z3() {
+        if !z3_available() {
+            eprintln!("z3 unavailable, skipping live solver cases");
+            return;
+        }
+        let declarations =
+            "(declare-const a Int) (declare-const b Int) (declare-const a2 Int) (declare-const b2 Int)";
+        let init = "(and (= a 0) (= b 0))";
+        let trans = "(and (= a2 (+ a 1)) (= b2 (+ b 1)))";
+        let proved = BatchObligation {
+            init,
+            trans,
+            inv_cur: "(and (>= a 0) (= a b))",
+            inv_next: "(and (>= a2 0) (= a2 b2))",
+        };
+        let broken_base = BatchObligation { init, trans, inv_cur: "(> a 0)", inv_next: "(> a2 0)" };
+        let broken_step = BatchObligation { init, trans, inv_cur: "(<= a 5)", inv_next: "(<= a2 5)" };
+        for order in [
+            vec![proved, broken_base, broken_step],
+            vec![broken_base, broken_step, proved],
+            vec![broken_step, proved, broken_base],
+        ] {
+            assert_eq!(
+                prove_inductive_batch("QF_LIA", declarations, &order),
+                vec![SmtResult::Proved, SmtResult::Unavailable, SmtResult::Unavailable],
+                "the batch reused a verdict across obligations"
+            );
+        }
+        // With its own run, each failing obligation reports its counterexample.
+        assert!(matches!(
+            prove_inductive("QF_LIA", declarations, init, trans, broken_base.inv_cur, broken_base.inv_next),
+            SmtResult::Counterexample(ref m) if m.contains("base case")
+        ));
+        assert!(matches!(
+            prove_inductive("QF_LIA", declarations, init, trans, broken_step.inv_cur, broken_step.inv_next),
+            SmtResult::Counterexample(ref m) if m.contains("CTI")
+        ));
     }
 
     #[test]

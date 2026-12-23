@@ -7,6 +7,7 @@ pub mod native;
 pub mod net;
 pub mod oracle;
 pub mod pid;
+pub mod trace;
 
 pub use check::{check, fine, splits_locks, Invariant, LeadsTo, Model, Options, Refinement, RefinementOf, Status, Transition};
 pub use net::{Net, Pending};

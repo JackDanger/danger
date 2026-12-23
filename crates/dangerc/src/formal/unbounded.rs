@@ -1,10 +1,14 @@
 //! Induction over arbitrary sequences of literal updates to one fixed-width atomic.
 //!
+//! Declared properties, fairness and recovery blocks ride along: the temporal
+//! obligations are separately machine-checked by exploration (see
+//! `progress`), so they neither carry the induction nor block it.
+//!
 //! Each proof uses the actual invariant, initializer and every possible writer.
 //! Forgetting control flow admits extra steps. It can prevent induction, but cannot
 //! remove an execution. See docs/formal-induction.md for the supported fragment.
 
-use danger_rt::engines::smt_induction::{prove_inductive, SmtResult};
+use danger_rt::engines::smt_induction::{prove_inductive, prove_inductive_batch, BatchObligation, SmtResult};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{FetchOp, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, StmtKind};
@@ -12,6 +16,8 @@ use crate::formal::Finding;
 use crate::lexer::{Kind, Token};
 
 pub(super) type Lowered<'a> = Result<Words<'a>, String>;
+
+type Grouped<'a> = BTreeMap<&'a str, (Vec<(usize, &'a crate::ast::Invariant)>, Vec<Obligation<'a>>)>;
 
 pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<&Lowered<'_>>) -> Vec<Finding> {
     let Some(lowered) = lowered else {
@@ -41,28 +47,98 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
             return vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))];
         }
     };
-    program
-        .invariants
-        .iter()
-        .map(|inv| {
-            let line = inv.expr.first().map(|t| t.line);
-            let result = query(words, &inv.expr).and_then(Obligation::prove);
-            match result {
-                Ok(()) => Finding::pass(
-                    module,
-                    "unbounded",
-                    line,
-                    format!(
-                        "invariant `{}` proved inductive under arbitrary sequences of atomic updates (z3)",
-                        inv.name
-                    ),
-                ),
-                Err(reason) => {
-                    Finding::error(module, "unbounded", line, format!("invariant `{}` not proved: {reason}", inv.name))
+
+    // One obligation per invariant. Obligations over the same word share one
+    // solver session: each keeps its own define-fun and `push`/`pop` segment,
+    // so its queries and its verdict stay isolated, and a session only saves
+    // shared parsing and setup. Obligations that the session could not answer
+    // fall back to runs of their own, which report the counterexample.
+    let mut grouped: Grouped = BTreeMap::new();
+    for (k, inv) in program.invariants.iter().enumerate() {
+        match query(words, &inv.expr) {
+            Ok(obligation) => {
+                let entry = grouped
+                    .entry(obligation.word)
+                    .or_insert_with(|| (Vec::new(), Vec::new()));
+                entry.0.push((k, inv));
+                entry.1.push(obligation);
+            }
+            Err(reason) => {
+                let line = inv.expr.first().map(|t| t.line);
+                return vec![Finding::error(module, "unbounded", line, format!("cannot prove: {reason}"))];
+            }
+        }
+    }
+    let mut findings = Vec::new();
+    for (invariants, queries) in grouped.into_values() {
+        if invariants.len() > 1 {
+            // A shared session for one word's obligations. The definitions
+            // take per-obligation names so one session holds them side by
+            // side; each keeps its own `push`/`pop` segment and its own
+            // answered pair, and nothing from one obligation informs another.
+            let rebuilt: Vec<Obligation<'_>> = invariants
+                .iter()
+                .map(|(k, inv)| query_named(words, &inv.expr, *k).expect("rebuilt from the same query"))
+                .collect();
+            let definitions = rebuilt
+                .iter()
+                .map(|q| q.definition.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let declarations = format!("{definitions}\n{}", rebuilt[0].common);
+            let batch: Vec<BatchObligation> = rebuilt
+                .iter()
+                .map(|q| BatchObligation {
+                    init: &q.initial,
+                    trans: &q.transition,
+                    inv_cur: &q.inv_cur,
+                    inv_next: &q.inv_next,
+                })
+                .collect();
+            let results = prove_inductive_batch("QF_BV", &declarations, &batch);
+            for (((k, inv), query), result) in invariants.into_iter().zip(rebuilt).zip(results) {
+                if result == SmtResult::Proved {
+                    let line = inv.expr.first().map(|t| t.line);
+                    findings.push(Finding::pass(
+                        module,
+                        "unbounded",
+                        line,
+                        format!(
+                            "invariant `{}` proved inductive under arbitrary sequences of atomic updates (z3, one session for {} obligations)",
+                            inv.name,
+                            queries.len()
+                        ),
+                    ));
+                } else {
+                    findings.extend(judge(module, inv, k, query.prove()));
                 }
             }
-        })
-        .collect()
+        } else {
+            for ((k, inv), query) in invariants.into_iter().zip(queries) {
+                findings.extend(judge(module, inv, k, query.prove()));
+            }
+        }
+    }
+    findings
+}
+
+fn judge(module: &str, inv: &crate::ast::Invariant, k: usize, result: Result<(), String>) -> Vec<Finding> {
+    let _ = k;
+    let line = inv.expr.first().map(|t| t.line);
+    match result {
+        Ok(()) => vec![Finding::pass(
+            module,
+            "unbounded",
+            line,
+            format!("invariant `{}` proved inductive under arbitrary sequences of atomic updates (z3)", inv.name),
+        )],
+        Err(reason) => vec![Finding::error(
+            module,
+            "unbounded",
+            line,
+            format!("invariant `{}` not proved: {reason}", inv.name),
+        )],
+    }
 }
 
 pub(super) type Words<'a> = BTreeMap<&'a str, Word<'a>>;
@@ -150,15 +226,11 @@ pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
     if !program.rust_items.is_empty()
         || !program.auxes.is_empty()
         || !program.params.is_empty()
-        || !program.variants.is_empty()
         || !program.transitions.is_empty()
-        || !program.properties.is_empty()
-        || !program.fairness.is_empty()
         || !program.specs.is_empty()
         || !program.refinements.is_empty()
         || !program.monitors.is_empty()
         || !program.bindings.is_empty()
-        || !program.recoveries.is_empty()
         || program.models.iter().any(|m| !m.values.is_empty() || !m.constraints.is_empty())
         || program.invariant_scopes.iter().any(|(_, scope)| *scope == InvariantScope::Assumed)
     {
@@ -207,10 +279,28 @@ pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
 fn lower_statements(stmts: &[Stmt], words: &mut Words<'_>, locals: &BTreeSet<String>) -> Result<(), String> {
     for stmt in stmts {
         let op = match &stmt.kind {
-            StmtKind::Loop { body } | StmtKind::Block(body) => {
+            // Control flow is forgotten: every branch's updates join the
+            // transition relation, so a pass covers the model and every
+            // variant it can gate. Statements that only observe (an `aux`
+            // assertion) and labels contribute nothing.
+            StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
                 lower_statements(body, words, locals)?;
                 continue;
             }
+            StmtKind::If { cond: _, then, otherwise } => {
+                lower_statements(then, words, locals)?;
+                if let Some(otherwise) = otherwise {
+                    lower_statements(otherwise, words, locals)?;
+                }
+                continue;
+            }
+            StmtKind::Match { arms, .. } => {
+                for (_, body) in arms {
+                    lower_statements(body, words, locals)?;
+                }
+                continue;
+            }
+            StmtKind::Aux(_) | StmtKind::Label(_) => continue,
             StmtKind::Break | StmtKind::Continue | StmtKind::Return => continue,
             StmtKind::Assign { name, op } if locals.contains(name) => op,
             StmtKind::OpStmt(op) | StmtKind::Let { aux: false, ty: None, rhs: Rhs::Op(op), .. } => op,
@@ -254,16 +344,25 @@ fn unparen(tokens: &[Token]) -> &[Token] {
 }
 
 // Use a single SMT definition for both occurrences of the predicate, so
-// renaming a variable cannot accidentally change any other term.
-struct Obligation {
+// renaming a variable cannot accidentally change any other term. The
+// definition is kept beside the state declarations: the batched session
+// declares every obligation's definition once and asserts each one under its
+// own `push`/`pop`.
+#[derive(Clone)]
+struct Obligation<'a> {
+    word: &'a str,
+    definition: String,
+    common: String,
     declarations: String,
     initial: String,
     transition: String,
+    inv_cur: String,
+    inv_next: String,
 }
 
-impl Obligation {
+impl Obligation<'_> {
     fn prove(self) -> Result<(), String> {
-        match prove_inductive("QF_BV", &self.declarations, &self.initial, &self.transition, "(inv x)", "(inv y)") {
+        match prove_inductive("QF_BV", &self.declarations, &self.initial, &self.transition, &self.inv_cur, &self.inv_next) {
             SmtResult::Proved => Ok(()),
             SmtResult::Counterexample(model) if model.starts_with("base case failed:") => {
                 Err("initial state violates the invariant (z3)".into())
@@ -315,13 +414,29 @@ pub(super) fn predicate<'a>(words: &'a Words<'a>, predicate: &[Token]) -> Result
     })
 }
 
-fn query(words: &Words<'_>, tokens: &[Token]) -> Result<Obligation, String> {
+fn query<'a>(
+    words: &'a Words<'a>,
+    tokens: &[Token],
+) -> Result<Obligation<'a>, String> {
+    query_named(words, tokens, usize::MAX)
+}
+
+fn query_named<'a>(
+    words: &'a Words<'a>,
+    tokens: &[Token],
+    suffix: usize,
+) -> Result<Obligation<'a>, String> {
     let Predicate {
         word,
         mask,
         constant,
         comparison,
     } = predicate(words, tokens)?;
+    // The word's key in `words` is the same lifetime as the map itself.
+    let word_name = words
+        .iter()
+        .find_map(|(key, value)| (std::ptr::eq(value, word)).then_some(*key))
+        .ok_or_else(|| "unknown word".to_owned())?;
     let bits = word.bits;
     let literal = |value: u64| format!("(_ bv{value} {bits})");
     let a = mask.map_or_else(|| "x".to_owned(), |mask| format!("(bvand x {})", literal(mask)));
@@ -357,14 +472,24 @@ fn query(words: &Words<'_>, tokens: &[Token]) -> Result<Obligation, String> {
         writes.insert(format!("(= y {term})"));
     }
     let writes = writes.into_iter().collect::<Vec<_>>().join(" ");
+    // Suffixing the definition keeps each obligation's predicate name its
+    // own inside a shared session; the standalone session keeps the old
+    // `inv` name unused (and never emitted with an index).
+    let name = match suffix {
+        usize::MAX => "inv".to_owned(),
+        k => format!("inv_{k}"),
+    };
+    let definition = format!("(define-fun {name} ((x (_ BitVec {bits}))) Bool ({compare} {a} {b}))");
+    let common = format!("(declare-const x (_ BitVec {bits}))\n(declare-const y (_ BitVec {bits}))");
     Ok(Obligation {
-        declarations: format!(
-            "(define-fun inv ((x (_ BitVec {bits}))) Bool ({compare} {a} {b}))\n\
-             (declare-const x (_ BitVec {bits}))\n\
-             (declare-const y (_ BitVec {bits}))"
-        ),
+        word: word_name,
+        declarations: format!("{definition}\n{common}"),
+        definition,
+        common,
         initial: format!("(= x {})", literal(word.init)),
         transition: format!("(or (= y x) {writes})"),
+        inv_cur: format!("({name} x)"),
+        inv_next: format!("({name} y)"),
     })
 }
 

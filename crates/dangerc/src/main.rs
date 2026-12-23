@@ -43,6 +43,7 @@ struct Invocation {
     variants: Vec<String>,
     model: Option<String>,
     spec: Option<String>,
+    trace: Option<PathBuf>,
     module: Option<String>,
     fine: bool,
     quick: bool,
@@ -109,6 +110,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         variants: Vec::new(),
         model: None,
         spec: None,
+        trace: None,
         module: None,
         fine: false,
         quick: false,
@@ -142,6 +144,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--variant" => invocation.variants.push(args.next().ok_or("--variant takes a name")?),
             "--model" => invocation.model = Some(args.next().ok_or("--model takes a name")?),
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
+            "--trace" => {
+                invocation.trace = Some(PathBuf::from(args.next().ok_or("--trace takes the path of an observed trace file")?))
+            }
             "--module" => invocation.module = Some(args.next().ok_or("--module takes a module path")?),
             "--fine" => invocation.fine = true,
             "--quick" => invocation.quick = true,
@@ -212,8 +217,11 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         if invocation.command != "check" || !(is_dg || is_cargo) {
             return Err("--prove requires `danger check` on a .dg file or a Cargo package with .dg models".into());
         }
-        if !invocation.variants.is_empty() || invocation.spec.is_some() {
-            return Err("--prove does not yet support --variant or --spec".into());
+        if invocation.spec.is_some() {
+            return Err("--prove does not yet support --spec".into());
+        }
+        if invocation.trace.is_some() {
+            return Err("--prove proves every schedule; a recorded trace replays one. Run them separately.".into());
         }
         // A forwarded option must not select another program or bypass checking.
         let mut flags = invocation.passthrough.iter();
@@ -223,6 +231,17 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
                 "--max-states" | "--preemptions" if flags.next().is_some_and(|n| n.parse::<usize>().is_ok()) => {}
                 _ => return Err(format!("unsupported explorer argument `{flag}` with --prove")),
             }
+        }
+    }
+    if invocation.trace.is_some() {
+        if invocation.command != "check" || !is_dg {
+            return Err("--trace replays one observed schedule with the local explorer: run `danger check model.dg --trace TRACE`".into());
+        }
+        if invocation.explorer == Some(Explorer::Mir) {
+            return Err("--trace replays a schedule with the local explorer; the MIR explorer takes --replay scripts".into());
+        }
+        if invocation.spec.is_some() {
+            return Err("--trace replays the model's own transitions; a specification is a different program. Run them separately.".into());
         }
     }
     cli::options(&invocation, is_cargo, rust)?;
@@ -896,6 +915,9 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     if invocation.fine {
         run.arg("--fine");
     }
+    if let Some(trace) = &invocation.trace {
+        run.arg("--trace").arg(trace);
+    }
     if let Some(spec) = &invocation.spec {
         run.env("DANGER_SPEC", spec);
     } else {
@@ -918,7 +940,7 @@ fn verdict_of(output: &str) -> Option<Verdict> {
         // The MIR interpreter indents the ending under the replay trace.
         if line == "Replay:" { replay = true; }
         let line = if replay { line.strip_prefix("  ").unwrap_or(line) } else { line };
-        for kind in ["INVARIANT", "TRANSITION", "REFINEMENT", "LIVENESS"] {
+        for kind in ["INVARIANT", "TRANSITION", "REFINEMENT", "LIVENESS", "TRACE"] {
             if let Some(rest) = line.strip_prefix(&format!("{kind} VIOLATED: `")) {
                 let name = rest.split('`').next().unwrap_or_default();
                 let name = name.split('[').next().unwrap_or_default();

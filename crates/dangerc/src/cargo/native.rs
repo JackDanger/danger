@@ -167,7 +167,7 @@ fn danger_options(
         match flag {
             "--manifest-path" | "--package" | "--backend" | "--bin" | "--target"
             | "--target-cpu" | "--output" | "--features" | "--variant" | "--model" | "--module"
-            | "--spec" | "--explorer" | "--max-states" | "--edition" | "--arch"
+            | "--spec" | "--explorer" | "--trace" | "--max-states" | "--edition" | "--arch"
             | "--memory-model" => {
                 let value = inline
                     .map(OsString::from)

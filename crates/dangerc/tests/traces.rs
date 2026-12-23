@@ -1,0 +1,158 @@
+//! Replay the observed a shared table-style traces against their models
+//! through the real CLI. The expected first-illegal-transition reports come
+//! from the traces under examples/traces/.
+#![cfg(unix)]
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Suite(PathBuf);
+
+impl Suite {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("danger-traces-{label}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let output = self.command().args(args).output().unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
+        c.env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env("DANGER_TARGET_DIR", self.0.join("target"))
+            .env("CARGO_TARGET_DIR", self.0.join("build"))
+            .env("CARGO_NET_OFFLINE", "true");
+        c
+    }
+}
+
+impl Drop for Suite {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn model(name: &str) -> String {
+    root().join("examples").join(name).to_string_lossy().into_owned()
+}
+
+fn trace(name: &str) -> String {
+    root().join("examples").join("traces").join(name).to_string_lossy().into_owned()
+}
+
+const QUORUM: &str = "quorum_ack.dg";
+const STALE: &str = "stale_generation.dg";
+
+fn replayed(text: &str) -> bool {
+    text.contains("RESULT: PASS") && text.contains("It is one recorded behavior")
+}
+
+#[test]
+fn a_complete_observed_trace_replays_against_its_model() {
+    let s = Suite::new("legal");
+    let (code, out, err) = s.run(&[
+        "check", &model(QUORUM), "--trace", &trace("quorum_ack.json"),
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(replayed(&out), "{out}\n{err}");
+    let (code, out, _) = s.run(&[
+        "check", &model(STALE), "--trace", &trace("stale_generation.json"),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert!(replayed(&out), "{out}");
+}
+
+#[test]
+fn the_first_illegal_transition_names_its_location_and_states() {
+    let s = Suite::new("illegal");
+    let (code, out, _) = s.run(&[
+        "check", &model(STALE), "--variant", "stale_release",
+        "--trace", &trace("stale_generation.json"),
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("TRACE VIOLATED: `trace_9`"), "{out}");
+    assert!(
+        out.contains("is recorded moving from `line 34: cas_weak owner : mine => 255;`"),
+        "{out}"
+    );
+    assert!(out.contains("and the model has it at `line 32: store owner = 255;`"), "{out}");
+    assert!(out.contains("Before:"), "{out}");
+    assert!(out.contains("After (the move the model can make instead):"), "{out}");
+    // the takeover it must survive, in the before state
+    assert!(out.contains("moved = 1\n"), "{out}");
+
+    let (code, out, _) = s.run(&[
+        "check", &model(QUORUM), "--variant", "late_reuse",
+        "--trace", &trace("quorum_ack.json"),
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("ASSERTION FAILED"), "{out}");
+    assert!(out.contains("counts while insert"), "{out}");
+    assert!(out.contains("The replayed trace panics on its recorded step"), "{out}");
+}
+
+#[test]
+fn a_missing_observation_is_inconclusive_and_never_a_pass() {
+    let s = Suite::new("partial");
+    let (code, out, _) = s.run(&[
+        "check", &model(QUORUM), "--trace", &trace("quorum_ack.partial.json"),
+    ]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("INCONCLUSIVE: the observation ends before the model does"), "{out}");
+    assert!(out.contains("inconclusive, not a pass"), "{out}");
+    // The JSON outcome must not read as a pass either.
+    let (_, out, _) = s.run(&[
+        "check", &model(QUORUM), "--trace", &trace("quorum_ack.partial.json"), "--json",
+    ]);
+    assert!(out.contains(r#""outcome":"incomplete""#), "{out}");
+    assert!(!out.contains(r#""outcome":"pass""#), "{out}");
+}
+
+#[test]
+fn the_recorded_atomicity_mode_must_match_the_selection() {
+    let s = Suite::new("mode");
+    let (code, _, err) = s.run(&[
+        "check", &model(QUORUM), "--fine", "--trace", &trace("quorum_ack.json"),
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("recorded under coarse atomicity, but this run selected fine"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_trace_is_reported_in_json_and_single_use_only() {
+    let s = Suite::new("plumbing");
+    let (_, out, _) = s.run(&[
+        "check", &model(QUORUM), "--trace", &trace("quorum_ack.json"), "--json",
+    ]);
+    assert!(out.contains(r#""trace":""#) && out.contains("examples/traces/quorum_ack.json"), "{out}");
+    assert!(out.contains(r#""outcome":"pass""#), "{out}");
+
+    // --prove and a recorded trace answer different questions.
+    let (code, _, err) = s.run(&["check", &model(QUORUM), "--prove", "--trace", &trace("quorum_ack.json")]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--prove proves every schedule"), "{err}");
+
+    // --trace is a check option on a .dg model, not a test or explorer flag.
+    let (code, _, err) = s.run(&["test", &model(QUORUM), "--trace", &trace("quorum_ack.json")]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--trace replays one observed schedule"), "{err}");
+    // A missing trace file is refused before any replay runs.
+    let (code, _, err) = s.run(&["check", &model(QUORUM), "--trace", &trace("nowhere.json")]);
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("--trace needs the path"), "{err}");
+}

@@ -90,7 +90,7 @@ fn stopped_siblings_keep_their_ordinals_during_replay() {
 #[test]
 fn stopped_siblings_neither_hide_errors_nor_cause_deadlock() {
     let run = |limit| {
-        let options = Options { max_states: limit, check_liveness: false };
+        let options = Options { max_states: limit, check_liveness: false, trace: None };
         let history = History::with_settings(8, std::path::PathBuf::new(), 0);
         let mut ex = Explorer::<Siblings<false>>::new("wait", &options, history);
         ex.keep = 1;
@@ -102,7 +102,7 @@ fn stopped_siblings_neither_hide_errors_nor_cause_deadlock() {
 
 #[test]
 fn a_blocked_daemon_choice_cannot_hide_a_later_violation() {
-    let options = Options { max_states: 4, check_liveness: false };
+    let options = Options { max_states: 4, check_liveness: false, trace: None };
     let history = History::with_settings(8, std::path::PathBuf::new(), 0);
     let mut ex = Explorer::<Siblings<true>>::new("wait", &options, history);
     ex.keep = 1;
@@ -111,7 +111,7 @@ fn a_blocked_daemon_choice_cannot_hide_a_later_violation() {
 }
 
 fn cycle(limit: usize) -> (Explorer<Cycle>, Options) {
-    let options = Options { max_states: limit, check_liveness: true };
+    let options = Options { max_states: limit, check_liveness: true, trace: None };
     let history = History::with_settings(4, std::path::PathBuf::new(), 0);
     let mut ex = Explorer::new("collisions", &options, history);
     // Evict the root and every preceding state before the back edge.
@@ -154,7 +154,7 @@ impl<const FAIR: bool, const BYPASS: bool> Model for Ring<FAIR, BYPASS> {
 #[test]
 fn a_midpoint_goal_needs_both_fair_progress_and_an_unavoidable_visit() {
     fn run<const FAIR: bool, const BYPASS: bool>(limit: usize) -> Verdict {
-        let options = Options { max_states: limit, check_liveness: true };
+        let options = Options { max_states: limit, check_liveness: true, trace: None };
         let history = History::with_settings(8, std::path::PathBuf::new(), 0);
         Explorer::<Ring<FAIR, BYPASS>>::new("ring", &options, history).run(&options).unwrap()
     }

@@ -1,0 +1,177 @@
+//! The progress argument under `--prove`: temporal obligations reach the
+//! proof report with their explicit fairness and recovery assumptions, and a
+//! run that disabled liveness has no progress argument at all. A scripted
+//! solver keeps this independent of a local Z3 installation; the live solver
+//! tests are in formal.
+
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const SOLVED: &str = "cat >/dev/null; printf 'unsat\\ndone\\n'";
+
+/// The sweep under a permanently failing S3 cleanup, reduced to one property,
+/// one recovery assumption and one scalar invariant, all machine-checked.
+const SWEEP: &str = r#"
+variant whole_sweep_abort;
+shared flagged: u8 = 0;   // the failure the sweep recorded
+shared done: u8 = 0;      // the failed object, cleared only by recovery
+
+proc sweep unfair {
+    label attempt;
+    fetch flagged += 2;
+}
+
+proc recovery_pass {
+    label repair;
+    store done = 1;
+}
+
+property the_failed_object_clears_after_recovery: flagged > 0 leads_to done == 1;
+invariant the_failure_count_is_even: (flagged & 1) == 0;
+
+expect [] => pass;
+"#;
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new(label: &str, model: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("danger-progress-{label}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let p = Self(path);
+        p.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n");
+        p.write("src/main.rs", "fn main() {}");
+        p.write("sweep.dg", model);
+        p.script("z3", SOLVED);
+        p
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = self.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn script(&self, name: &str, body: &str) {
+        let file = format!("bin/{name}");
+        self.write(&file, &format!("#!/bin/sh\n{body}\n"));
+        fs::set_permissions(self.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let paths = std::iter::once(self.0.join("bin")).chain(std::env::split_paths(&path));
+        c.current_dir(&self.0)
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env("DANGER_TARGET_DIR", self.0.join("target"))
+            .env("CARGO_TARGET_DIR", self.0.join("build"))
+            .env("CARGO_NET_OFFLINE", "true");
+        c
+    }
+
+    fn json(&self, args: &[&str], success: bool) -> String {
+        let output = self.cmd().args(args).arg("--json").output().unwrap();
+        result(output, success)
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn result(output: Output, success: bool) -> String {
+    let text = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(if success { 0 } else { 2 }),
+        "{text}\n{stderr}"
+    );
+    assert_eq!(text.lines().count(), 1, "{text}\n{stderr}");
+    if success {
+        assert!(text.contains(r#""outcome":"pass""#), "{text}");
+        assert!(text.contains(r#""proof":{"#), "{text}");
+    } else {
+        assert!(text.contains(r#""outcome":"error","verdict":null"#), "{text}");
+    }
+    text
+}
+
+#[test]
+fn the_proof_report_records_the_progress_argument() {
+    let p = Project::new("record", SWEEP);
+    let out = p.json(&["check", "sweep.dg", "--prove"], true);
+    assert!(out.contains(r#""analysis":"progress","severity":"pass""#), "{out}");
+    assert!(out.contains(r#""analysis":"unbounded","severity":"pass""#), "{out}");
+    // The explicit assumptions the argument rests on, named in the report:
+    assert!(out.contains("weak fairness for recovery_pass"), "{out}");
+    assert!(out.contains("no fairness assumed for sweep"), "{out}");
+    assert!(out.contains("in the coarse mode"), "{out}");
+    // It states the limit of the argument in the same breath.
+    assert!(out.contains("not a proof of unexplored behaviors"), "{out}");
+}
+
+#[test]
+fn killing_liveness_kills_the_progress_argument() {
+    let p = Project::new("no-live", SWEEP);
+    let output = p.cmd().args(["check", "sweep.dg", "--json", "--prove", "--", "--no-liveness"]).output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(2), "{out}");
+    assert!(out.contains(r#""outcome":"error","verdict":null"#), "{out}");
+    assert!(out.contains("[progress] property `the_failed_object_clears_after_recovery` has no progress argument"), "{out}");
+    assert!(out.contains("no progress argument"), "{out}");
+    assert!(out.contains("safety only"), "{out}");
+}
+
+#[test]
+fn fine_mode_and_a_recovery_block_are_recorded() {
+    let p = Project::new("fine", &format!("{SWEEP}\nrecovery {{}}\n"));
+    let out = p.json(&["check", "sweep.dg", "--prove", "--fine"], true);
+    assert!(out.contains(r#""analysis":"progress","severity":"pass""#), "{out}");
+    assert!(out.contains("in the fine mode"), "{out}");
+    assert!(out.contains("recovery: the 1 block the model declares at line"), "{out}");
+}
+
+/// One permanently failing S3 cleanup must not starve the healthy siblings,
+/// the failed object clears only after recovery, and the mutant that aborts
+/// the whole sweep is rejected.
+#[test]
+fn the_s3_cleanup_example_covers_failure_starvation_and_recovery() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("examples").join("s3_cleanup.dg");
+    let p = Project::new("s3", &fs::read_to_string(path).unwrap());
+    let output = p.cmd().args(["test", "sweep.dg", "--json"]).output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{out}");
+    assert!(out.contains(r#""passed":4,"failed":0"#), "{out}");
+
+    let output = p
+        .cmd()
+        .args(["check", "sweep.dg", "--variant", "whole_sweep_abort", "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("LIVENESS VIOLATED: `healthy_siblings_are_not_starved`"), "{text}");
+    assert!(
+        text.contains("the system stops before the goal holds")
+            || text.contains("a fair behavior cycles forever without reaching the goal"),
+        "{text}"
+    );
+}
+
+#[test]
+fn variants_no_longer_block_the_induction() {
+    let even = "variant changed;\nshared seq: u8 = 0;\nproc worker[i in 0..2] { if changed { fetch seq |= 2; } else { fetch seq += 2; } }\ninvariant even: (seq & 1) == 0;\nexpect [] => pass;";
+    let p = Project::new("variants", even);
+    let out = p.json(&["check", "sweep.dg", "--prove"], true);
+    assert!(out.contains(r#""analysis":"unbounded","severity":"pass""#), "{out}");
+    assert!(!out.contains(r#""analysis":"progress""#), "{out}");
+}

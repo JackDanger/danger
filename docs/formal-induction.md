@@ -38,6 +38,18 @@ Translation validation must first prove that identity independently.
 Induction never assumes a contract. A remaining unsupported or unproved
 contract makes the proof request fail.
 
+Declared `variant`s, `property` obligations, `fair` items and `recovery`
+blocks do not block the request. The transition relation forgets the
+branches' conditions, so its update set covers every declared variant's
+steps, and a pass covers them all. `--prove --variant NAME` checks that the
+name is declared and records the selection in the report; the run derives
+every obligation fresh from the current model bytes and reuses nothing from
+an earlier model, variant, atomicity mode or solver run. The temporal
+properties are separately machine-checked by the explorer, whose progress
+argument the proof report records with its explicit fairness and recovery
+assumptions; `--no-liveness` leaves that argument out and the proof still
+fails without it.
+
 ## What a pass establishes
 
 The compiler defines the complete predicate P once and passes it to
@@ -141,6 +153,16 @@ SMT-LIB terms in two separate solver contexts. The caller supplies a
 faithful state encoding, a transition relation covering every step and
 the same predicate over the current and next variables. The API cannot
 infer that correspondence from the two strings.
+
+`prove_inductive_batch` checks several such obligations in one session:
+each keeps both queries inside its own `push`/`pop` segment, so its
+assertions and its verdict cannot leak into another obligation's context,
+and one obligation's answer is never reused for another. The session only
+shares the solver's process startup, logic selection and parsing. An
+obligation the batch cannot answer falls back to a `prove_inductive` run
+of its own, which reports the counterexample it finds. The compiler uses
+the batch when several invariants share one word's obligations and one
+solver session each.
 
 The lower-level `run_z3` accepts a single query with a logic selection,
 declarations, assertions, `(check-sat)` and an optional final `(get-model)`.

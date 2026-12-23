@@ -71,7 +71,7 @@ danger check counter.dg --variant racy
 
 `danger example` refuses to overwrite a file. `danger demo --source` prints the same counter. Its `model` block sets two increments per worker for exploration. The native program uses the full `ROUNDS` parameter.
 
-- `check` runs one case. Repeat `--variant NAME` to combine variants. Use `--fine` for smaller steps, `--model NAME` for a named parameter set, or `--spec NAME` to explore an abstract specification by itself.
+- `check` runs one case. Repeat `--variant NAME` to combine variants. Use `--fine` for smaller steps, `--model NAME` for a named parameter set, or `--spec NAME` to explore an abstract specification by itself. `--trace FILE` replays one recorded schedule instead of exploring; see [the formal report](formal-analysis.md#replaying-an-observed-trace).
 - `test` reads the file’s `expect` lines. An expected violation matches only if the checker finds the specified failure. The local checker tests both step sizes and checks each eligible specification separately. MIR tests use one mode per run. Set `--fine` to select that mode.
 - If the explorers model a wait differently, [`#[expect_local(VERDICT)]`](syntax.md#expectations-and-danger-test) on an `expect` line selects the exact verdict for both local modes. MIR uses the verdict after `=>`. Preview either plan with `danger test --list --explorer local` or `danger test --list --explorer mir`.
 - `--quick` skips slow expectations. The local checker defers [experimental unwind cases](unwinding.md). A skipped or deferred case has no verdict. With the in-tree Rattle compiler, use `danger test examples/unwind_linear.dg --explorer mir` to run them. Add `--fine` for the second scheduling mode.
