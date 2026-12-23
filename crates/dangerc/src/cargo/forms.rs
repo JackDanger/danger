@@ -143,6 +143,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     if text.contains("Box<dyn ") && text.contains("Pin<") {
         scan_pin_box_dyn_impls(&tokens, text, &mut edits);
     }
+    if text.contains("Arguments<") {
+        scan_fmt_arguments_impls(&tokens, &mut edits);
+    }
     if edits.is_empty() {
         return Ok(text.to_string());
     }
@@ -2475,6 +2478,60 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
         }
         let companion = format!(
             "\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + '__dg>> {{{body}}}"
+        );
+        let insert_at = tokens.list[body_close].end;
+        edits.push((insert_at, insert_at, companion));
+        i = body_close + 1;
+    }
+}
+
+/// Rattle's `format_args!` expands to `&std::fmt::pieces::Arguments<P, ()>` while written
+/// `fmt::Arguments<'_>` resolves to `std::fmt::eager::Arguments<'_>`. When a crate writes
+/// `impl Trait for fmt::Arguments<'_> { ... }`, emit a companion impl for
+/// `std::fmt::pieces::Arguments<__DgP>` so `&format_args!(...) as &dyn Trait` works.
+fn scan_fmt_arguments_impls(tokens: &Tokens, edits: &mut Vec<(usize, usize, String)>) {
+    let mut i = 0;
+    while i + 6 < tokens.len() {
+        if !tokens.is_ident(i, "impl") || tokens.is_punct(i + 1, b'<') {
+            i += 1;
+            continue;
+        }
+        let trait_start = i + 1;
+        let Some(for_kw) = (trait_start..tokens.len().min(trait_start + 16))
+            .find(|&k| tokens.is_ident(k, "for"))
+        else {
+            i += 1;
+            continue;
+        };
+        let self_start = for_kw + 1;
+        let Some((segments, after_path)) = tokens.path(self_start) else {
+            i += 1;
+            continue;
+        };
+        let is_fmt_args = matches!(
+            segments.as_slice(),
+            ["fmt", "Arguments"]
+                | ["core", "fmt", "Arguments"]
+                | ["std", "fmt", "Arguments"]
+        );
+        if !is_fmt_args || !tokens.is_punct(after_path, b'<') {
+            i += 1;
+            continue;
+        }
+        let Some(arg_close) = find_angle_close(tokens, after_path, tokens.len()) else {
+            i += 1;
+            continue;
+        };
+        if tokens.kind(arg_close + 1) != Some(Kind::Open(b'{')) {
+            i += 1;
+            continue;
+        }
+        let body_open = arg_close + 1;
+        let body_close = tokens.partner[body_open];
+        let trait_path = &tokens.text[tokens.list[trait_start].start..tokens.list[for_kw - 1].end];
+        let body = &tokens.text[tokens.list[body_open].start..tokens.list[body_close].end];
+        let companion = format!(
+            "\n\nimpl<__DgP> {trait_path} for ::std::fmt::pieces::Arguments<__DgP>\nwhere\n    ::std::string::String: ::std::fmt::pieces::Takes<__DgP>,\n{body}"
         );
         let insert_at = tokens.list[body_close].end;
         edits.push((insert_at, insert_at, companion));
