@@ -1774,6 +1774,11 @@ impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: 
             );
             out = out.replace(&eq_from, &eq_to).replace(&ord_from, &ord_to);
         }
+        out = out
+            .replace("self.iter().cloned().enumerate()", "self.0.iter().cloned().enumerate()")
+            .replace("let token = self[0];", "let token = self.0[0];")
+            .replace("Some(self[0])", "Some(self.0[0])")
+            .replace("        &self[..offset]\n", "        &self.0[..offset]\n");
         return out;
     }
     if !text.contains("trace(\"bytes\",")
@@ -1803,7 +1808,12 @@ impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: 
                 let inner_start = tokens.list[i + 4].start;
                 let inner_end = tokens.list[close].start;
                 let inner = text[inner_start..inner_end].trim_end().to_string();
-                edits.push((start, end, inner));
+                let replacement = if tokens.spelling(i + 2) == "\"bool\"" {
+                    format!("({inner})")
+                } else {
+                    inner
+                };
+                edits.push((start, end, replacement));
                 i = close + 1;
                 continue;
             }
