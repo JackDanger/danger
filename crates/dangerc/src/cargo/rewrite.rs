@@ -1901,6 +1901,7 @@ fn rewrite_hcl_edit(text: &str) -> String {
             && !text.contains("digit1.try_map(|s: &str| u64::from_str(s))")
             && !text.contains("pub const fn split_at_mut_checked(&mut self, index: usize)")
             && !text.contains("impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S>")
+            && !text.contains("impl<T> Index<$range> for Slice<T>")
             && !text.contains("EscapedMarker::Interpolation"))
     {
         return text.to_string();
@@ -1912,6 +1913,10 @@ fn rewrite_hcl_edit(text: &str) -> String {
     .replace(
         "cut_err(fail)",
         "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
+    )
+    .replace(
+        "        impl<T> Index<$range> for Slice<T> {\n            type Output = Self;\n\n            fn index(&self, range: $range) -> &Self::Output {",
+        "        impl<T> Index<$range> for Slice<T> {\n            type Output = Self;\n\n            fn index(&self, range: $range) -> &Self {",
     )
     .replace(
         "        impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S> {\n            fn index_mut(&mut self, range: $range) -> &mut Self::Output {\n                Slice::from_mut_slice(&mut self.as_entries_mut()[range])\n            }\n        }",
