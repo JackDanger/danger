@@ -1932,6 +1932,30 @@ fn rewrite_hcl_edit(text: &str) -> String {
         "        void(repeat::<Input<'_>, (), (), winnow::error::ErrMode<ContextError>, _>(",
     )
     .replace(
+        "repeat::<Input<'_>, (), (), winnow::error::ErrMode<ContextError>, _>(0.., (comment,",
+        "repeat::<Input<'_>, ((), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (comment,",
+    )
+    .replace(
+        "repeat::<Input<'_>, (), (), winnow::error::ErrMode<ContextError>, _>(0.., (inline_comment,",
+        "repeat::<Input<'_>, ((), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (inline_comment,",
+    )
+    .replace(
+        "        opt(one_of(b\"+-\")),",
+        "        opt(one_of::<Input<'_>, _, winnow::error::ErrMode<ContextError>>(b\"+-\")),",
+    )
+    .replace(
+        "    terminated(\n",
+        "    terminated::<Input<'_>, _, _, winnow::error::ErrMode<ContextError>, _, _>(\n",
+    )
+    .replace(
+        "(comment, multispace0.void())",
+        "(comment, multispace0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void())",
+    )
+    .replace(
+        "(inline_comment, space0.void())",
+        "(inline_comment, space0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void())",
+    )
+    .replace(
         "    preceded('#', till_line_ending).void().parse_next(input)",
         "    preceded('#', till_line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>).void().parse_next(input)",
     )
