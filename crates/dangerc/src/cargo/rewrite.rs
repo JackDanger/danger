@@ -1933,8 +1933,8 @@ fn rewrite_hcl_edit(text: &str) -> String {
         "    (spanned(inner), suffix.span()).map(|(mut value, suffix): (O1, _)| {",
     )
     .replace(
-        "                    return cut_err(fail)\n                        .context(StrContext::Label(\"attribute\"))",
-        "                    return cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)\n                        .context(StrContext::Label(\"attribute\"))",
+        "                    return cut_err(fail)\n",
+        "                    return cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)\n",
     )
     .replace(
         "                return cut_err(fail)\n                    .context(StrContext::Label(\"structure\"))",
