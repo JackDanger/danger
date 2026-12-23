@@ -11,7 +11,7 @@
 use danger_rt::engines::smt_induction::{prove_inductive, prove_inductive_batch, BatchObligation, SmtResult};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{FetchOp, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, StmtKind, Tokens};
+use crate::ast::{FetchOp, InvariantScope, Op, Ordering, Place, Program, Rhs, SharedKind, Stmt, StmtKind, Tokens};
 use crate::formal::Finding;
 use crate::lexer::{Kind, Token};
 
@@ -283,7 +283,6 @@ pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
         return Err(format!("unproved or unsupported contract `{}`", contract.name));
     }
     if !program.rust_items.is_empty()
-        || !program.auxes.is_empty()
         || !program.params.is_empty()
         || !program.transitions.is_empty()
         || !program.specs.is_empty()
@@ -319,6 +318,30 @@ pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
         word.init = word.literal(&shared.init)?;
         words.insert(&shared.name, word);
     }
+    for aux in &program.auxes {
+        // A ghost word shares the shared words' fixed widths and literal
+        // rules. Nothing else about it changes: its updates join the same
+        // transition relation below, and an invariant over it proves like
+        // one over a shared word.
+        if aux.init.first().is_some_and(|t| t.is("|")) {
+            return Err(format!("unsupported ghost initializer for `{}`", aux.name));
+        }
+        let prim = match aux.ty.as_slice() {
+            [t] => t.text.as_str(),
+            _ => return Err(format!("unsupported ghost state `{}`", aux.name)),
+        };
+        let bits = match prim {
+            "i8" | "u8" => 8,
+            "i16" | "u16" => 16,
+            "i32" | "u32" => 32,
+            "i64" | "u64" => 64,
+            _ => return Err(format!("unsupported atomic type `{prim}`")),
+        };
+        let mut word = Word { prim, bits, init: 0, writes: Vec::new() };
+        word.init = word.literal(&aux.init)?;
+        words.insert(&aux.name, word);
+    }
+    let ghosts: BTreeSet<String> = program.auxes.iter().map(|a| a.name.clone()).collect();
     for (proc, info) in program.procs.iter().zip(infos) {
         if let Some((name, lo, hi)) = &proc.index {
             let bound =
@@ -330,12 +353,17 @@ pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
         if proc.mailbox.is_some() {
             return Err("mailboxes are unsupported".into());
         }
-        lower_statements(&proc.body, &mut words, &info.real_locals)?;
+        lower_statements(&proc.body, &mut words, &info.real_locals, &ghosts)?;
     }
     Ok(words)
 }
 
-fn lower_statements(stmts: &[Stmt], words: &mut Words<'_>, locals: &BTreeSet<String>) -> Result<(), String> {
+fn lower_statements(
+    stmts: &[Stmt],
+    words: &mut Words<'_>,
+    locals: &BTreeSet<String>,
+    ghosts: &BTreeSet<String>,
+) -> Result<(), String> {
     for stmt in stmts {
         let op = match &stmt.kind {
             // Control flow is forgotten: every branch's updates join the
@@ -343,23 +371,27 @@ fn lower_statements(stmts: &[Stmt], words: &mut Words<'_>, locals: &BTreeSet<Str
             // variant it can gate. Statements that only observe (an `aux`
             // assertion) and labels contribute nothing.
             StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
-                lower_statements(body, words, locals)?;
+                lower_statements(body, words, locals, ghosts)?;
                 continue;
             }
             StmtKind::If { cond: _, then, otherwise } => {
-                lower_statements(then, words, locals)?;
+                lower_statements(then, words, locals, ghosts)?;
                 if let Some(otherwise) = otherwise {
-                    lower_statements(otherwise, words, locals)?;
+                    lower_statements(otherwise, words, locals, ghosts)?;
                 }
                 continue;
             }
             StmtKind::Match { arms, .. } => {
                 for (_, body) in arms {
-                    lower_statements(body, words, locals)?;
+                    lower_statements(body, words, locals, ghosts)?;
                 }
                 continue;
             }
-            StmtKind::Aux(_) | StmtKind::Label(_) => continue,
+            StmtKind::Aux(tokens) => {
+                lower_aux_block(tokens, words, ghosts).map_err(|e| format!("line {}: {e}", stmt.line))?;
+                continue;
+            }
+            StmtKind::Label(_) => continue,
             StmtKind::Break | StmtKind::Continue | StmtKind::Return => continue,
             StmtKind::Assign { name, op } if locals.contains(name) => op,
             StmtKind::OpStmt(op) | StmtKind::Let { aux: false, ty: None, rhs: Rhs::Op(op), .. } => op,
@@ -374,6 +406,52 @@ fn lower_statements(stmts: &[Stmt], words: &mut Words<'_>, locals: &BTreeSet<Str
             .ok_or_else(|| format!("expected a scalar atomic operation at line {}", stmt.line))?;
         let word = words.get_mut(place.name.as_str()).ok_or_else(|| format!("unknown word `{}`", place.name))?;
         word.record(op).map_err(|e| format!("line {}: {e}", stmt.line))?;
+    }
+    Ok(())
+}
+
+/// The only `aux { .. }` content induction accepts: whole statements of the
+/// form `ghost += lit;`, `ghost -= lit;` or `ghost = lit;`, where the place
+/// is a declared scalar ghost word and the literal is in range for its type.
+/// Anything else in an aux block — loads, calls, conditionals, arrays,
+/// shared words — keeps the model outside the prover's fragment, exactly
+/// like other unsupported syntax. The statements are checked with the same
+/// literal and update rules as the shared words, so only validated numbers
+/// reach the solver.
+fn lower_aux_block(tokens: &Tokens, words: &mut Words<'_>, ghosts: &BTreeSet<String>) -> Result<(), String> {
+    let unsupported = "unsupported update in an aux block (a scalar ghost with an in-range literal is the accepted fragment)".to_owned();
+    for segment in tokens.split(|t| t.is(";")) {
+        if segment.is_empty() {
+            continue;
+        }
+        let line = segment.first().map(|t| t.line).unwrap_or(0);
+        let [name, assign, value @ ..] = segment else {
+            return Err(format!("line {}: {unsupported}", line));
+        };
+        match value {
+            [_] => {}
+            [minus, _] if minus.is("-") => {}
+            _ => return Err(format!("line {}: {unsupported}", line)),
+        }
+        let place = Place { name: name.text.clone(), index: None };
+        let op = match assign.text.as_str() {
+            "+=" => Op::Fetch { place, order: Ordering::SeqCst, kind: FetchOp::Add, value: value.to_owned() },
+            "-=" => Op::Fetch { place, order: Ordering::SeqCst, kind: FetchOp::Sub, value: value.to_owned() },
+            "|=" => Op::Fetch { place, order: Ordering::SeqCst, kind: FetchOp::Or, value: value.to_owned() },
+            "&=" => Op::Fetch { place, order: Ordering::SeqCst, kind: FetchOp::And, value: value.to_owned() },
+            "^=" => Op::Fetch { place, order: Ordering::SeqCst, kind: FetchOp::Xor, value: value.to_owned() },
+            "=" => Op::Store { place, order: Ordering::SeqCst, value: value.to_owned() },
+            _ => return Err(format!("line {}: {unsupported}", line)),
+        };
+        // The place must name a declared scalar ghost: aux code mutates
+        // model-only state. A shared, unknown, or non-ghost name cannot lower.
+        if !ghosts.contains(name.text.as_str()) {
+            return Err(format!("line {}: `{}` is not a declared ghost word", line, name.text));
+        }
+        let word = words
+            .get_mut(name.text.as_str())
+            .ok_or_else(|| format!("line {}: unknown ghost `{}`", line, name.text))?;
+        word.record(&op).map_err(|e| format!("line {}: {e}", line))?;
     }
     Ok(())
 }
@@ -757,6 +835,89 @@ mod tests {
         let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
+    }
+
+    #[test]
+    fn a_ghost_word_lowers_as_an_ordinary_word() {
+        let src = "
+            shared present: u8 = 0;
+            aux rows_born: u64 = 0;
+            proc p {
+                let won = cas present: 0 => 1;
+                if won.is_ok() {
+                    aux { rows_born += 1; }
+                }
+            }
+            invariant counted: rows_born <= 2;
+        ";
+        let program = parse(src);
+        let words = lower_program(&program).unwrap();
+        let goal = query_named(&words, &program.invariants[0].expr, "inv").unwrap();
+        assert_eq!(goal.initial, "(= x (_ bv0 64))");
+        assert!(goal.transition.contains("(or (= y x) (= y (bvadd x (_ bv1 64))))"), "{}", goal.transition);
+    }
+
+    #[test]
+    fn an_inductive_ghost_law_is_proved_and_a_free_counter_refuted() {
+        // `|=` only ever sets bits: the mask law survives every finite run.
+        let src = "
+            aux flags: u8 = 3;
+            proc p { aux { flags |= 3; } }
+            invariant low_bit_free: (flags & 3) == 3;
+        ";
+        // A ghost counter with a free `+=` increments past any fixed bound:
+        // refuted exactly the way a shared word's counter would be.
+        let refuted = "
+            aux requests: u64 = 0;
+            proc p { aux { requests += 1; } }
+            invariant bounded: requests <= 3;
+        ";
+        for (src, expected) in [
+            (&src, "proved inductive"),
+            (&refuted, "induction step"),
+        ] {
+            let program = parse(src);
+            if !danger_rt::engines::smt_induction::z3_available() {
+                eprintln!("z3 unavailable, skipping live solver cases");
+                return;
+            }
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            let severity = if expected == "proved inductive" { Severity::Pass } else { Severity::Error };
+            assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
+            assert!(findings[0].message.contains(expected), "{src}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn aux_blocks_outside_the_fragment_are_refused() {
+        for src in [
+            // a non-literal ghost value is not the accepted fragment
+            "shared x: u8 = 0; aux d: u64 = 0; proc p { aux { d = x; } } invariant ok: d <= 1;",
+            // a compound ghost value is not a flat literal update
+            "aux d: u64 = 0; proc p { aux { d = d + 1; } } invariant ok: d <= 1;",
+            // a branch with updates inside is not a flat literal block
+            "aux d: u64 = 0; proc p { aux { if true { d += 1; } } } invariant ok: d <= 1;",
+            // shared words are not ghost writable
+            "shared x: u8 = 0; proc p { aux { x += 1; } } invariant ok: x <= 1;",
+            // unknown names are refused like shared unknowns are
+            "aux d: u64 = 0; proc p { aux { u += 1; } } invariant ok: d <= 1;",
+            // arrays stay unsupported, as do unsupported widths
+            "aux arr: [u64; 2] = |k| 0; proc p { aux { arr[0] += 1; } } invariant ok: arr[0] <= 1;",
+            "aux wide: usize = 0; proc p { aux { wide += 1; } } invariant ok: wide <= 1;",
+            // out-of-range literals fail the same literal rules
+            "aux d: u8 = 0; proc p { aux { d += 256; } } invariant ok: d <= 1;",
+        ] {
+            let program = parse(src);
+            let lowered = lower_program(&program);
+            assert!(lowered.is_err(), "{src}");
+            let findings = analyze_with_smt("test", &program, Some(&lowered));
+            assert!(!findings.is_empty(), "{src}");
+            for finding in findings {
+                assert_eq!(finding.severity, Severity::Error, "{src}");
+                assert!(!finding.message.contains("z3"), "{src}: {}", finding.message);
+            }
+        }
     }
 
     #[test]

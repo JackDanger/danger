@@ -18,14 +18,26 @@ predicate to `seq == 0` breaks the induction step. Changing it to
 
 ## What the checker accepts
 
-Each state invariant compares one shared integer word, optionally masked
-with `&` and a literal, with a literal on either side of `==`, `!=`, `<`,
-`<=`, `>` or `>=`. Each word has type `u8`, `u16`, `u32`, `u64`, `i8`,
+Each state invariant compares one fixed-width integer word, optionally
+masked with `&` and a literal, with a literal on either side of `==`, `!=`,
+`<`, `<=`, `>` or `>=`. Each word has type `u8`, `u16`, `u32`, `u64`, `i8`,
 `i16`, `i32` or `i64`. Initializers, masks and update operands must be
 in-range integer literals, optionally suffixed with the matching type.
 
+The word may be a shared atomic or a model-only ghost (`aux NAME: T =
+INIT;` declaration with the same type rules). Ghost words participate like
+shared words, and updates inside an `aux { .. }` block count as the ghost's
+writes: the block must consist of whole statements `ghost OP= lit;` or
+`ghost = lit;` with `OP` in `+`, `-`, `|`, `&`, `^`, naming a declared
+scalar ghost. Statements that observe (`ghost = load x;`) or condition
+cannot lower, and ghost code may not write a shared word. Ghosts stay
+model-only: the pointer-free shape lets the checker read them like any
+fixed-width word, but they never take a lock, never interleave inside one
+statement, and never render into proof terms beyond these literals.
+
 Processes can use scalar loads, stores, swaps, fetch operations, strong
-or weak compare-and-swap, and fences. The checker follows blocks and
+or weak compare-and-swap, and fences, and may name ghosts in `aux`
+blocks as above. The checker follows blocks and
 `loop` bodies, including updates whose result goes into an inferred local.
 It checks each invariant independently. It declines unsupported syntax,
 including data-dependent operands, arbitrary Rust, arrays, assumptions,
@@ -39,7 +51,9 @@ Induction never assumes a contract. A remaining unsupported or unproved
 contract makes the proof request fail.
 
 Declared `variant`s, `property` obligations, `fair` items and `recovery`
-blocks do not block the request. The transition relation forgets the
+blocks do not block the request. Declared ghost words (`aux`) and their
+well-formed `aux { .. }` statements do not block it either: they join the
+transition relation like shared words. The transition relation forgets the
 branches' conditions, so its update set covers every declared variant's
 steps, and a pass covers them all. `--prove --variant NAME` checks that the
 name is declared and records the selection in the report; the run derives
@@ -103,7 +117,9 @@ checks and explorer are still required. An explicit checker that cannot
 run or a project requiring a missing checker fails the request.
 
 The compiler shares the validated word widths, two’s-complement literals,
-masks and update operations with the SMT backend. It generates a separate
+masks and update operations with the SMT backend. Ghost words (`aux`)
+share it too: a ghost lemma is generated exactly as a shared word's would
+be. It generates a separate
 AnTT library for the model. Each initial lemma reduces the actual predicate
 at the declared initial value to `true`. For `u8` and `i8`, each distinct
 writer also gets a lemma stating that every byte satisfying the predicate
