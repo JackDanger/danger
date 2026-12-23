@@ -1647,6 +1647,7 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("(**self).as_ref()")
             && !text.contains("std::any::type_name::<A>()")
             && !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
+            && !text.contains("self.cmd.get_keymap().get(long_arg)")
             && !text.contains("version_needed,"))
     {
         return text.to_string();
@@ -1670,7 +1671,11 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         ("            type_name: std::any::type_name::<A>(),\n", "            type_name: \"\",\n"),
         (
             "    pub(crate) fn get<K: ?Sized>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
-            "    pub(crate) fn get(&self, key: &str) -> Option<&Arg>",
+            "    pub(crate) fn get<K>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
+        ),
+        (
+            "self.cmd.get_keymap().get(long_arg)",
+            "self.cmd.get_keymap().get(&long_arg)",
         ),
         (
             "        assert_eq!(\n            version_needed,\n            Vec::<&str>::new(),",
