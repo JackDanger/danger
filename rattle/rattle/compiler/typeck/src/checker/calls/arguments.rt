@@ -147,18 +147,19 @@ impl<'src> Checker<'src> {
         requires { HasOpenCall self.old.cx site begun }
         ensures { Continues self.old.cx self.new.cx result }
     {
-        let (mut callee, mut result, mut operands) = (begun.callee, begun.result, begun.operands);
+        let (mut callee, mut result, mut parameters, mut operands) =
+            (begun.callee, begun.result, begun.parameters, begun.operands);
         for index in begun.next..site.argument_count() {
             let (source, ty) = (
                 site.argument(index),
-                self.cx.type_in(begun.parameters, index),
+                self.cx.type_in(parameters, index),
             );
             let later = OpenCall {
                 callee,
                 result,
+                parameters,
                 next: index + 1,
                 operands,
-                ..begun
             };
             if let Some((access @ (Access::Owning | Access::OwningPinned), pointee)) = self
                 .cx
@@ -169,10 +170,11 @@ impl<'src> Checker<'src> {
             }
             match self.leaf(source, Some(ty)) {
                 Some(value) => {
-                    let (target, wanted, changed_result) =
-                        self.callee_for(site.span, callee, index, value, ty, result, site.expected);
+                    let (target, wanted, changed_result, changed_params) =
+                        self.callee_for(site.span, callee, index, value, ty, result, parameters, site.expected);
                     callee = target;
                     result = changed_result;
+                    parameters = changed_params;
                     let passed = self.lend_comparand(callee, value, wanted);
                     operands = self.add_argument(callee, operands, passed, wanted);
                 }
@@ -195,9 +197,9 @@ impl<'src> Checker<'src> {
             OpenCall {
                 callee,
                 result,
+                parameters,
                 next: 0,
                 operands,
-                ..begun
             },
         )
     }
@@ -274,8 +276,16 @@ impl<'src> Checker<'src> {
         ensures { Continues self.old.cx self.new.cx result }
     {
         let index = begun.next.saturating_sub(1);
-        let (callee, wanted, result) =
-            self.callee_for(site.span, begun.callee, index, value, ty, begun.result, site.expected);
+        let (callee, wanted, result, parameters) = self.callee_for(
+            site.span,
+            begun.callee,
+            index,
+            value,
+            ty,
+            begun.result,
+            begun.parameters,
+            site.expected,
+        );
         let passed = self.lend_comparand(callee, value, wanted);
         let operands = self.add_argument(callee, begun.operands, passed, wanted);
         self.next_argument(
@@ -283,6 +293,7 @@ impl<'src> Checker<'src> {
             OpenCall {
                 callee,
                 result,
+                parameters,
                 operands,
                 ..begun
             },
@@ -299,8 +310,9 @@ impl<'src> Checker<'src> {
         value: Expr,
         ty: Ty,
         result: Ty,
+        parameters: Run,
         expected: Option<Ty>,
-    ) -> (Callee, Ty, Ty)
+    ) -> (Callee, Ty, Ty, Run)
         requires { HasCallee self.old.cx callee × HasExpr self.old.cx value × HasTy self.old.cx ty }
         ensures {
             Grows self.old.cx self.new.cx
@@ -312,13 +324,13 @@ impl<'src> Checker<'src> {
             && let Some((changed_callee, changed_param, changed_result)) =
                 self.pin_into_inner_dispatch(span, callee, self.cx.ty(value), result, expected)
         {
-            return (changed_callee, changed_param, changed_result);
+            return (changed_callee, changed_param, changed_result, parameters);
         }
         if index == 0
             && let Some((changed_callee, changed_param, changed_result)) =
                 self.box_into_raw_wide(span, callee, value, self.cx.ty(value), result, expected)
         {
-            return (changed_callee, changed_param, changed_result);
+            return (changed_callee, changed_param, changed_result, parameters);
         }
         if index == 0
             && matches!(self.cx.head(ty), Head::Reference(_))
@@ -327,27 +339,27 @@ impl<'src> Checker<'src> {
             if let Some((changed_callee, changed_param, changed_result)) =
                 self.cell_from_mut_slice(callee, self.cx.ty(value), ty, expected)
             {
-                return (changed_callee, changed_param, changed_result);
+                return (changed_callee, changed_param, changed_result, parameters);
             }
             if let Some((changed_callee, changed_param, changed_result)) =
                 self.ptr_from_unsized(callee, self.cx.ty(value), ty, expected)
             {
-                return (changed_callee, changed_param, changed_result);
+                return (changed_callee, changed_param, changed_result, parameters);
             }
             if let Some((changed_callee, changed_param)) =
                 self.measure_unsized(callee, self.cx.ty(value), ty)
             {
-                return (changed_callee, changed_param, result);
+                return (changed_callee, changed_param, result, parameters);
             }
             if let Some((changed_callee, changed_param)) =
                 self.path_through_dyn(span, callee, self.cx.ty(value))
             {
-                return (changed_callee, changed_param, result);
+                return (changed_callee, changed_param, result, parameters);
             }
-            if let Some((changed_callee, changed_param)) =
+            if let Some((changed_callee, changed_param, changed_params)) =
                 self.path_through_unsized(span, callee, self.cx.ty(value))
             {
-                return (changed_callee, changed_param, result);
+                return (changed_callee, changed_param, result, changed_params.unwrap_or(parameters));
             }
         }
         if index == 0
@@ -355,22 +367,22 @@ impl<'src> Checker<'src> {
             && let Some((changed_callee, changed_param)) =
                 self.loose_cmp_unsized_arg(span, callee, self.cx.ty(value), ty)
         {
-            return (changed_callee, changed_param, result);
+            return (changed_callee, changed_param, result, parameters);
         }
         if index == 0
             && matches!(self.cx.head(ty), Head::Pointer { .. })
             && let Some((changed_callee, changed_param, changed_result)) =
                 self.box_from_raw_wide(callee, self.cx.ty(value), ty, expected)
         {
-            return (changed_callee, changed_param, changed_result);
+            return (changed_callee, changed_param, changed_result, parameters);
         }
         if matches!(self.cx.head(ty), Head::Pointer { .. })
             && let Some((changed_callee, changed_param)) =
                 self.wide_ptr_call(span, callee, index, self.cx.ty(value), ty)
         {
-            return (changed_callee, changed_param, result);
+            return (changed_callee, changed_param, result, parameters);
         }
-        (callee, ty, result)
+        (callee, ty, result, parameters)
     }
 
     fn loose_cmp_unsized_arg(

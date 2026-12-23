@@ -406,6 +406,33 @@ impl<'src> Checker<'src> {
             }
         }
 
+        if site.arguments.is_empty()
+            && let Some((helper, args)) = self.as_deref_fallback(pick.method.item, pick.self_ty)
+        {
+            let helper_item = self.cx.item(helper);
+            if let ItemKind::Function(sig) = helper_item.kind() {
+                let fresh = self.cx.fresh_arguments(helper_item);
+                for index in 0..args.len() {
+                    if let Some(&param) = fresh.as_slice().get(index) {
+                        self.cx.unify(param, args.as_slice()[index]);
+                    }
+                }
+                let mut signature = SmallVec::new();
+                self.add_signature(
+                    site.span,
+                    helper_item,
+                    sig.ty(),
+                    fresh.as_slice(),
+                    Some(pick.receiver),
+                    &mut signature,
+                );
+                self.require_bounds(site.span, helper_item, fresh.as_slice());
+                self.solve();
+                let callee = Callee::Item(helper, self.cx.add_types(fresh.as_slice()));
+                return self.apply(site, callee, signature.as_slice(), Some(pick.receiver));
+            }
+        }
+
         let (span, method, owner) = (site.span, pick.method.item, pick.method.signature.owner());
         if let Owner::Trait(trait_id, _) | Owner::Final(trait_id) = owner
             && (self.cx.lang(LangItem::Drop) == Some(trait_id)
@@ -479,6 +506,71 @@ impl<'src> Checker<'src> {
             return None;
         };
         self.cx.items().find_known(helper).map(|_| helper)
+    }
+
+    fn as_deref_fallback(&mut self, method: &Item, self_ty: Ty) -> Option<(ItemId, SmallVec<Ty>)>
+        requires { HasItem self.old.cx method.now × HasTy self.old.cx self_ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if method.name() != "as_deref" {
+            return None;
+        }
+        let deref_mod = ItemId::root("core").child("option").child("deref");
+        let to_target = deref_mod.child("ToTarget");
+        let mut owner_ty = self_ty;
+        while let Some((_, inner_ref)) = self.cx.as_reference(owner_ty) {
+            owner_ty = inner_ref;
+        }
+        let (is_option, inner, mut args) = match self.cx.head(owner_ty) {
+            Head::Named(id) if self.cx.lang(LangItem::Option) == Some(id) => {
+                let &t = self.cx.children(owner_ty).first()?;
+                let mut a = SmallVec::new();
+                a.push(t);
+                (true, t, a)
+            }
+            Head::Named(id) if self.cx.lang(LangItem::Result) == Some(id) => {
+                let kids = self.cx.children(owner_ty);
+                let (&t, &e) = (kids.first()?, kids.get(1)?);
+                let mut a = SmallVec::new();
+                a.push(t);
+                a.push(e);
+                (false, t, a)
+            }
+            _ => return None,
+        };
+        let ref_t = self.cx.reference(Access::Shared, inner);
+        if !matches!(self.cx.probe(to_target, ref_t), traits::Implements::No) {
+            return None;
+        }
+        let helper = if let Some(ds) = self.cx.lang(LangItem::DerefSlice)
+            && !matches!(self.cx.probe(ds, inner), traits::Implements::No)
+        {
+            deref_mod.child(if is_option {
+                "__option_as_deref_slice"
+            } else {
+                "__result_as_deref_slice"
+            })
+        } else if let Some(ds) = self.cx.lang(LangItem::DerefStr)
+            && !matches!(self.cx.probe(ds, inner), traits::Implements::No)
+        {
+            deref_mod.child(if is_option {
+                "__option_as_deref_str"
+            } else {
+                "__result_as_deref_str"
+            })
+        } else if let Some(d) = self.cx.lang(LangItem::Deref)
+            && !matches!(self.cx.probe(d, inner), traits::Implements::No)
+        {
+            deref_mod.child(if is_option {
+                "__option_as_deref_sized"
+            } else {
+                "__result_as_deref_sized"
+            })
+        } else {
+            return None;
+        };
+        let _ = &mut args;
+        self.cx.items().find_known(helper).map(|_| (helper, args))
     }
 
     fn expect_own_impl(&mut self, span: Span, pick: Pick<'src>, types: &[Ty])
