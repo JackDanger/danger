@@ -45,6 +45,73 @@ impl<'src> Checker<'src> {
         None
     }
 
+    /// A trait's method called by path (`Trait::method(slice)`) on a wide reference whose pointee
+    /// has an unsized impl of that trait.
+    pub(crate) fn path_through_unsized(
+        &mut self,
+        span: base::Span,
+        callee: Callee,
+        pointer: Ty,
+    ) -> Option<(Callee, Ty)>
+        requires { HasCallee self.old.cx callee × HasTy self.old.cx pointer }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfSome result (λ it. HasCallee self.new.cx it.0 × HasTy self.new.cx it.1)
+        }
+    {
+        let Callee::Item(id, old_run) = callee else {
+            return None;
+        };
+        let access = self.wide_access(pointer)?;
+        let (item, signature) = self.cx.signature(id);
+        let trait_id = signature.owner().enclosing_trait()?;
+        let expected_access = match signature.receiver() {
+            Some(Receiver::Reference(a)) => a,
+            _ => return None,
+        };
+        if access != expected_access
+            && !(access == Access::Unique && expected_access == Access::Shared)
+        {
+            return None;
+        }
+        let shared = self.as_shared(pointer);
+        let candidates = self.cx.unsized_methods(trait_id, shared, item.name()).ok()?;
+        let mut picked = None;
+        for &cand in candidates.as_slice() {
+            let ok = match cand.signature.owner() {
+                Owner::Impl(impl_id) => !self.cx.fails_impl(impl_id, shared),
+                _ => true,
+            };
+            if ok {
+                if picked.is_some() {
+                    return None;
+                }
+                picked = Some(cand);
+            }
+        }
+        let method = picked?;
+        let mut types = SmallVec::new();
+        self.cx
+            .method_arguments(method.item, method.signature.owner(), shared, &mut types)?;
+        let old_types = SmallVec::from_slice(self.cx.types(old_run));
+        self.wake_goals();
+        for &old_arg in old_types.as_slice() {
+            self.cx.withdraw(old_arg);
+        }
+        if let Some(&old_self) = old_types.as_slice().first() {
+            self.cx.unify(old_self, shared);
+        }
+        let run = self.cx.add_types(types.as_slice());
+        let _ = self.called_type(span, method.item.id(), run);
+        self.solve();
+        let param = if expected_access == Access::Shared {
+            shared
+        } else {
+            pointer
+        };
+        Some((Callee::Item(method.item.id(), run), param))
+    }
+
     /// A trait's method whose `Self` is what a wide reference points to.
     pub(super) fn probe_unsized(
         &mut self,
