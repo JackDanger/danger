@@ -951,6 +951,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_iced_decoder(&rewritten);
         let rewritten = rewrite_clap_flatten(&rewritten);
         let rewritten = rewrite_clap_partial_eq(&rewritten);
+        let rewritten = rewrite_winnow_bits_trace(&rewritten);
         let rewritten = rewrite_block_buffer_struct_bounds(&rewritten);
         let rewritten = rewrite_non_extern_no_mangle(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
@@ -1728,6 +1729,59 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             out = out.replace(from, to);
         }
     }
+    out
+}
+
+/// Removes `winnow::combinator::trace("bytes"|"take"|"pattern", expr)` in
+/// `binary/bits/mod.rs` (a no-op when `feature = "debug"` is off) using balanced
+/// token spans so `expr` isn't wrapped in `trace`'s mismatched `Bits<Input>` witness.
+fn rewrite_winnow_bits_trace(text: &str) -> String {
+    if text.contains("fn rewrite_winnow_bits_trace")
+        || !text.contains("Bits<Input>")
+        || (!text.contains("trace(\"bytes\",")
+            && !text.contains("trace(\"take\",")
+            && !text.contains("trace(\"pattern\","))
+    {
+        return text.to_string();
+    }
+    let Ok(tokens) = Tokens::lex(text) else {
+        return text.to_string();
+    };
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    while i + 4 < tokens.len() {
+        if tokens.is_ident(i, "trace") && tokens.kind(i + 1) == Some(Kind::Open(b'(')) {
+            let open = i + 1;
+            let close = tokens.partner[open];
+            if tokens.is_punct(i + 3, b',')
+                && matches!(
+                    tokens.spelling(i + 2),
+                    "\"bytes\"" | "\"take\"" | "\"pattern\""
+                )
+            {
+                let start = tokens.list[i].start;
+                let end = tokens.list[close].end;
+                let inner_start = tokens.list[i + 4].start;
+                let inner_end = tokens.list[close].start;
+                let inner = text[inner_start..inner_end].trim_end().to_string();
+                edits.push((start, end, inner));
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (s, e, rep) in edits {
+        out.push_str(&text[cursor..s]);
+        out.push_str(&rep);
+        cursor = e;
+    }
+    out.push_str(&text[cursor..]);
     out
 }
 
