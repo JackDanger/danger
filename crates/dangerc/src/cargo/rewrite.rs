@@ -952,6 +952,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_clap_flatten(&rewritten);
         let rewritten = rewrite_clap_partial_eq(&rewritten);
         let rewritten = rewrite_winnow_bits_trace(&rewritten);
+        let rewritten = rewrite_hcl_edit(&rewritten);
         let rewritten = rewrite_block_buffer_struct_bounds(&rewritten);
         let rewritten = rewrite_non_extern_no_mangle(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
@@ -1887,6 +1888,66 @@ impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: 
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+/// Explicit type annotations for `hcl-edit`'s `winnow` combinator closures.
+fn rewrite_hcl_edit(text: &str) -> String {
+    if text.contains("fn rewrite_hcl_edit")
+        || (!text.contains("StrContext::Label(\"expression\")")
+            && !text.contains("pub(super) fn prefix_decorated")
+            && !text.contains("unique attribute key; found redefined attribute")
+            && !text.contains("let existing_span = lit.span().unwrap();"))
+    {
+        return text.to_string();
+    }
+    text.replace(
+        "            _ => cut_err(fail)\n                .context(StrContext::Label(\"expression\"))",
+        "            _ => cut_err(fail::<Input<'_>, (), winnow::error::ErrMode<ContextError>>)\n                .context(StrContext::Label(\"expression\"))",
+    )
+    .replace(
+        "                '\\r' => crlf\n                    .value(ObjectValueTerminator::Newline)",
+        "                '\\r' => crlf::<Input<'_>, winnow::error::ErrMode<ContextError>>\n                    .value(ObjectValueTerminator::Newline)",
+    )
+    .replace(
+        "                '\\n' => newline\n                    .value(ObjectValueTerminator::Newline)",
+        "                '\\n' => newline::<Input<'_>, winnow::error::ErrMode<ContextError>>\n                    .value(ObjectValueTerminator::Newline)",
+    )
+    .replace(
+        "            ',' => empty.value(Trailer::Comma),\n            '.' => cut_tag(\"..\").value(Trailer::Ellipsis),\n            _ => fail,",
+        "            ',' => empty::<Input<'_>, winnow::error::ErrMode<ContextError>>.value(Trailer::Comma),\n            '.' => cut_tag(\"..\").value(Trailer::Ellipsis),\n            _ => fail::<Input<'_>, Trailer, winnow::error::ErrMode<ContextError>>,",
+    )
+    .replace(
+        "    (prefix.span(), spanned(inner), suffix.span()).map(|(prefix, mut value, suffix)| {",
+        "    (prefix.span(), spanned(inner), suffix.span()).map(|(prefix, mut value, suffix): (_, O2, _)| {",
+    )
+    .replace(
+        "    (prefix.span(), spanned(inner)).map(|(prefix, mut value)| {",
+        "    (prefix.span(), spanned(inner)).map(|(prefix, mut value): (_, O2)| {",
+    )
+    .replace(
+        "    (spanned(inner), suffix.span()).map(|(mut value, suffix)| {",
+        "    (spanned(inner), suffix.span()).map(|(mut value, suffix): (O1, _)| {",
+    )
+    .replace(
+        "                    return cut_err(fail)\n                        .context(StrContext::Label(\"attribute\"))",
+        "                    return cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)\n                        .context(StrContext::Label(\"attribute\"))",
+    )
+    .replace(
+        "                return cut_err(fail)\n                    .context(StrContext::Label(\"structure\"))",
+        "                return cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)\n                    .context(StrContext::Label(\"structure\"))",
+    )
+    .replace(
+        "        let heredoc_end = (line_ending, space0, delim, not(one_of(is_id_continue))).take();",
+        "        let heredoc_end = (line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>, space0::<Input<'_>, winnow::error::ErrMode<ContextError>>, delim, not(one_of(is_id_continue))).take();",
+    )
+    .replace(
+        "        opt((elements(literal), line_ending.with_span()).map(",
+        "        opt::<Input<'_>, Template, winnow::error::ErrMode<ContextError>, _>((elements(literal), line_ending.with_span()).map(",
+    )
+    .replace(
+        "            |(mut elements, (line_ending, line_ending_span))| {",
+        "            |(mut elements, (line_ending, line_ending_span)): (Vec<Element>, (&str, core::ops::Range<usize>))| {",
+    )
 }
 
 /// `block_buffer::BlockBuffer` puts `IsLess<U256>` and `Le<BlockSize, U256>: NonZero`
