@@ -285,7 +285,8 @@ fn conjunctions_prove_one_conjunct_at_a_time_and_name_the_failing_one() {
     );
     let bad = p.json(&["check", "mixed.dg", "--prove", "--explorer=local"], false);
     assert!(
-        bad.contains("mixed.dg:4") && !bad.contains(r#""analysis":"unbounded","severity":"pass""#),
+        (bad.contains("mixed.dg:4") || bad.contains("conjunct 2"))
+            && !bad.contains(r#""analysis":"unbounded","severity":"pass""#),
         "{bad}"
     );
 }

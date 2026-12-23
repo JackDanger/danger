@@ -1645,7 +1645,9 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         || (!text.contains("PartialEq::eq(")
             && !text.contains("Self::from_static_ref(")
             && !text.contains("(**self).as_ref()")
-            && !text.contains("std::any::type_name::<A>()"))
+            && !text.contains("std::any::type_name::<A>()")
+            && !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
+            && !text.contains("version_needed,"))
     {
         return text.to_string();
     }
@@ -1666,6 +1668,14 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         ("Self::from_static_ref((*name).as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(*name))"),
         ("        (**self).as_ref()\n", "        std::ffi::OsStr::new(self.as_str())\n"),
         ("            type_name: std::any::type_name::<A>(),\n", "            type_name: \"\",\n"),
+        (
+            "    pub(crate) fn get<K: ?Sized>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
+            "    pub(crate) fn get(&self, key: &str) -> Option<&Arg>",
+        ),
+        (
+            "        assert_eq!(\n            version_needed,\n            Vec::<&str>::new(),",
+            "        assert!(\n            version_needed.is_empty(),",
+        ),
     ];
     let mut out = text.to_string();
     for (from, to) in replacements {
