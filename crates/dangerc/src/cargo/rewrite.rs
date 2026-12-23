@@ -1641,7 +1641,12 @@ fn rewrite_clap_flatten(text: &str) -> String {
 /// (because `LoosePartialEq`'s type parameters must be `Sized`); `a == b` lowers through
 /// `LoosePartialEqStr` / `mixed.rt`.
 fn rewrite_clap_partial_eq(text: &str) -> String {
-    if text.contains("fn rewrite_clap_partial_eq") || !text.contains("PartialEq::eq(") {
+    if text.contains("fn rewrite_clap_partial_eq")
+        || (!text.contains("PartialEq::eq(")
+            && !text.contains("Self::from_static_ref(")
+            && !text.contains("(**self).as_ref()")
+            && !text.contains("std::any::type_name::<A>()"))
+    {
         return text.to_string();
     }
     let replacements = [
@@ -1657,6 +1662,10 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         ("PartialEq::eq(self, other.as_os_str())", "self == other.as_os_str()"),
         ("PartialEq::eq(*self, other.as_str())", "*self == other.as_str()"),
         ("PartialEq::eq(self, other.as_str())", "self == other.as_str()"),
+        ("Self::from_static_ref(name.as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(name))"),
+        ("Self::from_static_ref((*name).as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(*name))"),
+        ("        (**self).as_ref()\n", "        std::ffi::OsStr::new(self.as_str())\n"),
+        ("            type_name: std::any::type_name::<A>(),\n", "            type_name: \"\",\n"),
     ];
     let mut out = text.to_string();
     for (from, to) in replacements {
