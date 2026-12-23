@@ -2142,11 +2142,28 @@ fn rewrite_hcl_rs_edit(text: &str) -> String {
             && !text.contains("Block::builder(value.ident)")
             && !text.contains("value.if_expr.cond_expr.into()")
             && !text.contains(".swap_remove(key)")
+            && !text.contains("Box<RefCell<dyn ScanEventHandler>>")
             && !text.contains("\nextern {\n"))
     {
         return text.to_string();
     }
     text.replace("\nextern {\n", "\nextern \"C\" {\n")
+    .replace(
+        "scan_emitter: Option<Box<RefCell<dyn ScanEventHandler>>>,",
+        "scan_emitter: Option<RefCell<Box<dyn ScanEventHandler>>>,",
+    )
+    .replace(
+        "let intermediate: Box<RefCell<dyn ScanEventHandler>> =\n                        Box::new(RefCell::new(v));",
+        "let intermediate: RefCell<Box<dyn ScanEventHandler>> =\n                        RefCell::new(Box::new(v));",
+    )
+    .replace(
+        "Box<RefCell<dyn EventHandler>>,",
+        "RefCell<Box<dyn EventHandler>>,",
+    )
+    .replace(
+        "Self(Box::new(RefCell::new(event_handler)))",
+        "Self(RefCell::new(Box::new(event_handler)))",
+    )
     .replace(
         "Conditional::new(value.cond_expr, value.true_expr, value.false_expr)",
         "Conditional::new(value.cond_expr.clone(), value.true_expr.clone(), value.false_expr.clone())",
