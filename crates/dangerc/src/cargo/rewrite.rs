@@ -1750,27 +1750,27 @@ fn rewrite_winnow_bits_trace(text: &str) -> String {
                 "impl_partial_eq!({ty}, [u8]);\nimpl_partial_eq!({ty}, &'a [u8]);\nimpl_partial_eq!({ty}, str);\nimpl_partial_eq!({ty}, &'a str);"
             );
             let eq_to = format!(
-                r#"impl PartialEq<[u8]> for {ty} {{ #[inline] fn eq(&self, other: &[u8]) -> bool {{ self.0 == *other }} }}
-impl PartialEq<{ty}> for [u8] {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ *self == other.0 }} }}
-impl<'a> PartialEq<&'a [u8]> for {ty} {{ #[inline] fn eq(&self, other: &&[u8]) -> bool {{ self.0 == **other }} }}
-impl<'a> PartialEq<{ty}> for &'a [u8] {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ **self == other.0 }} }}
-impl PartialEq<str> for {ty} {{ #[inline] fn eq(&self, other: &str) -> bool {{ self.0 == *other.as_bytes() }} }}
-impl PartialEq<{ty}> for str {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ *self.as_bytes() == other.0 }} }}
-impl<'a> PartialEq<&'a str> for {ty} {{ #[inline] fn eq(&self, other: &&str) -> bool {{ self.0 == *other.as_bytes() }} }}
-impl<'a> PartialEq<{ty}> for &'a str {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ *self.as_bytes() == other.0 }} }}"#
+                r#"impl PartialEq<[u8]> for {ty} {{ #[inline] fn eq(&self, other: &[u8]) -> bool {{ self.0 == other }} }}
+impl PartialEq<{ty}> for [u8] {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self == other.0 }} }}
+impl<'a> PartialEq<&'a [u8]> for {ty} {{ #[inline] fn eq(&self, other: &&[u8]) -> bool {{ self.0 == *other }} }}
+impl<'a> PartialEq<{ty}> for &'a [u8] {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ *self == other.0 }} }}
+impl PartialEq<str> for {ty} {{ #[inline] fn eq(&self, other: &str) -> bool {{ self.0 == other.as_bytes() }} }}
+impl PartialEq<{ty}> for str {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self.as_bytes() == other.0 }} }}
+impl<'a> PartialEq<&'a str> for {ty} {{ #[inline] fn eq(&self, other: &&str) -> bool {{ self.0 == other.as_bytes() }} }}
+impl<'a> PartialEq<{ty}> for &'a str {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self.as_bytes() == other.0 }} }}"#
             );
             let ord_from = format!(
                 "impl_partial_ord!({ty}, [u8]);\nimpl_partial_ord!({ty}, &'a [u8]);\nimpl_partial_ord!({ty}, str);\nimpl_partial_ord!({ty}, &'a str);"
             );
             let ord_to = format!(
-                r#"impl PartialOrd<[u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &[u8]) -> Option<Ordering> {{ self.0.partial_cmp(other) }} }}
-impl PartialOrd<{ty}> for [u8] {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ self.partial_cmp(&other.0) }} }}
-impl<'a> PartialOrd<&'a [u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &&[u8]) -> Option<Ordering> {{ self.0.partial_cmp(*other) }} }}
-impl<'a> PartialOrd<{ty}> for &'a [u8] {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ (*self).partial_cmp(&other.0) }} }}
-impl PartialOrd<str> for {ty} {{ #[inline] fn partial_cmp(&self, other: &str) -> Option<Ordering> {{ self.0.partial_cmp(other.as_bytes()) }} }}
-impl PartialOrd<{ty}> for str {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ self.as_bytes().partial_cmp(&other.0) }} }}
-impl<'a> PartialOrd<&'a str> for {ty} {{ #[inline] fn partial_cmp(&self, other: &&str) -> Option<Ordering> {{ self.0.partial_cmp(other.as_bytes()) }} }}
-impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ self.as_bytes().partial_cmp(&other.0) }} }}"#
+                r#"impl PartialOrd<[u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &[u8]) -> Option<Ordering> {{ Some(self.0.cmp(other)) }} }}
+impl PartialOrd<{ty}> for [u8] {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.cmp(other.0)) }} }}
+impl<'a> PartialOrd<&'a [u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &&[u8]) -> Option<Ordering> {{ Some(self.0.cmp(*other)) }} }}
+impl<'a> PartialOrd<{ty}> for &'a [u8] {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some((*self).cmp(other.0)) }} }}
+impl PartialOrd<str> for {ty} {{ #[inline] fn partial_cmp(&self, other: &str) -> Option<Ordering> {{ Some(self.0.cmp(other.as_bytes())) }} }}
+impl PartialOrd<{ty}> for str {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.as_bytes().cmp(other.0)) }} }}
+impl<'a> PartialOrd<&'a str> for {ty} {{ #[inline] fn partial_cmp(&self, other: &&str) -> Option<Ordering> {{ Some(self.0.cmp(other.as_bytes())) }} }}
+impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.as_bytes().cmp(other.0)) }} }}"#
             );
             out = out.replace(&eq_from, &eq_to).replace(&ord_from, &ord_to);
         }
