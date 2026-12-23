@@ -1929,19 +1929,31 @@ fn rewrite_hcl_edit(text: &str) -> String {
     )
     .replace(
         "        void(repeat(",
-        "        void(repeat::<Input<'_>, (), (), winnow::error::ErrMode<ContextError>, _>(",
+        "        void(repeat::<Input<'_>, ((), (), ()), (), winnow::error::ErrMode<ContextError>, _>(",
     )
     .replace(
-        "repeat::<Input<'_>, (), (), winnow::error::ErrMode<ContextError>, _>(0.., (comment,",
+        "repeat::<Input<'_>, ((), (), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (comment,",
         "repeat::<Input<'_>, ((), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (comment,",
     )
     .replace(
-        "repeat::<Input<'_>, (), (), winnow::error::ErrMode<ContextError>, _>(0.., (inline_comment,",
+        "repeat::<Input<'_>, ((), (), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (inline_comment,",
         "repeat::<Input<'_>, ((), ()), (), winnow::error::ErrMode<ContextError>, _>(0.., (inline_comment,",
     )
     .replace(
         "        opt(one_of(b\"+-\")),",
         "        opt(one_of::<Input<'_>, _, winnow::error::ErrMode<ContextError>>(b\"+-\")),",
+    )
+    .replace(
+        "        cut_err(digit1).context(",
+        "        cut_err(digit1::<Input<'_>, winnow::error::ErrMode<ContextError>>).context(",
+    )
+    .replace(
+        "        cut_err(line_ending).context(",
+        "        cut_err(line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>).context(",
+    )
+    .replace(
+        "                    line_ending.map(|_| state.borrow_mut().on_line_ending()),\n                    eof.map(|_| state.borrow_mut().on_eof()),",
+        "                    line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>.map(|_| state.borrow_mut().on_line_ending()),\n                    eof::<Input<'_>, winnow::error::ErrMode<ContextError>>.map(|_| state.borrow_mut().on_eof()),",
     )
     .replace(
         "    terminated(\n",
