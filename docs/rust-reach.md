@@ -37,8 +37,12 @@ At the fork's initial `fork/danger` baseline of 2026-12-20, **32 of 200 crates c
 leaving out the 15 procedural macro crates, 32 of 185 (17.3%). Of the single-file programs, 99 of
 126 (78.6%) built and ran identically on rustc, Rattle O3 and LLVM.
 
-**Current measured corpus reach (2026-12-21, unproved library compile without Cargo):**
-- **86 of 200 top crates compile (43.0%)** — **86 of 185 non-proc-macro crates (46.5%)**, and **101 of 238** resolved crates in `corpus/crates.lock`, with **0 regressions** (up from 71/200 = 35.5%, 61/200 = 30.5%, and 32/200 = 16.0% initial baseline).
+**Current measured corpus reach (2026-12-23, unproved library compile without Cargo):**
+- **99 of 200 top crates compile (49.5%)** — **99 of 185 non-proc-macro crates (53.5%)**, and **116 of 238** resolved crates in `corpus/crates.lock` (up from 86/200 = 43.0%, 71/200 = 35.5%, 61/200 = 30.5%, and 32/200 = 16.0% initial baseline).
+- **Newly compiling since the 86/200 snapshot:** **`bytes`** (#50), **`http`** (#51), **`futures-task`** (#63), **`either`** (#66), **`http-body`** (#75), **`tracing-core`** (#91), **`writeable`** (#99), **`tower-http`** (#178), **`http-body-util`** (#181), plus **`mime`** (dep); **`cc`** (#30) and **`parking_lot_core`** (#73) also pass standalone.
+- **Known regression to fix:** **`aho-corasick`** (#46, 1 error in `src/nfa/contiguous.rs:826` `from_fn` lifetime) cascaded into **`regex-automata`** (#43) and **`regex`** (#53).
+
+**Earlier wave (2026-12-21, 86/200 = 43.0%):**
 - **Newly compiling in this wave (+15 top-200 crates, +16 total including `simdutf8`):**
   - **Regex & string-search stack:** **`memchr`** (#17), **`regex-automata`** (#43), **`aho-corasick`** (#46), **`regex`** (#53), **`heck`** (#39), plus **`simdutf8`** (dep).
   - **Async / `Pin` stack:** **`futures-core`** (#59), **`futures-channel`** (#93), **`futures-sink`** (#95), **`futures-io`** (#125), **`sync_wrapper`** (#172).
