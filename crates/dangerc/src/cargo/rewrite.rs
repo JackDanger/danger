@@ -1896,13 +1896,56 @@ fn rewrite_hcl_edit(text: &str) -> String {
         || (!text.contains("StrContext::Label(\"expression\")")
             && !text.contains("pub(super) fn prefix_decorated")
             && !text.contains("unique attribute key; found redefined attribute")
-            && !text.contains("let existing_span = lit.span().unwrap();"))
+            && !text.contains("let existing_span = lit.span().unwrap();")
+            && !text.contains("preceded('#', till_line_ending)")
+            && !text.contains("digit1.try_map(|s: &str| u64::from_str(s))")
+            && !text.contains("EscapedMarker::Interpolation"))
     {
         return text.to_string();
     }
     text.replace(
         "            _ => cut_err(fail)\n                .context(StrContext::Label(\"expression\"))",
         "            _ => cut_err(fail::<Input<'_>, (), winnow::error::ErrMode<ContextError>>)\n                .context(StrContext::Label(\"expression\"))",
+    )
+    .replace(
+        "cut_err(fail)",
+        "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
+    )
+    .replace(
+        "    digit1.try_map(|s: &str| u64::from_str(s)).parse_next(input)",
+        "    digit1::<Input<'_>, winnow::error::ErrMode<ContextError>>.try_map(|s: &str| u64::from_str(s)).parse_next(input)",
+    )
+    .replace(
+        "        one_of(b\"eE\"),",
+        "        one_of::<Input<'_>, _, winnow::error::ErrMode<ContextError>>(b\"eE\"),",
+    )
+    .replace(
+        "        multispace0.void(),",
+        "        multispace0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void(),",
+    )
+    .replace(
+        "        space0.void(),",
+        "        space0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void(),",
+    )
+    .replace(
+        "        void(repeat(",
+        "        void(repeat::<Input<'_>, (), (), winnow::error::ErrMode<ContextError>, _>(",
+    )
+    .replace(
+        "    preceded('#', till_line_ending).void().parse_next(input)",
+        "    preceded('#', till_line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>).void().parse_next(input)",
+    )
+    .replace(
+        "    preceded(\"//\", till_line_ending).void().parse_next(input)",
+        "    preceded(\"//\", till_line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>).void().parse_next(input)",
+    )
+    .replace(
+        "dec_uint.map(|index: u64| TraversalOperator::LegacyIndex(index.into()))",
+        "dec_uint::<Input<'_>, u64, winnow::error::ErrMode<ContextError>>.map(|index: u64| TraversalOperator::LegacyIndex(index.into()))",
+    )
+    .replace(
+        "empty.value(",
+        "empty::<Input<'_>, winnow::error::ErrMode<ContextError>>.value(",
     )
     .replace(
         "                '\\r' => crlf\n                    .value(ObjectValueTerminator::Newline)",
