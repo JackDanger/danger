@@ -44,6 +44,9 @@ pub struct Scope {
     pub cfg: Cfg,
     /// The build script's `OUT_DIR`, and its copy inside the prepared crate.
     pub out_dir: Option<(PathBuf, PathBuf)>,
+    /// Staged unit directory paired with its original package directory, so
+    /// parent-relative `include_str!`/`include_bytes!` paths resolve correctly.
+    pub source_dir: Option<(PathBuf, PathBuf)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1226,7 +1229,44 @@ impl Rewriter<'_> {
                     Step::Replace { first, last: close, text: format!("{name}!({:?})", relative_path(folder, &target)) }
                 }
                 (Some(_), None) => missing(),
-                (None, _) => Step::Continue(close + 1),
+                (None, _) => {
+                    if let Some(ref rel) = literal {
+                        if Path::new(rel)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                        {
+                            let file = match &scope.source_dir {
+                                Some((staged, original)) => folder
+                                    .strip_prefix(staged)
+                                    .map(|sub| original.join(sub).join(rel))
+                                    .unwrap_or_else(|_| folder.join(rel)),
+                                None => folder.join(rel),
+                            };
+                            if file.is_file() {
+                                if name == "include_str" {
+                                    if let Ok(content) = std::fs::read_to_string(&file) {
+                                        return Ok(Step::Replace {
+                                            first,
+                                            last: close,
+                                            text: format!("{content:?}"),
+                                        });
+                                    }
+                                } else if name == "include_bytes" {
+                                    if let Ok(bytes) = std::fs::read(&file) {
+                                        let mut lit = String::with_capacity(bytes.len() * 4 + 3);
+                                        lit.push_str("b\"");
+                                        for b in bytes {
+                                            lit.push_str(&format!("\\x{b:02x}"));
+                                        }
+                                        lit.push('"');
+                                        return Ok(Step::Replace { first, last: close, text: lit });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Step::Continue(close + 1)
+                }
             });
         }
         let file = match (literal, suffix, &scope.out_dir) {
@@ -1264,7 +1304,8 @@ impl Rewriter<'_> {
 /// which relies on `TypeId::of::<T>()` being a witness-free intrinsic. In Rattle `TypeId::of::<T>()`
 /// requires a `Spelled` witness unavailable for unbounded `Src`, so fall back to `Err(x)`.
 fn rewrite_nonstatic_try_transmute(text: &str) -> String {
-    if text.contains("fn nonstatic_typeid")
+    if !text.contains("fn rewrite_nonstatic_try_transmute")
+        && text.contains("fn nonstatic_typeid")
         && text.contains("trait NonStaticAny")
         && text.contains("pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src>")
     {

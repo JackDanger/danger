@@ -145,6 +145,10 @@ impl CargoGuide {
         self.models.as_ref().is_some_and(|m| !m.is_empty())
     }
 
+    pub(crate) fn is_virtual_root(&self) -> bool {
+        self.virtual_root
+    }
+
     pub(super) fn title(&self) -> &'static str {
         if self.workspace {
             "Cargo workspace"

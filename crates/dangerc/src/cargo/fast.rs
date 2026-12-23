@@ -127,11 +127,16 @@ pub(super) fn try_local_rattle(
         rewrite_staged_paths(buf, &stage_units, &origins);
     };
 
+    let is_lib = request.lib
+        || plan
+            .daemon_output
+            .file_name()
+            .is_some_and(|n| n == "__dg_lib_check.bin");
     let spec = DirectRattleSpec {
         rattle: tc.rattle.clone(),
         backend: request.backend,
         target: request.target,
-        crate_name: if request.lib {
+        crate_name: if is_lib {
             "__dg_lib_check".to_string()
         } else {
             plan.program.clone()
@@ -145,7 +150,7 @@ pub(super) fn try_local_rattle(
 
     let build_started = Instant::now();
     if request.backend == Backend::Rattle && daemon::enabled() {
-        let kind = if request.lib { "cargo-lib" } else { "cargo" };
+        let kind = if is_lib { "cargo-lib" } else { "cargo" };
         let label = format!("{kind}:{} ({})", plan.program, canonical_manifest.display());
         daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, Some(&rewrite))?;
     } else {
@@ -167,7 +172,7 @@ pub(super) fn try_local_rattle(
         );
     }
 
-    if request.lib {
+    if is_lib {
         return Ok(Some(super::Product::Library));
     }
 
@@ -328,6 +333,11 @@ fn build_plan(
     let started = Instant::now();
     let mut graph = metadata::Graph::load(&request.manifest, work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
+    let effective_lib = request.lib
+        || (request.bin.is_none() && root_pkg.bins.is_empty() && root_pkg.lib.is_some());
+    let mut effective_request = request.clone();
+    effective_request.lib = effective_lib;
+    let request = &effective_request;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     if verbose {
         eprintln!(

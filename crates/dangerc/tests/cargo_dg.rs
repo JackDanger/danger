@@ -135,6 +135,7 @@ fn host_build_accepts_virtual_workspaces_and_cargo_flags() {
     .unwrap();
     fs::write(dir.join("app/src/main.rs"), "fn main(){}").unwrap();
     for args in [
+        vec!["build"],
         vec!["build", "--workspace", "--offline"],
         vec!["build", ".", "-p", "app", "--locked"],
     ] {
@@ -269,5 +270,70 @@ fn danger_owns_build_help_and_backend_selection() {
             assert_eq!(fs::read(dir.join("arm-bin")).unwrap(), arm_elf);
         }
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn virtual_workspace_fast_watch_and_output_list_member_packages() {
+    let dir = std::env::temp_dir().join(format!("danger-vw-fast-{}", std::process::id()));
+    fs::create_dir_all(dir.join("alpha/src")).unwrap();
+    fs::create_dir_all(dir.join("beta/src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("alpha/src/lib.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+    fs::write(
+        dir.join("beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("beta/src/main.rs"), "fn main() {}\n").unwrap();
+
+    // --watch on a multi-member virtual workspace asks for a single -p package.
+    let watch_out = Command::new(env!("CARGO_BIN_EXE_danger"))
+        .current_dir(&dir)
+        .args(["fast", "--watch"])
+        .output()
+        .unwrap();
+    assert!(!watch_out.status.success());
+    let stderr = String::from_utf8_lossy(&watch_out.stderr);
+    assert!(
+        stderr.contains("alpha") && stderr.contains("beta") && stderr.contains("--watch"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // --output on a multi-member virtual workspace asks for a single -p package.
+    let output_out = Command::new(env!("CARGO_BIN_EXE_danger"))
+        .current_dir(&dir)
+        .args(["fast", "-o", "out"])
+        .output()
+        .unwrap();
+    assert!(!output_out.status.success());
+    let stderr = String::from_utf8_lossy(&output_out.stderr);
+    assert!(
+        stderr.contains("alpha") && stderr.contains("beta") && stderr.contains("--output"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // --bin targeting a nonexistent binary lists available workspace packages.
+    let bad_bin = Command::new(env!("CARGO_BIN_EXE_danger"))
+        .current_dir(&dir)
+        .args(["fast", "--bin", "missing"])
+        .output()
+        .unwrap();
+    assert!(!bad_bin.status.success());
+    let stderr = String::from_utf8_lossy(&bad_bin.stderr);
+    assert!(
+        stderr.contains("missing") && stderr.contains("alpha") && stderr.contains("beta"),
+        "unexpected stderr: {stderr}"
+    );
+
     fs::remove_dir_all(dir).unwrap();
 }

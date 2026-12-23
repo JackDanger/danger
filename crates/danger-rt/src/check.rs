@@ -393,15 +393,19 @@ enum Step<S> {
     Stopped(Status),
 }
 
-/// Produce a single successor at a time. Even the first step of a model
-/// may branch more ways than can be kept in memory at once.
-fn successors<M: Model>(
-    state: &M::State, pid: usize,
-) -> impl Iterator<Item = Result<Step<M::State>, StepError>> + '_ {
-    let mut prefix = Some(Vec::new());
-    std::iter::from_fn(move || {
-        let mut oracle = Oracle::new(prefix.take()?);
-        let mut successor = state.clone();
+struct Successors<'a, M: Model + 'a> {
+    state: &'a M::State,
+    pid: usize,
+    prefix: Option<Vec<usize>>,
+}
+
+impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
+    type Item = Result<Step<M::State>, StepError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut oracle = Oracle::new(self.prefix.take()?);
+        let mut successor = self.state.clone();
+        let pid = self.pid;
         Some(match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
             Err(payload) if payload.is::<StepLimit>() => Err(StepError::StepLimit),
             Err(_) => {
@@ -414,17 +418,25 @@ fn successors<M: Model>(
                     None if M::is_strong(pid) => STRONG_PROCESS,
                     None => NO_SENDER,
                 };
-                prefix = oracle.next_prefix();
+                self.prefix = oracle.next_prefix();
                 Ok(Step::Ran(Successor { state: successor, sender, spurious: oracle.spurious }))
             }
             Ok(other) => {
                 // This leaf consumed a choice too. Keep its replay ordinal
                 // and try the next prefix from the original state.
-                prefix = oracle.next_prefix();
+                self.prefix = oracle.next_prefix();
                 Ok(Step::Stopped(other))
             }
         })
-    })
+    }
+}
+
+/// Produce a single successor at a time. Even the first step of a model
+/// may branch more ways than can be kept in memory at once.
+fn successors<'a, M: Model + 'a>(
+    state: &'a M::State, pid: usize,
+) -> impl Iterator<Item = Result<Step<M::State>, StepError>> + 'a {
+    Successors::<M> { state, pid, prefix: Some(Vec::new()) }
 }
 
 // Approximate the space for a full snapshot, including heap-backed data.
@@ -637,8 +649,9 @@ impl<M: Model> Explorer<M> {
         while cursor < self.history.len() {
             let current = cursor;
             cursor += 1;
-            let state = self.state(current)?;
-            if current != 0 && !self.constraints.iter().all(|c| (c.holds)(&state)) {
+            let state_rc = self.state(current)?;
+            let state: &M::State = &*state_rc;
+            if current != 0 && !self.constraints.iter().all(|c| (c.holds)(state)) {
                 if let Some(live) = &mut self.liveness {
                     self.outside.insert(current);
                     live.edges.finish(current, &mut self.history)?;
@@ -651,7 +664,7 @@ impl<M: Model> Explorer<M> {
             let mut enabled = 0u64;
             let mut waiting_on_lock = Vec::new();
             for pid in 0..self.processes {
-                for (choice, stepped) in successors::<M>(&state, pid).enumerate() {
+                for (choice, stepped) in successors::<M>(state, pid).enumerate() {
                     if let Some(race) = crate::hb::take() {
                         self.race.get_or_insert((race, current, pid));
                     }
@@ -665,13 +678,13 @@ impl<M: Model> Explorer<M> {
                         }
                         Err(StepError::StepLimit) => {
                             println!("stopped after {} states, {} at {} exceeded {STEP_FUEL} local transitions in one step",
-                                self.history.len(), M::process_name(pid), M::location(&state, pid));
+                                self.history.len(), M::process_name(pid), M::location(state, pid));
                             return Ok(Verdict::StepLimit);
                         }
                         Err(StepError::Panic { message, choices }) => {
                             let overflow = is_overflow(&message);
                             let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
-                            println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));
+                            println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(state, pid));
                             if overflow {
                                 println!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
                             } else {
@@ -681,7 +694,7 @@ impl<M: Model> Explorer<M> {
                                 println!("  (nondeterministic choices in the failing step: {choices:?})");
                             }
                             self.print_trace(current, None)?;
-                            println!("  then {} panics in its next step, from {}", M::process_name(pid), M::location(&state, pid));
+                            println!("  then {} panics in its next step, from {}", M::process_name(pid), M::location(state, pid));
                             return Ok(Verdict::Fail);
                         }
                     };
@@ -728,7 +741,7 @@ impl<M: Model> Explorer<M> {
                                 refinement.kind(),
                                 refinement.name(),
                                 M::process_name(pid),
-                                M::location(&state, pid)
+                                M::location(state, pid)
                             );
                             self.print_trace(current, Some((pid, target)))?;
                             println!("  The last step is the one `{}` rejects.", refinement.name());
@@ -758,18 +771,18 @@ impl<M: Model> Explorer<M> {
             }
             if enabled == 0 {
                 let unfinished: Vec<usize> =
-                    (0..self.processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(&state, pid)).collect();
+                    (0..self.processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(state, pid)).collect();
                 if !waiting_on_lock.is_empty() || !unfinished.is_empty() {
                     println!("\nDEADLOCK: no process can take a step");
                     for pid in waiting_on_lock.iter().chain(unfinished.iter().filter(|p| !waiting_on_lock.contains(p))) {
-                        println!("  {} is stuck at {}", M::process_name(*pid), M::location(&state, *pid));
+                        println!("  {} is stuck at {}", M::process_name(*pid), M::location(state, *pid));
                     }
                     println!("  Each one waits on a lock, a `receive` or a `load .. until` that no process left can satisfy.");
                     println!("  A process that should be allowed to wait forever, such as a server, is declared `daemon`.");
                     self.print_trace(current, None)?;
                     return Ok(Verdict::Fail);
                 }
-                if let Some(why) = M::leaked(&state) {
+                if let Some(why) = M::leaked(state) {
                     println!("\nLEAK: {why}");
                     println!("  Every process has stopped, and a linear message was never received: a message must be consumed exactly once.");
                     self.print_trace(current, None)?;

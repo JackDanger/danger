@@ -524,6 +524,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
         }
     }
     // Default `danger build` on Cargo packages to Danger-native LLVM.
+    // Virtual workspaces have no root package for the single-package LLVM driver.
     // Only if it errors do we print a command to fall back to rustc.
     if !force_cargo
         && !backend
@@ -533,10 +534,18 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
         && !forwarded.iter().any(|v| v == "--workspace" || v == "--all")
         && selected.is_some()
     {
-        args.push("--backend".into());
-        args.push("llvm".into());
-        danger_options(args, project, member)?;
-        return Ok(None);
+        if selected.is_some_and(|p| crate::cli::CargoGuide::manifest(p).is_virtual_root()) {
+            if explain {
+                eprintln!(
+                    "note: virtual workspace; building with cargo. Use `danger build -p <package> --backend llvm` to target one member."
+                );
+            }
+        } else {
+            args.push("--backend".into());
+            args.push("llvm".into());
+            danger_options(args, project, member)?;
+            return Ok(None);
+        }
     }
     if explain && positional.is_none() {
         if let Some(model) = selected.and_then(|p| sibling_model(p)) {

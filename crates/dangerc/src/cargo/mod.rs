@@ -42,6 +42,7 @@ const VERDICT_SCRIPT: &str = include_str!("../../../../scripts/cargo-verdict.sh"
 const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
 
 /// What `danger build` was asked to build from a Cargo package.
+#[derive(Clone)]
 pub struct Request {
     pub manifest: PathBuf,
     pub bin: Option<String>,
@@ -1340,6 +1341,7 @@ fn prepare_units(
                 None => None,
             };
 
+            scope.source_dir = Some((copy.clone(), package.dir.clone()));
             let mut rewriter = Rewriter { scope: &scope, macros, expanders: &mut expanders, expansions: 0 };
             let mut files = Vec::new();
             source_files(&copy, true, &mut files)?;
@@ -1579,10 +1581,37 @@ fn with_cargo(request: &Request) -> Result<Option<PathBuf>, String> {
 pub enum Product {
     Library,
     Executable(PathBuf),
+    Multiple(Vec<PathBuf>),
     Ran(ExitCode),
 }
 
 pub fn watch(request: &Request, verbose: bool) -> Result<(), String> {
+    if crate::cli::CargoGuide::manifest(&request.manifest).is_virtual_root() {
+        let targets = metadata::workspace_targets(&request.manifest, request.bin.as_deref(), request.lib)?;
+        if targets.len() == 1 {
+            let mut single = request.clone();
+            single.manifest = targets[0].manifest.clone();
+            if !single.lib && single.bin.is_none() && !targets[0].has_bin && targets[0].has_lib {
+                single.lib = true;
+            }
+            return watch(&single, verbose);
+        }
+        let choices = targets
+            .iter()
+            .map(|t| format!("  danger fast -p {} --watch", t.name))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!(
+            "{} is a virtual workspace with {} default members. Specify one package for --watch:\n{choices}",
+            request.manifest.display(),
+            targets.len()
+        ));
+    }
+    if !request.lib && request.bin.is_none() && metadata::is_lib_only(&request.manifest) {
+        let mut lib_request = request.clone();
+        lib_request.lib = true;
+        return watch(&lib_request, verbose);
+    }
     let host = backend::BuildHost::choose()?;
     let (work, _lock) = crate::home::project_cache(&request.manifest)?;
     fast::watch_local_rattle(request, &host, &work, verbose)
@@ -1610,6 +1639,45 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
 }
 
 fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -> Result<Product, String> {
+    if crate::cli::CargoGuide::manifest(&request.manifest).is_virtual_root() {
+        let targets = metadata::workspace_targets(&request.manifest, request.bin.as_deref(), request.lib)?;
+        if targets.len() > 1 && (run_on_host.is_some() || request.output.is_some()) {
+            let flag = if run_on_host.is_some() { "--on-host" } else { "--output" };
+            let choices = targets
+                .iter()
+                .map(|t| format!("  -p {}", t.name))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(format!(
+                "{flag} requires a single package, but {} is a virtual workspace with {} members:\n{choices}",
+                request.manifest.display(),
+                targets.len()
+            ));
+        }
+        let total = targets.len();
+        let mut executables = Vec::new();
+        for (idx, target) in targets.into_iter().enumerate() {
+            if total > 1 {
+                eprintln!("danger: building workspace member `{}` ({}/{total})", target.name, idx + 1);
+            }
+            let mut member = request.clone();
+            member.manifest = target.manifest;
+            if !member.lib && member.bin.is_none() && !target.has_bin && target.has_lib {
+                member.lib = true;
+            }
+            match build_native(&member, run_on_host, verbose)? {
+                Product::Library => {}
+                Product::Executable(path) => executables.push(path),
+                Product::Multiple(paths) => executables.extend(paths),
+                Product::Ran(code) => return Ok(Product::Ran(code)),
+            }
+        }
+        return Ok(match executables.len() {
+            0 => Product::Library,
+            1 => Product::Executable(executables.pop().unwrap()),
+            _ => Product::Multiple(executables),
+        });
+    }
     let host = backend::BuildHost::choose()?;
     // mir-llvm emits Linux ELF even when clang is running on a Mac.
     let native_local = request.backend != Backend::Llvm && backend::BuildHost::is_local();
@@ -1623,6 +1691,10 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
     }
     let mut graph = Graph::load(&request.manifest, &work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
+    let effective_lib = request.lib || (request.bin.is_none() && root_pkg.bins.is_empty() && root_pkg.lib.is_some());
+    let mut effective_request = request.clone();
+    effective_request.lib = effective_lib;
+    let request = &effective_request;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     if verbose { eprintln!("danger: cargo metadata {:.2} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len()); }
     let (units_initial, _) = units(&graph, request)?;

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::json::Json;
-use super::metadata::{has_lockfile, Graph, Selection};
+use super::metadata::{Graph, Selection};
 
 fn host_target_triple() -> Option<String> {
     let output = Command::new("rustc").arg("-vV").output().ok()?;
@@ -85,14 +85,12 @@ pub fn run(
         return Ok(Report::default());
     }
     let mut command = Command::new("cargo");
-    let locked = selection.locked || has_lockfile(&graph.manifest);
     command
         .args(["check", "--message-format=json", "--manifest-path"])
         .arg(&graph.manifest)
         .arg("--target-dir")
         .arg(work.join("check"))
-        // Keep an existing lockfile pinned, while allowing lockfile-free library crates.
-        .args(Selection { locked, ..selection.clone() }.arguments())
+        .args(selection.arguments())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let platform = graph.platform;

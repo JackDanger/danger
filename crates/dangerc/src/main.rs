@@ -493,6 +493,18 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
             return Ok(ExitCode::SUCCESS);
         }
         cargo::Product::Executable(file) => file,
+        cargo::Product::Multiple(files) => {
+            if invocation.command == "run" {
+                return Err(format!(
+                    "multiple workspace binaries were built; pass `-p <package>` or `--bin <name>`:\n{}",
+                    files.iter().map(|f| format!("  {}", f.display())).collect::<Vec<_>>().join("\n")
+                ));
+            }
+            for file in files {
+                println!("{}", file.display());
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         cargo::Product::Ran(code) => return Ok(code),
     };
     if invocation.command == "build" {

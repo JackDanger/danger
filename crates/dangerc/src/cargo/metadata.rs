@@ -45,6 +45,7 @@ impl TargetPlatform {
     }
 }
 
+#[cfg(test)]
 pub fn has_lockfile(manifest: &Path) -> bool {
     let mut dir = manifest.parent();
     while let Some(current) = dir {
@@ -249,6 +250,165 @@ pub(super) fn cargo_config_files() -> Vec<PathBuf> {
     files
 }
 
+fn virtual_workspace_error(
+    manifest: &Path,
+    metadata: &Json,
+    packages: &BTreeMap<String, Package>,
+) -> String {
+    let mut members: Vec<&str> = metadata
+        .get("workspace_members")
+        .array()
+        .iter()
+        .filter_map(|id| id.str())
+        .filter_map(|id| packages.get(id).map(|p| p.name.as_str()))
+        .collect();
+    if members.is_empty() {
+        members = packages.values().map(|p| p.name.as_str()).collect();
+    }
+    members.sort_unstable();
+    let mut msg = format!("{} is a virtual workspace.", manifest.display());
+    if members.is_empty() {
+        msg.push_str(" Name the Cargo.toml of the package to build.");
+        return msg;
+    }
+    msg.push_str(" Specify a package with `-p <package>`:\n");
+    for name in members {
+        msg.push_str(&format!("  -p {name}\n"));
+    }
+    msg.push_str("Or build the workspace with Cargo:\n  danger build");
+    msg
+}
+
+pub(super) struct WorkspaceTarget {
+    pub name: String,
+    pub manifest: PathBuf,
+    pub has_bin: bool,
+    pub has_lib: bool,
+}
+
+pub(super) fn workspace_targets(
+    manifest: &Path,
+    bin: Option<&str>,
+    lib: bool,
+) -> Result<Vec<WorkspaceTarget>, String> {
+    let metadata = workspace(manifest)?;
+    let packages = metadata.get("packages").array();
+    let mut default_ids = metadata.get("workspace_default_members").strings();
+    if default_ids.is_empty() {
+        default_ids = metadata.get("workspace_members").strings();
+    }
+    let all_ids = metadata.get("workspace_members").strings();
+    // `--bin <name>` searches all workspace members when targeting a binary.
+    let candidate_ids = if bin.is_some() && !all_ids.is_empty() {
+        &all_ids
+    } else {
+        &default_ids
+    };
+    let mut targets = Vec::new();
+    let mut available = Vec::new();
+    for package in packages {
+        let id = package.get("id").text();
+        if !candidate_ids.is_empty() && !candidate_ids.iter().any(|m| m == id) {
+            continue;
+        }
+        let name = package.get("name").text().to_string();
+        let pkg_manifest = PathBuf::from(package.get("manifest_path").text());
+        available.push(name.clone());
+        let pkg_targets = package.get("targets").array();
+        let has_bin = pkg_targets
+            .iter()
+            .any(|t| t.get("kind").strings().iter().any(|k| k == "bin"));
+        let has_lib = pkg_targets.iter().any(|t| {
+            t.get("kind").strings().iter().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                )
+            })
+        });
+        if let Some(wanted_bin) = bin {
+            let matches_bin = pkg_targets.iter().any(|t| {
+                t.get("name").text() == wanted_bin
+                    && t.get("kind").strings().iter().any(|k| k == "bin")
+            });
+            if matches_bin {
+                targets.push(WorkspaceTarget {
+                    name,
+                    manifest: pkg_manifest,
+                    has_bin,
+                    has_lib,
+                });
+            }
+        } else if lib {
+            if has_lib {
+                targets.push(WorkspaceTarget {
+                    name,
+                    manifest: pkg_manifest,
+                    has_bin,
+                    has_lib,
+                });
+            }
+        } else {
+            targets.push(WorkspaceTarget {
+                name,
+                manifest: pkg_manifest,
+                has_bin,
+                has_lib,
+            });
+        }
+    }
+    targets.sort_by(|a, b| a.name.cmp(&b.name));
+    if targets.is_empty() {
+        available.sort_unstable();
+        if let Some(wanted_bin) = bin {
+            return Err(format!(
+                "no binary target `{wanted_bin}` in workspace {}. Available packages: {}",
+                manifest.display(),
+                available.join(", ")
+            ));
+        }
+        if lib {
+            return Err(format!(
+                "no library target in workspace {}. Available packages: {}",
+                manifest.display(),
+                available.join(", ")
+            ));
+        }
+        return Err(format!(
+            "no workspace members found in {}",
+            manifest.display()
+        ));
+    }
+    Ok(targets)
+}
+
+pub(super) fn is_lib_only(manifest: &Path) -> bool {
+    let Ok(canonical) = manifest.canonicalize() else { return false };
+    let Ok(metadata) = workspace(&canonical) else { return false };
+    for package in metadata.get("packages").array() {
+        let pkg_manifest = Path::new(package.get("manifest_path").text());
+        let matches = pkg_manifest == canonical
+            || pkg_manifest.canonicalize().is_ok_and(|p| p == canonical);
+        if !matches {
+            continue;
+        }
+        let targets = package.get("targets").array();
+        let has_bin = targets
+            .iter()
+            .any(|t| t.get("kind").strings().iter().any(|k| k == "bin"));
+        let has_lib = targets.iter().any(|t| {
+            t.get("kind").strings().iter().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                )
+            })
+        });
+        return has_lib && !has_bin;
+    }
+    false
+}
+
 pub(super) fn member_manifest(manifest: &Path, name: &str) -> Result<PathBuf, String> {
     let metadata = workspace(manifest)?;
     let mut members = Vec::new();
@@ -283,9 +443,8 @@ pub(super) fn ensure_shared_roots(manifest: &Path) -> Result<(), String> {
 }
 
 impl Graph {
-    /// Only resolve the selected platform. Use the same lockfile for build
-    /// scripts. Preserve the existing policy of keeping an existing lock
-    /// pinned for alternate backends even if --locked was omitted.
+    /// Only resolve the selected platform. Honor the caller's `--locked`
+    /// flag instead of failing on stale lockfiles when Cargo would update them.
     pub fn load(manifest: &Path, work: &Path, selection: &Selection, platform: TargetPlatform) -> Result<Graph, String> {
         let manifest = manifest.canonicalize().map_err(|e| format!("cannot find {}: {e}", manifest.display()))?;
         let mut command = Command::new("cargo");
@@ -296,9 +455,6 @@ impl Graph {
             // check. Otherwise each metadata call re-probes the compiler.
             .env("CARGO_TARGET_DIR", work.join("check"))
             .args(selection.arguments());
-        if !selection.locked && has_lockfile(&manifest) {
-            command.arg("--locked");
-        }
         let text = run(&mut command, "cargo metadata")?;
         let metadata = Json::parse(&text).map_err(|e| format!("cannot read cargo metadata's output: {e}"))?;
         Graph::read(&metadata, manifest, platform)
@@ -313,7 +469,7 @@ impl Graph {
         let resolve = metadata.get("resolve");
         let root = match resolve.get("root").str() {
             Some(root) => root.to_string(),
-            None => return Err(format!("{} is a virtual workspace: name the Cargo.toml of the package to build", manifest.display())),
+            None => return Err(virtual_workspace_error(&manifest, metadata, &packages)),
         };
         let mut nodes = HashMap::new();
         for node in resolve.get("nodes").array() {
