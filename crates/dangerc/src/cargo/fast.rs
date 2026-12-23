@@ -302,9 +302,10 @@ fn compute_key(
     selection_args: &[String],
 ) -> String {
     let mut s = format!(
-        "cargo-fast-v2\n{}\n{}\n{lib}\n{backend}\n{target}\n{release}\n",
+        "cargo-fast-v2\n{}\n{}\n{lib}\n{backend}\n{target}\n{release}\nexe={}\n",
         manifest.display(),
         bin.unwrap_or(""),
+        daemon::current_exe_stamp(),
     );
     // The same manifest can be built from different Cargo configuration
     // roots or with a different compiler/toolchain selected.

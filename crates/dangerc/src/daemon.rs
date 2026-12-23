@@ -90,6 +90,19 @@ impl FileStamp {
     }
 }
 
+/// Cached stamp of the running `danger` binary so `fast-plan` and `unit-cache`
+/// entries automatically invalidate when `danger` is rebuilt or upgraded.
+pub(crate) fn current_exe_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| FileStamp::of(&p))
+            .map(FileStamp::encode)
+            .unwrap_or_else(|| "-".to_string())
+    })
+}
+
 /// Whether the persistent background daemon is enabled for this invocation.
 pub(crate) fn enabled() -> bool {
     if !cfg!(unix) {

@@ -1086,8 +1086,10 @@ fn unit_cache_key(
     let macros = input.macros;
     let out_dir = input.out_dir;
     let model_check = input.model_check;
+    let exe_stamp = crate::daemon::current_exe_stamp();
     let seed = host::digest(&[
         UNIT_CACHE_VERSION,
+        exe_stamp,
         &unit.name,
         &package.id,
         &unit.target.edition,
@@ -1095,6 +1097,7 @@ fn unit_cache_key(
     ]);
     let mut hasher = UnitHasher::new(&seed);
     hasher.update_str(UNIT_CACHE_VERSION);
+    hasher.update_str(exe_stamp);
     hasher.update_str(&unit.name);
     hasher.update_str(&package.id);
     hasher.update_str(&relative.to_string_lossy());
