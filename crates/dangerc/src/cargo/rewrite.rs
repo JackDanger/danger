@@ -948,6 +948,7 @@ impl Rewriter<'_> {
         let rewritten = eval_match_arm_cfgs(&rewritten, &self.scope.cfg);
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
         let rewritten = rewrite_nonstatic_try_transmute(&rewritten);
+        let rewritten = rewrite_iced_decoder(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
         let rewritten = rewrite_either_hrtb_iters(&rewritten);
         let rewritten = rewrite_aho_corasick_teddy(&rewritten);
@@ -1503,6 +1504,22 @@ fn rewrite_nonstatic_try_transmute(text: &str) -> String {
             )
             .replace("Layout::for_value::<T>(&*boxed)", "Layout::for_value(&*boxed)")
             .replace("let raw: *mut T = ", "let raw = ");
+    }
+    text.to_string()
+}
+
+/// `iced-x86`'s `Decoder::try_new` initializes `read_op_mem_fns` without an explicit type
+/// annotation, so Rattle infers `for<'b, 'c, 'd> fn(&'b mut Instruction, &'c mut Decoder<'d>)`
+/// instead of `for<'b, 'c> fn(&'b mut Instruction, &'c mut Decoder<'a>)` and rejects the struct
+/// literal with `Error::NotGeneralEnough`.
+fn rewrite_iced_decoder(text: &str) -> String {
+    if text.contains("read_op_mem_fns: [fn(&mut Instruction, &mut Decoder<'a>) -> bool; 0x18]")
+        && text.contains("let read_op_mem_fns = [")
+    {
+        return text.replace(
+            "let read_op_mem_fns = [",
+            "let read_op_mem_fns: [fn(&mut Instruction, &mut Decoder<'a>) -> bool; 0x18] = [",
+        );
     }
     text.to_string()
 }
