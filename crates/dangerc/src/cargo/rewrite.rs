@@ -2555,4 +2555,25 @@ fn nonstatic_typeid<T: ?Sized>() -> TypeId {
         assert!(out.contains("Err(x)"));
         assert!(!out.contains("NonStaticAny"));
     }
+
+    #[test]
+    fn rewrites_libm_tokio_redb_and_unicode_segmentation() {
+        let libm = "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;\n        self.to_bits().signed()";
+        let libm_out = rewrite_hcl_rs_edit(libm);
+        assert!(libm_out.contains("type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>"));
+        assert!(libm_out.contains("Self::SignedInt::from_unsigned(self.to_bits())"));
+        assert_eq!(rewrite_hcl_rs_edit(&libm_out), libm_out);
+
+        let tokio = "let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();";
+        let tokio_out = rewrite_hcl_rs_edit(tokio);
+        assert!(tokio_out.contains("collect::<std::vec::Vec<_>>().into_boxed_slice()"));
+
+        let seg = ".map(strip_pos as fn(_) -> _)";
+        assert!(rewrite_hcl_rs_edit(seg).contains("fn((usize, &'a str)) -> &'a str"));
+
+        let redb = "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
+        let redb_out = rewrite_hcl_rs_edit(redb);
+        assert!(redb_out.contains("SAVEPOINT_TABLE.name().to_string()"));
+        assert!(redb_out.contains("mem::swap(&mut *freed_pages, &mut old);"));
+    }
 }
