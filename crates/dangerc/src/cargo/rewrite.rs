@@ -2149,11 +2149,16 @@ fn rewrite_hcl_rs_edit(text: &str) -> String {
             && !text.contains("let range_slice: *const _ = &self[start..end];")
             && !text.contains("impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP>")
             && !text.contains("impl<const CAP: usize> PartialOrd for ArrayString<CAP>")
+            && !text.contains(".map(strip_pos as fn(_) -> _)")
             && !text.contains("\nextern {\n"))
     {
         return text.to_string();
     }
     text.replace("\nextern {\n", "\nextern \"C\" {\n")
+    .replace(
+        ".map(strip_pos as fn(_) -> _)",
+        ".map(strip_pos as fn((usize, &'a str)) -> &'a str)",
+    )
     .replace(
         "let range_slice: *const _ = &self[start..end];",
         "let range_slice: *const [T] = &self[start..end];",
