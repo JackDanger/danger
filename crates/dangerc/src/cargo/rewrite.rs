@@ -1902,6 +1902,7 @@ fn rewrite_hcl_edit(text: &str) -> String {
             && !text.contains("pub const fn split_at_mut_checked(&mut self, index: usize)")
             && !text.contains("impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S>")
             && !text.contains("impl<T> Index<$range> for Slice<T>")
+            && !text.contains("pub(super) fn from_boxed(entries: Box<[Bucket<")
             && !text.contains("EscapedMarker::Interpolation"))
     {
         return text.to_string();
@@ -1913,6 +1914,22 @@ fn rewrite_hcl_edit(text: &str) -> String {
     .replace(
         "cut_err(fail)",
         "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
+    )
+    .replace(
+        "        unsafe { Box::from_raw(Box::into_raw(entries) as *mut Self) }",
+        "        unsafe { core::mem::transmute(entries) }",
+    )
+    .replace(
+        "        unsafe { Box::from_raw(Box::into_raw(self) as *mut [Bucket<K, V>]) }",
+        "        unsafe { core::mem::transmute(self) }",
+    )
+    .replace(
+        "        unsafe { Box::from_raw(Box::into_raw(self) as *mut [Bucket<T>]) }",
+        "        unsafe { core::mem::transmute(self) }",
+    )
+    .replace(
+        "        Slice::from_boxed(self.entries.to_vec().into_boxed_slice())",
+        "        Slice::from_boxed(self.as_entries().to_vec().into_boxed_slice())",
     )
     .replace(
         "        impl<T> Index<$range> for Slice<T> {\n            type Output = Self;\n\n            fn index(&self, range: $range) -> &Self::Output {",
