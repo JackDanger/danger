@@ -16,6 +16,8 @@
   `wip/integration` triage choreography, or heavy CI gates on every change.
   - Work directly on the trunk branch (`main`, with the Rattle fork living in `rattle/`). Use
     short-lived branches only for speculative experiments we may throw away.
+  - Pull `--rebase` from `origin main` frequently and push straight to `origin main` after each
+    commit; nobody else rewrites what we push, so a fast local loop keeps rebase conflicts tiny.
   - When editing `.rt` or `.antt` files under `rattle/`, read `rattle/skills/rattle/SKILL.md` and
     `rattle/skills/antt/SKILL.md` first.
   - Iterate in seconds, not hours: implement and run features end-to-end (`--unproved` while
