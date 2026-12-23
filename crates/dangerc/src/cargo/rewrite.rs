@@ -950,6 +950,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_nonstatic_try_transmute(&rewritten);
         let rewritten = rewrite_iced_decoder(&rewritten);
         let rewritten = rewrite_clap_flatten(&rewritten);
+        let rewritten = rewrite_clap_partial_eq(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
         let rewritten = rewrite_either_hrtb_iters(&rewritten);
         let rewritten = rewrite_aho_corasick_teddy(&rewritten);
@@ -1624,6 +1625,36 @@ fn rewrite_clap_flatten(text: &str) -> String {
             "Flatten<Iter<'_, Vec<OsString>>>",
             "Flatten<Iter<'_, Vec<OsString>>, Iter<'_, OsString>>",
         ),
+    ];
+    let mut out = text.to_string();
+    for (from, to) in replacements {
+        if out.contains(from) {
+            out = out.replace(from, to);
+        }
+    }
+    out
+}
+
+/// Rattle rejects direct `PartialEq::eq(a, b)` calls when `a` or `b` is `&str` or `&OsStr`
+/// (because `LoosePartialEq`'s type parameters must be `Sized`); `a == b` lowers through
+/// `LoosePartialEqStr` / `mixed.rt`.
+fn rewrite_clap_partial_eq(text: &str) -> String {
+    if text.contains("fn rewrite_clap_partial_eq") || !text.contains("PartialEq::eq(") {
+        return text.to_string();
+    }
+    let replacements = [
+        ("PartialEq::eq(self.as_str(), other.as_str())", "self.as_str() == other.as_str()"),
+        ("PartialEq::eq(self.as_str(), other.as_os_str())", "self.as_str() == other.as_os_str()"),
+        ("PartialEq::eq(self.as_str(), *other)", "self.as_str() == *other"),
+        ("PartialEq::eq(self.as_str(), other)", "self.as_str() == other"),
+        ("PartialEq::eq(self.as_os_str(), other.as_str())", "self.as_os_str() == other.as_str()"),
+        ("PartialEq::eq(self.as_os_str(), other.as_os_str())", "self.as_os_str() == other.as_os_str()"),
+        ("PartialEq::eq(self.as_os_str(), *other)", "self.as_os_str() == *other"),
+        ("PartialEq::eq(self.as_os_str(), other)", "self.as_os_str() == other"),
+        ("PartialEq::eq(*self, other.as_os_str())", "*self == other.as_os_str()"),
+        ("PartialEq::eq(self, other.as_os_str())", "self == other.as_os_str()"),
+        ("PartialEq::eq(*self, other.as_str())", "*self == other.as_str()"),
+        ("PartialEq::eq(self, other.as_str())", "self == other.as_str()"),
     ];
     let mut out = text.to_string();
     for (from, to) in replacements {
