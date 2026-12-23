@@ -1948,6 +1948,26 @@ fn rewrite_hcl_edit(text: &str) -> String {
         "    terminated::<Input<'_>, _, _, winnow::error::ErrMode<ContextError>, _, _>(\n",
     )
     .replace(
+        r#"fn hexescape<const N: usize>(input: &mut Input) -> ModalResult<char> {
+    let parse_hex =
+        take_while(1..=N, |c: char| c.is_ascii_hexdigit()).verify(|hex: &str| hex.len() == N);
+
+    let parse_u32 = parse_hex.try_map(|hex: &str| u32::from_str_radix(hex, 16));
+
+    parse_u32.verify_map(std::char::from_u32).parse_next(input)
+}"#,
+        r#"fn hexescape<const N: usize>(input: &mut Input) -> ModalResult<char> {
+    let hex: &str = take_while(1..=N, |c: char| c.is_ascii_hexdigit()).parse_next(input)?;
+    if hex.len() != N {
+        return fail::<Input<'_>, char, winnow::error::ErrMode<ContextError>>.parse_next(input);
+    }
+    let val = u32::from_str_radix(hex, 16)
+        .map_err(|_| winnow::error::ErrMode::Backtrack(ContextError::new()))?;
+    std::char::from_u32(val)
+        .ok_or_else(|| winnow::error::ErrMode::Backtrack(ContextError::new()))
+}"#,
+    )
+    .replace(
         "(comment, multispace0.void())",
         "(comment, multispace0::<Input<'_>, winnow::error::ErrMode<ContextError>>.void())",
     )
