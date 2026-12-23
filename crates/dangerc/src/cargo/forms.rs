@@ -140,6 +140,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     if text.contains("Box<Self>") {
         scan_box_self_disjoint_borrows(&tokens, &mut edits);
     }
+    if text.contains("Box<dyn ") && text.contains("Pin<") {
+        scan_pin_box_dyn_impls(&tokens, text, &mut edits);
+    }
     if edits.is_empty() {
         return Ok(text.to_string());
     }
@@ -2355,6 +2358,126 @@ fn scan_box_self_disjoint_borrows(tokens: &Tokens, edits: &mut Vec<(usize, usize
             }
             k += 1;
         }
+        i = body_close + 1;
+    }
+}
+
+/// When a crate writes `impl<P> Trait for Pin<P> where P: DerefMut + Unpin, P::Target: Trait`
+/// in a file that also defines `Pin<...Box<dyn Trait...>>`, emit companion impls for
+/// `Pin<Box<dyn Trait + '__dg>>` and `Pin<Box<dyn Trait + Send + '__dg>>` since Rattle
+/// represents `Pin<Box<dyn Trait>>` as `PinBoxDyn<D>` rather than `Pin<BoxDyn<D>>`.
+fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, usize, String)>) {
+    let box_path = if text.contains("alloc::boxed::Box<dyn ") {
+        "alloc::boxed::Box"
+    } else {
+        "Box"
+    };
+    let alloc_cfg = if text.contains("#[cfg(feature = \"alloc\")]") && box_path.starts_with("alloc::") {
+        "#[cfg(feature = \"alloc\")]\n"
+    } else {
+        ""
+    };
+    let mut i = 0;
+    while i + 8 < tokens.len() {
+        if !tokens.is_ident(i, "impl") || !tokens.is_punct(i + 1, b'<') {
+            i += 1;
+            continue;
+        }
+        let Some(gen_close) = find_angle_close(tokens, i + 1, tokens.len()) else {
+            i += 1;
+            continue;
+        };
+        if gen_close != i + 3 || tokens.kind(i + 2) != Some(Kind::Ident) {
+            i += 1;
+            continue;
+        }
+        let param = tokens.slice(i + 2, i + 2);
+        let trait_start = gen_close + 1;
+        let Some(for_kw) = (trait_start..tokens.len().min(trait_start + 12))
+            .find(|&k| tokens.is_ident(k, "for"))
+        else {
+            i += 1;
+            continue;
+        };
+        if for_kw != trait_start + 1 || tokens.kind(trait_start) != Some(Kind::Ident) {
+            i += 1;
+            continue;
+        }
+        let trait_name = tokens.slice(trait_start, trait_start);
+        if !text.contains(&format!("Box<dyn {trait_name}")) {
+            i += 1;
+            continue;
+        }
+        // Expect `for Pin<P>`
+        let self_start = for_kw + 1;
+        if !tokens.is_ident(self_start, "Pin")
+            || !tokens.is_punct(self_start + 1, b'<')
+            || !tokens.is_ident(self_start + 2, param)
+            || !tokens.is_punct(self_start + 3, b'>')
+        {
+            i += 1;
+            continue;
+        }
+        let cursor = self_start + 4;
+        let Some(body_open) = (cursor..tokens.len().min(cursor + 64))
+            .find(|&k| tokens.kind(k) == Some(Kind::Open(b'{')))
+        else {
+            i += 1;
+            continue;
+        };
+        let body_close = tokens.partner[body_open];
+        let where_text = if cursor < body_open {
+            &tokens.text[tokens.list[cursor].start..tokens.list[body_open].start]
+        } else {
+            ""
+        };
+        if !where_text.contains("DerefMut") || !where_text.contains(&format!("{param}::Target")) {
+            i = body_close + 1;
+            continue;
+        }
+        let raw_body = &tokens.text[tokens.list[body_open].end..tokens.list[body_close].start];
+        let mut assoc_names: Vec<String> = Vec::new();
+        let mut k = body_open + 1;
+        while k + 4 < body_close {
+            if tokens.is_ident(k, "type")
+                && tokens.kind(k + 1) == Some(Kind::Ident)
+                && tokens.is_punct(k + 2, b'=')
+            {
+                let name = tokens.slice(k + 1, k + 1).to_string();
+                if let Some(semi) = (k + 3..body_close).find(|&s| tokens.is_punct(s, b';')) {
+                    let rhs = &tokens.text[tokens.list[k + 3].start..tokens.list[semi].start];
+                    if rhs.contains(&format!("{param}::Target")) {
+                        assoc_names.push(name);
+                    }
+                    k = semi + 1;
+                    continue;
+                }
+            }
+            k += 1;
+        }
+        let mut body = raw_body.replace("(**self).", "self.as_ref().");
+        for assoc in &assoc_names {
+            let from = format!("<{param}::Target as {trait_name}>::{assoc}");
+            body = body.replace(&from, &format!("__Dg{assoc}"));
+        }
+        let mut gen_params = String::from("'__dg");
+        let mut dyn_args = String::new();
+        if !assoc_names.is_empty() {
+            dyn_args.push('<');
+            for (idx, assoc) in assoc_names.iter().enumerate() {
+                if idx > 0 {
+                    dyn_args.push_str(", ");
+                }
+                gen_params.push_str(&format!(", __Dg{assoc}"));
+                dyn_args.push_str(&format!("{assoc} = __Dg{assoc}"));
+            }
+            dyn_args.push('>');
+        }
+        let companion = format!(
+            "\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + '__dg>> {{{body}}}"
+        );
+        let insert_at = tokens.list[body_close].end;
+        edits.push((insert_at, insert_at, companion));
         i = body_close + 1;
     }
 }
