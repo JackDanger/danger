@@ -514,7 +514,8 @@ pub(super) fn predicate_group<'a>(
     words: &'a Words<'a>,
     tokens: &[Token],
 ) -> Result<Vec<Predicate<'a>>, String> {
-    let alternatives = crate::sugar::split_top(tokens, "||");
+    let tokens = unparen(tokens);
+    let alternatives = crate::sugar::split_top(&tokens, "||");
     let mut parsed: Vec<Predicate> = Vec::with_capacity(alternatives.len());
     let disjoined = alternatives.len() > 1;
     for (j, alternative) in alternatives.iter().enumerate() {
