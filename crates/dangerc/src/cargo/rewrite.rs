@@ -858,6 +858,79 @@ fn scan_match_body(
     }
 }
 
+/// Strips `#[cfg(test)] mod <name> { ... }` (and `#[cfg(test)] mod <name>;`) when `test`
+/// is not enabled, so legacy Rust 2015/2018 syntax inside test modules doesn't fail Rattle's parser.
+fn strip_cfg_test_mods(text: &str, cfg: &Cfg) -> String {
+    if !text.contains("cfg") || !text.contains("test") || !text.contains("mod ") {
+        return text.to_string();
+    }
+    let Ok(tokens) = Tokens::lex(text) else {
+        return text.to_string();
+    };
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + 6 < tokens.len() {
+        if tokens.is_punct(i, b'#') && tokens.kind(i + 1) == Some(Kind::Open(b'[')) {
+            let mut j = i;
+            let mut has_disabled_test = false;
+            while j + 1 < tokens.len()
+                && tokens.is_punct(j, b'#')
+                && tokens.kind(j + 1) == Some(Kind::Open(b'['))
+            {
+                let close = tokens.partner[j + 1];
+                if j + 3 < close
+                    && tokens.is_ident(j + 2, "cfg")
+                    && tokens.kind(j + 3) == Some(Kind::Open(b'('))
+                    && tokens.partner[j + 3] + 1 == close
+                {
+                    let inner_open = j + 3;
+                    let inner_close = tokens.partner[inner_open];
+                    if inner_open + 2 == inner_close
+                        && tokens.is_ident(inner_open + 1, "test")
+                        && matches!(cfg.holds(&tokens, inner_open + 1, inner_close), Ok(false))
+                    {
+                        has_disabled_test = true;
+                    }
+                }
+                j = close + 1;
+            }
+            if has_disabled_test
+                && j + 2 < tokens.len()
+                && tokens.is_ident(j, "mod")
+                && tokens.kind(j + 1) == Some(Kind::Ident)
+            {
+                if tokens.kind(j + 2) == Some(Kind::Open(b'{')) {
+                    let mod_close = tokens.partner[j + 2];
+                    edits.push((tokens.list[i].start, tokens.list[mod_close].end));
+                    i = mod_close + 1;
+                    continue;
+                } else if tokens.is_punct(j + 2, b';') {
+                    edits.push((tokens.list[i].start, tokens.list[j + 2].end));
+                    i = j + 3;
+                    continue;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in edits {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 pub struct Rewriter<'a> {
     pub scope: &'a Scope,
     pub macros: &'a HashMap<String, super::host::MacroCrate>,
@@ -871,6 +944,7 @@ impl Rewriter<'_> {
         let tokens = Tokens::lex(text)?;
         let imports = Imports::of(&tokens);
         let rewritten = self.text(text, &imports, folder, 0)?;
+        let rewritten = strip_cfg_test_mods(&rewritten, &self.scope.cfg);
         let rewritten = eval_match_arm_cfgs(&rewritten, &self.scope.cfg);
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
         let rewritten = rewrite_nonstatic_try_transmute(&rewritten);

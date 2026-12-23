@@ -1362,8 +1362,19 @@ fn try_rewrite_transparent_str_dst(
         };
 
     let has_box = (0..tokens.len()).any(|i| tokens.is_ident(i, "Box"));
+    let has_arc = (0..tokens.len()).any(|i| tokens.is_ident(i, "Arc"));
+    let has_rc = (0..tokens.len()).any(|i| tokens.is_ident(i, "Rc"));
+    let has_cow = (0..tokens.len()).any(|i| tokens.is_ident(i, "Cow"));
+    let alloc_cfg = if tokens.text.contains("#[cfg(feature = \"alloc\")]") {
+        "#[cfg(feature = \"alloc\")]\n"
+    } else {
+        ""
+    };
     let ref_name = format!("__DgRef_{name}");
     let box_name = format!("__DgBox_{name}");
+    let arc_name = format!("__DgArc_{name}");
+    let rc_name = format!("__DgRc_{name}");
+    let cow_name = format!("__DgCow_{name}");
 
     // Preserve all outer attributes except `#[repr(transparent)]` (which moves onto the ref/box structs).
     let attr_start = tokens.list[first_attr].start;
@@ -1387,28 +1398,125 @@ fn try_rewrite_transparent_str_dst(
         )
     };
 
-    let (box_attr, box_defs) = if has_box {
-        (
-            format!("#[form_in(Box, {box_name})]\n"),
-            format!(
-                "\n#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
-                 {visibility}struct {box_name}(Box<str>);\n\
-                 impl core::ops::Deref for {box_name} {{\n\
-                     type Target = {name};\n\
-                     #[inline]\n\
-                     fn deref(&self) -> &{name} {{\n\
-                         unsafe {{ core::mem::transmute::<&str, &{name}>(&*self.0) }}\n\
-                     }}\n\
-                 }}"
-            ),
-        )
-    } else {
-        (String::new(), String::new())
-    };
+    let mut extra_attrs = String::new();
+    let mut extra_defs = String::new();
+    if has_box {
+        extra_attrs.push_str(&format!("{alloc_cfg}#[form_in(Box, {box_name})]\n"));
+        extra_defs.push_str(&format!(
+            "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
+             {visibility}struct {box_name}(Box<str>);\n\
+             {alloc_cfg}impl core::ops::Deref for {box_name} {{\n\
+                 type Target = {name};\n\
+                 #[inline]\n\
+                 fn deref(&self) -> &{name} {{\n\
+                     unsafe {{ core::mem::transmute::<&str, &{name}>(&*self.0) }}\n\
+                 }}\n\
+             }}"
+        ));
+    }
+    if has_arc {
+        extra_attrs.push_str(&format!("{alloc_cfg}#[form_in(Arc, {arc_name})]\n"));
+        extra_defs.push_str(&format!(
+            "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
+             {visibility}struct {arc_name}(Arc<str>);\n\
+             {alloc_cfg}impl core::ops::Deref for {arc_name} {{\n\
+                 type Target = {name};\n\
+                 #[inline]\n\
+                 fn deref(&self) -> &{name} {{\n\
+                     unsafe {{ core::mem::transmute::<&str, &{name}>(&*self.0) }}\n\
+                 }}\n\
+             }}"
+        ));
+    }
+    if has_rc {
+        extra_attrs.push_str(&format!("{alloc_cfg}#[form_in(Rc, {rc_name})]\n"));
+        extra_defs.push_str(&format!(
+            "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
+             {visibility}struct {rc_name}(Rc<str>);\n\
+             {alloc_cfg}impl core::ops::Deref for {rc_name} {{\n\
+                 type Target = {name};\n\
+                 #[inline]\n\
+                 fn deref(&self) -> &{name} {{\n\
+                     unsafe {{ core::mem::transmute::<&str, &{name}>(&*self.0) }}\n\
+                 }}\n\
+             }}"
+        ));
+    }
+    if has_cow {
+        let mut owned_ty: Option<String> = None;
+        for k in 0..tokens.len().saturating_sub(4) {
+            if tokens.is_ident(k, "type")
+                && tokens.is_ident(k + 1, "Owned")
+                && tokens.is_punct(k + 2, b'=')
+                && tokens.kind(k + 3) == Some(Kind::Ident)
+            {
+                owned_ty = Some(tokens.slice(k + 3, k + 3).to_string());
+                break;
+            }
+        }
+        if owned_ty.is_none() {
+            if let Some(stem) = name.strip_suffix("Str") {
+                let candidate = format!("{stem}String");
+                if (0..tokens.len()).any(|k| tokens.is_ident(k, &candidate)) {
+                    owned_ty = Some(candidate);
+                }
+            }
+        }
+        if let Some(owned) = owned_ty {
+            extra_attrs.push_str(&format!("{alloc_cfg}#[form_in(Cow, {cow_name})]\n"));
+            extra_defs.push_str(&format!(
+                "\n{alloc_cfg}#[allow(non_camel_case_types)]\n\
+                 {visibility}type {cow_name}<'__dg> = Cow<{ref_name}<'__dg>, {owned}>;"
+            ));
+        }
+    }
+    if tokens.text.contains(&format!("AsRef<{name}>")) {
+        let as_ref_name = format!("__DgAsRef_{name}");
+        extra_attrs.push_str(&format!("#[form_in(core::convert::AsRef, {as_ref_name})]\n"));
+        extra_defs.push_str(&format!(
+            "\n#[allow(non_camel_case_types)]\n\
+             {visibility}trait {as_ref_name} {{\n\
+                 fn as_ref(&self) -> &{name};\n\
+             }}"
+        ));
+    }
+    if tokens.text.contains("Borrow<") || tokens.text.contains("owned;") {
+        let borrow_name = format!("__DgBorrow_{name}");
+        extra_attrs.push_str(&format!("#[form_in(core::borrow::Borrow, {borrow_name})]\n"));
+        extra_defs.push_str(&format!(
+            "\n#[allow(non_camel_case_types)]\n\
+             {visibility}trait {borrow_name} {{\n\
+                 fn borrow(&self) -> &{name};\n\
+             }}"
+        ));
+    }
+    if tokens.text.contains(&format!("PartialEq<{name}>")) || tokens.text.contains("impl_cmp!") {
+        let peq_name = format!("__DgPartialEq_{name}");
+        let pord_name = format!("__DgPartialOrd_{name}");
+        extra_attrs.push_str(&format!(
+            "#[form_in(core::cmp::PartialEq, {peq_name})]\n\
+             #[form_in(core::cmp::PartialOrd, {pord_name})]\n"
+        ));
+        extra_defs.push_str(&format!(
+            "\n#[allow(non_camel_case_types)]\n\
+             {visibility}trait {peq_name} {{\n\
+                 fn eq(&self, other: &{name}) -> bool;\n\
+                 fn ne(&self, other: &{name}) -> bool {{ !self.eq(other) }}\n\
+             }}\n\
+             #[allow(non_camel_case_types)]\n\
+             {visibility}trait {pord_name}: {peq_name} {{\n\
+                 fn partial_cmp(&self, other: &{name}) -> Option<core::cmp::Ordering>;\n\
+                 fn lt(&self, other: &{name}) -> bool {{ matches!(self.partial_cmp(other), Some(core::cmp::Ordering::Less)) }}\n\
+                 fn le(&self, other: &{name}) -> bool {{ matches!(self.partial_cmp(other), Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)) }}\n\
+                 fn gt(&self, other: &{name}) -> bool {{ matches!(self.partial_cmp(other), Some(core::cmp::Ordering::Greater)) }}\n\
+                 fn ge(&self, other: &{name}) -> bool {{ matches!(self.partial_cmp(other), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)) }}\n\
+             }}"
+        ));
+    }
 
     let replacement = format!(
-        "{kept_attrs}#[ref_form({ref_name})]\n{box_attr}#[allow(dead_code)]\n\
-         {visibility}enum {name} {{}}\n{ref_def}{box_defs}"
+        "{kept_attrs}#[ref_form({ref_name})]\n{extra_attrs}#[allow(dead_code)]\n\
+         {visibility}enum {name} {{}}\n{ref_def}{extra_defs}"
     );
     Some((attr_start, tokens.list[item_end_tok].end, replacement, item_end_tok + 1))
 }
