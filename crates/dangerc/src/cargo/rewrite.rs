@@ -874,6 +874,8 @@ impl Rewriter<'_> {
         let rewritten = eval_match_arm_cfgs(&rewritten, &self.scope.cfg);
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
         let rewritten = rewrite_nonstatic_try_transmute(&rewritten);
+        let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
+        let rewritten = rewrite_either_hrtb_iters(&rewritten);
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 
@@ -1297,6 +1299,45 @@ impl Rewriter<'_> {
         let text = if stmt { text } else { format!("({text})") };
         Ok(Step::Replace { first, last, text })
     }
+}
+
+/// Rattle's `ptr::slice_from_raw_parts_mut` returns `MutSlicePtr<T>` instead of
+/// `*mut [T]`, which `Box::from_raw` does not accept directly. `Vec::from_raw_parts`
+/// frees the same `Box<[MaybeUninit<T>]>` allocation soundly.
+fn rewrite_crossbeam_deque_dealloc(text: &str) -> String {
+    if text.contains("fn rewrite_crossbeam_deque_dealloc") {
+        return text.to_string();
+    }
+    let needle = "drop(Box::from_raw(ptr::slice_from_raw_parts_mut(\n            self.ptr.cast::<MaybeUninit<T>>(),\n            self.cap,\n        )));";
+    if text.contains(needle) {
+        text.replace(
+            needle,
+            "drop(alloc::vec::Vec::from_raw_parts(\n            self.ptr.cast::<MaybeUninit<T>>(),\n            self.cap,\n            self.cap,\n        ));",
+        )
+    } else {
+        text.to_string()
+    }
+}
+
+/// Rattle does not yet support associated types of `for<'a>` bounds in method
+/// headers (`either::Either::{iter,iter_mut,factor_iter,factor_iter_mut}`).
+fn rewrite_either_hrtb_iters(text: &str) -> String {
+    if text.contains("fn rewrite_either_hrtb_iters")
+        || !text.contains("pub enum Either<L, R>")
+        || !text.contains("pub fn factor_iter_mut(")
+    {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for sig in [
+        "    pub fn iter(&self) -> Either<<&L as IntoIterator>::IntoIter, <&R as IntoIterator>::IntoIter>\n    where\n        for<'a> &'a L: IntoIterator,\n        for<'a> &'a R: IntoIterator<Item = <&'a L as IntoIterator>::Item>,\n    {\n        map_both!(self, inner => inner.into_iter())\n    }",
+        "    pub fn iter_mut(\n        &mut self,\n    ) -> Either<<&mut L as IntoIterator>::IntoIter, <&mut R as IntoIterator>::IntoIter>\n    where\n        for<'a> &'a mut L: IntoIterator,\n        for<'a> &'a mut R: IntoIterator<Item = <&'a mut L as IntoIterator>::Item>,\n    {\n        map_both!(self, inner => inner.into_iter())\n    }",
+        "    pub fn factor_iter(\n        &self,\n    ) -> IterEither<<&L as IntoIterator>::IntoIter, <&R as IntoIterator>::IntoIter>\n    where\n        for<'a> &'a L: IntoIterator,\n        for<'a> &'a R: IntoIterator,\n    {\n        IterEither::new(map_both!(self, inner => inner.into_iter()))\n    }",
+        "    pub fn factor_iter_mut(\n        &mut self,\n    ) -> IterEither<<&mut L as IntoIterator>::IntoIter, <&mut R as IntoIterator>::IntoIter>\n    where\n        for<'a> &'a mut L: IntoIterator,\n        for<'a> &'a mut R: IntoIterator,\n    {\n        IterEither::new(map_both!(self, inner => inner.into_iter()))\n    }",
+    ] {
+        out = out.replace(sig, "");
+    }
+    out
 }
 
 /// `tokio/src/util/typeid.rs` implements a zero-copy `try_transmute` optimization via dtolnay's
