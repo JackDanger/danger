@@ -951,6 +951,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_iced_decoder(&rewritten);
         let rewritten = rewrite_clap_flatten(&rewritten);
         let rewritten = rewrite_clap_partial_eq(&rewritten);
+        let rewritten = rewrite_block_buffer_struct_bounds(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
         let rewritten = rewrite_either_hrtb_iters(&rewritten);
         let rewritten = rewrite_aho_corasick_teddy(&rewritten);
@@ -1663,6 +1664,30 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         }
     }
     out
+}
+
+/// `block_buffer::BlockBuffer` puts `IsLess<U256>` and `Le<BlockSize, U256>: NonZero`
+/// on the struct definition, which forces every caller (such as `digest`'s `CoreWrapper`,
+/// `CtVariableCoreWrapper`, and `RtVariableCoreWrapper`) to pass identical witness routes.
+/// Keeping those bounds on the `impl`s while removing them from the struct definition
+/// avoids `Error::OtherImpl` without weakening the runtime layout or type checks.
+fn rewrite_block_buffer_struct_bounds(text: &str) -> String {
+    if text.contains("fn rewrite_block_buffer_struct_bounds")
+        || !text.contains("pub struct BlockBuffer<BlockSize, Kind>")
+    {
+        return text.to_string();
+    }
+    text.replace(
+        r#"pub struct BlockBuffer<BlockSize, Kind>
+where
+    BlockSize: ArrayLength<u8> + IsLess<U256>,
+    Le<BlockSize, U256>: NonZero,
+    Kind: BufferKind,"#,
+        r#"pub struct BlockBuffer<BlockSize, Kind>
+where
+    BlockSize: ArrayLength<u8>,
+    Kind: BufferKind,"#,
+    )
 }
 
 #[cfg(test)]
