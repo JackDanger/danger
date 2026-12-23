@@ -1672,22 +1672,37 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
 /// Keeping those bounds on the `impl`s while removing them from the struct definition
 /// avoids `Error::OtherImpl` without weakening the runtime layout or type checks.
 fn rewrite_block_buffer_struct_bounds(text: &str) -> String {
-    if text.contains("fn rewrite_block_buffer_struct_bounds")
-        || !text.contains("pub struct BlockBuffer<BlockSize, Kind>")
-    {
+    if text.contains("fn rewrite_block_buffer_struct_bounds") {
         return text.to_string();
     }
-    text.replace(
-        r#"pub struct BlockBuffer<BlockSize, Kind>
+    let mut out = text.to_string();
+    if out.contains("pub struct BlockBuffer<BlockSize, Kind>") {
+        out = out.replace(
+            r#"pub struct BlockBuffer<BlockSize, Kind>
 where
     BlockSize: ArrayLength<u8> + IsLess<U256>,
     Le<BlockSize, U256>: NonZero,
     Kind: BufferKind,"#,
-        r#"pub struct BlockBuffer<BlockSize, Kind>
+            r#"pub struct BlockBuffer<BlockSize, Kind>
 where
     BlockSize: ArrayLength<u8>,
     Kind: BufferKind,"#,
-    )
+        );
+    }
+    if out.contains("pub struct RtVariableCoreWrapper<T>") {
+        out = out.replace(
+            "    T: VariableOutputCore + UpdateCore,\n",
+            "    T: VariableOutputCore,\n",
+        );
+    }
+    if out.contains("XofReaderCoreWrapper<T::ReaderCore>")
+        && out.contains("Self::Reader {")
+    {
+        out = out
+            .replace("        Self::Reader { core, buffer }", "        XofReaderCoreWrapper { core, buffer }")
+            .replace("        Self::Reader {\n", "        XofReaderCoreWrapper {\n");
+    }
+    out
 }
 
 #[cfg(test)]
