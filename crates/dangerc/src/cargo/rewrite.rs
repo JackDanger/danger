@@ -1715,6 +1715,10 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             "pub fn pattern<Input, Output, Count, Error>(\n    pattern: Output,\n    count: Count,\n) -> impl Parser<Bits<Input>, Output, Error>\nwhere\n    Input: Stream<Token = u8> + Clone + StreamIsPartial,\n    Error: ParserError<Bits<Input>>,",
         ),
         (
+            "pub fn bool<Input, Error: ParserError<Bits<Input>>>(input: &mut Bits<Input>) -> Result<bool, Error>\nwhere\n    Input: Stream<Token = u8> + StreamIsPartial + Clone,",
+            "pub fn bool<Input, Error>(input: &mut Bits<Input>) -> Result<bool, Error>\nwhere\n    Input: Stream<Token = u8> + Clone + StreamIsPartial,\n    Error: ParserError<Bits<Input>>,",
+        ),
+        (
             "        any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),",
             "        any::<Input, Error>.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),",
         ),
@@ -1739,9 +1743,23 @@ fn rewrite_winnow_bits_trace(text: &str) -> String {
     if text.contains("fn rewrite_winnow_bits_trace")
         || (!text.contains("Bits<Input>")
             && !text.contains("impl_partial_eq!(Bytes,")
-            && !text.contains("impl_partial_eq!(BStr,"))
+            && !text.contains("impl_partial_eq!(BStr,")
+            && !text.contains("empty.value(self.clone()).parse_next(input)")
+            && !text.contains("let e = e.into_inner().unwrap_or_else(|_err| {"))
     {
         return text.to_string();
+    }
+    if text.contains("empty.value(self.clone()).parse_next(input)") {
+        return text.replace(
+            "empty.value(self.clone()).parse_next(input)",
+            "empty::<I, E>.value(self.clone()).parse_next(input)",
+        );
+    }
+    if text.contains("let e = e.into_inner().unwrap_or_else(|_err| {") {
+        return text.replace(
+            "                let e = e.into_inner().unwrap_or_else(|_err| {\n                    panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\")\n                });",
+            "                let e = match e.into_inner() {\n                    Ok(e) => e,\n                    Err(_err) => panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\"),\n                };",
+        );
     }
     if text.contains("impl_partial_eq!(Bytes,") || text.contains("impl_partial_eq!(BStr,") {
         let mut out = text.to_string();
