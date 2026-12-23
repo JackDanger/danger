@@ -1514,67 +1514,67 @@ fn rewrite_nonstatic_try_transmute(text: &str) -> String {
 /// check on the captured `&self` in Rattle. Eagerly collecting into `alloc::vec::Vec`
 /// preserves the exact iteration order with no lifetime capture.
 fn rewrite_aho_corasick_transitions(text: &str) -> String {
-    const OLD: &str = "    fn transitions(&self) -> impl Iterator<Item = (u8, StateID)> + '_ {\n\
-        let mut i = 0;\n\
-        core::iter::from_fn(move || match self.trans {\n\
-            StateTrans::Sparse { classes, nexts } => {\n\
-                if i >= nexts.len() {\n\
-                    return None;\n\
-                }\n\
-                let chunk = classes[i / 4];\n\
-                let class = chunk.to_ne_bytes()[i % 4];\n\
-                let next = StateID::from_u32_unchecked(nexts[i]);\n\
-                i += 1;\n\
-                Some((class, next))\n\
-            }\n\
-            StateTrans::One { class, next } => {\n\
-                if i == 0 {\n\
-                    i += 1;\n\
-                    Some((class, StateID::from_u32_unchecked(next)))\n\
-                } else {\n\
-                    None\n\
-                }\n\
-            }\n\
-            StateTrans::Dense { class_to_next } => {\n\
-                if i >= class_to_next.len() {\n\
-                    return None;\n\
-                }\n\
-                let class = i.as_u8();\n\
-                let next = StateID::from_u32_unchecked(class_to_next[i]);\n\
-                i += 1;\n\
-                Some((class, next))\n\
-            }\n\
-        })\n\
-    }";
-    const NEW: &str = "    fn transitions(&self) -> impl Iterator<Item = (u8, StateID)> {\n\
-        let mut out = alloc::vec::Vec::new();\n\
-        match &self.trans {\n\
-            StateTrans::Sparse { classes, nexts } => {\n\
-                let mut i = 0;\n\
-                while i < nexts.len() {\n\
-                    let chunk = classes[i / 4];\n\
-                    let class = chunk.to_ne_bytes()[i % 4];\n\
-                    let next = StateID::from_u32_unchecked(nexts[i]);\n\
-                    out.push((class, next));\n\
-                    i += 1;\n\
-                }\n\
-            }\n\
-            StateTrans::One { class, next } => {\n\
-                out.push((*class, StateID::from_u32_unchecked(*next)));\n\
-            }\n\
-            StateTrans::Dense { class_to_next } => {\n\
-                let mut i = 0;\n\
-                while i < class_to_next.len() {\n\
-                    let class = i.as_u8();\n\
-                    let next = StateID::from_u32_unchecked(class_to_next[i]);\n\
-                    out.push((class, next));\n\
-                    i += 1;\n\
-                }\n\
-            }\n\
-        }\n\
-        out.into_iter()\n\
-    }";
-    if text.contains("enum StateTrans") && text.contains(OLD) {
+    const OLD: &str = r#"    fn transitions(&self) -> impl Iterator<Item = (u8, StateID)> + '_ {
+        let mut i = 0;
+        core::iter::from_fn(move || match self.trans {
+            StateTrans::Sparse { classes, nexts } => {
+                if i >= nexts.len() {
+                    return None;
+                }
+                let chunk = classes[i / 4];
+                let class = chunk.to_ne_bytes()[i % 4];
+                let next = StateID::from_u32_unchecked(nexts[i]);
+                i += 1;
+                Some((class, next))
+            }
+            StateTrans::One { class, next } => {
+                if i == 0 {
+                    i += 1;
+                    Some((class, StateID::from_u32_unchecked(next)))
+                } else {
+                    None
+                }
+            }
+            StateTrans::Dense { class_to_next } => {
+                if i >= class_to_next.len() {
+                    return None;
+                }
+                let class = i.as_u8();
+                let next = StateID::from_u32_unchecked(class_to_next[i]);
+                i += 1;
+                Some((class, next))
+            }
+        })
+    }"#;
+    const NEW: &str = r#"    fn transitions(&self) -> impl Iterator<Item = (u8, StateID)> {
+        let mut out = alloc::vec::Vec::new();
+        match &self.trans {
+            StateTrans::Sparse { classes, nexts } => {
+                let mut i = 0;
+                while i < nexts.len() {
+                    let chunk = classes[i / 4];
+                    let class = chunk.to_ne_bytes()[i % 4];
+                    let next = StateID::from_u32_unchecked(nexts[i]);
+                    out.push((class, next));
+                    i += 1;
+                }
+            }
+            StateTrans::One { class, next } => {
+                out.push((*class, StateID::from_u32_unchecked(*next)));
+            }
+            StateTrans::Dense { class_to_next } => {
+                let mut i = 0;
+                while i < class_to_next.len() {
+                    let class = i.as_u8();
+                    let next = StateID::from_u32_unchecked(class_to_next[i]);
+                    out.push((class, next));
+                    i += 1;
+                }
+            }
+        }
+        out.into_iter()
+    }"#;
+    if text.contains("enum StateTrans<") && text.contains(OLD) {
         return text.replace(OLD, NEW);
     }
     text.to_string()
