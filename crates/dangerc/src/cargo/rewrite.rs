@@ -1740,7 +1740,8 @@ fn rewrite_winnow_bits_trace(text: &str) -> String {
         || !text.contains("Bits<Input>")
         || (!text.contains("trace(\"bytes\",")
             && !text.contains("trace(\"take\",")
-            && !text.contains("trace(\"pattern\","))
+            && !text.contains("trace(\"pattern\",")
+            && !text.contains("trace(\"bool\","))
     {
         return text.to_string();
     }
@@ -1756,7 +1757,7 @@ fn rewrite_winnow_bits_trace(text: &str) -> String {
             if tokens.is_punct(i + 3, b',')
                 && matches!(
                     tokens.spelling(i + 2),
-                    "\"bytes\"" | "\"take\"" | "\"pattern\""
+                    "\"bytes\"" | "\"take\"" | "\"pattern\"" | "\"bool\""
                 )
             {
                 let start = tokens.list[i].start;
