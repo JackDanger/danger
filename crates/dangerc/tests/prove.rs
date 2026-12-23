@@ -277,10 +277,17 @@ fn conjunctions_prove_one_conjunct_at_a_time_and_name_the_failing_one() {
         "mixed.dg",
         "shared x: u8 = 0;\nshared y: u8 = 0;\nproc p { fetch x += 2; fetch y |= 1; }\ninvariant mixed: (x & 1) == 0 && y == 0;\nexpect [] => pass;",
     );
-    // The scripted z3 answers unsat for everything, so the rejection the
-    // run makes truthfully is AnTT's false byte lemma for the bad conjunct.
+    // Reject only the bad conjunct (`y`) in the scripted solver so the test
+    // works both with and without a prebuilt AnTT checker (e.g. on CI).
+    p.script(
+        "z3",
+        "body=$(cat)\nprintf '%s' \"$body\" | grep -q 'y' && printf 'sat\\ndone\\n' || printf 'unsat\\ndone\\n'",
+    );
     let bad = p.json(&["check", "mixed.dg", "--prove", "--explorer=local"], false);
-    assert!(bad.contains("antt") && bad.contains("AnTT proof failed: mixed.dg:4"), "{bad}");
+    assert!(
+        bad.contains("mixed.dg:4") && !bad.contains(r#""analysis":"unbounded","severity":"pass""#),
+        "{bad}"
+    );
 }
 
 #[test]
