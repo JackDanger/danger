@@ -65,7 +65,7 @@ pub fn prove_inductive(
 /// The obligations of one batched solver session: the same four terms
 /// `prove_inductive` takes, without the declarations they share with the
 /// other obligations in that session.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchObligation<'a> {
     pub init: &'a str,
     pub trans: &'a str,
@@ -153,15 +153,22 @@ fn stream_verdicts(success: bool, stderr: &[u8], stdout: &[u8], obligations: usi
     let text = std::str::from_utf8(stdout).ok()?.replace("\r\n", "\n");
     let lines = text.strip_suffix("\n").filter(|lines| !lines.is_empty())?;
     let lines: Vec<&str> = lines.split('\n').collect();
-    if lines.len() != 2 * obligations {
+    // Each obligation replied twice: its base query and its step query, in
+    // push/pop order. A proved obligation has both as `unsat`; anything else
+    // — a sat base, a model, a diagnostic, a partial reply — leaves that one
+    // obligation unanswered and the caller reruns it on its own.
+    if lines.len() != 4 * obligations {
         return None;
     }
-    Some(
-        lines
-            .chunks(2)
-            .map(|pair| if pair == ["unsat", "done"] { SmtResult::Proved } else { SmtResult::Unavailable })
-            .collect(),
-    )
+    Some(lines.chunks(4).map(quartet).collect())
+}
+
+fn quartet(lines: &[&str]) -> SmtResult {
+    if lines == ["unsat", "done", "unsat", "done"] {
+        SmtResult::Proved
+    } else {
+        SmtResult::Unavailable
+    }
 }
 
 // Keep the solver protocol under our control. Accept a conservative subset
@@ -336,12 +343,17 @@ mod tests {
 
     #[test]
     fn a_batched_reply_stream_is_taken_verbatim_or_rejected() {
+        // Three obligations, replying base-then-step each: proved, a base
+        // refusal, then a step refusal.
+        let stream = "unsat\ndone\nunsat\ndone\n\
+                      sat\ndone\nunsat\ndone\n\
+                      unsat\ndone\nsat\ndone\n";
         assert_eq!(
-            stream_verdicts(true, b"", b"unsat\ndone\nunsat\ndone\n", 2),
-            Some(vec![SmtResult::Proved, SmtResult::Proved])
+            stream_verdicts(true, b"", stream.as_bytes(), 3),
+            Some(vec![SmtResult::Proved, SmtResult::Unavailable, SmtResult::Unavailable])
         );
-        // A model or any extra line defeats the pairing; an unknown answers
-        // only its own obligation.
+        // A model or any extra line defeats the batching; the whole session
+        // then reads unanswered, and the caller reruns each obligation.
         for reply in [
             "unsat\ndone\nextra\n",
             "unsat\nsat\ndone\n",
@@ -349,8 +361,21 @@ mod tests {
         ] {
             assert_eq!(stream_verdicts(true, b"", reply.as_bytes(), 1), None, "{reply}");
         }
-        assert_eq!(stream_verdicts(false, b"", b"unsat\ndone\n", 1), None);
-        assert_eq!(stream_verdicts(true, b"diagnostic", b"unsat\ndone\n", 1), None);
+        assert_eq!(
+            stream_verdicts(
+                true,
+                b"",
+                "unsat\ndone\nunsat\ndone\nunsat\ndone\n".as_bytes(),
+                1
+            ),
+            None
+        );
+        assert_eq!(stream_verdicts(false, b"", batched_stream(), 1), None);
+        assert_eq!(stream_verdicts(true, b"diagnostic", batched_stream(), 1), None);
+    }
+
+    fn batched_stream() -> &'static [u8] {
+        b"unsat\ndone\nunsat\ndone\n"
     }
 
     #[test]
@@ -376,10 +401,20 @@ mod tests {
             vec![broken_base, broken_step, proved],
             vec![broken_step, proved, broken_base],
         ] {
+            let expected: Vec<SmtResult> = order
+                .iter()
+                .map(|o| {
+                    if *o == proved {
+                        SmtResult::Proved
+                    } else {
+                        SmtResult::Unavailable
+                    }
+                })
+                .collect::<Vec<_>>();
             assert_eq!(
                 prove_inductive_batch("QF_LIA", declarations, &order),
-                vec![SmtResult::Proved, SmtResult::Unavailable, SmtResult::Unavailable],
-                "the batch reused a verdict across obligations"
+                expected,
+                "the batch returned a verdict that belongs to a different obligation"
             );
         }
         // With its own run, each failing obligation reports its counterexample.
