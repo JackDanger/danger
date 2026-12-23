@@ -146,6 +146,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     if text.contains("Box<dyn ") && text.contains("trait ") {
         scan_box_dyn_subtrait_impls(&tokens, text, &mut edits);
     }
+    if text.contains("?Sized") && text.contains("trait ") {
+        scan_unsized_param_traits(&tokens, text, &mut edits);
+    }
     if text.contains("Arguments<") {
         scan_fmt_arguments_impls(&tokens, &mut edits);
     }
@@ -2596,6 +2599,142 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
         edits.push((insert_at, insert_at, companion));
         i = body_close + 1;
     }
+}
+
+/// When a file defines `trait Name<'a, T: ?Sized> ... { ... }` and implements `Name<'a, str>`
+/// or `Name<'a, [U]>` in the same file, emit `#[str_form(__DgStr_Name)]` / `#[slice_form(__DgSlice_Name)]`
+/// and the corresponding companion traits so Rattle lowers unsized trait arguments cleanly.
+fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, usize, String)>) {
+    let mut i = 0;
+    while i + 8 < tokens.len() {
+        if !tokens.is_ident(i, "trait") || tokens.kind(i + 1) != Some(Kind::Ident) {
+            i += 1;
+            continue;
+        }
+        let trait_name = tokens.slice(i + 1, i + 1);
+        if !tokens.is_punct(i + 2, b'<') {
+            i += 1;
+            continue;
+        }
+        let Some(gen_close) = find_angle_close(tokens, i + 2, tokens.len()) else {
+            i += 1;
+            continue;
+        };
+        let gen_text = &tokens.text[tokens.list[i + 2].end..tokens.list[gen_close].start];
+        if !gen_text.contains("?Sized") {
+            i = gen_close + 1;
+            continue;
+        }
+        let has_str_impl = text.contains(&format!("{trait_name}<")) && (text.contains(", str>") || text.contains("<str>"));
+        let has_slice_impl = text.contains(&format!("{trait_name}<")) && (text.contains(", [") || text.contains("<["));
+        if !has_str_impl && !has_slice_impl {
+            i = gen_close + 1;
+            continue;
+        }
+        // Parse `<'lt, Param: ?Sized>` or `<Param: ?Sized>`.
+        let mut lt_prefix = String::new();
+        let mut param_name: Option<String> = None;
+        let mut k = i + 3;
+        while k < gen_close {
+            if tokens.kind(k) == Some(Kind::Lifetime) {
+                if !lt_prefix.is_empty() {
+                    lt_prefix.push_str(", ");
+                }
+                lt_prefix.push_str(tokens.slice(k, k));
+                k += 1;
+                if k < gen_close && tokens.is_punct(k, b',') {
+                    k += 1;
+                }
+                continue;
+            }
+            if tokens.kind(k) == Some(Kind::Ident) && k + 3 < gen_close && tokens.is_punct(k + 1, b':') {
+                param_name = Some(tokens.slice(k, k).to_string());
+                break;
+            }
+            k += 1;
+        }
+        let Some(param) = param_name else {
+            i = gen_close + 1;
+            continue;
+        };
+        let Some(body_open) = (gen_close + 1..tokens.len())
+            .find(|&j| tokens.kind(j) == Some(Kind::Open(b'{')))
+        else {
+            i = gen_close + 1;
+            continue;
+        };
+        let body_close = tokens.partner[body_open];
+
+        // Find visibility before `trait`.
+        let mut vis_start = i;
+        if vis_start > 0 && tokens.is_ident(vis_start - 1, "pub") {
+            vis_start -= 1;
+        } else if vis_start > 1
+            && tokens.kind(vis_start - 1) == Some(Kind::Close(b')'))
+            && tokens.partner[vis_start - 1] > 0
+            && tokens.is_ident(tokens.partner[vis_start - 1] - 1, "pub")
+        {
+            vis_start = tokens.partner[vis_start - 1] - 1;
+        }
+        let vis = if vis_start < i {
+            format!("{} ", tokens.text[tokens.list[vis_start].start..tokens.list[i].start].trim())
+        } else {
+            String::new()
+        };
+        let header_suffix = &tokens.text[tokens.list[gen_close].end..tokens.list[body_open].start];
+        let body_text = &tokens.text[tokens.list[body_open].start..tokens.list[body_close].end];
+
+        let mut attrs = String::new();
+        let mut companions = String::new();
+        if has_str_impl {
+            let str_name = format!("__DgStr_{trait_name}");
+            attrs.push_str(&format!("#[str_form({str_name})]\n"));
+            let str_gens = if lt_prefix.is_empty() {
+                String::new()
+            } else {
+                format!("<{lt_prefix}>")
+            };
+            let str_body = replace_ident_token(body_text, &param, "str");
+            companions.push_str(&format!(
+                "\n\n#[allow(non_camel_case_types)]\n{vis}trait {str_name}{str_gens}{header_suffix}{str_body}"
+            ));
+        }
+        if has_slice_impl {
+            let slice_name = format!("__DgSlice_{trait_name}");
+            attrs.push_str(&format!("#[slice_form({slice_name})]\n"));
+            let slice_gens = if lt_prefix.is_empty() {
+                "<__DgElem>".to_string()
+            } else {
+                format!("<{lt_prefix}, __DgElem>")
+            };
+            let slice_body = replace_ident_token(body_text, &param, "[__DgElem]");
+            companions.push_str(&format!(
+                "\n\n#[allow(non_camel_case_types)]\n{vis}trait {slice_name}{slice_gens}{header_suffix}{slice_body}"
+            ));
+        }
+        let attr_pos = tokens.list[vis_start].start;
+        edits.push((attr_pos, attr_pos, attrs));
+        let insert_at = tokens.list[body_close].end;
+        edits.push((insert_at, insert_at, companions));
+        i = body_close + 1;
+    }
+}
+
+fn replace_ident_token(src: &str, ident: &str, replacement: &str) -> String {
+    let Ok(toks) = Tokens::lex(src) else {
+        return src.to_string();
+    };
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut cursor = 0;
+    for i in 0..toks.len() {
+        if toks.kind(i) == Some(Kind::Ident) && toks.slice(i, i) == ident {
+            out.push_str(&src[cursor..toks.list[i].start]);
+            out.push_str(replacement);
+            cursor = toks.list[i].end;
+        }
+    }
+    out.push_str(&src[cursor..]);
+    out
 }
 
 /// When a file defines `trait Sub: Super1 + Super2 + Unpin ...`, uses `Box<dyn Sub ...>`,

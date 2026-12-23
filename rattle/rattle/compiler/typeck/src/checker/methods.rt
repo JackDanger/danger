@@ -157,6 +157,9 @@ impl<'src> Checker<'src> {
             {
                 place = target;
                 is_unsized = true;
+            } else if let Some(mut_sub) = self.mut_str_subslice(place) {
+                place = mut_sub;
+                is_unsized = false;
             } else {
                 break;
             }
@@ -171,6 +174,61 @@ impl<'src> Checker<'src> {
             self.cx.ty(place),
             in_scope.as_slice(),
         ))
+    }
+
+    /// Upgrades `owner[range]` from `&str` to `MutStr<'_>` when `owner: DerefStrMut` and a `&mut str` method is called.
+    fn mut_str_subslice(&mut self, expr: Expr) -> Option<Expr>
+        requires { HasExpr self.old.cx expr }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if self.lang_of(self.cx.ty(expr)) != Some(LangItem::RefStr) {
+            return None;
+        }
+        let ExprKind::Subslice(whole, range) = self.cx.kind(expr) else {
+            return None;
+        };
+        let ExprKind::Elements(owner) = self.cx.kind(whole) else {
+            return None;
+        };
+        let owner_ty = self.cx.ty(owner);
+        let span = self.cx.span(expr);
+        let deref_mut_trait = ItemId::root("core")
+            .child("ops")
+            .child("index")
+            .child("DerefStrMut");
+        let deref_mut_fn = deref_mut_trait.child("deref_mut");
+        let mut_str_id = ItemId::root("core").child("str").child("MutStr");
+        let subslice_trait = self.cx.lang(LangItem::Subslice)?;
+        let index_fn = subslice_trait.child("index");
+        self.cx.items().find_known(deref_mut_fn)?;
+        self.cx.items().find_known(mut_str_id)?;
+        self.cx.items().find_known(index_fn)?;
+        if !self.cx.has_candidate(deref_mut_trait, owner_ty) {
+            return None;
+        }
+        let deref_witness = self.require_trait(span, deref_mut_trait, &[owner_ty]);
+        let mut_str_ty = self
+            .cx
+            .make(Head::Named(mut_str_id), &[types::Lifetime::Inferred], &[]);
+        let owner_ref = self.borrow(Access::Unique, owner);
+        let deref_callee =
+            Callee::Item(deref_mut_fn, self.cx.add_types(&[owner_ty, deref_witness]));
+        let deref_args = self.cx.add_exprs(&[owner_ref]);
+        let mut_str_expr = self
+            .cx
+            .add(ExprKind::Call(deref_callee, deref_args), mut_str_ty, span);
+
+        let range_ty = self.cx.ty(range);
+        let index_witness = self.require_trait(span, subslice_trait, &[range_ty, mut_str_ty]);
+        let index_callee = Callee::Item(
+            index_fn,
+            self.cx.add_types(&[range_ty, mut_str_ty, index_witness]),
+        );
+        let index_args = self.cx.add_exprs(&[range, mut_str_expr]);
+        Some(
+            self.cx
+                .add(ExprKind::Call(index_callee, index_args), mut_str_ty, span),
+        )
     }
 
     #[inline]
