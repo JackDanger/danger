@@ -137,6 +137,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     scan_borrow_queries(&tokens, 0, tokens.len(), &mut edits);
     scan_ellipsis_ranges(&tokens, &mut edits);
     scan_nonnull_slice_new_unchecked(&tokens, &mut edits);
+    if text.contains("Box<Self>") {
+        scan_box_self_disjoint_borrows(&tokens, &mut edits);
+    }
     if edits.is_empty() {
         return Ok(text.to_string());
     }
@@ -1929,11 +1932,22 @@ fn try_rewrite_borrow_method(
     }
     let gen_open = fn_kw + 2;
     let gen_close = find_angle_close(tokens, gen_open, limit)?;
-    // Require a single type parameter `Q` with no lifetimes.
-    if gen_close != gen_open + 2 || tokens.kind(gen_open + 1) != Some(Kind::Ident) {
+    // Require a single type parameter `Q` (optionally with inline bounds) and no lifetimes.
+    if tokens.kind(gen_open + 1) != Some(Kind::Ident) {
         return None;
     }
     let q_name = tokens.spelling(gen_open + 1);
+    let inline_bounds = if gen_close == gen_open + 2 {
+        None
+    } else if tokens.is_punct(gen_open + 2, b':') && !tokens.is_path_separator(gen_open + 2) {
+        // Ensure there are no top-level commas (i.e. only one generic parameter).
+        if split_top_level(tokens, gen_open + 1, gen_close, b',').len() != 1 {
+            return None;
+        }
+        Some((gen_open + 3, gen_close))
+    } else {
+        return None;
+    };
     let params_open = gen_close + 1;
     if tokens.kind(params_open) != Some(Kind::Open(b'(')) {
         return None;
@@ -1955,6 +1969,7 @@ fn try_rewrite_borrow_method(
     {
         return None;
     }
+    let param_name = tokens.spelling(p1_s);
     let amp_span = (tokens.list[p1_s + 2].start, tokens.list[p1_s + 2].end);
 
     let where_kw = find_where_before_brace(tokens, params_close + 1, limit)?;
@@ -1966,26 +1981,93 @@ fn try_rewrite_borrow_method(
     }
     let body_open = find_brace_open(tokens, where_kw + 1, limit)?;
     let body_close = tokens.partner[body_open];
-    let key_ty = parse_borrow_ord_where(tokens, where_kw + 1, body_open, q_name)?;
+    let (key_ty, is_ord) = parse_borrow_query_bounds(tokens, inline_bounds, where_kw + 1, body_open, q_name)?;
 
-    // Ensure the body does not call `Borrow::borrow` directly (it forwards to a map method),
-    // and skip wrappers delegating to `self.inner.*` whose callee takes extra args (e.g. `guard`).
-    for idx in (body_open + 1)..body_close {
-        if tokens.is_ident(idx, "borrow") || tokens.is_ident(idx, "inner") {
+    // Check body: skip `self.inner.*`, and allow `borrow` only in `<ident>.borrow() == <param_name>`.
+    let mut borrow_eq_edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut idx = body_open + 1;
+    while idx < body_close {
+        if tokens.is_ident(idx, "inner") {
             return None;
         }
+        if tokens.is_ident(idx, "borrow") {
+            if idx >= body_open + 3
+                && tokens.kind(idx - 2) == Some(Kind::Ident)
+                && tokens.is_punct(idx - 1, b'.')
+                && tokens.kind(idx + 1) == Some(Kind::Open(b'('))
+                && tokens.partner[idx + 1] == idx + 2
+                && idx + 5 < body_close
+                && tokens.is_punct(idx + 3, b'=')
+                && tokens.is_punct(idx + 4, b'=')
+                && tokens.kind(idx + 5) == Some(Kind::Ident)
+                && tokens.spelling(idx + 5) == param_name
+            {
+                let item_ident = tokens.spelling(idx - 2);
+                let eq_trait = if is_ord {
+                    "std::lang::rust::collections::LooseComparable"
+                } else {
+                    "std::lang::rust::collections::LooseEquivalent"
+                };
+                let expr = if is_ord {
+                    format!("{eq_trait}::compare(&{param_name}, {item_ident}) == core::cmp::Ordering::Equal")
+                } else {
+                    format!("{eq_trait}::equivalent(&{param_name}, {item_ident})")
+                };
+                borrow_eq_edits.push((
+                    tokens.list[idx - 2].start,
+                    tokens.list[idx + 5].end,
+                    expr,
+                ));
+                idx += 6;
+                continue;
+            }
+            return None;
+        }
+        idx += 1;
     }
 
+    let query_trait = if is_ord {
+        "std::lang::rust::collections::LooseComparable"
+    } else {
+        "std::lang::rust::collections::LooseEquivalent"
+    };
     let start = tokens.list[fn_kw].start;
-    let end = tokens.list[body_open].start;
     let where_start = tokens.list[where_kw].start;
-    let rep = format!(
-        "{}{}{}\nwhere\n    {q_name}: std::lang::rust::collections::LooseComparable<{key_ty}>,\n",
-        &tokens.text[start..amp_span.0],
-        &tokens.text[amp_span.1..where_start],
-        "",
-    );
-    Some((start, end, rep, body_close + 1))
+    let gen_part = if inline_bounds.is_some() {
+        format!(
+            "{}{}{}",
+            &tokens.text[start..tokens.list[gen_open + 1].end],
+            &tokens.text[tokens.list[gen_close].start..amp_span.0],
+            &tokens.text[amp_span.1..where_start],
+        )
+    } else {
+        format!(
+            "{}{}",
+            &tokens.text[start..amp_span.0],
+            &tokens.text[amp_span.1..where_start],
+        )
+    };
+    if borrow_eq_edits.is_empty() {
+        let end = tokens.list[body_open].start;
+        let rep = format!(
+            "{gen_part}\nwhere\n    {q_name}: {query_trait}<{key_ty}>,\n"
+        );
+        Some((start, end, rep, body_close + 1))
+    } else {
+        let end = tokens.list[body_close].end;
+        let mut body = String::new();
+        let mut cursor = tokens.list[body_open].start;
+        for (es, ee, erep) in borrow_eq_edits {
+            body.push_str(&tokens.text[cursor..es]);
+            body.push_str(&erep);
+            cursor = ee;
+        }
+        body.push_str(&tokens.text[cursor..end]);
+        let rep = format!(
+            "{gen_part}\nwhere\n    {q_name}: {query_trait}<{key_ty}>,\n{body}"
+        );
+        Some((start, end, rep, body_close + 1))
+    }
 }
 
 fn try_rewrite_index_borrow_impl(
@@ -2050,9 +2132,45 @@ fn try_rewrite_index_borrow_impl(
 }
 
 fn parse_borrow_ord_where(tokens: &Tokens, from: usize, to: usize, q_name: &str) -> Option<String> {
+    let (key_ty, is_ord) = parse_borrow_query_bounds(tokens, None, from, to, q_name)?;
+    is_ord.then_some(key_ty)
+}
+
+fn parse_borrow_query_bounds(
+    tokens: &Tokens,
+    inline_bounds: Option<(usize, usize)>,
+    from: usize,
+    to: usize,
+    q_name: &str,
+) -> Option<(String, bool)> {
     let mut key_ty: Option<String> = None;
     let mut has_ord = false;
+    let mut has_hash = false;
+    let mut has_eq = false;
     let mut has_maybe_sized = false;
+    if let Some((is, ie)) = inline_bounds {
+        for (bs, be) in split_top_level(tokens, is, ie, b'+') {
+            if bs >= be {
+                continue;
+            }
+            if tokens.is_punct(bs, b'?') && is_sized_path(tokens, bs + 1, be) {
+                has_maybe_sized = true;
+            } else if let Some((segs, after)) = tokens.path(bs) {
+                if after != be {
+                    return None;
+                }
+                match segs.last().copied() {
+                    Some("Ord") => has_ord = true,
+                    Some("Hash") => has_hash = true,
+                    Some("Eq") => has_eq = true,
+                    Some("PartialEq" | "PartialOrd") => {}
+                    _ => return None,
+                }
+            } else {
+                return None;
+            }
+        }
+    }
     for (s, e) in split_top_level(tokens, from, to, b',') {
         if s >= e {
             continue;
@@ -2088,7 +2206,9 @@ fn parse_borrow_ord_where(tokens: &Tokens, from: usize, to: usize, q_name: &str)
                     }
                     match segs.last().copied() {
                         Some("Ord") => has_ord = true,
-                        Some("Eq" | "Hash" | "PartialEq" | "PartialOrd") => {}
+                        Some("Hash") => has_hash = true,
+                        Some("Eq") => has_eq = true,
+                        Some("PartialEq" | "PartialOrd") => {}
                         _ => return None,
                     }
                 } else {
@@ -2113,8 +2233,8 @@ fn parse_borrow_ord_where(tokens: &Tokens, from: usize, to: usize, q_name: &str)
             key_ty = Some(tokens.slice(s, colon - 1).trim().to_string());
         }
     }
-    if has_ord && has_maybe_sized {
-        key_ty
+    if has_maybe_sized && (has_ord || (has_hash && has_eq)) {
+        Some((key_ty?, has_ord))
     } else {
         None
     }
@@ -2136,6 +2256,107 @@ fn find_where_before_brace(tokens: &Tokens, from: usize, limit: usize) -> Option
         }
     }
     None
+}
+
+/// Rewrites calls inside `fn ...(mut self: Box<Self>, ...)` that simultaneously borrow
+/// `&mut self.<f1>` and another field `self.<f2>` so Rattle's borrow checker sees disjoint
+/// fields through `&mut *self` rather than overlapping `Deref`/`DerefMut` calls on `Box`.
+fn scan_box_self_disjoint_borrows(tokens: &Tokens, edits: &mut Vec<(usize, usize, String)>) {
+    let mut i = 0;
+    while i < tokens.len() {
+        if !tokens.is_ident(i, "fn") {
+            i += 1;
+            continue;
+        }
+        let Some(params_open) = (i + 1..tokens.len()).find(|&k| {
+            tokens.kind(k) == Some(Kind::Open(b'('))
+                || tokens.kind(k) == Some(Kind::Open(b'{'))
+                || tokens.is_punct(k, b';')
+        }) else {
+            break;
+        };
+        if tokens.kind(params_open) != Some(Kind::Open(b'(')) {
+            i = params_open + 1;
+            continue;
+        }
+        let params_close = tokens.partner[params_open];
+        let has_mut_box_self = (params_open + 1..params_close).any(|k| {
+            tokens.is_ident(k, "mut")
+                && tokens.is_ident(k + 1, "self")
+                && tokens.is_punct(k + 2, b':')
+                && tokens.is_ident(k + 3, "Box")
+                && tokens.is_punct(k + 4, b'<')
+                && tokens.is_ident(k + 5, "Self")
+                && tokens.is_punct(k + 6, b'>')
+        });
+        if !has_mut_box_self {
+            i = params_close + 1;
+            continue;
+        }
+        let Some(body_open) = find_brace_open(tokens, params_close + 1, tokens.len()) else {
+            i = params_close + 1;
+            continue;
+        };
+        let body_close = tokens.partner[body_open];
+        // Scan top-level and nested function calls inside the body.
+        let mut k = body_open + 1;
+        while k < body_close {
+            if tokens.kind(k) == Some(Kind::Ident)
+                && k + 1 < body_close
+                && tokens.kind(k + 1) == Some(Kind::Open(b'('))
+                && (k == body_open + 1 || !tokens.is_punct(k - 1, b'.'))
+            {
+                let call_open = k + 1;
+                let call_close = tokens.partner[call_open];
+                let mut has_mut_field = false;
+                let mut field_count = 0usize;
+                let mut bare_self = false;
+                let mut self_positions: Vec<usize> = Vec::new();
+                let mut j = call_open + 1;
+                while j < call_close {
+                    if tokens.is_ident(j, "self") {
+                        if j + 2 < call_close
+                            && tokens.is_punct(j + 1, b'.')
+                            && tokens.kind(j + 2) == Some(Kind::Ident)
+                        {
+                            field_count += 1;
+                            if j >= call_open + 2
+                                && tokens.is_punct(j - 2, b'&')
+                                && tokens.is_ident(j - 1, "mut")
+                            {
+                                has_mut_field = true;
+                            }
+                            self_positions.push(j);
+                        } else {
+                            bare_self = true;
+                        }
+                    }
+                    j += 1;
+                }
+                if has_mut_field && field_count >= 2 && !bare_self {
+                    let call_start = tokens.list[k].start;
+                    let call_end = tokens.list[call_close].end;
+                    let mut rewritten_call = String::new();
+                    let mut cursor = call_start;
+                    for pos in self_positions {
+                        rewritten_call.push_str(&tokens.text[cursor..tokens.list[pos].start]);
+                        rewritten_call.push_str("__dg_self");
+                        cursor = tokens.list[pos].end;
+                    }
+                    rewritten_call.push_str(&tokens.text[cursor..call_end]);
+                    edits.push((
+                        call_start,
+                        call_end,
+                        format!("{{ let __dg_self = &mut *self; {rewritten_call} }}"),
+                    ));
+                    k = call_close + 1;
+                    continue;
+                }
+            }
+            k += 1;
+        }
+        i = body_close + 1;
+    }
 }
 
 /// Specializes helper methods in the same file as a rewritten `?Sized` ref-wrapper (such as
@@ -2673,5 +2894,41 @@ type SignalVec<T> = VecDeque<Arc<Hook<T, dyn signal::Signal>>>;
         assert!(out.contains("pub fn fire_recv(&self) -> (T, &dyn Signal)"), "{out}");
         assert!(out.contains("pub fn signal(&self) -> &dyn Signal"), "{out}");
         assert!(out.contains("self.0.as_ref().as_ref().map("), "{out}");
+    }
+
+    #[test]
+    fn rewrites_hash_eq_borrow_query_and_box_self_disjoint_borrows() {
+        let input = r#"
+impl<K, V> LimitedCache<K, V> {
+    pub(crate) fn get<Q: Hash + Eq + ?Sized>(&self, k: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.map.get(k)
+    }
+
+    pub(crate) fn remove<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let value = self.map.remove(k)?;
+        if let Some(index) = self.oldest.iter().position(|item| item.borrow() == k) {
+            self.oldest.remove(index);
+        }
+        Some(value)
+    }
+}
+
+impl State for ExpectFinished {
+    fn handle<'m>(mut self: Box<Self>, cx: &mut Ctx) {
+        emit_finished(&self.secrets, &mut self.transcript, cx.common);
+    }
+}
+"#;
+        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        assert!(out.contains("pub(crate) fn get<Q>(&self, k: Q) -> Option<&V>"), "{out}");
+        assert!(out.contains("Q: std::lang::rust::collections::LooseEquivalent<K>"), "{out}");
+        assert!(out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, item)"), "{out}");
+        assert!(out.contains("{ let __dg_self = &mut *self; emit_finished(&__dg_self.secrets, &mut __dg_self.transcript, cx.common) }"), "{out}");
     }
 }
