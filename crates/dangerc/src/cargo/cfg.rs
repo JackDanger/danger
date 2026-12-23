@@ -39,12 +39,24 @@ pub fn is_fixed(name: &str) -> bool {
 impl Cfg {
     /// Whether the condition in the tokens from `first` up to `after` holds.
     pub fn holds(&self, tokens: &Tokens, first: usize, after: usize) -> Result<bool, String> {
-        let (value, next) = self.predicate(tokens, first, after)?;
-        let next = if tokens.is_punct(next, b',') { next + 1 } else { next };
-        if next != after {
-            return Err(format!("a malformed `cfg` condition: `{}`", tokens.slice(first, after.saturating_sub(1).max(first))));
+        let mut all = true;
+        let mut at = first;
+        while at < after {
+            let (value, next) = self.predicate(tokens, at, after)?;
+            all &= value;
+            if next == after {
+                return Ok(all);
+            }
+            if tokens.is_punct(next, b',') {
+                at = next + 1;
+                continue;
+            }
+            return Err(format!(
+                "a malformed `cfg` condition: `{}`",
+                tokens.slice(first, after.saturating_sub(1).max(first))
+            ));
         }
-        Ok(value)
+        Ok(all)
     }
 
     /// The value of the predicate at `index`, and the index after it.
@@ -145,5 +157,7 @@ mod tests {
         assert!(holds(&arm_macos, r#"all(target_arch = "aarch64", target_os = "macos", target_vendor = "apple")"#));
         assert!(holds(&arm_macos, r#"all(target_env = "", target_feature = "neon", target_feature = "lse")"#));
         assert!(!holds(&arm_macos, r#"any(target_arch = "x86_64", target_os = "linux")"#));
+        assert!(!holds(&cfg, r#"any(target_arch = "mips64", target_arch = "mips64r6"), any(target_env = "gnu", target_env = "uclibc")"#));
+        assert!(holds(&cfg, r#"target_os = "linux", target_arch = "x86_64""#));
     }
 }

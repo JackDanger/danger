@@ -1,3 +1,339 @@
+#if defined(__APPLE__)
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t i32;
+typedef int64_t i64;
+
+extern const u64 rattle_thread_local_size;
+extern u8 (*const rattle_main_function)(void);
+extern int __ulock_wait(uint32_t op, void *addr, uint64_t value, uint32_t timeout_us);
+extern int __ulock_wake(uint32_t op, void *addr, uint64_t wake_value);
+
+#define RATTLE_UL_COMPARE_AND_WAIT 1
+#define RATTLE_ULF_WAKE_ALL 0x00000100
+
+u64 rattle_input_bounds[6];
+u64 rattle_input_bytes[1];
+u64 rattle_input_pointers[1];
+
+__attribute__((noreturn)) void rattle_resource_abort(void) {
+    static const char msg[] = "danger: resource error\n";
+    (void)!write(2, msg, sizeof(msg) - 1);
+    _exit(127);
+}
+
+__attribute__((noreturn)) void rattle_user_abort(void) {
+    _exit(101);
+}
+
+__attribute__((noreturn)) void rattle_unsupported(void) {
+    static const char msg[] = "mir-llvm: the program reached a function that the LLVM back end does not compile yet\n";
+    (void)!write(2, msg, sizeof(msg) - 1);
+    _exit(125);
+}
+
+void *rattle_map_pages(u64 size) {
+    if (size == 0) size = 4096;
+    void *p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+void rattle_unmap_pages(void *pointer, u64 size) {
+    if (pointer && size) munmap(pointer, (size_t)size);
+}
+
+void *rattle_remap_pages(void *pointer, u64 old_size, u64 new_size) {
+    if (old_size == 0 || old_size > new_size) return NULL;
+    void *np = rattle_map_pages(new_size);
+    if (!np) return NULL;
+    memcpy(np, pointer, (size_t)old_size);
+    rattle_unmap_pages(pointer, old_size);
+    return np;
+}
+
+static _Thread_local u64 *rattle_tls_block = NULL;
+static pthread_key_t rattle_tls_key;
+static pthread_once_t rattle_tls_once = PTHREAD_ONCE_INIT;
+
+static void rattle_free_tls(void *p) {
+    rattle_unmap_pages(p, rattle_thread_local_size ? rattle_thread_local_size : 4096);
+}
+
+static void rattle_make_tls_key(void) {
+    if (pthread_key_create(&rattle_tls_key, rattle_free_tls) != 0) rattle_resource_abort();
+}
+
+u64 *rattle_thread_locals(void) {
+    if (rattle_tls_block) return rattle_tls_block;
+    u64 sz = rattle_thread_local_size;
+    if (sz < 4096) sz = 4096;
+    u64 *b = rattle_map_pages(sz);
+    if (!b) rattle_resource_abort();
+    b[0] = (u64)(uintptr_t)b;
+    pthread_once(&rattle_tls_once, rattle_make_tls_key);
+    if (pthread_setspecific(rattle_tls_key, b) != 0) rattle_resource_abort();
+    rattle_tls_block = b;
+    return b;
+}
+
+struct rattle_spawn_arg {
+    void (*entry)(void *);
+    void *data;
+};
+
+static void *rattle_thread_tramp(void *raw) {
+    struct rattle_spawn_arg *a = raw;
+    void (*entry)(void *) = a->entry;
+    void *data = a->data;
+    free(a);
+    rattle_thread_locals();
+    entry(data);
+    return NULL;
+}
+
+_Bool rattle_spawn(void (*entry)(void *), void *argument, u64 stack_size) {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return 0;
+    if (stack_size < (8u << 20)) stack_size = (8u << 20);
+    stack_size = (stack_size + 16383u) & ~16383u;
+    if (pthread_attr_setstacksize(&attr, (size_t)stack_size) != 0
+        || pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0) {
+        pthread_attr_destroy(&attr);
+        return 0;
+    }
+    struct rattle_spawn_arg *a = malloc(sizeof(*a));
+    if (!a) {
+        pthread_attr_destroy(&attr);
+        return 0;
+    }
+    a->entry = entry;
+    a->data = argument;
+    pthread_t t;
+    int rc = pthread_create(&t, &attr, rattle_thread_tramp, a);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(a);
+        return 0;
+    }
+    return 1;
+}
+
+void rattle_wait(u32 *word, u32 expected, i64 timeout_ns) {
+    if (timeout_ns == 0) {
+        sched_yield();
+        return;
+    }
+    u32 us = 0;
+    if (timeout_ns > 0) {
+        i64 u = timeout_ns / 1000;
+        us = u > 0xffffffffLL ? 0xffffffffU : (u32)(u ? u : 1);
+    }
+    __ulock_wait(RATTLE_UL_COMPARE_AND_WAIT, word, expected, us);
+}
+
+void rattle_wake(u32 *word, int count) {
+    __ulock_wake(RATTLE_UL_COMPARE_AND_WAIT | (count > 1 || count < 0 ? RATTLE_ULF_WAKE_ALL : 0), word, 0);
+}
+
+/* Fill the 144-byte x86-64 Linux struct stat layout that Rattle's portable ABI expects. */
+typedef u64 __attribute__((may_alias, aligned(1))) rattle_unaligned_u64;
+typedef u32 __attribute__((may_alias, aligned(1))) rattle_unaligned_u32;
+
+static void rattle_store_u64(u8 *at, u64 v) { *(rattle_unaligned_u64 *)at = v; }
+static void rattle_store_u32(u8 *at, u32 v) { *(rattle_unaligned_u32 *)at = v; }
+
+static void rattle_fill_x86_stat(u8 *dst, const struct stat *src) {
+    memset(dst, 0, 144);
+    rattle_store_u64(dst + 0, (u64)src->st_dev);
+    rattle_store_u64(dst + 8, (u64)src->st_ino);
+    rattle_store_u64(dst + 16, (u64)src->st_nlink);
+    rattle_store_u32(dst + 24, (u32)src->st_mode);
+    rattle_store_u32(dst + 28, (u32)src->st_uid);
+    rattle_store_u32(dst + 32, (u32)src->st_gid);
+    rattle_store_u32(dst + 36, 0);
+    rattle_store_u64(dst + 40, (u64)src->st_rdev);
+    rattle_store_u64(dst + 48, (u64)src->st_size);
+    rattle_store_u64(dst + 56, (u64)(i64)(int)src->st_blksize);
+    rattle_store_u64(dst + 64, (u64)src->st_blocks);
+    rattle_store_u64(dst + 72, (u64)src->st_atimespec.tv_sec);
+    rattle_store_u64(dst + 80, (u64)src->st_atimespec.tv_nsec);
+    rattle_store_u64(dst + 88, (u64)src->st_mtimespec.tv_sec);
+    rattle_store_u64(dst + 96, (u64)src->st_mtimespec.tv_nsec);
+    rattle_store_u64(dst + 104, (u64)src->st_ctimespec.tv_sec);
+    rattle_store_u64(dst + 112, (u64)src->st_ctimespec.tv_nsec);
+}
+
+static int rattle_map_open_flags(int lf) {
+    int mf = lf & 3;
+    if (lf & 0100) mf |= O_CREAT;
+    if (lf & 0200) mf |= O_EXCL;
+    if (lf & 01000) mf |= O_TRUNC;
+    if (lf & 02000) mf |= O_APPEND;
+    if (lf & 04000) mf |= O_NONBLOCK;
+    if (lf & 0200000) mf |= O_DIRECTORY;
+    if (lf & 0400000) mf |= O_NOFOLLOW;
+    if (lf & 02000000) mf |= O_CLOEXEC;
+    return mf;
+}
+
+/* AT_FDCWD (-100) may arrive zero-extended from i32 as 0xffffff9c. */
+static int rattle_map_at_fd(i64 dfd) {
+    return (int)dfd == -100 ? AT_FDCWD : (int)dfd;
+}
+
+static i64 rattle_ret_errno(i64 r) {
+    return r < 0 ? -(i64)errno : r;
+}
+
+i64 rattle_last_os_error(void) {
+    return (i64)errno;
+}
+
+i64 rattle_aarch64_openat(i64 dfd, const char *path, i64 flags, i64 mode) {
+    return rattle_ret_errno(openat(rattle_map_at_fd(dfd), path, rattle_map_open_flags((int)flags), (mode_t)mode));
+}
+
+i64 rattle_aarch64_fstat(i64 fd, void *buf) {
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) return -(i64)errno;
+    rattle_fill_x86_stat((u8 *)buf, &st);
+    return 0;
+}
+
+i64 rattle_aarch64_lstat(const char *path, void *buf) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -(i64)errno;
+    rattle_fill_x86_stat((u8 *)buf, &st);
+    return 0;
+}
+
+i64 rattle_aarch64_newfstatat(i64 dfd, const char *path, void *buf, i64 flags) {
+    struct stat st;
+    int mf = (flags & 0x100) ? AT_SYMLINK_NOFOLLOW : 0;
+    if (fstatat(rattle_map_at_fd(dfd), path, &st, mf) != 0) return -(i64)errno;
+    rattle_fill_x86_stat((u8 *)buf, &st);
+    return 0;
+}
+
+i64 rattle_aarch64_mkdir(const char *path, i64 mode) {
+    return rattle_ret_errno(mkdir(path, (mode_t)mode));
+}
+
+i64 rattle_hosted_exit_group(i64 status, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    (void)b; (void)c; (void)d; (void)e; (void)f;
+    exit((int)(status & 0xff));
+}
+
+i64 rattle_system_call(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    switch (nr) {
+    case 17: return getcwd((char *)a, (size_t)b) ? (i64)strlen((char *)a) + 1 : -(i64)errno;
+    case 25: {
+        int cmd = (int)b;
+        if (cmd == 1) return rattle_ret_errno(fcntl((int)a, F_GETFD));
+        if (cmd == 2) return rattle_ret_errno(fcntl((int)a, F_SETFD, (int)c));
+        if (cmd == 3) return rattle_ret_errno(fcntl((int)a, F_GETFL));
+        if (cmd == 4) return rattle_ret_errno(fcntl((int)a, F_SETFL, (int)c));
+        if (cmd == 1030) return rattle_ret_errno(fcntl((int)a, F_DUPFD_CLOEXEC, (int)c));
+        return -ENOSYS;
+    }
+    case 34: return rattle_ret_errno(mkdirat(rattle_map_at_fd(a), (const char *)b, (mode_t)c));
+    case 35: return rattle_ret_errno(unlinkat(rattle_map_at_fd(a), (const char *)b, (c & 0x200) ? AT_REMOVEDIR : 0));
+    case 38: return rattle_ret_errno(renameat(rattle_map_at_fd(a), (const char *)b, rattle_map_at_fd(c), (const char *)d));
+    case 46: return rattle_ret_errno(ftruncate((int)a, (off_t)b));
+    case 52: return rattle_ret_errno(fchmod((int)a, (mode_t)b));
+    case 56: return rattle_aarch64_openat(a, (const char *)b, c, d);
+    case 57: return rattle_ret_errno(close((int)a));
+    case 62: return rattle_ret_errno(lseek((int)a, (off_t)b, (int)c));
+    case 63: return rattle_ret_errno(read((int)a, (void *)b, (size_t)c));
+    case 64: return rattle_ret_errno(write((int)a, (const void *)b, (size_t)c));
+    case 67: return rattle_ret_errno(pread((int)a, (void *)b, (size_t)c, (off_t)d));
+    case 68: return rattle_ret_errno(pwrite((int)a, (const void *)b, (size_t)c, (off_t)d));
+    case 78: return rattle_ret_errno(readlinkat(rattle_map_at_fd(a), (const char *)b, (char *)c, (size_t)d));
+    case 79: return rattle_aarch64_newfstatat(a, (const char *)b, (void *)c, d);
+    case 80: return rattle_aarch64_fstat(a, (void *)b);
+    case 82: return rattle_ret_errno(fsync((int)a));
+    case 93: case 94: exit((int)(a & 0xff));
+    case 113: {
+        clockid_t clk = (a == 1) ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+        return rattle_ret_errno(clock_gettime(clk, (struct timespec *)b));
+    }
+    case 124: return (i64)sched_yield();
+    case 172: return (i64)getpid();
+    case 178: return (i64)pthread_self();
+    case 215: return rattle_ret_errno(munmap((void *)a, (size_t)b));
+    case 222: {
+        int prot = (int)c;
+        int flags = MAP_PRIVATE | ((d & 0x20) ? MAP_ANON : 0);
+        void *p = mmap((void *)a, (size_t)b, prot, flags, (int)e, (off_t)f);
+        return p == MAP_FAILED ? -(i64)errno : (i64)(uintptr_t)p;
+    }
+    case 226: return rattle_ret_errno(mprotect((void *)a, (size_t)b, (int)c));
+    case 233: return rattle_ret_errno(madvise((void *)a, (size_t)b, (int)c));
+    case 278: {
+        size_t want = (size_t)(b > 256 ? 256 : b);
+        return getentropy((void *)a, want) == 0 ? (i64)want : -(i64)errno;
+    }
+    case 291: return -ENOSYS; /* statx -> caller falls back to newfstatat */
+    default: return -ENOSYS;
+    }
+}
+
+static void *rattle_run_main_mac(void *status) {
+    rattle_thread_locals();
+    *(u8 *)status = rattle_main_function();
+    return NULL;
+}
+
+static void rattle_find_input_bounds(int count, char **arguments, char **variables) {
+    char **end = variables;
+    while (*end) end++;
+    const char *strings_end = count ? arguments[0] : (const char *)0;
+    for (char **p = arguments; p < end; p++) {
+        if (*p == 0) continue;
+        const char *s = *p;
+        while (*s) s++;
+        if (s + 1 > strings_end) strings_end = s + 1;
+    }
+    rattle_input_bounds[0] = count ? (u64)(uintptr_t)arguments[0] : (u64)(uintptr_t)strings_end;
+    rattle_input_bounds[1] = *variables ? (u64)(uintptr_t)*variables : (u64)(uintptr_t)strings_end;
+    rattle_input_bounds[2] = (u64)(uintptr_t)strings_end;
+    rattle_input_bounds[3] = (u64)(uintptr_t)arguments;
+    rattle_input_bounds[4] = (u64)(uintptr_t)variables;
+    rattle_input_bounds[5] = (u64)(uintptr_t)(end + 1);
+}
+
+int main(int count, char **arguments, char **variables) {
+    rattle_find_input_bounds(count, arguments, variables);
+    signal(SIGPIPE, SIG_IGN);
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) rattle_resource_abort();
+    pthread_attr_setstacksize(&attr, 16u << 20);
+    u8 status = 0;
+    pthread_t t;
+    int failed = pthread_create(&t, &attr, rattle_run_main_mac, &status);
+    pthread_attr_destroy(&attr);
+    if (failed != 0 || pthread_join(t, NULL) != 0) rattle_resource_abort();
+    exit(status);
+}
+#else
 #define RATTLE_HOSTED
 #include "runtime.c"
 
@@ -137,3 +473,4 @@ int main(int count, char **arguments, char **variables) {
     if (failed || pthread_join(thread, 0) != 0) rattle_resource_abort();
     exit(status);
 }
+#endif

@@ -148,9 +148,26 @@ if grep -q '^unsupported: ' "$object/emit.log"; then
   fail "mir-llvm stubbed out functions of the compiler; docs/aarch64-host.md lists what it lacks"
 fi
 machine=(--target=$triple -march=armv8-a -moutline-atomics -fPIC)
-"$clang" "${machine[@]}" -O3 -c "$object/rattle.ll" -o "$object/rattle.o"
-"$clang" "${machine[@]}" -O2 -fno-stack-protector -c "$mir_llvm/runtime/hosted.c" -o "$object/hosted.o"
-"$lld" -r "$object/rattle.o" "$object/hosted.o" -o "$object/rattle.imports"
+ll_bytes=$(wc -c < "$object/rattle.ll" | tr -d ' ')
+if [ "${SHARDS:-0}" -gt 1 ] || [ "$ll_bytes" -gt 104857600 ]; then
+  shards=${SHARDS:-32}
+  shard_dir="$object/shards"
+  rm -rf "$shard_dir"
+  mkdir -p "$shard_dir/ll" "$shard_dir/obj"
+  python3 "$mir_llvm/shard-ll.py" --shards "$shards" "$object/rattle.ll" "$shard_dir/ll"
+  printf '%s\0' "$shard_dir"/ll/shard_*.ll | xargs -0 -n 1 -P "$parallel" bash -c '
+    src=$1
+    base=$(basename "${src%.ll}")
+    "'"$clang"'" '"${machine[*]}"' -O2 -c "$src" -o "'"$shard_dir"'/obj/$base.o"
+  ' _
+  "$clang" "${machine[@]}" -O2 -fno-stack-protector -c "$mir_llvm/runtime/hosted.c" -o "$object/hosted.o"
+  "$lld" -r "$shard_dir"/obj/shard_*.o "$object/hosted.o" -o "$object/rattle.imports"
+  rm -rf "$shard_dir"
+else
+  "$clang" "${machine[@]}" -O3 -c "$object/rattle.ll" -o "$object/rattle.o"
+  "$clang" "${machine[@]}" -O2 -fno-stack-protector -c "$mir_llvm/runtime/hosted.c" -o "$object/hosted.o"
+  "$lld" -r "$object/rattle.o" "$object/hosted.o" -o "$object/rattle.imports"
+fi
 
 echo "aarch64-rattle.sh: the image for $musl" >&2
 fork=$(dirname "$sources")

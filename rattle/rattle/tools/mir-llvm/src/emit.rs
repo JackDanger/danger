@@ -494,6 +494,25 @@ impl<'p> Module<'p> {
     pub fn emit_program(&mut self, main: ItemId) -> Result<String> {
         let main_instance = self.instance(main, Vec::new());
         let main_name = self.instance_name(main_instance);
+        self.emit_module(Some(&main_name))
+    }
+
+    pub fn emit_library(&mut self, crate_name: &str) -> Result<String> {
+        let prefix = format!("{crate_name}::");
+        let roots: Vec<ItemId> = self
+            .program
+            .functions
+            .iter()
+            .filter(|(_, (name, function))| name.starts_with(&prefix) && function.parameters.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in roots {
+            self.instance(id, Vec::new());
+        }
+        self.emit_module(None)
+    }
+
+    fn emit_module(&mut self, main_name: Option<&str>) -> Result<String> {
         loop {
             while let Some(instance) = self.queue.pop_front() {
                 self.emit_instance(instance);
@@ -534,20 +553,29 @@ impl<'p> Module<'p> {
             writeln!(out, "{name} = internal constant {{ i64, i64 }} {{ i64 {size}, i64 {align} }}, align 8").unwrap();
         }
         let reserved = self.runtime_thread_local_bytes();
-        if self.unwind.is_some() {
-            writeln!(
-                out,
-                "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr @rattle.root\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable \"probe-stack\"=\"inline-asm\" }}",
-                self.thread_local_size.max(reserved)
-            )
-            .unwrap();
-            self.declare("declare i32 @rattle_personality(...)");
-            self.declare("declare void @rattle_caught(ptr) nounwind");
-            out.push_str(&crate::unwind::root_text(&main_name));
+        if let Some(main_name) = main_name {
+            if self.unwind.is_some() {
+                writeln!(
+                    out,
+                    "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr @rattle.root\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable \"probe-stack\"=\"inline-asm\" }}",
+                    self.thread_local_size.max(reserved)
+                )
+                .unwrap();
+                self.declare("declare i32 @rattle_personality(...)");
+                self.declare("declare void @rattle_caught(ptr) nounwind");
+                out.push_str(&crate::unwind::root_text(main_name));
+            } else {
+                writeln!(
+                    out,
+                    "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {main_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
+                    self.thread_local_size.max(reserved)
+                )
+                .unwrap();
+            }
         } else {
             writeln!(
                 out,
-                "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {main_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
+                "@rattle_thread_local_size = constant i64 {}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
                 self.thread_local_size.max(reserved)
             )
             .unwrap();

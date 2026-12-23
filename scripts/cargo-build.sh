@@ -54,6 +54,17 @@ if [ -z "$clang" ]; then
   done
 fi
 [ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
+if [ -d "$sources/library" ]; then
+  rattle_help=$("$rattle" --help 2>&1 || true)
+  if ! grep -q -- '--cfg' <<< "$rattle_help"; then
+    echo "error: Rattle binary at $rattle is older than RATTLE_SOURCES=$sources (missing --cfg). Rebuild or run \`danger toolchain install\`." >&2
+    exit 1
+  fi
+  if [ -f "$sources/library/core/src/panicking.rt" ] && grep -q 'cfg(panic =' "$sources/library/core/src/panicking.rt" && ! grep -q -- '--panic' <<< "$rattle_help"; then
+    echo "error: Rattle binary at $rattle is out of sync with $sources/library/core/src/panicking.rt (missing --panic / cfg(panic = ...)). Rebuild or run \`danger toolchain install\`." >&2
+    exit 1
+  fi
+fi
 if [ "$backend" = llvm ] && [ -z "$check" ]; then
   command -v "$clang" > /dev/null || { echo "the llvm back end needs $clang and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
   [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Run scripts/build-toolchain.sh or set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }

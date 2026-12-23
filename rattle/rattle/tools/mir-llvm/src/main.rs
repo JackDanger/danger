@@ -97,6 +97,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     let mut inline_hints = true;
     let mut machine = emit::Machine::AcquireRelease;
     let mut hosted = false;
+    let mut library = false;
     let mut shims = None;
     let mut inputs = Vec::new();
     let mut words = arguments.iter();
@@ -116,6 +117,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             "--no-alias-attributes" => alias_attributes = false,
             "--unwind" => unwinds = true,
             "--hosted" => hosted = true,
+            "--lib" => library = true,
             "--shims" => shims = Some(words.next().ok_or(USAGE)?.clone()),
             "--no-inline-hints" => inline_hints = false,
             "--machine" => {
@@ -143,6 +145,14 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     if verified && machine == emit::Machine::Weak {
         return Err(format!("--machine weak needs a verdict that records its machine\n{USAGE}"));
     }
+    if library && verified {
+        return Err(format!("--lib cannot be combined with --verified\n{USAGE}"));
+    }
+    let lib_crate = if library {
+        crate_name.clone()
+    } else {
+        None
+    };
     let (program, main) = match verdict {
         Some(path) => {
             if crate_name.is_some() || !inputs.is_empty() {
@@ -160,7 +170,7 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             (Program::load(&inputs)?, main)
         }
     };
-    if !program.functions.contains_key(&main) {
+    if lib_crate.is_none() && !program.functions.contains_key(&main) {
         return Err(format!("no main, {main:#x}, in the MIR"));
     }
     let mut module = emit::Module::new(&program, target);
@@ -187,7 +197,10 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         }
         module.unwind = Some(unwind::Facts::read(&inputs)?);
     }
-    let text = module.emit_program(main)?;
+    let text = match lib_crate.as_deref() {
+        Some(name) => module.emit_library(name)?,
+        None => module.emit_program(main)?,
+    };
     std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
     if !module.failures.is_empty() {
         for failure in &module.failures {

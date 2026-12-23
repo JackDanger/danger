@@ -246,6 +246,13 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         state,
         detail,
     });
+    if let Some(mismatch) = check_rattle_sources_mismatch() {
+        rows.push(Row {
+            name: "Sources",
+            state: "warning",
+            detail: mismatch,
+        });
+    }
     if let Some(shadow) = duplicate_danger_on_path() {
         rows.push(Row {
             name: "PATH",
@@ -337,4 +344,46 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     } else {
         ExitCode::from(1)
     })
+}
+
+/// Checks whether the configured Rattle compiler binary matches `RATTLE_SOURCES`.
+/// Warns when an older binary lacks `--cfg` or `--panic` while the library sources use them.
+fn check_rattle_sources_mismatch() -> Option<String> {
+    let sources = std::env::var_os("RATTLE_SOURCES")?;
+    let sources_path = std::path::Path::new(&sources);
+    let rattle = std::env::var_os("RATTLE")
+        .or_else(|| std::env::var_os("RATTLE_BIN"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let candidate = sources_path.join("build/rattle");
+            candidate.is_file().then_some(candidate)
+        })?;
+    let output = std::process::Command::new(&rattle).arg("--help").output().ok()?;
+    let help = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut missing = Vec::new();
+    if !help.contains("--cfg") {
+        missing.push("--cfg");
+    }
+    let panicking = sources_path.join("library/core/src/panicking.rt");
+    if panicking.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&panicking) {
+            if text.contains("cfg(panic =") && !help.contains("--panic") {
+                missing.push("--panic (needed for cfg(panic = ...) in core/src/panicking.rt)");
+            }
+        }
+    }
+    if missing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Rattle binary {} may be out of sync with RATTLE_SOURCES={} (missing: {}). Rebuild or run `danger toolchain install`.",
+            rattle.display(),
+            sources_path.display(),
+            missing.join(", ")
+        ))
+    }
 }

@@ -27,7 +27,7 @@ compiler-rt's helpers (runtime/outline_atomics.sh) that use LSE when the core ha
 rustc's -C target-cpu and -C target-feature do: on AArch64 an acquire load is \`ldar\`, and \`ldapr\`,
 which faults on a core without RCpc such as Cortex-A72, only with --target-cpu native or
 neoverse-n1 or --target-feature +rcpc. The runtime and the unwinder are built for the baseline."
-crate= verdict= output= target=x86_64 opt=3 unwind=false hosted=false lto=true inputs=() emit_options=() target_cpu= target_features=
+crate= verdict= output= target=x86_64 opt=3 unwind=false hosted=false library=false lto=true inputs=() emit_options=() target_cpu= target_features=
 while [ $# -gt 0 ]; do
   case $1 in
     --crate) crate=$2; shift 2 ;;
@@ -40,6 +40,7 @@ while [ $# -gt 0 ]; do
     --no-alias-attributes|--no-inline-hints) emit_options+=("$1"); shift ;;
     --unwind) unwind=true emit_options+=("$1"); shift ;;
     --hosted) hosted=true emit_options+=("$1"); shift ;;
+    --lib) library=true emit_options+=("$1"); shift ;;
     --shims) emit_options+=("$1" "$2"); shift 2 ;;
     --verified) verdict=$2; shift 2 ;;
     --sha256|--references|--machine|--features) emit_options+=("$1" "$2"); shift 2 ;;
@@ -103,7 +104,34 @@ done
 emit_options+=(--target-cpu "${target_cpu:-$cpu}")
 [ -n "$target_features" ] && emit_options+=(--target-feature "$target_features")
 "$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll" "${program[@]}"
+if [ "$library" = true ]; then
+  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output"
+  exit 0
+fi
 if [ "$hosted" = true ]; then
+  shards=${SHARDS:-0}
+  ll_bytes=$(wc -c < "$output.ll" | tr -d ' ')
+  if [ "$shards" -eq 0 ] && [ "$ll_bytes" -gt 104857600 ]; then
+    shards=32
+  fi
+  if [ "$shards" -gt 1 ]; then
+    shard_dir="$output.shards"
+    rm -rf "$shard_dir"
+    mkdir -p "$shard_dir/ll" "$shard_dir/obj"
+    python3 "$here/shard-ll.py" --shards "$shards" "$output.ll" "$shard_dir/ll"
+    shard_opt=$opt
+    [ "$shard_opt" = 3 ] && shard_opt=2
+    jobs=${PARALLEL:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}
+    printf '%s\0' "$shard_dir"/ll/shard_*.ll | xargs -0 -n 1 -P "$jobs" bash -c '
+      src=$1
+      base=$(basename "${src%.ll}")
+      "'"$clang"'" --target="'"$triple"'" '"${program_machine[*]}"' -O"'"$shard_opt"'" -fPIC -c "$src" -o "'"$shard_dir"'/obj/$base.o"
+    ' _
+    "$clang" --target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
+    "$lld" -r "$shard_dir"/obj/shard_*.o "$output.hosted.o" -o "$output"
+    rm -rf "$shard_dir"
+    exit 0
+  fi
   "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output.program.o"
   "$clang" --target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
   "$lld" -r "$output.program.o" "$output.hosted.o" -o "$output"
