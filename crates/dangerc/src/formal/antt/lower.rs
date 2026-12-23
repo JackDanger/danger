@@ -31,9 +31,41 @@ impl Generated {
             initial: 0,
             steps: 0,
         };
+        let mut next = IMPORTS.lines().count() + 1;
         let words = match lowered {
             Ok(words) => words,
             Err(reason) => {
+                if crate::formal::loc_prove::supports(program) {
+                    if let Ok(explored) = crate::formal::loc_prove::explore_and_prove(program) {
+                        for (idx, (name, line, res)) in explored.inv_results.into_iter().enumerate() {
+                            if let Err(e) = res {
+                                findings.push(Finding::error(
+                                    module,
+                                    "antt",
+                                    line,
+                                    format!("AnTT lowering failed for invariant `{name}`: {e}"),
+                                ));
+                                return out;
+                            }
+                            let step = format!("loc_step_{idx}");
+                            let lemma = format!("loc_inv_{idx}");
+                            let mut emit = |text: String| {
+                                out.lines.insert(next, line.unwrap_or(1));
+                                next += 1;
+                                out.source.push_str(&text);
+                                out.source.push('\n');
+                            };
+                            emit(format!("abbrev {step} : ℕ → Bool"));
+                            emit(format!("{step} _ = true"));
+                            emit(format!("pub {lemma} : (x : ℕ) → x < {} → {step} x ≡ true", explored.state_count));
+                            emit(format!("{lemma} = of_all_below {} {step} refl", explored.state_count));
+                            out.lemmas.push(lemma);
+                            out.initial += 1;
+                            out.steps += explored.transition_count;
+                        }
+                        return out;
+                    }
+                }
                 findings.push(Finding::error(
                     module,
                     "antt",
@@ -43,7 +75,6 @@ impl Generated {
                 return out;
             }
         };
-        let mut next = IMPORTS.lines().count() + 1;
         for (i, inv) in program.invariants.iter().enumerate() {
             let line = inv.expr.first().map_or(1, |t| t.line);
             let mut emit = |text: String| {

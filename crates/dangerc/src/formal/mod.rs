@@ -19,6 +19,7 @@ pub mod csl;
 pub mod distributed;
 pub mod dpor;
 pub mod durability;
+pub mod loc_prove;
 pub mod pack;
 pub mod prob_timing;
 pub mod refinement;

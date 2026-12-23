@@ -34,7 +34,12 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
 
     let words = match lowered {
         Ok(words) => words,
-        Err(reason) => return vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))],
+        Err(reason) => {
+            if super::loc_prove::supports(program) {
+                return super::loc_prove::analyze_with_smt(module, program);
+            }
+            return vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))];
+        }
     };
     program
         .invariants
