@@ -143,6 +143,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     if text.contains("Box<dyn ") && text.contains("Pin<") {
         scan_pin_box_dyn_impls(&tokens, text, &mut edits);
     }
+    if text.contains("Box<dyn ") && text.contains("trait ") {
+        scan_box_dyn_subtrait_impls(&tokens, text, &mut edits);
+    }
     if text.contains("Arguments<") {
         scan_fmt_arguments_impls(&tokens, &mut edits);
     }
@@ -2485,6 +2488,205 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
     }
 }
 
+/// When a file defines `trait Sub: Super1 + Super2 + Unpin ...`, uses `Box<dyn Sub ...>`,
+/// and implements `Super` for a wrapper type in the same file, emit a companion
+/// `impl Super for Box<dyn Sub ...>` delegating through `BoxDyn::as_mut` / `as_ref` since
+/// Rattle represents `Box<dyn Sub ...>` as `BoxDyn<D>` rather than `Box<T>`.
+fn scan_box_dyn_subtrait_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, usize, String)>) {
+    let mut subtraits: Vec<(String, Vec<String>)> = Vec::new();
+    let mut i = 0;
+    while i + 4 < tokens.len() {
+        if tokens.is_ident(i, "trait")
+            && tokens.kind(i + 1) == Some(Kind::Ident)
+            && tokens.is_punct(i + 2, b':')
+        {
+            let sub = tokens.slice(i + 1, i + 1).to_string();
+            let mut has_unpin = false;
+            let mut supers: Vec<String> = Vec::new();
+            let mut k = i + 3;
+            while k < tokens.len()
+                && tokens.kind(k) != Some(Kind::Open(b'{'))
+                && !tokens.is_ident(k, "where")
+            {
+                if tokens.kind(k) == Some(Kind::Ident)
+                    && (k == i + 3 || tokens.is_punct(k - 1, b'+'))
+                {
+                    let name = tokens.slice(k, k);
+                    if name == "Unpin" {
+                        has_unpin = true;
+                    } else if !matches!(name, "Send" | "Sync" | "Sized" | "Any") {
+                        supers.push(name.to_string());
+                    }
+                }
+                k += 1;
+            }
+            if has_unpin && !supers.is_empty() {
+                subtraits.push((sub, supers));
+            }
+            i = k;
+            continue;
+        }
+        i += 1;
+    }
+    if subtraits.is_empty() {
+        return;
+    }
+
+    let mut box_dyns: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i + 4 < tokens.len() {
+        if tokens.is_ident(i, "Box")
+            && tokens.is_punct(i + 1, b'<')
+            && tokens.is_ident(i + 2, "dyn")
+            && tokens.kind(i + 3) == Some(Kind::Ident)
+        {
+            let sub_name = tokens.slice(i + 3, i + 3);
+            if subtraits.iter().any(|(s, _)| s == sub_name) {
+                if let Some(close) = find_angle_close(tokens, i + 1, tokens.len()) {
+                    let dyn_ty = tokens.text[tokens.list[i + 2].start..tokens.list[close].start]
+                        .trim()
+                        .to_string();
+                    let key = (sub_name.to_string(), dyn_ty);
+                    if !box_dyns.contains(&key) {
+                        box_dyns.push(key);
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if box_dyns.is_empty() {
+        return;
+    }
+
+    let mut emitted: HashSet<(String, String)> = HashSet::new();
+    let mut i = 0;
+    while i + 5 < tokens.len() {
+        if tokens.is_ident(i, "impl")
+            && tokens.kind(i + 1) == Some(Kind::Ident)
+            && tokens.is_ident(i + 2, "for")
+            && tokens.kind(i + 3) == Some(Kind::Ident)
+            && tokens.kind(i + 4) == Some(Kind::Open(b'{'))
+        {
+            let trait_name = tokens.slice(i + 1, i + 1).to_string();
+            let body_open = i + 4;
+            let body_close = tokens.partner[body_open];
+            let matching_dyns: Vec<String> = box_dyns
+                .iter()
+                .filter(|(sub, dyn_ty)| {
+                    subtraits
+                        .iter()
+                        .any(|(s, supers)| s == sub && supers.contains(&trait_name))
+                        && !text.contains(&format!("impl {trait_name} for Box<{dyn_ty}>"))
+                        && !emitted.contains(&(trait_name.clone(), dyn_ty.clone()))
+                })
+                .map(|(_, dyn_ty)| dyn_ty.clone())
+                .collect();
+            if !matching_dyns.is_empty() {
+                if let Some(methods) = build_box_dyn_delegating_methods(tokens, body_open, body_close)
+                {
+                    let mut companion = String::new();
+                    for dyn_ty in matching_dyns {
+                        emitted.insert((trait_name.clone(), dyn_ty.clone()));
+                        companion.push_str(&format!(
+                            "\n\nimpl {trait_name} for Box<{dyn_ty}> {{\n{methods}}}\n"
+                        ));
+                    }
+                    let insert_at = tokens.list[body_close].end;
+                    edits.push((insert_at, insert_at, companion));
+                }
+            }
+            i = body_close + 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn build_box_dyn_delegating_methods(
+    tokens: &Tokens,
+    body_open: usize,
+    body_close: usize,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut k = body_open + 1;
+    let mut count = 0usize;
+    while k < body_close {
+        if !tokens.is_ident(k, "fn") || tokens.kind(k + 1) != Some(Kind::Ident) {
+            return None;
+        }
+        let fn_name = tokens.slice(k + 1, k + 1);
+        let paren_open = k + 2;
+        if tokens.kind(paren_open) != Some(Kind::Open(b'(')) {
+            return None;
+        }
+        let paren_close = tokens.partner[paren_open];
+        let fn_body_open = (paren_close + 1..body_close)
+            .find(|&j| tokens.kind(j) == Some(Kind::Open(b'{')))?;
+        let fn_body_close = tokens.partner[fn_body_open];
+        let sig = tokens.text[tokens.list[k].start..tokens.list[fn_body_open].start].trim();
+
+        let params_text = &tokens.text[tokens.list[paren_open].end..tokens.list[paren_close].start];
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        let mut p = paren_open + 1;
+        let mut start = p;
+        let mut angle = 0usize;
+        while p < paren_close {
+            match tokens.kind(p) {
+                Some(Kind::Open(_)) => {
+                    p = tokens.partner[p] + 1;
+                    continue;
+                }
+                Some(Kind::Punct(b'<')) => angle += 1,
+                Some(Kind::Punct(b'>')) if angle > 0 => angle -= 1,
+                Some(Kind::Punct(b',')) if angle == 0 => {
+                    if start < p {
+                        parts.push((start, p));
+                    }
+                    start = p + 1;
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        if start < paren_close {
+            parts.push((start, paren_close));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let (r_start, r_end) = parts[0];
+        let recv_text = tokens.text[tokens.list[r_start].start..tokens.list[r_end - 1].end].trim();
+        let receiver_expr = if recv_text.contains("Pin") && recv_text.contains("Self") {
+            "Pin::new((&mut *self).as_mut())"
+        } else if recv_text == "&self" {
+            "self.as_ref()"
+        } else if recv_text == "&mut self" {
+            "self.as_mut()"
+        } else {
+            return None;
+        };
+        let mut arg_names: Vec<&str> = Vec::new();
+        for &(a_start, a_end) in &parts[1..] {
+            let colon = (a_start..a_end).find(|&j| tokens.is_punct(j, b':'))?;
+            if colon == a_start || tokens.kind(colon - 1) != Some(Kind::Ident) {
+                return None;
+            }
+            arg_names.push(tokens.slice(colon - 1, colon - 1));
+        }
+        let _ = params_text;
+        out.push_str(&format!(
+            "    {sig} {{\n        {receiver_expr}.{fn_name}({})\n    }}\n",
+            arg_names.join(", ")
+        ));
+        count += 1;
+        k = fn_body_close + 1;
+    }
+    (count > 0).then_some(out)
+}
+
 /// Rattle's `format_args!` expands to `&std::fmt::pieces::Arguments<P, ()>` while written
 /// `fmt::Arguments<'_>` resolves to `std::fmt::eager::Arguments<'_>`. When a crate writes
 /// `impl Trait for fmt::Arguments<'_> { ... }`, emit a companion impl for
@@ -3110,5 +3312,33 @@ impl State for ExpectFinished {
         assert!(out.contains("Q: std::lang::rust::collections::LooseEquivalent<K>"), "{out}");
         assert!(out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, item)"), "{out}");
         assert!(out.contains("{ let __dg_self = &mut *self; emit_finished(&__dg_self.secrets, &mut __dg_self.transcript, cx.common) }"), "{out}");
+    }
+
+    #[test]
+    fn emits_box_dyn_subtrait_companion_impls() {
+        let input = r#"
+pub struct Upgraded {
+    io: Rewind<Box<dyn Io + Send>>,
+}
+
+impl Read for Upgraded {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: ReadBufCursor<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl Write for Upgraded {
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+}
+
+pub(super) trait Io: Read + Write + Unpin + 'static {}
+"#;
+        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        assert!(out.contains("impl Read for Box<dyn Io + Send>"), "{out}");
+        assert!(out.contains("Pin::new((&mut *self).as_mut()).poll_read(cx, buf)"), "{out}");
+        assert!(out.contains("impl Write for Box<dyn Io + Send>"), "{out}");
+        assert!(out.contains("self.as_ref().is_write_vectored()"), "{out}");
     }
 }
