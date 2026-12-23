@@ -473,17 +473,73 @@ pub(super) fn predicate<'a>(words: &'a Words<'a>, predicate: &[Token]) -> Result
     })
 }
 
+/// The AnTT comparison term for one parsed alternative, and the group
+/// rendering: alternatives joined by AnTT's own `||`, so a disjunction over
+/// one word is one predicate for AnTT the way it is for the SMT define-fun.
+pub(super) fn antt_compare(p: &Predicate<'_>) -> String {
+    let mut a = p
+        .mask
+        .map_or_else(|| "x".to_owned(), |mask| format!("(bit_and x {mask})"));
+    let mut b = p.constant.to_string();
+    // Rotating both sides by half the modulus turns signed order into
+    // unsigned order. Do this after masking, including for i64::MIN.
+    if p.word.prim.starts_with('i') && !matches!(p.comparison, Comparison::Eq | Comparison::Ne) {
+        let modulus = 1u128 << p.word.bits;
+        let half = modulus / 2;
+        a = format!("(({a} + {half}) % {modulus})");
+        b = ((u128::from(p.constant) + half) % modulus).to_string();
+    }
+    match p.comparison {
+        Comparison::Eq => format!("eqb {a} {b}"),
+        Comparison::Ne => format!("not (eqb {a} {b})"),
+        Comparison::Lt => format!("ltb {a} {b}"),
+        Comparison::Le => format!("leb {a} {b}"),
+        Comparison::Gt => format!("ltb {b} {a}"),
+        Comparison::Ge => format!("leb {b} {a}"),
+    }
+}
+
+pub(super) fn antt_compare_group(group: &[Predicate<'_>]) -> String {
+    match group {
+        [one] => antt_compare(one),
+        many => many.iter().map(antt_compare).collect::<Vec<_>>().join(" || "),
+    }
+}
+
+/// Parses a predicate as one or more alternatives joined by `||`. Each
+/// alternative is one word's comparison, and all of them must compare the
+/// same word: the define-fun still reads one word's state, so induction is
+/// over that word alone, as for a single comparison.
+pub(super) fn predicate_group<'a>(
+    words: &'a Words<'a>,
+    tokens: &[Token],
+) -> Result<Vec<Predicate<'a>>, String> {
+    let alternatives = crate::sugar::split_top(tokens, "||");
+    let mut parsed: Vec<Predicate> = Vec::with_capacity(alternatives.len());
+    let disjoined = alternatives.len() > 1;
+    for (j, alternative) in alternatives.iter().enumerate() {
+        let one = predicate(words, alternative).map_err(|reason| match disjoined {
+            true => format!("disjunct {}: {reason}", j + 1),
+            false => reason,
+        })?;
+        if let Some(previous) = parsed.first() {
+            if !std::ptr::eq(one.word, previous.word) {
+                return Err("a disjunction must compare one word: its alternatives read different words".into());
+            }
+        }
+        parsed.push(one);
+    }
+    Ok(parsed)
+}
+
 fn query_named<'a>(
     words: &'a Words<'a>,
     tokens: &[Token],
     suffix: &str,
 ) -> Result<Obligation<'a>, String> {
-    let Predicate {
-        word,
-        mask,
-        constant,
-        comparison,
-    } = predicate(words, tokens)?;
+    let parsed = predicate_group(words, tokens)?;
+    // Every alternative reads the same word; `predicate_group` enforces it.
+    let word = parsed[0].word;
     // The word's key in `words` is the same lifetime as the map itself.
     let word_name = words
         .iter()
@@ -491,19 +547,26 @@ fn query_named<'a>(
         .ok_or_else(|| "unknown word".to_owned())?;
     let bits = word.bits;
     let literal = |value: u64| format!("(_ bv{value} {bits})");
-    let a = mask.map_or_else(|| "x".to_owned(), |mask| format!("(bvand x {})", literal(mask)));
-    let b = literal(constant);
-    let compare = match (comparison, word.prim.starts_with('i')) {
-        (Comparison::Eq, _) => "=",
-        (Comparison::Ne, _) => "distinct",
-        (Comparison::Lt, true) => "bvslt",
-        (Comparison::Lt, false) => "bvult",
-        (Comparison::Le, true) => "bvsle",
-        (Comparison::Le, false) => "bvule",
-        (Comparison::Gt, true) => "bvsgt",
-        (Comparison::Gt, false) => "bvugt",
-        (Comparison::Ge, true) => "bvsge",
-        (Comparison::Ge, false) => "bvuge",
+    let atom = |p: &Predicate| {
+        let a = p.mask.map_or_else(|| "x".to_owned(), |mask| format!("(bvand x {})", literal(mask)));
+        let b = literal(p.constant);
+        let compare = match (p.comparison, word.prim.starts_with('i')) {
+            (Comparison::Eq, _) => "=",
+            (Comparison::Ne, _) => "distinct",
+            (Comparison::Lt, true) => "bvslt",
+            (Comparison::Lt, false) => "bvult",
+            (Comparison::Le, true) => "bvsle",
+            (Comparison::Le, false) => "bvule",
+            (Comparison::Gt, true) => "bvsgt",
+            (Comparison::Gt, false) => "bvugt",
+            (Comparison::Ge, true) => "bvsge",
+            (Comparison::Ge, false) => "bvuge",
+        };
+        format!("({compare} {a} {b})")
+    };
+    let compare = match parsed.as_slice() {
+        [one] => atom(one),
+        many => many.iter().map(atom).collect::<Vec<_>>().join(" "),
     };
     let mut writes = BTreeSet::new();
     for &update in &word.writes {
@@ -524,11 +587,17 @@ fn query_named<'a>(
         writes.insert(format!("(= y {term})"));
     }
     let writes = writes.into_iter().collect::<Vec<_>>().join(" ");
+    // A multi-alternative definition writes an SMT or; the single one is the
+    // comparison itself, whose shape existing sinks read as before.
+    let body = match parsed.len() {
+        1 => compare,
+        _ => format!("(or {compare})"),
+    };
     // Suffixing the definition keeps each obligation's predicate name its
     // own inside a shared session; the standalone session keeps the old
     // `inv` name.
     let name = suffix.to_owned();
-    let definition = format!("(define-fun {name} ((x (_ BitVec {bits}))) Bool ({compare} {a} {b}))");
+    let definition = format!("(define-fun {name} ((x (_ BitVec {bits}))) Bool {body})");
     let common = format!("(declare-const x (_ BitVec {bits}))\n(declare-const y (_ BitVec {bits}))");
     Ok(Obligation {
         word: word_name,
@@ -649,6 +718,45 @@ mod tests {
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
             assert!(findings[0].message.contains(expected), "{src}: {findings:?}");
         }
+    }
+
+    #[test]
+    fn a_disjunction_of_same_word_comparisons_is_one_predicate() {
+        let src = "shared x: u8 = 0; proc p { fetch x += 1; } invariant ok: x == 255 || x < 255;";
+        let program = parse(src);
+        let words = lower_program(&program).unwrap();
+        let goal = query_named(&words, &program.invariants[0].expr, "inv").unwrap();
+        assert!(
+            goal.declarations
+                .contains("(define-fun inv ((x (_ BitVec 8))) Bool (or (= x (_ bv255 8)) (bvult x (_ bv255 8))))"),
+            "{}",
+            goal.declarations
+        );
+        let refused = "shared x: u8 = 0; shared y: u8 = 0; proc p { } invariant bad: x == 0 || y == 0;";
+        let program = parse(refused);
+        let words = lower_program(&program).unwrap();
+        let reason = match query_named(&words, &program.invariants[0].expr, "inv") {
+            Err(reason) => reason,
+            Ok(_) => panic!("a disjunction over two words must be refused"),
+        };
+        assert!(reason.contains("a disjunction must compare one word"), "{reason}");
+    }
+
+    #[test]
+    fn a_disjunction_is_proved_as_an_invariant_by_z3() {
+        let src = "
+            shared x: u8 = 0;
+            proc p { loop { fetch x += 1; } }
+            invariant wrap_or_below: x == 255 || x < 255;
+        ";
+        let program = parse(src);
+        if !danger_rt::engines::smt_induction::z3_available() {
+            eprintln!("z3 unavailable, skipping live solver cases");
+            return;
+        }
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
     }
 
     #[test]

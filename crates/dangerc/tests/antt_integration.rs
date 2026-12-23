@@ -244,7 +244,7 @@ fn unsupported_predicate_names_the_gap_and_cannot_become_a_proof() {
     p.write("model.dg", &EVEN.replace("(x & 1) == 0", "x >= 0 || false"));
     let text = p.prove(false);
     assert!(
-        text.contains("AnTT lowering unsupported") && text.contains("compound predicates"),
+        text.contains("cannot prove") && text.contains("expected a comparison"),
         "{text}"
     );
     assert!(

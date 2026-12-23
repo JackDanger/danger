@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{FetchOp, Program};
-use crate::formal::unbounded::{self, Comparison, Predicate, Update};
+use crate::formal::unbounded::{self, Update};
 use crate::formal::Finding;
 
 const IMPORTS: &str = "\
@@ -117,8 +117,8 @@ impl Generated {
                         }
                     }
                     tokens => {
-                        let p = match unbounded::predicate(words, tokens) {
-                            Ok(p) => p,
+                        let group = match unbounded::predicate_group(words, tokens) {
+                            Ok(group) => group,
                             Err(reason) => {
                                 findings.push(Finding::error(
                                     module,
@@ -132,8 +132,9 @@ impl Generated {
                                 continue;
                             }
                         };
+                        let p = &group[0];
                         emit(format!("abbrev {stem} : ℕ → Bool"));
-                        emit(format!("{stem} x = {}", compare(&p)));
+                        emit(format!("{stem} x = {}", unbounded::antt_compare_group(&group)));
                         if p.word.bits == 8 {
                             updates.extend(p.word.writes.iter().copied().map(byte_update));
                         } else {
@@ -208,29 +209,6 @@ impl Generated {
             }
         }
         out
-    }
-}
-
-fn compare(p: &Predicate<'_>) -> String {
-    let mut a = p
-        .mask
-        .map_or_else(|| "x".to_owned(), |mask| format!("(bit_and x {mask})"));
-    let mut b = p.constant.to_string();
-    // Rotating both sides by half the modulus turns signed order into
-    // unsigned order. Do this after masking, including for i64::MIN.
-    if p.word.prim.starts_with('i') && !matches!(p.comparison, Comparison::Eq | Comparison::Ne) {
-        let modulus = 1u128 << p.word.bits;
-        let half = modulus / 2;
-        a = format!("(({a} + {half}) % {modulus})");
-        b = ((u128::from(p.constant) + half) % modulus).to_string();
-    }
-    match p.comparison {
-        Comparison::Eq => format!("eqb {a} {b}"),
-        Comparison::Ne => format!("not (eqb {a} {b})"),
-        Comparison::Lt => format!("ltb {a} {b}"),
-        Comparison::Le => format!("leb {a} {b}"),
-        Comparison::Gt => format!("ltb {b} {a}"),
-        Comparison::Ge => format!("leb {b} {a}"),
     }
 }
 
