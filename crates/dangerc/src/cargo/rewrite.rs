@@ -1913,6 +1913,10 @@ fn rewrite_hcl_edit(text: &str) -> String {
         "                '\\n' => newline::<Input<'_>, winnow::error::ErrMode<ContextError>>\n                    .value(ObjectValueTerminator::Newline)",
     )
     .replace(
+        "                    line_ending\n",
+        "                    line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>\n",
+    )
+    .replace(
         "            ',' => empty.value(Trailer::Comma),\n            '.' => cut_tag(\"..\").value(Trailer::Ellipsis),\n            _ => fail,",
         "            ',' => empty::<Input<'_>, winnow::error::ErrMode<ContextError>>.value(Trailer::Comma),\n            '.' => cut_tag(\"..\").value(Trailer::Ellipsis),\n            _ => fail::<Input<'_>, Trailer, winnow::error::ErrMode<ContextError>>,",
     )
@@ -1942,7 +1946,7 @@ fn rewrite_hcl_edit(text: &str) -> String {
     )
     .replace(
         "        opt((elements(literal), line_ending.with_span()).map(",
-        "        opt::<Input<'_>, Template, winnow::error::ErrMode<ContextError>, _>((elements(literal), line_ending.with_span()).map(",
+        "        opt::<Input<'_>, Template, winnow::error::ErrMode<ContextError>, _>((elements(literal), line_ending::<Input<'_>, winnow::error::ErrMode<ContextError>>.with_span()).map(",
     )
     .replace(
         "            |(mut elements, (line_ending, line_ending_span))| {",
