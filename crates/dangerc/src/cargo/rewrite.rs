@@ -952,6 +952,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_clap_flatten(&rewritten);
         let rewritten = rewrite_clap_partial_eq(&rewritten);
         let rewritten = rewrite_block_buffer_struct_bounds(&rewritten);
+        let rewritten = rewrite_non_extern_no_mangle(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
         let rewritten = rewrite_either_hrtb_iters(&rewritten);
         let rewritten = rewrite_aho_corasick_teddy(&rewritten);
@@ -1701,6 +1702,49 @@ where
         out = out
             .replace("        Self::Reader { core, buffer }", "        XofReaderCoreWrapper { core, buffer }")
             .replace("        Self::Reader {\n", "        XofReaderCoreWrapper {\n");
+    }
+    out
+}
+
+/// Rattle rejects `#[no_mangle]` on non-`extern "C"` functions (`ExportWithoutExtern`),
+/// whereas Rust profiling kernels commonly annotate `pub fn` with `#[no_mangle]`.
+/// Strip `#[no_mangle]` only when the immediately following item is a non-`extern` `fn`.
+fn rewrite_non_extern_no_mangle(text: &str) -> String {
+    if text.contains("fn rewrite_non_extern_no_mangle") || !text.contains("#[no_mangle]") {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed == "#[no_mangle]" {
+            let mut j = i + 1;
+            let mut is_non_extern_fn = false;
+            while j < lines.len() {
+                let next = lines[j].trim();
+                if next.is_empty() || next.starts_with("#[") || next.starts_with("//") {
+                    j += 1;
+                    continue;
+                }
+                if (next.starts_with("pub fn ")
+                    || next.starts_with("pub(crate) fn ")
+                    || next.starts_with("fn ")
+                    || next.starts_with("unsafe fn ")
+                    || next.starts_with("pub unsafe fn "))
+                    && !next.contains("extern ")
+                {
+                    is_non_extern_fn = true;
+                }
+                break;
+            }
+            if is_non_extern_fn {
+                i += 1;
+                continue;
+            }
+        }
+        out.push_str(lines[i]);
+        i += 1;
     }
     out
 }
