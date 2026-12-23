@@ -1654,6 +1654,7 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("BitError: ParserError<Bits<Input>>,")
             && !text.contains("pub fn pattern<Input, Output, Count, Error: ParserError<Bits<Input>>>(")
             && !text.contains("any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),")
+            && !text.contains("any.verify(move |t: &<Input as Stream>::Token| set.contains_token(t.clone())),")
             && !text.contains("version_needed,"))
     {
         return text.to_string();
@@ -1715,6 +1716,10 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         (
             "        any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),",
             "        any::<Input, Error>.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),",
+        ),
+        (
+            "        any.verify(move |t: &<Input as Stream>::Token| set.contains_token(t.clone())),",
+            "        any::<Input, Error>.verify(move |t: &<Input as Stream>::Token| set.contains_token(t.clone())),",
         ),
     ];
     let mut out = text.to_string();
