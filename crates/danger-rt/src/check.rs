@@ -650,7 +650,7 @@ impl<M: Model> Explorer<M> {
             let current = cursor;
             cursor += 1;
             let state_rc = self.state(current)?;
-            let state: &M::State = &*state_rc;
+            let state: &M::State = &state_rc;
             if current != 0 && !self.constraints.iter().all(|c| (c.holds)(state)) {
                 if let Some(live) = &mut self.liveness {
                     self.outside.insert(current);
@@ -735,7 +735,7 @@ impl<M: Model> Explorer<M> {
                         }
                     };
                     for refinement in &self.refinements {
-                        if let Err(why) = refinement.check_step(&state, &next) {
+                        if let Err(why) = refinement.check_step(state, &next) {
                             println!(
                                 "\n{} VIOLATED: `{}`: {why}\n  (in the step {} takes from {})",
                                 refinement.kind(),
