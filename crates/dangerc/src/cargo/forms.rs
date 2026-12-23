@@ -1732,12 +1732,14 @@ fn try_parse_nonnull_wrapper(
     ))
 }
 
+type ClonedImpl = (Option<(usize, usize)>, usize, String, usize);
+
 fn try_clone_nonnull_dyn_impl(
     tokens: &Tokens,
     impl_kw: usize,
     limit: usize,
     wrappers: &HashSet<String>,
-) -> Option<(Option<(usize, usize)>, usize, String, usize)> {
+) -> Option<ClonedImpl> {
     let gen_open = impl_kw + 1;
     if !tokens.is_punct(gen_open, b'<') {
         return None;
