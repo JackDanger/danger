@@ -1650,6 +1650,7 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
             && !text.contains("#[unsafe_target_feature(")
             && !text.contains("type Owned: OwnedToRef<Borrowed<'a> = Self>")
+            && !text.contains("fn get_full_mut2<Q>(&mut self, key: &Q)")
             && !text.contains("version_needed,"))
     {
         return text.to_string();
@@ -1687,6 +1688,10 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         (
             "    type Owned: OwnedToRef<Borrowed<'a> = Self>\n    where\n        Self: 'a;",
             "    type Owned: OwnedToRef<Borrowed<'a> = Self>;",
+        ),
+        (
+            "    fn get_full_mut2<Q>(&mut self, key: &Q) -> Option<(usize, &mut Self::Key, &mut Self::Value)>\n    where\n        Self::Key: Borrow<Q>,\n        Q: Eq + ?Sized;",
+            "    fn get_full_mut2<Q>(&mut self, key: Q) -> Option<(usize, &mut Self::Key, &mut Self::Value)>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<Self::Key>;",
         ),
     ];
     let mut out = text.to_string();
