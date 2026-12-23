@@ -1745,9 +1745,45 @@ fn rewrite_winnow_bits_trace(text: &str) -> String {
             && !text.contains("impl_partial_eq!(Bytes,")
             && !text.contains("impl_partial_eq!(BStr,")
             && !text.contains("empty.value(self.clone()).parse_next(input)")
-            && !text.contains("let e = e.into_inner().unwrap_or_else(|_err| {"))
+            && !text.contains("let e = e.into_inner().unwrap_or_else(|_err| {")
+            && !text.contains("alt(((one_of('1'..='9'), digit0).void(), one_of('0').void()))"))
     {
         return text.to_string();
+    }
+    if text.contains("alt(((one_of('1'..='9'), digit0).void(), one_of('0').void()))") {
+        return text
+            .replace(
+                "alt(((one_of('1'..='9'), digit0).void(), one_of('0').void()))",
+                "alt::<Input, (), Error, _>(((one_of::<Input, _, Error>('1'..='9'), digit0::<Input, Error>).void(), one_of::<Input, _, Error>('0').void()))",
+            )
+            .replace(
+                "alt(((sign, one_of('1'..='9'), digit0).void(), one_of('0').void()))",
+                "alt::<Input, (), Error, _>(((sign, one_of::<Input, _, Error>('1'..='9'), digit0::<Input, Error>).void(), one_of::<Input, _, Error>('0').void()))",
+            )
+            .replace(
+                "let sign = opt(dispatch! {any.map(AsChar::as_char);\n            '+' => empty.value(true),\n            '-' => empty.value(false),\n            _ => fail,\n        });",
+                "let sign = opt::<Input, bool, Error, _>(dispatch! {any::<Input, Error>.map(AsChar::as_char);\n            '+' => empty::<Input, Error>.value(true),\n            '-' => empty::<Input, Error>.value(false),\n            _ => fail::<Input, bool, Error>,\n        });",
+            )
+            .replace(
+                "dispatch! {opt(peek(any).map(AsChar::as_char));",
+                "dispatch! {opt(peek(any::<I, E>).map(AsChar::as_char));",
+            )
+            .replace(
+                "Some('+') | Some('-') => (any, take_unsigned_float_or_exceptions).void(),",
+                "Some('+') | Some('-') => (any::<I, E>, take_unsigned_float_or_exceptions::<I, E>).void(),",
+            )
+            .replace(
+                "Some('.') => ('.', digit1, take_exp).void(),",
+                "Some('.') => ('.', digit1::<I, E>, take_exp::<I, E>).void(),",
+            )
+            .replace(
+                "_ => (digit1, opt(('.', opt(digit1))), take_exp).void(),",
+                "_ => (digit1::<I, E>, opt(('.', opt(digit1::<I, E>))), take_exp::<I, E>).void(),",
+            )
+            .replace(
+                "Some('E') | Some('e') => (one_of(['e', 'E']), opt(one_of(['+', '-'])), digit1).void(),",
+                "Some('E') | Some('e') => (one_of::<I, _, E>(['e', 'E']), opt(one_of::<I, _, E>(['+', '-'])), digit1::<I, E>).void(),",
+            );
     }
     if text.contains("empty.value(self.clone()).parse_next(input)") {
         return text.replace(
@@ -1756,10 +1792,11 @@ fn rewrite_winnow_bits_trace(text: &str) -> String {
         );
     }
     if text.contains("let e = e.into_inner().unwrap_or_else(|_err| {") {
-        return text.replace(
-            "                let e = e.into_inner().unwrap_or_else(|_err| {\n                    panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\")\n                });",
-            "                let e = match e.into_inner() {\n                    Ok(e) => e,\n                    Err(_err) => panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\"),\n                };",
-        );
+        return text
+            .replace(
+                "        let (o, _) = (self.by_ref(), crate::combinator::eof)\n            .parse_next(&mut input)\n            .map_err(|e| {\n                let e = e.into_inner().unwrap_or_else(|_err| {\n                    panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\")\n                });\n                ParseError::new(input, start, e)\n            })?;\n        Ok(o)",
+                "        let o = match self.parse_next(&mut input) {\n            Ok(o) => o,\n            Err(e) => {\n                let e = match e.into_inner() {\n                    Ok(e) => e,\n                    Err(_err) => panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\"),\n                };\n                return Err(ParseError::new(input, start, e));\n            }\n        };\n        match crate::combinator::eof::<I, E>.parse_next(&mut input) {\n            Ok(_) => Ok(o),\n            Err(e) => {\n                let e = match e.into_inner() {\n                    Ok(e) => e,\n                    Err(_err) => panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\"),\n                };\n                Err(ParseError::new(input, start, e))\n            }\n        }",
+            );
     }
     if text.contains("impl_partial_eq!(Bytes,") || text.contains("impl_partial_eq!(BStr,") {
         let mut out = text.to_string();
