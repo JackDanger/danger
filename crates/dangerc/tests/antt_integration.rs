@@ -241,7 +241,7 @@ fn refuse_project_changes_between_proof_and_explorer_publication() {
 #[test]
 fn unsupported_predicate_names_the_gap_and_cannot_become_a_proof() {
     let p = Project::new();
-    p.write("model.dg", &EVEN.replace("(x & 1) == 0", "x >= 0 && false"));
+    p.write("model.dg", &EVEN.replace("(x & 1) == 0", "x >= 0 || false"));
     let text = p.prove(false);
     assert!(
         text.contains("AnTT lowering unsupported") && text.contains("compound predicates"),
