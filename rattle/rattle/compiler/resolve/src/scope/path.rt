@@ -501,6 +501,10 @@ impl<'a> Scope<'a> {
             return Err((segment.name().span(), Error::Unsized));
         }
 
+        if let Some(cow_ty) = self.try_cow_custom_dst(types, written, segment)? {
+            return done(cow_ty);
+        }
+
         let (item, shape) = self.in_form(written, segment)?;
         let owner = match item.kind() {
             ItemKind::Type(_) => Owner::Type(item),
@@ -546,6 +550,67 @@ impl<'a> Scope<'a> {
 
         let (owner, shape) = (Owner::Type(item), Some(Shape::Dyn));
         self.start_arguments(types, owner, tailed.segment, Omitted::Defaults, None, shape)
+    }
+
+    fn try_cow_custom_dst(
+        &mut self,
+        types: &mut Inference,
+        written: &'a Item,
+        segment: Segment<'a>,
+    ) -> Outcome<Option<Ty>>
+        requires ready { IsReady self.old types.old }
+        requires item { IsOneOf (items_of self.old) written.now }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        let cow_mod = base::ItemId::root("std").child("borrow").child("cow");
+        let cow_id = cow_mod.child("Cow");
+        let origin_id = self.alias_form_origin(written.id()).unwrap_or(written.id());
+        if origin_id != cow_id {
+            return Ok(None);
+        }
+        let syntax::SegmentArguments::Angle(args) = segment.arguments() else {
+            return Ok(None);
+        };
+        if args.len() != 2 {
+            return Ok(None);
+        }
+        let (syntax::GenericArgument::Lifetime(lt_arg), syntax::GenericArgument::Type(ty_arg)) =
+            (args.element(0), args.element(1))
+        else {
+            return Ok(None);
+        };
+        let Some((dst, elem)) = self.custom_dst(types, ty_arg) else {
+            return Ok(None);
+        };
+        let ref_id = custom_dst_ref_id();
+        let alias_id = cow_mod.child("CowCustomDst");
+        if self.items().find_known(ref_id).is_none() {
+            return Ok(None);
+        }
+        let Ok(alias_item) = self.item(alias_id) else {
+            return Ok(None);
+        };
+        let &ItemKind::Alias(aliased) = alias_item.kind() else {
+            return Ok(None);
+        };
+        let lt = self.lifetime(lt_arg)?;
+        let ref_ty = types.make(Head::Named(ref_id), &[lt], &[dst, elem]);
+        self.note_stand_ins_of(alias_item);
+        let mut arguments = Arguments::new();
+        arguments.extend(&[ref_ty]);
+        let expanded = self.expand_alias(
+            types,
+            alias_item,
+            aliased,
+            segment.name().span(),
+            &[],
+            &mut arguments,
+        )?;
+        Ok(Some(expanded))
     }
 
     fn expand_alias(
