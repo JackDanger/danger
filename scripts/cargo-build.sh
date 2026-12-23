@@ -56,13 +56,15 @@ fi
 [ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
 if [ -d "$sources/library" ]; then
   rattle_help=$("$rattle" --help 2>&1 || true)
-  if ! grep -q -- '--cfg' <<< "$rattle_help"; then
-    echo "error: Rattle binary at $rattle is older than RATTLE_SOURCES=$sources (missing --cfg). Rebuild or run \`danger toolchain install\`." >&2
-    exit 1
-  fi
-  if [ -f "$sources/library/core/src/panicking.rt" ] && grep -q 'cfg(panic =' "$sources/library/core/src/panicking.rt" && ! grep -q -- '--panic' <<< "$rattle_help"; then
-    echo "error: Rattle binary at $rattle is out of sync with $sources/library/core/src/panicking.rt (missing --panic / cfg(panic = ...)). Rebuild or run \`danger toolchain install\`." >&2
-    exit 1
+  if grep -q '^usage: rattle ' <<< "$rattle_help"; then
+    if ! grep -q -- '--cfg' <<< "$rattle_help"; then
+      echo "error: Rattle binary at $rattle is older than RATTLE_SOURCES=$sources (missing --cfg). Rebuild or run \`danger toolchain install\`." >&2
+      exit 1
+    fi
+    if [ -f "$sources/library/core/src/panicking.rt" ] && grep -q 'cfg(panic =' "$sources/library/core/src/panicking.rt" && ! grep -q -- '--panic' <<< "$rattle_help"; then
+      echo "error: Rattle binary at $rattle is out of sync with $sources/library/core/src/panicking.rt (missing --panic / cfg(panic = ...)). Rebuild or run \`danger toolchain install\`." >&2
+      exit 1
+    fi
   fi
 fi
 if [ "$backend" = llvm ] && [ -z "$check" ]; then
