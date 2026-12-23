@@ -1648,6 +1648,8 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("std::any::type_name::<A>()")
             && !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
+            && !text.contains("#[unsafe_target_feature(")
+            && !text.contains("type Owned: OwnedToRef<Borrowed<'a> = Self>")
             && !text.contains("version_needed,"))
     {
         return text.to_string();
@@ -1680,6 +1682,11 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         (
             "        assert_eq!(\n            version_needed,\n            Vec::<&str>::new(),",
             "        assert!(\n            version_needed.is_empty(),",
+        ),
+        ("#[unsafe_target_feature(\"avx2\")]\n", ""),
+        (
+            "    type Owned: OwnedToRef<Borrowed<'a> = Self>\n    where\n        Self: 'a;",
+            "    type Owned: OwnedToRef<Borrowed<'a> = Self>;",
         ),
     ];
     let mut out = text.to_string();
