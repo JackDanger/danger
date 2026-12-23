@@ -2665,8 +2665,11 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
         };
         let body_close = tokens.partner[body_open];
 
-        // Find visibility before `trait`.
+        // Find visibility and optional `unsafe` before `trait`.
         let mut vis_start = i;
+        if vis_start > 0 && tokens.is_ident(vis_start - 1, "unsafe") {
+            vis_start -= 1;
+        }
         if vis_start > 0 && tokens.is_ident(vis_start - 1, "pub") {
             vis_start -= 1;
         } else if vis_start > 1
