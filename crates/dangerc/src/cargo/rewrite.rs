@@ -1651,6 +1651,9 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("#[unsafe_target_feature(")
             && !text.contains("type Owned: OwnedToRef<Borrowed<'a> = Self>")
             && !text.contains("pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q)")
+            && !text.contains("BitError: ParserError<Bits<Input>>,")
+            && !text.contains("pub fn pattern<Input, Output, Count, Error: ParserError<Bits<Input>>>(")
+            && !text.contains("any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),")
             && !text.contains("version_needed,"))
     {
         return text.to_string();
@@ -1700,6 +1703,18 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         (
             "    pub(crate) fn get_mut<Q: ?Sized>(&mut self, k: &Q) -> Option<&mut V>\n    where\n        K: Borrow<Q>,\n        Q: Eq,\n    {\n        for (index, existing) in self.keys.iter().enumerate() {\n            if existing.borrow() == k {",
             "    pub(crate) fn get_mut<Q>(&mut self, k: Q) -> Option<&mut V>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<K>,\n    {\n        for (index, existing) in self.keys.iter().enumerate() {\n            if std::lang::rust::collections::LooseEquivalent::equivalent(&k, existing) {",
+        ),
+        (
+            "    ByteError: ParserError<Input> + ErrorConvert<BitError>,\n    BitError: ParserError<Bits<Input>>,\n    Input: Stream<Token = u8> + Clone,\n    ParseNext: Parser<Input, Output, ByteError>,",
+            "    Input: Stream<Token = u8> + Clone,\n    ByteError: ParserError<Input> + ErrorConvert<BitError>,\n    BitError: ParserError<Bits<Input>>,\n    ParseNext: Parser<Input, Output, ByteError>,",
+        ),
+        (
+            "pub fn pattern<Input, Output, Count, Error: ParserError<Bits<Input>>>(\n    pattern: Output,\n    count: Count,\n) -> impl Parser<Bits<Input>, Output, Error>\nwhere\n    Input: Stream<Token = u8> + StreamIsPartial + Clone,",
+            "pub fn pattern<Input, Output, Count, Error>(\n    pattern: Output,\n    count: Count,\n) -> impl Parser<Bits<Input>, Output, Error>\nwhere\n    Input: Stream<Token = u8> + Clone + StreamIsPartial,\n    Error: ParserError<Bits<Input>>,",
+        ),
+        (
+            "        any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),",
+            "        any::<Input, Error>.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),",
         ),
     ];
     let mut out = text.to_string();
