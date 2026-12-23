@@ -1463,9 +1463,12 @@ fn scan_nonnull_dyn_wrappers(
             continue;
         }
         if tokens.is_ident(idx, "impl") {
-            if let Some((insert_at, cloned, next)) =
+            if let Some((drop_where, insert_at, cloned, next)) =
                 try_clone_nonnull_dyn_impl(tokens, idx, to, &found)
             {
+                if let Some((ws, we)) = drop_where {
+                    edits.push((ws, we, String::new()));
+                }
                 edits.push((insert_at, insert_at, cloned));
                 idx = next;
                 continue;
@@ -1586,6 +1589,17 @@ fn try_parse_nonnull_wrapper(
          {visibility}struct {dyn_name}<{lt}, __DgD> {{\n\
              {ptr_vis}{ptr_name}: core::ptr::NonNullDyn<__DgD>,\n\
              {ph_vis}{ph_name}: core::marker::PhantomData<&{lt} ()>,\n\
+         }}\n\
+         impl<{lt}, __DgT, __DgD> core::object::FromSized<{name}<{lt}, __DgT>> for {dyn_name}<{lt}, __DgD> {{\n\
+             type Value = __DgT;\n\
+             type Bounds = __DgD;\n\
+             #[inline]\n\
+             fn from_sized(source: {name}<{lt}, __DgT>, table: core::object::Table<__DgT, __DgD>) -> {dyn_name}<{lt}, __DgD> {{\n\
+                 {dyn_name} {{\n\
+                     {ptr_name}: core::object::FromSized::from_sized(source.{ptr_name}, table),\n\
+                     {ph_name}: core::marker::PhantomData,\n\
+                 }}\n\
+             }}\n\
          }}"
     );
     Some((
@@ -1603,7 +1617,7 @@ fn try_clone_nonnull_dyn_impl(
     impl_kw: usize,
     limit: usize,
     wrappers: &HashSet<String>,
-) -> Option<(usize, String, usize)> {
+) -> Option<(Option<(usize, usize)>, usize, String, usize)> {
     let gen_open = impl_kw + 1;
     if !tokens.is_punct(gen_open, b'<') {
         return None;
@@ -1828,7 +1842,10 @@ fn try_clone_nonnull_dyn_impl(
         cur = e;
     }
     cloned.push_str(&tokens.text[cur..impl_end]);
-    Some((impl_end, cloned, body_close + 1))
+    let drop_where = where_kw
+        .filter(|_| other_where.is_empty() && parsed.type_lt_bounds.is_empty())
+        .map(|wk| (tokens.list[wk].start, tokens.list[body_open].start));
+    Some((drop_where, impl_end, cloned, body_close + 1))
 }
 
 /// Rewrites map-lookup forwarding methods and `Index`/`IndexMut` impls of the form
