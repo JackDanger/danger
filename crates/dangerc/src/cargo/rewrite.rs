@@ -2143,11 +2143,42 @@ fn rewrite_hcl_rs_edit(text: &str) -> String {
             && !text.contains("value.if_expr.cond_expr.into()")
             && !text.contains(".swap_remove(key)")
             && !text.contains("Box<RefCell<dyn ScanEventHandler>>")
+            && !text.contains("self.to_bits().signed()")
+            && !text.contains("rlo.signed().wrapping_neg().unsigned()")
+            && !text.contains("type SignedInt: Int\n")
             && !text.contains("\nextern {\n"))
     {
         return text.to_string();
     }
     text.replace("\nextern {\n", "\nextern \"C\" {\n")
+    .replace(
+        "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
+        "    type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
+    )
+    .replace(
+        "self.to_bits().signed()",
+        "Self::SignedInt::from_unsigned(self.to_bits())",
+    )
+    .replace(
+        "rlo = rlo.signed().wrapping_neg().unsigned();",
+        "rlo = rlo.wrapping_neg();",
+    )
+    .replace(
+        "rhi = rhi.signed().wrapping_neg().unsigned() - IntTy::<F>::from(rlo != zero);",
+        "rhi = rhi.wrapping_neg() - IntTy::<F>::from(rlo != zero);",
+    )
+    .replace(
+        "let mut i: F::SignedInt = rhi.signed();",
+        "let mut i: F::SignedInt = F::SignedInt::from_unsigned(rhi);",
+    )
+    .replace(
+        "i = iu.signed();",
+        "i = F::SignedInt::from_unsigned(iu);",
+    )
+    .replace(
+        "i = (((rhi >> d) | sticky) << d).signed();",
+        "i = F::SignedInt::from_unsigned(((rhi >> d) | sticky) << d);",
+    )
     .replace(
         "scan_emitter: Option<Box<RefCell<dyn ScanEventHandler>>>,",
         "scan_emitter: Option<RefCell<Box<dyn ScanEventHandler>>>,",
