@@ -211,10 +211,34 @@ pub(super) fn unsized_deref<'a>(
         && !scope.has_unsized_self
         && scope.settings().unsized_syntax
         && let Some(output) = only_output(written)
-        && scope.is_text_or_slice(output)
         && let Some(&idx_ty) = types.children(bound.ty).get(1)
     {
-        return Ok(Some(index_to(scope, types, self_ty, idx_ty, output)?));
+        if scope.is_text_or_slice(output) {
+            return Ok(Some(index_to(scope, types, self_ty, idx_ty, output)?));
+        }
+        if let Some((dst, elem)) = scope.custom_dst(types, output) {
+            let trait_id = ItemId::root("core")
+                .child("ops")
+                .child("index")
+                .child("IndexCustomDst");
+            if scope.items().find_known(trait_id).is_some() {
+                return Ok(Some(TraitBound::new(
+                    scope.items(),
+                    types,
+                    trait_id,
+                    &[self_ty, idx_ty, dst, elem],
+                )));
+            }
+        }
+    }
+
+    if lang == Some(LangItem::IndexMut)
+        && !scope.has_unsized_self
+        && scope.settings().unsized_syntax
+        && let Some(&idx_ty) = types.children(bound.ty).get(1)
+        && let Some(mut_bound) = index_mut_custom_dst_to(scope, types, self_ty, idx_ty)?
+    {
+        return Ok(Some(mut_bound));
     }
 
     if lang == Some(LangItem::Deref)
@@ -492,6 +516,50 @@ fn only_target(written: syntax::Impl<'_>) -> Option<Type<'_>> {
         }
     }
     found
+}
+
+fn index_mut_custom_dst_to<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    self_ty: Ty,
+    idx_ty: Ty,
+) -> Outcome<Option<TraitBound>>
+    requires ready { IsReady scope.old types.old }
+    requires has { HasBoth types.old.table self_ty idx_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. IfSome it (IsBound (items_of scope.old) types.new.table)) }
+{
+    let ops_idx = ItemId::root("core").child("ops").child("index");
+    let idx_trait = ops_idx.child("IndexCustomDst");
+    let mut_trait = ops_idx.child("IndexMutCustomDst");
+    let items = scope.items();
+    if items.find_known(idx_trait).is_none() || items.find_known(mut_trait).is_none() {
+        return Ok(None);
+    }
+    let impls = scope.definitions().impls(Some(idx_trait), types.head(self_ty));
+    for &impl_id in impls.as_slice() {
+        let impl_item = items.present(impl_id);
+        let table = impl_item.own_table();
+        let Some(header) = items.present_impl(impl_id).implements() else {
+            continue;
+        };
+        if !may_match(table, items.present_impl(impl_id).self_ty(), types, self_ty) {
+            continue;
+        }
+        let children = table.children_at(header);
+        if children.len() < 4 || !may_match(table, children[1], types, idx_ty) {
+            continue;
+        }
+        let dst = crate::terms::Arguments::new().apply(types, table, children[2]);
+        let elem = crate::terms::Arguments::new().apply(types, table, children[3]);
+        return Ok(Some(TraitBound::new(
+            scope.items(),
+            types,
+            mut_trait,
+            &[self_ty, idx_ty, dst, elem],
+        )));
+    }
+    Ok(None)
 }
 
 fn has_impl(definitions: &Definitions, types: &Inference, lang: LangItem, ty: Ty) -> bool
