@@ -2141,11 +2141,13 @@ fn rewrite_hcl_rs_edit(text: &str) -> String {
         || (!text.contains("Conditional::new(value.cond_expr,")
             && !text.contains("Block::builder(value.ident)")
             && !text.contains("value.if_expr.cond_expr.into()")
-            && !text.contains(".swap_remove(key)"))
+            && !text.contains(".swap_remove(key)")
+            && !text.contains("\nextern {\n"))
     {
         return text.to_string();
     }
-    text.replace(
+    text.replace("\nextern {\n", "\nextern \"C\" {\n")
+    .replace(
         "Conditional::new(value.cond_expr, value.true_expr, value.false_expr)",
         "Conditional::new(value.cond_expr.clone(), value.true_expr.clone(), value.false_expr.clone())",
     )
