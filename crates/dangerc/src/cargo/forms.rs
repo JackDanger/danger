@@ -2631,9 +2631,10 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
             i = gen_close + 1;
             continue;
         }
-        // Parse `<'lt, Param: ?Sized>` or `<Param: ?Sized>`.
+        // Parse `<'lt, Param: ?Sized>` or `<Param: ?Sized>` (skip multi-type-param traits).
         let mut lt_prefix = String::new();
         let mut param_name: Option<String> = None;
+        let mut has_extra_param = false;
         let mut k = i + 3;
         while k < gen_close {
             if tokens.kind(k) == Some(Kind::Lifetime) {
@@ -2649,11 +2650,26 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
             }
             if tokens.kind(k) == Some(Kind::Ident) && k + 3 < gen_close && tokens.is_punct(k + 1, b':') {
                 param_name = Some(tokens.slice(k, k).to_string());
+                let mut m = k + 2;
+                let mut depth = 0usize;
+                while m < gen_close {
+                    if tokens.is_punct(m, b'<') {
+                        depth += 1;
+                    } else if tokens.is_punct(m, b'>') {
+                        depth = depth.saturating_sub(1);
+                    } else if depth == 0 && tokens.is_punct(m, b',') {
+                        if m + 1 < gen_close {
+                            has_extra_param = true;
+                        }
+                        break;
+                    }
+                    m += 1;
+                }
                 break;
             }
             k += 1;
         }
-        let Some(param) = param_name else {
+        let Some(param) = param_name.filter(|_| !has_extra_param) else {
             i = gen_close + 1;
             continue;
         };
