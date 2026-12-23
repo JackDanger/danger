@@ -949,6 +949,7 @@ impl Rewriter<'_> {
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
         let rewritten = rewrite_nonstatic_try_transmute(&rewritten);
         let rewritten = rewrite_iced_decoder(&rewritten);
+        let rewritten = rewrite_clap_flatten(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
         let rewritten = rewrite_either_hrtb_iters(&rewritten);
         let rewritten = rewrite_aho_corasick_teddy(&rewritten);
@@ -1594,6 +1595,43 @@ fn rewrite_iced_decoder(text: &str) -> String {
         );
     }
     text.to_string()
+}
+
+/// Rattle's `core::iter::Flatten<I, U>` takes the inner iterator `U` explicitly,
+/// whereas `clap_builder` writes Rust's single-parameter `Flatten<I>`.
+fn rewrite_clap_flatten(text: &str) -> String {
+    if text.contains("fn rewrite_clap_flatten") || !text.contains("Flatten<") {
+        return text.to_string();
+    }
+    let replacements = [
+        (
+            "Flatten<std::vec::IntoIter<Vec<AnyValue>>>",
+            "Flatten<std::vec::IntoIter<Vec<AnyValue>>, std::vec::IntoIter<AnyValue>>",
+        ),
+        (
+            "Flatten<Iter<'a, Vec<AnyValue>>>",
+            "Flatten<Iter<'a, Vec<AnyValue>>, Iter<'a, AnyValue>>",
+        ),
+        (
+            "Flatten<Iter<'_, Vec<AnyValue>>>",
+            "Flatten<Iter<'_, Vec<AnyValue>>, Iter<'_, AnyValue>>",
+        ),
+        (
+            "Flatten<Iter<'a, Vec<OsString>>>",
+            "Flatten<Iter<'a, Vec<OsString>>, Iter<'a, OsString>>",
+        ),
+        (
+            "Flatten<Iter<'_, Vec<OsString>>>",
+            "Flatten<Iter<'_, Vec<OsString>>, Iter<'_, OsString>>",
+        ),
+    ];
+    let mut out = text.to_string();
+    for (from, to) in replacements {
+        if out.contains(from) {
+            out = out.replace(from, to);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
