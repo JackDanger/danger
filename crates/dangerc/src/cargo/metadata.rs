@@ -682,4 +682,27 @@ mod tests {
         assert_eq!(graph.in_dependency_order(&["app 0.1.0".to_string()]), vec!["log 0.4.0", "app 0.1.0"]);
         assert_eq!(graph.node("log 0.4.0").features, vec!["std"]);
     }
+
+    #[test]
+    fn narrow_to_artifacts_preserves_deps_of_host_only_crates() {
+        let text = r#"{"packages": [
+            {"id": "app 0.1.0", "name": "app", "version": "0.1.0", "manifest_path": "/w/app/Cargo.toml", "edition": "2021",
+             "targets": [{"name": "app", "kind": ["lib"], "src_path": "/w/app/src/lib.rs"}]},
+            {"id": "pm2 1.0.0", "name": "proc-macro2", "version": "1.0.0", "manifest_path": "/v/pm2/Cargo.toml", "edition": "2021",
+             "targets": [{"name": "proc_macro2", "kind": ["lib"], "src_path": "/v/pm2/src/lib.rs"}]},
+            {"id": "ui 1.0.0", "name": "unicode-ident", "version": "1.0.0", "manifest_path": "/v/ui/Cargo.toml", "edition": "2021",
+             "targets": [{"name": "unicode_ident", "kind": ["lib"], "src_path": "/v/ui/src/lib.rs"}]}],
+            "resolve": {"root": "app 0.1.0", "nodes": [
+              {"id": "app 0.1.0", "features": [], "deps": []},
+              {"id": "pm2 1.0.0", "features": [], "deps": [
+                {"name": "unicode_ident", "pkg": "ui 1.0.0", "dep_kinds": [{"kind": null, "target": null}]}]},
+              {"id": "ui 1.0.0", "features": [], "deps": []}]}}"#;
+        let mut graph = Graph::read(&Json::parse(text).unwrap(), PathBuf::from("/w/app/Cargo.toml"), TargetPlatform::X86_64_LINUX).unwrap();
+        let mut artifacts = std::collections::HashMap::new();
+        artifacts.insert("app 0.1.0".to_string(), vec![]);
+        graph.narrow_to_artifacts(&artifacts);
+        let pm2_deps = graph.normal_deps("pm2 1.0.0");
+        assert_eq!(pm2_deps.len(), 1);
+        assert_eq!(pm2_deps[0].extern_name, "unicode_ident");
+    }
 }

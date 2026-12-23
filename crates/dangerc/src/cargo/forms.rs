@@ -3609,4 +3609,14 @@ pub(super) trait Io: Read + Write + Unpin + 'static {}
         assert!(out.contains("impl Write for Box<dyn Io + Send>"), "{out}");
         assert!(out.contains("self.as_ref().is_write_vectored()"), "{out}");
     }
+
+    #[test]
+    fn skips_multi_type_param_traits_in_unsized_param_scan() {
+        let input = r#"
+pub unsafe trait Cast<Src: ?Sized, Dst: ?Sized>: Project<Src, Dst> {}
+unsafe impl<T: ?Sized> Cast<T, [u8]> for AsBytesCast {}
+"#;
+        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        assert!(!out.contains("__DgSlice_Cast"), "multi-type-param trait should be skipped:\n{out}");
+    }
 }
