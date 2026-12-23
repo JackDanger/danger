@@ -11,13 +11,19 @@
 use danger_rt::engines::smt_induction::{prove_inductive, prove_inductive_batch, BatchObligation, SmtResult};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{FetchOp, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, StmtKind};
+use crate::ast::{FetchOp, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, StmtKind, Tokens};
 use crate::formal::Finding;
 use crate::lexer::{Kind, Token};
 
 pub(super) type Lowered<'a> = Result<Words<'a>, String>;
 
-type Grouped<'a> = BTreeMap<&'a str, (Vec<(usize, &'a crate::ast::Invariant)>, Vec<Obligation<'a>>)>;
+/// Every invariant's obligations, grouped by the word they read. One
+/// invariant may carry several obligations: a conjunction of one-word
+/// comparisons is one obligation per conjunct, and a single-word predicate
+/// is one. Conjoining per-conjunct proofs is exact: each conjunct reads one
+/// word, the transition relation covers every word's writers, and a step
+/// that keeps every conjunct keeps the conjunction.
+type Grouped<'a> = BTreeMap<&'a str, Vec<((usize, &'a crate::ast::Invariant), Vec<(usize, Tokens)>)>>;
 
 pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<&Lowered<'_>>) -> Vec<Finding> {
     let Some(lowered) = lowered else {
@@ -48,81 +54,125 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
         }
     };
 
-    // One obligation per invariant. Obligations over the same word share one
-    // solver session: each keeps its own define-fun and `push`/`pop` segment,
-    // so its queries and its verdict stay isolated, and a session only saves
-    // shared parsing and setup. Obligations that the session could not answer
-    // fall back to runs of their own, which report the counterexample.
+    // One obligation per invariant and conjunct. Obligations over the same
+    // word share one solver session: each keeps its own define-fun and
+    // `push`/`pop` segment, so its queries and its verdict stay isolated,
+    // and a session only saves shared parsing and setup. Obligations that
+    // the session could not answer fall back to runs of their own, which
+    // report the counterexample.
     let mut grouped: Grouped = BTreeMap::new();
     for (k, inv) in program.invariants.iter().enumerate() {
-        match query(words, &inv.expr) {
-            Ok(obligation) => {
-                let entry = grouped
-                    .entry(obligation.word)
-                    .or_insert_with(|| (Vec::new(), Vec::new()));
-                entry.0.push((k, inv));
-                entry.1.push(obligation);
-            }
+        let parts = conjoined(&inv.expr);
+        let word = match query_named(words, &parts[0].1, "inv") {
+            Ok(obligation) => obligation.word,
             Err(reason) => {
                 let line = inv.expr.first().map(|t| t.line);
                 return vec![Finding::error(module, "unbounded", line, format!("cannot prove: {reason}"))];
             }
-        }
+        };
+        let entry = grouped.entry(word).or_default();
+        entry.push(((k, inv), parts));
     }
     let mut findings = Vec::new();
-    for (invariants, queries) in grouped.into_values() {
-        if invariants.len() > 1 {
-            // A shared session for one word's obligations. The definitions
-            // take per-obligation names so one session holds them side by
-            // side; each keeps its own `push`/`pop` segment and its own
-            // answered pair, and nothing from one obligation informs another.
-            let rebuilt: Vec<Obligation<'_>> = invariants
-                .iter()
-                .map(|(k, inv)| query_named(words, &inv.expr, *k).expect("rebuilt from the same query"))
-                .collect();
-            let definitions = rebuilt
-                .iter()
-                .map(|q| q.definition.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let declarations = format!("{definitions}\n{}", rebuilt[0].common);
-            let batch: Vec<BatchObligation> = rebuilt
-                .iter()
-                .map(|q| BatchObligation {
-                    init: &q.initial,
-                    trans: &q.transition,
-                    inv_cur: &q.inv_cur,
-                    inv_next: &q.inv_next,
-                })
-                .collect();
-            let results = prove_inductive_batch("QF_BV", &declarations, &batch);
-            for (((k, inv), query), result) in invariants.into_iter().zip(rebuilt).zip(results) {
-                if result == SmtResult::Proved {
-                    let line = inv.expr.first().map(|t| t.line);
-                    findings.push(Finding::pass(
-                        module,
-                        "unbounded",
-                        line,
-                        format!(
-                            "invariant `{}` proved inductive under arbitrary sequences of atomic updates (z3, one session for {} obligations)",
-                            inv.name,
-                            queries.len()
-                        ),
-                    ));
-                } else {
-                    findings.extend(judge(module, inv, k, query.prove()));
-                }
-            }
-        } else {
-            for ((k, inv), query) in invariants.into_iter().zip(queries) {
-                findings.extend(judge(module, inv, k, query.prove()));
+    for obligations in grouped.into_values() {
+        // One solver session per word: every part's define-fun is declared
+        // once; each keeps its own `push`/`pop` segment and its own answered
+        // pair, and nothing from one obligation informs another.
+        let mut entries = Vec::new();
+        for ((k, inv), parts) in &obligations {
+            for (j, part) in parts {
+                entries.push((*k, *j, *inv, part));
             }
         }
+        // Everyone shares the plain `inv` name when the session holds one
+        // obligation; otherwise each takes its own suffixed define-fun.
+        let named = entries
+            .iter()
+            .map(|(k, j, inv, part)| {
+                let name = if entries.len() == 1 {
+                    "inv".to_owned()
+                } else {
+                    part_name(*k, *j)
+                };
+                query_named(words, part, &name).map(|obligation| (*inv, obligation))
+            })
+            .collect::<Result<Vec<_>, String>>();
+        let named = match named {
+            Ok(named) => named,
+            Err(reason) => {
+                let line = entries
+                    .first()
+                    .and_then(|(_, _, inv, _)| inv.expr.first().map(|t| t.line));
+                return vec![Finding::error(module, "unbounded", line, format!("cannot prove: {reason}"))];
+            }
+        };
+        let batch = named
+            .iter()
+            .map(|(_, q)| BatchObligation {
+                init: &q.initial,
+                trans: &q.transition,
+                inv_cur: &q.inv_cur,
+                inv_next: &q.inv_next,
+            })
+            .collect::<Vec<_>>();
+        let definitions = named
+            .iter()
+            .map(|(_, q)| q.definition.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let session = if named.len() > 1 {
+            let declarations = format!("{definitions}\n{}", named[0].1.common);
+            prove_inductive_batch("QF_BV", &declarations, &batch)
+        } else {
+            Vec::new()
+        };
+        let mut index = 0usize;
+        for ((k, inv), expected_parts) in &obligations {
+            let mut proved = true;
+            let mut why = String::new();
+            for part in 0..expected_parts.len() {
+                let verdict = session.get(index);
+                let result = match verdict {
+                    Some(SmtResult::Proved) => Ok(()),
+                    _ => named[index].1.clone().prove(),
+                };
+                if let Err(failure) = result {
+                    proved = false;
+                    why = match expected_parts.len() > 1 {
+                        true => format!("conjunct {}: ", part + 1),
+                        false => String::new(),
+                    } + failure.as_str();
+                }
+                index += 1;
+            }
+            findings.extend(judge(module, inv, *k, proved.then_some(()).ok_or(why), expected_parts.len() > 1));
+        }
+        continue;
     }
     findings
 }
 
-fn judge(module: &str, inv: &crate::ast::Invariant, k: usize, result: Result<(), String>) -> Vec<Finding> {
+/// Splits a predicate on top-level `&&`. Each sub-predicate must read one
+/// word on its own; `predicate()` still refuses anything deeper.
+pub(super) fn conjoined(expr: &[Token]) -> Vec<(usize, Tokens)> {
+    let components = crate::sugar::split_top(expr, "&&");
+    if components.len() <= 1 {
+        return vec![(0, expr.to_owned())];
+    }
+    components.into_iter().enumerate().collect()
+}
+
+fn part_name(k: usize, j: usize) -> String {
+    format!("inv_{k}_{j}")
+}
+
+fn judge(
+    module: &str,
+    inv: &crate::ast::Invariant,
+    k: usize,
+    result: Result<(), String>,
+    verbosed: bool,
+) -> Vec<Finding> {
     let _ = k;
     let line = inv.expr.first().map(|t| t.line);
     match result {
@@ -130,7 +180,16 @@ fn judge(module: &str, inv: &crate::ast::Invariant, k: usize, result: Result<(),
             module,
             "unbounded",
             line,
-            format!("invariant `{}` proved inductive under arbitrary sequences of atomic updates (z3)", inv.name),
+            match verbosed {
+                true => format!(
+                    "invariant `{}` proved inductive under arbitrary sequences of atomic updates, one solver session per conjunct (z3)",
+                    inv.name
+                ),
+                false => format!(
+                    "invariant `{}` proved inductive under arbitrary sequences of atomic updates (z3)",
+                    inv.name
+                ),
+            },
         )],
         Err(reason) => vec![Finding::error(
             module,
@@ -414,17 +473,10 @@ pub(super) fn predicate<'a>(words: &'a Words<'a>, predicate: &[Token]) -> Result
     })
 }
 
-fn query<'a>(
-    words: &'a Words<'a>,
-    tokens: &[Token],
-) -> Result<Obligation<'a>, String> {
-    query_named(words, tokens, usize::MAX)
-}
-
 fn query_named<'a>(
     words: &'a Words<'a>,
     tokens: &[Token],
-    suffix: usize,
+    suffix: &str,
 ) -> Result<Obligation<'a>, String> {
     let Predicate {
         word,
@@ -474,11 +526,8 @@ fn query_named<'a>(
     let writes = writes.into_iter().collect::<Vec<_>>().join(" ");
     // Suffixing the definition keeps each obligation's predicate name its
     // own inside a shared session; the standalone session keeps the old
-    // `inv` name unused (and never emitted with an index).
-    let name = match suffix {
-        usize::MAX => "inv".to_owned(),
-        k => format!("inv_{k}"),
-    };
+    // `inv` name.
+    let name = suffix.to_owned();
     let definition = format!("(define-fun {name} ((x (_ BitVec {bits}))) Bool ({compare} {a} {b}))");
     let common = format!("(declare-const x (_ BitVec {bits}))\n(declare-const y (_ BitVec {bits}))");
     Ok(Obligation {
@@ -555,7 +604,7 @@ mod tests {
         ",
         );
         let words = lower_program(&program).unwrap();
-        let goal = query(&words, &program.invariants[0].expr).unwrap();
+        let goal = query_named(&words, &program.invariants[0].expr, "inv").unwrap();
         assert!(goal.declarations.contains("(bvslt (bvand x (_ bv127 8)) (_ bv12 8))"));
         assert_eq!(goal.initial, "(= x (_ bv128 8))");
         for expected in [
@@ -600,5 +649,57 @@ mod tests {
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
             assert!(findings[0].message.contains(expected), "{src}: {findings:?}");
         }
+    }
+
+    #[test]
+    fn splits_top_level_conjunctions_only() {
+        for (src, expected) in [
+            ("x & 1 == 0", 1),
+            ("(x & 1) == 0 && y < 9", 2),
+            ("a == 0 && b == 0 && c == 0", 3),
+            ("(x == 0 && x < 9)", 1),
+        ] {
+            let tokens = crate::lexer::lex(src).unwrap();
+            let parts = conjoined(&tokens);
+            assert_eq!(parts.len(), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_conjunction_is_one_obligation_per_conjunct() {
+        let src = "
+            shared x: u8 = 0;
+            shared y: u8 = 0;
+            proc p { fetch x += 2; fetch y += 2; }
+            invariant both: (x & 1) == 0 && (y & 1) == 0;
+        ";
+        let program = parse(src);
+        if !danger_rt::engines::smt_induction::z3_available() {
+            eprintln!("z3 unavailable, skipping live solver cases");
+            return;
+        }
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
+        assert!(findings[0].message.contains("one solver session per conjunct"), "{findings:?}");
+    }
+
+    #[test]
+    fn a_failing_conjunct_names_its_position() {
+        let src = "
+            shared x: u8 = 0;
+            shared y: u8 = 0;
+            proc p { fetch x += 2; fetch y += 2; }
+            invariant mixed: (x & 1) == 0 && y == 0;
+        ";
+        let program = parse(src);
+        if !danger_rt::engines::smt_induction::z3_available() {
+            eprintln!("z3 unavailable, skipping live solver cases");
+            return;
+        }
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error, "{findings:?}");
+        assert!(findings[0].message.contains("conjunct 2"), "{findings:?}");
     }
 }

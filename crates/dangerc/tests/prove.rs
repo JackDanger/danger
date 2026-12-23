@@ -263,6 +263,27 @@ fn a_solver_pass_cannot_replace_an_explorer_verdict() {
 }
 
 #[test]
+fn conjunctions_prove_one_conjunct_at_a_time_and_name_the_failing_one() {
+    let p = Project::new("conjunctions");
+    p.write(
+        "two.dg",
+        "shared x: u8 = 0;\nshared y: u8 = 1;\nproc p { fetch x += 2; fetch y |= 1; }\ninvariant both: (x & 1) == 0 && (y & 1) == 1;\nexpect [] => pass;",
+    );
+    let ok = p.json(&["check", "two.dg", "--prove", "--explorer=local"], true);
+    assert!(ok.contains(r#""analysis":"unbounded","severity":"pass""#), "{ok}");
+    assert!(ok.contains("one solver session per conjunct"), "{ok}");
+
+    p.write(
+        "mixed.dg",
+        "shared x: u8 = 0;\nshared y: u8 = 0;\nproc p { fetch x += 2; fetch y |= 1; }\ninvariant mixed: (x & 1) == 0 && y == 0;\nexpect [] => pass;",
+    );
+    // The scripted z3 answers unsat for everything, so the rejection the
+    // run makes truthfully is AnTT's false byte lemma for the bad conjunct.
+    let bad = p.json(&["check", "mixed.dg", "--prove", "--explorer=local"], false);
+    assert!(bad.contains("antt") && bad.contains("AnTT proof failed: mixed.dg:4"), "{bad}");
+}
+
+#[test]
 fn cargo_proves_exactly_the_modules_it_explores() {
     let p = Project::new("selection");
     p.write("src/nested/even.dg", EVEN);

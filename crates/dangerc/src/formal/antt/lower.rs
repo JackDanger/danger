@@ -83,98 +83,128 @@ impl Generated {
                 out.source.push_str(&text);
                 out.source.push('\n');
             };
-            let mut updates = BTreeSet::new();
-            let mut const_sets = BTreeSet::new();
-            let mut wide_cas = BTreeSet::new();
-            let goal = match inv.expr.as_slice() {
-                [token] if token.is("true") || token.is("false") => {
-                    if token.is("true") {
-                        "true".to_owned()
-                    } else {
-                        "false".to_owned()
-                    }
-                }
-                tokens => {
-                    let p = match unbounded::predicate(words, tokens) {
-                        Ok(p) => p,
-                        Err(reason) => {
-                            findings.push(Finding::error(
-                                module,
-                                "antt",
-                                Some(line),
-                                format!("AnTT lowering unsupported for invariant `{}`: {reason}", inv.name),
-                            ));
-                            continue;
+            // A conjunction is one set of lemmas per conjunct: each conjunct
+            // reads one word, and each is checked against that word's update
+            // set with the same shapes as a single-word invariant.
+            let parts = unbounded::conjoined(&inv.expr);
+            let count = parts.len();
+            let stems: Vec<String> = parts
+                .iter()
+                .map(|(part, _)| match count {
+                    1 => format!("pred_{i}"),
+                    _ => format!("pred_{i}_{part}"),
+                })
+                .collect();
+            for (part, part_tokens) in parts {
+                let stem = &stems[part];
+                let suffix = match count {
+                    1 => String::new(),
+                    _ => format!("_{part}"),
+                };
+                let conjunct = match count {
+                    1 => String::new(),
+                    _ => format!("conjunct {}: ", part + 1),
+                };
+                let mut updates = BTreeSet::new();
+                let mut const_sets = BTreeSet::new();
+                let mut wide_cas = BTreeSet::new();
+                let goal = match part_tokens.as_slice() {
+                    [token] if token.is("true") || token.is("false") => {
+                        if token.is("true") {
+                            "true".to_owned()
+                        } else {
+                            "false".to_owned()
                         }
-                    };
-                    emit(format!("abbrev pred_{i} : ℕ → Bool"));
-                    emit(format!("pred_{i} x = {}", compare(&p)));
-                    if p.word.bits == 8 {
-                        updates.extend(p.word.writes.iter().copied().map(byte_update));
-                    } else {
-                        let mut has_non_closed = false;
-                        for write in &p.word.writes {
-                            match *write {
-                                Update::Set(value) => {
-                                    const_sets.insert(value);
-                                }
-                                Update::Cas(old, new) => {
-                                    wide_cas.insert((old, new));
-                                }
-                                Update::Fetch(_, _) => {
-                                    has_non_closed = true;
+                    }
+                    tokens => {
+                        let p = match unbounded::predicate(words, tokens) {
+                            Ok(p) => p,
+                            Err(reason) => {
+                                findings.push(Finding::error(
+                                    module,
+                                    "antt",
+                                    Some(line),
+                                    format!(
+                                        "AnTT lowering unsupported for invariant `{}` {conjunct}{reason}",
+                                        inv.name
+                                    ),
+                                ));
+                                continue;
+                            }
+                        };
+                        emit(format!("abbrev {stem} : ℕ → Bool"));
+                        emit(format!("{stem} x = {}", compare(&p)));
+                        if p.word.bits == 8 {
+                            updates.extend(p.word.writes.iter().copied().map(byte_update));
+                        } else {
+                            let mut has_non_closed = false;
+                            for write in &p.word.writes {
+                                match *write {
+                                    Update::Set(value) => {
+                                        const_sets.insert(value);
+                                    }
+                                    Update::Cas(old, new) => {
+                                        wide_cas.insert((old, new));
+                                    }
+                                    Update::Fetch(_, _) => {
+                                        has_non_closed = true;
+                                    }
                                 }
                             }
+                            if has_non_closed {
+                                findings.push(Finding::info(
+                                    module,
+                                    "antt",
+                                    Some(line),
+                                    format!(
+                                        "AnTT step unsupported for {} invariant `{}` {conjunct}initial state only, Z3 checks induction",
+                                        p.word.prim, inv.name
+                                    ),
+                                ));
+                            }
                         }
-                        if has_non_closed {
-                            findings.push(Finding::info(
-                                module,
-                                "antt",
-                                Some(line),
-                                format!(
-                                    "AnTT step unsupported for {} invariant `{}`: initial state only, Z3 checks induction",
-                                    p.word.prim, inv.name
-                                ),
-                            ));
-                        }
+                        format!("{stem} {}", p.word.init)
                     }
-                    format!("pred_{i} {}", p.word.init)
+                };
+                let initial = match count {
+                    1 => format!("initial_{i}"),
+                    _ => format!("initial_{i}_{part}"),
+                };
+                emit(format!("pub {initial} : {goal} ≡ true"));
+                emit(format!("{initial} = refl"));
+                out.lemmas.push(initial);
+                out.initial += 1;
+                // Constant stores on wider words do not depend on the previous value,
+                // so AnTT checks them directly by reduction.
+                for (j, value) in const_sets.iter().enumerate() {
+                    let lemma = format!("closure_{i}{suffix}_set_{j}");
+                    emit(format!("pub {lemma} : {stem} {value} ≡ true"));
+                    emit(format!("{lemma} = refl"));
+                    out.lemmas.push(lemma);
+                    out.steps += 1;
                 }
-            };
-            emit(format!("pub initial_{i} : {goal} ≡ true"));
-            emit(format!("initial_{i} = refl"));
-            out.lemmas.push(format!("initial_{i}"));
-            out.initial += 1;
-            // Constant stores on wider words do not depend on the previous value,
-            // so AnTT checks them directly by reduction.
-            for (j, value) in const_sets.iter().enumerate() {
-                let lemma = format!("closure_{i}_set_{j}");
-                emit(format!("pub {lemma} : pred_{i} {value} ≡ true"));
-                emit(format!("{lemma} = refl"));
-                out.lemmas.push(lemma);
-                out.steps += 1;
-            }
-            // A failed CAS preserves x; a successful CAS only transitions from
-            // `old` to `new`, so checking `not (pred old) || pred new` is exact
-            // for every integer width.
-            for (j, (old, new)) in wide_cas.iter().enumerate() {
-                let lemma = format!("closure_{i}_cas_{j}");
-                emit(format!("pub {lemma} : (not (pred_{i} {old}) || pred_{i} {new}) ≡ true"));
-                emit(format!("{lemma} = refl"));
-                out.lemmas.push(lemma);
-                out.steps += 1;
-            }
-            // Each lemma quantifies over the entire byte, including all the
-            // inputs that wrap. A failed CAS and stutter preserve x trivially.
-            for (j, update) in updates.iter().enumerate() {
-                let step = format!("step_{i}_{j}");
-                let lemma = format!("closure_{i}_{j}");
-                emit(format!("abbrev {step} : ℕ → Bool"));
-                emit(format!("{step} x = not (pred_{i} x) || pred_{i} {update}"));
-                emit(format!("pub {lemma} : (x : ℕ) → x < 256 → {step} x ≡ true"));
-                emit(format!("{lemma} = of_all_below 256 {step} refl"));
-                out.lemmas.push(lemma);
-                out.steps += 1;
+                // A failed CAS preserves x; a successful CAS only transitions from
+                // `old` to `new`, so checking `not (pred old) || pred new` is exact
+                // for every integer width.
+                for (j, (old, new)) in wide_cas.iter().enumerate() {
+                    let lemma = format!("closure_{i}{suffix}_cas_{j}");
+                    emit(format!("pub {lemma} : (not ({stem} {old}) || {stem} {new}) ≡ true"));
+                    emit(format!("{lemma} = refl"));
+                    out.lemmas.push(lemma);
+                    out.steps += 1;
+                }
+                // Each lemma quantifies over the entire byte, including all the
+                // inputs that wrap. A failed CAS and stutter preserve x trivially.
+                for (j, update) in updates.iter().enumerate() {
+                    let step = format!("step_{i}{suffix}_{j}");
+                    let lemma = format!("closure_{i}{suffix}_{j}");
+                    emit(format!("abbrev {step} : ℕ → Bool"));
+                    emit(format!("{step} x = not ({stem} x) || {stem} {update}"));
+                    emit(format!("pub {lemma} : (x : ℕ) → x < 256 → {step} x ≡ true"));
+                    emit(format!("{lemma} = of_all_below 256 {step} refl"));
+                    out.lemmas.push(lemma);
+                    out.steps += 1;
+                }
             }
         }
         out
