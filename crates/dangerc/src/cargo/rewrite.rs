@@ -953,6 +953,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_clap_partial_eq(&rewritten);
         let rewritten = rewrite_winnow_bits_trace(&rewritten);
         let rewritten = rewrite_hcl_edit(&rewritten);
+        let rewritten = rewrite_hcl_rs_edit(&rewritten);
         let rewritten = rewrite_block_buffer_struct_bounds(&rewritten);
         let rewritten = rewrite_non_extern_no_mangle(&rewritten);
         let rewritten = rewrite_crossbeam_deque_dealloc(&rewritten);
@@ -2130,6 +2131,65 @@ fn rewrite_hcl_edit(text: &str) -> String {
     .replace(
         "            |(mut elements, (line_ending, line_ending_span))| {",
         "            |(mut elements, (line_ending, line_ending_span)): (Vec<Element>, (&str, core::ops::Range<usize>))| {",
+    )
+}
+
+/// Avoids partial moves out of foreign `hcl_edit` structs with hidden private fields
+/// (`MoveBesideHiddenFields`) in `hcl-rs`'s `From<hcl_edit::...>` conversion modules.
+fn rewrite_hcl_rs_edit(text: &str) -> String {
+    if text.contains("fn rewrite_hcl_rs_edit")
+        || (!text.contains("Conditional::new(value.cond_expr,")
+            && !text.contains("Block::builder(value.ident)")
+            && !text.contains("value.if_expr.cond_expr.into()")
+            && !text.contains(".swap_remove(key)"))
+    {
+        return text.to_string();
+    }
+    text.replace(
+        "Conditional::new(value.cond_expr, value.true_expr, value.false_expr)",
+        "Conditional::new(value.cond_expr.clone(), value.true_expr.clone(), value.false_expr.clone())",
+    )
+    .replace(
+        "        let intro = value.intro;\n        ForExpr {\n            key_var: intro.key_var.map(Into::into),\n            value_var: intro.value_var.into(),\n            collection_expr: intro.collection_expr.into(),\n            key_expr: value.key_expr.map(Into::into),\n            value_expr: value.value_expr.into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.map(|cond| cond.expr.into()),",
+        "        let intro = &value.intro;\n        ForExpr {\n            key_var: intro.key_var.clone().map(Into::into),\n            value_var: intro.value_var.clone().into(),\n            collection_expr: intro.collection_expr.clone().into(),\n            key_expr: value.key_expr.clone().map(Into::into),\n            value_expr: value.value_expr.clone().into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.as_ref().map(|cond| cond.expr.clone().into()),",
+    )
+    .replace(
+        "            .swap_remove(key)\n            .ok_or_else(|| ctx.error(ErrorKind::NoSuchKey(key.to_string()))),",
+        "            .swap_remove(&key.to_string())\n            .ok_or_else(|| ctx.error(ErrorKind::NoSuchKey(key.to_string()))),",
+    )
+    .replace(
+        "            name: value.name.into(),\n            args: value.args.into_iter().map(Into::into).collect(),",
+        "            name: value.name.clone().into(),\n            args: value.args.clone().into_iter().map(Into::into).collect(),",
+    )
+    .replace(
+        "UnaryOp::new(value.operator.value_into(), value.expr)",
+        "UnaryOp::new(value.operator.clone().value_into(), value.expr.clone())",
+    )
+    .replace(
+        "BinaryOp::new(value.lhs_expr, value.operator.value_into(), value.rhs_expr)",
+        "BinaryOp::new(value.lhs_expr.clone(), value.operator.clone().value_into(), value.rhs_expr.clone())",
+    )
+    .replace("delimiter: value.delimiter.into(),", "delimiter: value.delimiter.clone().into(),")
+    .replace(
+        "Traversal::new(value.expr, value.operators)",
+        "Traversal::new(value.expr.clone(), value.operators.clone())",
+    )
+    .replace(
+        "            key: value.key.into(),\n            expr: value.value.into(),",
+        "            key: value.key.clone().into(),\n            expr: value.value.clone().into(),",
+    )
+    .replace(
+        "        Block::builder(value.ident)\n            .add_labels(value.labels)\n            .add_structures(value.body)",
+        "        Block::builder(value.ident.clone())\n            .add_labels(value.labels.clone())\n            .add_structures(value.body.clone())",
+    )
+    .replace("expr: value.expr.into(),", "expr: value.expr.clone().into(),")
+    .replace(
+        "            cond_expr: value.if_expr.cond_expr.into(),\n            true_template: value.if_expr.template.into(),\n            false_template: value.else_expr.map(|expr| expr.template.into()),",
+        "            cond_expr: value.if_expr.cond_expr.clone().into(),\n            true_template: value.if_expr.template.clone().into(),\n            false_template: value.else_expr.as_ref().map(|expr| expr.template.clone().into()),",
+    )
+    .replace(
+        "        let for_expr = value.for_expr;\n        let endfor_expr = value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.map(Into::into),\n            value_var: for_expr.value_var.into(),\n            collection_expr: for_expr.collection_expr.into(),\n            template: for_expr.template.into(),",
+        "        let for_expr = &value.for_expr;\n        let endfor_expr = &value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.clone().map(Into::into),\n            value_var: for_expr.value_var.clone().into(),\n            collection_expr: for_expr.collection_expr.clone().into(),\n            template: for_expr.template.clone().into(),",
     )
 }
 
