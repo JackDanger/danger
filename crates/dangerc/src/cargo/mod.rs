@@ -46,6 +46,8 @@ const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
 pub struct Request {
     pub manifest: PathBuf,
     pub bin: Option<String>,
+    /// Build a `[[bench]]` target of the package.
+    pub bench: Option<String>,
     /// Compile the package's library and every crate below it, and link nothing.
     pub lib: bool,
     pub backend: Backend,
@@ -373,13 +375,21 @@ fn units(graph: &Graph, request: &Request) -> Result<(Vec<Unit>, Vec<String>), S
         }
         return Ok((units, macros));
     }
-    let bin = match (&request.bin, root.bins.as_slice()) {
-        (Some(name), bins) => bins.iter().find(|bin| &bin.name == name).cloned().ok_or_else(|| format!("{} has no binary {name}", root.name))?,
-        (None, [only]) => only.clone(),
-        (None, []) => return Err(format!("{} has no binary; `--lib` compiles its library", root.name)),
-        (None, bins) => {
-            let listed: Vec<&str> = bins.iter().map(|bin| bin.name.as_str()).collect();
-            return Err(format!("{} has several binaries; pick one with --bin: {}", root.name, listed.join(", ")));
+    let bin = if let Some(name) = &request.bench {
+        root.benches
+            .iter()
+            .find(|bench| &bench.name == name)
+            .cloned()
+            .ok_or_else(|| format!("{} has no benchmark {name}", root.name))?
+    } else {
+        match (&request.bin, root.bins.as_slice()) {
+            (Some(name), bins) => bins.iter().find(|bin| &bin.name == name).cloned().ok_or_else(|| format!("{} has no binary {name}", root.name))?,
+            (None, [only]) => only.clone(),
+            (None, []) => return Err(format!("{} has no binary; `--lib` compiles its library", root.name)),
+            (None, bins) => {
+                let listed: Vec<&str> = bins.iter().map(|bin| bin.name.as_str()).collect();
+                return Err(format!("{} has several binaries; pick one with --bin: {}", root.name, listed.join(", ")));
+            }
         }
     };
     let mut deps = Vec::new();
@@ -1860,6 +1870,7 @@ mod unrelated;"#;
             dir: pkg_dir.to_path_buf(),
             lib: Some(target.clone()),
             bins: Vec::new(),
+            benches: Vec::new(),
             has_build_script: false,
             authors: Vec::new(),
             description: String::new(),

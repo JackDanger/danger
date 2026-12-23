@@ -76,6 +76,7 @@ pub struct Package {
     pub dir: PathBuf,
     pub lib: Option<Target>,
     pub bins: Vec<Target>,
+    pub benches: Vec<Target>,
     pub has_build_script: bool,
     pub authors: Vec<String>,
     pub description: String,
@@ -590,12 +591,15 @@ fn read_package(package: &Json) -> Result<Package, String> {
     let edition = package.get("edition").str().unwrap_or("2015").to_string();
     let mut lib = None;
     let mut bins = Vec::new();
+    let mut benches = Vec::new();
     for target in package.get("targets").array() {
         let kinds = target.get("kind").strings();
         if kinds.iter().any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro")) {
             lib = Some(read_target(target, &edition));
         } else if kinds.iter().any(|kind| kind == "bin") {
             bins.push(read_target(target, &edition));
+        } else if kinds.iter().any(|kind| kind == "bench") {
+            benches.push(read_target(target, &edition));
         }
     }
     Ok(Package {
@@ -605,6 +609,7 @@ fn read_package(package: &Json) -> Result<Package, String> {
         dir,
         lib,
         bins,
+        benches,
         has_build_script: package.get("targets").array().iter().any(|t| t.get("kind").strings().iter().any(|k| k == "custom-build")),
         authors: package.get("authors").strings(),
         description: text_of(package.get("description")),

@@ -61,6 +61,7 @@ struct Invocation {
     trust_deps: bool,
     output: Option<PathBuf>,
     bin: Option<String>,
+    bench: Option<String>,
     lib: bool,
     selection: cargo::Selection,
     passthrough: Vec<String>,
@@ -126,6 +127,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         trust_deps: false,
         output: None,
         bin: None,
+        bench: None,
         lib: false,
         selection: cargo::Selection::default(),
         passthrough: Vec::new(),
@@ -164,6 +166,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--target-cpu" => invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?),
             "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
             "--bin" => invocation.bin = Some(args.next().ok_or("--bin takes a name")?),
+            "--bench" => invocation.bench = Some(args.next().ok_or("--bench takes a name")?),
             "--lib" => invocation.lib = true,
             "--rattle-deps" => invocation.rattle_deps = true,
             "--features" => invocation.selection.features.push(args.next().ok_or("--features takes a list")?),
@@ -466,12 +469,16 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
             backend.name()
         ));
     }
-    if invocation.lib && (invocation.bin.is_some() || invocation.command == "run") {
-        return Err("--lib builds no program, so it takes neither --bin nor run".to_string());
+    if invocation.lib && (invocation.bin.is_some() || invocation.bench.is_some() || invocation.command == "run") {
+        return Err("--lib builds no program, so it takes neither --bin, --bench nor run".to_string());
+    }
+    if invocation.bin.is_some() && invocation.bench.is_some() {
+        return Err("--bin and --bench cannot be used together".to_string());
     }
     let request = cargo::Request {
         manifest,
         bin: invocation.bin.clone(),
+        bench: invocation.bench.clone(),
         lib: invocation.lib,
         backend,
         target,

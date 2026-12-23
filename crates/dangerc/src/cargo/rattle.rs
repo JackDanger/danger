@@ -274,6 +274,7 @@ pub(crate) fn build(
     let request = Request {
         manifest: build.source.to_owned(),
         bin: None,
+        bench: None,
         lib: library,
         backend: build.backend,
         target: build.target,

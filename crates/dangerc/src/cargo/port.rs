@@ -52,6 +52,7 @@ fn source(root: &Package, original: &Package, name: &str, path: &str) -> Result<
             is_proc_macro: false,
         }),
         bins: Vec::new(),
+        benches: Vec::new(),
         has_build_script: false,
         ..original.clone()
     })

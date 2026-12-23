@@ -219,6 +219,7 @@ pub(crate) fn prepare_check(
     let dummy_build = Request {
         manifest: manifest.to_owned(),
         bin: use_bin.clone(),
+        bench: None,
         lib: use_lib,
         backend: Backend::Llvm,
         target: backend::Target::X86_64,

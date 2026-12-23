@@ -1705,6 +1705,7 @@ fn make_model_invocation(
         trust_deps: false,
         output: None,
         bin: None,
+        bench: None,
         lib: false,
         selection: crate::cargo::Selection::default(),
         passthrough: passthrough.to_vec(),
