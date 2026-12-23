@@ -512,10 +512,10 @@ impl Graph {
         for (id, node) in &mut self.nodes {
             if let Some(features) = artifacts.get(id) {
                 node.features = features.clone();
+                node.deps.retain(|dep| {
+                    !dep.is_normal || dep.package == root || artifacts.contains_key(&dep.package)
+                });
             }
-            node.deps.retain(|dep| {
-                !dep.is_normal || dep.package == root || artifacts.contains_key(&dep.package)
-            });
         }
     }
 
