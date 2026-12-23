@@ -5,8 +5,8 @@ unproved, with its dependencies from `corpus/crates.lock`, its default features 
 unified features, and no build script or procedural macro run.
 Compiler: the fork's dev compiler cc00c6028f83229f.
 
-**99 of 200 crates compile (49.5%).** Counting the 38 versions that are only dependencies: 116 of 238.
-Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 99 of 185 (53.5%). A crate's build script never runs, so the `cfg`s it would print are off.
+**100 of 200 crates compile (50.0%).** Counting the 38 versions that are only dependencies: 117 of 238.
+Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 100 of 185 (54.1%). A crate's build script never runs, so the `cfg`s it would print are off.
 
 ## First causes
 
@@ -18,10 +18,10 @@ is counted under "dependency" here, and under its dependencies' causes in the ne
 | dependency |  | 61 | syn, hashbrown, rand, thiserror, quote |
 | proc macro | large | 16 | thiserror-impl, proc-macro2, serde_derive, rustversion, yoke-derive |
 | other | other | 7 | itertools, winnow, rustix, aho-corasick, litemap |
-| std gap: missing API | large | 3 | getrandom, tokio, webpki-roots |
 | const generics wider than 64 bits | medium | 3 | zerocopy, time-core, deranged |
 | unsized types (`str`, `[T]`, `dyn` as types) | large | 3 | anyhow, lock_api, phf_shared |
 | back end | other | 3 | crossbeam-utils, ring, r-efi |
+| std gap: missing API | large | 2 | getrandom, tokio |
 | build script output (`OUT_DIR`) | large | 2 | cpufeatures, serde_core |
 | trait resolution gaps | large | 2 | stable_deref_trait, clap_builder |
 | unsupported syntax | medium | 1 | num-bigint |
@@ -36,12 +36,12 @@ step, and gives the running total of crates that compile.
 
 | Cause | Tier | Blocks | Unlocks alone | Greedy total | Greedy % |
 |---|---|---|---|---|---|
-| proc macro | large | 49 | 27 | 126 | 63.0% |
-| other | other | 20 | 9 | 135 | 67.5% |
-| trait resolution gaps | large | 17 | 3 | 151 | 75.5% |
-| unsized types (`str`, `[T]`, `dyn` as types) | large | 18 | 7 | 158 | 79.0% |
-| std gap: missing API | large | 13 | 4 | 167 | 83.5% |
-| build script output (`OUT_DIR`) | large | 13 | 6 | 176 | 88.0% |
+| proc macro | large | 49 | 27 | 127 | 63.5% |
+| other | other | 21 | 9 | 136 | 68.0% |
+| trait resolution gaps | large | 17 | 3 | 152 | 76.0% |
+| unsized types (`str`, `[T]`, `dyn` as types) | large | 18 | 7 | 159 | 79.5% |
+| build script output (`OUT_DIR`) | large | 13 | 6 | 168 | 84.0% |
+| std gap: missing API | large | 12 | 3 | 176 | 88.0% |
 | unsupported syntax | medium | 9 | 3 | 185 | 92.5% |
 | const generics wider than 64 bits | medium | 7 | 5 | 192 | 96.0% |
 | module behind a macro or `#[path]` | medium | 5 | 2 | 197 | 98.5% |
@@ -106,7 +106,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 35 | winnow | 1.0.5 | other | this needs a type annotation |
 | 36 | autocfg | 1.5.2 | compiles |  |
 | 37 | regex-syntax | 0.8.12 | compiles |  |
-| 38 | rustix | 1.1.6 | other | can't read /root/corpus/runs/snj5c5/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or directory (o |
+| 38 | rustix | 1.1.6 | other | can't read /root/corpus/runs/XQjdvT/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or directory (o |
 | 39 | heck | 0.5.0 | compiles |  |
 | 40 | socket2 | 0.6.7 | compiles |  |
 | 41 | zmij | 1.0.23 | compiles |  |
@@ -199,7 +199,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 128 | tokio-macros | 2.7.2 | proc macro |  |
 | 129 | potential_utf | 0.1.6 | dependency | needs zerovec |
 | 130 | crc32fast | 1.5.6 | compiles |  |
-| 131 | webpki-roots | 1.0.12 | std gap: missing API | nothing named `pki_types` is in scope |
+| 131 | webpki-roots | 1.0.12 | compiles |  |
 | 132 | windows_x86_64_gnu | 0.53.1 | compiles |  |
 | 133 | tempfile | 3.27.0 | dependency | needs getrandom, rustix |
 | 134 | serde_spanned | 1.1.3 | dependency | needs serde_core |

@@ -193,7 +193,11 @@ def compile_crate(arguments, entry, built, library_out):
     for below in ("core", "std"):
         interfaces += ["--interface", f"{library_out}/{below}.rti",
                        "--codegen-interface", f"{library_out}/{below}.rtc"]
-    for target in entry["dependencies"].values():
+    for alias, target in entry["dependencies"].items():
+        alias_name = alias.replace("-", "_")
+        target_name = built[target]["crate"]
+        if alias_name != target_name:
+            options += ["--extern", f"{crate_name}/{alias_name}={target_name}"]
         interfaces += ["--interface", built[target]["interface"], "--codegen-interface", built[target]["codegen"]]
     common = ["--library-crates", ",".join(LIBRARY), "--crate-name", crate_name, *options, *interfaces]
     log = []
