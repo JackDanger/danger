@@ -2151,11 +2151,21 @@ fn rewrite_hcl_rs_edit(text: &str) -> String {
             && !text.contains("impl<const CAP: usize> PartialOrd for ArrayString<CAP>")
             && !text.contains(".map(strip_pos as fn(_) -> _)")
             && !text.contains("let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();")
+            && !text.contains("mem::swap(freed_pages.as_mut(), &mut old);")
+            && !text.contains("let table_name = SAVEPOINT_TABLE.name();")
             && !text.contains("\nextern {\n"))
     {
         return text.to_string();
     }
     text.replace("\nextern {\n", "\nextern \"C\" {\n")
+    .replace(
+        "mem::swap(freed_pages.as_mut(), &mut old);",
+        "mem::swap(&mut *freed_pages, &mut old);",
+    )
+    .replace(
+        "let table_name = SAVEPOINT_TABLE.name();",
+        "let table_name_owned = SAVEPOINT_TABLE.name().to_string();\n        let table_name = table_name_owned.as_str();",
+    )
     .replace(
         "let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();",
         "let levels = (0..NUM_LEVELS).map(Level::new).collect::<std::vec::Vec<_>>().into_boxed_slice();",
