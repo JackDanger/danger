@@ -655,6 +655,8 @@ impl DirectRattleSpec {
         args.push(self.output.to_string_lossy().into_owned());
         args.push("--library-crates".to_string());
         args.push(STDLIB_LIST.to_string());
+        args.push("--max-macro-steps".to_string());
+        args.push("67108864".to_string());
         args.extend(self.extra_options.iter().cloned());
         args.extend(self.stdlib_specs.iter().cloned());
         args.extend(self.user_specs.iter().cloned());
