@@ -1,5 +1,6 @@
-//! Execution graphs for exact straight-line MP, SB, LB (2-thread) and IRIW
-//! (4-thread) litmus tests, with optional `fence;` barriers and `swap` RMWs.
+//! Execution graphs for exact straight-line MP, SB, LB (2-thread), WRC
+//! (3-thread) and IRIW (4-thread) litmus tests, with optional `fence;`,
+//! `swap`, `fetch`, and `cas` RMWs.
 //! Do not turn a syntactic walk through loops, branches or indexed workers
 //! into an execution, or guess values for arbitrary Rust.
 
@@ -10,7 +11,7 @@ use danger_rt::exec_graph::{
     Event as RtEvent, EventKind as RtKind, MemOrder, MemoryModel as RtModel,
 };
 
-use crate::ast::{Op, Ordering, Program, Rhs, SharedKind, Stmt, StmtKind};
+use crate::ast::{FetchOp, Op, Ordering, Program, Rhs, SharedKind, Stmt, StmtKind};
 use crate::formal::{scalar, Finding, MemoryModel, OrderingSuggestion};
 
 fn to_rt_model(m: MemoryModel) -> ExtendedMemoryModel {
@@ -64,7 +65,7 @@ pub(crate) fn collect_orders(stmts: &[Stmt], out: &mut std::collections::HashSet
 }
 
 fn litmus(program: &Program) -> Option<(Vec<RtEvent>, Vec<u32>)> {
-    if (program.procs.len() != 2 && program.procs.len() != 4)
+    if !matches!(program.procs.len(), 2..=4)
         || program.shared.len() != 2
         || !program.variants.is_empty()
         || !program.rust_items.is_empty()
@@ -134,6 +135,33 @@ fn litmus(program: &Program) -> Option<(Vec<RtEvent>, Vec<u32>)> {
                     }
                     (RtKind::Rmw, *order, val)
                 }
+                Op::Fetch {
+                    order, kind, value, ..
+                } => {
+                    let rhs = scalar::literal(prim, value)?;
+                    let init = events[loc].val;
+                    let val = match kind {
+                        FetchOp::Add => init.wrapping_add(rhs),
+                        FetchOp::Sub => init.wrapping_sub(rhs),
+                        FetchOp::And => init & rhs,
+                        FetchOp::Or => init | rhs,
+                        FetchOp::Xor => init ^ rhs,
+                    };
+                    if val == init {
+                        return None;
+                    }
+                    (RtKind::Rmw, *order, val)
+                }
+                Op::Cas {
+                    success, old, new, ..
+                } => {
+                    let expected = scalar::literal(prim, old)?;
+                    let desired = scalar::literal(prim, new)?;
+                    if expected != events[loc].val || desired == events[loc].val {
+                        return None;
+                    }
+                    (RtKind::Rmw, *success, desired)
+                }
                 Op::Load {
                     order, until: None, ..
                 } => (RtKind::Load, *order, 0),
@@ -153,7 +181,7 @@ fn litmus(program: &Program) -> Option<(Vec<RtEvent>, Vec<u32>)> {
         if program.procs.len() == 2 && mem_ops != 2 {
             return None;
         }
-        if program.procs.len() == 4 && !(1..=2).contains(&mem_ops) {
+        if matches!(program.procs.len(), 3 | 4) && !(1..=2).contains(&mem_ops) {
             return None;
         }
     }
@@ -171,7 +199,7 @@ pub fn analyze(
     }
     let unsupported = || {
         (vec![Finding::info(module, "weak-mem", None,
-        "no execution-graph verdict: expected straight-line MP, SB, LB (2 procs) or IRIW (4 procs) with optional fences/swaps on two literal-initialized scalar atomics")], Vec::new())
+        "no execution-graph verdict: expected straight-line MP, SB, LB (2 procs), WRC (3 procs) or IRIW (4 procs) with optional fences/RMWs on two literal-initialized scalar atomics")], Vec::new())
     };
     let Some((events, lines)) = litmus(program) else {
         return unsupported();
@@ -213,6 +241,27 @@ pub fn analyze(
                 ),
                 _ => return unsupported(),
             }
+        }
+        [w1, r1, w2, r2, r3] if program.procs.len() == 3 => {
+            // WRC: W(x) || R(x),W(y) || R(y),R(x)
+            if !matches!(w1.kind, Store | Rmw)
+                || r1.kind != Load
+                || !matches!(w2.kind, Store | Rmw)
+                || r2.kind != Load
+                || r3.kind != Load
+                || w1.loc == w2.loc
+                || r1.loc != w1.loc
+                || r2.loc != w2.loc
+                || r3.loc != w1.loc
+            {
+                return unsupported();
+            }
+            (
+                "WRC causality",
+                "WRC",
+                vec![r1.id, r2.id, r3.id],
+                vec![w1.val, w2.val, events[w1.loc].val],
+            )
         }
         [w1, w2, r1, r2, r3, r4] if program.procs.len() == 4 => {
             // IRIW: W(x) || W(y) || R(x),R(y) || R(y),R(x)
@@ -391,5 +440,43 @@ proc r2 {
             assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{model:?}: {findings:?}");
             assert!(findings[0].message.contains("IRIW multi-copy atomicity"), "{findings:?}");
         }
+    }
+
+    #[test]
+    fn verifies_wrc_causality_and_cas_fetch_rmw() {
+        let wrc = r#"
+shared x: u8 = 0;
+shared y: u8 = 0;
+proc p1 { store @release x = 1; }
+proc p2 {
+    let a: u8 = load @acquire x;
+    store @release y = 1;
+}
+proc p3 {
+    let b: u8 = load @acquire y;
+    let c: u8 = load @relaxed x;
+}
+"#;
+        let prog_wrc = parser::parse(lexer::lex(wrc).unwrap()).unwrap();
+        let (findings, _) = analyze("wrc", &prog_wrc, MemoryModel::Arm64, false);
+        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+        assert!(findings[0].message.contains("WRC causality"), "{findings:?}");
+
+        let rmw_mp = r#"
+shared data: u8 = 0;
+shared ready: u8 = 0;
+proc producer {
+    let _f: u8 = fetch @relaxed data += 1;
+    let _c = cas @release ready: 0 => 1;
+}
+proc consumer {
+    let r: u8 = load @acquire ready;
+    let d: u8 = load @relaxed data;
+}
+"#;
+        let prog_mp = parser::parse(lexer::lex(rmw_mp).unwrap()).unwrap();
+        let (findings, _) = analyze("rmw_mp", &prog_mp, MemoryModel::Rc11, false);
+        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+        assert!(findings[0].message.contains("MP publication"), "{findings:?}");
     }
 }
