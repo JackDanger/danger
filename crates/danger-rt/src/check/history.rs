@@ -170,7 +170,7 @@ impl History {
         // breadth-first layer hot. Once the cache has 32 MiB, prefer longer
         // in-memory log blocks; the block rounds down to a power of two and
         // leaves space for more snapshots.
-        let (buckets, cache, block, snapshot) = split_budget(bytes);
+        let (buckets, _, block, snapshot) = split_budget(bytes);
         let directory = std::env::var_os("DANGER_STATE_DIR").map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let limit = mib("DANGER_STATE_DISK_MB", u64::MAX)?;
