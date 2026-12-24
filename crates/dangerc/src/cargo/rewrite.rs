@@ -966,6 +966,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_chacha20_compile_error(&rewritten);
         let rewritten = rewrite_option_ext_use(&rewritten);
         let rewritten = rewrite_toml_and_getrandom(&rewritten);
+        let rewritten = rewrite_stringprep_and_powerfmt(&rewritten);
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 
@@ -1426,6 +1427,22 @@ fn rewrite_option_ext_use(text: &str) -> String {
         return text.to_string();
     }
     text.replacen("use OptionExt;\n", "use crate::OptionExt;\n", 1)
+}
+
+/// Small targeted rewrite for `stringprep` (`String::as_str().nfkc()` disambiguation).
+fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
+    if text.contains("fn rewrite_stringprep_and_powerfmt") {
+        return text.to_string();
+    }
+    let needle = ".collect::<String>();\n\n    // B.4. Normalization\n    let normalized = mapped.nfkc().collect::<String>();";
+    if text.contains(needle) {
+        text.replace(
+            needle,
+            ".collect::<String>();\n\n    // B.4. Normalization\n    let normalized = mapped.as_str().nfkc().collect::<String>();",
+        )
+    } else {
+        text.to_string()
+    }
 }
 
 /// Small targeted rewrites for `toml_parser` (`Self::Output { .. }` struct literal),
