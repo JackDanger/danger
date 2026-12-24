@@ -3,9 +3,9 @@
 `scripts/corpus.sh` writes this page; do not edit it by hand. Each crate is compiled as a library,
 unproved, with its dependencies from `corpus/crates.lock`, its default features and Cargo's
 unified features, and no build script or procedural macro run.
-Compiler: the fork's dev compiler cc00c6028f83229f.
+Compiler: the fork's dev compiler 05ed747bb6278442.
 
-**100 of 200 crates compile (50.0%).** Counting the 38 versions that are only dependencies: 117 of 238.
+**100 of 200 crates compile (50.0%).** Counting the 38 versions that are only dependencies: 118 of 238.
 Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 100 of 185 (54.1%). A crate's build script never runs, so the `cfg`s it would print are off.
 
 ## First causes
@@ -37,7 +37,7 @@ step, and gives the running total of crates that compile.
 | Cause | Tier | Blocks | Unlocks alone | Greedy total | Greedy % |
 |---|---|---|---|---|---|
 | proc macro | large | 49 | 27 | 127 | 63.5% |
-| other | other | 21 | 9 | 136 | 68.0% |
+| other | other | 20 | 9 | 136 | 68.0% |
 | trait resolution gaps | large | 17 | 3 | 152 | 76.0% |
 | unsized types (`str`, `[T]`, `dyn` as types) | large | 18 | 7 | 159 | 79.5% |
 | build script output (`OUT_DIR`) | large | 13 | 6 | 168 | 84.0% |
@@ -106,7 +106,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 35 | winnow | 1.0.5 | other | this needs a type annotation |
 | 36 | autocfg | 1.5.2 | compiles |  |
 | 37 | regex-syntax | 0.8.12 | compiles |  |
-| 38 | rustix | 1.1.6 | other | can't read /root/corpus/runs/XQjdvT/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or directory (o |
+| 38 | rustix | 1.1.6 | other | can't read /root/corpus/runs/Q7dH9k/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or directory (o |
 | 39 | heck | 0.5.0 | compiles |  |
 | 40 | socket2 | 0.6.7 | compiles |  |
 | 41 | zmij | 1.0.23 | compiles |  |
@@ -250,7 +250,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 179 | atomic-waker | 1.1.2 | compiles |  |
 | 180 | time-core | 0.1.9 | const generics wider than 64 bits | not supported yet: const parameters other than `bool`, `char` and integers of up to 64 bits |
 | 181 | http-body-util | 0.1.5 | compiles |  |
-| 182 | hyper-rustls | 0.27.11 | dependency | needs hyper-util, hyper, rustls-native-certs, rustls, tokio-rustls, tokio |
+| 182 | hyper-rustls | 0.27.11 | dependency | needs hyper-util, hyper, rustls, tokio-rustls, tokio |
 | 183 | deranged | 0.5.9 | const generics wider than 64 bits | not supported yet: const parameters other than `bool`, `char` and integers of up to 64 bits |
 | 184 | tower-service | 0.3.3 | compiles |  |
 | 185 | num-conv | 0.2.2 | compiles |  |

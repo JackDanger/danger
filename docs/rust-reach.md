@@ -38,8 +38,8 @@ leaving out the 15 procedural macro crates, 32 of 185 (17.3%). Of the single-fil
 126 (78.6%) built and ran identically on rustc, Rattle O3 and LLVM.
 
 **Current measured corpus reach (2026-12-23, unproved library compile without Cargo):**
-- **100 of 200 top crates compile (50.0%)** — **100 of 185 non-proc-macro crates (54.1%)**, and **117 of 238** resolved crates in `corpus/crates.lock` (up from 99/200, 86/200 = 43.0%, 71/200 = 35.5%, 61/200 = 30.5%, and 32/200 = 16.0% initial baseline).
-- **Newly compiling since the 86/200 snapshot:** **`bytes`** (#50), **`http`** (#51), **`futures-task`** (#63), **`either`** (#66), **`http-body`** (#75), **`tracing-core`** (#91), **`writeable`** (#99), **`webpki-roots`** (#131, via passing `--extern` for Cargo-renamed deps in `scripts/corpus/run.py`), **`tower-http`** (#178), **`http-body-util`** (#181), plus **`mime`** (dep); **`cc`** (#30) and **`parking_lot_core`** (#73) also pass standalone.
+- **100 of 200 top crates compile (50.0%)** — **100 of 185 non-proc-macro crates (54.1%)**, and **118 of 238** resolved crates in `corpus/crates.lock` (up from 99/200, 86/200 = 43.0%, 71/200 = 35.5%, 61/200 = 30.5%, and 32/200 = 16.0% initial baseline).
+- **Newly compiling since the 86/200 snapshot:** **`bytes`** (#50), **`http`** (#51), **`futures-task`** (#63), **`either`** (#66), **`http-body`** (#75), **`tracing-core`** (#91), **`writeable`** (#99), **`webpki-roots`** (#131, via passing `--extern` for Cargo-renamed deps in `scripts/corpus/run.py`), **`tower-http`** (#178), **`http-body-util`** (#181), plus **`mime`** and **`rustls-native-certs`** (deps; `dyn` supertrait ambiguity fallback to `in_scope` in `typeck/src/checker/methods/{probing,search}.rt`); **`cc`** (#30) and **`parking_lot_core`** (#73) also pass standalone.
 - **Known regression to fix:** **`aho-corasick`** (#46, 1 error in `src/nfa/contiguous.rs:826` `from_fn` lifetime) cascaded into **`regex-automata`** (#43) and **`regex`** (#53).
 
 **Earlier wave (2026-12-21, 86/200 = 43.0%):**
