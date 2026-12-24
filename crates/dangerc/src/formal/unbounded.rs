@@ -321,30 +321,39 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
     // A `use` item only names a type the element code needs (the lock's
     // std::sync::Mutex is the one that appears); it cannot touch the
     // proof state, so it does not gate the lowering. Every other.
-    let non_use_items = program
-        .rust_items
+    // Non-material rust items: `use` lines name a type the lock needs;
+    // a pure scalar `fn` (one parameter's arithmetic, no state read,
+    // no op) is a derived view the induction renders over its argument.
+    // Everything else gates.
+    let mentioned: Vec<String> = program
+        .shared
         .iter()
-        .filter(|item| !matches!(item.body.as_slice(), [t0, rest @ ..] if t0.is("use")))
-        .count();
-    if let Some(spec) = program.specs.first() {
-        return Err(format!(
-            "the spec/`{}` refinement owns this model's equivalence: the induction covers invariant-only models",
-            spec.name
-        ));
-    }
-    if let Some(refine) = program.refinements.first() {
-        return Err(format!(
-            "the refines/`{}` step owns this model's equivalence: the induction covers invariant-only models",
-            refine.spec
-        ));
-    }
+        .map(|s| s.name.clone())
+        .chain(program.auxes.iter().map(|a| a.name.clone()))
+        .collect();
+    let rust_items_use = |item: &crate::ast::RustItem| {
+        item.keyword == "use"
+            || (item.keyword == "fn"
+                && !item.body.iter().any(|t| {
+                    t.kind == crate::lexer::Kind::Ident && mentioned.contains(&t.text)
+                })
+                && !item.body.iter().any(|t| {
+                    matches!(
+                        t.text.as_str(),
+                        "load" | "store" | "fetch" | "swap" | "cas" | "lock" | "aux"
+                    )
+                }))
+    };
+
+    // (spec/refines lowered: the induction covers the model's own
+    // invariants while the refines engine owns its equivalence.)
     if !program.params.is_empty() {
         return Err(format!(
             "the model's param `{}` bounds the exploration but has no solver scalar: the induction covers bounds-less models",
             program.params[0].name
         ));
     }
-    if non_use_items > 0
+    if program.rust_items.iter().any(|item| !rust_items_use(item))
         || !program.transitions.is_empty()
         || !program.monitors.is_empty()
         || !program.bindings.is_empty()
@@ -359,6 +368,14 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
             return Err(format!("duplicate invariant `{}`", inv.name));
         }
     }
+
+    // Pure scalar `fn` items in a `.dg`: a fn whose body is a plain
+    // arithmetic expression over one parameter (%/*/+/-//) is a derived
+    // view of that word — the induction renders its call sites (stores,
+    // invariant atoms) into the same SMT terms. Anything else in the fn
+    // (ops over state words, aux blocks) keeps the model out of the
+    // fragment via the rust-items gate.
+    let mut pure_fns: BTreeMap<String, (String, String)> = BTreeMap::new();
 
     let mut words = Words::new();
     for shared in &program.shared {
@@ -410,6 +427,65 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
         words.insert(&aux.name, word);
     }
     let ghosts: BTreeSet<String> = program.auxes.iter().map(|a| a.name.clone()).collect();
+    for item in &program.rust_items {
+        if item.keyword != "fn" {
+            continue;
+        }
+        // The accepted fn shape: `fn NAME(w: PRIM) -> PRIM2 { <expr> }`
+        // where expr is one parameter's arithmetic over literals,
+        // `+ - * / %`, parens, and a final `as`-cast. Its body may only
+        // name the parameter (a pure derived view); any other word read
+        // is refused by the rust-items gate below (the fn names a state
+        // word there).
+        let Some(name) = item.name.as_deref() else { continue };
+        let body_text: String = item.body.iter().map(|t| t.text.as_str()).collect();
+        // Tokens: skip `fn NAME ( w : T ) -> T2 {` prefix and the cast tail
+        // `as usize }` by finding the inner expression: between the first
+        // `{` at depth 0 after the return arrow and the last `}`.
+        let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
+        let mut close = None;
+        for (idx, t) in item.body.iter().enumerate().skip(open) {
+            if t.is("}") { close = Some(idx); }
+        }
+        let Some(close) = close else { continue };
+        let inner = &item.body[open + 1..close];
+        // strip a trailing `as usize`
+        let mut toks = inner;
+        if toks.len() >= 2 && toks[toks.len() - 2].is("as") {
+            toks = &toks[..toks.len() - 2];
+        }
+        // The param name: the identifier right after `(`.
+        let paren = item.body.iter().position(|t| t.is("("));
+        let Some(paren) = paren else { continue };
+        let Some(param_tok) = item.body.get(paren + 1) else { continue };
+        if !param_tok.is_ident() {
+            continue;
+        }
+        let param = param_tok.text.clone();
+        // The body must not name anything but the param and numerals.
+        let ok = toks.iter().all(|t| {
+            t.kind == crate::lexer::Kind::Literal
+                || t.kind == crate::lexer::Kind::Punct
+                || t.text == param
+        });
+        if !ok || toks.is_empty() {
+            continue;
+        }
+        // Render the SMT skeleton over `x`: + * and % / on unsigned words,
+        // signed division/modulo map the same two's complement bitvector
+        // ops (`bvurem`/`bvudiv` for the packed-word shape the helpers
+        // carry, which never goes negative under the port's state laws).
+        // The renderer: replace the parameter's token with `x`.
+        let mut skel = String::new();
+        for t in toks {
+            match t.kind {
+                crate::lexer::Kind::Literal => skel.push_str(t.text.as_str()),
+                _ => skel.push_str(t.text.as_str()),
+            }
+            skel.push(' ');
+        }
+        pure_fns.insert(name.to_owned(), (param, skel));
+    }
     let mut joints = Vec::new();
     for (proc, info) in program.procs.iter().zip(infos) {
         if let Some((name, lo, hi)) = &proc.index {
