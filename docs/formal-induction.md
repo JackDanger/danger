@@ -24,6 +24,16 @@ masked with `&` and a literal, with a literal on either side of `==`, `!=`,
 `i16`, `i32` or `i64`. Initializers, masks and update operands must be
 in-range integer literals, optionally suffixed with the matching type.
 
+One invariant may be a NEGATED CONJUNCTION (`!(a == 0 && flag)`, up to a
+few atoms): the define-fun reads every distinct word of the group (the
+group's state width is the numeric words' common width; bool words render
+as 0/1 at that width), the initial condition is the declared group, and
+the transition is the model's joint statements touching any of the
+group's words. The relation folds the model's branch conditions, so a law
+whose truth rides arm-conditions reports the over-approximation (the
+engine's recorded mixed-tier behavior) — state the write as a `cas` or a
+packed word when the branch semantics matter.
+
 One invariant may instead compare TWO such words of the same type with each
 other (`a <= b`, `x == y`, either order — the compiler sorts the two names,
 so `a <= b` and `b >= a` are one obligation), where a `||`-disjunction binds
