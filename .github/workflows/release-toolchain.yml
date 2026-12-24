@@ -1,0 +1,198 @@
+name: Publish Rattle toolchain archives
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (X.Y.Z)
+        required: true
+        type: string
+      attach_to_release:
+        description: Upload archives and TOOLCHAIN_SHA256SUMS to the existing vX.Y.Z release
+        required: false
+        default: true
+        type: boolean
+      build_intel_macos:
+        description: Include x86_64-apple-darwin toolchain archive
+        required: false
+        default: true
+        type: boolean
+      seed_release:
+        description: Optional prior release tag (e.g. v0.1.27) holding a seed rattle binary
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      attach_to_release:
+        required: false
+        default: true
+        type: boolean
+      build_intel_macos:
+        required: false
+        default: true
+        type: boolean
+      seed_release:
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  package-toolchain:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {os: macos-15, target: aarch64-apple-darwin}
+          - {os: macos-15-intel, target: x86_64-apple-darwin, optional_intel: true}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      SEED_RELEASE: ${{ inputs.seed_release }}
+    steps:
+      - name: Skip Intel macOS when disabled
+        if: matrix.optional_intel && !inputs.build_intel_macos
+        run: echo "Skipping x86_64-apple-darwin toolchain build."
+
+      - uses: actions/checkout@v4
+        if: ${{ !(matrix.optional_intel && !inputs.build_intel_macos) }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !(matrix.optional_intel && !inputs.build_intel_macos) }}
+
+      - name: Install native build dependencies
+        if: ${{ !(matrix.optional_intel && !inputs.build_intel_macos) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang llvm-dev lld pkg-config file
+          else
+            brew install llvm || true
+          fi
+
+      - name: Build danger CLI and mir-llvm
+        if: ${{ !(matrix.optional_intel && !inputs.build_intel_macos) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          DANGER_RELEASE_VERSION="$VERSION" cargo build --release --locked -p dangerc
+          cargo build --release --manifest-path rattle/rattle/tools/mir-llvm/Cargo.toml
+
+      - name: Build or fetch seed rattle compiler
+        if: ${{ !(matrix.optional_intel && !inputs.build_intel_macos) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rattle_root="$PWD/rattle/rattle"
+          rattle_bin="$rattle_root/build/fast/rattle"
+          if [[ -n "$SEED_RELEASE" ]]; then
+            seed_ver="${SEED_RELEASE#v}"
+            seed_file="danger-rattle-${seed_ver}-${TARGET}.tar.gz"
+            mkdir -p "$PWD/seed"
+            gh release download "$SEED_RELEASE" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$seed_file" --dir "$PWD/seed"
+            tar -xzf "$PWD/seed/$seed_file" -C "$PWD/seed"
+            seed_bin=$(find "$PWD/seed" -type f -name rattle -perm -111 | head -n 1)
+            test -x "$seed_bin"
+            (cd "$rattle_root" && bash dev/fastloop.sh "$seed_bin")
+          elif [[ "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
+            (cd "$rattle_root" && bash bootstrap.sh)
+            rattle_bin="$rattle_root/build/rattle"
+          elif [[ "$TARGET" == "aarch64-unknown-linux-gnu" ]]; then
+            (cd "$rattle_root" && bash ../../scripts/aarch64-rattle.sh)
+          else
+            echo "error: seed_release input is required to build $TARGET toolchain on CI" >&2
+            exit 1
+          fi
+          test -x "$rattle_bin"
+          echo "RATTLE_BIN=$rattle_bin" >> "$GITHUB_ENV"
+
+      - name: Package toolchain archive
+        if: ${{ !(matrix.optional_intel && !inputs.build_intel_macos) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          bash scripts/package-rattle-toolchain.sh \
+            --version "$VERSION" \
+            --rattle "$RATTLE_BIN" \
+            --rattle-sources rattle/rattle \
+            --mir-llvm rattle/rattle/tools/mir-llvm \
+            --target "$TARGET" \
+            --git-rev "$GITHUB_SHA" \
+            --output out
+          test -s "out/danger-rattle-${VERSION}-${TARGET}.tar.gz"
+          test -s "out/danger-rattle-${VERSION}-${TARGET}.tar.gz.sha256"
+
+      - name: Smoke-test danger toolchain install
+        if: ${{ !(matrix.optional_intel && !inputs.build_intel_macos) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="out/danger-rattle-${VERSION}-${TARGET}.tar.gz"
+          tmp_home=$(mktemp -d)
+          HOME="$tmp_home" ./target/release/danger toolchain install \
+            --archive "$archive" \
+            --version "$VERSION"
+          HOME="$tmp_home" ./target/release/danger doctor --backend llvm
+          rm -rf "$tmp_home"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !(matrix.optional_intel && !inputs.build_intel_macos) }}
+        with:
+          name: toolchain-${{ matrix.target }}
+          path: |
+            out/danger-rattle-*.tar.gz
+            out/danger-rattle-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish-toolchains:
+    needs: package-toolchain
+    if: always() && needs.package-toolchain.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: toolchain-*
+          merge-multiple: true
+
+      - name: Generate TOOLCHAIN_SHA256SUMS and upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTACH: ${{ inputs.attach_to_release }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(danger-rattle-*.tar.gz)
+          test "${#archives[@]}" -ge 1
+          sha256sum "${archives[@]}" > TOOLCHAIN_SHA256SUMS
+          cat TOOLCHAIN_SHA256SUMS
+          if [[ "$ATTACH" == "true" ]]; then
+            gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber \
+              TOOLCHAIN_SHA256SUMS "${archives[@]}" danger-rattle-*.tar.gz.sha256
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toolchain-checksums-${{ inputs.version }}
+          path: TOOLCHAIN_SHA256SUMS
+          if-no-files-found: error
