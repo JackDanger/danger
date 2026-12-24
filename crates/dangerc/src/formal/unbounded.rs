@@ -367,6 +367,12 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
             // The region lock is bookkeeping: no invariant reads it, and
             // the statements below just descend the region's body.
             SharedKind::Mutex { .. } => continue,
+            SharedKind::AtomicArray { .. } => {
+                return Err(format!(
+                    "the model's shared array `{}` has no solver scalar form: the induction covers scalar words (the explorer and the refines engine check the array model)",
+                    shared.name
+                ));
+            }
             _ => return Err(format!("unsupported shared state `{}`", shared.name)),
         };
         let bits = match prim {
