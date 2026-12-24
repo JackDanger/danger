@@ -290,6 +290,11 @@ impl Generated {
                                         name = inv.name
                                     ),
                                 ));
+                                // No abbreviation was emitted for this
+                                // conjunct, so no lemma can reference the
+                                // stem: the next conjunct (or invariant)
+                                // lowers on its own.
+                                continue;
                             } else {
                                 emit(format!("abbrev {stem} : ℕ → Bool"));
                                 emit(format!("{stem} x = {}", unbounded::antt_compare_group(&group)));
