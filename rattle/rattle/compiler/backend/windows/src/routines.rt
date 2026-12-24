@@ -1,0 +1,684 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a program needs in order to run on x86-64 Windows with no C runtime: a way to start, and a routine for
+//! each MIR operation and each system call that the library makes, written over the functions of `kernel32.dll`.
+//!
+//! The routines are called as on Linux (arguments in `rdi`, `rsi`, `rdx`, `rcx`; result in `rax`; `rbx`, `rbp`,
+//! `r12` to `r15` kept). Each calls Windows in Microsoft's convention through a slot of the import address table,
+//! which is the only way that this runtime reaches the operating system. Windows keeps `rdi`, `rsi`, `rbx`, `rbp`
+//! and `r12` to `r15`, so a call to it leaves everything that Rattle's code needs.
+//!
+//! Two things are assumed of the code that calls a routine, and both are what the Linux runtime already assumes. A
+//! routine is entered with `rsp` 8 more than a multiple of 16, as a C function is: `vdso.rt` (`try_clock`) calls the
+//! vDSO's C function with `lea rsp, [rsp - 8]` and the comment "It is a C function, so it needs an aligned stack". And
+//! a routine may change every register that a function may change (`lib.rt`: "A routine is called like any
+//! function"): the code generators call a routine as they call any function (`quick/src/calls.rt` `routine`,
+//! `baseline/src/codegen.rt` `call_runtime`, `optimizing/lowering/src/call/words.rt` `call_runtime`), so they
+//! assume no more of it than of a function. A routine here changes `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8` to `r11`
+//! and the vector registers, which is no more than a System V function may.
+//!
+//! The imports are a closed list, [`IMPORT_LISTS`]: two DLLs, with the runtime's functions in fixed slots. The linker
+//! writes the executable's import directory from it, and nothing else is imported by the runtime. A system call
+//! that has no routine here is not defined, and the link fails with its name.
+//!
+//! Every thread runs Rattle's code on the stack that Windows made for it, never on one that this runtime
+//! allocated. The first thread has the stack that the executable's header asks for: 8 MiB, committed except for the
+//! last two pages (`pe::mapped::STACK_COMMIT_BYTES` is the reserve less 2 pages), which Windows keeps as guards. A
+//! spawned thread has the stack that `CreateThread` makes for the size that was asked, all of it committed. The
+//! program's stack limit is read from the thread's environment block (`StackLimit`, the lowest page that is
+//! committed), and not made up, because Windows itself looks at that field when it checks the stack, probes a page,
+//! dispatches an exception or resumes one, and it puts the thread's context on the stack where the exception
+//! happened. That context grows with the processor's features (Go's issue 81238 measured 8192 bytes more with AMX,
+//! and an exception path that wrote below the end of the stack), which is why [`HEADROOM_BYTES`] is large. Each
+//! thread's limit register `r15` is set from the limit that Windows keeps (`gs:[0x10]`), plus the reserve of the code
+//! and [`HEADROOM_BYTES`] for Windows.
+//!
+//! The rules of Microsoft that the routines here follow, and where each is used:
+//!
+//! - Nothing is kept below `rsp`. cpp/build/stack-usage: "All memory beyond the current address of RSP is
+//!   considered volatile: The OS, or a debugger, may overwrite this memory during a user debug session, or an
+//!   interrupt handler." Every routine here moves `rsp` first and then only uses memory above it ([`FRAME_BYTES`],
+//!   `spawn`, `thread_start`, `wait`).
+//! - 32 bytes of home space above the return address of each call, owned by the callee, and `rsp` 16-byte aligned
+//!   at the call (the same page: "The stack will always be maintained 16-byte aligned"; "these 4 stack locations are
+//!   effectively owned by the called function"). A routine is entered 8 off a multiple of 16, so each frame here is
+//!   8 more than a multiple of 16 ([`FRAME_BYTES`] is 40, `thread_start` takes 264, `spawn` 56).
+//! - No frame here is as large as a page, so none needs `__chkstk` (cpp/build/prolog-and-epilog: only "if the fixed
+//!   allocation in the stack is more than one page (that is, greater than 4096 bytes)"). A thread's whole stack is
+//!   committed at the start (win32/procthread/thread-stack-size: the size given to `CreateThread` "is rounded up to
+//!   the nearest page" and is what is "initially committed"), so no page below the stack's limit is touched: the
+//!   guard page that Windows keeps at the end ("the reserved size minus one page (which is used as a guard page to
+//!   prevent stack overflow)") lies below the limit, and `r15` keeps Rattle's code, which compares `rsp` with it at
+//!   function entry, at least `reserve + HEADROOM_BYTES` above it.
+//!
+//! The table space is in the image, as for the first thread. A spawned thread's thread locals are in a block that
+//! the parent maps with the thread's two arguments. The new thread frees the block when it ends. It never frees
+//! anything else of its own, since Windows owns its stack.
+//!
+//! A program that gives Windows a function of its own to call (an `extern "win64"` function whose pointer it makes) also has
+//! `_enter` (`enter.rt`), and then each thread that the runtime makes has a record of its thread locals in a slot of
+//! `TlsAlloc`, so that a call back on that thread, from inside a function of Windows, finds them. The first thread's record
+//! is a word on its stack, and a spawned thread's is the first word of its block, which held the entry until the thread
+//! has read it. A program with no such function has none of this: its runtime is as it was, and imports 13 functions.
+
+use runtime::{Calls, Fills, RuntimeConfig, at, breakpoint, inputs, routine, settings, table_bytes, ud2};
+use runtime::{fill_in_pointers, find_thread_pointer, load_locals_size, load_stack_size, record_settings};
+use assembler::AluOp::{Add, And, Cmp, Sub};
+use assembler::Instruction::{Alu, CallIndirect, Cmov, Div, Lea, Load, Mov, MovAbs, Ret, Store, Ud2, ZeroExtend};
+use assembler::Register::{R8, R9, R10, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp};
+use assembler::RelativeOp::{Call, Jump, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Assembler, Condition, Width};
+use base::ItemId;
+use crate::enter::{self, Callbacks};
+use object::{Code, Declaration, Marker, Object, Runtime, Symbol};
+
+/// The DLL of most imports, and the functions of it that the runtime calls, in the order of their slots.
+pub const DLL: &str = "kernel32.dll";
+
+pub const IMPORTS: [&str; 10] = [
+    "TerminateProcess",
+    "GetStdHandle",
+    "WriteFile",
+    "VirtualAlloc",
+    "VirtualFree",
+    "SetErrorMode",
+    "CreateThread",
+    "CloseHandle",
+    "SwitchToThread",
+    "GetLastError",
+];
+
+/// The three futex functions are not in `kernel32.dll` (its page says `API-MS-Win-Core-Synch-l1-2-0.dll`; Rust's
+/// issue 165915: a program crashed (0xC0000005) when the functions were bound to another DLL).
+pub const SYNCH_DLL: &str = "api-ms-win-core-synch-l1-2-0.dll";
+
+pub const SYNCH_IMPORTS: [&str; 3] = ["WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll"];
+
+/// The runtime's two lists in the order of its slot numbers: the three functions of the synch DLL come first (slots 0
+/// to 2, a zero ends the list at 3), and `kernel32.dll` is last, so that the functions of the program are added after
+/// the runtime's own, to the end of the last list, and no slot that the runtime knows by number moves.
+pub fn lists() -> Vec<(String, Vec<String>)> {
+    let synch: Vec<String> = SYNCH_IMPORTS.iter().map(|name| name.to_string()).collect();
+    let own: Vec<String> = IMPORTS.iter().map(|name| name.to_string()).collect();
+    vec![(SYNCH_DLL.to_string(), synch), (DLL.to_string(), own)]
+}
+
+/// The table's first list is the synch DLL's, so that the runtime's slots are numbers that do not depend on the
+/// program: slots 0 to 2 are `SYNCH_IMPORTS`, slot 3 is the zero that ends the list, and the slots from 4 on are
+/// `IMPORTS`, to which the functions that the program calls itself follow. (The linker writes the lists in this
+/// order; the DLL of the program's functions is `kernel32.dll`, the last list.)
+pub const SYNCH_FUNCTIONS: usize = 3;
+
+const WAIT_ON_ADDRESS: usize = 0;
+const WAKE_BY_ADDRESS_SINGLE: usize = 1;
+const WAKE_BY_ADDRESS_ALL: usize = 2;
+
+/// The slot of function number `index` of `IMPORTS`: after the synch DLL's list and its zero.
+const KERNEL_FIRST: usize = SYNCH_FUNCTIONS + 1;
+const TERMINATE_PROCESS: usize = KERNEL_FIRST;
+const GET_STD_HANDLE: usize = KERNEL_FIRST + 1;
+const WRITE_FILE: usize = KERNEL_FIRST + 2;
+pub(crate) const VIRTUAL_ALLOC: usize = KERNEL_FIRST + 3;
+pub(crate) const VIRTUAL_FREE: usize = KERNEL_FIRST + 4;
+const SET_ERROR_MODE: usize = KERNEL_FIRST + 5;
+const CREATE_THREAD: usize = KERNEL_FIRST + 6;
+const CLOSE_HANDLE: usize = KERNEL_FIRST + 7;
+const SWITCH_TO_THREAD: usize = KERNEL_FIRST + 8;
+const GET_LAST_ERROR: usize = KERNEL_FIRST + 9;
+
+/// `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX`: a panic (`ud2`) or an overflow (`int3`)
+/// ends the process, and Windows must not stop to show a dialog first. Go sets the same.
+const ERROR_MODE: i32 = 0x8003;
+
+/// The import address table is at the end of the last section, which the linker calls `Marker::LocalsEnd`. The slot
+/// of import number `i` is 8 times `i` bytes in (there is one DLL).
+fn table_symbol() -> Symbol {
+    Symbol::Marker(Marker::LocalsEnd)
+}
+
+/// The largest reserve that `object` takes: 2^30 bytes, so that `reserve + HEADROOM_BYTES` fits an `i32`.
+pub const MAX_RESERVE: u32 = 1 << 30;
+
+/// How much stack to leave below each stack's limit for Windows' own functions, besides what Rattle's runtime
+/// keeps. A call of `WriteFile` or `ExitProcess` runs on the same stack as the program.
+pub(crate) const HEADROOM_BYTES: i32 = 64 * 1024;
+
+/// The stack's size, which the executable's header asks for (`pe::mapped::STACK_RESERVE_BYTES`).
+const STACK_BYTES: i32 = 8 * 1024 * 1024;
+
+pub(crate) const MEM_COMMIT_AND_RESERVE: i32 = 0x3000;
+pub(crate) const MEM_RELEASE: i32 = 0x8000;
+pub(crate) const PAGE_READ_WRITE: i32 = 4;
+const MIN_STACK_BYTES: i32 = 256 * 1024;
+const CURRENT_PROCESS: i32 = -1;
+const EINVAL: i32 = 22;
+const ETIMEDOUT: i32 = 110;
+const ERROR_TIMEOUT: i32 = 1460;
+const INFINITE: u64 = 0xFFFF_FFFF;
+const LONGEST_MILLISECONDS: u64 = 0xFFFF_FFFE;
+const NANOSECONDS_PER_MILLISECOND: i32 = 1_000_000;
+const ONE_WAITER: i32 = 1;
+const STD_INPUT_HANDLE: i32 = -10;
+const STD_OUTPUT_HANDLE: i32 = -11;
+const STD_ERROR_HANDLE: i32 = -12;
+const EBADF: i32 = 9;
+const EIO: i32 = 5;
+
+/// An object that calls `main` and exits with its result. The caller checks that `main` is a function that isn't
+/// generic, takes nothing and returns a `u8`. Each stack keeps `reserve` bytes below its limit, and more for
+/// Windows.
+pub fn object(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    defaults: RuntimeConfig,
+    reserve: u32,
+    callbacks: Option<&Callbacks>,
+) -> Object {
+    let tables = table_bytes(defaults.table_space());
+    // `reserve` is at most `MAX_RESERVE` (`link_windows` refuses a larger one), so it fits an `i32`, and so does its
+    // sum with `HEADROOM_BYTES`.
+    let reserve_bytes = reserve.min(MAX_RESERVE) as i32;
+    let mut definitions = vec![
+        routine(Runtime::Start, "_start", start(main.symbol(), tables, reserve_bytes, fills, callbacks)),
+        routine(Runtime::Overflow, "_overflow", breakpoint()),
+        routine(Runtime::MapPages, "_map_pages", map()),
+        routine(Runtime::UnmapPages, "_unmap_pages", unmap()),
+        routine(Runtime::Spawn, "_spawn", spawn(reserve_bytes, callbacks)),
+        routine(Runtime::Wait, "_wait", wait()),
+        routine(Runtime::Wake, "_wake", wake()),
+        routine(Runtime::Panic, "_panic", ud2()),
+        routine(Runtime::RemapPages, "_remap_pages", returns(0)),
+        settings(tables),
+        inputs::bounds(),
+    ];
+    if calls.has(ItemId::root("write")) {
+        let symbol = Runtime::SystemCall(ItemId::root("write"));
+        definitions.push(routine(symbol, "_write", write(None)));
+    }
+    if calls.has(ItemId::root("exit_group")) {
+        let symbol = Runtime::SystemCall(ItemId::root("exit_group"));
+        definitions.push(routine(symbol, "_exit_group", exit()));
+    }
+    if calls.has(ItemId::root("report")) {
+        let symbol = Runtime::SystemCall(ItemId::root("report"));
+        definitions.push(routine(symbol, "_report", write(Some(STD_ERROR_HANDLE))));
+    }
+    let mut imports = vec![main];
+    if let Some(callbacks) = callbacks {
+        // `_enter`, which the adapters of the program's callbacks call, and the word that holds the thread-local slot.
+        definitions.extend(enter::definitions(callbacks, reserve_bytes));
+        if let Some(destroy) = &callbacks.destroy_locals {
+            imports.push(destroy.clone());
+        }
+    }
+    imports.extend(fills.imports.clone());
+    Object::new(definitions, imports)
+}
+
+/// The routine's first instruction is entered with `rsp` 8 more than a multiple of 16, so 40 bytes of shadow
+/// space and the slot of the fifth argument keep it aligned at the call.
+const FRAME_BYTES: i32 = 40;
+
+/// Where `thread_start` keeps `xmm6` to `xmm15`: above the 32 bytes of shadow space.
+const VECTORS: i32 = 32;
+
+pub(crate) fn call_import(asm: &mut Assembler, index: usize) {
+    asm.refer(LoadAddress(Rax), table_symbol());
+    // `index` is one of the runtime's slots above (at most 13), or a slot that `imports::plan` gave to a function of the program
+    // (at most `imports::MAX_SLOT`, which `link_imports` checks), so `8 * index` is at most 32,768 and fits an `i32`.
+    asm.emit(Mov(Rax, Mem(at(Rax, 8 * index as i32))));
+    asm.emit(CallIndirect(Rax));
+}
+
+/// `mov rax, gs:[0x10]`: the lowest address of the committed stack, which is `NT_TIB.StackLimit`.
+pub(crate) fn load_stack_limit(asm: &mut Assembler) {
+    asm.append(&Code::new(vec![0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00], Vec::new()));
+}
+
+fn start(main: Symbol, tables: u64, reserve: i32, fills: &Fills, callbacks: Option<&Callbacks>) -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Alu(And, Rsp, Imm(-16)));
+    asm.emit(Mov(R12, Imm(STACK_BYTES)));
+    record_settings(&mut asm, tables);
+    fill_in_pointers(&mut asm);
+
+    load_stack_limit(&mut asm);
+    asm.emit(Mov(Rbx, Reg(Rax)));
+    asm.emit(Lea(R15, at(Rbx, reserve + HEADROOM_BYTES)));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Mov(R14, Imm(0)));
+    fills.make_tables(&mut asm);
+    if let Some(callbacks) = callbacks {
+        enter::start(&mut asm, callbacks);
+    }
+
+    asm.emit(Alu(Sub, Rsp, Imm(32)));
+    asm.emit(Mov(Rcx, Imm(ERROR_MODE)));
+    call_import(&mut asm, SET_ERROR_MODE);
+    asm.emit(Alu(Add, Rsp, Imm(32)));
+
+    asm.refer(Call, main);
+    asm.emit(Mov(Rdx, Reg(Rax)));
+    asm.emit(ZeroExtend(Rdx, Width::Bits8));
+    asm.emit(Mov(Rcx, Imm(CURRENT_PROCESS)));
+    // `rsp` is a multiple of 16 here, so only the shadow space is needed.
+    asm.emit(Alu(Sub, Rsp, Imm(32)));
+    call_import(&mut asm, TERMINATE_PROCESS);
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+fn returns(value: i32) -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Mov(Rax, Imm(value)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(size: u64) -> *mut u8`, which is null if Windows refuses. A size of 0 asks for one byte, as on Linux.
+fn map() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Mov(Rdx, Reg(Rdi)));
+    asm.emit(Mov(Rax, Imm(1)));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.emit(Cmov(Condition::Equal, Rdx, Rax));
+    asm.emit(Mov(Rcx, Imm(0)));
+    asm.emit(Mov(R8, Imm(MEM_COMMIT_AND_RESERVE)));
+    asm.emit(Mov(R9, Imm(PAGE_READ_WRITE)));
+    call_import(&mut asm, VIRTUAL_ALLOC);
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(start: *mut u8, size: u64)`. `VirtualFree(start, 0, MEM_RELEASE)` frees the WHOLE reservation when `start` is
+/// its base, even if `size` is less, and frees nothing when `start` is not the base. So this is right only for a caller
+/// that unmaps a whole mapping, as the heap does: every caller of `unmap_pages` in `library/`
+/// (`heap/src/alloc/kept.rt`, `heap/src/mapping.rt` `release`, `heap/src/alloc/vacant.rt`) passes the start and the
+/// size that `map_pages` gave. A program that unmaps the head of a mapping loses its tail on Windows, which the Linux
+/// rule for `unmap_pages` does not allow. If Windows refuses, the pages leak, as on Linux. A size of 0 does nothing.
+fn unmap() -> Code {
+    let mut asm = Assembler::new();
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.emit(Alu(Cmp, Rsi, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_done);
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Mov(Rcx, Reg(Rdi)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.emit(Mov(R8, Imm(MEM_RELEASE)));
+    call_import(&mut asm, VIRTUAL_FREE);
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+    asm.bind(done);
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(code: u32) -> !`. The process ends at once, with all its threads.
+///
+/// win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess: from the process itself, with the pseudo handle
+/// of `GetCurrentProcess` (-1), it stops the calling thread, does not return, and runs no DLL's detach code. That is
+/// what Linux's `exit_group` does, and it cannot hang on a lock that a thread that is being stopped held, which
+/// `ExitProcess` can (its page, and Chen's "open season on critical sections"). The library has flushed its own
+/// buffers before it asks for this.
+fn exit() -> Code {
+    let mut asm = Assembler::new();
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Mov(Rdx, Reg(Rdi)));
+    asm.emit(ZeroExtend(Rdx, Width::Bits32));
+    asm.emit(Mov(Rcx, Imm(CURRENT_PROCESS)));
+    call_import(&mut asm, TERMINATE_PROCESS);
+    asm.emit(Ud2);
+    asm.finish_short()
+}
+
+/// Saves or loads `xmm6` to `xmm15` at `rsp + 32`, 16 bytes each (up to `rsp + 192`). Windows says that a thread's
+/// start routine keeps all ten for its caller (x64-calling-convention), and Rattle's code uses all of them: its
+/// register allocator hands out `xmm0` to `xmm13` and takes `xmm14` and `xmm15` as scratch. The moves are those of
+/// the adapters' shim for callbacks (`adapters::vector_move`, the assembler cannot name `xmm8` to `xmm14`). If it
+/// ever gave no code the thread would trap (`ud2`), which cannot go unseen.
+fn vector_registers(asm: &mut Assembler, save: bool) {
+    let opcode = if save { adapters::STORE_VECTOR } else { adapters::LOAD_VECTOR };
+    for index in 6..16u8 {
+        match adapters::vector_move(opcode, index, VECTORS + 16 * (index as i32 - 6)) {
+            Some(code) => asm.append(&code),
+            None => asm.emit(Ud2),
+        }
+    }
+}
+
+/// `fn(entry: fn(*mut u8), argument: *mut u8, size: u64) -> bool`, which is false if Windows refuses. `size` is the
+/// stack's, in bytes, and 0 means the default (that of the first thread). A size under [`MIN_STACK_BYTES`] is
+/// raised to it. The entry is a function pointer, which points to a descriptor, just after the address of its code.
+///
+/// The parent maps a block that holds the entry, the argument and room for the thread locals (zeros), and hands
+/// its address to the thread. `CreateThread` is asked for `size` bytes of stack, committed, so Rattle's compare of
+/// `rsp` with its limit never meets a page that is not there, and with no `STACK_SIZE_PARAM_IS_A_RESERVATION`, so
+/// the commit is the size and not the executable's default. The thread's handle is closed at once, as Go does.
+///
+/// win32/api/processthreadsapi/nf-processthreadsapi-createthread. It does not retry on `ERROR_ACCESS_DENIED`, as Go
+/// does (its `os_windows.go`): the answer is false.
+fn spawn(reserve: i32, callbacks: Option<&Callbacks>) -> Code {
+    let mut asm = Assembler::new();
+    let shim = asm.new_label();
+    let to_shim = shim.label();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    let thread_failed = asm.new_label();
+    let to_thread_failed = thread_failed.label();
+    let has_size = asm.new_label();
+    let to_has_size = has_size.label();
+
+    // 32 bytes of shadow space, two stack arguments, and the size at 48.
+    const FRAME: i32 = 56;
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME)));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_has_size);
+    load_stack_size(&mut asm, Rdx);
+    asm.bind(has_size);
+    asm.emit(Mov(Rax, Imm(MIN_STACK_BYTES)));
+    asm.emit(Alu(Cmp, Rdx, Reg(Rax)));
+    asm.emit(Cmov(Condition::Below, Rdx, Rax));
+    asm.emit(Store(Width::Bits64, at(Rsp, 48), Rdx));
+
+    // The block: 16 bytes, the locals' size, and as much as rounding the copy up to its alignment can need.
+    load_locals_size(&mut asm);
+    asm.refer(LoadAddress(Rax), Symbol::Marker(Marker::LocalsAlign));
+    asm.refer(LoadAddress(Rdx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rax, Reg(Rdx)));
+    asm.emit(Lea(Rdx, at(Rcx, 16)));
+    asm.emit(Alu(Add, Rdx, Reg(Rax)));
+    asm.emit(Mov(Rcx, Imm(0)));
+    asm.emit(Mov(R8, Imm(MEM_COMMIT_AND_RESERVE)));
+    asm.emit(Mov(R9, Imm(PAGE_READ_WRITE)));
+    call_import(&mut asm, VIRTUAL_ALLOC);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_failed);
+    asm.emit(Store(Width::Bits64, at(Rax, 0), Rdi));
+    asm.emit(Store(Width::Bits64, at(Rax, 8), Rsi));
+    asm.emit(Mov(Rdi, Reg(Rax)));
+
+    asm.emit(Mov(Rcx, Imm(0)));
+    asm.emit(Mov(Rdx, Mem(at(Rsp, 48))));
+    asm.jump(LoadAddress(R8), to_shim);
+    asm.emit(Mov(R9, Reg(Rdi)));
+    asm.emit(Mov(R10, Imm(0)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 32), R10));
+    asm.emit(Store(Width::Bits64, at(Rsp, 40), R10));
+    call_import(&mut asm, CREATE_THREAD);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_thread_failed);
+    asm.emit(Mov(Rcx, Reg(Rax)));
+    call_import(&mut asm, CLOSE_HANDLE);
+    asm.emit(Mov(Rax, Imm(1)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME)));
+    asm.emit(Ret);
+
+    asm.bind(thread_failed);
+    asm.emit(Mov(Rcx, Reg(Rdi)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.emit(Mov(R8, Imm(MEM_RELEASE)));
+    call_import(&mut asm, VIRTUAL_FREE);
+    asm.bind(failed);
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME)));
+    asm.emit(Ret);
+
+    asm.bind(shim);
+    thread_start(&mut asm, reserve, callbacks);
+    asm.finish_short()
+}
+
+/// What Windows calls as the thread's start routine, `DWORD WINAPI f(LPVOID)`: `rcx` is the block that `spawn`
+/// made, and the return value is the thread's exit code. It is entered with `rsp` 8 more than a multiple of 16.
+///
+/// Microsoft's convention asks it to keep `rbx`, `rbp`, `rdi`, `rsi`, `r12` to `r15`, and `xmm6` to `xmm15`. Rattle
+/// code changes `rbx` (the stack's low end), `rbp` (frame chain, 0 at the base), `r14` (thread locals), `r15`
+/// (stack limit) and, in its own routines, `rdi` and `rsi`, and uses `xmm0` to `xmm15` (see
+/// `vector_registers`). So the shim saves those registers (all eight general ones, and the ten vector ones) in a
+/// frame and restores them before it returns. The first four arguments of Windows' calls, and `rax`,
+/// `r10` and `r11`, are free. The direction flag and MXCSR are not changed by Rattle's code.
+///
+/// Then: `rbx` has the block, `r15` is the stack limit that Windows kept for this thread (`gs:[0x10]`) plus `reserve`
+/// and [`HEADROOM_BYTES`], `rbp` is 0 and `r14` is made as for a Linux thread from the room in the block. If `rsp` is
+/// not above `r15`, the stack is too small for any work, and the program stops as for an overflow. The entry is
+/// called with the argument in `rdi` and the descriptor in `r10`, as on Linux, and when it returns the block is
+/// released (`r14` is not used after that) and the thread returns 0, which makes Windows end it.
+fn thread_start(asm: &mut Assembler, reserve: i32, callbacks: Option<&Callbacks>) {
+    // 32 bytes of shadow space (and the arguments of calls), the ten vector registers at `VECTORS` (32), and the
+    // eight others at 192. 264 is 8 more than a multiple of 16, so `rsp` is aligned at each call (the routine is
+    // entered 8 off).
+    const FRAME: i32 = 264;
+    const SAVED: i32 = VECTORS + 160;
+    let kept = [Rbx, Rbp, Rdi, Rsi, R12, R13, R14, R15];
+
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME)));
+    for (index, register) in kept.iter().enumerate() {
+        asm.emit(Store(Width::Bits64, at(Rsp, SAVED + 8 * index as i32), *register));
+    }
+    vector_registers(asm, true);
+
+    asm.emit(Mov(Rbx, Reg(Rcx)));
+    load_stack_limit(asm);
+    asm.emit(Lea(R15, at(Rax, reserve + HEADROOM_BYTES)));
+    asm.emit(Alu(Cmp, Rsp, Reg(R15)));
+    asm.refer(JumpIf(Condition::BelowOrEqual), Symbol::Runtime(Runtime::Overflow));
+    asm.emit(Mov(Rbp, Imm(0)));
+    asm.emit(Lea(Rsi, at(Rbx, 16)));
+    find_thread_pointer(asm);
+
+    if let Some(callbacks) = callbacks {
+        // The block's first word becomes the thread's record, for a callback that Windows makes on this thread.
+        enter::record_thread(asm, callbacks);
+    } else {
+        asm.emit(Mov(Rdi, Mem(at(Rbx, 8))));
+        asm.emit(Mov(R10, Mem(at(Rbx, 0))));
+    }
+    asm.emit(Mov(Rax, Mem(at(R10, -8))));
+    asm.emit(CallIndirect(Rax));
+
+    if let Some(callbacks) = callbacks {
+        enter::forget_thread(asm, callbacks);
+    }
+    asm.emit(Mov(Rcx, Reg(Rbx)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.emit(Mov(R8, Imm(MEM_RELEASE)));
+    call_import(asm, VIRTUAL_FREE);
+
+    vector_registers(asm, false);
+    for (index, register) in kept.iter().enumerate() {
+        asm.emit(Load(*register, Width::Bits64, at(Rsp, SAVED + 8 * index as i32)));
+    }
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME)));
+    asm.emit(Ret);
+}
+
+/// `fn(word: *const u32, expected: u32, has_timeout: bool, nanoseconds: u64)`. The wait may end early. A timeout of
+/// zero only lets other threads run. The answer is the futex's: 0 if the call returned with no error, and minus
+/// `ETIMEDOUT` after a timeout (minus `EINVAL` for any other failure). The library does not look at it.
+///
+/// win32/api/synchapi/nf-synchapi-waitonaddress: the value at `word` is compared with a copy of `expected` that
+/// is on the stack. If it differs, the call returns at once with TRUE (a futex gives `EAGAIN`; this one does not say
+/// so, and the caller loops anyway). The call may also return for no reason, which the model allows. A timeout is
+/// FALSE with `ERROR_TIMEOUT`. The unit is the millisecond, so the nanoseconds are rounded up (a wait must not end
+/// early because of the rounding) and cut to the longest value that is not `INFINITE`. The same page says that the
+/// `SwitchToThread` of the yield (win32/api/processthreadsapi/nf-processthreadsapi-switchtothread) may find no
+/// other thread, which is fine.
+fn wait() -> Code {
+    let mut asm = Assembler::new();
+    let infinite = asm.new_label();
+    let to_infinite = infinite.label();
+    let yields = asm.new_label();
+    let to_yields = yields.label();
+    let ready = asm.new_label();
+    let to_ready = ready.label();
+    let exact = asm.new_label();
+    let to_exact = exact.label();
+    let woke = asm.new_label();
+    let to_woke = woke.label();
+    let other = asm.new_label();
+    let to_other = other.label();
+    let leave = asm.new_label();
+    let to_leave = leave.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(ZeroExtend(Rdx, Width::Bits8));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_infinite);
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_yields);
+
+    asm.emit(Mov(Rax, Reg(Rcx)));
+    asm.emit(Mov(Rdx, Imm(0)));
+    asm.emit(Mov(Rcx, Imm(NANOSECONDS_PER_MILLISECOND)));
+    asm.emit(Div(Rcx));
+    asm.emit(Alu(Cmp, Rdx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_exact);
+    asm.emit(Alu(Add, Rax, Imm(1)));
+    asm.bind(exact);
+    asm.emit(MovAbs(R9, LONGEST_MILLISECONDS));
+    asm.emit(Alu(Cmp, Rax, Reg(R9)));
+    asm.emit(Cmov(Condition::Above, Rax, R9));
+    asm.emit(Mov(R9, Reg(Rax)));
+    asm.jump(Jump, to_ready);
+
+    asm.bind(infinite);
+    asm.emit(MovAbs(R9, INFINITE));
+    asm.bind(ready);
+    asm.emit(Store(Width::Bits32, at(Rsp, 32), Rsi));
+    asm.emit(Mov(Rcx, Reg(Rdi)));
+    asm.emit(Lea(Rdx, at(Rsp, 32)));
+    asm.emit(Mov(R8, Imm(4)));
+    call_import(&mut asm, WAIT_ON_ADDRESS);
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_woke);
+    call_import(&mut asm, GET_LAST_ERROR);
+    // The answer is a DWORD: the upper half of `rax` is not Windows' to set.
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(ERROR_TIMEOUT)));
+    asm.jump(JumpIf(Condition::NotEqual), to_other);
+    asm.emit(Mov(Rax, Imm(-ETIMEDOUT)));
+    asm.jump(Jump, to_leave);
+    asm.bind(other);
+    asm.emit(Mov(Rax, Imm(-EINVAL)));
+    asm.jump(Jump, to_leave);
+    asm.bind(woke);
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.bind(leave);
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Ret);
+
+    asm.bind(yields);
+    call_import(&mut asm, SWITCH_TO_THREAD);
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(address: u64, count: u32)`. A count of 1 wakes one waiter, 0 none, and any other count all of them (the
+/// library asks for 1 or for all, and waking more than asked is a wake for no reason, which a wait allows).
+///
+/// win32/api/synchapi/nf-synchapi-wakebyaddresssingle and nf-synchapi-wakebyaddressall: only a thread of the
+/// same process can be woken, and the address is the one that `WaitOnAddress` was given.
+fn wake() -> Code {
+    let mut asm = Assembler::new();
+    let all = asm.new_label();
+    let to_all = all.label();
+    let none = asm.new_label();
+    let to_none = none.label();
+
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(ZeroExtend(Rsi, Width::Bits32));
+    asm.emit(Alu(Cmp, Rsi, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_none);
+    asm.emit(Mov(Rcx, Reg(Rdi)));
+    asm.emit(Alu(Cmp, Rsi, Imm(ONE_WAITER)));
+    asm.jump(JumpIf(Condition::NotEqual), to_all);
+    call_import(&mut asm, WAKE_BY_ADDRESS_SINGLE);
+    asm.jump(Jump, to_none);
+    asm.bind(all);
+    call_import(&mut asm, WAKE_BY_ADDRESS_ALL);
+    asm.bind(none);
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES)));
+    asm.emit(Ret);
+    asm.finish_short()
+}
+
+/// `fn(descriptor: u32, text: *const u8, size: u64) -> isize`: how many bytes were written, or minus an error
+/// number. Only 0, 1 and 2 are known, and they are the standard handles. A write of 2 GiB or more is cut short,
+/// which a write may be. With a handle given, it is `fn(text, size)` for that handle.
+fn write(handle: Option<i32>) -> Code {
+    let mut asm = Assembler::new();
+    let known = asm.new_label();
+    let to_known = known.label();
+    let failed = asm.new_label();
+    let to_failed = failed.label();
+    let bad_handle = asm.new_label();
+    let to_bad_handle = bad_handle.label();
+
+    if let Some(handle) = handle {
+        asm.emit(Mov(Rdx, Reg(Rsi)));
+        asm.emit(Mov(Rsi, Reg(Rdi)));
+        asm.emit(Mov(Rcx, Imm(handle)));
+    } else {
+        asm.emit(ZeroExtend(Rdi, Width::Bits32));
+        asm.emit(Mov(Rcx, Imm(STD_INPUT_HANDLE)));
+        asm.emit(Alu(Cmp, Rdi, Imm(0)));
+        asm.jump(JumpIf(Condition::Equal), to_known);
+        asm.emit(Mov(Rcx, Imm(STD_OUTPUT_HANDLE)));
+        asm.emit(Alu(Cmp, Rdi, Imm(1)));
+        asm.jump(JumpIf(Condition::Equal), to_known);
+        asm.emit(Mov(Rcx, Imm(STD_ERROR_HANDLE)));
+        asm.emit(Alu(Cmp, Rdi, Imm(2)));
+        asm.jump(JumpIf(Condition::Equal), to_known);
+        asm.emit(Mov(Rax, Imm(-EBADF)));
+        asm.emit(Ret);
+    }
+    asm.bind(known);
+
+    asm.emit(Alu(Sub, Rsp, Imm(FRAME_BYTES + 16)));
+    // `rsi` and `rdi` survive the calls.
+    asm.emit(Mov(Rdi, Reg(Rdx)));
+    asm.emit(Mov(Rax, Imm(0x7fff_ffff)));
+    asm.emit(Alu(Cmp, Rdi, Reg(Rax)));
+    asm.emit(Cmov(Condition::Above, Rdi, Rax));
+    call_import(&mut asm, GET_STD_HANDLE);
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_bad_handle);
+    asm.emit(Alu(Cmp, Rax, Imm(-1)));
+    asm.jump(JumpIf(Condition::Equal), to_bad_handle);
+
+    asm.emit(Mov(Rcx, Reg(Rax)));
+    asm.emit(Mov(Rdx, Reg(Rsi)));
+    asm.emit(Mov(R8, Reg(Rdi)));
+    asm.emit(Lea(R9, at(Rsp, FRAME_BYTES)));
+    asm.emit(Mov(Rax, Imm(0)));
+    asm.emit(Store(Width::Bits64, at(Rsp, FRAME_BYTES), Rax));
+    asm.emit(Store(Width::Bits64, at(Rsp, 32), Rax));
+    call_import(&mut asm, WRITE_FILE);
+    asm.emit(ZeroExtend(Rax, Width::Bits32));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_failed);
+    asm.emit(Load(Rax, Width::Bits32, at(Rsp, FRAME_BYTES)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES + 16)));
+    asm.emit(Ret);
+
+    asm.bind(failed);
+    asm.emit(Mov(Rax, Imm(-EIO)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES + 16)));
+    asm.emit(Ret);
+
+    asm.bind(bad_handle);
+    asm.emit(Mov(Rax, Imm(-EBADF)));
+    asm.emit(Alu(Add, Rsp, Imm(FRAME_BYTES + 16)));
+    asm.emit(Ret);
+
+    asm.finish_short()
+}

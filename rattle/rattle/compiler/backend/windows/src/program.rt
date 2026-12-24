@@ -1,0 +1,249 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linking a whole program for Windows. No theorem covers this module.
+
+use crate::dll::Image;
+use crate::enter::{self, Callbacks};
+use crate::image::{Dll, link_pe};
+use crate::imports::{self, Entries, Lists};
+use crate::routines::{self, MAX_RESERVE};
+use base::{ItemId, Name};
+use codegen::program::{byte_routines, declare_main};
+use codegen::{BuildError, fills, system_calls};
+use limits::CompilationConfig;
+use link::Rope;
+use object::Object;
+use pool::Pool;
+use runtime::RuntimeConfig;
+
+/// Why a link for Windows failed.
+#[derive(Debug, Drop)]
+pub enum Error {
+    /// The link itself, as for Linux.
+    Build(BuildError),
+    /// A value that this function passes to or from foreign code is too large (`adapters::add`).
+    Adapter(Name),
+    /// The program imports this function from Windows, and it is not in the closed list.
+    NotImportable(Name),
+    /// The program calls this foreign function in C's convention, which Windows does not follow: a call through a
+    /// pointer, or any call without an `--image`.
+    CalledAsC(Name),
+    /// The program calls this function in C's convention (`extern "C"`, or a shim) and the DLL of `--image` has no
+    /// export of that name. The first name is the DLL's file name.
+    Lacks(String, Name),
+    /// The program declares this function with `extern "C"`, and the closed list of Windows functions has the name.
+    WindowsName(Name),
+    /// The import table would have more slots than `imports::MAX_SLOT`.
+    TooManyImports,
+    /// A pointer to this function of the program is made for Windows to call, and the function is not `extern "win64"`:
+    /// an `extern "C"` function, which would be entered in System V's convention, or `std`'s call at the end of a thread.
+    Callback(Name),
+}
+
+impl Error {
+    /// The text of an error that is not the link's own (`Build`, which `cli::steps::link_error` says, and `Adapter`,
+    /// which `cli::messages::adapter_error` says).
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Error::NotImportable(name) => Some(format!(
+                "the program imports `{}` from Windows, which is not in the list of functions that it may import",
+                name.as_str()
+            )),
+            Error::CalledAsC(name) => Some(format!(
+                "the program calls C code through `{}`, and a Windows program calls only `extern \"win64\"` functions, and functions that an `--image` has",
+                name.as_str()
+            )),
+            Error::Lacks(dll, name) => Some(format!(
+                "{dll} lacks `{}`, so build it again with the functions that this program's `extern \"C\"` declarations and shims name",
+                name.as_str()
+            )),
+            Error::WindowsName(name) => Some(format!(
+                "the program declares `{}` with `extern \"C\"`, and that name is a function of Windows (`windows::known_imports`): declare it with `extern \"win64\"`, or give the function in the DLL another name",
+                name.as_str()
+            )),
+            Error::TooManyImports => Some(format!(
+                "the program imports more than {} functions",
+                imports::MAX_SLOT
+            )),
+            Error::Callback(name) => Some(format!(
+                "a pointer to `{}` for Windows to call is made, and Windows calls only `extern \"win64\"` functions: `extern \"C\"` is System V's convention, which it does not follow",
+                name.as_str()
+            )),
+            Error::Build(_) | Error::Adapter(_) => None,
+        }
+    }
+}
+
+/// The program of the whole objects (not yet with adapters): adds the adapters, keeps what `main` reaches, finds
+/// the Windows functions that the code calls, refuses one that is not in the list, and links with the DLLs that
+/// hold exactly those and the 13 of the runtime.
+///
+/// `objects` hold all that their crates declare, as `std` for Windows declares all of its imports, and the link
+/// keeps the imports that the program's code reaches. An `extern "C"` import is refused unless there is an image.
+///
+/// Windows may call a function of the program that is `extern "win64"` (a thread's start routine, a console handler, the
+/// callback of an `Enum...` function): its pointer is that of an adapter, which calls `_enter`, and the runtime defines
+/// `_enter` for such a program (`enter.rt`), with `TlsAlloc`, `TlsGetValue` and `TlsSetValue` imported for it. A pointer
+/// that Windows would call and that is not `extern "win64"` is refused (`Error::Callback`): C's convention is System V's,
+/// and `std`'s call at a thread's end is made by the hosted runtime, which a Windows program does not have.
+///
+/// With an `image` (a DLL, `--image`), the functions that the program calls in C's convention, `extern "C"` ones and
+/// the shims of `extern "Rust"`, are imported from it by name and called in Microsoft's convention, which is C's
+/// on Windows (`adapters::add_windows`). The rules:
+///
+/// - The convention of a declaration says where its name comes from. An `extern "win64"` function comes from the closed
+///   list and from nowhere else: a DLL never widens that list. An `extern "C"` function or a shim comes from the DLL.
+/// - So a name is one function. An `extern "C"` declaration whose name is in the closed list, or is one of the runtime's
+///   13, is refused (`WindowsName`), and an `extern "win64"` name that is not in the list is refused though the
+///   DLL exports it (`NotImportable`).
+/// - A function that the program calls and the DLL doesn't export is refused (`Lacks`). The functions that the
+///   program declares and doesn't call need not be there, and the DLL's other exports are not used.
+/// - The DLL's functions are the last in the table, in the order of their names, under the DLL's file name.
+///   When the program calls none, the table has no DLL, and the program starts without it.
+///
+/// Without an image nothing changes: a call in C's convention is refused (`CalledAsC`).
+///
+/// No theorem covers it, and no proved program calls it.
+pub fn link_imports(
+    objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    image: Option<&Image>,
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    if let Some(name) = imports::calls_c(&objects, image.is_some()) {
+        return Err(Error::CalledAsC(name));
+    }
+    // Before the adapters make the imports Microsoft's, which is all that the objects then say.
+    let in_c = imports::c_imports(&objects);
+    let thread_end = imports::thread_end(&objects);
+    let objects = adapters::add_windows(objects, limits).map_err(|error| Error::Adapter(error.0))?;
+    let main = ItemId::root(main_crate).child("main");
+    let needed = link_prune::prune(&objects, vec![main.clone()], pool);
+    let mut needed = link_prune::without_pointees(&needed, pool);
+    let has_enter = match imports::entries(&needed) {
+        Entries::None => false,
+        Entries::Windows => true,
+        Entries::Other(name) => return Err(Error::Callback(name)),
+    };
+    // A callback on a thread that Windows made ends with `std`'s call that drops the thread's locals, which nothing else
+    // reaches (a thread that the runtime made makes it itself, in `std`).
+    if has_enter && let Some(end) = thread_end.clone() {
+        needed = link_prune::without_pointees(&link_prune::prune(&objects, vec![main, end], pool), pool);
+    }
+    // The whole objects are not used again, and freeing them is slow.
+    std::mem::forget(objects);
+
+    let (used, unused) = imports::foreign_functions(&needed, has_enter);
+    let (mut from_windows, mut from_dll) = (Vec::new(), Vec::new());
+    for name in &used {
+        if !in_c.contains(name.as_str()) {
+            from_windows.push(name.clone());
+            continue;
+        }
+        let Some(image) = image else {
+            return Err(Error::CalledAsC(name.clone()));
+        };
+        if imports::is_windows_name(name.as_str()) {
+            return Err(Error::WindowsName(name.clone()));
+        }
+        if !image.exports(name.as_str()) {
+            return Err(Error::Lacks(image.name().to_string(), name.clone()));
+        }
+        from_dll.push(name.clone());
+    }
+    if has_enter {
+        for function in enter::TLS_FUNCTIONS.iter() {
+            if !from_windows.iter().any(|name| name.as_str() == *function) {
+                from_windows.push(Name::new(*function));
+            }
+        }
+    }
+    let mut lists = imports::plan(&from_windows).map_err(|name| Error::NotImportable(name))?;
+    let callbacks = if has_enter {
+        let slot = |name: &str| imports::slot(&lists, name).ok_or(Error::NotImportable(Name::new(name)));
+        let destroy_locals = match thread_end.clone() {
+            Some(end) => imports::declaration_of(&needed, end),
+            None => None,
+        };
+        Some(Callbacks {
+            tls_alloc: slot("TlsAlloc")?,
+            tls_get: slot("TlsGetValue")?,
+            tls_set: slot("TlsSetValue")?,
+            destroy_locals,
+        })
+    } else {
+        None
+    };
+    if let Some(image) = image {
+        imports::add_image(&mut lists, image.name(), &from_dll);
+    }
+    if imports::slots(&lists) > imports::MAX_SLOT {
+        return Err(Error::TooManyImports);
+    }
+    let mut stripped = Vec::new();
+    for object in needed.drain(..) {
+        stripped.push(imports::without_declared(object, &unused));
+    }
+    stripped.push(imports::routines(&lists, &used));
+    link_with(stripped, main_crate, limits, config, &lists, callbacks.as_ref(), pool).map_err(|error| Error::Build(error))
+}
+
+/// Like `codegen::link_program`, for Windows: the runtime is written over `kernel32.dll`, and the file is a PE
+/// executable. A system call that the Windows runtime lacks fails the link as undefined. It imports the runtime's 13
+/// functions and no others (`link_imports` imports the functions that a program calls too).
+///
+/// No theorem covers it, and no proved program calls it.
+pub fn link_windows(
+    objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    let lists: Lists = routines::lists();
+    link_with(objects, main_crate, limits, config, &lists, None, pool)
+}
+
+fn link_with(
+    mut objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    lists: &Lists,
+    callbacks: Option<&Callbacks>,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    let main = declare_main(main_crate);
+    let fills = fills::unproved(&[fills::holders(&objects, pool)])?;
+    let reserve = tables::stack_reserve();
+    if reserve > MAX_RESERVE || !config.is_for(reserve) {
+        return Err(BuildError::OtherReserve);
+    }
+    fills::check_short(&fills)?;
+    let calls = system_calls::in_objects(&objects, pool);
+    objects.push(routines::object(main, &calls, &fills, config, reserve, callbacks));
+    objects.push(tables::object(limits));
+    objects.push(byte_routines());
+
+    let mut names: Vec<Vec<&str>> = Vec::new();
+    for (_, functions) in lists {
+        names.push(functions.iter().map(|function| function.as_str()).collect());
+    }
+    let mut dlls = Vec::new();
+    for (at, (name, _)) in lists.iter().enumerate() {
+        dlls.push(Dll {
+            name: name.as_str(),
+            functions: &names[at],
+        });
+    }
+    let linked = link_pe(&objects, &dlls, pool);
+    let mut batches = Vec::new();
+    for object in objects {
+        batches.append(&mut object.into_batches());
+    }
+    parallel::leave(pool, batches);
+    linked.map_err(|error| BuildError::Link(error))
+}

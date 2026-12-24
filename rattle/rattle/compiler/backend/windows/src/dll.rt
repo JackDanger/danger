@@ -1,0 +1,528 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The DLL that a Windows program is linked against (`--image FILE`): its file name, and the names that it exports.
+//!
+//! The interface is [`Image::new`] and [`Image::exports`]. It hides the PE file format: the DOS and COFF headers, the
+//! section table that turns an address in memory (an RVA) into a place in the file, and the export directory with its
+//! three tables. The link learns two things only: the name that the import table writes for the DLL, and which of the
+//! functions that the program calls the DLL has.
+//!
+//! The file is bytes that somebody else made, so the reader trusts nothing in it. Every offset, count and string is
+//! checked against the file, and a sum is made with `checked_add` or `checked_mul`, so no number wraps. A file that is
+//! cut, that has a count of 0xFFFFFFFF, an address outside the file or a name without an end gives an [`Error`] and never
+//! a panic. Work is bounded by the file's size (at most `MAX_DLL_BYTES`), by `MAX_NAMES` names and by `MAX_NAME_BYTES`
+//! bytes for each name.
+//!
+//! What counts as an export:
+//!
+//! - A name in the export directory whose address is not zero. The names have to be in strictly ascending byte order,
+//!   which is what the loader's binary search needs: it would not find a name of an unsorted table, though the table
+//!   lists it, and the program would fail to start. (The same rule refuses a name that is listed twice.)
+//! - Its address either lies in a section that holds code, or lies inside the export directory, which makes it a
+//!   forwarder to a function of another DLL (`OTHER.name`, `OTHER.#ordinal`). A forwarder counts: Windows follows it
+//!   when the program starts. Whether its target exists is not checked, so a forwarder to a missing function fails when
+//!   the program starts, as any missing import does.
+//! - A name must be 1 to `MAX_NAME_BYTES` bytes of printable ASCII (0x20 to 0x7E).
+//!
+//! What is not read: the DLL's own name in its export directory, the ordinals that have no name (the program imports by
+//! name), the relocations, the imports of the DLL itself and its checksum. Nothing of the DLL is run or loaded here.
+//!
+//! No theorem covers this module: this crate is not proved (see `lib.rt`).
+
+/// A DLL of more than a gibibyte is refused. The Rust half of the compiler is about 56 MB.
+pub const MAX_DLL_BYTES: u64 = 1 << 30;
+
+/// The most names that a DLL may export. Each takes six bytes of tables in the file.
+pub const MAX_NAMES: u64 = 1 << 18;
+
+/// The longest name, and the longest file name of a DLL.
+pub const MAX_NAME_BYTES: u64 = 512;
+
+/// A PE file has at most 96 sections.
+const MAX_SECTIONS: u64 = 96;
+
+/// The data directories of an optional header are 16 at most.
+const MAX_DIRECTORIES: u64 = 16;
+
+/// An ordinal is 16 bits wide.
+const MAX_FUNCTIONS: u64 = 0xFFFF;
+
+const MACHINE_X86_64: u64 = 0x8664;
+const MAGIC_PE32: u64 = 0x10B;
+const MAGIC_PE32_PLUS: u64 = 0x20B;
+const IS_EXECUTABLE: u64 = 0x0002;
+const IS_DLL: u64 = 0x2000;
+const HOLDS_CODE: u64 = 0x2000_0000;
+
+const COFF_BYTES: u64 = 20;
+const SECTION_BYTES: u64 = 40;
+const DIRECTORY_BYTES: u64 = 40;
+/// The data directories start here in a PE32+ optional header.
+const DIRECTORIES_AT: u64 = 112;
+
+/// The DLLs that the closed list of imports names, and what the loader answers for itself. A DLL of the program may
+/// not take their names, or its import would be the system's file (see `Error::SystemName`).
+const SYSTEM_PREFIXES: [&str; 2] = ["api-ms-", "ext-ms-"];
+
+/// Why a file is not a DLL that a program can be linked against.
+#[derive(Debug, Drop)]
+pub enum Error {
+    /// The file is an ELF file, which Linux loads.
+    Elf,
+    /// The file does not start like a PE file.
+    NotPe,
+    /// A PE32 file, which holds 32-bit code.
+    Pe32,
+    /// A PE file for another machine than x86-64 (the number is its machine type).
+    Machine(u64),
+    /// A PE file that is not a DLL: a program or an object.
+    NotDll,
+    /// The DLL has no export directory.
+    NoExports,
+    /// This structure lies partly or wholly outside the file, or outside its section.
+    Outside(&'static str),
+    /// This value cannot be right: a count that is too large, a name that is not printable or is out of order.
+    Invalid(&'static str),
+    /// The file is larger than `MAX_DLL_BYTES`.
+    TooLarge,
+    /// The name of the file cannot be an import's name (the text says why).
+    FileName(&'static str),
+    /// The name is one of Windows' own: a program that imports it gets the system's file, not this one.
+    SystemName(String),
+}
+
+impl Error {
+    /// What is wrong with `path`, in a sentence that starts with the path.
+    pub fn message(&self, path: &str) -> String {
+        match self {
+            Error::Elf => format!("{path} is an ELF file, and a Windows program needs a DLL for x86-64"),
+            Error::NotPe => format!("{path} isn't a valid DLL: it is not a PE file"),
+            Error::Pe32 => format!("{path} is a 32-bit PE file (PE32), and a Windows program needs a DLL for x86-64 (PE32+)"),
+            Error::Machine(machine) => format!(
+                "{path} is a PE file for another machine than x86-64 (type {machine:#06x})"
+            ),
+            Error::NotDll => format!("{path} is a PE file but not a DLL"),
+            Error::NoExports => format!("{path} is a DLL that exports nothing"),
+            Error::Outside(what) => format!("{path} isn't a valid DLL: {what} lies outside the file"),
+            Error::Invalid(what) => format!("{path} isn't a valid DLL: {what}"),
+            Error::TooLarge => format!("{path} takes more than {MAX_DLL_BYTES} bytes"),
+            Error::FileName(why) => format!("the DLL {path} can't be imported by its file name: {why}"),
+            Error::SystemName(name) => format!(
+                "the DLL {path} has the name {name}, which Windows takes for one of its own files, so the program would not load this one: rename the file"
+            ),
+        }
+    }
+}
+
+/// A DLL, as the link needs it.
+#[derive(Drop)]
+pub struct Image {
+    name: String,
+    names: Vec<String>,
+}
+
+impl Image {
+    /// `path` is where the file is, and `bytes` are its contents. The name that the program imports is the file's name
+    /// without its folder, so that Windows looks for the DLL beside the program first. `taken` are the names of the DLLs
+    /// that the program imports from Windows already (lower case or not): a DLL may not have one of those.
+    pub fn new(path: &str, bytes: &[u8], taken: &[&str]) -> Result<Image, Error> {
+        let name = file_name(path)?;
+        for other in taken {
+            if same_letters(other.as_bytes(), name.as_bytes()) {
+                return Err(Error::SystemName(name));
+            }
+        }
+        for prefix in SYSTEM_PREFIXES {
+            let (prefix, own) = (prefix.as_bytes(), name.as_bytes());
+            if own.len() >= prefix.len() && same_letters(prefix, &own[..prefix.len()]) {
+                return Err(Error::SystemName(name));
+            }
+        }
+        Ok(Image {
+            name,
+            names: exported_names(bytes)?,
+        })
+    }
+
+    /// The name that the import table writes for this DLL.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The exported names, in ascending order of their bytes, each once.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// Whether the DLL exports a function of this name.
+    pub fn exports(&self, name: &str) -> bool {
+        let wanted = name.as_bytes();
+        let (mut low, mut high) = (0, self.names.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match compare(self.names[middle].as_bytes(), wanted) {
+                0 => return true,
+                1 => high = middle,
+                _ => low = middle + 1,
+            }
+        }
+        false
+    }
+}
+
+/// The file's name: what follows the last `/` or `\`. It has to be a name that can sit in an import table and that
+/// Windows can find in a folder: 1 to `MAX_NAME_BYTES` printable ASCII bytes, none of which Windows forbids in a file
+/// name (`< > : " / \ | ? *`), and it can't end in a dot or a space.
+fn file_name(path: &str) -> Result<String, Error> {
+    let bytes = path.as_bytes();
+    let mut start = 0;
+    for index in 0..bytes.len() {
+        if bytes[index] == b'/' || bytes[index] == b'\\' {
+            start = index + 1;
+        }
+    }
+    let name = &bytes[start..];
+    if name.is_empty() {
+        return Err(Error::FileName("it has no file name"));
+    }
+    if name.len() as u64 > MAX_NAME_BYTES {
+        return Err(Error::FileName("the file name is too long"));
+    }
+    for byte in name {
+        if *byte < 0x20 || *byte > 0x7E {
+            return Err(Error::FileName("the file name is not printable ASCII"));
+        }
+        if matches!(*byte, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*') {
+            return Err(Error::FileName("the file name has a character that Windows doesn't allow in one"));
+        }
+    }
+    let last = name[name.len() - 1];
+    if last == b'.' || last == b' ' {
+        return Err(Error::FileName("the file name ends in a dot or a space"));
+    }
+    match String::from_utf8(name.to_vec()) {
+        Ok(text) => Ok(text),
+        Err(_) => Err(Error::FileName("the file name is not printable ASCII")),
+    }
+}
+
+/// Whether the two are the same ASCII text, apart from the case of letters.
+fn same_letters(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for index in 0..left.len() {
+        if lower(left[index]) != lower(right[index]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn lower(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte }
+}
+
+/// -1, 0 or 1 as `left` is below, equal to or above `right` as bytes.
+fn compare(left: &[u8], right: &[u8]) -> i32 {
+    let common = if left.len() < right.len() { left.len() } else { right.len() };
+    for index in 0..common {
+        if left[index] != right[index] {
+            return if left[index] < right[index] { -1 } else { 1 };
+        }
+    }
+    if left.len() == right.len() {
+        0
+    } else if left.len() < right.len() {
+        -1
+    } else {
+        1
+    }
+}
+
+/// `width` bytes (1, 2, 4 or 8) at `start`, little-endian.
+fn number(bytes: &[u8], start: u64, width: u64) -> Option<u64> {
+    let mut found: u64 = 0;
+    for byte in slice(bytes, start, width)?.iter().rev() {
+        found = found * 256 + *byte as u64;
+    }
+    Some(found)
+}
+
+fn slice(bytes: &[u8], start: u64, length: u64) -> Option<&[u8]> {
+    let end = start.checked_add(length)?;
+    if end > bytes.len() as u64 {
+        return None;
+    }
+    Some(&bytes[usize::try_from(start).ok()?..usize::try_from(end).ok()?])
+}
+
+/// One entry of the section table.
+#[derive(Clone, Copy)]
+struct Section {
+    address: u64,
+    /// How much of it is in memory.
+    memory: u64,
+    /// Where its bytes are in the file, and how many of them are there and in memory.
+    start: u64,
+    stored: u64,
+    holds_code: bool,
+}
+
+#[derive(Drop)]
+struct Sections {
+    all: Vec<Section>,
+}
+
+impl Sections {
+    fn read(bytes: &[u8], at: u64, count: u64, image: u64) -> Result<Sections, Error> {
+        let table = match slice(bytes, at, count * SECTION_BYTES) {
+            Some(table) => table,
+            None => return Err(Error::Outside("the section table")),
+        };
+        let mut all = Vec::new();
+        for index in 0..count {
+            let at = index * SECTION_BYTES;
+            let (Some(size), Some(address), Some(raw), Some(start), Some(flags)) = (
+                number(table, at + 8, 4),
+                number(table, at + 12, 4),
+                number(table, at + 16, 4),
+                number(table, at + 20, 4),
+                number(table, at + 36, 4),
+            ) else {
+                return Err(Error::Outside("the section table"));
+            };
+            // The loader maps the smaller of the two from the file, and a size of 0 means the raw size.
+            let memory = if size == 0 { raw } else { size };
+            let stored = if raw < memory { raw } else { memory };
+            // The loader refuses a section whose bytes in the file, or whose place in memory, are not all there.
+            match start.checked_add(raw) {
+                Some(end) if end <= bytes.len() as u64 => {}
+                _ => return Err(Error::Outside("a section")),
+            }
+            match address.checked_add(memory) {
+                Some(end) if end <= image => {}
+                _ => return Err(Error::Outside("a section's place in memory")),
+            }
+            all.push(Section {
+                address,
+                memory,
+                start,
+                stored,
+                holds_code: flags & HOLDS_CODE != 0,
+            });
+        }
+        Ok(Sections { all })
+    }
+
+    /// The bytes from `address` to the end of its section's contents in the file, if it is in one.
+    fn rest<'a>(&self, bytes: &'a [u8], address: u64) -> Option<&'a [u8]> {
+        for section in &self.all {
+            let offset = match address.checked_sub(section.address) {
+                Some(offset) => offset,
+                None => continue,
+            };
+            if offset < section.stored {
+                return slice(bytes, section.start + offset, section.stored - offset);
+            }
+        }
+        None
+    }
+
+    fn bytes<'a>(&self, bytes: &'a [u8], address: u64, length: u64) -> Option<&'a [u8]> {
+        let rest = self.rest(bytes, address)?;
+        if length > rest.len() as u64 {
+            return None;
+        }
+        Some(&rest[..usize::try_from(length).ok()?])
+    }
+
+    /// Whether the address is in memory in a section that holds code.
+    fn is_code(&self, address: u64) -> bool {
+        for section in &self.all {
+            if let Some(offset) = address.checked_sub(section.address)
+                && offset < section.memory
+                && section.holds_code
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The text at the start of `rest`, up to a zero within `limit` bytes: printable ASCII, and not empty.
+fn text(rest: &[u8], limit: u64, what: &'static str) -> Result<Vec<u8>, Error> {
+    let room = if (rest.len() as u64) < limit { rest.len() } else { usize::try_from(limit).unwrap_or(0) };
+    let mut found = Vec::new();
+    for index in 0..room {
+        let byte = rest[index];
+        if byte == 0 {
+            if found.is_empty() {
+                return Err(Error::Invalid(what));
+            }
+            return Ok(found);
+        }
+        if byte < 0x20 || byte > 0x7E {
+            return Err(Error::Invalid(what));
+        }
+        found.push(byte);
+    }
+    Err(Error::Invalid(what))
+}
+
+fn exported_names(bytes: &[u8]) -> Result<Vec<String>, Error> {
+    if bytes.len() as u64 > MAX_DLL_BYTES {
+        return Err(Error::TooLarge);
+    }
+    if bytes.starts_with(&[0x7F, b'E', b'L', b'F']) {
+        return Err(Error::Elf);
+    }
+    if !bytes.starts_with(b"MZ") {
+        return Err(Error::NotPe);
+    }
+    let Some(header) = number(bytes, 0x3C, 4) else {
+        return Err(Error::Outside("the DOS header"));
+    };
+    match slice(bytes, header, 4) {
+        Some(sign) if sign == b"PE\0\0" => {}
+        Some(_) => return Err(Error::NotPe),
+        None => return Err(Error::Outside("the PE header")),
+    }
+    let coff = header + 4;
+    let optional = coff + COFF_BYTES;
+    let (Some(machine), Some(count), Some(optional_bytes), Some(flags), Some(magic)) = (
+        number(bytes, coff, 2),
+        number(bytes, coff + 2, 2),
+        number(bytes, coff + 16, 2),
+        number(bytes, coff + 18, 2),
+        number(bytes, optional, 2),
+    ) else {
+        return Err(Error::Outside("the PE header"));
+    };
+    if magic == MAGIC_PE32 {
+        return Err(Error::Pe32);
+    }
+    if machine != MACHINE_X86_64 {
+        return Err(Error::Machine(machine));
+    }
+    if magic != MAGIC_PE32_PLUS {
+        return Err(Error::Invalid("its optional header is neither PE32 nor PE32+"));
+    }
+    if flags & IS_EXECUTABLE == 0 || flags & IS_DLL == 0 {
+        return Err(Error::NotDll);
+    }
+    if count > MAX_SECTIONS {
+        return Err(Error::Invalid("it has more than 96 sections"));
+    }
+    let Some(directories) = number(bytes, optional + 108, 4) else {
+        return Err(Error::Outside("the optional header"));
+    };
+    if directories > MAX_DIRECTORIES {
+        return Err(Error::Invalid("it has more than 16 data directories"));
+    }
+    if directories == 0 {
+        return Err(Error::NoExports);
+    }
+    if optional_bytes < DIRECTORIES_AT + 8 * directories {
+        return Err(Error::Invalid("its optional header is too short for its data directories"));
+    }
+    let (Some(directory), Some(directory_bytes)) = (
+        number(bytes, optional + DIRECTORIES_AT, 4),
+        number(bytes, optional + DIRECTORIES_AT + 4, 4),
+    ) else {
+        return Err(Error::Outside("the optional header"));
+    };
+    if directory == 0 && directory_bytes == 0 {
+        return Err(Error::NoExports);
+    }
+    let Some(image_bytes) = number(bytes, optional + 56, 4) else {
+        return Err(Error::Outside("the optional header"));
+    };
+    let sections = Sections::read(bytes, optional + optional_bytes, count, image_bytes)?;
+
+    if directory_bytes < DIRECTORY_BYTES {
+        return Err(Error::Invalid("its export directory is smaller than its header"));
+    }
+    let Some(table) = sections.bytes(bytes, directory, DIRECTORY_BYTES) else {
+        return Err(Error::Outside("the export directory"));
+    };
+    let (Some(functions), Some(names), Some(at_functions), Some(at_names), Some(at_ordinals)) = (
+        number(table, 20, 4),
+        number(table, 24, 4),
+        number(table, 28, 4),
+        number(table, 32, 4),
+        number(table, 36, 4),
+    ) else {
+        return Err(Error::Outside("the export directory"));
+    };
+    if functions > MAX_FUNCTIONS {
+        return Err(Error::Invalid("it has more than 65535 export addresses"));
+    }
+    if names > MAX_NAMES {
+        return Err(Error::Invalid("it has more than 262144 exported names"));
+    }
+    let Some(directory_end) = directory.checked_add(directory_bytes) else {
+        return Err(Error::Outside("the export directory"));
+    };
+
+    let Some(function_table) = sections.bytes(bytes, at_functions, functions * 4) else {
+        return Err(Error::Outside("the table of export addresses"));
+    };
+    let Some(name_table) = sections.bytes(bytes, at_names, names * 4) else {
+        return Err(Error::Outside("the table of export names"));
+    };
+    let Some(ordinal_table) = sections.bytes(bytes, at_ordinals, names * 2) else {
+        return Err(Error::Outside("the table of name ordinals"));
+    };
+
+    let mut found: Vec<String> = Vec::new();
+    let mut before: Vec<u8> = Vec::new();
+    for index in 0..names {
+        let (Some(name_at), Some(ordinal)) = (number(name_table, index * 4, 4), number(ordinal_table, index * 2, 2)) else {
+            return Err(Error::Outside("the tables of export names"));
+        };
+        let Some(rest) = sections.rest(bytes, name_at) else {
+            return Err(Error::Outside("an export name"));
+        };
+        let name = text(rest, MAX_NAME_BYTES + 1, "an export name is empty, has no end or is not printable ASCII")?;
+        if name.len() as u64 > MAX_NAME_BYTES {
+            return Err(Error::Invalid("an export name is too long"));
+        }
+        if index > 0 && compare(&before, &name) >= 0 {
+            return Err(Error::Invalid("the export names are not in strictly ascending order"));
+        }
+        if ordinal >= functions {
+            return Err(Error::Invalid("a name's ordinal is not one of the export addresses"));
+        }
+        let Some(address) = number(function_table, ordinal * 4, 4) else {
+            return Err(Error::Outside("the table of export addresses"));
+        };
+        let exported = if address == 0 {
+            false
+        } else if address >= directory && address < directory_end {
+            // A forwarder: "DLL.function" inside the export directory.
+            let Some(rest) = sections.rest(bytes, address) else {
+                return Err(Error::Outside("a forwarder"));
+            };
+            let forwarder = text(rest, directory_end - address, "a forwarder is empty, has no end or is not printable ASCII")?;
+            if !forwarder.contains(&b'.') {
+                return Err(Error::Invalid("a forwarder has no dot"));
+            }
+            true
+        } else if sections.is_code(address) {
+            true
+        } else {
+            return Err(Error::Invalid("an exported function's address is not in a section that holds code"));
+        };
+        if exported {
+            match String::from_utf8(name.clone()) {
+                Ok(text) => found.push(text),
+                Err(_) => return Err(Error::Invalid("an export name is not printable ASCII")),
+            }
+        }
+        before = name;
+    }
+    Ok(found)
+}

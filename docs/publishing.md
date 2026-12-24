@@ -50,7 +50,7 @@ Verify that `vX.Y.Z` now also contains:
 
 > Note: `x86_64-apple-darwin` and `x86_64-pc-windows-msvc` ship CLI archives via `release.yml`, but do not yet have native Rattle/`mir-llvm` toolchain archives.
 
-Each job runs `danger toolchain install --archive ... --version X.Y.Z` and `danger doctor --backend llvm` before uploading.
+Each job runs `danger toolchain install --archive ...` and `danger doctor --backend llvm` before uploading.
 
 > **Manual fallback:** On a dedicated build host with a prebuilt `rattle` and `mir-llvm`, package and verify directly:
 > ```sh

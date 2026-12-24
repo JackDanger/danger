@@ -1,0 +1,346 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The import table of a Windows program.
+//!
+//! Rattle code declares a Windows function with `extern "win64"`. The adapters that the link adds call it by its
+//! name, as for any foreign function, and this module answers that call: a routine of that name that jumps through
+//! the function's slot of the import address table. Which functions may be imported is a closed list
+//! (`KNOWN_IMPORTS`, generated from the standard library's Windows interface), and only the functions that the
+//! program's code reaches, and the 13 that the runtime itself calls, go into the table. The executable's import
+//! directory (`pe::mapped`) holds exactly these names, so foreign code is exactly the functions named here.
+//!
+//! The table is the runtime's 13 functions first (three of `api-ms-win-core-synch-l1-2-0.dll`, then ten of
+//! `kernel32.dll`), because the runtime's routines find them by number. The program's other functions follow, the
+//! DLLs in the order of the closed list and the functions in each DLL in the order of the list too, so that the table
+//! depends on which functions the program uses and on nothing else.
+//!
+//! No theorem covers this module: this crate is not proved (see `lib.rt`).
+
+use crate::known_imports::KNOWN_IMPORTS;
+use crate::routines;
+use assembler::Instruction::{JumpIndirect, Mov};
+use assembler::Register::Rax;
+use assembler::RelativeOp::LoadAddress;
+use assembler::Source::Mem;
+use assembler::{Address, Assembler};
+use base::{ItemId, Name};
+use foreign::{Abi, Crossing, Role};
+use object::{Code, Contents, Declaration, Definition, Marker, Object, Symbol};
+use std::collections::HashSet;
+
+/// The functions of each DLL, in the order of the table.
+pub type Lists = Vec<(String, Vec<String>)>;
+
+/// A foreign function, or `_enter`, which the adapters declare and no Windows program defines.
+fn is_foreign(declaration: &Declaration) -> bool {
+    declaration.is_foreign() || declaration.symbol() == adapters::enter().symbol()
+}
+
+/// The foreign functions that the objects' code refers to (a call or a pointer), and those that an object declares
+/// and no code refers to (`_enter` is the second kind when no adapter calls it). Each once, by name, in the order of
+/// the names. An object lists all that it declares, and the link wants a definition for each declaration, so the
+/// second list is what has to go.
+///
+/// With `has_enter` the program has callbacks, and the runtime defines `_enter` (`enter.rt`): it is in neither list.
+pub fn foreign_functions(objects: &[Object], has_enter: bool) -> (Vec<Name>, Vec<Name>) {
+    let mut defined = HashSet::new();
+    let mut referred = HashSet::new();
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                defined.insert(definition.declaration().name().as_str().to_string());
+                let contents = definition.contents();
+                for relocation in contents.relocations() {
+                    if let Symbol::Function(id) = relocation.target() {
+                        referred.insert(id);
+                    }
+                }
+                for pointer in contents.pointers() {
+                    if let Symbol::Function(id) = pointer.target() {
+                        referred.insert(id);
+                    }
+                }
+            }
+        }
+    }
+    let (mut used, mut unused): (Vec<Name>, Vec<Name>) = (Vec::new(), Vec::new());
+    for object in objects {
+        for declaration in object.imports() {
+            let name = declaration.name();
+            if !is_foreign(declaration) || defined.contains(name.as_str()) {
+                continue;
+            }
+            if has_enter && declaration.symbol() == adapters::enter().symbol() {
+                continue;
+            }
+            let list = match declaration.symbol() {
+                Symbol::Function(id) if referred.contains(&id) => &mut used,
+                _ => &mut unused,
+            };
+            if !list.iter().any(|other| other.as_str() == name.as_str()) {
+                list.push(name.clone());
+            }
+        }
+    }
+    used.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    unused.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    (used, unused)
+}
+
+/// The object without the declarations of these foreign functions.
+pub fn without_declared(object: Object, unused: &[Name]) -> Object {
+    let mut kept = Vec::new();
+    for declaration in object.imports() {
+        let goes = is_foreign(declaration)
+            && unused.iter().any(|other| other.as_str() == declaration.name().as_str());
+        if !goes {
+            kept.push(declaration.clone());
+        }
+    }
+    Object::from_batches(object.into_batches(), kept)
+}
+
+/// What the adapters of the program ask of `_enter`, which says who calls Rattle code.
+#[derive(Drop)]
+pub enum Entries {
+    /// No adapter enters Rattle code: the program gives Windows no function of its own.
+    None,
+    /// Each adapter that enters is that of an `extern "win64"` function, which Windows calls in its own convention.
+    Windows,
+    /// An adapter of another kind enters: this function (the path of its item) is `extern "C"`, or is `std`'s call at
+    /// the end of a thread, which a thread of the hosted runtime makes. Windows does not call either.
+    Other(Name),
+}
+
+/// The adapters for a call from outside into Rattle code each start by calling or jumping to `_enter`. For an
+/// `extern "win64"` function the adapter that is called is a shim, `PATH::adapter`, which keeps what Microsoft's
+/// convention leaves with the caller and calls `PATH::adapter-body`, and the body is the one that enters
+/// (`adapters::define_body`). Any other adapter that enters is for C's convention, System V's, which Windows does not
+/// use, so it has no meaning here: the link refuses it.
+pub fn entries(objects: &[Object]) -> Entries {
+    let enter = adapters::enter().symbol();
+    let mut found = Entries::None;
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                if definition.contents().relocations().iter().any(|it| it.target() == enter) {
+                    let name = definition.declaration().name().as_str();
+                    match name.strip_suffix("::adapter-body") {
+                        Some(_) => found = Entries::Windows,
+                        None => {
+                            let path = name.strip_suffix("::adapter").unwrap_or(name);
+                            return Entries::Other(Name::new(path));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The function that `std` calls at the end of a thread to drop its thread locals (the crossing of role `ThreadEnd`), if
+/// the objects have one. The runtime calls it, as a function of Rattle's convention, at the end of a call back on a thread
+/// that Windows made.
+pub fn thread_end(objects: &[Object]) -> Option<ItemId> {
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                if let Symbol::Static(id) = definition.symbol()
+                    && let Contents::Constant(data) = definition.contents()
+                    && let Some(first) = data.bytes().runs().first()
+                    && Crossing::is_in(id, first.parts().0)
+                    && let Some(crossing) = Crossing::from_bytes(&data.bytes().to_vec())
+                    && matches!(crossing.role(), Role::ThreadEnd)
+                {
+                    return Some(crossing.function());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The declaration of this function, if an object has its definition.
+pub fn declaration_of(objects: &[Object], function: ItemId) -> Option<Declaration> {
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                if definition.symbol() == Symbol::Function(function) {
+                    return Some(definition.declaration().clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A function of the objects that calls foreign code in C's convention, if there is one. With `imports_allowed` the
+/// imports of C's functions (`extern "C"`, and the shims) don't count: they are called in Microsoft's convention
+/// (`adapters::add_windows`), and the DLL of `--image` has them. What is left is a call through a pointer to an
+/// `extern "C"` function, which stays in C's convention, and any call at all without an image.
+///
+/// A Windows function is `extern "win64"`, and the adapters call a name in the convention of its declaration, so C's
+/// would be Linux's: the registers differ, and so does what a callee may change. The same crossings that `adapters`
+/// reads, which are constants in the objects.
+pub fn calls_c(objects: &[Object], imports_allowed: bool) -> Option<Name> {
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                if let Symbol::Static(id) = definition.symbol()
+                    && let Contents::Constant(data) = definition.contents()
+                    && let Some(first) = data.bytes().runs().first()
+                    && Crossing::is_in(id, first.parts().0)
+                    && let Some(crossing) = Crossing::from_bytes(&data.bytes().to_vec())
+                    && !matches!(crossing.role(), Role::Entry | Role::ThreadEnd)
+                    && !(imports_allowed && matches!(crossing.role(), Role::Import | Role::ShimImport))
+                    && matches!(crossing.abi(), Abi::C)
+                {
+                    return Some(crossing.symbol().unwrap_or(crossing.name()).clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The names of the functions that the objects import in C's convention: the symbols of `extern "C"` functions and of
+/// shims. These are the functions of the DLL of `--image`, and the adapters call them under these names.
+pub fn c_imports(objects: &[Object]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                if let Symbol::Static(id) = definition.symbol()
+                    && let Contents::Constant(data) = definition.contents()
+                    && let Some(first) = data.bytes().runs().first()
+                    && Crossing::is_in(id, first.parts().0)
+                    && let Some(crossing) = Crossing::from_bytes(&data.bytes().to_vec())
+                    && matches!(crossing.role(), Role::Import | Role::ShimImport)
+                    && matches!(crossing.abi(), Abi::C)
+                    && let Some(symbol) = crossing.symbol()
+                {
+                    names.insert(symbol.as_str().to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Whether the closed list, or the runtime, already has a function of this name. A function that the program declares
+/// with `extern "C"` may not, so that a name means one function of Windows and never one of the DLL: the DLL does not
+/// widen the list, and a reader of the list sees every Windows function that the program can import.
+pub fn is_windows_name(name: &str) -> bool {
+    routines::IMPORTS.contains(&name)
+        || routines::SYNCH_IMPORTS.contains(&name)
+        || KNOWN_IMPORTS.iter().any(|(_, function)| *function == name)
+}
+
+/// The DLLs of Windows that a program can import from: the runtime's and those of the closed list. A DLL of
+/// `--image` may not have the file name of one of them.
+pub fn windows_dlls() -> Vec<&'static str> {
+    let mut dlls = vec![routines::SYNCH_DLL, routines::DLL];
+    for (dll, _) in KNOWN_IMPORTS {
+        if !dlls.contains(&dll) {
+            dlls.push(dll);
+        }
+    }
+    dlls
+}
+
+/// Adds the DLL of `--image` after all others, with these functions in the order of their names, unless there are
+/// none. A DLL that nothing is imported from is not in the table, so the program starts without it.
+pub fn add_image(lists: &mut Lists, dll: &str, used: &[Name]) {
+    if used.is_empty() {
+        return;
+    }
+    let mut names: Vec<String> = used.iter().map(|name| name.as_str().to_string()).collect();
+    names.sort();
+    lists.push((dll.to_string(), names));
+}
+
+/// The number of slots of the table: each DLL's functions and the zero that ends them.
+pub fn slots(lists: &Lists) -> usize {
+    let mut total = 0;
+    for (_, functions) in lists {
+        total += functions.len() + 1;
+    }
+    total
+}
+
+/// The table for a program that imports these functions. A name that is not in the closed list is the error.
+pub fn plan(used: &[Name]) -> Result<Lists, Name> {
+    for name in used {
+        if !KNOWN_IMPORTS.iter().any(|(_, function)| *function == name.as_str()) {
+            return Err(name.clone());
+        }
+    }
+    // The three functions of the synch DLL are the runtime's alone: they are not in the closed list, so a program that
+    // imports one is refused above, and no program function can come after them in their list.
+    let mut lists: Lists = routines::lists();
+    for (dll, function) in KNOWN_IMPORTS {
+        if !used.iter().any(|name| name.as_str() == function) {
+            continue;
+        }
+        let at = match lists.iter().position(|list| list.0 == dll) {
+            Some(at) => at,
+            None => {
+                lists.push((dll.to_string(), Vec::new()));
+                lists.len() - 1
+            }
+        };
+        if !lists[at].1.iter().any(|other| other.as_str() == function) {
+            lists[at].1.push(function.to_string());
+        }
+    }
+    Ok(lists)
+}
+
+/// The number of the function's slot in the address table. Each DLL's functions follow one another and end in a zero,
+/// and the next DLL's list starts after it.
+pub fn slot(lists: &Lists, name: &str) -> Option<usize> {
+    let mut before = 0;
+    for (_, functions) in lists {
+        if let Some(index) = functions.iter().position(|function| function.as_str() == name) {
+            return Some(before + index);
+        }
+        before += functions.len() + 1;
+    }
+    None
+}
+
+/// The most slots that a table can have here: the runtime's 13, the closed list, and a zero for each DLL, which is far
+/// fewer, so that `8 * slot` fits an `i32`.
+pub const MAX_SLOT: usize = 4096;
+
+/// `lea rax, [table]; mov rax, [rax + 8 * slot]; jmp rax`. Windows' function returns to the adapter that called this
+/// routine. `rax` is free at a call, and the arguments are where Microsoft's convention puts them. The table is at the
+/// end of the last section, which the linker calls `Marker::LocalsEnd`, as for the runtime's own calls.
+fn jump(slot: usize) -> Option<Code> {
+    if slot > MAX_SLOT {
+        return None;
+    }
+    // `slot` is at most 4,096, so `8 * slot` is at most 32,768.
+    let offset = 8 * slot as i32;
+    let mut asm = Assembler::new();
+    asm.refer(LoadAddress(Rax), Symbol::Marker(Marker::LocalsEnd));
+    asm.emit(Mov(Rax, Mem(Address { base: Rax, offset })));
+    asm.emit(JumpIndirect(Rax));
+    Some(asm.finish_short())
+}
+
+/// An object with a routine for each of the functions, named as the adapters call them.
+pub fn routines(lists: &Lists, used: &[Name]) -> Object {
+    let mut definitions = Vec::new();
+    for name in used {
+        if let Some(number) = slot(lists, name.as_str())
+            && let Some(code) = jump(number)
+        {
+            let declaration = Declaration::foreign(name.as_str());
+            definitions.push(Definition::new(declaration, Contents::Code(code)));
+        }
+    }
+    Object::new(definitions, Vec::new())
+}

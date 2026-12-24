@@ -1,0 +1,139 @@
+// Copyright 2026 Open Rattle contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes a Windows executable instead of an ELF one.
+//!
+//! The layout is the ELF writer's. A page of headers comes first, and then each section on pages of its own: the
+//! list of pointers, the constants, the code, and the variables, followed in memory by the zeros (the tables and
+//! the thread locals). Every address that the code holds stays as it is. Only the headers differ, and a few pages
+//! after the last section hold the import tables (see `pe::mapped`).
+//!
+//! The program fills in its own pointers from its load address, as on Linux, so the loader has nothing to
+//! relocate.
+//!
+//! No theorem covers this writer: this crate is not proved (see `lib.rt`).
+
+use link::layout::Layout;
+use link::parts::Parts;
+use link::section::{self, Section, Sizes};
+use link::{Error, Rope, contents, elf, reach, stubs};
+use object::{Object, Runtime, Symbol};
+use pool::Pool;
+
+pub use pe::Dll;
+
+/// The size, in memory, from which this writer refuses an image: 2 GiB. The PE format limits an image to 2 GiB, and the
+/// Windows loader answers `ERROR_BAD_EXE_FORMAT` ("%1 is not a valid Win32 application") to a program whose `SizeOfImage`
+/// is near that, though the linker would write it. Measured on Windows Server 2025 with a program whose only static is
+/// an array of zeros (`.data` takes its size in memory and almost nothing in the file): with 1900 MiB of static it ran,
+/// and with 1904 MiB (a `SizeOfImage` of 1,996,599,296) it did not start. So the loader's own limit is a little below
+/// this one, and may move with what else is mapped: a program just under this limit can still be refused, but one at or
+/// over it never runs. The same limit is reported by LLVM's lld, which warns when `SizeOfImage` exceeds 2 GiB because
+/// the Windows loader rejects such images (llvm/llvm-project#249876), and by a Go user whose binary with a
+/// 2,000,000,000-byte array failed with the same message, where it worked up to 1,995,296,640 bytes
+/// (golang/go#54564).
+const MAX_IMAGE_BYTES: u64 = 1 << 31;
+
+/// A `usize` length widened to a `u64`: an address on x86-64 is 64 bits wide, so this loses nothing.
+fn widen(length: usize) -> u64 {
+    length as u64
+}
+
+/// Makes a Windows executable that starts at `Runtime::Start`. `imports` are the functions that the program
+/// calls through the import address table, which code finds at `Marker::LocalsEnd`: the slot of function
+/// number `i` of the first DLL is at 8 times `i`, and the next DLL's follow its list and a zero.
+pub fn link_pe(
+    objects: &[Object],
+    imports: &[Dll],
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    let layout = Layout::new_in(objects, pool)?;
+    if reach::is_small(&layout) {
+        return write_pe(objects, &layout, imports, pool);
+    }
+
+    let larger = stubs::added(objects, pool);
+    write_pe(&larger, &Layout::new_in(&larger, pool)?, imports, pool)
+}
+
+/// A section on pages of its own. `memory` is its virtual size, which Windows rounds up to a page and takes as the
+/// place where the section ends: the next one has to start there, so a section that is a whole number of pages
+/// still gets the page of padding that the layout gives it.
+fn part(name: [u8; 8], sizes: &Sizes, which: Section, memory: u64, flags: u32) -> pe::Section {
+    let rva = sizes.start(which);
+    pe::Section {
+        name,
+        rva,
+        memory,
+        offset: rva,
+        raw: section::in_pages(sizes.size(which)),
+        flags,
+    }
+}
+
+fn write_pe(
+    objects: &[Object],
+    layout: &Layout<'_>,
+    imports: &[Dll],
+    pool: &Pool,
+) -> Result<Rope, Error> {
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts {
+        pointers,
+        rodata,
+        text,
+        variables,
+    } = Parts::new(objects, layout, pool)?;
+    reach::check(objects, layout)?;
+
+    let sizes = layout.sizes();
+    let body = elf::join_sections(
+        sizes,
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+    let tables_at = sizes.locals_end();
+    let (tables, relocations) = pe::mapped::tables(imports, tables_at);
+
+    let sections = [
+        part(*b".ptrs\0\0\0", sizes, Section::Pointers, section::in_pages(sizes.size(Section::Pointers)), pe::FLAGS_CONSTANTS),
+        part(*b".rdata\0\0", sizes, Section::Rodata, section::in_pages(sizes.size(Section::Rodata)), pe::FLAGS_CONSTANTS),
+        part(*b".text\0\0\0", sizes, Section::Text, section::in_pages(sizes.size(Section::Text)), pe::FLAGS_CODE),
+        part(
+            *b".data\0\0\0",
+            sizes,
+            Section::Data,
+            tables_at - sizes.start(Section::Data),
+            pe::FLAGS_VARIABLES,
+        ),
+        pe::Section {
+            name: *b".idata\0\0",
+            rva: tables_at,
+            memory: widen(tables.len()),
+            offset: sizes.start(Section::Data) + section::in_pages(sizes.size(Section::Data)),
+            raw: widen(tables.len()),
+            flags: pe::FLAGS_CONSTANTS,
+        },
+    ];
+    let image_size = tables_at + widen(tables.len());
+    if image_size >= MAX_IMAGE_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let headers = pe::mapped::write_headers(&sections, entry, image_size, imports, tables_at, relocations);
+
+    let mut file = Rope::new();
+    file.push(headers);
+    file.append(body);
+    file.push(tables);
+    // The tables hold a debug directory whose entry is the build id, a hash of the whole file, so it is filled in last,
+    // on one copy of the file whose size is known (`pe::seal`), and the copy is what is written.
+    let mut bytes = file.to_vec();
+    pe::seal(&mut bytes);
+    Ok(Rope::from_vec(bytes))
+}

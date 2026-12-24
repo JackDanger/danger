@@ -169,3 +169,7 @@ Danger is a single-repo workspace: the Rust CLI and local checker live in [`crat
 - [Backends](docs/backends.md) explains Linux targets, remote builds, and optional memory-safety proofs.
 - [Language guide](docs/syntax-v3.md) describes what you can model. [Proofs](proofs/README.md) and [limitations](docs/power.md) explain what the results mean.
 - [Rust compatibility](corpus/report.md) tracks how much Rust the optional compiler accepts.
+
+## License
+
+Danger is licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for full copyright and attribution details for included upstream and third-party components (`anthropics/rattle`, `xymoxy/rattle`, `openrattleorg/rattle`, `musl`, LLVM `compiler-rt`, and LLVM `libunwind`). Danger is not affiliated with, sponsored by, or endorsed by Anthropic PBC or Open Rattle.
