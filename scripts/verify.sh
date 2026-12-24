@@ -19,7 +19,7 @@ check_example() {
     local example=$1
     # Positional arguments also work on Apple's Bash 3.2 with nounset.
     shift
-    if $quick; then set -- --quick; fi
+    if $quick; then set -- --quick "$@"; fi
     # Catching a panic needs compiler-produced unwind facts. The MIR
     # explorer checks one atomicity mode per invocation.
     if $mir_unwind && grep -qF '#![panic(unwind)]' "$example"; then
@@ -41,6 +41,20 @@ if $parallel && [[ -f $root/examples/paxos.dg ]]; then
     pid=$!
 fi
 failed=
+# mixed_cargo is a Cargo project whose work_queue model needs the MIR
+# explorer, which runs one atomicity mode per invocation: run it twice.
+if [[ -d $root/examples/mixed_cargo ]]; then
+    if "$root/danger" doctor --backend rattle --probe > /dev/null 2>&1; then
+        if ! check_example "$root/examples/mixed_cargo" --explorer mir; then
+            failed+=" mixed_cargo/mir"
+        fi
+        if ! check_example "$root/examples/mixed_cargo" --explorer mir --fine; then
+            failed+=" mixed_cargo/mir-fine"
+        fi
+    else
+        echo "skipped examples/mixed_cargo: no Rattle toolchain (see danger doctor)"
+    fi
+fi
 for example in "$root"/examples/*.dg; do
     if [[ -n $pid && $example == "$root/examples/paxos.dg" ]]; then continue; fi
     if ! check_example "$example"; then
