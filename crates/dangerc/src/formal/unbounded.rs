@@ -311,7 +311,15 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
     if let Some(contract) = program.contracts.first() {
         return Err(format!("unproved or unsupported contract `{}`", contract.name));
     }
-    if !program.rust_items.is_empty()
+    // A `use` item only names a type the element code needs (the lock's
+    // std::sync::Mutex is the one that appears); it cannot touch the
+    // proof state, so it does not gate the lowering. Every other.
+    let non_use_items = program
+        .rust_items
+        .iter()
+        .filter(|item| !matches!(item.body.as_slice(), [t0, rest @ ..] if t0.is("use")))
+        .count();
+    if non_use_items > 0
         || !program.params.is_empty()
         || !program.transitions.is_empty()
         || !program.specs.is_empty()
@@ -334,6 +342,9 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
     for shared in &program.shared {
         let prim = match &shared.kind {
             SharedKind::Atomic { prim } if !shared.havoc && !shared.durable => prim.as_str(),
+            // The region lock is bookkeeping: no invariant reads it, and
+            // the statements below just descend the region's body.
+            SharedKind::Mutex { .. } => continue,
             _ => return Err(format!("unsupported shared state `{}`", shared.name)),
         };
         let bits = match prim {
@@ -435,6 +446,13 @@ fn lower_statements<'a>(
                 for (_, body) in arms {
                     lower_statements(body, words, locals, ghosts, joints, declared, active)?;
                 }
+                continue;
+            }
+            StmtKind::Lock { body, .. } => {
+                // The region's ops join the same transition relation; the
+                // relation's forgetting admits extra interleavings inside
+                // the region, never fewer than the explorer's steps.
+                lower_statements(body, words, locals, ghosts, joints, declared, active)?;
                 continue;
             }
             StmtKind::Aux(tokens) => {
@@ -610,47 +628,6 @@ impl Obligation {
     }
 }
 
-// Match the whole predicate. No source identifier or unchecked token is copied
-// into the query. Other words, reads, and failed CAS operations stutter on x.
-pub(super) fn predicate<'a>(words: &'a Words<'a>, predicate: &[Token]) -> Result<Predicate<'a>, String> {
-    let unsupported = "expected a comparison between one atomic word (optionally masked) and a literal";
-    let tokens = unparen(predicate);
-    if tokens.iter().any(|t| t.is("&&") || t.is("||")) {
-        return Err("compound predicates are unsupported by scalar induction".into());
-    }
-    let i = tokens
-        .iter()
-        .position(|t| matches!(t.text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">="))
-        .ok_or(unsupported)?;
-    let lhs = unparen(&tokens[..i]);
-    let rhs = unparen(&tokens[i + 1..]);
-    let reversed = !lhs.first().is_some_and(Token::is_ident);
-    let (term, constant) = if reversed { (rhs, lhs) } else { (lhs, rhs) };
-    let (name, rest) = term.split_first().ok_or(unsupported)?;
-    let word = words.get(name.text.as_str()).ok_or(unsupported)?;
-    let mask = match rest {
-        [] => None,
-        [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
-        _ => return Err(unsupported.into()),
-    };
-    let constant = word.literal(constant)?;
-    let comparison = match (tokens[i].text.as_str(), reversed) {
-        ("==", _) => Comparison::Eq,
-        ("!=", _) => Comparison::Ne,
-        ("<", false) | (">", true) => Comparison::Lt,
-        ("<=", false) | (">=", true) => Comparison::Le,
-        (">", false) | ("<", true) => Comparison::Gt,
-        (">=", false) | ("<=", true) => Comparison::Ge,
-        _ => return Err(unsupported.into()),
-    };
-    Ok(Predicate {
-        word,
-        mask,
-        constant,
-        comparison,
-    })
-}
-
 /// The AnTT comparison term for one parsed alternative, and the group
 /// rendering: alternatives joined by AnTT's own `||`, so a disjunction over
 /// one word is one predicate for AnTT the way it is for the SMT define-fun.
@@ -682,32 +659,6 @@ pub(super) fn antt_compare_group(group: &[Predicate<'_>]) -> String {
         [one] => antt_compare(one),
         many => many.iter().map(antt_compare).collect::<Vec<_>>().join(" || "),
     }
-}
-
-/// Parses a predicate as one or more alternatives joined by `||`. Each
-/// alternative is one word's comparison, and all of them must compare the
-/// same word: the define-fun still reads one word's state, so induction is
-/// over that word alone, as for a single comparison.
-pub(super) fn predicate_group<'a>(
-    words: &'a Words<'a>,
-    tokens: &[Token],
-) -> Result<Vec<Predicate<'a>>, String> {
-    let alternatives = crate::sugar::split_top(tokens, "||");
-    let mut parsed: Vec<Predicate> = Vec::with_capacity(alternatives.len());
-    let disjoined = alternatives.len() > 1;
-    for (j, alternative) in alternatives.iter().enumerate() {
-        let one = predicate(words, alternative).map_err(|reason| match disjoined {
-            true => format!("disjunct {}: {reason}", j + 1),
-            false => reason,
-        })?;
-        if let Some(previous) = parsed.first() {
-            if !std::ptr::eq(one.word, previous.word) {
-                return Err("a disjunction must compare one word: its alternatives read different words".into());
-            }
-        }
-        parsed.push(one);
-    }
-    Ok(parsed)
 }
 
 /// One comparison side after the structure check: a word (kept with its
@@ -1269,6 +1220,31 @@ mod tests {
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
             assert!(findings[0].message.contains(expected), "{src}: {findings:?}");
         }
+    }
+
+    #[test]
+    fn a_mutex_region_model_lowers_and_proves() {
+        // The lock's `use` and the Mutex word are region bookkeeping: the
+        // invariant over a shared word proves through the region's ops.
+        let src = "
+            use std::sync::Mutex;
+            shared x: u8 = 0;
+            shared g: Mutex<()> = ();
+            proc p {
+                lock k = g {
+                    fetch x += 2; fetch x += 2;
+                }
+            }
+            invariant even: (x & 1) == 0;
+        ";
+        if !danger_rt::engines::smt_induction::z3_available() {
+            eprintln!("z3 unavailable, skipping live solver cases");
+            return;
+        }
+        let program = parse(src);
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
     }
 
     #[test]
