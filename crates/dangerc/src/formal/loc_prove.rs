@@ -44,16 +44,31 @@ pub(super) struct Explored {
     pub inv_results: Vec<(String, Option<u32>, Result<(), String>)>,
 }
 
+/// Scalar payload for `cas` results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CasVal {
+    Bool(bool),
+    Int(i128),
+}
+
 /// Value stored in shared, aux, or local variables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Val {
     Bool(bool),
     Int(i128),
-    CasOk(i128),
-    CasErr(i128),
+    CasOk(CasVal),
+    CasErr(CasVal),
 }
 
 impl Val {
+    fn as_cas_val(self) -> Result<CasVal, String> {
+        match self {
+            Val::Bool(b) => Ok(CasVal::Bool(b)),
+            Val::Int(n) => Ok(CasVal::Int(n)),
+            other => Err(format!("expected bool or int for cas, found {other:?}")),
+        }
+    }
+
     fn as_bool(self) -> Result<bool, String> {
         match self {
             Val::Bool(b) => Ok(b),
@@ -173,6 +188,14 @@ fn compile_proc_body(body: &[Stmt], code: &mut Vec<Instr>, break_targets: &mut V
             }
             StmtKind::Return => {
                 code.push(Instr::Done);
+            }
+            StmtKind::Rust(tokens)
+                if tokens.len() >= 4
+                    && tokens[0].kind == Kind::Ident
+                    && tokens[1].is("=")
+                    && tokens.last().is_some_and(|t| t.is(";")) =>
+            {
+                code.push(Instr::Aux(tokens.clone()));
             }
             other => return Err(format!("unsupported statement in loc_prove at line {}: {other:?}", stmt.line)),
         }
@@ -325,15 +348,73 @@ impl<'a> Parser<'a> {
         if tok.is("false") {
             return Ok(Val::Bool(false));
         }
+        if tok.is("if") {
+            let mut depth = 0usize;
+            let mut brace = self.pos;
+            while brace < self.tokens.len() {
+                if self.tokens[brace].is("{") && depth == 0 {
+                    break;
+                }
+                if self.tokens[brace].is("(") {
+                    depth += 1;
+                } else if self.tokens[brace].is(")") {
+                    depth = depth.saturating_sub(1);
+                }
+                brace += 1;
+            }
+            if brace >= self.tokens.len() {
+                return Err("expected '{' in if-expression".into());
+            }
+            let cond = eval_expr(&self.tokens[self.pos..brace], state, locals, variants)?.as_bool()?;
+            let mut bdepth = 1usize;
+            let mut then_end = brace + 1;
+            while then_end < self.tokens.len() && bdepth > 0 {
+                if self.tokens[then_end].is("{") {
+                    bdepth += 1;
+                } else if self.tokens[then_end].is("}") {
+                    bdepth -= 1;
+                }
+                then_end += 1;
+            }
+            if bdepth != 0 {
+                return Err("unclosed '{' in if-expression".into());
+            }
+            let then_tokens = &self.tokens[brace + 1..then_end - 1];
+            self.pos = then_end;
+            if !self.eat("else") || !self.eat("{") {
+                return Err("expected 'else { ... }' in if-expression".into());
+            }
+            let else_start = self.pos;
+            let mut edepth = 1usize;
+            let mut else_end = else_start;
+            while else_end < self.tokens.len() && edepth > 0 {
+                if self.tokens[else_end].is("{") {
+                    edepth += 1;
+                } else if self.tokens[else_end].is("}") {
+                    edepth -= 1;
+                }
+                else_end += 1;
+            }
+            if edepth != 0 {
+                return Err("unclosed '{' in else branch of if-expression".into());
+            }
+            let else_tokens = &self.tokens[else_start..else_end - 1];
+            self.pos = else_end;
+            return if cond {
+                eval_expr(then_tokens, state, locals, variants)
+            } else {
+                eval_expr(else_tokens, state, locals, variants)
+            };
+        }
         if tok.is("Ok") && self.eat("(") {
-            let inner = self.eval_or(state, locals, variants)?.as_int()?;
+            let inner = self.eval_or(state, locals, variants)?.as_cas_val()?;
             if !self.eat(")") {
                 return Err("expected ')' after Ok(...)".into());
             }
             return Ok(Val::CasOk(inner));
         }
         if tok.is("Err") && self.eat("(") {
-            let inner = self.eval_or(state, locals, variants)?.as_int()?;
+            let inner = self.eval_or(state, locals, variants)?.as_cas_val()?;
             if !self.eat(")") {
                 return Err("expected ')' after Err(...)".into());
             }
@@ -649,11 +730,12 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
                                     .get(&place.name)
                                     .copied()
                                     .ok_or_else(|| format!("unknown shared `{}`", place.name))?
-                                    .as_int()?;
-                                let exp = eval_expr(old, &next, &locals, &variants)?.as_int()?;
-                                let desired = eval_expr(new, &next, &locals, &variants)?.as_int()?;
+                                    .as_cas_val()?;
+                                let exp = eval_expr(old, &next, &locals, &variants)?.as_cas_val()?;
+                                let desired = eval_expr(new, &next, &locals, &variants)?;
+                                let _ = desired.as_cas_val()?;
                                 if cur_v == exp {
-                                    next.globals.insert(place.name.clone(), Val::Int(desired));
+                                    next.globals.insert(place.name.clone(), desired);
                                     Val::CasOk(cur_v)
                                 } else {
                                     Val::CasErr(cur_v)
@@ -785,5 +867,34 @@ mod tests {
                 assert_eq!(f.severity, crate::formal::Severity::Pass, "{name}: {f:?}");
             }
         }
+    }
+
+    #[test]
+    fn supports_bool_cas_local_reassignment_and_if_expr_let() {
+        let src = r#"
+shared lk: bool = false;
+shared done: bool = false;
+shared count: u8 = 0;
+
+proc worker {
+    let cur = load count;
+    let target: u8 = if cur % 2 == 0 { cur + 1 } else { cur };
+    let mut_local: u8 = 0;
+    mut_local = target;
+    let got = cas lk: false => true;
+    if got == Ok(false) {
+        store count = mut_local;
+        store done = true;
+    }
+    label finished;
+}
+
+invariant done_implies_one: !worker[0].at(finished) || (done && count == 1);
+"#;
+        let program = parser::parse(lexer::lex(src).unwrap()).unwrap();
+        assert!(supports(&program));
+        let findings = analyze_with_smt("bool_cas_if_let", &program);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
     }
 }
