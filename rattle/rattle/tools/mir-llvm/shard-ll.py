@@ -26,6 +26,10 @@ def make_global_decl(line: str) -> str:
         return line
     name, rest = m.group(1), m.group(2)
     rest = strip_private_linkage(rest)
+    # An already-external declaration, such as `@x = external global i32`: drop
+    # the leading `external` so the single `external` below is written once.
+    if rest.startswith("external "):
+        rest = rest[len("external "):]
     # Strip initializer after the type for external declarations.
     # For global/constant with initializer, keep up to the type.
     if rest.startswith("thread_local"):
