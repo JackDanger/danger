@@ -62,7 +62,7 @@ pub(crate) fn collect_orders(stmts: &[Stmt], out: &mut std::collections::HashSet
     }
 }
 
-fn litmus(program: &Program) -> Option<Vec<RtEvent>> {
+fn litmus(program: &Program) -> Option<(Vec<RtEvent>, Vec<u32>)> {
     if program.procs.len() != 2
         || program.shared.len() != 2
         || !program.variants.is_empty()
@@ -72,6 +72,7 @@ fn litmus(program: &Program) -> Option<Vec<RtEvent>> {
         return None;
     }
     let mut events = Vec::new();
+    let mut lines = Vec::new();
     for (loc, shared) in program.shared.iter().enumerate() {
         let SharedKind::Atomic { prim } = &shared.kind else {
             return None;
@@ -87,13 +88,27 @@ fn litmus(program: &Program) -> Option<Vec<RtEvent>> {
             order: MemOrder::Relaxed,
             val: scalar::literal(prim, &shared.init)?,
         });
+        lines.push(0);
     }
     for (index, proc) in program.procs.iter().enumerate() {
-        if proc.index.is_some() || proc.dormant || proc.only.is_some() || proc.body.len() != 2 {
+        if proc.index.is_some() || proc.dormant || proc.only.is_some() {
             return None;
         }
+        let mut mem_ops = 0usize;
         for stmt in &proc.body {
             let op = operation(stmt)?;
+            if matches!(op, Op::Fence) {
+                events.push(RtEvent {
+                    id: events.len(),
+                    thread: index + 1,
+                    loc: usize::MAX,
+                    kind: RtKind::Fence,
+                    order: MemOrder::SeqCst,
+                    val: 0,
+                });
+                lines.push(stmt.line);
+                continue;
+            }
             let place = op.place()?;
             if place.index.is_some() {
                 return None;
@@ -116,6 +131,7 @@ fn litmus(program: &Program) -> Option<Vec<RtEvent>> {
                 } => (RtKind::Load, *order, 0),
                 _ => return None,
             };
+            mem_ops += 1;
             events.push(RtEvent {
                 id: events.len(),
                 thread: index + 1,
@@ -124,9 +140,13 @@ fn litmus(program: &Program) -> Option<Vec<RtEvent>> {
                 order: to_rt_order(order),
                 val,
             });
+            lines.push(stmt.line);
+        }
+        if mem_ops != 2 {
+            return None;
         }
     }
-    Some(events)
+    Some((events, lines))
 }
 
 pub fn analyze(
@@ -140,12 +160,16 @@ pub fn analyze(
     }
     let unsupported = || {
         (vec![Finding::info(module, "weak-mem", None,
-        "no execution-graph verdict: expected two straight-line MP or SB processes on two literal-initialized scalar atomics")], Vec::new())
+        "no execution-graph verdict: expected two straight-line MP or SB processes (with optional fences) on two literal-initialized scalar atomics")], Vec::new())
     };
-    let Some(events) = litmus(program) else {
+    let Some((events, lines)) = litmus(program) else {
         return unsupported();
     };
-    let [_, _, a, b, c, d] = events.as_slice() else {
+    let mem_events: Vec<&RtEvent> = events
+        .iter()
+        .filter(|e| matches!(e.kind, RtKind::Load | RtKind::Store))
+        .collect();
+    let [a, b, c, d] = mem_events.as_slice() else {
         return unsupported();
     };
     // MP: W(x),W(y) || R(y),R(x). SB: W(x),R(y) || W(y),R(x).
@@ -154,11 +178,11 @@ pub fn analyze(
     }
     use RtKind::{Load, Store};
     let (name, reads, forbidden) = match (a.kind, b.kind, c.kind, d.kind) {
-        (Store, Store, Load, Load) => ("MP publication", [c, d], [b.val, events[d.loc].val]),
-        (Load, Load, Store, Store) => ("MP publication", [a, b], [d.val, events[b.loc].val]),
+        (Store, Store, Load, Load) => ("MP publication", [c.id, d.id], [b.val, events[d.loc].val]),
+        (Load, Load, Store, Store) => ("MP publication", [a.id, b.id], [d.val, events[b.loc].val]),
         (Store, Load, Store, Load) => (
             "SB exclusion",
-            [b, d],
+            [b.id, d.id],
             [events[b.loc].val, events[d.loc].val],
         ),
         _ => return unsupported(),
@@ -166,7 +190,7 @@ pub fn analyze(
     let predicate = |g: &danger_rt::exec_graph::ExecutionGraph| {
         reads
             .iter()
-            .map(|ev| g.read_val(ev.id))
+            .map(|&id| g.read_val(id))
             .ne(forbidden.map(Some))
     };
     let rt_model = to_rt_model(model);
@@ -188,7 +212,7 @@ pub fn analyze(
                             proc: proc.name.clone(),
                             var: program.shared[ev.loc].name.clone(),
                             op: if ev.kind == Store { "store" } else { "load" },
-                            line: proc.body[(ev.id - 2) % 2].line,
+                            line: lines[ev.id],
                             current: from_rt_order(ev.order),
                             weakest_sound: from_rt_order(order),
                             reason: format!("preserves {name} in the {} graph model", model.name()),
@@ -207,9 +231,49 @@ pub fn analyze(
                 "exec-graph {} violation under {}: {name} fails with reads {:?}",
                 if name == "MP publication" { "MP" } else { "SB" },
                 model.name(),
-                reads.map(|ev| graph.read_val(ev.id))
+                reads.map(|id| graph.read_val(id))
             ),
         ),
     };
     (vec![finding], suggestions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lexer, parser};
+
+    #[test]
+    fn verifies_rayon_sleep_sb_seqcst_fence_pair() {
+        let with_fence = r#"
+shared job: u8 = 0;
+shared sleepers: u8 = 0;
+
+proc injector {
+    store @relaxed job = 1;
+    fence;
+    let s: u8 = load @relaxed sleepers;
+}
+
+proc sleeper {
+    store @relaxed sleepers = 1;
+    fence;
+    let j: u8 = load @relaxed job;
+}
+"#;
+        let prog = parser::parse(lexer::lex(with_fence).unwrap()).unwrap();
+        for model in [MemoryModel::Rc11, MemoryModel::X86Tso, MemoryModel::Arm64] {
+            let (findings, _) = analyze("sleep_sb", &prog, model, false);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{model:?}: {findings:?}");
+        }
+
+        let without_fence = with_fence.replace("fence;\n", "");
+        let prog_bad = parser::parse(lexer::lex(&without_fence).unwrap()).unwrap();
+        for model in [MemoryModel::Rc11, MemoryModel::X86Tso, MemoryModel::Arm64] {
+            let (findings, _) = analyze("sleep_sb_bad", &prog_bad, model, false);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].severity, crate::formal::Severity::Error, "{model:?}: {findings:?}");
+        }
+    }
 }
