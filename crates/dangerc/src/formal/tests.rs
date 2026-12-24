@@ -330,3 +330,28 @@ fn names_alone_and_self_guarantees_cannot_discharge_a_contract() {
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].severity, Severity::Warning);
 }
+#[test]
+fn lemma_items_bind_names_the_induction_can_order() {
+    let prog = parse_dg(
+        "shared y: u8 = 0;
+         lemma y_even: (y & 1) == 0;
+         lemma y_small: y <= 252;
+         invariant y_bounded: y <= 254;",
+    );
+    let names: Vec<&str> = prog.lemmas.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["y_even", "y_small"]);
+
+
+    // The target invariant stays in its own list: the chain assumes lemmas,
+    // it does not swallow them into the target's obligations.
+    assert_eq!(prog.invariants.len(), 1);
+    assert_eq!(prog.invariants[0].name, "y_bounded");
+}
+
+#[test]
+fn an_lemma_order_use_is_recipe_for_the_target() {
+    // The chain reads the model rather than reordering: an empty lemma list
+    // means the induction treats invariants exactly as today.
+    let plain = parse_dg("shared y: u8 = 0; invariant y_bounded: y <= 254;");
+    assert!(plain.lemmas.is_empty());
+}

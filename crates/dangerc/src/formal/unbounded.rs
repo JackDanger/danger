@@ -62,6 +62,47 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
     // only saves shared parsing and setup. Obligations that the session
     // could not answer fall back to runs of their own, which report the
     // counterexample.
+    // The chain's lemmas: each is an obligation of its own, proved first in
+    // declaration order, and every later proof assumes the ones before it.
+    // The delegation is per word: a lemma over u8 and a target over u8 —
+    // one session key — both see the lemma's define-funs, and the target's
+    // transition gains the lemma pair `(lem0 x)`, `(lem0 y)`.
+    let mut lemma_obligations: Vec<(String, Vec<Obligation>, Option<u32>)> = Vec::new();
+    for (n, lemma) in program.lemmas.iter().enumerate() {
+        let name = format!("lem{n}");
+        let parts = conjoined(&lemma.expr);
+        let group = parts
+            .iter()
+            .map(|(_, tokens)| query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, tokens, &name))
+            .collect::<Result<Vec<_>, String>>();
+        let line = lemma.expr.first().map(|t| t.line);
+        let group = match group {
+            Ok(group) => group,
+            Err(reason) => {
+                return vec![Finding::error(module, "unbounded", line, format!("cannot prove lemma `{}`: {reason}", lemma.name))];
+            }
+        };
+        let mut chain: Vec<Obligation> = Vec::new();
+        for mut obligation in group {
+            // Assume the lemmas proven earlier at both ends of every step.
+            for (m, earlier) in program.lemmas.iter().take(n).enumerate() {
+                let earlier_key = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &conjoined(&earlier.expr)[0].1, &format!("lem{m}")).map(|ob| ob.key);
+                match earlier_key {
+                    Ok(earlier_key) if earlier_key == obligation.key => {
+                        let earlier_name = format!("lem{m}");
+                        if let Ok(own) = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &conjoined(&earlier.expr)[0].1, &earlier_name) {
+                            obligation.declarations = format!("{}\n{}", obligation.declarations, own.definition);
+                            obligation.transition = format!("(and {} (lem{m} x) (lem{m} y))", obligation.transition);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            chain.push(obligation);
+        }
+        lemma_obligations.push((lemma.name.to_owned(), chain, line));
+    }
+
     let mut grouped: Grouped = BTreeMap::new();
     for (k, inv) in program.invariants.iter().enumerate() {
         let parts = conjoined(&inv.expr);
@@ -76,6 +117,14 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
         entry.push(((k, inv), parts));
     }
     let mut findings = Vec::new();
+    for (lemma_name, chain, line) in lemma_obligations.iter() {
+        for obligation in chain {
+            if let Err(fail) = obligation.clone().prove() {
+                return vec![Finding::error(module, "unbounded", None, format!("lemma `{lemma_name}`: {fail}"))];
+            }
+        }
+        findings.push(Finding::pass(module, "lemma", *line, format!("`{lemma_name}` proved inductive (z3), {} obligation(s)", chain.len())));
+    }
     for obligations in grouped.into_values() {
         // One solver session per word: every part's define-fun is declared
         // once; each keeps its own `push`/`pop` segment and its own answered
@@ -109,6 +158,20 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
                 return vec![Finding::error(module, "unbounded", line, format!("cannot prove: {reason}"))];
             }
         };
+        // The chain for this group: every lemma that was settled before the
+        // targets and reads the same session key stands as an assumption at
+        // both ends of the target's transition.
+        let settled: BTreeMap<String, (String, Vec<Obligation>)> = lemma_obligations.iter()
+            .map(|(name, chain, _)| (chain[0].key.clone(), (name.clone(), chain.clone())))
+            .collect();
+        let mut named = named;
+        for (_, q) in named.iter_mut() {
+            if let Some((_, chain)) = settled.get(&q.key) {
+                q.declarations = format!("{}\n{}", chain.iter().map(|ob| ob.definition.clone()).collect::<Vec<_>>().join("\n"), q.declarations);
+                let pairs = chain.iter().enumerate().map(|(i, _)| format!("(lem{i} x) (lem{i} y)")).collect::<Vec<_>>().join(" ");
+                q.transition = format!("(and {} {})", q.transition, pairs);
+            }
+        }
         let batch = named
             .iter()
             .map(|(_, q)| BatchObligation {

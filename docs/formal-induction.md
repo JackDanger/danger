@@ -171,7 +171,32 @@ operations. Run `proofs/check.sh` to check the theorem. With `ANTT` and
 `ANTT_HOME` set, `cargo test -p dangerc --test antt_integration` exercises
 both successful and failing generated proofs.
 
-### Hand-written project proofs
+### Lemma chains
+
+A model can name helper predicates as induction steps:
+
+```danger
+lemma y_even: (y & 1) == 0;
+invariant y_bounded: y <= 254;
+```
+
+Under `--prove`, the driver proves each lemma in declaration order (each
+with the lemmas before it assumed at both ends of the step) and proves
+every invariant last with the whole lemma chain assumed. The chain's
+fixture is the bounded counter above: `y_bounded` is not inductive alone
+(the forgotten branch's odd wrap 253 -> 255 breaks the bound) and z3's
+counterexample names exactly that step; with the lemma, the bound proves.
+A lemma's finding reports its own analysis (`lemma`), so the per-invariant
+pass counts stay one per invariant.
+
+The AnTT-side record of the same decomposition is
+[FormalInduction.antt](../proofs/src/FormalInduction.antt), mod
+`-- the lemma chain's two-element shape`: `helper_preserved` mirrors the
+solver's first obligation and `from_lemma_chain` composes a run of the
+target under the helper's covers premise. An n-element chain applies the
+shape forward in declaration order.
+
+## Hand-written project proofs
 
 Danger also checks the nearest `proofs/src` up to the containing Cargo
 package. It copies the actual `.antt` files recursively, preserving

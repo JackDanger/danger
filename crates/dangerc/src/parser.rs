@@ -75,6 +75,12 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 proc.may_panic = may_panic;
                 program.procs.push(proc);
             }
+            "lemma" if next_is_ident => {
+                p.expect_attrs_empty(&attrs, "lemma")?;
+                p.bump();
+                let lemma = p.named_predicate()?;
+                program.lemmas.push(lemma);
+            }
             "invariant" | "transition" if next_is_ident => {
                 let inductive = render(&attrs) == "# [ inductive ]";
                 if !attrs.is_empty() && !(inductive && word == "invariant") {

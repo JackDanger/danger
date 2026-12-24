@@ -19,6 +19,9 @@ pub struct Program {
     pub procs: Vec<Proc>,
     pub invariants: Vec<Invariant>,
     pub transitions: Vec<Invariant>,
+    /// Named helper predicates (`lemma NAME: <pred>;`) the induction reads as
+    /// assumptions, proved first in declaration order.
+    pub lemmas: Vec<Invariant>,
     pub properties: Vec<Property>,
     pub fairness: Vec<FairItem>,
     pub specs: Vec<Spec>,
