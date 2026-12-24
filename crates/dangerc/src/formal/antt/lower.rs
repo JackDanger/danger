@@ -33,7 +33,7 @@ impl Generated {
         };
         let mut next = IMPORTS.lines().count() + 1;
         let words = match lowered {
-            Ok(words) => words,
+            Ok(lowering) => &lowering.words,
             Err(reason) => {
                 if crate::formal::loc_prove::supports(program) {
                     if let Ok(explored) = crate::formal::loc_prove::explore_and_prove(program) {

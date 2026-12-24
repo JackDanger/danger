@@ -24,6 +24,20 @@ masked with `&` and a literal, with a literal on either side of `==`, `!=`,
 `i16`, `i32` or `i64`. Initializers, masks and update operands must be
 in-range integer literals, optionally suffixed with the matching type.
 
+One invariant may instead compare TWO such words of the same type with each
+other (`a <= b`, `x == y`, either order — the compiler sorts the two names,
+so `a <= b` and `b >= a` are one obligation), where a `||`-disjunction binds
+that same pair in every alternative. The define-fun then reads both words
+(`x0`, `x1`); its initial condition is the declared pair; its transition is
+the model's per-statement joint writes — each statement that writes one of
+the two words applies its full write in one atomic step, an
+`aux { a += 1; b += 1; }` block moves both counters together, and a
+statement writing neither stutters them. A relation cannot cross two widths
+or two signednesses. AnTT does not lower the relational shape yet; a
+`--prove` request over relational invariants reports z3's per-invariant
+verdicts and AnTT's recorded boundary, like every unsupported-for-AnTT
+shape.
+
 The word may be a shared atomic or a model-only ghost (`aux NAME: T =
 INIT;` declaration with the same type rules). Ghost words participate like
 shared words, and updates inside an `aux { .. }` block count as the ghost's
