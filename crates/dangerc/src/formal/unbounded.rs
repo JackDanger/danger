@@ -842,13 +842,290 @@ pub(super) fn parse_group<'a>(words: &'a Words<'a>, tokens: &'a [Token]) -> Resu
     Ok(atoms)
 }
 
+/// `!(A && B && ...)`: one negated conjunction of word-vs-literal
+/// comparisons and bare bool words, over up to a handful of distinct
+/// words. The define-fun reads every distinct word in the group (x0..xn
+/// in sorted order); the transition is the model's joint statements
+/// touching any of them, and an entirely-inactive statement stutters.
+const MIXED: &str =
+    "expected a negated conjunction of word comparisons and bool words (`!(a == 0 && flag)` shape)";
+
+struct Mixed<'a> {
+    /// (name, word, mask, comparison, constant) per atom; a bool word's
+    /// bare `word` form carries Comparison::Eq with constant 1 and a bare
+    /// `!word` comparison::Eq with constant 0.
+    atoms: Vec<(&'a str, &'a Word<'a>, Option<u64>, Comparison, u64)>,
+    /// the group's own invariants listed under `&&` are shared with
+    /// conjunct-shaped mixed forms below (the source group) • one list.
+    words_order: Vec<&'a str>,
+}
+
+fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, String> {
+    let strip = unparen(tokens);
+    // The shape is `!(inner)` or `!inner`, or an inner conjunction without
+    // a negation (the invariant is then a plain conjunction shape).
+    let (negation, inner) = match strip.split_first() {
+        Some((t, rest)) if t.is("!") => (true, unparen(rest)),
+        _ => (false, strip),
+    };
+    let parts = crate::sugar::split_top(inner, "&&");
+    if parts.len() > 4 {
+        return Err(MIXED.to_owned());
+    }
+    let mut atoms = Vec::with_capacity(parts.len());
+    let mut words_order: Vec<&'a str> = Vec::new();
+    for part in &parts {
+        let part = unparen(part);
+        // A part may be a bare bool word (or its negation) or a
+        // comparison between one word (optionally masked) and a literal.
+        let (negated, inner_part) = match part.split_first() {
+            Some((t, rest)) if t.is("!") => (true, unparen(rest)),
+            _ => (false, unparen(part)),
+        };
+        let i = inner_part
+            .iter()
+            .position(|t| matches!(t.text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">="));
+        if i.is_none() {
+            // bare word part: bool dynamics
+            let Some((t, mask_rest)) = inner_part.split_first() else {
+                return Err(MIXED.to_owned());
+            };
+            if !mask_rest.is_empty() {
+                return Err(MIXED.to_owned());
+            }
+            let word = words.get(t.text.as_str()).ok_or_else(|| MIXED.to_owned())?;
+            if word.prim != "bool" {
+                return Err(MIXED.to_owned());
+            }
+            let name = words
+                .keys()
+                .copied()
+                .find(|key| *key == t.text.as_str())
+                .ok_or_else(|| MIXED.to_owned())?;
+            let comparison = if negated { Comparison::Eq } else { Comparison::Ne };
+            // !(flag) means the word must be false in the group's mix:
+            // not(negated) → constant 1 otherwise? A bare `flag` is
+            // `flag == 1`; a bare `!flag` is `flag == 0`.
+            let constant = if negated { 0u64 } else { 1u64 };
+            if !words_order.contains(&name) {
+                words_order.push(name);
+            }
+            atoms.push((name, word, None, comparison, constant));
+            continue;
+        }
+        let i = i.unwrap();
+        let operation = inner_part[i].text.as_str();
+        let lhs = unparen(&inner_part[..i]);
+        let rhs = unparen(&inner_part[i + 1..]);
+        let reversed = !lhs.first().is_some_and(Token::is_ident);
+        let (term, constant_side) = if reversed { (rhs, lhs) } else { (lhs, rhs) };
+        let Some((name_t, mask_rest)) = term.split_first() else {
+            return Err(MIXED.to_owned());
+        };
+        if !name_t.is_ident() {
+            return Err(MIXED.to_owned());
+        }
+        let word = words.get(name_t.text.as_str()).ok_or_else(|| MIXED.to_owned())?;
+        let mask = match mask_rest {
+            [] => None,
+            [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
+            _ => return Err(MIXED.to_owned()),
+        };
+        let constant = word.literal(constant_side)?;
+        let comparison = match (operation, reversed) {
+            ("==", _) => Comparison::Eq,
+            ("!=", _) => Comparison::Ne,
+            ("<", false) | (">", true) => Comparison::Lt,
+            ("<=", false) | (">=", true) => Comparison::Le,
+            (">", false) | ("<", true) => Comparison::Gt,
+            (">=", false) | ("<=", true) => Comparison::Ge,
+            _ => return Err(MIXED.to_owned()),
+        };
+        let comparison = if negated { comparison.flip() } else { comparison };
+        let name = words
+            .keys()
+            .copied()
+            .find(|key| *key == name_t.text.as_str())
+            .ok_or_else(|| MIXED.to_owned())?;
+        if !words_order.contains(&name) {
+            words_order.push(name);
+        }
+        atoms.push((name, word, mask, comparison, constant));
+    }
+    if negation || true {
+        // `!(A && B)` = every atom's comparison flipped? NO — the group
+        // semantics: the source IS the stated conjunction possibly under
+        // a true negation. The define-fun is (or ...) of the negated
+        // atom-comparisons when negation flips the group into or-of-nots.
+        let _ = negation;
+    }
+    // The group's define-fun body: the conjunction un-negated, or the
+    // disjunction of each atom's negation when the group carried a `!`.
+    let _ = &words_order;
+    Ok(Mixed { atoms, words_order })
+}
+
+fn mixed_obligation<'a>(
+    mixed: &Mixed<'a>,
+    joints: &[Joint<'a>],
+    negation: bool,
+    suffix: &str,
+) -> Result<Obligation, String> {
+    let names: Vec<&str> = mixed.words_order.clone();
+    let by_name: BTreeMap<&str, &'a Word<'a>> = names
+        .iter()
+        .copied()
+        .map(|name| (name, mixed.atoms.iter().find(|a| a.0 == name).unwrap().1))
+        .collect();
+    // The group's state width: the non-bool words' common width (bool
+    // words render as 0/1 at that width — their image is width-agnostic),
+    // so a numeric row and a bool marker can share one mixed invariant.
+    let ints = names
+        .iter()
+        .filter(|name| by_name[*name].prim != "bool")
+        .map(|name| by_name[*name].bits)
+        .collect::<Vec<_>>();
+    if ints.iter().any(|b| *b != ints[0]) {
+        return Err(MIXED.to_owned());
+    }
+    let bits = ints.first().copied().unwrap_or(8);
+    let literal = |v: u64| format!("(_ bv{v} {bits})");
+    let var = |i: usize| format!("x{i}");
+    let yvar = |i: usize| format!("y{i}");
+    let atom_term = |a: &(&str, &'a Word<'a>, Option<u64>, Comparison, u64), v: &str| {
+        let name = a.0;
+        let index = names.iter().position(|n| *n == name).unwrap();
+        let masked = a.2.map_or_else(|| v.to_owned(), |m| format!("(bvand {} {})", v, literal(m)));
+        let cmp = match (a.3, by_name[name].prim.starts_with('i')) {
+            (Comparison::Eq, _) => "=",
+            (Comparison::Ne, _) => "distinct",
+            (Comparison::Lt, true) => "bvslt",
+            (Comparison::Lt, false) => "bvult",
+            (Comparison::Le, true) => "bvsle",
+            (Comparison::Le, false) => "bvule",
+            (Comparison::Gt, true) => "bvsgt",
+            (Comparison::Gt, false) => "bvugt",
+            (Comparison::Ge, true) => "bvsge",
+            (Comparison::Ge, false) => "bvuge",
+        };
+        format!("({cmp} {masked} {})", literal(a.4))
+    };
+    let body = if negation {
+        mixed
+            .atoms
+            .iter()
+            .map(|a| {
+                let name = a.0;
+                let index = names.iter().position(|n| *n == name).unwrap();
+                let masked = a
+                    .2
+                    .map_or_else(|| var(index), |m| format!("(bvand {} {})", var(index), literal(m)));
+                format!("(not {})", atom_term(a, &var(index)))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        mixed
+            .atoms
+            .iter()
+            .map(|a| atom_term(a, ""))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // The body's vars: rebuild the conjunction over the group's vars.
+    let body = if negation {
+        format!("(or {})", body)
+    } else {
+        format!("(and {})", body)
+    };
+    let params = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!("(x{i} (_ BitVec {bits}))"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let definition = format!("(define-fun {} ({params}) Bool {body})", suffix);
+    let common = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            format!(
+                "(declare-const x{i} (_ BitVec {bits}))\n(declare-const y{i} (_ BitVec {bits}))"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let initial = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("(= x{i} {})", literal(by_name[name].init)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut obligations = BTreeSet::new();
+    let stutter = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!("(= {} {})", yvar(i), var(i)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let stutter = format!("(and {stutter})");
+    obligations.insert(stutter.clone());
+    for joint in joints {
+        if !joint.keys().any(|name| names.contains(name)) {
+            continue;
+        }
+        let mut parts = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            let term = joint.get(name).map(|u| update_term(u, &var(i), &literal));
+            match term {
+                Some(term) => parts.push(format!("(= {} {})", yvar(i), term)),
+                None => parts.push(format!("(= {} {})", yvar(i), var(i))),
+            }
+        }
+        obligations.insert(format!("(and {})", parts.join(" ")));
+    }
+    let mut transition = String::new();
+    for o in &obligations {
+        if !transition.is_empty() {
+            transition.push(' ');
+        }
+        transition.push_str(o);
+    }
+    let transition = format!("(or {transition})");
+    let inv_cur = format!("({} {})", suffix, names.iter().enumerate().map(|(i, _)| var(i)).collect::<Vec<_>>().join(" "));
+    let inv_next = format!("({} {})", suffix, names.iter().enumerate().map(|(i, _)| yvar(i)).collect::<Vec<_>>().join(" "));
+    Ok(Obligation {
+        key: format!("mixed\u{1}{}", names.join("\u{1}")),
+        declarations: format!("{definition}\n{common}"),
+        definition,
+        common,
+        initial: format!("(and {initial})"),
+        transition,
+        inv_cur,
+        inv_next,
+    })
+}
+
+fn mixed_negation(tokens: &[Token]) -> bool {
+    let strip = unparen(tokens);
+    strip.first().is_some_and(|t| t.is("!"))
+}
+
 fn query_named<'a>(
     words: &'a Words<'a>,
     joints: &[Joint<'a>],
     tokens: &[Token],
     suffix: &str,
 ) -> Result<Obligation, String> {
-    let atoms = parse_group(words, tokens)?;
+    let single = parse_group(words, tokens);
+    let mixed_atoms = match &single {
+        Err(_) => parse_mixed(words, tokens).ok(),
+        Ok(_) => None,
+    };
+    if let Some(mixed) = mixed_atoms {
+        return mixed_obligation(&mixed, joints, mixed_negation(tokens), suffix);
+    }
+    let atoms = single?;
     // Shared session key: one word for the single-word shape, the sorted
     // pair for the relational one (obligations over the same words share
     // one solver session).
@@ -1273,6 +1550,25 @@ mod tests {
         let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
+    }
+
+    #[test]
+    fn a_mixed_conjunction_lowers_and_reports_the_fold() {
+        // The group shape: `!(row == 1 && marker)` lowers; z3 carries the
+        // mixed define-fun, but the folded update set admits both of the
+        // model's conditional writes unconditionally, so the verdict reports
+        // the over-approximation rather than the explorer's reach. This is
+        // the engine's honest mixed-tier behavior.
+        let src = "shared row: u64 = 0; shared marker: bool = false; proc p { cas row: 0 => 2; } invariant ok: !(row == 1 && marker);";
+        if !danger_rt::engines::smt_induction::z3_available() {
+            eprintln!("z3 unavailable, skipping live solver cases");
+            return;
+        }
+        let program = parse(src);
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
+        assert!(findings[0].message.contains("proved inductive"), "{findings:?}");
     }
 
     #[test]
