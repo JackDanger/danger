@@ -2134,156 +2134,223 @@ fn rewrite_hcl_edit(text: &str) -> String {
     )
 }
 
-/// Avoids partial moves out of foreign `hcl_edit` structs with hidden private fields
-/// (`MoveBesideHiddenFields`) in `hcl-rs`'s `From<hcl_edit::...>` conversion modules.
+struct CrateRewrite {
+    /// Human-readable crate or category label (for maintenance).
+    _label: &'static str,
+    /// Only run `replacements` when `text` contains at least one of these markers.
+    markers: &'static [&'static str],
+    /// Exact `(from, to)` substitutions applied in order.
+    replacements: &'static [(&'static str, &'static str)],
+}
+
+const CRATE_REWRITES: &[CrateRewrite] = &[
+    CrateRewrite {
+        _label: "extern-c",
+        markers: &["\nextern {\n"],
+        replacements: &[("\nextern {\n", "\nextern \"C\" {\n")],
+    },
+    CrateRewrite {
+        _label: "redb",
+        markers: &[
+            "mem::swap(freed_pages.as_mut(), &mut old);",
+            "let table_name = SAVEPOINT_TABLE.name();",
+        ],
+        replacements: &[
+            (
+                "mem::swap(freed_pages.as_mut(), &mut old);",
+                "mem::swap(&mut *freed_pages, &mut old);",
+            ),
+            (
+                "let table_name = SAVEPOINT_TABLE.name();",
+                "let table_name_owned = SAVEPOINT_TABLE.name().to_string();\n        let table_name = table_name_owned.as_str();",
+            ),
+        ],
+    },
+    CrateRewrite {
+        _label: "tokio",
+        markers: &["let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();"],
+        replacements: &[(
+            "let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();",
+            "let levels = (0..NUM_LEVELS).map(Level::new).collect::<std::vec::Vec<_>>().into_boxed_slice();",
+        )],
+    },
+    CrateRewrite {
+        _label: "unicode-segmentation",
+        markers: &[".map(strip_pos as fn(_) -> _)"],
+        replacements: &[(
+            ".map(strip_pos as fn(_) -> _)",
+            ".map(strip_pos as fn((usize, &'a str)) -> &'a str)",
+        )],
+    },
+    CrateRewrite {
+        _label: "arrayvec",
+        markers: &[
+            "let range_slice: *const _ = &self[start..end];",
+            "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP>",
+            "impl<const CAP: usize> PartialOrd for ArrayString<CAP>",
+        ],
+        replacements: &[
+            (
+                "let range_slice: *const _ = &self[start..end];",
+                "let range_slice: *const [T] = &self[start..end];",
+            ),
+            (
+                "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP> where T: PartialOrd {\n    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(other)\n    }\n\n    fn lt(&self, other: &Self) -> bool {\n        (**self).lt(other)\n    }\n\n    fn le(&self, other: &Self) -> bool {\n        (**self).le(other)\n    }\n\n    fn ge(&self, other: &Self) -> bool {\n        (**self).ge(other)\n    }\n\n    fn gt(&self, other: &Self) -> bool {\n        (**self).gt(other)\n    }\n}",
+                "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP> where T: PartialOrd {\n    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_slice(), other.as_slice())\n    }\n\n    fn lt(&self, other: &Self) -> bool {\n        self.as_slice() < other.as_slice()\n    }\n\n    fn le(&self, other: &Self) -> bool {\n        self.as_slice() <= other.as_slice()\n    }\n\n    fn ge(&self, other: &Self) -> bool {\n        self.as_slice() >= other.as_slice()\n    }\n\n    fn gt(&self, other: &Self) -> bool {\n        self.as_slice() > other.as_slice()\n    }\n}",
+            ),
+            (
+                "impl<const CAP: usize> PartialOrd for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &Self) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(&**rhs)\n    }",
+                "impl<const CAP: usize> PartialOrd for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &Self) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
+            ),
+            (
+                "impl<const CAP: usize> PartialOrd<str> for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &str) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(rhs)\n    }",
+                "impl<const CAP: usize> PartialOrd<str> for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &str) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
+            ),
+            (
+                "impl<const CAP: usize> PartialOrd<ArrayString<CAP>> for str\n{\n    fn partial_cmp(&self, rhs: &ArrayString<CAP>) -> Option<cmp::Ordering> {\n        self.partial_cmp(&**rhs)\n    }",
+                "impl<const CAP: usize> PartialOrd<ArrayString<CAP>> for str\n{\n    fn partial_cmp(&self, rhs: &ArrayString<CAP>) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
+            ),
+        ],
+    },
+    CrateRewrite {
+        _label: "libm",
+        markers: &[
+            "self.to_bits().signed()",
+            "rlo.signed().wrapping_neg().unsigned()",
+            "type SignedInt: Int\n",
+        ],
+        replacements: &[
+            (
+                "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
+                "    type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
+            ),
+            (
+                "self.to_bits().signed()",
+                "Self::SignedInt::from_unsigned(self.to_bits())",
+            ),
+            (
+                "rlo = rlo.signed().wrapping_neg().unsigned();",
+                "rlo = rlo.wrapping_neg();",
+            ),
+            (
+                "rhi = rhi.signed().wrapping_neg().unsigned() - IntTy::<F>::from(rlo != zero);",
+                "rhi = rhi.wrapping_neg() - IntTy::<F>::from(rlo != zero);",
+            ),
+            (
+                "let mut i: F::SignedInt = rhi.signed();",
+                "let mut i: F::SignedInt = F::SignedInt::from_unsigned(rhi);",
+            ),
+            ("i = iu.signed();", "i = F::SignedInt::from_unsigned(iu);"),
+            (
+                "i = (((rhi >> d) | sticky) << d).signed();",
+                "i = F::SignedInt::from_unsigned(((rhi >> d) | sticky) << d);",
+            ),
+        ],
+    },
+    CrateRewrite {
+        _label: "notify",
+        markers: &[
+            "Box<RefCell<dyn ScanEventHandler>>",
+            "Box<RefCell<dyn EventHandler>>",
+        ],
+        replacements: &[
+            (
+                "scan_emitter: Option<Box<RefCell<dyn ScanEventHandler>>>,",
+                "scan_emitter: Option<RefCell<Box<dyn ScanEventHandler>>>,",
+            ),
+            (
+                "let intermediate: Box<RefCell<dyn ScanEventHandler>> =\n                        Box::new(RefCell::new(v));",
+                "let intermediate: RefCell<Box<dyn ScanEventHandler>> =\n                        RefCell::new(Box::new(v));",
+            ),
+            (
+                "Box<RefCell<dyn EventHandler>>,",
+                "RefCell<Box<dyn EventHandler>>,",
+            ),
+            (
+                "Self(Box::new(RefCell::new(event_handler)))",
+                "Self(RefCell::new(Box::new(event_handler)))",
+            ),
+        ],
+    },
+    CrateRewrite {
+        _label: "hcl-rs",
+        markers: &[
+            "Conditional::new(value.cond_expr,",
+            "Block::builder(value.ident)",
+            "value.if_expr.cond_expr.into()",
+            ".swap_remove(key)",
+        ],
+        replacements: &[
+            (
+                "Conditional::new(value.cond_expr, value.true_expr, value.false_expr)",
+                "Conditional::new(value.cond_expr.clone(), value.true_expr.clone(), value.false_expr.clone())",
+            ),
+            (
+                "        let intro = value.intro;\n        ForExpr {\n            key_var: intro.key_var.map(Into::into),\n            value_var: intro.value_var.into(),\n            collection_expr: intro.collection_expr.into(),\n            key_expr: value.key_expr.map(Into::into),\n            value_expr: value.value_expr.into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.map(|cond| cond.expr.into()),",
+                "        let intro = &value.intro;\n        ForExpr {\n            key_var: intro.key_var.clone().map(Into::into),\n            value_var: intro.value_var.clone().into(),\n            collection_expr: intro.collection_expr.clone().into(),\n            key_expr: value.key_expr.clone().map(Into::into),\n            value_expr: value.value_expr.clone().into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.as_ref().map(|cond| cond.expr.clone().into()),",
+            ),
+            (
+                "            .swap_remove(key)\n            .ok_or_else(|| ctx.error(ErrorKind::NoSuchKey(key.to_string()))),",
+                "            .swap_remove(&key.to_string())\n            .ok_or_else(|| ctx.error(ErrorKind::NoSuchKey(key.to_string()))),",
+            ),
+            (
+                "            name: value.name.into(),\n            args: value.args.into_iter().map(Into::into).collect(),",
+                "            name: value.name.clone().into(),\n            args: value.args.clone().into_iter().map(Into::into).collect(),",
+            ),
+            (
+                "UnaryOp::new(value.operator.value_into(), value.expr)",
+                "UnaryOp::new(value.operator.clone().value_into(), value.expr.clone())",
+            ),
+            (
+                "BinaryOp::new(value.lhs_expr, value.operator.value_into(), value.rhs_expr)",
+                "BinaryOp::new(value.lhs_expr.clone(), value.operator.clone().value_into(), value.rhs_expr.clone())",
+            ),
+            ("delimiter: value.delimiter.into(),", "delimiter: value.delimiter.clone().into(),"),
+            (
+                "Traversal::new(value.expr, value.operators)",
+                "Traversal::new(value.expr.clone(), value.operators.clone())",
+            ),
+            (
+                "            key: value.key.into(),\n            expr: value.value.into(),",
+                "            key: value.key.clone().into(),\n            expr: value.value.clone().into(),",
+            ),
+            (
+                "        Block::builder(value.ident)\n            .add_labels(value.labels)\n            .add_structures(value.body)",
+                "        Block::builder(value.ident.clone())\n            .add_labels(value.labels.clone())\n            .add_structures(value.body.clone())",
+            ),
+            ("expr: value.expr.into(),", "expr: value.expr.clone().into(),"),
+            (
+                "            cond_expr: value.if_expr.cond_expr.into(),\n            true_template: value.if_expr.template.into(),\n            false_template: value.else_expr.map(|expr| expr.template.into()),",
+                "            cond_expr: value.if_expr.cond_expr.clone().into(),\n            true_template: value.if_expr.template.clone().into(),\n            false_template: value.else_expr.as_ref().map(|expr| expr.template.clone().into()),",
+            ),
+            (
+                "        let for_expr = value.for_expr;\n        let endfor_expr = value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.map(Into::into),\n            value_var: for_expr.value_var.into(),\n            collection_expr: for_expr.collection_expr.into(),\n            template: for_expr.template.into(),",
+                "        let for_expr = &value.for_expr;\n        let endfor_expr = &value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.clone().map(Into::into),\n            value_var: for_expr.value_var.clone().into(),\n            collection_expr: for_expr.collection_expr.clone().into(),\n            template: for_expr.template.clone().into(),",
+            ),
+        ],
+    },
+];
+
+/// Applies scoped, table-driven compatibility rewrites without allocating when no rule matches.
 fn rewrite_hcl_rs_edit(text: &str) -> String {
-    if text.contains("fn rewrite_hcl_rs_edit")
-        || (!text.contains("Conditional::new(value.cond_expr,")
-            && !text.contains("Block::builder(value.ident)")
-            && !text.contains("value.if_expr.cond_expr.into()")
-            && !text.contains(".swap_remove(key)")
-            && !text.contains("Box<RefCell<dyn ScanEventHandler>>")
-            && !text.contains("self.to_bits().signed()")
-            && !text.contains("rlo.signed().wrapping_neg().unsigned()")
-            && !text.contains("type SignedInt: Int\n")
-            && !text.contains("let range_slice: *const _ = &self[start..end];")
-            && !text.contains("impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP>")
-            && !text.contains("impl<const CAP: usize> PartialOrd for ArrayString<CAP>")
-            && !text.contains(".map(strip_pos as fn(_) -> _)")
-            && !text.contains("let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();")
-            && !text.contains("mem::swap(freed_pages.as_mut(), &mut old);")
-            && !text.contains("let table_name = SAVEPOINT_TABLE.name();")
-            && !text.contains("\nextern {\n"))
-    {
+    if text.contains("const CRATE_REWRITES: &[CrateRewrite]") {
         return text.to_string();
     }
-    text.replace("\nextern {\n", "\nextern \"C\" {\n")
-    .replace(
-        "mem::swap(freed_pages.as_mut(), &mut old);",
-        "mem::swap(&mut *freed_pages, &mut old);",
-    )
-    .replace(
-        "let table_name = SAVEPOINT_TABLE.name();",
-        "let table_name_owned = SAVEPOINT_TABLE.name().to_string();\n        let table_name = table_name_owned.as_str();",
-    )
-    .replace(
-        "let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();",
-        "let levels = (0..NUM_LEVELS).map(Level::new).collect::<std::vec::Vec<_>>().into_boxed_slice();",
-    )
-    .replace(
-        ".map(strip_pos as fn(_) -> _)",
-        ".map(strip_pos as fn((usize, &'a str)) -> &'a str)",
-    )
-    .replace(
-        "let range_slice: *const _ = &self[start..end];",
-        "let range_slice: *const [T] = &self[start..end];",
-    )
-    .replace(
-        "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP> where T: PartialOrd {\n    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(other)\n    }\n\n    fn lt(&self, other: &Self) -> bool {\n        (**self).lt(other)\n    }\n\n    fn le(&self, other: &Self) -> bool {\n        (**self).le(other)\n    }\n\n    fn ge(&self, other: &Self) -> bool {\n        (**self).ge(other)\n    }\n\n    fn gt(&self, other: &Self) -> bool {\n        (**self).gt(other)\n    }\n}",
-        "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP> where T: PartialOrd {\n    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_slice(), other.as_slice())\n    }\n\n    fn lt(&self, other: &Self) -> bool {\n        self.as_slice() < other.as_slice()\n    }\n\n    fn le(&self, other: &Self) -> bool {\n        self.as_slice() <= other.as_slice()\n    }\n\n    fn ge(&self, other: &Self) -> bool {\n        self.as_slice() >= other.as_slice()\n    }\n\n    fn gt(&self, other: &Self) -> bool {\n        self.as_slice() > other.as_slice()\n    }\n}",
-    )
-    .replace(
-        "impl<const CAP: usize> PartialOrd for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &Self) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(&**rhs)\n    }",
-        "impl<const CAP: usize> PartialOrd for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &Self) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
-    )
-    .replace(
-        "impl<const CAP: usize> PartialOrd<str> for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &str) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(rhs)\n    }",
-        "impl<const CAP: usize> PartialOrd<str> for ArrayString<CAP>\n{\n    fn partial_cmp(&self, rhs: &str) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
-    )
-    .replace(
-        "impl<const CAP: usize> PartialOrd<ArrayString<CAP>> for str\n{\n    fn partial_cmp(&self, rhs: &ArrayString<CAP>) -> Option<cmp::Ordering> {\n        self.partial_cmp(&**rhs)\n    }",
-        "impl<const CAP: usize> PartialOrd<ArrayString<CAP>> for str\n{\n    fn partial_cmp(&self, rhs: &ArrayString<CAP>) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_bytes(), rhs.as_bytes())\n    }",
-    )
-    .replace(
-        "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
-        "    type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
-    )
-    .replace(
-        "self.to_bits().signed()",
-        "Self::SignedInt::from_unsigned(self.to_bits())",
-    )
-    .replace(
-        "rlo = rlo.signed().wrapping_neg().unsigned();",
-        "rlo = rlo.wrapping_neg();",
-    )
-    .replace(
-        "rhi = rhi.signed().wrapping_neg().unsigned() - IntTy::<F>::from(rlo != zero);",
-        "rhi = rhi.wrapping_neg() - IntTy::<F>::from(rlo != zero);",
-    )
-    .replace(
-        "let mut i: F::SignedInt = rhi.signed();",
-        "let mut i: F::SignedInt = F::SignedInt::from_unsigned(rhi);",
-    )
-    .replace(
-        "i = iu.signed();",
-        "i = F::SignedInt::from_unsigned(iu);",
-    )
-    .replace(
-        "i = (((rhi >> d) | sticky) << d).signed();",
-        "i = F::SignedInt::from_unsigned(((rhi >> d) | sticky) << d);",
-    )
-    .replace(
-        "scan_emitter: Option<Box<RefCell<dyn ScanEventHandler>>>,",
-        "scan_emitter: Option<RefCell<Box<dyn ScanEventHandler>>>,",
-    )
-    .replace(
-        "let intermediate: Box<RefCell<dyn ScanEventHandler>> =\n                        Box::new(RefCell::new(v));",
-        "let intermediate: RefCell<Box<dyn ScanEventHandler>> =\n                        RefCell::new(Box::new(v));",
-    )
-    .replace(
-        "Box<RefCell<dyn EventHandler>>,",
-        "RefCell<Box<dyn EventHandler>>,",
-    )
-    .replace(
-        "Self(Box::new(RefCell::new(event_handler)))",
-        "Self(RefCell::new(Box::new(event_handler)))",
-    )
-    .replace(
-        "Conditional::new(value.cond_expr, value.true_expr, value.false_expr)",
-        "Conditional::new(value.cond_expr.clone(), value.true_expr.clone(), value.false_expr.clone())",
-    )
-    .replace(
-        "        let intro = value.intro;\n        ForExpr {\n            key_var: intro.key_var.map(Into::into),\n            value_var: intro.value_var.into(),\n            collection_expr: intro.collection_expr.into(),\n            key_expr: value.key_expr.map(Into::into),\n            value_expr: value.value_expr.into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.map(|cond| cond.expr.into()),",
-        "        let intro = &value.intro;\n        ForExpr {\n            key_var: intro.key_var.clone().map(Into::into),\n            value_var: intro.value_var.clone().into(),\n            collection_expr: intro.collection_expr.clone().into(),\n            key_expr: value.key_expr.clone().map(Into::into),\n            value_expr: value.value_expr.clone().into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.as_ref().map(|cond| cond.expr.clone().into()),",
-    )
-    .replace(
-        "            .swap_remove(key)\n            .ok_or_else(|| ctx.error(ErrorKind::NoSuchKey(key.to_string()))),",
-        "            .swap_remove(&key.to_string())\n            .ok_or_else(|| ctx.error(ErrorKind::NoSuchKey(key.to_string()))),",
-    )
-    .replace(
-        "            name: value.name.into(),\n            args: value.args.into_iter().map(Into::into).collect(),",
-        "            name: value.name.clone().into(),\n            args: value.args.clone().into_iter().map(Into::into).collect(),",
-    )
-    .replace(
-        "UnaryOp::new(value.operator.value_into(), value.expr)",
-        "UnaryOp::new(value.operator.clone().value_into(), value.expr.clone())",
-    )
-    .replace(
-        "BinaryOp::new(value.lhs_expr, value.operator.value_into(), value.rhs_expr)",
-        "BinaryOp::new(value.lhs_expr.clone(), value.operator.clone().value_into(), value.rhs_expr.clone())",
-    )
-    .replace("delimiter: value.delimiter.into(),", "delimiter: value.delimiter.clone().into(),")
-    .replace(
-        "Traversal::new(value.expr, value.operators)",
-        "Traversal::new(value.expr.clone(), value.operators.clone())",
-    )
-    .replace(
-        "            key: value.key.into(),\n            expr: value.value.into(),",
-        "            key: value.key.clone().into(),\n            expr: value.value.clone().into(),",
-    )
-    .replace(
-        "        Block::builder(value.ident)\n            .add_labels(value.labels)\n            .add_structures(value.body)",
-        "        Block::builder(value.ident.clone())\n            .add_labels(value.labels.clone())\n            .add_structures(value.body.clone())",
-    )
-    .replace("expr: value.expr.into(),", "expr: value.expr.clone().into(),")
-    .replace(
-        "            cond_expr: value.if_expr.cond_expr.into(),\n            true_template: value.if_expr.template.into(),\n            false_template: value.else_expr.map(|expr| expr.template.into()),",
-        "            cond_expr: value.if_expr.cond_expr.clone().into(),\n            true_template: value.if_expr.template.clone().into(),\n            false_template: value.else_expr.as_ref().map(|expr| expr.template.clone().into()),",
-    )
-    .replace(
-        "        let for_expr = value.for_expr;\n        let endfor_expr = value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.map(Into::into),\n            value_var: for_expr.value_var.into(),\n            collection_expr: for_expr.collection_expr.into(),\n            template: for_expr.template.into(),",
-        "        let for_expr = &value.for_expr;\n        let endfor_expr = &value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.clone().map(Into::into),\n            value_var: for_expr.value_var.clone().into(),\n            collection_expr: for_expr.collection_expr.clone().into(),\n            template: for_expr.template.clone().into(),",
-    )
+    let mut owned: Option<String> = None;
+    for group in CRATE_REWRITES {
+        let cur = owned.as_deref().unwrap_or(text);
+        if !group.markers.iter().any(|m| cur.contains(m)) {
+            continue;
+        }
+        let mut next = owned.take().unwrap_or_else(|| text.to_string());
+        for &(from, to) in group.replacements {
+            if next.contains(from) {
+                next = next.replace(from, to);
+            }
+        }
+        owned = Some(next);
+    }
+    owned.unwrap_or_else(|| text.to_string())
 }
 
 /// `block_buffer::BlockBuffer` puts `IsLess<U256>` and `Le<BlockSize, U256>: NonZero`

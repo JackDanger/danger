@@ -366,39 +366,17 @@ impl<'a> Parser<'a> {
                 return Err("expected '{' in if-expression".into());
             }
             let cond = eval_expr(&self.tokens[self.pos..brace], state, locals, variants)?.as_bool()?;
-            let mut bdepth = 1usize;
-            let mut then_end = brace + 1;
-            while then_end < self.tokens.len() && bdepth > 0 {
-                if self.tokens[then_end].is("{") {
-                    bdepth += 1;
-                } else if self.tokens[then_end].is("}") {
-                    bdepth -= 1;
-                }
-                then_end += 1;
-            }
-            if bdepth != 0 {
-                return Err("unclosed '{' in if-expression".into());
-            }
+            let then_end = matching_brace(self.tokens, brace)
+                .ok_or("unclosed '{' in if-expression")?;
             let then_tokens = &self.tokens[brace + 1..then_end - 1];
             self.pos = then_end;
             if !self.eat("else") || !self.eat("{") {
                 return Err("expected 'else { ... }' in if-expression".into());
             }
-            let else_start = self.pos;
-            let mut edepth = 1usize;
-            let mut else_end = else_start;
-            while else_end < self.tokens.len() && edepth > 0 {
-                if self.tokens[else_end].is("{") {
-                    edepth += 1;
-                } else if self.tokens[else_end].is("}") {
-                    edepth -= 1;
-                }
-                else_end += 1;
-            }
-            if edepth != 0 {
-                return Err("unclosed '{' in else branch of if-expression".into());
-            }
-            let else_tokens = &self.tokens[else_start..else_end - 1];
+            let else_open = self.pos - 1;
+            let else_end = matching_brace(self.tokens, else_open)
+                .ok_or("unclosed '{' in else branch of if-expression")?;
+            let else_tokens = &self.tokens[self.pos..else_end - 1];
             self.pos = else_end;
             return if cond {
                 eval_expr(then_tokens, state, locals, variants)
@@ -480,6 +458,21 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Returns the exclusive index right after the `}` matching `tokens[open] == "{"`.
+fn matching_brace(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut idx = open + 1;
+    while idx < tokens.len() && depth > 0 {
+        if tokens[idx].is("{") {
+            depth += 1;
+        } else if tokens[idx].is("}") {
+            depth -= 1;
+        }
+        idx += 1;
+    }
+    (depth == 0).then_some(idx)
+}
+
 fn eval_expr(tokens: &[Token], state: &State, locals: &BTreeMap<String, Val>, variants: &BTreeSet<String>) -> Result<Val, String> {
     let mut p = Parser::new(tokens);
     let v = p.eval_or(state, locals, variants)?;
@@ -499,16 +492,7 @@ fn exec_aux(tokens: &[Token], state: &mut State, locals: &mut BTreeMap<String, V
                 brace += 1;
             }
             let cond = eval_expr(&tokens[cond_start..brace], state, locals, variants)?.as_bool()?;
-            let mut depth = 1usize;
-            let mut end = brace + 1;
-            while end < tokens.len() && depth > 0 {
-                if tokens[end].is("{") {
-                    depth += 1;
-                } else if tokens[end].is("}") {
-                    depth -= 1;
-                }
-                end += 1;
-            }
+            let end = matching_brace(tokens, brace).ok_or("unclosed '{' in aux if")?;
             if cond {
                 exec_aux(&tokens[brace + 1..end - 1], state, locals, variants)?;
             }
