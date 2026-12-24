@@ -330,6 +330,14 @@ impl Checker {
             r#"{{"name":"{name}","mounts":{{"std":"{lib}","native":"{lib}/native"}},"native-extensions":["nat"]}}"#
         );
         fs::write(dir.0.join("antt-project.json"), manifest).map_err(|e| format!("cannot stage AnTT manifest: {e}"))?;
+        if let Some(to) = std::env::var_os("DANGER_ANTT_STAGE_DUMP") {
+            let _ = std::fs::create_dir_all(&to);
+            for (relative, bytes) in files {
+                let target = Path::new(&to).join(relative);
+                let _ = std::fs::create_dir_all(target.parent().unwrap_or(Path::new(".")));
+                let _ = fs::write(&target, bytes);
+            }
+        }
         let jobs = antt_jobs().to_string();
         let output = Command::new(&self.bin)
             .args(["report", "--declared", "--no-cache", "-j", &jobs])
