@@ -965,6 +965,7 @@ impl Rewriter<'_> {
         let rewritten = rewrite_generic_array_functional(&rewritten);
         let rewritten = rewrite_chacha20_compile_error(&rewritten);
         let rewritten = rewrite_option_ext_use(&rewritten);
+        let rewritten = rewrite_toml_and_getrandom(&rewritten);
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 
@@ -1425,6 +1426,40 @@ fn rewrite_option_ext_use(text: &str) -> String {
         return text.to_string();
     }
     text.replacen("use OptionExt;\n", "use crate::OptionExt;\n", 1)
+}
+
+/// Small targeted rewrites for `toml_parser` (`Self::Output { .. }` struct literal),
+/// `toml` (`DeArray::index` delegating to slice), and `getrandom` (`MaybeUninit` slice casts).
+fn rewrite_toml_and_getrandom(text: &str) -> String {
+    if text.contains("fn rewrite_toml_and_getrandom") {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    if out.contains("impl core::ops::Add<usize> for Span") && out.contains("Self::Output {") {
+        out = out.replace("Self::Output {", "Span {");
+    }
+    if out.contains("impl<'i, I: core::slice::SliceIndex<[Spanned<DeValue<'i>>]>> core::ops::Index<I> for DeArray<'i>") {
+        out = out.replace(
+            "fn index(&self, index: I) -> &Self::Output {\n        self.items.index(index)\n    }",
+            "fn index(&self, index: I) -> &Self::Output {\n        index.index(self.items.as_slice())\n    }",
+        );
+    }
+    if out.contains("pub unsafe fn slice_assume_init_mut<T>(slice: &mut [MaybeUninit<T>]) -> &mut [T]") {
+        out = out
+            .replace(
+                "let ptr = ptr_from_mut::<[MaybeUninit<T>]>(slice) as *mut [T];\n    // SAFETY: `MaybeUninit<T>` is guaranteed to be layout-compatible with `T`.\n    unsafe { &mut *ptr }",
+                "unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<T>(), slice.len()) }",
+            )
+            .replace(
+                "let ptr = ptr_from_ref::<[T]>(slice) as *const [MaybeUninit<T>];\n    // SAFETY: `MaybeUninit<T>` is guaranteed to be layout-compatible with `T`.\n    unsafe { &*ptr }",
+                "unsafe { slice::from_raw_parts(slice.as_ptr().cast::<MaybeUninit<T>>(), slice.len()) }",
+            )
+            .replace(
+                "let ptr = ptr_from_mut::<[T]>(slice) as *mut [MaybeUninit<T>];\n    // SAFETY: `MaybeUninit<T>` is guaranteed to be layout-compatible with `T`.\n    unsafe { &mut *ptr }",
+                "unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<MaybeUninit<T>>(), slice.len()) }",
+            );
+    }
+    out
 }
 
 /// Rattle's `ptr::slice_from_raw_parts_mut` returns `MutSlicePtr<T>` instead of
