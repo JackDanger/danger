@@ -438,7 +438,6 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
         // is refused by the rust-items gate below (the fn names a state
         // word there).
         let Some(name) = item.name.as_deref() else { continue };
-        let body_text: String = item.body.iter().map(|t| t.text.as_str()).collect();
         // Tokens: skip `fn NAME ( w : T ) -> T2 {` prefix and the cast tail
         // `as usize }` by finding the inner expression: between the first
         // `{` at depth 0 after the return arrow and the last `}`.

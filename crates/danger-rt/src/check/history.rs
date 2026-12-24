@@ -509,7 +509,7 @@ mod tests {
 
         // Every budget splits without overrun; the cache share lives inside the snapshot
         // tier, and heads + blocks + snapshot re-add to the whole.
-        for bytes in [1 * MIB, 8 * MIB, 64 * MIB, 256 * MIB, 2048 * MIB, 8192 * MIB] {
+        for bytes in [MIB, 8 * MIB, 64 * MIB, 256 * MIB, 2048 * MIB, 8192 * MIB] {
             let (buckets, cache, block, snapshot) = split_budget(bytes);
             assert!(buckets <= bytes && cache <= bytes && block >= 1);
             assert!(snapshot >= cache, "{bytes}");
