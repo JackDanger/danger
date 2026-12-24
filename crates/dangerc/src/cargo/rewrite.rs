@@ -1429,20 +1429,24 @@ fn rewrite_option_ext_use(text: &str) -> String {
     text.replacen("use OptionExt;\n", "use crate::OptionExt;\n", 1)
 }
 
-/// Small targeted rewrite for `stringprep` (`String::as_str().nfkc()` disambiguation).
+/// Small targeted rewrites for `stringprep` (`String::as_str().nfkc()` disambiguation)
+/// and `powerfmt` (`impl SmartDisplay for &str` so `Metadata<'_, Self>` finds the impl).
 fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if text.contains("fn rewrite_stringprep_and_powerfmt") {
         return text.to_string();
     }
+    let mut out = text.to_string();
     let needle = ".collect::<String>();\n\n    // B.4. Normalization\n    let normalized = mapped.nfkc().collect::<String>();";
-    if text.contains(needle) {
-        text.replace(
+    if out.contains(needle) {
+        out = out.replace(
             needle,
             ".collect::<String>();\n\n    // B.4. Normalization\n    let normalized = mapped.as_str().nfkc().collect::<String>();",
-        )
-    } else {
-        text.to_string()
+        );
     }
+    if out.contains("impl SmartDisplay for str {") {
+        out = out.replace("impl SmartDisplay for str {", "impl SmartDisplay for &str {");
+    }
+    out
 }
 
 /// Small targeted rewrites for `toml_parser` (`Self::Output { .. }` struct literal),
