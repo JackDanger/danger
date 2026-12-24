@@ -850,7 +850,9 @@ impl Obligation {
             SmtResult::Counterexample(model) if model.starts_with("base case failed:") => {
                 Err("initial state violates the invariant (z3)".into())
             }
-            SmtResult::Counterexample(_) => Err("an allowed update can break the invariant (z3 induction step)".into()),
+            SmtResult::Counterexample(model) => Err(format!(
+                "an allowed update can break the invariant (z3 induction step): {model}"
+            )),
             SmtResult::Unavailable => Err("z3 unavailable, failed or returned incomplete or unknown evidence".into()),
         }
     }
@@ -2375,4 +2377,5 @@ mod tests {
         assert!(findings[0].message.contains("conjunct 2"), "{findings:?}");
     }
 }
+
 
