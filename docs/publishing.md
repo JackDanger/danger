@@ -97,6 +97,16 @@ Standing caveats (the sound-interim):
   archive-side standard-library interface sets; on a host that does not have them, the
   fixture exits nonzero rather than passing silently.
 
+The fixture's standing run, recorded: on the aarch64 laptop with the x86-64 kit compiler
+under `RUN_UNDER=qemu-x86_64-static` (`scripts/aarch64-verdicts.sh --preemptions 2`), both
+sides agree on every channel for all five entries — `INVARIANT VIOLATED: \`mutual_exclusion\``
+for peterson.dg+bug, and for the other four the same bound-reached INCOMPLETE with identical
+state, transition and statement counts. The two bounded explorers start directly under the
+pin: the fixture's models loop rather than return, so a plain `interpret` run never ends and
+never prints an option suggestion to learn from. The host's limit command stays outside the
+guest runner — the limit binary is of the host's own architecture, and starting it under the
+runner dies silently with no output.
+
 ## Licensing & Attribution Checklist (Redistribution)
 
 When redistributing prebuilt Rattle + `mir-llvm` toolchain archives under Apache 2.0:
