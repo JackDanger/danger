@@ -6,6 +6,10 @@
 #![no_main]
 
 mod allocator;
+
+// memory.rs replaces musl's memcpy/memset/memmove/memcmp with x86-64 SIMD. On AArch64,
+// musl's own aarch64 implementations are optimized, so the build leaves them to it.
+#[cfg(target_arch = "x86_64")]
 mod memory;
 
 #[path = "antt.shims"]
