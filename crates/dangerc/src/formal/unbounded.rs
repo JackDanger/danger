@@ -326,11 +326,26 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
         .iter()
         .filter(|item| !matches!(item.body.as_slice(), [t0, rest @ ..] if t0.is("use")))
         .count();
+    if let Some(spec) = program.specs.first() {
+        return Err(format!(
+            "the spec/`{}` refinement owns this model's equivalence: the induction covers invariant-only models",
+            spec.name
+        ));
+    }
+    if let Some(refine) = program.refinements.first() {
+        return Err(format!(
+            "the refines/`{}` step owns this model's equivalence: the induction covers invariant-only models",
+            refine.spec
+        ));
+    }
+    if !program.params.is_empty() {
+        return Err(format!(
+            "the model's param `{}` bounds the exploration but has no solver scalar: the induction covers bounds-less models",
+            program.params[0].name
+        ));
+    }
     if non_use_items > 0
-        || !program.params.is_empty()
         || !program.transitions.is_empty()
-        || !program.specs.is_empty()
-        || !program.refinements.is_empty()
         || !program.monitors.is_empty()
         || !program.bindings.is_empty()
         || program.models.iter().any(|m| !m.values.is_empty() || !m.constraints.is_empty())
