@@ -8,8 +8,9 @@ usage="usage: scripts/aarch64-verdicts.sh --x86-rattle COMPILER [--aarch64-rattl
 Standing cross-architecture verdict fixture: same sources, two compilers. For every example
 and feature combination it (1) lowers each library crate and the example with both
 compilers against that compiler's prebuilt standard-library interfaces and requires the two
-MIRs byte for byte equal, (2) explores both lowered models with rattle interpret --explore inside the preemption bound, after a short run learns each model's options, and
-(3) compares the RESULT verdict, the violation channel and the state count.
+MIRs byte for byte equal, (2) explores both lowered models with rattle interpret --explore
+inside the preemption bound, and (3) compares the RESULT verdict, the violation channel and
+the state count.
 
 verdicts transport between architectures, per docs/publishing.md, because the checker is a
 pure function of the MIR and the knob set and the MIR is pinned byte for byte; see
@@ -141,25 +142,28 @@ model_for() {
   printf '%s\n' "$output"
 }
 
-# explore COMPILER BUILD NAME MIR: one run to learn the model's options, then the bounded
-# explorer; both under RUN_UNDER. Prints the verdict channels with wall time stripped.
+# explore COMPILER BUILD NAME MIR: run the bounded explorer (the x86 side
+# under RUN_UNDER). Prints the verdict channels with wall time stripped.
 explore() {
   local side_f=$1 compiler=$2 build=$3 name=$4 mir=$5
-  local crate dest=$build/explore-$name mirs=() options
+  local crate dest=$build/explore-$name mirs=() options runner=()
   for crate in "${crates[@]}"; do
     mirs+=("$build/libmir/$crate.rtm")
   done
   mirs+=("$mir")
   rm -rf "$dest"; mkdir -p "$dest"
-  DANGER_LIMIT="${DANGER_LIMIT:-timeout}" side_learn_choice=1   case_x86= bash -c ':' # placeholder guard (unused)
-  run_under_flag() {
-    if [ "$side_f" = x86 ]; then "${RUN_UNDER:-}" "$@"; else "$@"; fi
-  }
-  ${DANGER_LIMIT:-timeout} 120 bash -c "$(declare -f run_under_flag); run_under_flag" 2>/dev/null     "$compiler" interpret --model-heap --crate-name "$name" --output "$dest/learn.end" \
-    "${mirs[@]}" </dev/null >/dev/null 2> "$dest/learn.log" || true
-  options=$(sed -n 's/^danger: explore //p' "$dest/learn.log" | head -1)
-  [ -n "$options" ] || return 2
-  run_under_flag "${DANGER_LIMIT:-timeout}" 600 "${compiler}" interpret --explore --model-heap \
+  # The fixture's models loop instead of returning, so a plain `interpret`
+  # run never ends and never prints the `danger: explore` suggestion this
+  # leg used to wait on (120 s per side, then `return 2`). The bounded run
+  # needs only the pin's preemptions, so it starts directly.
+  options=''
+  # The runner wraps only the guest compiler: a limit command that starts
+  # under the runner would exec the host's binary inside the guest's
+  # emulation, which dies at once with no output.
+  if [ "$side_f" = x86 ] && [ -n "${RUN_UNDER:-}" ]; then
+    runner=("$RUN_UNDER")
+  fi
+  "${DANGER_LIMIT:-timeout}" 600 "${runner[@]}" "${compiler}" interpret --explore --model-heap \
     --preemptions "$preemptions" $options --crate-name "$name" --output "$dest/end" \
     "${mirs[@]}" 2> "$dest/explore.err" || true
   cat "$dest/explore.log" 2>/dev/null | sed -E 's/, in [0-9.]+s.*$//' || true
