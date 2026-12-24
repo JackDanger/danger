@@ -1,6 +1,7 @@
-//! Execution graphs for exact two-thread message-passing (MP) and store-buffering
-//! (SB) litmus tests. Do not turn a syntactic walk through loops, branches or
-//! indexed workers into an execution, or guess values for arbitrary Rust.
+//! Execution graphs for exact straight-line MP, SB, LB (2-thread) and IRIW
+//! (4-thread) litmus tests, with optional `fence;` barriers and `swap` RMWs.
+//! Do not turn a syntactic walk through loops, branches or indexed workers
+//! into an execution, or guess values for arbitrary Rust.
 
 use danger_rt::engines::weak_mem_dpor::{
     synthesize_weakest_orderings, verify_under_model, ExtendedMemoryModel,
@@ -63,7 +64,7 @@ pub(crate) fn collect_orders(stmts: &[Stmt], out: &mut std::collections::HashSet
 }
 
 fn litmus(program: &Program) -> Option<(Vec<RtEvent>, Vec<u32>)> {
-    if program.procs.len() != 2
+    if (program.procs.len() != 2 && program.procs.len() != 4)
         || program.shared.len() != 2
         || !program.variants.is_empty()
         || !program.rust_items.is_empty()
@@ -126,6 +127,13 @@ fn litmus(program: &Program) -> Option<(Vec<RtEvent>, Vec<u32>)> {
                     }
                     (RtKind::Store, *order, val)
                 }
+                Op::Swap { order, value, .. } => {
+                    let val = scalar::literal(prim, value)?;
+                    if val == events[loc].val {
+                        return None;
+                    }
+                    (RtKind::Rmw, *order, val)
+                }
                 Op::Load {
                     order, until: None, ..
                 } => (RtKind::Load, *order, 0),
@@ -142,7 +150,10 @@ fn litmus(program: &Program) -> Option<(Vec<RtEvent>, Vec<u32>)> {
             });
             lines.push(stmt.line);
         }
-        if mem_ops != 2 {
+        if program.procs.len() == 2 && mem_ops != 2 {
+            return None;
+        }
+        if program.procs.len() == 4 && !(1..=2).contains(&mem_ops) {
             return None;
         }
     }
@@ -160,38 +171,79 @@ pub fn analyze(
     }
     let unsupported = || {
         (vec![Finding::info(module, "weak-mem", None,
-        "no execution-graph verdict: expected two straight-line MP or SB processes (with optional fences) on two literal-initialized scalar atomics")], Vec::new())
+        "no execution-graph verdict: expected straight-line MP, SB, LB (2 procs) or IRIW (4 procs) with optional fences/swaps on two literal-initialized scalar atomics")], Vec::new())
     };
     let Some((events, lines)) = litmus(program) else {
         return unsupported();
     };
     let mem_events: Vec<&RtEvent> = events
         .iter()
-        .filter(|e| matches!(e.kind, RtKind::Load | RtKind::Store))
+        .filter(|e| matches!(e.kind, RtKind::Load | RtKind::Store | RtKind::Rmw))
         .collect();
-    let [a, b, c, d] = mem_events.as_slice() else {
-        return unsupported();
-    };
-    // MP: W(x),W(y) || R(y),R(x). SB: W(x),R(y) || W(y),R(x).
-    if a.loc == b.loc || a.loc != d.loc || b.loc != c.loc {
-        return unsupported();
-    }
-    use RtKind::{Load, Store};
-    let (name, reads, forbidden) = match (a.kind, b.kind, c.kind, d.kind) {
-        (Store, Store, Load, Load) => ("MP publication", [c.id, d.id], [b.val, events[d.loc].val]),
-        (Load, Load, Store, Store) => ("MP publication", [a.id, b.id], [d.val, events[b.loc].val]),
-        (Store, Load, Store, Load) => (
-            "SB exclusion",
-            [b.id, d.id],
-            [events[b.loc].val, events[d.loc].val],
-        ),
+    use RtKind::{Load, Rmw, Store};
+    let (name, tag, reads, forbidden): (&str, &str, Vec<usize>, Vec<u64>) = match mem_events.as_slice() {
+        [a, b, c, d] if program.procs.len() == 2 => {
+            if a.loc == b.loc || a.loc != d.loc || b.loc != c.loc {
+                return unsupported();
+            }
+            match (a.kind, b.kind, c.kind, d.kind) {
+                (Store | Rmw, Store | Rmw, Load, Load) => (
+                    "MP publication",
+                    "MP",
+                    vec![c.id, d.id],
+                    vec![b.val, events[d.loc].val],
+                ),
+                (Load, Load, Store | Rmw, Store | Rmw) => (
+                    "MP publication",
+                    "MP",
+                    vec![a.id, b.id],
+                    vec![d.val, events[b.loc].val],
+                ),
+                (Store | Rmw, Load, Store | Rmw, Load) => (
+                    "SB exclusion",
+                    "SB",
+                    vec![b.id, d.id],
+                    vec![events[b.loc].val, events[d.loc].val],
+                ),
+                (Load, Store | Rmw, Load, Store | Rmw) => (
+                    "LB exclusion",
+                    "LB",
+                    vec![a.id, c.id],
+                    vec![d.val, b.val],
+                ),
+                _ => return unsupported(),
+            }
+        }
+        [w1, w2, r1, r2, r3, r4] if program.procs.len() == 4 => {
+            // IRIW: W(x) || W(y) || R(x),R(y) || R(y),R(x)
+            if !matches!(w1.kind, Store | Rmw)
+                || !matches!(w2.kind, Store | Rmw)
+                || r1.kind != Load
+                || r2.kind != Load
+                || r3.kind != Load
+                || r4.kind != Load
+                || w1.loc == w2.loc
+                || r1.loc != w1.loc
+                || r2.loc != w2.loc
+                || r3.loc != w2.loc
+                || r4.loc != w1.loc
+            {
+                return unsupported();
+            }
+            (
+                "IRIW multi-copy atomicity",
+                "IRIW",
+                vec![r1.id, r2.id, r3.id, r4.id],
+                vec![w1.val, events[w2.loc].val, w2.val, events[w1.loc].val],
+            )
+        }
         _ => return unsupported(),
     };
     let predicate = |g: &danger_rt::exec_graph::ExecutionGraph| {
         reads
             .iter()
             .map(|&id| g.read_val(id))
-            .ne(forbidden.map(Some))
+            .ne(forbidden.iter().copied().map(Some))
     };
     let rt_model = to_rt_model(model);
     let mut suggestions = Vec::new();
@@ -208,10 +260,15 @@ pub fn analyze(
                     for (id, order) in orders {
                         let ev = &events[id];
                         let proc = &program.procs[ev.thread - 1];
+                        let op = match ev.kind {
+                            Store => "store",
+                            Rmw => "swap",
+                            _ => "load",
+                        };
                         suggestions.push(OrderingSuggestion {
                             proc: proc.name.clone(),
                             var: program.shared[ev.loc].name.clone(),
-                            op: if ev.kind == Store { "store" } else { "load" },
+                            op,
                             line: lines[ev.id],
                             current: from_rt_order(ev.order),
                             weakest_sound: from_rt_order(order),
@@ -228,10 +285,9 @@ pub fn analyze(
             "weak-mem",
             None,
             format!(
-                "exec-graph {} violation under {}: {name} fails with reads {:?}",
-                if name == "MP publication" { "MP" } else { "SB" },
+                "exec-graph {tag} violation under {}: {name} fails with reads {:?}",
                 model.name(),
-                reads.map(|id| graph.read_val(id))
+                reads.iter().map(|&id| graph.read_val(id)).collect::<Vec<_>>()
             ),
         ),
     };
@@ -274,6 +330,66 @@ proc sleeper {
             let (findings, _) = analyze("sleep_sb_bad", &prog_bad, model, false);
             assert_eq!(findings.len(), 1);
             assert_eq!(findings[0].severity, crate::formal::Severity::Error, "{model:?}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn verifies_lb_and_swap_rmw_sb() {
+        let lb_strong = r#"
+shared x: u8 = 0;
+shared y: u8 = 0;
+proc p1 {
+    let a: u8 = load @acquire x;
+    store @release y = 1;
+}
+proc p2 {
+    let b: u8 = load @acquire y;
+    store @release x = 1;
+}
+"#;
+        let prog_lb = parser::parse(lexer::lex(lb_strong).unwrap()).unwrap();
+        let (findings, _) = analyze("lb_strong", &prog_lb, MemoryModel::Arm64, false);
+        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+
+        let rmw_sb = r#"
+shared latch: u8 = 0;
+shared flag: u8 = 0;
+proc worker {
+    let prev: u8 = swap @seqcst latch = 3;
+    let f: u8 = load @seqcst flag;
+}
+proc owner {
+    store @seqcst flag = 1;
+    let l: u8 = load @seqcst latch;
+}
+"#;
+        let prog_rmw = parser::parse(lexer::lex(rmw_sb).unwrap()).unwrap();
+        let (findings, _) = analyze("rmw_sb", &prog_rmw, MemoryModel::Rc11, false);
+        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+        assert!(findings[0].message.contains("SB exclusion"), "{findings:?}");
+    }
+
+    #[test]
+    fn verifies_iriw_multi_copy_atomicity() {
+        let iriw = r#"
+shared x: u8 = 0;
+shared y: u8 = 0;
+proc w1 { store @seqcst x = 1; }
+proc w2 { store @seqcst y = 1; }
+proc r1 {
+    let a: u8 = load @seqcst x;
+    let b: u8 = load @seqcst y;
+}
+proc r2 {
+    let c: u8 = load @seqcst y;
+    let d: u8 = load @seqcst x;
+}
+"#;
+        let prog = parser::parse(lexer::lex(iriw).unwrap()).unwrap();
+        for model in [MemoryModel::Rc11, MemoryModel::X86Tso, MemoryModel::Arm64] {
+            let (findings, _) = analyze("iriw", &prog, model, false);
+            assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{model:?}: {findings:?}");
+            assert!(findings[0].message.contains("IRIW multi-copy atomicity"), "{findings:?}");
         }
     }
 }
