@@ -181,6 +181,9 @@ impl<'a> Scope<'a> {
         if let Some(custom) = self.custom_dst_bound(types, subject, path, lifetimes)? {
             return Ok(custom);
         }
+        if let Some(deref_bound) = self.deref_unsized_bound(types, subject, path, lifetimes)? {
+            return Ok(deref_bound);
+        }
         let bound = self.open_bound(path, lifetimes, false)?;
         let inside = self.subject_inside(types, subject)?;
         Ok(TraitBound {
@@ -263,6 +266,175 @@ impl<'a> Scope<'a> {
             trait_id: target_id,
             ty: self.close_bound(types, open, &arguments)?,
         }))
+    }
+
+    fn deref_unsized_bound(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+        path: Path<'a>,
+        lifetimes: Option<List<'a, Ident<'a>>>,
+    ) -> Outcome<Option<TraitBound>>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. IfSome it (IsBound (items_of self.old) types.new.table)) }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        let is_shadowed = self
+            .parameter_named(path.segments().element(0).name().as_str())
+            .is_some();
+        if is_shadowed {
+            return Ok(None);
+        }
+        let Ok(Target::Item(id)) = self.whole_path(path, Namespace::Types) else {
+            return Ok(None);
+        };
+        let lang = self.items().find(id).and_then(|it| it.lang());
+        if lang == Some(LangItem::Deref) {
+            let segment = last_segment(path);
+            let SegmentArguments::Angle(written) = segment.arguments() else {
+                if let Some(deref_slice_id) = self.items().lang(LangItem::DerefSlice) {
+                    let inside_check = self.subject_inside(types, subject)?;
+                    let has_deref_slice = self.facts().iter().any(|fact| {
+                        fact.trait_id == deref_slice_id
+                            && types.children(fact.bound).first() == Some(&inside_check)
+                    });
+                    if has_deref_slice {
+                        let binder = self.open_binder(path.span(), lifetimes)?;
+                        let inside = self.subject_inside(types, subject)?;
+                        let mut arguments = Arguments::new();
+                        arguments.extend(&[inside]);
+                        let open = OpenBound {
+                            item: at(path.span(), self.item(deref_slice_id))?,
+                            is_form: true,
+                            path,
+                            binder,
+                            is_in_dyn: false,
+                            has_inner_bounds: false,
+                        };
+                        return Ok(Some(TraitBound {
+                            trait_id: deref_slice_id,
+                            ty: self.close_bound(types, open, &arguments)?,
+                        }));
+                    }
+                }
+                return Ok(None);
+            };
+            if written.len() != 1 {
+                return Ok(None);
+            }
+            let Some((left, target_ty)) = written.element(0).as_binding() else {
+                return Ok(None);
+            };
+            if left.name().as_str() != "Target" {
+                return Ok(None);
+            }
+            if let syntax::TypeKind::Slice(elem_written) = target_ty.kind() {
+                let Some(deref_slice_id) = self.items().lang(LangItem::DerefSlice) else {
+                    return Ok(None);
+                };
+                let binder = self.open_binder(path.span(), lifetimes)?;
+                let inside = self.subject_inside(types, subject)?;
+                let elem = self.ty(types, elem_written)?;
+                let binding = at(left.name().span(), self.fix(types, deref_slice_id, "Elem", elem))?;
+                let mut arguments = Arguments::new();
+                arguments.extend(&[inside, binding]);
+                let open = OpenBound {
+                    item: at(path.span(), self.item(deref_slice_id))?,
+                    is_form: true,
+                    path,
+                    binder,
+                    is_in_dyn: false,
+                    has_inner_bounds: false,
+                };
+                return Ok(Some(TraitBound {
+                    trait_id: deref_slice_id,
+                    ty: self.close_bound(types, open, &arguments)?,
+                }));
+            }
+            if self.is_str(target_ty) {
+                let Some(deref_str_id) = self.items().lang(LangItem::DerefStr) else {
+                    return Ok(None);
+                };
+                let binder = self.open_binder(path.span(), lifetimes)?;
+                let inside = self.subject_inside(types, subject)?;
+                let mut arguments = Arguments::new();
+                arguments.extend(&[inside]);
+                let open = OpenBound {
+                    item: at(path.span(), self.item(deref_str_id))?,
+                    is_form: true,
+                    path,
+                    binder,
+                    is_in_dyn: false,
+                    has_inner_bounds: false,
+                };
+                return Ok(Some(TraitBound {
+                    trait_id: deref_str_id,
+                    ty: self.close_bound(types, open, &arguments)?,
+                }));
+            }
+        } else if lang == Some(LangItem::DerefMut) {
+            let Some(deref_slice_id) = self.items().lang(LangItem::DerefSlice) else {
+                return Ok(None);
+            };
+            let Some(deref_slice_mut_id) = self.items().lang(LangItem::DerefSliceMut) else {
+                return Ok(None);
+            };
+            let segment = last_segment(path);
+            if let SegmentArguments::Angle(written) = segment.arguments()
+                && written.len() == 1
+                && let Some((left, target_ty)) = written.element(0).as_binding()
+                && left.name().as_str() == "Target"
+                && let syntax::TypeKind::Slice(elem_written) = target_ty.kind()
+            {
+                let binder = self.open_binder(path.span(), lifetimes)?;
+                let inside = self.subject_inside(types, subject)?;
+                let elem = self.ty(types, elem_written)?;
+                let binding =
+                    at(left.name().span(), self.fix(types, deref_slice_mut_id, "Elem", elem))?;
+                let mut arguments = Arguments::new();
+                arguments.extend(&[inside, binding]);
+                let open = OpenBound {
+                    item: at(path.span(), self.item(deref_slice_mut_id))?,
+                    is_form: true,
+                    path,
+                    binder,
+                    is_in_dyn: false,
+                    has_inner_bounds: false,
+                };
+                return Ok(Some(TraitBound {
+                    trait_id: deref_slice_mut_id,
+                    ty: self.close_bound(types, open, &arguments)?,
+                }));
+            }
+            let inside_check = self.subject_inside(types, subject)?;
+            let has_deref_slice = self.facts().iter().any(|fact| {
+                fact.trait_id == deref_slice_id
+                    && types.children(fact.bound).first() == Some(&inside_check)
+            });
+            if has_deref_slice {
+                let binder = self.open_binder(path.span(), lifetimes)?;
+                let inside = self.subject_inside(types, subject)?;
+                let mut arguments = Arguments::new();
+                arguments.extend(&[inside]);
+                let open = OpenBound {
+                    item: at(path.span(), self.item(deref_slice_mut_id))?,
+                    is_form: true,
+                    path,
+                    binder,
+                    is_in_dyn: false,
+                    has_inner_bounds: false,
+                };
+                return Ok(Some(TraitBound {
+                    trait_id: deref_slice_mut_id,
+                    ty: self.close_bound(types, open, &arguments)?,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// The same, but it passes over any `Name: Bound` among the arguments.

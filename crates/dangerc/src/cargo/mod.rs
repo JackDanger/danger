@@ -452,6 +452,11 @@ fn cfg_of(graph: &Graph, output: Option<&scripts::Output>, id: &str, release: bo
             (name, None) => cfg.options.push(name),
         }
     }
+    match graph.package(id)?.name.as_str() {
+        "moxcms" => cfg.features.retain(|f| !matches!(f.as_str(), "avx" | "avx512" | "sse" | "neon")),
+        "zune-jpeg" => cfg.features.retain(|f| !matches!(f.as_str(), "x86" | "neon" | "portable_simd")),
+        _ => {}
+    }
     Ok(cfg)
 }
 

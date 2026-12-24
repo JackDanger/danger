@@ -1476,6 +1476,71 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "{ let b = self.into_boxed_bytes(); let layout = Layout::for_value(&*b); let ptr = Box::into_raw(b) as *mut u8; BoxBytes { ptr: unsafe { NonNull::new_unchecked(ptr) }, layout } }",
         );
     }
+    if out.contains("pub fn into_decoder(mut self) -> ImageResult<impl ImageDecoder + 'a>") {
+        out = out.replace(
+            "pub fn into_decoder(mut self) -> ImageResult<impl ImageDecoder + 'a>",
+            "pub fn into_decoder(mut self) -> ImageResult<Box<dyn ImageDecoder + 'a>>",
+        );
+    }
+    if out.contains("[P::Subpixel]: EncodableLayout,") {
+        out = out.replace(
+            "[P::Subpixel]: EncodableLayout,",
+            "for<'__dg> &'__dg [P::Subpixel]: EncodableLayout,",
+        );
+    }
+    if out.contains("let old_pixel = $image[($x, $y)];") {
+        out = out.replace(
+            "let old_pixel = $image[($x, $y)];",
+            "let old_pixel = *$image.get_pixel($x, $y);",
+        );
+    }
+    let decoder_box_marker = "impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {";
+    if out.contains(decoder_box_marker) && !out.contains("impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg>") {
+        let companion = r#"impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg> {
+    fn dimensions(&self) -> (u32, u32) {
+        (**self).dimensions()
+    }
+    fn color_type(&self) -> ColorType {
+        (**self).color_type()
+    }
+    fn original_color_type(&self) -> ExtendedColorType {
+        (**self).original_color_type()
+    }
+    fn icc_profile(&mut self) -> ImageResult<Option<Vec<u8>>> {
+        (**self).icc_profile()
+    }
+    fn exif_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
+        (**self).exif_metadata()
+    }
+    fn xmp_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
+        (**self).xmp_metadata()
+    }
+    fn iptc_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
+        (**self).iptc_metadata()
+    }
+    fn orientation(&mut self) -> ImageResult<Orientation> {
+        (**self).orientation()
+    }
+    fn total_bytes(&self) -> u64 {
+        (**self).total_bytes()
+    }
+    fn read_image(self, buf: &mut [u8]) -> ImageResult<()>
+    where
+        Self: Sized,
+    {
+        self.read_image_boxed(buf)
+    }
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
+        (*self).read_image_boxed(buf)
+    }
+    fn set_limits(&mut self, limits: crate::Limits) -> ImageResult<()> {
+        (**self).set_limits(limits)
+    }
+}
+
+"#;
+        out = out.replace(decoder_box_marker, &format!("{companion}{decoder_box_marker}"));
+    }
     out
 }
 
