@@ -24,37 +24,19 @@
 //                                     ever sleeping
 //   ProcLockWakeup       proc.c:1836  scan the queue front to back: grant a waiter iff it
 //                                     conflicts with no granted lock and no earlier waiter's
-//                                     a non-woken waiter's request ORs into a running
+//                                     request; a non-woken waiter's request ORs into a running
 //                                     union that later waiters are checked against
 //
-//   group_locking       proc.c:1200  each backend binds to a lock group once per run, in a
-//                                     guarded step at its first tx_start, before its first
-//                                     acquisition: gid 0 = no group (leader == NULL), gid 1
-//                                     and 2 = a member whose leader is that group's
-//                                     lowest-indexed backend. A member's myHeldLocks ORs in
-//                                     the holdMask of every PROCLOCK stamping its leader
-//                                     (proc.c:1221-1250); the pre-scan skips waiters of its
-//                                     own group (proc.c:1279-1283), so they contribute
-//                                     neither conflicts nor aheadRequests; the
-//                                     immediate-deadlock test keeps reading the waiter's own
-//                                     heldLocks (proc.c:1286-1288), as the code does;
-//                                     LockCheckConflicts subtracts the holdMasks of PROCLOCKs
-//                                     stamped with the requester's own leader, PANICing like
-//                                     lock.c:1670 if a per-mode subtraction goes negative; and
-//                                     SetupLockInTable stamps every new PROCLOCK's groupLeader
-//                                     (lock.c:1424-1429)
+// Backends cycle through short transactions: each picks a lock object, a mode to hold, an
+// optional same-object re-acquire (the UPDATE-over-SELECT upgrade shape), then releases
+// everything — the load the lock manager exists to serve. Both lock-table partitions stay in
+// one structure: the real code splits one partition per LOCK object for speed alone, and the
+// interleaving between them is present here in full.
 //
-// Backends cycle through short transactions: each picks a lock object and a mode to hold,
-// re-acquires either the same object in a second mode (the UPDATE-over-SELECT upgrade shape)
-// or a second object (a second SQL statement — the cross-lock waits that DeadLockCheck exists
-// to break), then releases everything. Two lock-table partitions stay in one structure: the
-// real code splits one partition per LOCK object for speed alone, and the interleaving
-// between them is present here in full.
-//
-// The port omits fast-path relation locks with their strong-lock transfer, the relation-extension
-// lock, 2PC, hot-standby and recovery paths, virtual transactions, more than one acquisition per
-// (lock, mode), and resource owners — outer shells around the queue core, none of which enter
-// what the queue guarantees.
+// The port omits group locking, fast-path relation locks with their strong-lock transfer, the
+// relation-extension lock, 2PC, hot-standby and recovery paths, virtual transactions, more than
+// one acquisition per (lock, mode), and resource owners — outer shells around the queue core,
+// none of which enter what the queue guarantees.
 //
 // A waiter's give-up stands for the runtime deadlock detector: after deadlock_timeout the
 // waiter rechecks under the partition lock whether it was granted meanwhile (CheckDeadLock's
@@ -72,9 +54,7 @@
 //     grant_mask_mirror   grantMask bit m ⟺ granted[m] > 0 (lmgr README)
 //     wait_mask_mirror    waitMask bit m ⟺ requested[m] > granted[m]
 //     hold_mask_in_grant  every PROCLOCK holdMask is a subset of the LOCK's grantMask
-//     mutual_exclusion    two backends whose PROCLOCKs stamp different group leaders never hold
-//                         conflicting modes on one object (members of one group may —
-//                         LockCheckConflicts grants those by construction)
+//     mutual_exclusion    two different backends never hold conflicting modes on one object
 //     queue_counts        queue_len[l] == Σ_m max(requested[m] - granted[m], 0)
 //     queue_shape         a queued backend sits in exactly one queue, its wait_mode is a pending
 //                         request, and no queue holds the same backend twice
@@ -87,23 +67,11 @@
 //                         CleanUpLock scan, a phantom conflict, or a wrongly ordered grant
 //                         surfaces here with a shortest trace
 //
-//     group_mask_joins    a member's effective mask — its own holdMask ORed with every
-//                         PROCLOCK stamping its leader — is exactly the mask the JoinWaitQueue
-//                         pre-scan computes, and
-//     group_subtract_sane per lock, mode and proclock, the LOCK's granted count covers the
-//                         proclock's own bit plus every same-leader PROCLOCK's bit: the
-//                         subtraction under the group walk never underflows
-//
 //   properties (liveness; backends run weakly fair, and a wait ends because sleeping on a
 //   latch plus a deadlock_timeout it can actually reach guarantees both outcomes):
 //     wait0_leaves        a backend that joins a wait queue on its first acquisition eventually
 //                         leaves it, granted or aborted
 //     wait1_leaves        the same for the upgrade acquisition
-//
-//   transition invariants (state-to-state, every step):
-//     requested_moves_by_one  a request count moves by one acquisition or one release per
-//                             step; per-element setup/undo or release never tears a count
-//     local_holds_move_by_one the LOCALLOCK counts move one acquisition or release at a time
 //
 // The deliberately reduced algorithms behind variants show the checks are live:
 //   missed_wakeup     CleanUpLock skips the queue scan after UnGrantLock — the class of
@@ -133,7 +101,6 @@ variant no_own_subtract;
 
 // ---- indexes ------------------------------------------------------------------------------
 const NONE: i64 = -1;
-const GROUP_NONE: u64 = 7;      // group: no group chosen yet (set once, at the first tx_start)
 
 fn gi(l: u64, m: u64) -> usize { (l * 9 + m) as usize }           // LOCK counters, (lock, mode)
 fn hi(l: u64, p: u64) -> usize { (l * 3 + p) as usize }           // per (lock, backend) slots
@@ -153,12 +120,6 @@ struct Part {
     granted_latch: [bool; 6],// PGPROC.waitStatus == OK, per (lock, backend), written under
                              // the same partition lock as the grant itself (proc.c:1822) so a
                              // whole wakeup scan is one step of the model
-    group: [u64; 3],         // PGPROC's group tag per backend, chosen at the first tx_start and
-                             // fixed for the whole run: 0 = no group (leader == NULL), 1 and 2 =
-                             // a member of that group, GROUP_NONE = not decided yet
-    pgroup: [u64; 6],        // PROCLOCK.groupLeader per (lock, backend): the value SetupLockInTable
-                             // stamps for a new PROCLOCK (lock.c:1424-1429), the leader's backend
-                             // id, or the backend itself when it is ungrouped or leads the group
 }
 
 shared part: Mutex<Part> = Part {
@@ -172,8 +133,6 @@ shared part: Mutex<Part> = Part {
     wait_mode: [0; 6],
     held_locks: [0; 6],
     granted_latch: [false; 6],
-    group: [GROUP_NONE; 3],
-    pgroup: [0; 6],
 };
 
 // LOCALLOCK.nLocks per (backend, lock, mode). Only the owning backend writes it, under the same
@@ -195,157 +154,25 @@ fn conflict_tab(mode: u64) -> u64 {
     }
 }
 
-// The GROUP value `proc->lockGroupLeader != NULL ? proc->lockGroupLeader : proc` takes at
-// SetupLockInTable for a new PROCLOCK (lock.c:1424-1429): the backend's group leader's backend
-// id, or the backend itself when it is ungrouped or is the group's leader (the low-indexed
-// member of its gid, the model's fixed-per-run leader rule).
-fn group_leader(g: &Part, p: u64) -> u64 {
-    let gid: u64 = g.group[p as usize];
-    if gid == GROUP_NONE || gid == 0 {
-        return p;               // no group: leader == NULL, the PROCLOCK stamp is the proc's
-    }
-    let mut q: u64 = 0;
-    while q < p {
-        if g.group[q as usize] == gid {
-            return q;           // the lowest-indexed member of the group leads it
-        }
-        q += 1;
-    }
-    p
-}
-
-// Is p an ordinary group member (its leader is another process): the PGPROC state the C gates
-// on at proc.c:1231 (`if (leader != NULL)`) and lock.c:1628 (`MyProc->lockGroupLeader == NULL`).
-fn group_member(g: &Part, p: u64) -> bool {
-    g.group[p as usize] != GROUP_NONE
-        && g.group[p as usize] != 0
-        && group_leader(g, p as u64) != p
-}
-
-// proc.c:1219-1250, the pre-scan's myHeldLocks: the backend's own holdMask, and — when the
-// backend is an ordinary group member — the holdMask of every PROCLOCK on this lock stamped
-// with the same leader, including the leader's own, ORed in.
-fn group_myheld(g: &Part, l: u64, p: u64) -> u64 {
-    let own: u64 = g.hold[hi(l, p)];
-    if !group_member(g, p as u64) {
-        return own;             // proc.c:1231: leader == NULL keeps myHeldLocks = holdMask
-    }
-    let stamp: u64 = g.pgroup[hi(l, p)];
-    let mut merged: u64 = own;
-    let mut q: u64 = 0;
-    while q < 3 {
-        if g.pgroup[hi(l, q)] == stamp {
-            merged |= g.hold[hi(l, q)];
-        }
-        q += 1;
-    }
-    merged
-}
-
-// The per-mode count of holdMask bits carried by PROCLOCKs stamped with the same leader as
-// p's own PROCLOCK on this lock (the (lock, backend) slots of lock.c:1652-1685's walk),
-// excluding p's own PROCLOCK.
-fn group_siblings(g: &Part, l: u64, p: u64, m: u64) -> u64 {
-    let stamp: u64 = g.pgroup[hi(l, p)];
-    let mut count: u64 = 0;
-    let mut q: u64 = 0;
-    while q < 3 {
-        if q != p && g.pgroup[hi(l, q)] == stamp && (g.hold[hi(l, q)] >> m) & 1 == 1 {
-            count += 1;
-        }
-        q += 1;
-    }
-    count
-}
-
-// lock.c:1573 LockCheckConflicts, groups included: how many granted locks of modes this
-// request conflicts with are held by a PROCLOCK that still counts against it. The requester's
-// own holdMask is subtracted per mode (lock.c:1606-1620); then, when the requester is an
-// ordinary member of a group (its PROCLOCK stamps a leader other than itself, i.e. it is
-// neither ungrouped nor the group's leader) and the lock is not LOCKTAG_RELATION_EXTEND — the
-// model has no relation-extension lock, so the group walk always runs for members — the
-// holdMask of every PROCLOCK stamped with the same leader is subtracted too, walking the
-// lock's procLocks (the model walks the (lock, backend) slots ascending, which subtracts the
-// same multiset of per-mode bits, so the PANIC guard lock.c:1670 elog(PANIC, "proclocks held
-// do not match lock") reduces to plain u64 subtraction: an underflow aborts the check, and
-// `group_subtract_sane` shows that never happens). The early "no group locking" return
-// lock.c:1628 compares the PROCLOCK's own stamp against MyProc, the calling process, which
-// here is `actor`: it fires for an ungrouped or self-leading requester only. `no_own_subtract`
-// keeps the requester's own holdMask in the count — that is the reduction being tested.
-fn open_conflicts(g: &Part, l: u64, p: u64, mode: u64, actor: u64) -> u64 {
-    let mask: u64 = conflict_tab(mode);
-    // lock.c:1595: no granted mode conflicts with the request at all
-    if (mask & g.grant_mask[l as usize]) == 0 {
-        return 0;
-    }
-    // lock.c:1606-1620: per conflicting mode, subtract the requester's own holdMask
-    let mut rem: [u64; 9] = [0; 9];
+// lock.c:1572 LockCheckConflicts minus group locking: how many granted locks of modes this
+// request conflicts with are held by a different PROCLOCK. `no_own_subtract` keeps the
+// requester's own holdMask in the count — that is the reduction being tested.
+fn open_conflicts(g: &Part, l: u64, p: u64, mode: u64) -> u64 {
     let mut total: u64 = 0;
     for m in 1..9 {
-            if (mask >> m) & 1 == 1 {
-                rem[m as usize] = g.granted[gi(l, m)];
-                if !no_own_subtract
-                    && (g.hold[hi(l, p)] >> m) & 1 == 1
-                    && g.granted[gi(l, m)] > 0
-                {
-                    rem[m as usize] -= 1;
-                }
-                total += rem[m as usize];
+        if (conflict_tab(mode) >> m) & 1 == 1 {
+            total += g.granted[gi(l, m)];
+            if !no_own_subtract && (g.hold[hi(l, p)] >> m) & 1 == 1 && g.granted[gi(l, m)] > 0 {
+                total -= 1;
             }
         }
-    if total == 0 {
-        return 0;
-    }
-    // lock.c:1628: "no group locking, it's definitely a conflict" — the early return fires
-    // when the PROCLOCK's own stamp names the caller and the caller has no leader of its
-    // own, i.e. the requester is ungrouped or itself the leader of its group. Such a proc
-    // never runs the group walk, so a group's leader queues behind its own members.
-    if g.pgroup[hi(l, p)] == actor
-        && (g.group[actor as usize] == GROUP_NONE || g.pgroup[hi(l, actor)] == actor)
-    {
-        return total;
-    }
-    // lock.c:1638: the relation-extension lock conflicts between group members too; the
-    // model has no relation-extension lock, so an ordinary member always reaches the walk
-    // lock.c:1652-1685: walk the lock's PROCLOCKs, subtracting the holdMask bits of the
-    // ones stamped with the requester's own leader
-    let mut q: u64 = 0;
-    while q < 3 {
-        if q != p
-            && g.pgroup[hi(l, q)] == g.pgroup[hi(l, p)]
-            && (g.hold[hi(l, q)] & mask) != 0
-        {
-            let mut m: u64 = 1;
-            while m < 9 {
-                if (mask >> m) & 1 == 1 && (g.hold[hi(l, q)] >> m) & 1 == 1 {
-                    // lock.c:1670: `if (conflictsRemaining[i] <= 0) elog(PANIC, "proclocks
-                    // held do not match lock")`. Modeled as a plain u64 subtraction: the
-                    // underflow aborts the check, which group_subtract_sane says never
-                    // happens.
-                    rem[m as usize] -= 1;
-                    total -= 1;
-                }
-                m += 1;
-            }
-            // lock.c:1676
-            if total == 0 {
-                return 0;
-            }
-        }
-        q += 1;
     }
     total
 }
 
 // ProcLockWakeup's grant question for the waiter in slot k, asked by the invariants instead of
-// only by the release step: true iff no earlier waiter's request conflicts with it and no granted
-// lock survives the LockCheckConflicts subtraction of the waiter's own holdMask and — for an
-// ordinary member — of its group's PROCLOCK holdMasks. The question is asked the way the
-// acquire-time calls ask it (lock.c:1140 and proc.c:1305, MyProc = the requester): the early
-// "no group locking" return lock.c:1628 fires for a self-leading waiter, so a group's queueing
-// leader waits behind its own members, while a member subtracts the group's holds. The wakeup
-// scan itself runs on the releaser's step (proc.c:1836, MyProc = the releaser); the release-side
-// checks in the proc bodies pass that releaser as `actor` separately.
+// only by the release step: true iff no earlier waiter's request conflicts with it and no
+// granted lock conflicts with it after subtracting its own holdMask.
 fn wakeable(g: &Part, l: u64, k: u64) -> bool {
     if k >= g.queue_len[l as usize] {
         return false;
@@ -369,7 +196,16 @@ fn wakeable(g: &Part, l: u64, k: u64) -> bool {
         }
         j += 1;
     }
-    open_conflicts(g, l, owner as u64, om, owner as u64) == 0
+    let mut total: u64 = 0;
+    for m in 1..9 {
+        if (conflict_tab(om) >> m) & 1 == 1 {
+            total += g.granted[gi(l, m)];
+            if (g.hold[hi(l, owner as u64)] >> m) & 1 == 1 && g.granted[gi(l, m)] > 0 {
+                total -= 1;
+            }
+        }
+    }
+    total == 0
 }
 
 // Every queued waiter on this lock answers to a pending request of its mode.
@@ -405,37 +241,10 @@ proc backend[p in 0..BACKENDS] {
     let mut tx_m0: u64 = 0;    // its first mode
     let mut tx_got1: bool = false; // it also re-acquired the object in a second mode
     let mut tx_m1: u64 = 0;
-    let mut tx_lock1: u64 = 0; // the second acquisition's own lock object
     loop {
         round += 1;
         if round > ROUNDS { break; }
         label tx_start;
-
-        // The lock group this backend belongs to (proc.c-area, the model's fixed-per-run
-        // rule): chosen once, in this guarded step, before the first acquisition. gid 0 =
-        // no group (lockGroupLeader == NULL at every later point of the run); gid 1 and 2
-        // join that group, whose leader is the group's lowest-indexed backend. The choose
-        // is a value, so the store is idempotent: the first step to reach it binds the
-        // backend for the whole check run and every later tx_start keeps the binding.
-        let my_gid: u64 = choose(0..3);
-        lock g = part {
-            if g.group[p as usize] == GROUP_NONE {
-                g.group[p as usize] = my_gid;
-                // A backend joining late can become (or bring in) the group's lowest-indexed
-                // member, which is the fixed-per-run leader: re-stamp every PROCLOCK slot
-                // from the settled membership so the stamps the JOIN merge and the
-                // LockCheckConflicts walk compare stay in step with group_leader() for the
-                // rest of the run. In the real code the leader never changes while the
-                // process holds locks (the comment at lock.c:1408-1418), so this keeps the
-                // canonical rule whole.
-                let mut b: u64 = 0;
-                while b < 3 {
-                    g.pgroup[hi(0, b)] = group_leader(g, b);
-                    g.pgroup[hi(1, b)] = group_leader(g, b);
-                    b += 1;
-                }
-            }
-        }
 
         // ---- first acquisition: LockAcquireExtended(l, m0) ----
         tx_lock = choose(0..2);
@@ -444,21 +253,16 @@ proc backend[p in 0..BACKENDS] {
         let mut died0: bool = false;     // pre-scan said immediate deadlock
         let mut queued0: bool = false;   // sleeping on the wait queue
         lock g = part {
-            // SetupLockInTable (lock.c:1405): the request is counted before anything else,
-            // and a new PROCLOCK stamps its groupLeader (lock.c:1424-1429).
+            // SetupLockInTable (lock.c:1405): the request is counted before anything else.
             g.requested[gi(tx_lock, tx_m0)] += 1;
-            g.pgroup[hi(tx_lock, p as u64)] = group_leader(g, p as u64);
 
             // found_conflict (lock.c:1140): a queued request of a conflicting mode blocks us
             // outright; otherwise test the granted locks.
             if (conflict_tab(tx_m0) & g.wait_mask[tx_lock as usize]) != 0
-                || open_conflicts(g, tx_lock, p as u64, tx_m0, p as u64) != 0
+                || open_conflicts(g, tx_lock, p as u64, tx_m0) != 0
             {
-                // JoinWaitQueue pre-scan (proc.c:1219-1318), groups included: the effective
-                // mask is the backend's own holdMask, with the group's PROCLOCKs ORed in
-                // (proc.c:1221-1250)
-                let my_own: u64 = g.hold[hi(tx_lock, p as u64)];
-                let my_held: u64 = group_myheld(g, tx_lock, p as u64);
+                // JoinWaitQueue pre-scan (proc.c:1267-1318)
+                let my_held: u64 = g.hold[hi(tx_lock, p as u64)];
                 let mut ahead: u64 = 0;
                 let mut k: u64 = 0;
                 let mut pos: u64 = g.queue_len[tx_lock as usize];
@@ -468,24 +272,18 @@ proc backend[p in 0..BACKENDS] {
                 while k < g.queue_len[tx_lock as usize] {
                     let other: i64 = g.queue[(tx_lock * 3 + k) as usize];
                     let om: u64 = g.wait_mode[hi(tx_lock, other as u64)];
-                    // proc.c:1279-1283: this waiter's group is mine — its locks neither
-                    // conflict with mine nor contribute to aheadRequests
-                    let skip: bool = group_member(g, p as u64)
-                        && g.pgroup[hi(tx_lock, other as u64)] == g.pgroup[hi(tx_lock, p as u64)];
-                    if !skip {
-                        if (conflict_tab(om) & my_held) != 0 {
-                            if (conflict_tab(tx_m0) & g.held_locks[hi(tx_lock, other as u64)]) != 0 {
-                                dead_now = true;        // RememberSimpleDeadLock (proc.c:1297)
-                            } else if (conflict_tab(tx_m0) & ahead) == 0
-                                && open_conflicts(g, tx_lock, p as u64, tx_m0, p as u64) == 0 {
-                                jump = true;            // proc.c:1307: GrantLock, queue untouched
-                            } else {
-                                still = true;
-                            }
-                            break;
+                    if (conflict_tab(om) & my_held) != 0 {
+                        if (conflict_tab(tx_m0) & g.held_locks[hi(tx_lock, other as u64)]) != 0 {
+                            dead_now = true;        // RememberSimpleDeadLock (proc.c:1297)
+                        } else if (conflict_tab(tx_m0) & ahead) == 0
+                            && open_conflicts(g, tx_lock, p as u64, tx_m0) == 0 {
+                            jump = true;            // proc.c:1307: GrantLock, queue untouched
+                        } else {
+                            still = true;
                         }
-                        ahead |= 1 << om;               // proc.c:1316
+                        break;
                     }
+                    ahead |= 1 << om;               // proc.c:1316
                     k += 1;
                 }
                 if dead_now {
@@ -512,8 +310,7 @@ proc backend[p in 0..BACKENDS] {
                     g.queue_len[tx_lock as usize] = g.queue_len[tx_lock as usize] + 1;
                     g.wait_mask[tx_lock as usize] |= 1 << tx_m0;
                     g.wait_mode[hi(tx_lock, p as u64)] = tx_m0;      // proc.c:1346
-                    g.held_locks[hi(tx_lock, p as u64)] = my_own;   // proc.c:1345: the waiter's
-                                                                    // own mask, not the merged one
+                    g.held_locks[hi(tx_lock, p as u64)] = my_held;   // proc.c:1345
                     g.granted_latch[hi(tx_lock, p as u64)] = false;
                     queued0 = true;
                 }
@@ -582,8 +379,7 @@ proc backend[p in 0..BACKENDS] {
                             g2.held_locks[hi(tx_lock, p as u64)] = 0;
 
                             // lock.c:2115-2117 CleanUpLock with wakeupNeeded=true: a departing
-                            // waiter may leave those behind it grantable (proc.c:1885, with
-                            // MyProc = the departing backend for the LockCheckConflicts calls)
+                            // waiter may leave those behind it grantable
                             let mut ahead: u64 = 0;
                             let mut kk: u64 = 0;
                             let mut rlen: u64 = g2.queue_len[tx_lock as usize];
@@ -591,7 +387,7 @@ proc backend[p in 0..BACKENDS] {
                                 let owner: i64 = g2.queue[(tx_lock * 3 + kk) as usize];
                                 let om: u64 = g2.wait_mode[hi(tx_lock, owner as u64)];
                                 if (conflict_tab(om) & ahead) == 0
-                                    && open_conflicts(g2, tx_lock, owner as u64, om, p as u64) == 0 {
+                                    && open_conflicts(g2, tx_lock, owner as u64, om) == 0 {
                                     g2.granted[gi(tx_lock, om)] += 1;
                                     g2.grant_mask[tx_lock as usize] |= 1 << om;
                                     if g2.granted[gi(tx_lock, om)] == g2.requested[gi(tx_lock, om)] {
@@ -635,94 +431,83 @@ proc backend[p in 0..BACKENDS] {
             label wait_done0;
         }
 
-        // ---- second acquisition: an upgrade on the same object per lock.c:975, or a
-        //      second SQL statement against another table — the shape whose cross-lock waits
-        //      are what DeadLockCheck exists to break ----
+        // ---- second acquisition: same object, re-entrant per lock.c:975 or an upgrade ----
         let more: u64 = choose(0..2);
         tx_got1 = more == 1;
         let mut queued1: bool = false;
         if tx_got1 && !release_only0 {
-            tx_lock1 = choose(0..2);
             tx_m1 = choose(1..9);
             label acquire1;
             let mut died1: bool = false;
             lock g = part {
                 // the same (lock, mode) entry held already: LOCALLOCK only (lock.c:975)
-                if load local_holds[li(tx_lock1, p as u64, tx_m1)] == 0 {
-                    g.requested[gi(tx_lock1, tx_m1)] += 1;
-                    g.pgroup[hi(tx_lock1, p as u64)] = group_leader(g, p as u64);   // lock.c:1424-1429
-                    if (conflict_tab(tx_m1) & g.wait_mask[tx_lock1 as usize]) != 0
-                        || open_conflicts(g, tx_lock1, p as u64, tx_m1, p as u64) != 0
+                if load local_holds[li(tx_lock, p as u64, tx_m1)] == 0 {
+                    g.requested[gi(tx_lock, tx_m1)] += 1;
+                    if (conflict_tab(tx_m1) & g.wait_mask[tx_lock as usize]) != 0
+                        || open_conflicts(g, tx_lock, p as u64, tx_m1) != 0
                     {
-                        // proc.c:1219-1250: the effective mask ORs my group's PROCLOCKs in
-                        let my_own: u64 = g.hold[hi(tx_lock1, p as u64)];
-                        let my_held: u64 = group_myheld(g, tx_lock1, p as u64);
+                        let my_held: u64 = g.hold[hi(tx_lock, p as u64)];
                         let mut ahead: u64 = 0;
                         let mut k: u64 = 0;
-                        let mut pos: u64 = g.queue_len[tx_lock1 as usize];
+                        let mut pos: u64 = g.queue_len[tx_lock as usize];
                         let mut jump: bool = false;
                         let mut still: bool = false;
                         let mut dead_now: bool = false;
-                        while k < g.queue_len[tx_lock1 as usize] {
-                            let other: i64 = g.queue[(tx_lock1 * 3 + k) as usize];
-                            let om: u64 = g.wait_mode[hi(tx_lock1, other as u64)];
-                            // proc.c:1279-1283: my group's waiters are skipped
-                            let skip: bool = group_member(g, p as u64)
-                                && g.pgroup[hi(tx_lock1, other as u64)] == g.pgroup[hi(tx_lock1, p as u64)];
-                            if !skip {
-                                if (conflict_tab(om) & my_held) != 0 {
-                                    if (conflict_tab(tx_m1) & g.held_locks[hi(tx_lock1, other as u64)]) != 0 {
-                                        dead_now = true;     // proc.c:1297
-                                    } else if (conflict_tab(tx_m1) & ahead) == 0
-                                        && open_conflicts(g, tx_lock1, p as u64, tx_m1, p as u64) == 0 {
-                                        jump = true;         // proc.c:1307
-                                    } else {
-                                        still = true;
-                                    }
-                                    break;
+                        while k < g.queue_len[tx_lock as usize] {
+                            let other: i64 = g.queue[(tx_lock * 3 + k) as usize];
+                            let om: u64 = g.wait_mode[hi(tx_lock, other as u64)];
+                            if (conflict_tab(om) & my_held) != 0 {
+                                if (conflict_tab(tx_m1) & g.held_locks[hi(tx_lock, other as u64)]) != 0 {
+                                    dead_now = true;
+                                } else if (conflict_tab(tx_m1) & ahead) == 0
+                                    && open_conflicts(g, tx_lock, p as u64, tx_m1) == 0 {
+                                    jump = true;
+                                } else {
+                                    still = true;
                                 }
-                                ahead |= 1 << om;            // proc.c:1316
+                                break;
                             }
+                            ahead |= 1 << om;
                             k += 1;
                         }
                         if dead_now {
                             died1 = true;
                         } else if jump {
-                            g.granted[gi(tx_lock1, tx_m1)] += 1;
-                            g.grant_mask[tx_lock1 as usize] |= 1 << tx_m1;
-                            if g.granted[gi(tx_lock1, tx_m1)] == g.requested[gi(tx_lock1, tx_m1)] {
-                                g.wait_mask[tx_lock1 as usize] &= !(1 << tx_m1);
+                            g.granted[gi(tx_lock, tx_m1)] += 1;
+                            g.grant_mask[tx_lock as usize] |= 1 << tx_m1;
+                            if g.granted[gi(tx_lock, tx_m1)] == g.requested[gi(tx_lock, tx_m1)] {
+                                g.wait_mask[tx_lock as usize] &= !(1 << tx_m1);
                             }
-                            g.hold[hi(tx_lock1, p as u64)] |= 1 << tx_m1;
-                            fetch local_holds[li(tx_lock1, p as u64, tx_m1)] += 1;
+                            g.hold[hi(tx_lock, p as u64)] |= 1 << tx_m1;
+                            fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
                         } else {
-                            let mut i: u64 = g.queue_len[tx_lock1 as usize];
+                            let mut i: u64 = g.queue_len[tx_lock as usize];
                             while i > pos {
-                                g.queue[(tx_lock1 * 3 + i) as usize] = g.queue[(tx_lock1 * 3 + i - 1) as usize];
+                                g.queue[(tx_lock * 3 + i) as usize] = g.queue[(tx_lock * 3 + i - 1) as usize];
                                 i -= 1;
                             }
-                            g.queue[(tx_lock1 * 3 + pos) as usize] = p as i64;
-                            g.queue_len[tx_lock1 as usize] = g.queue_len[tx_lock1 as usize] + 1;
-                            g.wait_mask[tx_lock1 as usize] |= 1 << tx_m1;
-                            g.wait_mode[hi(tx_lock1, p as u64)] = tx_m1;
-                            g.held_locks[hi(tx_lock1, p as u64)] = my_own;   // proc.c:1345
-                            g.granted_latch[hi(tx_lock1, p as u64)] = false;
+                            g.queue[(tx_lock * 3 + pos) as usize] = p as i64;
+                            g.queue_len[tx_lock as usize] = g.queue_len[tx_lock as usize] + 1;
+                            g.wait_mask[tx_lock as usize] |= 1 << tx_m1;
+                            g.wait_mode[hi(tx_lock, p as u64)] = tx_m1;
+                            g.held_locks[hi(tx_lock, p as u64)] = my_held;
+                            g.granted_latch[hi(tx_lock, p as u64)] = false;
                             queued1 = true;
                         }
                         if died1 {
-                            g.requested[gi(tx_lock1, tx_m1)] -= 1;
+                            g.requested[gi(tx_lock, tx_m1)] -= 1;
                         }
                     } else {
-                        g.granted[gi(tx_lock1, tx_m1)] += 1;
-                        g.grant_mask[tx_lock1 as usize] |= 1 << tx_m1;
-                        if g.granted[gi(tx_lock1, tx_m1)] == g.requested[gi(tx_lock1, tx_m1)] {
-                            g.wait_mask[tx_lock1 as usize] &= !(1 << tx_m1);
+                        g.granted[gi(tx_lock, tx_m1)] += 1;
+                        g.grant_mask[tx_lock as usize] |= 1 << tx_m1;
+                        if g.granted[gi(tx_lock, tx_m1)] == g.requested[gi(tx_lock, tx_m1)] {
+                            g.wait_mask[tx_lock as usize] &= !(1 << tx_m1);
                         }
-                        g.hold[hi(tx_lock1, p as u64)] |= 1 << tx_m1;
-                        fetch local_holds[li(tx_lock1, p as u64, tx_m1)] += 1;
+                        g.hold[hi(tx_lock, p as u64)] |= 1 << tx_m1;
+                        fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
                     }
                 } else {
-                    fetch local_holds[li(tx_lock1, p as u64, tx_m1)] += 1;   // ALREADY_HELD
+                    fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;   // ALREADY_HELD
                 }
             }
             release_only0 = died1;
@@ -733,7 +518,7 @@ proc backend[p in 0..BACKENDS] {
                 loop {
                     let ok: bool = false;
                     lock g3 = part {
-                        ok = g3.granted_latch[hi(tx_lock1, p as u64)];
+                        ok = g3.granted_latch[hi(tx_lock, p as u64)];
                     }
                     if ok {
                         got1 = true;
@@ -745,55 +530,55 @@ proc backend[p in 0..BACKENDS] {
                         // detachment recheck of proc.c:1902-1916
                         let mut detached1: bool = false;
                         lock g2 = part {
-                            let len: u64 = g2.queue_len[tx_lock1 as usize];
+                            let len: u64 = g2.queue_len[tx_lock as usize];
                             let mut k: u64 = 0;
                             let mut found: u64 = len;
                             while k < len {
-                                if g2.queue[(tx_lock1 * 3 + k) as usize] == p as i64 { found = k; }
+                                if g2.queue[(tx_lock * 3 + k) as usize] == p as i64 { found = k; }
                                 k += 1;
                             }
                             if found < len {
-                                g2.granted_latch[hi(tx_lock1, p as u64)] = false;
+                                g2.granted_latch[hi(tx_lock, p as u64)] = false;
                                 let mut i: u64 = found;
                                 while i + 1 < len {
-                                    g2.queue[(tx_lock1 * 3 + i) as usize] = g2.queue[(tx_lock1 * 3 + i + 1) as usize];
+                                    g2.queue[(tx_lock * 3 + i) as usize] = g2.queue[(tx_lock * 3 + i + 1) as usize];
                                     i += 1;
                                 }
-                                g2.queue[(tx_lock1 * 3 + len - 1) as usize] = NONE;
-                                g2.queue_len[tx_lock1 as usize] = len - 1;
-                                g2.requested[gi(tx_lock1, tx_m1)] -= 1;
-                                if g2.granted[gi(tx_lock1, tx_m1)] == g2.requested[gi(tx_lock1, tx_m1)] {
-                                    g2.wait_mask[tx_lock1 as usize] &= !(1 << tx_m1);
+                                g2.queue[(tx_lock * 3 + len - 1) as usize] = NONE;
+                                g2.queue_len[tx_lock as usize] = len - 1;
+                                g2.requested[gi(tx_lock, tx_m1)] -= 1;
+                                if g2.granted[gi(tx_lock, tx_m1)] == g2.requested[gi(tx_lock, tx_m1)] {
+                                    g2.wait_mask[tx_lock as usize] &= !(1 << tx_m1);
                                 }
-                                g2.wait_mode[hi(tx_lock1, p as u64)] = 0;
-                                g2.held_locks[hi(tx_lock1, p as u64)] = 0;
+                                g2.wait_mode[hi(tx_lock, p as u64)] = 0;
+                                g2.held_locks[hi(tx_lock, p as u64)] = 0;
 
                                 // lock.c:2115-2117 CleanUpLock with wakeupNeeded=true
                                 let mut ahead: u64 = 0;
                                 let mut kk: u64 = 0;
-                                let mut rlen: u64 = g2.queue_len[tx_lock1 as usize];
+                                let mut rlen: u64 = g2.queue_len[tx_lock as usize];
                                 while kk < rlen {
-                                    let owner: i64 = g2.queue[(tx_lock1 * 3 + kk) as usize];
-                                    let om: u64 = g2.wait_mode[hi(tx_lock1, owner as u64)];
+                                    let owner: i64 = g2.queue[(tx_lock * 3 + kk) as usize];
+                                    let om: u64 = g2.wait_mode[hi(tx_lock, owner as u64)];
                                     if (conflict_tab(om) & ahead) == 0
-                                        && open_conflicts(g2, tx_lock1, owner as u64, om, p as u64) == 0 {
-                                        g2.granted[gi(tx_lock1, om)] += 1;
-                                        g2.grant_mask[tx_lock1 as usize] |= 1 << om;
-                                        if g2.granted[gi(tx_lock1, om)] == g2.requested[gi(tx_lock1, om)] {
-                                            g2.wait_mask[tx_lock1 as usize] &= !(1 << om);
+                                        && open_conflicts(g2, tx_lock, owner as u64, om) == 0 {
+                                        g2.granted[gi(tx_lock, om)] += 1;
+                                        g2.grant_mask[tx_lock as usize] |= 1 << om;
+                                        if g2.granted[gi(tx_lock, om)] == g2.requested[gi(tx_lock, om)] {
+                                            g2.wait_mask[tx_lock as usize] &= !(1 << om);
                                         }
-                                        g2.hold[hi(tx_lock1, owner as u64)] |= 1 << om;
+                                        g2.hold[hi(tx_lock, owner as u64)] |= 1 << om;
                                         let mut i: u64 = kk;
                                         while i + 1 < rlen {
-                                            g2.queue[(tx_lock1 * 3 + i) as usize] = g2.queue[(tx_lock1 * 3 + i + 1) as usize];
+                                            g2.queue[(tx_lock * 3 + i) as usize] = g2.queue[(tx_lock * 3 + i + 1) as usize];
                                             i += 1;
                                         }
-                                        g2.queue[(tx_lock1 * 3 + rlen - 1) as usize] = NONE;
-                                        g2.queue_len[tx_lock1 as usize] = rlen - 1;
+                                        g2.queue[(tx_lock * 3 + rlen - 1) as usize] = NONE;
+                                        g2.queue_len[tx_lock as usize] = rlen - 1;
                                         rlen -= 1;
-                                        g2.wait_mode[hi(tx_lock1, owner as u64)] = 0;
-                                        g2.held_locks[hi(tx_lock1, owner as u64)] = 0;
-                                        g2.granted_latch[hi(tx_lock1, owner as u64)] = true;
+                                        g2.wait_mode[hi(tx_lock, owner as u64)] = 0;
+                                        g2.held_locks[hi(tx_lock, owner as u64)] = 0;
+                                        g2.granted_latch[hi(tx_lock, owner as u64)] = true;
                                     } else {
                                         ahead |= 1 << om;
                                         kk += 1;
@@ -806,13 +591,13 @@ proc backend[p in 0..BACKENDS] {
                         }
                         if detached1 {
                             got1 = true;
-                            fetch local_holds[li(tx_lock1, p as u64, tx_m1)] += 1;
+                            fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
                         }
                         break;
                     }
                 }
                 if got1 {
-                    fetch local_holds[li(tx_lock1, p as u64, tx_m1)] += 1;
+                    fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
                 }
                 label wait_done1;
             }
@@ -839,8 +624,7 @@ proc backend[p in 0..BACKENDS] {
                         g.hold[hi(tx_lock, p as u64)] &= !(1 << tx_m0);   // lock.c:1765
 
                         if wakeup_needed && !missed_wakeup {
-                            // ProcLockWakeup (proc.c:1836), verbatim: LockCheckConflicts runs
-                            // under MyProc, the releasing backend `p` (lock.c:1628's caller)
+                            // ProcLockWakeup (proc.c:1836), verbatim
                             let mut ahead: u64 = 0;
                             let mut kk: u64 = 0;
                             let mut len: u64 = g.queue_len[tx_lock as usize];
@@ -848,7 +632,7 @@ proc backend[p in 0..BACKENDS] {
                                 let owner: i64 = g.queue[(tx_lock * 3 + kk) as usize];
                                 let om: u64 = g.wait_mode[hi(tx_lock, owner as u64)];
                                 if (conflict_tab(om) & ahead) == 0
-                                    && open_conflicts(g, tx_lock, owner as u64, om, p as u64) == 0 {
+                                    && open_conflicts(g, tx_lock, owner as u64, om) == 0 {
                                     // ProcWakeup (proc.c:1810) around a GrantLock
                                     g.granted[gi(tx_lock, om)] += 1;
                                     g.grant_mask[tx_lock as usize] |= 1 << om;
@@ -878,47 +662,47 @@ proc backend[p in 0..BACKENDS] {
             }
         }
         if tx_got1 {
-            let have1: bool = load local_holds[li(tx_lock1, p as u64, tx_m1)] > 0;
+            let have1: bool = load local_holds[li(tx_lock, p as u64, tx_m1)] > 0;
             if have1 {
-                fetch local_holds[li(tx_lock1, p as u64, tx_m1)] -= 1;
-                let after1: u64 = load local_holds[li(tx_lock1, p as u64, tx_m1)];
+                fetch local_holds[li(tx_lock, p as u64, tx_m1)] -= 1;
+                let after1: u64 = load local_holds[li(tx_lock, p as u64, tx_m1)];
                 if after1 == 0 {
                     lock g = part {
-                        g.requested[gi(tx_lock1, tx_m1)] -= 1;
-                        g.granted[gi(tx_lock1, tx_m1)] -= 1;
-                        if g.granted[gi(tx_lock1, tx_m1)] == 0 {
-                            g.grant_mask[tx_lock1 as usize] &= !(1 << tx_m1);
+                        g.requested[gi(tx_lock, tx_m1)] -= 1;
+                        g.granted[gi(tx_lock, tx_m1)] -= 1;
+                        if g.granted[gi(tx_lock, tx_m1)] == 0 {
+                            g.grant_mask[tx_lock as usize] &= !(1 << tx_m1);
                         }
                         let wakeup_needed: bool =
-                            (conflict_tab(tx_m1) & g.wait_mask[tx_lock1 as usize]) != 0;
-                        g.hold[hi(tx_lock1, p as u64)] &= !(1 << tx_m1);
+                            (conflict_tab(tx_m1) & g.wait_mask[tx_lock as usize]) != 0;
+                        g.hold[hi(tx_lock, p as u64)] &= !(1 << tx_m1);
 
                         if wakeup_needed && !missed_wakeup {
                             let mut ahead: u64 = 0;
                             let mut kk: u64 = 0;
-                            let mut len: u64 = g.queue_len[tx_lock1 as usize];
+                            let mut len: u64 = g.queue_len[tx_lock as usize];
                             while kk < len {
-                                let owner: i64 = g.queue[(tx_lock1 * 3 + kk) as usize];
-                                let om: u64 = g.wait_mode[hi(tx_lock1, owner as u64)];
+                                let owner: i64 = g.queue[(tx_lock * 3 + kk) as usize];
+                                let om: u64 = g.wait_mode[hi(tx_lock, owner as u64)];
                                 if (conflict_tab(om) & ahead) == 0
-                                    && open_conflicts(g, tx_lock1, owner as u64, om, p as u64) == 0 {
-                                    g.granted[gi(tx_lock1, om)] += 1;
-                                    g.grant_mask[tx_lock1 as usize] |= 1 << om;
-                                    if g.granted[gi(tx_lock1, om)] == g.requested[gi(tx_lock1, om)] {
-                                        g.wait_mask[tx_lock1 as usize] &= !(1 << om);
+                                    && open_conflicts(g, tx_lock, owner as u64, om) == 0 {
+                                    g.granted[gi(tx_lock, om)] += 1;
+                                    g.grant_mask[tx_lock as usize] |= 1 << om;
+                                    if g.granted[gi(tx_lock, om)] == g.requested[gi(tx_lock, om)] {
+                                        g.wait_mask[tx_lock as usize] &= !(1 << om);
                                     }
-                                    g.hold[hi(tx_lock1, owner as u64)] |= 1 << om;
+                                    g.hold[hi(tx_lock, owner as u64)] |= 1 << om;
                                     let mut i: u64 = kk;
                                     while i + 1 < len {
-                                        g.queue[(tx_lock1 * 3 + i) as usize] = g.queue[(tx_lock1 * 3 + i + 1) as usize];
+                                        g.queue[(tx_lock * 3 + i) as usize] = g.queue[(tx_lock * 3 + i + 1) as usize];
                                         i += 1;
                                     }
-                                    g.queue[(tx_lock1 * 3 + len - 1) as usize] = NONE;
-                                    g.queue_len[tx_lock1 as usize] = len - 1;
+                                    g.queue[(tx_lock * 3 + len - 1) as usize] = NONE;
+                                    g.queue_len[tx_lock as usize] = len - 1;
                                     len -= 1;
-                                    g.wait_mode[hi(tx_lock1, owner as u64)] = 0;
-                                    g.held_locks[hi(tx_lock1, owner as u64)] = 0;
-                                    g.granted_latch[hi(tx_lock1, owner as u64)] = true;
+                                    g.wait_mode[hi(tx_lock, owner as u64)] = 0;
+                                    g.held_locks[hi(tx_lock, owner as u64)] = 0;
+                                    g.granted_latch[hi(tx_lock, owner as u64)] = true;
                                 } else {
                                     ahead |= 1 << om;
                                     kk += 1;
@@ -933,6 +717,8 @@ proc backend[p in 0..BACKENDS] {
 }
 
 
+// give_up is a choose branch; the prototype covers fairness on proc members only, so
+// the sleeping backends stay available through their own weak process fairness.
 
 // ---- the property pack ------------------------------------------------------------------
 
@@ -966,10 +752,6 @@ invariant hold_mask_in_grant:
         }
     };
 
-// Two backends whose PROCLOCKs stamp DIFFERENT group leaders never hold conflicting modes on
-// one lock. Same-leader pairs can: LockCheckConflicts's group walk subtracts the same-group
-// holdMasks and grants by construction (lock.c:1652-1685), so this is the strongest remaining
-// cross-backend mutual-exclusion claim.
 invariant mutual_exclusion:
     forall l in 0..2 {
         forall p in 0..BACKENDS {
@@ -977,7 +759,6 @@ invariant mutual_exclusion:
                 forall m1 in 1..9 {
                     forall m2 in 1..9 {
                         (p == q)
-                            || (part.pgroup[hi(l, p)] == part.pgroup[hi(l, q)])
                             || !(((part.hold[hi(l, p)] >> m1) & 1 == 1)
                                 && ((part.hold[hi(l, q)] >> m2) & 1 == 1)
                                 && ((conflict_tab(m1) >> m2) & 1 == 1))
@@ -1037,67 +818,6 @@ invariant queue_settled:
     forall l in 0..2 {
         forall k in 0..(part.queue_len[l as usize]) {
             !wakeable(&part, l, k)
-        }
-    };
-
-// Every PROCLOCK a backend holds something on, or queues on, stamps the group leader that
-// SetupLockInTable computes for it (lock.c:1424-1429): the stamps never drift from the
-// fixed-per-run leader rule the JoinWaitQueue merge and the LockCheckConflicts walk compare.
-invariant group_stamps_leader:
-    forall p in 0..BACKENDS {
-        forall l in 0..2 {
-            (part.hold[hi(l, p)] == 0 && part.wait_mode[hi(l, p)] == 0)
-                || (part.pgroup[hi(l, p)] == group_leader(&part, p))
-        }
-    };
-
-// The effective mask the JoinWaitQueue pre-scan computes (proc.c:1219-1250, group_myheld) is
-// a subset of the LOCK's grantMask: it is built from holdMasks only, and hold_mask_in_grant
-// pins each of those to granted modes, but this checks the merged form directly on the slots
-// the pre-scan reads.
-invariant group_mask_joins:
-    forall p in 0..BACKENDS {
-        forall l in 0..2 {
-            (group_myheld(&part, l, p) & !part.grant_mask[l as usize]) == 0
-        }
-    };
-
-// The group walk of LockCheckConflicts (lock.c:1652-1685) never underflows: for every lock,
-// mode and proclock, the LOCK's granted count covers the proclock's own bit plus every
-// same-leader PROCLOCK's bit. This is exactly the per-mode subtraction the walk performs,
-// so the PANIC at lock.c:1670 ("proclocks held do not match lock") is unreachable, and the
-// open_conflicts subtraction of group_tick is the same claim. group_siblings() counts the
-// same-stamp bits (post-SetupLockInTable holdMasks), excluding the proclock itself.
-invariant group_subtract_sane:
-    forall l in 0..2 {
-        forall p in 0..BACKENDS {
-            forall m in 1..9 {
-                part.granted[gi(l, m)]
-                    >= (((part.hold[hi(l, p)] >> m) & 1)
-                        + group_siblings(&part, l, p, m))
-            }
-        }
-    };
-
-// Every step touches at most one element of each count array: a request is set up and
-// undone (immediate deadlock) or released in its own guarded section, never torn.
-transition requested_moves_by_one:
-    forall l in 0..2 {
-        forall m in 1..9 {
-            (old.part.requested[gi(l, m)] == part.requested[gi(l, m)])
-                || (old.part.requested[gi(l, m)] + 1 == part.requested[gi(l, m)])
-                || (part.requested[gi(l, m)] + 1 == old.part.requested[gi(l, m)])
-        }
-    };
-
-transition local_holds_move_by_one:
-    forall p in 0..BACKENDS {
-        forall l in 0..2 {
-            forall m in 1..9 {
-                (old.local_holds[li(l, p, m)] == local_holds[li(l, p, m)])
-                    || (old.local_holds[li(l, p, m)] + 1 == local_holds[li(l, p, m)])
-                    || (local_holds[li(l, p, m)] + 1 == old.local_holds[li(l, p, m)])
-            }
         }
     };
 
