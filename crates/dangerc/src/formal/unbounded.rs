@@ -54,7 +54,7 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
             return vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))];
         }
     };
-    let words = &lowering.words;
+    let _words = &lowering.words;
 
     // One obligation per invariant and conjunct. Obligations over the same
     // word — or the same word pair, for the relational shape — share one
@@ -780,14 +780,14 @@ fn parse_group<'a>(words: &'a Words<'a>, tokens: &'a [Token]) -> Result<Vec<Atom
     let disjoined = alternatives.len() > 1;
     let mut atoms = Vec::with_capacity(alternatives.len());
     for (j, alternative) in alternatives.iter().enumerate() {
-        let one = parse_alternative(words, alternative, &&*"expected a comparison between one atomic word (optionally masked) and a literal")
+        let one = parse_alternative(words, alternative, "expected a comparison between one atomic word (optionally masked) and a literal")
             .map_err(|reason| match disjoined {
                 true => format!("disjunct {}: {reason}", j + 1),
                 false => reason,
             })?;
         atoms.push(one);
     }
-    for (j, atom) in atoms.iter().enumerate() {
+    for atom in atoms.iter() {
         match (&atoms[0], atom) {
             (Atomic::OneWord(first_word), Atomic::OneWord(one)) => {
                 if !std::ptr::eq(first_word.word, one.word) {
@@ -993,7 +993,7 @@ fn query_named<'a>(
 }
 
 /// One recorded update, rendered as the SMT function of one state variable.
-fn update_term<'a>(
+fn update_term(
     update: &Update,
     from: &str,
     literal: &dyn Fn(u64) -> String,
@@ -1221,7 +1221,6 @@ mod tests {
         }
     }
 
-    #[test]
     #[test]
     fn a_relational_low_binds_two_words_into_one_define_fun() {
         let src = "
