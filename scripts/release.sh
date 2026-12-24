@@ -252,6 +252,12 @@ if [ -n "$smoke" ]; then
     echo "release.sh: smoke test of the AArch64 archive" >&2
     "$root/scripts/aarch64-smoke.sh" "$output/danger-$version-aarch64-unknown-linux-gnu.tar.gz" --x86-rattle "$rattle" \
       || fail "the AArch64 archive failed its smoke test"
+    # The standing verdict fixture belongs with the smoke on a release host
+    # that holds the two interface sets the fixture reads: the kit's
+    # stdlib pair for x86 and the language toolchain's for AArch64
+    # (pass --x86-interfaces/--arm-interfaces). Where they are absent,
+    # record the skip so the packaging story is not claimed silently:
+    echo "release.sh: run scripts/aarch64-verdicts.sh --x86-rattle ... --arm-interfaces ... to record the cross-arch verdict passage for this release" >&2
   fi
 fi
 cat "$output/SHA256SUMS"
