@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Copyright 2026 Jack Danger
 # SPDX-License-Identifier: Apache-2.0
 
@@ -65,11 +65,11 @@ if [ -n "$library" ]; then
     [ ! -e "$built" ] || [ -e "$seeded/$built" ] || { mkdir -p "$seeded/$(dirname "$built")"; cp -R "$built" "$seeded/$built"; }
   done
   echo "Stage 1: this checkout's compiler over $library"
-  "$seeded/dev/aarch64-native.sh" "$given"
+  bash "$seeded/dev/aarch64-native.sh" "$given"
   mkdir -p build/aarch64-seed/compiler
   install -m 755 "$seeded"/build/aarch64/{rattle,libantt_facade.*} build/aarch64-seed/compiler/
   echo "Stage 2: this checkout with that compiler"
-  exec "$script" "$PWD/build/aarch64-seed/compiler/rattle"
+  exec bash "$script" "$PWD/build/aarch64-seed/compiler/rattle"
 fi
 source bootstrap/steps.sh
 # steps.sh sets these up for the x86-64 musl image; this script builds natively.
@@ -103,7 +103,7 @@ if [ ! -x build/cargo/release/antt ]; then
   env -C ../antt cargo build --release --package antt \
     --config profile.release.lto=false --config profile.release.codegen-units=16
 fi
-[ -d build/mounts ] || bootstrap/mounts/generate.sh
+[ -d build/mounts ] || bash bootstrap/mounts/generate.sh
 generate_sources
 
 sum() {
