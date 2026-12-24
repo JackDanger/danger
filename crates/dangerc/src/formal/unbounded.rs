@@ -255,6 +255,13 @@ impl Word<'_> {
     // Only validated numbers reach SMT. In particular, signed comparisons and
     // the single representable minimum negative value use the declared width.
     fn literal(&self, tokens: &[Token]) -> Result<u64, String> {
+        if self.prim == "bool" {
+            return match tokens {
+                [t] if t.is("false") => Ok(0),
+                [t] if t.is("true") => Ok(1),
+                _ => Err("expected `true` or `false` for a `bool` word".into()),
+            };
+        }
         let invalid = || format!("expected an in-range integer literal of type `{}`", self.prim);
         let signed = self.prim.starts_with('i');
         let (negative, token) = match tokens {
@@ -348,7 +355,7 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
             _ => return Err(format!("unsupported shared state `{}`", shared.name)),
         };
         let bits = match prim {
-            "i8" | "u8" => 8,
+            "i8" | "u8" | "bool" => 8,
             "i16" | "u16" => 16,
             "i32" | "u32" => 32,
             "i64" | "u64" => 64,
@@ -371,7 +378,7 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
             _ => return Err(format!("unsupported ghost state `{}`", aux.name)),
         };
         let bits = match prim {
-            "i8" | "u8" => 8,
+            "i8" | "u8" | "bool" => 8,
             "i16" | "u16" => 16,
             "i32" | "u32" => 32,
             "i64" | "u64" => 64,
@@ -462,7 +469,7 @@ fn lower_statements<'a>(
             StmtKind::Label(_) => continue,
             StmtKind::Break | StmtKind::Continue | StmtKind::Return => continue,
             StmtKind::Assign { name, op } if locals.contains(name) => op,
-            StmtKind::OpStmt(op) | StmtKind::Let { aux: false, ty: None, rhs: Rhs::Op(op), .. } => op,
+            StmtKind::OpStmt(op) | StmtKind::Let { aux: false, rhs: Rhs::Op(op), .. } => op,
             _ => return Err(format!("unsupported statement at line {}", stmt.line)),
         };
         if matches!(op, Op::Fence) {
