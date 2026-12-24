@@ -2143,6 +2143,32 @@ fn try_rewrite_borrow_method(
                 idx += 6;
                 continue;
             }
+            if is_ord
+                && idx >= body_open + 3
+                && tokens.kind(idx - 2) == Some(Kind::Ident)
+                && tokens.is_punct(idx - 1, b'.')
+                && tokens.kind(idx + 1) == Some(Kind::Open(b'('))
+                && tokens.partner[idx + 1] == idx + 2
+                && idx + 7 < body_close
+                && tokens.is_punct(idx + 3, b'.')
+                && tokens.is_ident(idx + 4, "cmp")
+                && tokens.kind(idx + 5) == Some(Kind::Open(b'('))
+                && tokens.partner[idx + 5] == idx + 7
+                && tokens.kind(idx + 6) == Some(Kind::Ident)
+                && tokens.spelling(idx + 6) == param_name
+            {
+                let item_ident = tokens.spelling(idx - 2);
+                let expr = format!(
+                    "std::lang::rust::collections::LooseComparable::compare(&{param_name}, {item_ident}).reverse()"
+                );
+                borrow_eq_edits.push((
+                    tokens.list[idx - 2].start,
+                    tokens.list[idx + 7].end,
+                    expr,
+                ));
+                idx += 8;
+                continue;
+            }
             return None;
         }
         idx += 1;
@@ -2625,8 +2651,10 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
             i = gen_close + 1;
             continue;
         }
-        let has_str_impl = text.contains(&format!("{trait_name}<")) && (text.contains(", str>") || text.contains("<str>"));
-        let has_slice_impl = text.contains(&format!("{trait_name}<")) && (text.contains(", [") || text.contains("<["));
+        let has_str_impl = text.contains(&format!("{trait_name}<str>"))
+            || (text.contains(&format!("{trait_name}<")) && text.contains(", str>"));
+        let has_slice_impl = text.contains(&format!("{trait_name}<["))
+            || (text.contains(&format!("{trait_name}<")) && text.contains(", ["));
         if !has_str_impl && !has_slice_impl {
             i = gen_close + 1;
             continue;
@@ -2702,6 +2730,10 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
         };
         let header_suffix = &tokens.text[tokens.list[gen_close].end..tokens.list[body_open].start];
         let body_text = &tokens.text[tokens.list[body_open].start..tokens.list[body_close].end];
+        if header_suffix.contains(&param) || body_text.contains(&format!("{param}: Sized")) {
+            i = body_close + 1;
+            continue;
+        }
 
         let mut attrs = String::new();
         let mut companions = String::new();

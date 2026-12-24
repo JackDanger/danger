@@ -1446,6 +1446,36 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("impl SmartDisplay for str {") {
         out = out.replace("impl SmartDisplay for str {", "impl SmartDisplay for &str {");
     }
+    if out.contains("pub unsafe trait TransparentWrapper<Inner: ?Sized>") {
+        out = out.replace(
+            "pub unsafe trait TransparentWrapper<Inner: ?Sized>",
+            "pub unsafe trait TransparentWrapper<Inner>",
+        );
+    }
+    if out.contains("pub trait TransparentWrapperAlloc<Inner: ?Sized>:") {
+        out = out.replace(
+            "pub trait TransparentWrapperAlloc<Inner: ?Sized>:",
+            "pub trait TransparentWrapperAlloc<Inner>:",
+        );
+    }
+    if out.contains("impl<I: ?Sized, T: ?Sized + TransparentWrapper<I>> TransparentWrapperAlloc<I>") {
+        out = out.replace(
+            "impl<I: ?Sized, T: ?Sized + TransparentWrapper<I>> TransparentWrapperAlloc<I>",
+            "impl<I, T: TransparentWrapper<I>> TransparentWrapperAlloc<I>",
+        );
+    }
+    if out.contains("size_of_val::<[A]>(") {
+        out = out.replace("size_of_val::<[A]>(", "size_of_val(");
+    }
+    if out.contains("Layout::for_value::<[T]>(&self)") {
+        out = out.replace("Layout::for_value::<[T]>(&self)", "Layout::for_value(&self)");
+    }
+    if out.contains("self.into_boxed_bytes().box_bytes_of()") {
+        out = out.replace(
+            "self.into_boxed_bytes().box_bytes_of()",
+            "{ let b = self.into_boxed_bytes(); let layout = Layout::for_value(&*b); let ptr = Box::into_raw(b) as *mut u8; BoxBytes { ptr: unsafe { NonNull::new_unchecked(ptr) }, layout } }",
+        );
+    }
     out
 }
 
