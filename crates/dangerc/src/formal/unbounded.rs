@@ -994,7 +994,6 @@ fn mixed_obligation<'a>(
     let yvar = |i: usize| format!("y{i}");
     let atom_term = |a: &(&str, &'a Word<'a>, Option<u64>, Comparison, u64), v: &str| {
         let name = a.0;
-        let index = names.iter().position(|n| *n == name).unwrap();
         let masked = a.2.map_or_else(|| v.to_owned(), |m| format!("(bvand {} {})", v, literal(m)));
         let cmp = match (a.3, by_name[name].prim.starts_with('i')) {
             (Comparison::Eq, _) => "=",
@@ -1015,11 +1014,7 @@ fn mixed_obligation<'a>(
             .atoms
             .iter()
             .map(|a| {
-                let name = a.0;
-                let index = names.iter().position(|n| *n == name).unwrap();
-                let masked = a
-                    .2
-                    .map_or_else(|| var(index), |m| format!("(bvand {} {})", var(index), literal(m)));
+                let index = names.iter().position(|n| *n == a.0).unwrap();
                 format!("(not {})", atom_term(a, &var(index)))
             })
             .collect::<Vec<_>>()
