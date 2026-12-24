@@ -267,6 +267,24 @@ fn fingerprint<S: Hash>(s: &S) -> u64 {
     hasher.finish()
 }
 
+/// A second, differently seeded fingerprint of the same state. Stored beside the first in
+/// every discovery record, it lets `find` rule out almost every visited-state candidate
+/// before exact equality materializes one of them. Anything whose first fingerprint already
+/// collides keeps today's behavior: both fingerprints collide too, so the chain falls back
+/// to materialization, and the equality contract never changes.
+#[inline]
+fn fingerprint2<S: Hash>(s: &S) -> u64 {
+    let mut hasher = StateHash(0x9e37_79b9_7f4a_7c15);
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Both fingerprints in one traversal of the state.
+#[inline]
+fn fingerprint_pair<S: Hash>(s: &S) -> (u64, u64) {
+    (fingerprint(s), fingerprint2(s))
+}
+
 /// A transition in the explored graph. `sender` is set when the step received a message from a
 /// pairwise-FIFO mailbox: receiving from a given sender is an action under strong fairness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,8 +557,8 @@ impl<M: Model> Explorer<M> {
         }
     }
 
-    fn admit(&mut self, state: &M::State, hash: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
-        let id = self.history.push(hash, parent, pid, choice)?;
+    fn admit(&mut self, state: &M::State, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
+        let id = self.history.push(hash, hash2, parent, pid, choice)?;
         if let Some(live) = &mut self.liveness {
             for (k, property) in self.properties.iter().enumerate() {
                 live.p[k].push((property.p)(state));
@@ -646,8 +664,8 @@ impl<M: Model> Explorer<M> {
             }
         }
         let init = M::init();
-        let init_fp = fingerprint(&init);
-        self.admit(&init, init_fp, ROOT, 0, 0)?;
+        let (init_fp, init_fp2) = fingerprint_pair(&init);
+        self.admit(&init, init_fp, init_fp2, ROOT, 0, 0)?;
         if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&init)) {
             println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
             println!("  It is false before any process moves: check the initial values of the shared and aux state it reads.");
@@ -721,8 +739,8 @@ impl<M: Model> Explorer<M> {
                     };
                     enabled |= 1 << pid;
                     transitions += 1;
-                    let fp = fingerprint(&next);
-                    let known = self.history.find(fp, |id| {
+                    let (fp, fp2) = fingerprint_pair(&next);
+                    let known = self.history.find(fp, fp2, |id| {
                         if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next, &self.history)) {
                             return Ok(same);
                         }
@@ -736,7 +754,7 @@ impl<M: Model> Explorer<M> {
                                 println!("stopped after {} states, the bound that --max-states sets", self.history.len());
                                 return Ok(Verdict::Incomplete);
                             }
-                            let id = self.admit(&next, fp, current, pid, choice)?;
+                            let id = self.admit(&next, fp, fp2, current, pid, choice)?;
                             if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&next)) {
                                 println!("\nINVARIANT VIOLATED: `{}`", broken.name);
                                 println!("  It holds in every state before the last one of this trace, and is false in that one.");

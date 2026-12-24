@@ -567,9 +567,9 @@ mod tests {
 
     #[test]
     fn graph_spill_respects_shared_limit_and_is_mandatory() {
-        let mut history = History::with_test_disk(2, 2 * 33 + 1);
+        let mut history = History::with_test_disk(2, 2 * 41 + 1);
         for i in 0usize..5 {
-            history.push(0, i.wrapping_sub(1), 0, 0).unwrap();
+            history.push(0, 0, i.wrapping_sub(1), 0, 0).unwrap();
         }
         let mut graph = Graph::default();
         for id in 0..PAGE - 1 {

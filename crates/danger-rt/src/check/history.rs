@@ -10,11 +10,15 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
 const MIB: usize = 1 << 20;
-const RECORD_BYTES: usize = 33;
+const RECORD_BYTES: usize = 41;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Record {
     pub hash: u64,
+    /// A differently seeded second fingerprint. `find` compares it before the exact
+    /// equality callback, so a chain candidate is rejected without materializing the
+    /// visited state; only a collision on both fingerprints falls back to replay.
+    pub hash2: u64,
     link: usize,
     pub parent: usize,
     pub choice: usize,
@@ -25,19 +29,19 @@ impl Record {
     fn encode(self) -> [u8; RECORD_BYTES] {
         let mut bytes = [0u8; RECORD_BYTES];
         for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
-            self.hash, self.link as u64, self.parent as u64, self.choice as u64,
+            self.hash, self.hash2, self.link as u64, self.parent as u64, self.choice as u64,
         ]) {
             slot.copy_from_slice(&word.to_le_bytes());
         }
-        bytes[32] = self.pid;
+        bytes[40] = self.pid;
         bytes
     }
 
     fn decode(bytes: &[u8; RECORD_BYTES]) -> Self {
         let word = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         Self {
-            hash: word(0), link: word(8) as usize, parent: word(16) as usize,
-            choice: word(24) as usize, pid: bytes[32],
+            hash: word(0), hash2: word(8), link: word(16) as usize, parent: word(24) as usize,
+            choice: word(32) as usize, pid: bytes[40],
         }
     }
 }
@@ -143,7 +147,10 @@ impl History {
         // Half the budget goes to buckets. Small budgets need a larger
         // share of snapshots to keep an entire breadth-first layer hot.
         // Once the cache has 32 MiB, prefer longer in-memory log blocks.
-        let buckets = 1usize << (bytes / 32).ilog2();
+        // 2^24 buckets (268 MiB of heads) indexes over 130M states at an
+        // average chain below eight; past that, records and snapshots pay
+        // more per extra head than the buckets save in chain reads.
+        let buckets = 1usize << (bytes / 32).ilog2().min(24);
         let cache = (bytes / 3).min(32 * MIB);
         let room = bytes - cache - buckets * size_of::<Bucket>();
         let block = (1usize << (room / (2 * size_of::<Record>())).ilog2()).min(buckets / 2);
@@ -211,7 +218,7 @@ impl History {
     }
 
     #[inline]
-    pub fn find(&self, hash: u64, mut equal: impl FnMut(usize) -> io::Result<bool>) -> io::Result<Option<usize>> {
+    pub fn find(&self, hash: u64, hash2: u64, mut equal: impl FnMut(usize) -> io::Result<bool>) -> io::Result<Option<usize>> {
         let bucket = self.heads[hash as usize & (self.heads.len() - 1)];
         let required = Bucket::mask(hash);
         if bucket.bits & required != required {
@@ -220,7 +227,7 @@ impl History {
         let mut id = bucket.head;
         while id != ROOT {
             let record = self.record(id)?;
-            if record.hash == hash && equal(id)? {
+            if record.hash == hash && record.hash2 == hash2 && equal(id)? {
                 return Ok(Some(id));
             }
             id = record.link;
@@ -240,7 +247,7 @@ impl History {
         Ok(())
     }
 
-    pub fn push(&mut self, hash: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
+    pub fn push(&mut self, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
         let id = self.len();
         if id == ROOT {
             return Err(io::Error::other("state IDs no longer fit the host address width"));
@@ -257,7 +264,7 @@ impl History {
         self.current.try_reserve(1).map_err(io::Error::other)?;
         let bucket = hash as usize & (self.heads.len() - 1);
         let link = self.heads[bucket].prepend(hash, id);
-        self.current.push(Record { hash, link, parent, pid: pid as u8, choice });
+        self.current.push(Record { hash, hash2, link, parent, pid: pid as u8, choice });
         Ok(id)
     }
 
@@ -460,7 +467,7 @@ mod tests {
     #[test]
     fn full_width_records_round_trip() {
         let r = Record {
-            hash: u64::MAX, link: usize::MAX - 2, parent: usize::MAX - 3,
+            hash: u64::MAX, hash2: u64::MAX - 1, link: usize::MAX - 2, parent: usize::MAX - 3,
             choice: usize::MAX - 4, pid: 63,
         };
         assert_eq!(Record::decode(&r.encode()), r);
@@ -471,11 +478,11 @@ mod tests {
         let mut log = History::with_settings(8192, PathBuf::new(), 0);
         for i in 0usize..15_000 {
             let hash = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            log.push(hash, i.wrapping_sub(1), 0, 0)?;
+            log.push(hash, hash ^ 0x2545_f491_4f6c_dd1d, i.wrapping_sub(1), 0, 0)?;
         }
         for id in 0usize..15_000 {
             let hash = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            assert_eq!(log.find(hash, |_| Ok(true))?, Some(id));
+            assert_eq!(log.find(hash, hash ^ 0x2545_f491_4f6c_dd1d, |_| Ok(true))?, Some(id));
         }
         Ok(())
     }
@@ -484,11 +491,13 @@ mod tests {
     fn same_hash_is_never_itself_a_match() -> io::Result<()> {
         let mut log = History::with_settings(8, PathBuf::new(), 0);
         for i in 0usize..16 {
-            log.push(1, i.wrapping_sub(1), 1, 0)?;
+            log.push(1, 1, i.wrapping_sub(1), 1, 0)?;
         }
-        assert_eq!(log.find(1, |id| Ok(id == 0))?, Some(0));
-        assert_eq!(log.find(1, |_| Ok(false))?, None);
-        assert!(log.push(1, 15, 1, 0).is_err());
+        assert_eq!(log.find(1, 1, |id| Ok(id == 0))?, Some(0));
+        assert_eq!(log.find(1, 1, |_| Ok(false))?, None);
+        // a differing second fingerprint rules the candidate out without materializing
+        assert_eq!(log.find(1, 2, |id| Ok(id == 0))?, None);
+        assert!(log.push(1, 1, 15, 1, 0).is_err());
         assert_eq!(log.len(), 16);
         Ok(())
     }
@@ -498,16 +507,18 @@ mod tests {
         let mut log = History::with_test_disk(16, u64::MAX);
         for id in 0usize..135 {
             let key = (id % 9) as u64;
-            log.push(key, id.wrapping_sub(1), id % 64, id)?;
+            log.push(key, 0x517c + id as u64, id.wrapping_sub(1), id % 64, id)?;
         }
         assert!(log.spilled >= 96);
         for id in 0usize..135 {
-            assert_eq!(log.find((id % 9) as u64, |found| Ok(found == id))?, Some(id));
+            assert_eq!(log.find((id % 9) as u64, 0x517c + id as u64, |found| Ok(found == id))?, Some(id));
+            // a candidate whose second fingerprint differs is rejected without materializing
+            assert_eq!(log.find((id % 9) as u64, 0x517c + (id + 1) as u64, |_| Ok(true))?, None);
             let node = log.record(id)?;
             assert_eq!((node.parent, node.choice, node.pid as usize), (id.wrapping_sub(1), id, id % 64));
         }
         log.disk.as_mut().unwrap().set_len(0)?;
-        assert!(log.find(0, |id| Ok(id == 0)).is_err());
+        assert!(log.find(0, 0, |id| Ok(id == 0)).is_err());
         Ok(())
     }
 
@@ -534,7 +545,7 @@ mod tests {
         log.save_rows(0, 1, &[5, 4, 3, 2]);
         assert_eq!(log.archived_row(0), Some(vec![5]));
         for i in 0usize..9 {
-            log.push(0, i.wrapping_sub(1), 0, 0)?;
+            log.push(0, 0, i.wrapping_sub(1), 0, 0)?;
         }
         assert_eq!(log.archived_row(0), None);
         assert_eq!(log.record(3)?.parent, 2);
@@ -550,7 +561,7 @@ mod tests {
         log.save_rows(10, 2, &[1, 0, 1, 0]);
         assert!(log.rows_disabled);
         assert_eq!(log.archived_row(10), None);
-        assert_eq!(log.push(4, ROOT, 0, 0)?, 0);
+        assert_eq!(log.push(4, 0, ROOT, 0, 0)?, 0);
         Ok(())
     }
 }
