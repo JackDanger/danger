@@ -372,7 +372,7 @@ dynamic creation, and `send`, which **moves** the payload: ownership transfer is
 shared mutable state across messages, so the step semantics never models aliasing between machines.
 An event with no handler, `defer` or `ignore` in the current state is an error, as in P. A machine
 compiles natively to a task on a work-stealing executor with an MPSC mailbox; it costs the same as
-hand-written Tokio actor code.
+hand-written async-actor code.
 
 **Mailbox ordering is part of the machine's type**, because it decides whether a handler is atomic
 (§2.4):

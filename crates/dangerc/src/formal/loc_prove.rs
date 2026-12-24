@@ -828,7 +828,7 @@ mod tests {
     use crate::{lexer, parser};
 
     #[test]
-    fn proves_rayon_core_models() {
+    fn proves_the_home_models() {
         for name in ["join_model", "latch_model", "scope_model", "sleep_model"] {
             let path = format!("{}/www/rayon/rayon-core/src/{name}.dg", std::env::var("HOME").unwrap());
             let Ok(src) = std::fs::read_to_string(&path) else { continue };

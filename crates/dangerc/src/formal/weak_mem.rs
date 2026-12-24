@@ -349,7 +349,7 @@ mod tests {
     use crate::{lexer, parser};
 
     #[test]
-    fn verifies_rayon_sleep_sb_seqcst_fence_pair() {
+    fn verifies_a_sleep_wake_fence_pair() {
         let with_fence = r#"
 shared job: u8 = 0;
 shared sleepers: u8 = 0;
