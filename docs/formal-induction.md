@@ -189,6 +189,17 @@ counterexample names exactly that step; with the lemma, the bound proves.
 A lemma's finding reports its own analysis (`lemma`), so the per-invariant
 pass counts stay one per invariant.
 
+The AnTT kernel cannot yet elaborate the byte closure this chain needs over
+an unsigned order comparison whose update wraps: `y <= 254` with
+`fetch y += 2` lowers to `leb` under `all_below`, and the kernel reports
+`TypeMismatch: expected type \`all_below 256 step_0_0 ≡ true\`, but this
+has type \`all_below 256 step_0_0 ≡ all_below 256 step_0_0\``, so
+`danger check examples/lemma_decomposition.dg --prove` exits nonzero on the
+AnTT half while the z3 chain proves. The gate is load-bearing — a permissive
+solver must not discharge a byte-word order invariant on its own (the
+permissive-solver integration tests pin this) — so the obligations are never
+waived over the gap. Closing the shape is rattle/antt kernel work.
+
 The AnTT-side record of the same decomposition is
 [FormalInduction.antt](../proofs/src/FormalInduction.antt), mod
 `-- the lemma chain's two-element shape`: `helper_preserved` mirrors the
