@@ -54,7 +54,6 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
             return vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))];
         }
     };
-    let _words = &lowering.words;
 
     // One obligation per invariant and conjunct. Obligations over the same
     // word — or the same word pair, for the relational shape — share one
@@ -292,6 +291,7 @@ impl Word<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
     lower_program_with_variants(program, &[])
 }
