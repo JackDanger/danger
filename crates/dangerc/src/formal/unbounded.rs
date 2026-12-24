@@ -552,6 +552,7 @@ fn collect_pure_fns(items: &[crate::ast::RustItem]) -> PureFns {
     pure_fns
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_statements<'a>(
     stmts: &[Stmt],
     words: &mut Words<'a>,
@@ -1149,19 +1150,24 @@ pub(super) fn parse_group<'a>(
 const MIXED: &str =
     "expected a negated conjunction of word comparisons and bool words (`!(a == 0 && flag)` shape)";
 
+/// One comparison atom of the conjunction: the word's name, its layout,
+/// an optional mask, the comparison, its constant, and either none (the
+/// bare word) or a pure-scalar `fn` view standing in for the word.
+type MixedAtom<'a> = (
+    &'a str,
+    &'a Word<'a>,
+    Option<u64>,
+    Comparison,
+    u64,
+    Option<&'a (String, Vec<Token>)>,
+);
+
 struct Mixed<'a> {
     /// (name, word, mask, comparison, constant, view) per atom; a bool
     /// word's bare `word` form carries Comparison::Eq with constant 1 and
     /// a bare `!word` comparison::Eq with constant 0. The view reads a
     /// helper `fn` view (`state_of(row) <= 3`) rather than the word.
-    atoms: Vec<(
-        &'a str,
-        &'a Word<'a>,
-        Option<u64>,
-        Comparison,
-        u64,
-        Option<&'a (String, Vec<Token>)>,
-    )>,
+    atoms: Vec<MixedAtom<'a>>,
     /// the group's words in first-seen order: the define-fun's x0..xn.
     words_order: Vec<&'a str>,
     /// whether the group carried a leading `!`: mixed_obligation then
@@ -1288,8 +1294,7 @@ fn mixed_obligation<'a>(
     let literal = |v: u64| format!("(_ bv{v} {bits})");
     let var = |i: usize| format!("x{i}");
     let yvar = |i: usize| format!("y{i}");
-    let atom_term = |a: &(&str, &'a Word<'a>, Option<u64>, Comparison, u64, Option<&'a (String, Vec<Token>)>),
-                     v: &str|
+    let atom_term = |a: &MixedAtom<'a>, v: &str|
      -> Result<String, String> {
         let name = a.0;
         let base = match a.5 {
