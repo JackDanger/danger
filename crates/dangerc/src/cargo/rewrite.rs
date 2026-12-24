@@ -664,6 +664,7 @@ fn spliced_is_items(tokens: &Tokens) -> bool {
         return true;
     }
     tokens.is_punct(tokens.len() - 1, b';')
+        || tokens.kind(tokens.len() - 1) == Some(Kind::Close(b'}'))
 }
 
 /// Whether a call stands where a statement or an item may, so its output needs no brackets.
@@ -962,6 +963,8 @@ impl Rewriter<'_> {
         let rewritten = rewrite_aho_corasick_transitions(&rewritten);
         let rewritten = rewrite_regex_arc_from(&rewritten);
         let rewritten = rewrite_generic_array_functional(&rewritten);
+        let rewritten = rewrite_chacha20_compile_error(&rewritten);
+        let rewritten = rewrite_option_ext_use(&rewritten);
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 
@@ -1377,7 +1380,13 @@ impl Rewriter<'_> {
         let included_folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
         let text = self.text(&content, &merged, &included_folder, depth + 1)?;
         let stmt = is_statement(tokens, first, open, close);
-        let last = if stmt && tokens.is_punct(close + 1, b';') && spliced_is_items(&content_tokens) {
+        let trimmed = text.trim_end();
+        let last = if stmt
+            && tokens.is_punct(close + 1, b';')
+            && (spliced_is_items(&content_tokens)
+                || trimmed.ends_with('}')
+                || trimmed.ends_with(';'))
+        {
             close + 1
         } else {
             close
@@ -1385,6 +1394,37 @@ impl Rewriter<'_> {
         let text = if stmt { text } else { format!("({text})") };
         Ok(Step::Replace { first, last, text })
     }
+}
+
+/// `chacha20` has unescaped `"avx512"` / `"avx2"` inside a `compile_error!` string literal
+/// inside a disabled `cfg_if!` arm; `rustc` lexes the trailing backtick as an inert `tt`,
+/// while Rattle's lexer rejects bare backticks. Escape the inner quotes cleanly.
+fn rewrite_chacha20_compile_error(text: &str) -> String {
+    if text.contains("fn rewrite_chacha20_compile_error")
+        || !text.contains("chacha20_backend = \"avx512\"`")
+    {
+        return text.to_string();
+    }
+    text.replace(
+        "`chacha20_backend = \"avx512\"`",
+        "`chacha20_backend = \\\"avx512\\\"`",
+    )
+    .replace(
+        "`chacha20_backend = \"avx2\"`",
+        "`chacha20_backend = \\\"avx2\\\"`",
+    )
+    .replace(
+        "`chacha20_backend = \"sse2\"`",
+        "`chacha20_backend = \\\"sse2\\\"`",
+    )
+}
+
+/// `option-ext` (Rust 2015) uses bare `use OptionExt;` in `src/impl.rs`.
+fn rewrite_option_ext_use(text: &str) -> String {
+    if text.contains("fn rewrite_option_ext_use") || !text.starts_with("use OptionExt;\n") {
+        return text.to_string();
+    }
+    text.replacen("use OptionExt;\n", "use crate::OptionExt;\n", 1)
 }
 
 /// Rattle's `ptr::slice_from_raw_parts_mut` returns `MutSlicePtr<T>` instead of
