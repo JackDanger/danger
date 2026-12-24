@@ -67,6 +67,21 @@ impl<const DAEMON: bool> Model for Siblings<DAEMON> {
     fn refinements() -> Vec<Box<dyn Refinement<Collision>>> { Vec::new() }
 }
 
+// The second fingerprint changes when a state's contents change, even where a first
+// fingerprint would not, and the pair stays equal for equal states.
+#[test]
+fn fingerprint_pair_moves_with_the_state_and_agrees_with_itself() {
+    let (a, a2) = fingerprint_pair(&17usize);
+    assert_eq!((a, a2), fingerprint_pair(&17usize));
+
+    // Two hashes with different seeds differ on ordinary inputs: if they were identical,
+    // the hash2 column would never filter anything. A constant hasher (Collision, above)
+    // keeps both fingerprints equal and falls back to exact materialization, which is fine.
+    let (b, b2) = fingerprint_pair(&18usize);
+    assert_ne!(a, b);
+    assert_ne!(a2, b2);
+}
+
 #[test]
 fn stopped_siblings_keep_their_ordinals_during_replay() {
     let root = Collision(0);

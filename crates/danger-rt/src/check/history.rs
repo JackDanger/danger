@@ -139,29 +139,44 @@ fn mib(name: &str, default: u64) -> io::Result<u64> {
     }
 }
 
+/// The capacity split a discovery-log budget buys: bucket heads, the snapshot-cache tier,
+/// and the record-log blocks. Pure so the split's shape is unit-testable: heads cap at 2^24
+/// (over 130M states at an average chain below eight, past which the budget pays per extra
+/// head more than the buckets save in chain reads), snapshots cap at 32 MiB, and the record
+/// log takes the remainder rounded down to a power of two.
+fn split_budget(bytes: usize) -> (usize, usize, usize, usize) {
+    let per_block = 2 * size_of::<Record>();
+    let buckets = 1usize << (bytes / 32).ilog2().min(24);
+    let cache = (bytes / 3).min(32 * MIB);
+    let room = bytes - cache - buckets * size_of::<Bucket>();
+    let fit = room / per_block;
+    // One block is a power of two not larger than what the room actually
+    // holds or than half the heads; the remainder under one block pair is
+    // the snapshot tier's share.
+    let block = 1usize << fit.max(1).ilog2();
+    let block = block.max(1).min(buckets / 2).min(fit.max(1));
+    // `snapshot` keeps the production semantics: the snapshot tier is the cache's share plus
+    // the slack a block pair leaves, which is what History::new has always set aside.
+    let snapshot = bytes - buckets * size_of::<Bucket>() - block * per_block;
+    (buckets, cache, block, snapshot)
+}
+
 impl History {
     pub fn new() -> io::Result<Self> {
         let bytes = mib("DANGER_STATE_MEMORY_MB", 256 * MIB as u64)?;
         let bytes = usize::try_from(bytes).ok().filter(|n| *n >= MIB)
             .ok_or_else(|| io::Error::other("DANGER_STATE_MEMORY_MB must fit in memory and be at least 1"))?;
-        // Half the budget goes to buckets. Small budgets need a larger
-        // share of snapshots to keep an entire breadth-first layer hot.
-        // Once the cache has 32 MiB, prefer longer in-memory log blocks.
-        // 2^24 buckets (268 MiB of heads) indexes over 130M states at an
-        // average chain below eight; past that, records and snapshots pay
-        // more per extra head than the buckets save in chain reads.
-        let buckets = 1usize << (bytes / 32).ilog2().min(24);
-        let cache = (bytes / 3).min(32 * MIB);
-        let room = bytes - cache - buckets * size_of::<Bucket>();
-        let block = (1usize << (room / (2 * size_of::<Record>())).ilog2()).min(buckets / 2);
+        // Small budgets need a larger share of snapshots to keep a whole
+        // breadth-first layer hot. Once the cache has 32 MiB, prefer longer
+        // in-memory log blocks; the block rounds down to a power of two and
+        // leaves space for more snapshots.
+        let (buckets, cache, block, snapshot) = split_budget(bytes);
         let directory = std::env::var_os("DANGER_STATE_DIR").map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let limit = mib("DANGER_STATE_DISK_MB", u64::MAX)?;
         let mut history = Self::with_settings(block, directory, limit);
         history.buckets = buckets;
-        // Rounding the log block size down to a power of two leaves space
-        // for more snapshots. Larger budgets can grow the cache as well.
-        history.snapshot_bytes = bytes - buckets * size_of::<Bucket>() - block * (2 * size_of::<Record>());
+        history.snapshot_bytes = snapshot;
         Ok(history)
     }
 
@@ -471,6 +486,35 @@ mod tests {
             choice: usize::MAX - 4, pid: 63,
         };
         assert_eq!(Record::decode(&r.encode()), r);
+    }
+
+    #[test]
+    fn budget_split_caps_heads_and_snapshots_and_dumps_the_rest_into_records() {
+        let record = size_of::<Record>();
+        let head = size_of::<Bucket>();
+        // The default 256 MiB budget: 2^23 heads, a 32 MiB snapshot tier, and the record
+        // log rounding down to a power of two for whatever remains.
+        let (buckets, cache, block, snapshot) = split_budget(256 * MIB);
+        assert_eq!(buckets, 1 << 23);
+        assert_eq!(cache, 32 * MIB);
+        assert_eq!(block, 1 << 20);
+        assert_eq!(snapshot, 256 * MIB - buckets * head - block * 2 * record);
+        assert!(snapshot >= 32 * MIB, "the snapshot tier still keeps its cache share");
+
+        // A big budget stops buying heads at 2^24 and lets the record log grow.
+        let (buckets, cache, block, _) = split_budget(2048 * MIB);
+        assert_eq!(buckets, 1 << 24, "the head cap frees the budget for records");
+        assert_eq!(cache, 32 * MIB);
+        assert_eq!(block, 1 << 23, "two record blocks keep a 13M+-state visited set hot");
+
+        // Every budget splits without overrun; the cache share lives inside the snapshot
+        // tier, and heads + blocks + snapshot re-add to the whole.
+        for bytes in [1 * MIB, 8 * MIB, 64 * MIB, 256 * MIB, 2048 * MIB, 8192 * MIB] {
+            let (buckets, cache, block, snapshot) = split_budget(bytes);
+            assert!(buckets <= bytes && cache <= bytes && block >= 1);
+            assert!(snapshot >= cache, "{bytes}");
+            assert_eq!(buckets * head + block * 2 * record + snapshot, bytes, "{bytes}");
+        }
     }
 
     #[test]
