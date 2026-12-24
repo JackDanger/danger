@@ -729,13 +729,17 @@ pub(super) struct Relation<'a> {
 }
 
 impl Comparison {
-    fn flip(self) -> Self {
+    /// Negates one comparison for a per-part `!`: `Eq` ↔ `Ne`, and the
+    /// strict/loose mirror (`Lt` ↔ `Ge`, `Le` ↔ `Gt`). Not the operand
+    /// swap: a reordered relation never negates.
+    fn negate(self) -> Self {
         match self {
-            Comparison::Lt => Comparison::Gt,
-            Comparison::Le => Comparison::Ge,
-            Comparison::Gt => Comparison::Lt,
-            Comparison::Ge => Comparison::Le,
-            other => other,
+            Comparison::Eq => Comparison::Ne,
+            Comparison::Ne => Comparison::Eq,
+            Comparison::Lt => Comparison::Ge,
+            Comparison::Le => Comparison::Gt,
+            Comparison::Gt => Comparison::Le,
+            Comparison::Ge => Comparison::Lt,
         }
     }
 }
@@ -743,7 +747,7 @@ impl Comparison {
 fn parse_alternative<'a>(words: &'a Words<'a>, tokens: &[Token], unsupported: &str) -> Result<Atomic<'a>, String> {
     let tokens = unparen(tokens);
     if tokens.iter().any(|t| t.is("&&") || t.is("||")) {
-        return Err("compound predicates are unsupported by scalar induction".into());
+        return Err("one alternative must be a single comparison: a nested `&&` or `||` does not lower inside a group".into());
     }
     let i = tokens
         .iter()
@@ -862,9 +866,11 @@ struct Mixed<'a> {
     /// bare `word` form carries Comparison::Eq with constant 1 and a bare
     /// `!word` comparison::Eq with constant 0.
     atoms: Vec<(&'a str, &'a Word<'a>, Option<u64>, Comparison, u64)>,
-    /// the group's own invariants listed under `&&` are shared with
-    /// conjunct-shaped mixed forms below (the source group) • one list.
+    /// the group's words in first-seen order: the define-fun's x0..xn.
     words_order: Vec<&'a str>,
+    /// whether the group carried a leading `!`: mixed_obligation then
+    /// renders the define-fun body as the or-of-negated-atoms.
+    negation: bool,
 }
 
 fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, String> {
@@ -947,7 +953,7 @@ fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, 
             (">=", false) | ("<=", true) => Comparison::Ge,
             _ => return Err(MIXED.to_owned()),
         };
-        let comparison = if negated { comparison.flip() } else { comparison };
+        let comparison = if negated { comparison.negate() } else { comparison };
         let name = words
             .keys()
             .copied()
@@ -958,17 +964,9 @@ fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, 
         }
         atoms.push((name, word, mask, comparison, constant));
     }
-    if negation || true {
-        // `!(A && B)` = every atom's comparison flipped? NO — the group
-        // semantics: the source IS the stated conjunction possibly under
-        // a true negation. The define-fun is (or ...) of the negated
-        // atom-comparisons when negation flips the group into or-of-nots.
-        let _ = negation;
-    }
     // The group's define-fun body: the conjunction un-negated, or the
     // disjunction of each atom's negation when the group carried a `!`.
-    let _ = &words_order;
-    Ok(Mixed { atoms, words_order })
+    Ok(Mixed { atoms, words_order, negation })
 }
 
 fn mixed_obligation<'a>(
@@ -1110,11 +1108,6 @@ fn mixed_obligation<'a>(
     })
 }
 
-fn mixed_negation(tokens: &[Token]) -> bool {
-    let strip = unparen(tokens);
-    strip.first().is_some_and(|t| t.is("!"))
-}
-
 fn query_named<'a>(
     words: &'a Words<'a>,
     joints: &[Joint<'a>],
@@ -1127,7 +1120,7 @@ fn query_named<'a>(
         Ok(_) => None,
     };
     if let Some(mixed) = mixed_atoms {
-        return mixed_obligation(&mixed, joints, mixed_negation(tokens), suffix);
+        return mixed_obligation(&mixed, joints, mixed.negation, suffix);
     }
     let atoms = single?;
     // Shared session key: one word for the single-word shape, the sorted
@@ -1598,6 +1591,43 @@ mod tests {
             ("shared aa: u8 = 0; shared bb: u8 = 1; proc p { fetch bb |= 1; } invariant good: bb >= aa;", true),
             ("shared aa: u8 = 0; shared bb: u8 = 0; proc p { fetch bb |= 1; } invariant bad: aa >= bb;", false),
             ("shared aa: u8 = 0; shared bb: u8 = 0; proc p { fetch bb |= 1; } invariant bad: bb <= aa;", false),
+        ] {
+            if !danger_rt::engines::smt_induction::z3_available() {
+                eprintln!("z3 unavailable, skipping live solver cases");
+                return;
+            }
+            let program = parse(src);
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            assert_eq!(findings.len(), 1, "{src}: {findings:?}");
+            let severity = if expect_pass { Severity::Pass } else { Severity::Error };
+            assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_bang_on_one_comparison_negates_once() {
+        // Two bangs at two levels: the inner `!` negates the inner
+        // comparison through the mirror (`b < 1` renders `b >= 1`), and
+        // the group `!` folds the body into the or-of-nots. The
+        // operand-swap read rendered `b > 1` here — the strictness fell
+        // out of the negation.
+        let src = "shared a: u8 = 0; shared b: u8 = 0; proc p { fetch a += 1; } invariant ok: !(a > 0 && !(b < 1));";
+        let program = parse(src);
+        let lowering = lower_program(&program).unwrap();
+        let cap = query_named(&lowering.words, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
+        assert!(cap.declarations.contains("(not (bvugt x0 (_ bv0 8)))"), "{}", cap.declarations);
+        assert!(cap.declarations.contains("(not (bvuge x1 (_ bv1 8)))"), "{}", cap.declarations);
+        assert!(!cap.declarations.contains("bvugt x1"), "{}", cap.declarations);
+    }
+
+    #[test]
+    fn the_mixed_per_part_bang_polarity_matches_the_truth() {
+        // `!(a > 0 && !(b < 1))` reads `a == 0 || b < 1`: the truth
+        // proves over the model's steps, and the false base refuses —
+        // the swapped-read negation certified the false one instead.
+        for (src, expect_pass) in [
+            ("shared a: u8 = 0; shared b: u8 = 0; proc p { } invariant ok: !(a > 0 && !(b < 1));", true),
+            ("shared a: u8 = 1; shared b: u8 = 1; proc p { fetch a += 1; } invariant bad: !(a > 0 && !(b < 1));", false),
         ] {
             if !danger_rt::engines::smt_induction::z3_available() {
                 eprintln!("z3 unavailable, skipping live solver cases");
