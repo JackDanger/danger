@@ -4,8 +4,9 @@ set -euo pipefail
 usage="usage: scripts/aarch64-rattle.sh --rattle COMPILER --sources RATTLE_DIR --mir-llvm DIR --output DIR
 
 Builds the fork's compiler for AArch64 Linux, as docs/aarch64-host.md describes, and writes it to
-DIR/rattle, a static aarch64-unknown-linux-musl executable. It runs on an x86-64 host with the
-fork's trusted checkout:
+DIR/rattle, a static aarch64-unknown-linux-musl executable. It runs on an x86-64 host, or on an
+AArch64 host with the MIR-writing compiler under RUN_UNDER (qemu-x86_64-static), with the fork's
+trusted checkout (the 0.1.27 release toolchain was built on an AArch64 host):
   1. COMPILER, the x86-64 rattle, writes the MIR of every crate below compiler/cli/rattle, in the
      bootstrap's order, and antt.shims for compiler/antt.
   2. DIR's mir-llvm, built, emits the whole compiler for AArch64 with --hosted and --shims, and
@@ -13,8 +14,9 @@ fork's trusted checkout:
   3. Cargo builds the fork's bootstrap/image for aarch64-unknown-linux-musl around that object.
 RATTLE_DIR is the checkout's rattle/ folder, after a bootstrap has written its generated crates
 under build/. The script writes nothing there: its Cargo workspace and target are under DIR.
-mir-llvm needs --hosted and --shims, which docs/aarch64-host.md specifies; until it has them the
-script stops before step 1 and says so. A function that mir-llvm would stub fails the build.
+mir-llvm needs --hosted and --shims and the hosted runtime, which docs/aarch64-host.md
+describes; the script stops before step 1 if its copy of mir-llvm predates them. A function that
+mir-llvm would stub fails the build.
   MIR_LLVM_TOOL  the mir-llvm executable (default DIR/target/release/mir-llvm)
   CLANG   the clang that compiles the IR (default clang-19)
   LLD     the linker that joins the objects (default ld.lld)"

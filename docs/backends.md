@@ -64,7 +64,9 @@ stack bounds in `variadic_slot` and the success bound in `descriptor_result`.
 
 ## Install the prebuilt Rattle + LLVM toolchain
 
-On Apple Silicon macOS (`aarch64-apple-darwin`) and Linux x86-64 (`x86_64-unknown-linux-gnu`), you do not need to bootstrap Rattle from source:
+On Apple Silicon macOS (`aarch64-apple-darwin`), Linux x86-64 (`x86_64-unknown-linux-gnu`) and
+Linux aarch64 (`aarch64-unknown-linux-gnu`, from release 0.1.27 on), you do not need to bootstrap
+Rattle from source:
 
 ```sh
 danger toolchain install

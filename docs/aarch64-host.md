@@ -26,25 +26,34 @@ Once the compiler exists, `danger fast` (Rattle's ARM64 back end) and `danger bu
 mir-llvm, `clang-19 -O3` and lld) find it in `build/aarch64/` with no settings, and both build for
 the host by default. The compiler is a dev build that no theorem covers. Proofs still need x86-64.
 
-The rest of this page is the earlier mir-llvm route for the compiler itself, which an x86-64 host
-drives.
+The rest of this page describes the mir-llvm route for the compiler itself, which an x86-64 host
+drives, or an AArch64 host under `RUN_UNDER=qemu-x86_64-static` for the MIR-writing steps.
 
 ## The mir-llvm route
 
-The fork's compiler, `rattle`, is built by Rattle's own back end, which emits x86-64 Linux only.
-So the AArch64 archive has had no `rattle`, no standard library MIR and no `danger-fork`: on an
-AArch64 machine `danger` checks programs and builds them with rustc, and nothing more.
+It builds `rattle` for `aarch64-unknown-linux-gnu` through mir-llvm: the route user programs
+already take to AArch64. `rattle mir` writes each crate's MIR. `tools/mir-llvm` turns the whole
+program's MIR into LLVM IR, and `clang-19 --target=aarch64` compiles it. No new back end is
+needed. `danger`, `danger-rt` and mir-llvm are Rust crates, which cargo already builds for
+AArch64 (`scripts/release.sh`). Only the compiler takes the new route.
 
-This page describes how to build `rattle` for `aarch64-unknown-linux-gnu`. The route is the one
-user programs already take to AArch64. `rattle mir` writes each crate's MIR. `tools/mir-llvm`
-turns the whole program's MIR into LLVM IR, and `clang-19 --target=aarch64` compiles it. No new
-back end is needed. `danger`, `danger-rt` and mir-llvm are Rust crates, which cargo already builds
-for AArch64 (`scripts/release.sh`). Only the compiler takes the new route.
+## Built: the mir-llvm route too
 
-Nothing here has been built. [scripts/aarch64-rattle.sh](../scripts/aarch64-rattle.sh) is the
-build. It refuses to start until mir-llvm has the two additions below, and it says which one is
-missing. [scripts/aarch64-smoke.sh](../scripts/aarch64-smoke.sh) is the qemu smoke test.
-`scripts/release.sh --aarch64-rattle` puts the result into the AArch64 archive.
+The 0.1.27 release's `danger-rattle-0.1.27-aarch64-unknown-linux-gnu.tar.gz` came out of this
+route, on an AArch64 machine: the released 0.1.26 x86-64 compiler wrote the MIR under
+`RUN_UNDER=qemu-x86_64-static`, and [scripts/aarch64-rattle.sh](../scripts/aarch64-rattle.sh)
+drove mir-llvm, clang-19 and lld natively. Three build-tool fixes keep the route reproducible;
+they are on `main`:
+
+- `tools/mir-llvm/shard-ll.py` doubled `external` on the one global whose linkage is already
+  external, so every non-zero shard failed to compile.
+- `bootstrap/for-musl.sh` forced host-side rustc jobs onto `x86_64-unknown-linux-musl`; it picks
+  the host's own musl triple now.
+- `bootstrap/image/main.rs` compiles `memory.rs`, which rewrites musl's `memcpy` family with
+  x86-64 SIMD, on x86_64 only; an AArch64 image keeps musl's own aarch64 implementations.
+
+[scripts/aarch64-smoke.sh](../scripts/aarch64-smoke.sh) is the smoke test. `scripts/release.sh`
+puts the result into the AArch64 archive.
 
 ## How the x86-64 compiler is linked
 
@@ -82,10 +91,13 @@ is x86-64's: `rax` to `r9` for results of up to 56 bytes, and `r11` for a large 
 The result is a static `aarch64-unknown-linux-musl` executable. It runs on any AArch64 Linux, as
 the archive's name, `aarch64-unknown-linux-gnu`, promises.
 
-## What mir-llvm lacks
+## What the mir-llvm emit needed
 
-These were found by reading the fork's `fork/danger` branch. They are the work that comes before
-the script can run.
+Reading the fork's earlier state found these five. Items 1 and 2 shipped before 0.1.27: the
+released build emitted the whole compiler with `--hosted --shims` and no stubs, and the shipped
+compiler runs programs with foreign calls. Item 3 is partially mapped: several calls still have
+no AArch64 number, and the emit refuses any of them the compiler then reaches. Items 4 and 5
+stand.
 
 1. **Foreign calls.** A call to a function with no MIR becomes a stub that calls
    `rattle_unsupported`: `stub_text` in `src/emit.rs`. mir-llvm decodes each unit's `foreign`
@@ -146,7 +158,8 @@ the script can run.
 5. **antt, as Rust.** antt builds for AArch64 already:
    - its two `target_arch = "x86_64"` uses have fallbacks: `antt/kernels/judge/src/raw.rs`'s
      prefetch, and the SHA-NI path in `antt/third_party/sha2/crates/antt-appendvec/src/sha_ni.rs`;
-   - `bootstrap/for-musl.sh` adds an x86-64 target only to a rustc invocation that has none;
+   - `bootstrap/for-musl.sh` adds the host's own musl target only to a rustc invocation that has
+     none;
    - the toolchain needs `rustup target add aarch64-unknown-linux-musl`.
 
 There is no `asm fn` in the compiler or the library outside tests, so there is no machine code
@@ -154,15 +167,15 @@ to port.
 
 ## What the AArch64 toolchain does
 
-It does:
-- `danger-fork check`, natively. `rattle mir --danger-model` and `rattle interpret --explore`
-  are target-independent.
-- `danger-fork build` and `danger build --backend llvm`, unproved. `rattle mir`, mir-llvm and
-  clang build for the machine itself.
+It does, as the 0.1.27 archive shows:
+- `danger check` fails `peterson.dg` with the variant `bug` and passes it without, and
+  `rattle mir --danger-model` writes a model's MIR natively. That is how the packaged toolchain
+  prebuilds and re-verifies its standard library.
+- `danger build --backend llvm` builds and runs for the machine itself.
+- `danger build --backend rattle` and `--backend rattle-o3` also build and run for `--target
+  aarch64`: the fork's own back ends emit AArch64 too.
 
 It does not:
-- **Rattle's own back ends.** `rattle` and `rattle-o3` emit x86-64 only, so on AArch64 they are
-  cross-compilers and `danger` refuses them.
 - **Verdicts.** The AArch64 archive has no proof kits. A kit pins the compiler that Bazel's
   library proofs ran with, which is the bootstrap's x86-64 `rattle`. An AArch64 `rattle` is a
   different executable of the same sources, compiled by mir-llvm and LLVM rather than by Rattle's
