@@ -65,7 +65,7 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
     let mut grouped: Grouped = BTreeMap::new();
     for (k, inv) in program.invariants.iter().enumerate() {
         let parts = conjoined(&inv.expr);
-        let key = match query_named(&lowering.words, &lowering.joints, &parts[0].1, "inv") {
+        let key = match query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &parts[0].1, "inv") {
             Ok(obligation) => obligation.key,
             Err(reason) => {
                 let line = inv.expr.first().map(|t| t.line);
@@ -96,7 +96,8 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
                 } else {
                     part_name(*k, *j)
                 };
-                query_named(&lowering.words, &lowering.joints, part, &name).map(|obligation| (*inv, obligation))
+                query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, part, &name)
+                    .map(|obligation| (*inv, obligation))
             })
             .collect::<Result<Vec<_>, String>>();
         let named = match named {
@@ -210,12 +211,52 @@ pub(super) type Words<'a> = BTreeMap<&'a str, Word<'a>>;
 /// applies each recorded joint exactly as written and never splits it.
 pub(super) type Joint<'a> = BTreeMap<&'a str, Update>;
 
-/// Everything the induction queries need: the scalar words, plus the
+/// Everything the induction queries need: the scalar words, the
 /// per-statement joint writes that the multi-word predicates' transition
-/// relation is built from.
+/// relation is built from, and the model's pure-scalar `fn` views.
 pub(super) struct Lowering<'a> {
     pub words: Words<'a>,
     pub joints: Vec<Joint<'a>>,
+    pub pure_fns: PureFns,
+}
+
+/// The model's pure-scalar `fn` items: `fn NAME(w: PRIM) -> PRIM2 { expr }`
+/// whose body names only the parameter, numerals and `- + * / %` — the
+/// packed-word derived views (`state_of`, `attempts_of`). The parameter
+/// name is kept with the body so a call site renders the view over its
+/// argument's rendered term.
+pub(super) type PureFns = BTreeMap<String, (String, Vec<Token>)>;
+
+/// The tracked locals a proc binds: `let w: u64 = load row;` binds a name
+/// to the word it read (the snapshot the rendered statements read), and
+/// `let r = expr;` binds to the rhs's own tokens (rendered again at use).
+#[derive(Clone, Debug)]
+pub(super) enum LocalVal {
+    Word(String),
+    Expr(Tokens),
+}
+
+/// A rendered operand tree for a state-dependent store rhs or a
+/// helper-call argument. `Self_` reads the written word's own pre-state;
+/// a helper `fn`'s body renders INLINE (no call remains in the SMT).
+#[derive(Clone, Debug)]
+pub(super) enum PureTerm {
+    /// The written word's own pre-state.
+    Self_,
+    Num(u64),
+    /// Flat binary `bvadd`/`bvsub`/`bvmul`/`bvudiv`/`bvurem` over rendered
+    /// sub-terms (unsigned reads for the packed-word shape the helpers
+    /// carry; nothing here goes negative under the port's state laws).
+    Rf(Bop, Box<PureTerm>, Box<PureTerm>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Bop {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
 }
 
 // The solver and AnTT use these same checked bit patterns and transitions.
@@ -227,11 +268,17 @@ pub(super) struct Word<'a> {
     pub writes: Vec<Update>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+#[derive(Debug)]
 pub(super) enum Update {
     Set(u64),
     Fetch(FetchOp, u64),
     Cas(u64, u64),
+    /// A state-dependent store: the rhs's rendered operand tree over the
+    /// written word's own pre-state (`PureTerm::Self_`). Only a pure
+    /// function of the word itself renders — any other word read refuses
+    /// the model.
+    Expr(PureTerm),
 }
 
 pub(super) struct Predicate<'a> {
@@ -239,6 +286,9 @@ pub(super) struct Predicate<'a> {
     pub mask: Option<u64>,
     pub constant: u64,
     pub comparison: Comparison,
+    /// A helper-`fn` view read: the predicate compares the rendered call
+    /// (`state_of(row)`) rather than the word directly.
+    pub view: Option<&'a (String, Vec<Token>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -283,9 +333,31 @@ impl Word<'_> {
         Ok(value as u64)
     }
 
-    fn record(&mut self, op: &Op) -> Result<Option<Update>, String> {
+    fn record(
+        &mut self,
+        op: &Op,
+        own: &str,
+        locales: &BTreeMap<String, LocalVal>,
+        pure_fns: &PureFns,
+        region: bool,
+    ) -> Result<Option<Update>, String> {
         let update = match op {
-            Op::Store { value, .. } | Op::Swap { value, .. } => Update::Set(self.literal(value)?),
+            Op::Store { value, .. } | Op::Swap { value, .. } => {
+                match self.literal(value) {
+                    Ok(constant) => Update::Set(constant),
+                    // A non-literal rhs is a pure function of the written
+                    // word itself — the packed-word writer shape (`store
+                    // row = attempts_of(w) * 6 + 4;` with `w` bound by
+                    // `load row`). Anything else refuses out of the
+                    // fragment.
+                    Err(why) => match pure_word_term(value, locales, pure_fns, self.prim, self.bits, own, region) {
+                        Ok(term) => Update::Expr(term),
+                        Err(_) => {
+                            return Err(why);
+                        }
+                    },
+                }
+            }
             // Atomic fetch arithmetic wraps, including every successful checked
             // model step. Inductiveness does not prove overflow freedom.
             Op::Fetch { kind, value, .. } => Update::Fetch(*kind, self.literal(value)?),
@@ -293,7 +365,7 @@ impl Word<'_> {
             Op::Load { until: None, .. } => return Ok(None),
             _ => return Err("unsupported atomic operation".into()),
         };
-        self.writes.push(update);
+        self.writes.push(update.clone());
         Ok(Some(update))
     }
 }
@@ -320,12 +392,14 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
     }
     // A `use` item only names a type the element code needs (the lock's
     // std::sync::Mutex is the one that appears); it cannot touch the
-    // proof state, so it does not gate the lowering.
-    let non_use_items = program
-        .rust_items
-        .iter()
-        .filter(|item| !matches!(item.body.as_slice(), [t0, rest @ ..] if t0.is("use")))
-        .count();
+    // proof state, so it does not gate the lowering. A pure-scalar `fn`
+    // wraps one parameter's `- + * / %` arithmetic over numerals — a
+    // derived view whose call sites (stores, invariant atoms) the
+    // induction renders into SMT. Its body shape is validated in the
+    // collection below, and every shape-invalid `fn` (ops over state
+    // words, `aux` blocks, statements) stays OUT of the map, gating the
+    // model: the accepted fragment fails closed.
+    let pure_fns = collect_pure_fns(&program.rust_items);
     // A model with `spec`/`refines` machines still lowers: the induction
     // covers the MODEL's own invariants (the spec's obligations ride the
     // pair machinery separately), so a refinement and an inductive proof
@@ -337,7 +411,9 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
             program.params[0].name
         ));
     }
-    if non_use_items > 0
+    if !program.rust_items.iter().all(|item| {
+        item.keyword == "use" || item.name.as_deref().is_some_and(|name| pure_fns.contains_key(name))
+    })
         || !program.transitions.is_empty()
         || !program.monitors.is_empty()
         || !program.bindings.is_empty()
@@ -415,9 +491,65 @@ pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[
         if proc.mailbox.is_some() {
             return Err("mailboxes are unsupported".into());
         }
-        lower_statements(&proc.body, &mut words, &info.real_locals, &ghosts, &mut joints, &declared, &active)?;
+        // The tracked locals are per proc: names never share across procs.
+        let mut locales: BTreeMap<String, LocalVal> = BTreeMap::new();
+        lower_statements(
+            &proc.body,
+            &mut words,
+            &info.real_locals,
+            &ghosts,
+            &mut joints,
+            &declared,
+            &active,
+            &mut locales,
+            &pure_fns,
+            false,
+        )?;
     }
-    Ok(Lowering { words, joints })
+    Ok(Lowering { words, joints, pure_fns })
+}
+
+/// Collects the model's pure-scalar `fn` views. The accepted shape:
+/// `fn NAME(w: PRIM) -> PRIM2 { <expr> }` whose body is one parameter's
+/// arithmetic over numerals and `- + * / %`, optionally parenthesized and
+/// closed by one `as`-cast (the `usize` reads). Anything else about the
+/// item leaves it out, and the rust-items gate refuses the model.
+fn collect_pure_fns(items: &[crate::ast::RustItem]) -> PureFns {
+    let mut pure_fns = PureFns::new();
+    for item in items {
+        if item.keyword != "fn" {
+            continue;
+        }
+        let Some(name) = item.name.as_deref() else { continue };
+        let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
+        let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { continue };
+        if close <= open + 1 {
+            continue;
+        }
+        let inner = &item.body[open + 1..close];
+        // A trailing cast (`(w % 5) as usize`) belongs to the view's own
+        // return type: the call site renders over the written word's
+        // declared width instead.
+        let mut toks = inner;
+        if toks.len() >= 2 && toks[toks.len() - 2].is("as") {
+            toks = &toks[..toks.len() - 2];
+        }
+        // The parameter name: the identifier right after `(`.
+        let Some(paren) = item.body.iter().position(|t| t.is("(")) else { continue };
+        let Some(param_tok) = item.body.get(paren + 1) else { continue };
+        if !param_tok.is_ident() {
+            continue;
+        }
+        let param = param_tok.text.clone();
+        let ok = toks.iter().all(|t| {
+            t.kind == crate::lexer::Kind::Literal || t.kind == crate::lexer::Kind::Punct || t.text == param
+        });
+        if !ok || toks.is_empty() {
+            continue;
+        }
+        pure_fns.insert(name.to_owned(), (param, toks.to_owned()));
+    }
+    pure_fns
 }
 
 fn lower_statements<'a>(
@@ -428,15 +560,48 @@ fn lower_statements<'a>(
     joints: &mut Vec<Joint<'a>>,
     declared: &BTreeSet<String>,
     active: &BTreeSet<String>,
+    locales: &mut BTreeMap<String, LocalVal>,
+    pure_fns: &PureFns,
+    region: bool,
 ) -> Result<(), String> {
     for stmt in stmts {
+        // A tracked `let` binds its read (`let w: u64 = load row;`) or its
+        // rhs's own tokens (`let r = attempts_of(w) - 1;`) and leaves no
+        // op behind. The flattening hazard — a name the branches bind
+        // differently — refuses: the same name must bind the same shape
+        // everywhere, or the folded branches desiccate a stale snapshot.
+        if let StmtKind::Let { name, aux: false, rhs, .. } = &stmt.kind {
+            let value = match rhs {
+                Rhs::Expr(tokens) => LocalVal::Expr(tokens.clone()),
+                Rhs::Op(op) => match op.place() {
+                    Some(place) if place.index.is_none() => LocalVal::Word(place.name.clone()),
+                    _ => return Err(format!("unsupported statement at line {}", stmt.line)),
+                },
+            };
+            if let Some(existing) = locales.get(name) {
+                if !same_local(existing, &value) {
+                    return Err(format!(
+                        "line {}: the tracked name `{name}` binds differently across branches",
+                        stmt.line
+                    ));
+                }
+            }
+            locales.insert(name.clone(), value);
+            // A load-source read still records the op itself (a load writes
+            // no joint, so nothing lands); a fetch/swap/cas let records its
+            // word's update exactly as the statement did.
+            if let Rhs::Op(op) = rhs {
+                leaf_op(stmt.line, op, words, locales, pure_fns, joints, region)?;
+            }
+            continue;
+        }
         let op = match &stmt.kind {
             // Control flow is forgotten: every branch's updates join the
             // transition relation, so a pass covers the model and every
             // variant it can gate. Statements that only observe (an `aux`
             // assertion) and labels contribute nothing.
             StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
-                lower_statements(body, words, locals, ghosts, joints, declared, active)?;
+                lower_statements(body, words, locals, ghosts, joints, declared, active, locales, pure_fns, region)?;
                 continue;
             }
             StmtKind::If { cond, then, otherwise } => {
@@ -447,17 +612,17 @@ fn lower_statements<'a>(
                 // before.
                 match variant_side(cond, declared, active) {
                     Some(true) => {
-                        lower_statements(then, words, locals, ghosts, joints, declared, active)?;
+                        lower_statements(then, words, locals, ghosts, joints, declared, active, locales, pure_fns, region)?;
                     }
                     Some(false) => {
                         if let Some(otherwise) = otherwise {
-                            lower_statements(otherwise, words, locals, ghosts, joints, declared, active)?;
+                            lower_statements(otherwise, words, locals, ghosts, joints, declared, active, locales, pure_fns, region)?;
                         }
                     }
                     None => {
-                        lower_statements(then, words, locals, ghosts, joints, declared, active)?;
+                        lower_statements(then, words, locals, ghosts, joints, declared, active, locales, pure_fns, region)?;
                         if let Some(otherwise) = otherwise {
-                            lower_statements(otherwise, words, locals, ghosts, joints, declared, active)?;
+                            lower_statements(otherwise, words, locals, ghosts, joints, declared, active, locales, pure_fns, region)?;
                         }
                     }
                 }
@@ -465,7 +630,7 @@ fn lower_statements<'a>(
             }
             StmtKind::Match { arms, .. } => {
                 for (_, body) in arms {
-                    lower_statements(body, words, locals, ghosts, joints, declared, active)?;
+                    lower_statements(body, words, locals, ghosts, joints, declared, active, locales, pure_fns, region)?;
                 }
                 continue;
             }
@@ -473,41 +638,78 @@ fn lower_statements<'a>(
                 // The region's ops join the same transition relation; the
                 // relation's forgetting admits extra interleavings inside
                 // the region, never fewer than the explorer's steps.
-                lower_statements(body, words, locals, ghosts, joints, declared, active)?;
+                // INSIDE the region the tracked locals' reads are snapshots
+                // over the region's own entry state: the whole block moves
+                // atomically, no other statement can step between the bind
+                // and its use.
+                lower_statements(body, words, locals, ghosts, joints, declared, active, locales, pure_fns, true)?;
                 continue;
             }
             StmtKind::Aux(tokens) => {
-                lower_aux_block(tokens, words, ghosts, joints).map_err(|e| format!("line {}: {e}", stmt.line))?;
+                lower_aux_block(tokens, words, ghosts, joints, locales, pure_fns, region)
+                    .map_err(|e| format!("line {}: {e}", stmt.line))?;
                 continue;
             }
             StmtKind::Label(_) => continue,
             StmtKind::Break | StmtKind::Continue | StmtKind::Return => continue,
             StmtKind::Assign { name, op } if locals.contains(name) => op,
-            StmtKind::OpStmt(op) | StmtKind::Let { aux: false, rhs: Rhs::Op(op), .. } => op,
+            StmtKind::OpStmt(op) => op,
             _ => return Err(format!("unsupported statement at line {}", stmt.line)),
         };
-        if matches!(op, Op::Fence) {
-            continue;
-        }
-        let place = op
-            .place()
-            .filter(|p| p.index.is_none())
-            .ok_or_else(|| format!("expected a scalar atomic operation at line {}", stmt.line))?;
-        let name = words
-            .keys()
-            .copied()
-            .find(|k| *k == place.name.as_str())
-            .ok_or_else(|| format!("unknown word `{}`", place.name))?;
-        let word = words.get_mut(place.name.as_str()).ok_or_else(|| format!("unknown word `{}`", place.name))?;
-        let update = word.record(op).map_err(|e| format!("line {}: {e}", stmt.line))?;
-        if let Some(update) = update {
-            // One leaf statement is one joint write: every op in the model
-            // is its own atomic step here, and the relational transition
-            // adds each recorded joint as a unit.
-            joints.push([(name, update)].into_iter().collect());
-        }
+        leaf_op(stmt.line, op, words, locales, pure_fns, joints, region)?;
     }
     Ok(())
+}
+
+/// One leaf statement's write: the scalar-place resolution, the word's
+/// record (its own pure-view fallback on a non-literal store), and the
+/// statement's own one-write joint push. Shared with the tracked `let`'s
+/// load/ops flow so both statement shapes lower the same op once.
+#[allow(clippy::too_many_arguments)]
+fn leaf_op<'a>(
+    line: u32,
+    op: &Op,
+    words: &mut Words<'a>,
+    locales: &BTreeMap<String, LocalVal>,
+    pure_fns: &PureFns,
+    joints: &mut Vec<Joint<'a>>,
+    region: bool,
+) -> Result<(), String> {
+    if matches!(op, Op::Fence) {
+        return Ok(());
+    }
+    let place = op
+        .place()
+        .filter(|p| p.index.is_none())
+        .ok_or_else(|| format!("expected a scalar atomic operation at line {line}"))?;
+    let name = words
+        .keys()
+        .copied()
+        .find(|k| *k == place.name.as_str())
+        .ok_or_else(|| format!("unknown word `{}`", place.name))?;
+    let word = words
+        .get_mut(place.name.as_str())
+        .ok_or_else(|| format!("unknown word `{}`", place.name))?;
+    let update = word
+        .record(op, name, locales, pure_fns, region)
+        .map_err(|e| format!("line {line}: {e}"))?;
+    if let Some(update) = update {
+        // One leaf statement is one joint write: every op in the model
+        // is its own atomic step here, and the relational transition
+        // adds each recorded joint as a unit.
+        joints.push([(name, update)].into_iter().collect());
+    }
+    Ok(())
+}
+
+/// Whether two tracked-local bindings name the same source read (the
+/// branches bind identically — the flattening hazard's own check).
+fn same_local(existing: &LocalVal, fresh: &LocalVal) -> bool {
+    match (existing, fresh) {
+        (LocalVal::Word(a), LocalVal::Word(b)) => a == b,
+        (LocalVal::Expr(a), LocalVal::Expr(b)) => tokens_text(a) == tokens_text(b),
+        _ => false,
+    }
 }
 
 /// The only `aux { .. }` content induction accepts: whole statements of the
@@ -523,6 +725,9 @@ fn lower_aux_block<'a>(
     words: &mut Words<'a>,
     ghosts: &BTreeSet<String>,
     joints: &mut Vec<Joint<'a>>,
+    locales: &BTreeMap<String, LocalVal>,
+    pure_fns: &PureFns,
+    region: bool,
 ) -> Result<(), String> {
     let unsupported = "unsupported update in an aux block (a scalar ghost with an in-range literal is the accepted fragment)".to_owned();
     // The whole block is one statement, so all its ghost writes are one
@@ -565,7 +770,9 @@ fn lower_aux_block<'a>(
         let word = words
             .get_mut(name.text.as_str())
             .ok_or_else(|| format!("line {}: unknown ghost `{}`", line, name.text))?;
-        let update = word.record(&op).map_err(|e| format!("line {}: {e}", line))?;
+        let update = word
+            .record(&op, word_name, locales, pure_fns, region)
+            .map_err(|e| format!("line {}: {e}", line))?;
         if let Some(update) = update {
             group.insert(word_name, update);
         }
@@ -683,32 +890,80 @@ pub(super) fn antt_compare_group(group: &[Predicate<'_>]) -> String {
 }
 
 /// One comparison side after the structure check: a word (kept with its
-/// map key and its optional mask) or a literal token run waiting for the
-/// pair's width.
+/// map key, its optional mask and an optional helper-`fn` view) or a
+/// literal token run waiting for the pair's width.
 #[derive(Clone)]
 enum Side<'a> {
-    Word { name: &'a str, word: &'a Word<'a>, mask: Option<u64> },
+    Word {
+        name: &'a str,
+        word: &'a Word<'a>,
+        mask: Option<u64>,
+        view: Option<&'a (String, Vec<Token>)>,
+    },
     Literal { tokens: Tokens },
 }
 
-fn parse_side<'a>(words: &'a Words<'a>, side: &[Token], unsupported: &str) -> Result<Side<'a>, String> {
+fn parse_side<'a>(
+    words: &'a Words<'a>,
+    pure_fns: &'a PureFns,
+    side: &[Token],
+    unsupported: &str,
+) -> Result<Side<'a>, String> {
     let side = unparen(side);
     let Some((t, rest)) = side.split_first() else {
         return Err(unsupported.to_owned());
     };
     if t.is_ident() {
-        let word = words.get(t.text.as_str()).ok_or_else(|| unsupported.to_owned())?;
-        let mask = match rest {
-            [] => None,
-            [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
-            _ => return Err(unsupported.to_owned()),
-        };
-        let name = words
-            .keys()
-            .copied()
-            .find(|key| *key == t.text.as_str())
-            .ok_or_else(|| unsupported.to_owned())?;
-        return Ok(Side::Word { name, word, mask });
+        if let Some(word) = words.get(t.text.as_str()) {
+            let name = words
+                .keys()
+                .copied()
+                .find(|k| *k == t.text.as_str())
+                .ok_or_else(|| unsupported.to_owned())?;
+            let mask = match rest {
+                [] => None,
+                [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
+                _ => return Err(unsupported.to_owned()),
+            };
+            return Ok(Side::Word { name, word, mask, view: None });
+        }
+        if let Some(view_entry) = pure_fns.get(t.text.as_str()) {
+            // A pure-scalar view's own body shape rides in the map entry:
+            // both the invariant-side parse and the render read the same
+            // skeleton, and the render passes the parameter through.
+            // Not a word: a helper-`fn` view read (`state_of(row) <= 3`).
+            // The call reads ONE word — its parameter's argument — and the
+            // view's skeleton renders over that word's own pre-state.
+            let [view @ .., close] = rest else {
+                return Err(unsupported.to_owned());
+            };
+            if !close.is(")") || view.is_empty() || !view[0].is("(") {
+                return Err(unsupported.to_owned());
+            }
+            let arg = unparen(&view[1..]);
+            if arg.len() != 1 || !arg[0].is_ident() {
+                return Err(unsupported.to_owned());
+            }
+            let word = words.get(arg[0].text.as_str()).ok_or_else(|| unsupported.to_owned())?;
+            let name = words
+                .keys()
+                .copied()
+                .find(|k| *k == arg[0].text.as_str())
+                .ok_or_else(|| unsupported.to_owned())?;
+            // The view's own: the helper's return type vs the arg word's —
+            // the view's body renders at the WORD's declared width, so the
+            // parameter's shape rides along and nothing checks a mismatch
+            // here (a wrong-typed call cannot compile in the model's own
+            // checker).
+            let tail = &rest[view.len() + 1..];
+            let mask = match tail {
+                [] => None,
+                [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
+                _ => return Err(unsupported.to_owned()),
+            };
+            return Ok(Side::Word { name, word, mask, view: Some(view_entry) });
+        }
+        return Err(unsupported.to_owned());
     }
     Ok(Side::Literal { tokens: side.to_owned() })
 }
@@ -744,7 +999,12 @@ impl Comparison {
     }
 }
 
-fn parse_alternative<'a>(words: &'a Words<'a>, tokens: &[Token], unsupported: &str) -> Result<Atomic<'a>, String> {
+fn parse_alternative<'a>(
+    words: &'a Words<'a>,
+    pure_fns: &'a PureFns,
+    tokens: &[Token],
+    unsupported: &str,
+) -> Result<Atomic<'a>, String> {
     let tokens = unparen(tokens);
     if tokens.iter().any(|t| t.is("&&") || t.is("||")) {
         return Err("one alternative must be a single comparison: a nested `&&` or `||` does not lower inside a group".into());
@@ -763,26 +1023,41 @@ fn parse_alternative<'a>(words: &'a Words<'a>, tokens: &[Token], unsupported: &s
         (">=", false) | ("<=", true) => Comparison::Ge,
         _ => unreachable!("the position pass matched one of these operators"),
     };
-    let lhs = parse_side(words, &tokens[..i], unsupported)?;
-    let rhs = parse_side(words, &tokens[i + 1..], unsupported)?;
+    let lhs = parse_side(words, pure_fns, &tokens[..i], unsupported)?;
+    let rhs = parse_side(words, pure_fns, &tokens[i + 1..], unsupported)?;
     match (lhs, rhs) {
-        (Side::Word { word, mask, .. }, Side::Literal { tokens: constant }) => {
+        (Side::Word { word, mask, view, .. }, Side::Literal { tokens: constant }) => {
             Ok(Atomic::OneWord(Predicate {
                 word,
                 mask,
+                view,
                 constant: word.literal(&constant)?,
                 comparison: compare(false),
             }))
         }
-        (Side::Literal { tokens: constant }, Side::Word { word, mask, .. }) => {
+        (Side::Literal { tokens: constant }, Side::Word { word, mask, view, .. }) => {
             Ok(Atomic::OneWord(Predicate {
                 word,
                 mask,
+                view,
                 constant: word.literal(&constant)?,
                 comparison: compare(true),
             }))
         }
-        (Side::Word { name: n0, word: w0, mask: m0 }, Side::Word { name: n1, word: w1, mask: m1 }) => {
+        (
+            Side::Word {
+                name: n0,
+                word: w0,
+                mask: m0,
+                view: v0,
+            },
+            Side::Word {
+                name: n1,
+                word: w1,
+                mask: m1,
+                view: v1,
+            },
+        ) if v0.is_none() && v1.is_none() => {
             // Canonical order is the sorted pair, so `x >= y` and `y <= x`
             // name one obligation shape. The comparison is the operator as
             // written over the parsed operands, flipped exactly once when
@@ -806,22 +1081,33 @@ fn parse_alternative<'a>(words: &'a Words<'a>, tokens: &[Token], unsupported: &s
             };
             Ok(Atomic::Relation(Relation { words: pair, masks, comparison: written }))
         }
+        // A residual word-vs-word comparison carries a helper view on one
+        // side: the fragment's relations are the words' own states; the
+        // view's cross-word refusal already stopped plain reads.
+        (Side::Word { .. }, Side::Word { .. }) => {
+            Err("a helper-call side must be accompanied by a literal side in this fragment".to_owned())
+        }
         (Side::Literal { .. }, Side::Literal { .. }) => Err(unsupported.to_owned()),
     }
 }
 
 /// Groups an invariant's `||` alternatives. Two shapes are accepted,
-/// uniformly: every alternative compares ONE word with a literal (as
-/// before, the define-fun reads one word's state), or every alternative
-/// compares the SAME canonical pair of words (the define-fun reads the
-/// pair; the transition is the model's joint statement writes).
-pub(super) fn parse_group<'a>(words: &'a Words<'a>, tokens: &'a [Token]) -> Result<Vec<Atomic<'a>>, String> {
+/// uniformly: every alternative compares ONE word (optionally under a
+/// helper view) with a literal, or every alternative compares the SAME
+/// canonical pair of words (the define-fun reads the pair; the transition
+/// is the model's joint statement writes).
+pub(super) fn parse_group<'a>(
+    words: &'a Words<'a>,
+    pure_fns: &'a PureFns,
+    tokens: &'a [Token],
+) -> Result<Vec<Atomic<'a>>, String> {
     let alternatives = crate::sugar::split_top(tokens, "||");
     let disjoined = alternatives.len() > 1;
     let mut atoms = Vec::with_capacity(alternatives.len());
     for (j, alternative) in alternatives.iter().enumerate() {
-        let one = parse_alternative(words, alternative, "expected a comparison between one atomic word (optionally masked) and a literal")
-            .map_err(|reason| match disjoined {
+        let one =
+            parse_alternative(words, pure_fns, alternative, "expected a comparison between one atomic word (optionally masked) and a literal")
+                .map_err(|reason| match disjoined {
                 true => format!("disjunct {}: {reason}", j + 1),
                 false => reason,
             })?;
@@ -862,10 +1148,18 @@ const MIXED: &str =
     "expected a negated conjunction of word comparisons and bool words (`!(a == 0 && flag)` shape)";
 
 struct Mixed<'a> {
-    /// (name, word, mask, comparison, constant) per atom; a bool word's
-    /// bare `word` form carries Comparison::Eq with constant 1 and a bare
-    /// `!word` comparison::Eq with constant 0.
-    atoms: Vec<(&'a str, &'a Word<'a>, Option<u64>, Comparison, u64)>,
+    /// (name, word, mask, comparison, constant, view) per atom; a bool
+    /// word's bare `word` form carries Comparison::Eq with constant 1 and
+    /// a bare `!word` comparison::Eq with constant 0. The view reads a
+    /// helper `fn` view (`state_of(row) <= 3`) rather than the word.
+    atoms: Vec<(
+        &'a str,
+        &'a Word<'a>,
+        Option<u64>,
+        Comparison,
+        u64,
+        Option<&'a (String, Vec<Token>)>,
+    )>,
     /// the group's words in first-seen order: the define-fun's x0..xn.
     words_order: Vec<&'a str>,
     /// whether the group carried a leading `!`: mixed_obligation then
@@ -873,7 +1167,7 @@ struct Mixed<'a> {
     negation: bool,
 }
 
-fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, String> {
+fn parse_mixed<'a>(words: &'a Words<'a>, pure_fns: &'a PureFns, tokens: &[Token]) -> Result<Mixed<'a>, String> {
     let strip = unparen(tokens);
     // The shape is `!(inner)` or `!inner`, or an inner conjunction without
     // a negation (the invariant is then a plain conjunction shape).
@@ -889,8 +1183,9 @@ fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, 
     let mut words_order: Vec<&'a str> = Vec::new();
     for part in &parts {
         let part = unparen(part);
-        // A part may be a bare bool word (or its negation) or a
-        // comparison between one word (optionally masked) and a literal.
+        // A part may be a bare bool word (or its negation), a comparison
+        // between one word (optionally masked) and a literal, or the same
+        // shapes with the word replaced by a helper-`fn` view.
         let (negated, inner_part) = match part.split_first() {
             Some((t, rest)) if t.is("!") => (true, unparen(rest)),
             _ => (false, unparen(part)),
@@ -922,7 +1217,7 @@ fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, 
             if !words_order.contains(&name) {
                 words_order.push(name);
             }
-            atoms.push((name, word, None, comparison, constant));
+            atoms.push((name, word, None, comparison, constant, None));
             continue;
         }
         let i = i.unwrap();
@@ -937,12 +1232,12 @@ fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, 
         if !name_t.is_ident() {
             return Err(MIXED.to_owned());
         }
-        let word = words.get(name_t.text.as_str()).ok_or_else(|| MIXED.to_owned())?;
-        let mask = match mask_rest {
-            [] => None,
-            [and, mask @ ..] if and.is("&") => Some(word.literal(mask)?),
-            _ => return Err(MIXED.to_owned()),
+        let (read_name, word, mask, view) = match parse_side(words, pure_fns, term, MIXED)? {
+            Side::Word { name, word, mask, view } => (name, word, mask, view),
+            Side::Literal { .. } => return Err(MIXED.to_owned()),
         };
+        let _ = mask_rest;
+        let _ = name_t;
         let constant = word.literal(constant_side)?;
         let comparison = match (operation, reversed) {
             ("==", _) => Comparison::Eq,
@@ -954,15 +1249,10 @@ fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, 
             _ => return Err(MIXED.to_owned()),
         };
         let comparison = if negated { comparison.negate() } else { comparison };
-        let name = words
-            .keys()
-            .copied()
-            .find(|key| *key == name_t.text.as_str())
-            .ok_or_else(|| MIXED.to_owned())?;
-        if !words_order.contains(&name) {
-            words_order.push(name);
+        if !words_order.contains(&read_name) {
+            words_order.push(read_name);
         }
-        atoms.push((name, word, mask, comparison, constant));
+        atoms.push((read_name, word, mask, comparison, constant, view));
     }
     // The group's define-fun body: the conjunction un-negated, or the
     // disjunction of each atom's negation when the group carried a `!`.
@@ -996,9 +1286,15 @@ fn mixed_obligation<'a>(
     let literal = |v: u64| format!("(_ bv{v} {bits})");
     let var = |i: usize| format!("x{i}");
     let yvar = |i: usize| format!("y{i}");
-    let atom_term = |a: &(&str, &'a Word<'a>, Option<u64>, Comparison, u64), v: &str| {
+    let atom_term = |a: &(&str, &'a Word<'a>, Option<u64>, Comparison, u64, Option<&'a (String, Vec<Token>)>),
+                     v: &str|
+     -> Result<String, String> {
         let name = a.0;
-        let masked = a.2.map_or_else(|| v.to_owned(), |m| format!("(bvand {} {})", v, literal(m)));
+        let base = match a.5 {
+            Some(view) => view_smt(view, v, bits)?,
+            None => v.to_owned(),
+        };
+        let masked = a.2.map_or_else(|| base.clone(), |m| format!("(bvand {base} {})", literal(m)));
         let cmp = match (a.3, by_name[name].prim.starts_with('i')) {
             (Comparison::Eq, _) => "=",
             (Comparison::Ne, _) => "distinct",
@@ -1011,28 +1307,34 @@ fn mixed_obligation<'a>(
             (Comparison::Ge, true) => "bvsge",
             (Comparison::Ge, false) => "bvuge",
         };
-        format!("({cmp} {masked} {})", literal(a.4))
+        Ok(format!("({cmp} {masked} {})", literal(a.4)))
     };
     let body = if negation {
-        mixed
-            .atoms
-            .iter()
-            .map(|a| {
-                let index = names.iter().position(|n| *n == a.0).unwrap();
-                format!("(not {})", atom_term(a, &var(index)))
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+        format!(
+            "(or {})",
+            mixed
+                .atoms
+                .iter()
+                .map(|a| {
+                    let index = names.iter().position(|n| *n == a.0).unwrap();
+                    atom_term(a, &var(index)).map(|each| format!("(not {each})"))
+                })
+                .collect::<Result<Vec<String>, String>>()?
+                .join(" ")
+        )
     } else {
-        mixed
-            .atoms
-            .iter()
-            .map(|a| {
-                let index = names.iter().position(|n| *n == a.0).unwrap();
-                atom_term(a, &var(index))
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+        format!(
+            "(and {})",
+            mixed
+                .atoms
+                .iter()
+                .map(|a| {
+                    let index = names.iter().position(|n| *n == a.0).unwrap();
+                    atom_term(a, &var(index))
+                })
+                .collect::<Result<Vec<String>, String>>()?
+                .join(" ")
+        )
     };
     // The body's vars: rebuild the conjunction over the group's vars.
     let body = if negation {
@@ -1078,7 +1380,10 @@ fn mixed_obligation<'a>(
         }
         let mut parts = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
-            let term = joint.get(name).map(|u| update_term(u, &var(i), &literal));
+            let term = joint
+                .get(name)
+                .map(|u| update_term(u, &var(i), &literal))
+                .transpose()?;
             match term {
                 Some(term) => parts.push(format!("(= {} {})", yvar(i), term)),
                 None => parts.push(format!("(= {} {})", yvar(i), var(i))),
@@ -1110,13 +1415,14 @@ fn mixed_obligation<'a>(
 
 fn query_named<'a>(
     words: &'a Words<'a>,
+    pure_fns: &'a PureFns,
     joints: &[Joint<'a>],
     tokens: &[Token],
     suffix: &str,
 ) -> Result<Obligation, String> {
-    let single = parse_group(words, tokens);
+    let single = parse_group(words, pure_fns, tokens);
     let mixed_atoms = match &single {
-        Err(_) => parse_mixed(words, tokens).ok(),
+        Err(_) => parse_mixed(words, pure_fns, tokens).ok(),
         Ok(_) => None,
     };
     if let Some(mixed) = mixed_atoms {
@@ -1147,8 +1453,12 @@ fn query_named<'a>(
             let word = parsed[0].word;
             let bits = word.bits;
             let literal = |value: u64| format!("(_ bv{value} {bits})");
-            let atom = |p: &Predicate| {
-                let a = p.mask.map_or_else(|| "x".to_owned(), |mask| format!("(bvand x {})", literal(mask)));
+            let atom = |p: &Predicate| -> Result<String, String> {
+                let base = match p.view {
+                    Some(view) => view_smt(view, "x", bits)?,
+                    None => "x".to_owned(),
+                };
+                let a = p.mask.map_or_else(|| base.clone(), |mask| format!("(bvand {base} {})", literal(mask)));
                 let b = literal(p.constant);
                 let compare = match (p.comparison, word.prim.starts_with('i')) {
                     (Comparison::Eq, _) => "=",
@@ -1162,15 +1472,16 @@ fn query_named<'a>(
                     (Comparison::Ge, true) => "bvsge",
                     (Comparison::Ge, false) => "bvuge",
                 };
-                format!("({compare} {a} {b})")
+                Ok(format!("({compare} {a} {b})"))
             };
             let compare = match parsed.as_slice() {
-                [one] => atom(one),
-                many => many.iter().map(atom).collect::<Vec<_>>().join(" "),
+                [one] => atom(one)?,
+                many => many.iter().map(atom).collect::<Result<Vec<_>, String>>()?.join(" "),
             };
             let mut writes = BTreeSet::new();
-            for &update in &word.writes {
-                writes.insert(format!("(= y {})", update_term(&update, "x", &literal)));
+            for update in &word.writes {
+                let term = update_term(update, "x", &literal)?;
+                writes.insert(format!("(= y {term})"));
             }
             let writes = writes.into_iter().collect::<Vec<_>>().join(" ");
             // A multi-alternative definition writes an SMT or; the single
@@ -1263,7 +1574,10 @@ fn query_named<'a>(
                 }
                 let mut parts = Vec::with_capacity(2);
                 for (i, name) in [(0usize, w0name), (1usize, w1name)] {
-                    let term = joint.get(name).map(|update| update_term(update, &var(i), &literal));
+                    let term = joint
+                        .get(name)
+                        .map(|update| update_term(update, &var(i), &literal))
+                        .transpose()?;
                     match term {
                         Some(term) => parts.push(format!("(= {} {})", yvar(i), term)),
                         // The joint does not write this word of the pair.
@@ -1300,9 +1614,9 @@ fn update_term(
     update: &Update,
     from: &str,
     literal: &dyn Fn(u64) -> String,
-) -> String {
+) -> Result<String, String> {
     match update {
-        Update::Set(value) => literal(*value),
+        Update::Set(value) => Ok(literal(*value)),
         Update::Fetch(kind, value) => {
             let f = match kind {
                 FetchOp::Add => "bvadd",
@@ -1311,9 +1625,190 @@ fn update_term(
                 FetchOp::Or => "bvor",
                 FetchOp::Xor => "bvxor",
             };
-            format!("({f} {from} {})", literal(*value))
+            Ok(format!("({f} {from} {})", literal(*value)))
         }
-        Update::Cas(old, new) => format!("(ite (= {from} {}) {} {from})", literal(*old), literal(*new)),
+        Update::Cas(old, new) => Ok(format!("(ite (= {from} {}) {} {from})", literal(*old), literal(*new))),
+        Update::Expr(term) => Ok(pure_smt(term, from, literal)?),
+    }
+}
+
+/// The SMT term for a rendered operand tree, `Self_` read as `from`, and
+/// every numeral at the written word's own width.
+fn pure_smt(t: &PureTerm, from: &str, literal: &dyn Fn(u64) -> String) -> Result<String, String> {
+    match t {
+        PureTerm::Self_ => Ok(from.to_owned()),
+        PureTerm::Num(v) => Ok(literal(*v)),
+        PureTerm::Rf(op, a, b) => {
+            let fop = match op {
+                Bop::Add => "bvadd",
+                Bop::Sub => "bvsub",
+                Bop::Mul => "bvmul",
+                Bop::Div => "bvudiv",
+                Bop::Rem => "bvurem",
+            };
+            Ok(format!(
+                "({fop} {} {})",
+                pure_smt(a, from, literal)?,
+                pure_smt(b, from, literal)?
+            ))
+        }
+    }
+}
+
+fn tokens_text(tokens: &[Token]) -> String {
+    tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// A helper view rendered over one word's own pre-state: the view's
+/// skeleton names only the parameter (the collector validated the shape),
+/// so the parameter reads render as `Self_`, whose SMT is the compared
+/// word's own term. Invariant atoms compare the rendered call — the same
+/// shape the store rhs renders.
+fn view_smt(view: &(String, Vec<Token>), from: &str, bits: u32) -> Result<String, String> {
+    let reads = BTreeMap::<String, LocalVal>::new();
+    let no_fns = PureFns::new();
+    let resolve = Resolve { own: view.0.as_str(), bits, locales: &reads, pure_fns: &no_fns, snapshot_ok: true };
+    let term = pure_tokens(&view.1, &resolve, 0)?;
+    pure_smt(&term, from, &|v: u64| format!("(_ bv{v} {bits})"))
+}
+
+/// What each token in a rendered operand names: the written word's own
+/// pre-state, a numeral, or a tracked local. Helper views render as their
+/// own pure body (parameter read as pre-state) with the ARG's term
+/// substituted in — no parameter substitution rides the Resolve.
+struct Resolve<'v> {
+    /// The written word's name: the store rhs may read the word itself.
+    own: &'v str,
+    bits: u32,
+    locales: &'v BTreeMap<String, LocalVal>,
+    pure_fns: &'v PureFns,
+    /// Snapshot reads (`load`-bound locals) are rendered only inside a lock
+    /// region: there the whole block moves atomically, so the bind and the
+    /// use read the same pre-state. Outside a region, another statement's
+    /// step can land between them, and the fresh render diverges from the
+    /// snapshot the model's own statement bound.
+    snapshot_ok: bool,
+}
+
+fn pure_word_term(
+    tokens: &[Token],
+    locales: &BTreeMap<String, LocalVal>,
+    pure_fns: &PureFns,
+    prim: &str,
+    bits: u32,
+    own: &str,
+    snapshot_ok: bool,
+) -> Result<PureTerm, String> {
+    if prim != "bool" && !prim.starts_with('i') {
+        let resolve = Resolve { own, bits, locales, pure_fns, snapshot_ok };
+        return pure_tokens(tokens, &resolve, 0).map_err(|_| "unsupported expression".to_owned());
+    }
+    // Booleans store only `true`/`false`; signed words keep the literal
+    // rule. The packed-word writes are unsigned.
+    Err("unsupported base type".to_owned())
+}
+
+/// The widest rendered nesting: an expression-local chain's own levels
+/// (each `+ *` segment descends one) plus the helper call's argument and
+/// the helper body's fresh tree. The accepted shapes never nest deeper
+/// than a two-level chain through one named view.
+const MAX_PURE_DEPTH: u8 = 6;
+
+/// The recursive operand render: literals, ident reads (the written word,
+/// a tracked local, the view's parameter), helper calls (`f ( arg )`), and
+/// flat `- + * / %` arithmetic grouped by Rust's own precedences.
+fn pure_tokens(tokens: &[Token], resolve: &Resolve<'_>, depth: u8) -> Result<PureTerm, String> {
+    if depth > MAX_PURE_DEPTH {
+        return Err("unsupported expression depth".to_owned());
+    }
+    let tokens = unparen(tokens);
+    if let [only] = tokens {
+        return pure_atom(only, resolve, depth);
+    }
+    // Flat arithmetic, loosest first, left-associative at each level.
+    for level in ["+", "-", "*", "/", "%"] {
+        let segments = crate::sugar::split_top(tokens, level);
+        if segments.len() > 1 {
+            let bop = match level {
+                "+" => Bop::Add,
+                "-" => Bop::Sub,
+                "*" => Bop::Mul,
+                "/" => Bop::Div,
+                _ => Bop::Rem,
+            };
+            let terms = segments
+                .iter()
+                .map(|segment| pure_tokens(segment, resolve, depth + 1))
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut rendered = terms.into_iter();
+            let mut assembled = rendered.next().unwrap();
+            for right in rendered {
+                assembled = PureTerm::Rf(bop, Box::new(assembled), Box::new(right));
+            }
+            return Ok(assembled);
+        }
+    }
+    if tokens.len() >= 3 && tokens[0].is_ident() && tokens[1].is("(") && tokens[tokens.len() - 1].is(")") {
+        if let Some((param, body)) = resolve.pure_fns.get(tokens[0].text.as_str()) {
+            let arg = pure_tokens(unparen(&tokens[2..tokens.len() - 1]), resolve, depth + 1)?;
+            // The view's body reads ONLY its parameter and numerals (the
+            // collector validated the shape): render it as a fresh pure
+            // tree with the parameter as pre-state, then substitute the
+            // argument's term in. A second call inside an active one fails
+            // on the empty pure_fns here — fail closed.
+            let reads = BTreeMap::<String, LocalVal>::new();
+            let no_fns = PureFns::new();
+            let view = Resolve { own: param, bits: resolve.bits, locales: &reads, pure_fns: &no_fns, snapshot_ok: false };
+            let body_term = pure_tokens(body, &view, 0)?;
+            return Ok(substitute(&body_term, &arg));
+        }
+    }
+    Err("unsupported expression".to_owned())
+}
+
+fn pure_atom(token: &Token, resolve: &Resolve<'_>, depth: u8) -> Result<PureTerm, String> {
+    if token.kind == crate::lexer::Kind::Ident {
+        let text = token.text.as_str();
+        // A name resolves to the written word's own pre-state: the word
+        // named directly, or a local bound to `load row` of the written
+        // word. Reading any OTHER word out of the fragment refuses.
+        if text == resolve.own {
+            return Ok(PureTerm::Self_);
+        }
+        match resolve.locales.get(text) {
+            // A snapshot local that bound `load <own word>`: the render
+            // reads the word's own pre-state at the USE. Inside a lock
+            // region that IS the bind's pre-state (the whole block moves
+            // atomically); outside a region, another statement's step can
+            // land between the bind and the use, so the render would
+            // certify a word the statement never bound — refused.
+            Some(LocalVal::Word(word)) if word == resolve.own && !resolve.snapshot_ok => {
+                return Err("a load-bound local reads outside a lock region".to_owned())
+            }
+            Some(LocalVal::Word(word)) if word == resolve.own => return Ok(PureTerm::Self_),
+            Some(LocalVal::Expr(tokens)) if resolve.snapshot_ok => return pure_tokens(tokens, resolve, depth + 1),
+            _ => return Err(format!("`{text}` names state the written word's pure function cannot read")),
+        }
+    }
+    if token.kind == crate::lexer::Kind::Literal {
+        let magnitude = u128::from(super::scalar::magnitude("u64", token).ok_or_else(|| "unsupported numeral".to_owned())?);
+        if magnitude >= 1u128 << resolve.bits {
+            return Err("numeral out of the written word's range".to_owned());
+        }
+        return Ok(PureTerm::Num(magnitude as u64));
+    }
+    Err("unsupported expression atom".to_owned())
+}
+
+/// Substitutes the argument's term for the view's own parameter read: the
+/// view's body names the parameter as `Self_`, so every `Self_` leaf in
+/// the rendered body reads the argument (the tree walk covers the flat
+/// `Rf` shapes the accepted bodies render).
+fn substitute(term: &PureTerm, arg: &PureTerm) -> PureTerm {
+    match term {
+        PureTerm::Self_ => arg.clone(),
+        PureTerm::Num(v) => PureTerm::Num(*v),
+        PureTerm::Rf(op, a, b) => PureTerm::Rf(*op, Box::new(substitute(a, arg)), Box::new(substitute(b, arg))),
     }
 }
 
@@ -1380,7 +1875,7 @@ mod tests {
         let lowering = lower_program(&program).unwrap();
         let words = &lowering.words;
         let joints: &[Joint<'_>] = &lowering.joints;
-        let goal = query_named(words, joints, &program.invariants[0].expr, "inv").unwrap();
+        let goal = query_named(words, &lowering.pure_fns, joints, &program.invariants[0].expr, "inv").unwrap();
         assert!(goal.declarations.contains("(bvslt (bvand x (_ bv127 8)) (_ bv12 8))"));
         assert_eq!(goal.initial, "(= x (_ bv128 8))");
         for expected in [
@@ -1434,7 +1929,7 @@ mod tests {
         let lowering = lower_program(&program).unwrap();
         let words = &lowering.words;
         let joints: &[Joint<'_>] = &lowering.joints;
-        let goal = query_named(words, joints, &program.invariants[0].expr, "inv").unwrap();
+        let goal = query_named(words, &lowering.pure_fns, joints, &program.invariants[0].expr, "inv").unwrap();
         assert!(
             goal.declarations
                 .contains("(define-fun inv ((x (_ BitVec 8))) Bool (or (= x (_ bv255 8)) (bvult x (_ bv255 8))))"),
@@ -1446,7 +1941,7 @@ mod tests {
         let lowering = lower_program(&program).unwrap();
         let words = &lowering.words;
         let joints: &[Joint<'_>] = &lowering.joints;
-        let reason = match query_named(words, joints, &program.invariants[0].expr, "inv") {
+        let reason = match query_named(words, &lowering.pure_fns, joints, &program.invariants[0].expr, "inv") {
             Err(reason) => reason,
             Ok(_) => panic!("a disjunction over two words must be refused"),
         };
@@ -1487,7 +1982,7 @@ mod tests {
         let lowering = lower_program(&program).unwrap();
         let words = &lowering.words;
         let joints: &[Joint<'_>] = &lowering.joints;
-        let goal = query_named(words, joints, &program.invariants[0].expr, "inv").unwrap();
+        let goal = query_named(words, &lowering.pure_fns, joints, &program.invariants[0].expr, "inv").unwrap();
         assert_eq!(goal.initial, "(= x (_ bv0 64))");
         assert!(goal.transition.contains("(or (= y x) (= y (bvadd x (_ bv1 64))))"), "{}", goal.transition);
     }
@@ -1573,7 +2068,7 @@ mod tests {
         let src = "shared a: bool = false; proc p { } invariant ok: !a;";
         let program = parse(src);
         let lowering = lower_program(&program).unwrap();
-        let cap = query_named(&lowering.words, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
+        let cap = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
         eprintln!("DBGDEF {} ||| {} ||| {} ||| {} ||| {}", cap.declarations, cap.initial, cap.transition, cap.inv_cur, cap.inv_next);
     }
 
@@ -1614,7 +2109,7 @@ mod tests {
         let src = "shared a: u8 = 0; shared b: u8 = 0; proc p { fetch a += 1; } invariant ok: !(a > 0 && !(b < 1));";
         let program = parse(src);
         let lowering = lower_program(&program).unwrap();
-        let cap = query_named(&lowering.words, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
+        let cap = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
         assert!(cap.declarations.contains("(not (bvugt x0 (_ bv0 8)))"), "{}", cap.declarations);
         assert!(cap.declarations.contains("(not (bvuge x1 (_ bv1 8)))"), "{}", cap.declarations);
         assert!(!cap.declarations.contains("bvugt x1"), "{}", cap.declarations);
@@ -1724,7 +2219,7 @@ mod tests {
         ";
         let program = parse(src);
         let lowering = lower_program(&program).unwrap();
-        let goal = query_named(&lowering.words, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
+        let goal = query_named(&lowering.words, &lowering.pure_fns, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
         assert!(
             goal.declarations
                 .contains("(define-fun inv ((x0 (_ BitVec 8)) (x1 (_ BitVec 8))) Bool (= x0 x1))"),
@@ -1880,3 +2375,4 @@ mod tests {
         assert!(findings[0].message.contains("conjunct 2"), "{findings:?}");
     }
 }
+

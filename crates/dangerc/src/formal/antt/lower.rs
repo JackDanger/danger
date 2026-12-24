@@ -119,7 +119,9 @@ impl Generated {
                         }
                     }
                     tokens => {
-                        let atoms = match unbounded::parse_group(words, tokens) {
+                        let empty_fns = unbounded::PureFns::new();
+                        let pure_fns = lowered.as_ref().map(|lw| &lw.pure_fns).unwrap_or(&empty_fns);
+                        let atoms = match unbounded::parse_group(words, pure_fns, tokens) {
                             Ok(atoms) => atoms,
                             Err(reason) => {
                                 findings.push(Finding::error(
@@ -214,8 +216,8 @@ impl Generated {
                                     }
                                     let step = format!("step_{i}{suffix}_{step_index}");
                                     let closure = format!("closure_{i}{suffix}_{step_index}");
-                                    let ta = u0.map_or_else(|| "a".to_owned(), |u| byte_update_in(*u, "a"));
-                                    let tb = u1.map_or_else(|| "b".to_owned(), |u| byte_update_in(*u, "b"));
+                                    let ta = u0.map_or_else(|| "a".to_owned(), |u| byte_update_in(u.clone(), "a"));
+                                    let tb = u1.map_or_else(|| "b".to_owned(), |u| byte_update_in(u.clone(), "b"));
                                     emit(format!("abbrev {step} : ℕ → ℕ → Bool"));
                                     emit(format!("{step} a b = not ({stem} a b) || {stem} {ta} {tb}"));
                                     emit(format!("pub {closure} : pair_all 256 256 {step} ≡ true"));
@@ -273,10 +275,39 @@ impl Generated {
                                 })
                                 .collect();
                             let p = &group[0];
-                            emit(format!("abbrev {stem} : ℕ → Bool"));
-                            emit(format!("{stem} x = {}", unbounded::antt_compare_group(&group)));
+                            // A helper view compares the rendered call, not
+                            // the word's own state: the AnTT abbreviation
+                            // cannot carry it — the invariant's AnTT check
+                            // stays to the initial pair, and z3 checks
+                            // induction.
+                            if group.iter().any(|p| p.view.is_some()) {
+                                findings.push(Finding::info(
+                                    module,
+                                    "antt",
+                                    Some(line),
+                                    format!(
+                                        "AnTT lowering unsupported for invariant `{name}` {conjunct}helper-call comparisons: AnTT reads the word's own state, z3 carries the view",
+                                        name = inv.name
+                                    ),
+                                ));
+                            } else {
+                                emit(format!("abbrev {stem} : ℕ → Bool"));
+                                emit(format!("{stem} x = {}", unbounded::antt_compare_group(&group)));
+                            }
                             if p.word.bits == 8 {
-                                updates.extend(p.word.writes.iter().copied().map(byte_update));
+                                if p.word.writes.iter().any(|w| matches!(w, Update::Expr(_))) {
+                                    findings.push(Finding::info(
+                                        module,
+                                        "antt",
+                                        Some(line),
+                                        format!(
+                                            "AnTT step unsupported for {} invariant `{}` {conjunct}initial state only, Z3 checks induction",
+                                            p.word.prim, inv.name
+                                        ),
+                                    ));
+                                } else {
+                                    updates.extend(p.word.writes.iter().cloned().map(byte_update));
+                                }
                             } else {
                                 let mut has_non_closed = false;
                                 for write in &p.word.writes {
@@ -287,7 +318,7 @@ impl Generated {
                                         Update::Cas(old, new) => {
                                             wide_cas.insert((old, new));
                                         }
-                                        Update::Fetch(_, _) => {
+                                        Update::Fetch(_, _) | Update::Expr(_) => {
                                             has_non_closed = true;
                                         }
                                     }
@@ -361,6 +392,10 @@ fn byte_update_in(update: Update, var: &str) -> String {
     match update {
         Update::Set(value) => value.to_string(),
         Update::Cas(old, new) => format!("(cond (eqb {var} {old}) {new} {var})"),
+        // A state-dependent store is out of the AnTT fragment: the refusal
+        // above marks every such invariant unsupported for AnTT, so the
+        // byte reduction never sees one.
+        Update::Expr(_) => unreachable!("the antt write pass refuses state-dependent stores before byte_update_in"),
         Update::Fetch(op, value) => match op {
             FetchOp::Add => format!("(({var} + {value}) % 256)"),
             FetchOp::Sub => format!("(({var} + {}) % 256)", 256 - value),
