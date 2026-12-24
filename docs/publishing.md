@@ -12,7 +12,7 @@ For end-user installation instructions, see [Install Danger](installation.md).
 | Target Triple | CLI Archive (`release.yml`) | Rattle + `mir-llvm` Toolchain (`release-toolchain.yml`) | Notes |
 |---|---|---|---|
 | `x86_64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Primary proof/build target; supports full bootstrap (`bootstrap.sh`) and trusted proof kits (`scripts/release.sh`) |
-| `aarch64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Built via `dev/aarch64-native.sh` using `seed_release` |
+| `aarch64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Built via `dev/aarch64-native.sh` using `seed_release`; model verdicts transport: [aarch64-verdicts.sh](../scripts/aarch64-verdicts.sh) pins the lowered MIR byte for byte against the x86-64 kit compiler, and BUILD-INFO in the CLI archive carries the sound-interim (FormalInduction.antt's chain mod) |
 | `aarch64-apple-darwin` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Built via `dev/aarch64-native.sh` using `seed_release` (installs Homebrew `bash`/GNU tools on CI) |
 | `x86_64-apple-darwin` | Automated + smoke-tested | Not yet supported | Rattle (`--target x86_64-linux\|aarch64-linux\|arm64-macos`) and `mir-llvm` have no Darwin x86-64 backend yet |
 | `x86_64-pc-windows-msvc` | Automated + PowerShell smoke-tested | Not yet supported | Uses `rustc` fallback backend today; Rattle/`mir-llvm` toolchain archives are POSIX-only |
@@ -78,6 +78,24 @@ Each job runs `danger toolchain install --archive ...` and `danger doctor --back
 ## Trusted Proof-Kit / Bundled Releases (`scripts/release.sh`)
 
 `scripts/release.sh` is a separate, local release script for hosts holding a trusted bootstrap build and verified x86-64 proof kits (`current` and `current-release`). It still requires `--go-ahead` and does not upload, tag, or publish anything.
+
+## Verdicts on the AArch64 artifacts (decided)
+
+An AArch64 artifact (CLI archive with a native `bin/rattle`, or a `danger-rattle` toolchain
+archive) carries the fork's compiler, whose checking MIR the
+[aarch64-verdicts.sh](../scripts/aarch64-verdicts.sh) fixture pins byte for byte against the
+x86-64 kit compiler's on the same sources: both `rattle mir` outputs equal per model once each
+model's own compiler-identity header is excluded. The checker is a pure function of the MIR
+and the knob set (FormalInduction.antt's chain mod states the lemma-chain instantiation; the
+induction chain takes each lemma as an assumption at both ends), so a PASS/FAIL/INCOMPLETE
+verdict a user gets on the AArch64 host is the verdict the x86-64 kit's compiler writes.
+
+Standing caveats (the sound-interim):
+- The proof kits still pin the x86-64 kit compiler: Bazel's library proofs, and
+  `rattle-verdict.sh --target aarch64`'s guarded syscall conversions, run there.
+- The fixture's verdict-channel comparison rides the archive's own `bin/rattle` and the
+  archive-side standard-library interface sets; on a host that does not have them, the
+  fixture exits nonzero rather than passing silently.
 
 ## Licensing & Attribution Checklist (Redistribution)
 

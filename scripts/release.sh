@@ -208,8 +208,14 @@ package() {
     "$(git -C "$root" rev-parse HEAD)" "$(sha256sum < "$rattle" | cut -d' ' -f1)" \
     "$(basename "$debug_kit")" "$(basename "$release_kit")" > "$stage/share/doc/danger/BUILD-INFO"
   if [ "$target" = aarch64-unknown-linux-gnu ] && [ -n "$aarch64_hash" ]; then
-    printf 'aarch64 rattle %s, built through mir-llvm; kit none: verdicts are x86-64 only\n' \
+    printf 'aarch64 rattle %s, built through mir-llvm\n' \
       "$(sha256sum < "$work/aarch64-rattle/rattle" | cut -d' ' -f1)" >> "$stage/share/doc/danger/BUILD-INFO"
+    printf 'verdicts carried: a .dg model checked on this machine reads the same MIR the\n' >> "$stage/share/doc/danger/BUILD-INFO"
+    printf 'x86-64 kit compiler writes (scripts/aarch64-verdicts.sh, the standing fixture),\n' >> "$stage/share/doc/danger/BUILD-INFO"
+    printf 'and the checker is a pure function of the MIR and the knobs\n' >> "$stage/share/doc/danger/BUILD-INFO"
+    printf 'FormalInduction.antt names the chain mod as the sound interim.\n' >> "$stage/share/doc/danger/BUILD-INFO"
+    printf 'docs/publishing.md names. The kits themselves still pin the x86-64\n' >> "$stage/share/doc/danger/BUILD-INFO"
+    printf 'compiler, whose library Bazel proved.\n' >> "$stage/share/doc/danger/BUILD-INFO"
   elif [ "$target" = aarch64-unknown-linux-gnu ]; then
     printf 'rattle none, kit none: built with --no-aarch64-rattle\n' >> "$stage/share/doc/danger/BUILD-INFO"
   fi
