@@ -223,18 +223,45 @@ impl Generated {
                                     out.lemmas.push(closure);
                                     out.steps += 1;
                                 }
-                            } else if joints.iter().any(|joint| {
-                                joint.contains_key(w0name) || joint.contains_key(w1name)
-                            }) {
-                                findings.push(Finding::info(
-                                    module,
-                                    "antt",
-                                    Some(line),
-                                    format!(
-                                        "AnTT pair step unsupported for {} (`{}`/`{}`) {conjunct}initial pair only, Z3 checks induction",
-                                        w0.prim, w0name, w1name
-                                    ),
-                                ));
+                            } else {
+                                // The wide path: a constant-store joint (both
+                                // updates are literals — the write overwrites
+                                // the pair) reduces directly, like the wide
+                                // words' const sets; a cas or fetch needs a
+                                // quantified hypothesis over two words, so z3
+                                // carries that step and the report states it.
+                                let mut has_open = false;
+                                let mut step_count = 0usize;
+                                for joint in joints.iter() {
+                                    let (u0, u1) = (joint.get(w0name), joint.get(w1name));
+                                    if u0.is_none() && u1.is_none() {
+                                        continue;
+                                    }
+                                    match (u0, u1) {
+                                        (Some(Update::Set(va)), Some(Update::Set(vb))) => {
+                                            let closure = format!("closure_{i}{suffix}_set_{step_count}");
+                                            emit(format!("pub {closure} : {stem} {va} {vb} ≡ true"));
+                                            emit(format!("{closure} = refl"));
+                                            out.lemmas.push(closure);
+                                            out.steps += 1;
+                                        }
+                                        _ => {
+                                            has_open = true;
+                                        }
+                                    }
+                                    step_count += 1;
+                                }
+                                if has_open {
+                                    findings.push(Finding::info(
+                                        module,
+                                        "antt",
+                                        Some(line),
+                                        format!(
+                                            "AnTT pair step unsupported for {} (`{}`/`{}`) {conjunct}initial pair and closed stores only, Z3 checks the open steps",
+                                            w0.prim, w0name, w1name
+                                        ),
+                                    ));
+                                }
                             }
                             format!("{stem} {} {}", w0.init, w1.init)
                         } else {
