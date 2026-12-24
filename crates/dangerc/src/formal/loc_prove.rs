@@ -895,6 +895,18 @@ invariant done_implies_one: !worker[0].at(finished) || (done && count == 1);
         assert!(supports(&program));
         let findings = analyze_with_smt("bool_cas_if_let", &program);
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+        let has_z3 = std::process::Command::new("z3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_z3 {
+            assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
+        } else {
+            assert!(
+                findings[0].severity == crate::formal::Severity::Pass
+                    || findings[0].message.contains("z3 unavailable"),
+                "{findings:?}"
+            );
+        }
     }
 }
