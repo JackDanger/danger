@@ -1037,8 +1037,23 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
 /// The name and the `for` loop around one property's instances.
 fn instances(prop: &Property) -> (String, String, String) {
     match &prop.forall {
-        Some((var, range)) => (format!("for {var} in {} {{", render(range)), "}".to_string(), format!("format!(\"{}[{{}}]\", {var})", prop.name)),
+        Some((var, range)) => (format!("for {var} in {} {{", instance_range(range)), "}".to_string(), format!("format!(\"{}[{{}}]\", {var})", prop.name)),
         None => (String::new(), String::new(), format!("\"{}\".to_string()", prop.name)),
+    }
+}
+
+/// A property's `for` loop iterates a proc set so that `{var}` can index the set's locals
+/// Vec. A literal range like `0..3` leaves that variable open to usize inference; a
+/// param-bounded range like `0..BACKENDS` fixes it at the param's own type, and the Vec
+/// index then fails to compile. Cast both range ends to usize, which is a no-op where the
+/// range was already of an index type.
+fn instance_range(range: &[Token]) -> String {
+    match top_level_range(range) {
+        Some(i) if i > 0 && i + 1 < range.len() => {
+            let (lo, hi) = (&range[..i], &range[i + 1..]);
+            format!("({}) as usize..({}) as usize", render(lo), render(hi))
+        }
+        _ => render(range),
     }
 }
 

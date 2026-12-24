@@ -214,6 +214,21 @@ fn one_nested_wait_keeps_notifications_on_every_writer_of_its_mutex() {
 }
 
 #[test]
+fn a_property_quantifier_over_a_param_bounded_proc_set_compiles() {
+    // The loop variable indexes the set's locals Vec, so the range ends must cast to
+    // usize even when they are params of another integer type (`0..BACKENDS, u64`).
+    let (_, model_rs) = compiles(
+        "param N: u64 = 2;\n shared flag: bool = false;\n proc w[i in 0..N] { label a; store flag = true; label b; }\n property leaves for i in 0..N: w[i].at(a) leads_to w[i].at(b);",
+    );
+    assert!(
+        model_rs.contains("for i in (0) as usize..(N) as usize {"),
+        "the property loop keeps the param range by casting both ends:\n{model_rs}"
+    );
+    #[allow(clippy::let_and_return)]
+    let _ = model_rs;
+}
+
+#[test]
 fn without_defer_take_the_head_before_testing_guards() {
     let (rs, _) = compiles(&format!(
         "{MESSAGES}proc p mailbox<Msg> {{ receive {{ Msg::Ping if false => {{ }} _ => {{ }} }} }}"
