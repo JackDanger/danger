@@ -199,3 +199,17 @@ on an x86-64 host. It checks that:
    host's cargo, so it checks the AArch64 `danger` and leaves the runtime to step 4.
 
 The same script runs natively on an AArch64 machine, without qemu.
+## The shipped artifact's verdict story (decided)
+
+The 0.1.27 CLI archive's AArch64 `bin/rattle` was built through the mir-llvm route on this
+very count, and the released toolchain archive carries the same compiler. What stands from
+`0.1.27` on:
+
+- `danger check --explorer mir` (or `danger-fork check`) lowers the `.dg` and explores on the
+  AArch64 host natively; the MIR is recorded byte for byte against the x86-64 kit compiler's
+  by [aarch64-verdicts.sh](../scripts/aarch64-verdicts.sh), and the checker being a pure
+  function of the MIR and the knobs (FormalInduction.antt's chain mod) gives the
+  transport. [publishing.md](publishing.md) names the sound-interim caveats.
+- The proof kits keep the x86-64 kit compiler because Bazel's library proofs ran there; the
+  AArch64 compiler is checked against that kit's own MIR, byte for byte, per model.
+
