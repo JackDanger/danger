@@ -73,15 +73,9 @@ pub struct BatchObligation<'a> {
     pub inv_next: &'a str,
 }
 
-/// Check several induction obligations in ONE solver session. Each
-/// obligation keeps both of its queries inside a `push`/`pop` segment of its
-/// own, so its assertions cannot reach another obligation's context and a
-/// verdict can never be reused across obligations. The session only shares
-/// the solver's process startup, logic selection and parsing.
-///
-/// The caller validates the same syntax `prove_inductive` accepts. An
-/// obligation the batch cannot answer needs its own `prove_inductive` run,
-/// which reports the counterexample it finds.
+/// More invariants than processes to ask z3 about: one process, shared
+/// logic and parsing, and every obligation inside its own `push`/`pop`,
+/// so neither its assertions nor its verdict can leak into a neighbor's.
 pub fn prove_inductive_batch(
     logic: &str,
     declarations: &str,

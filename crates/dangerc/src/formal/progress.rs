@@ -1,19 +1,8 @@
-//! Progress arguments for temporal obligations, under explicit assumptions.
-//!
-//! `--prove` proves safety invariants by induction. Temporal properties are
-//! checked separately, by exploration: the checker's leads-to analysis runs
-//! the lasso and stutter machinery over the explored states, under the
-//! fairness the model declares — weak fairness for every process that is not
-//! marked `unfair`, strong fairness where `fair strong` items are declared —
-//! and under any recovery the model names. This analysis records that
-//! argument in the proof report for every declared property, so the report
-//! states which progress obligations were machine-checked and which
-//! assumptions they rest on.
-//!
-//! Two of its answers are failures, not notes: a run that disabled liveness
-//! has no progress argument at all, and a property the model leaves to
-//! unbounded exploration with no fairness shows up as the argument it rests
-//! on nothing. Neither is a pass.
+//! The explorer already machine-checks temporal properties — stutter
+//! states, fair lassos. `progress` copies that verdict into the proof
+//! report and names every assumption it leans on: weak fairness for each
+//! process not marked `unfair`, `fair strong` items, and every `recovery`
+//! block the goal may wait for.
 
 use crate::ast::{Fairness, Proc, Program, Temporal, Tokens};
 

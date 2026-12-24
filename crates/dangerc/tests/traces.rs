@@ -84,10 +84,10 @@ fn the_first_illegal_transition_names_its_location_and_states() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("TRACE VIOLATED: `trace_9`"), "{out}");
     assert!(
-        out.contains("is recorded moving from `line 34: cas_weak owner : mine => 255;`"),
+        out.contains("is recorded moving from `line 26: cas_weak owner : mine => 255;`"),
         "{out}"
     );
-    assert!(out.contains("and the model has it at `line 32: store owner = 255;`"), "{out}");
+    assert!(out.contains("and the model has it at `line 24: store owner = 255;`"), "{out}");
     assert!(out.contains("Before:"), "{out}");
     assert!(out.contains("After (the move the model can make instead):"), "{out}");
     // the takeover it must survive, in the before state

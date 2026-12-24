@@ -1,29 +1,20 @@
-//! Replay observed implementation transitions against a checked model.
+//! The explorer answers "what can ever happen?"
+//! `--trace` answers "did this run actually happen?"
 //!
-//! An observed trace records which process made each transition and
-//! optionally the statement it moved from, as a log of the implementation
-//! or of one explorer run would. `--trace PATH` replays the recorded
-//! transitions one at a time through the same step relation the explorer
-//! searches, in the selected variant and atomicity mode, and reports the
-//! first transition the model refuses with its source location and the
-//! states before and after it. The replay follows the recorded order only:
-//! it explores no other schedule, so a pass says nothing about executions
-//! the observation never covered.
+//! Replay one observed schedule through the same step relation the
+//! explorer searches — the selected variant, the selected atomicity — and
+//! name the first transition the model refuses: which process, which
+//! statement, the states before and after it. The replay follows only
+//! what was observed, so it proves nothing about any other run, and it
+//! ends inconclusive on a partial trace: unobserved is not passed.
 //!
-//! The trace file is a JSON object: `description` and `mode` (`coarse` or
-//! `fine`) are optional, `steps` is required. Each step is an object whose
-//! `proc` names the process that made the transition, either an index or a
-//! name such as `worker[0]`, and whose optional `from` names where that
-//! step starts in the checker's location format, for example
-//! `"line 31: ack the insert"`. A recorded `mode` must equal the atomicity
-//! mode this run selected, or the replay refuses: one recorded step means
-//! something different in the other atomicity mode.
-//!
-//! The verdict is conservative. When the observation ends while a process
-//! still has steps it has not taken, the replay is inconclusive on
-//! purpose: the missing transitions are unobserved, not passed. The same
-//! holds when one recorded step branches several ways inside the model and
-//! the observation does not say which way it went.
+//! Trace files are JSON — `{description, mode, steps}`, each step
+//! `{proc, from}` — where `proc` is an index or a name like `worker[0]`,
+//! `from` is the checker's own location text like
+//! `"line 31: ack the insert"`, and a recorded `mode` (`coarse`/`fine`)
+//! must equal the run's: the same step means something else in the other
+//! mode. Scanned ahead by a hand-rolled reader, because the format is
+//! smaller than a JSON library.
 
 use std::path::Path;
 
@@ -268,7 +259,7 @@ fn print_around(before: &[(String, String)], stand_in: Option<&[(String, String)
     }
 }
 
-/// Trace-file and selection problems are errors, not verdicts.
+/// A bad trace is an error, not a verdict.
 fn refuse(message: String) -> ! {
     eprintln!("error: {message}");
     std::process::exit(2)
