@@ -787,13 +787,27 @@ fn parse_alternative<'a>(words: &'a Words<'a>, tokens: &[Token], unsupported: &s
         }
         (Side::Word { name: n0, word: w0, mask: m0 }, Side::Word { name: n1, word: w1, mask: m1 }) => {
             // Canonical order is the sorted pair, so `x >= y` and `y <= x`
-            // name one obligation shape; the comparison flips on reorder.
-            let (pair, masks, comparison) = if n1 < n0 {
-                ([(n1, w1), (n0, w0)], [m1, m0], compare(true).flip())
-            } else {
-                ([(n0, w0), (n1, w1)], [m0, m1], compare(false))
+            // name one obligation shape. The comparison is the operator as
+            // written over the parsed operands, flipped exactly once when
+            // the canonical order swaps them — the constant-side reversed
+            // logic does not apply to a word-vs-word relation, and a
+            // double flip certifies false invariants.
+            let flip_on_reorder = n1 < n0;
+            let written = match (tokens[i].text.as_str(), flip_on_reorder) {
+                ("==", _) => Comparison::Eq,
+                ("!=", _) => Comparison::Ne,
+                ("<", false) | (">", true) => Comparison::Lt,
+                ("<=", false) | (">=", true) => Comparison::Le,
+                (">", false) | ("<", true) => Comparison::Gt,
+                (">=", false) | ("<=", true) => Comparison::Ge,
+                _ => unreachable!("the position pass matched one of these operators"),
             };
-            Ok(Atomic::Relation(Relation { words: pair, masks, comparison }))
+            let (pair, masks) = if flip_on_reorder {
+                ([(n1, w1), (n0, w0)], [m1, m0])
+            } else {
+                ([(n0, w0), (n1, w1)], [m0, m1])
+            };
+            Ok(Atomic::Relation(Relation { words: pair, masks, comparison: written }))
         }
         (Side::Literal { .. }, Side::Literal { .. }) => Err(unsupported.to_owned()),
     }
@@ -902,10 +916,9 @@ fn parse_mixed<'a>(words: &'a Words<'a>, tokens: &[Token]) -> Result<Mixed<'a>, 
                 .copied()
                 .find(|key| *key == t.text.as_str())
                 .ok_or_else(|| MIXED.to_owned())?;
-            let comparison = if negated { Comparison::Eq } else { Comparison::Ne };
-            // !(flag) means the word must be false in the group's mix:
-            // not(negated) → constant 1 otherwise? A bare `flag` is
-            // `flag == 1`; a bare `!flag` is `flag == 0`.
+            // A bare `flag` asserts `flag == 1`; a bare `!flag` asserts
+            // `flag == 0` — the identity reading, never the inverse.
+            let comparison = Comparison::Eq;
             let constant = if negated { 0u64 } else { 1u64 };
             if !words_order.contains(&name) {
                 words_order.push(name);
@@ -1023,7 +1036,10 @@ fn mixed_obligation<'a>(
         mixed
             .atoms
             .iter()
-            .map(|a| atom_term(a, ""))
+            .map(|a| {
+                let index = names.iter().position(|n| *n == a.0).unwrap();
+                atom_term(a, &var(index))
+            })
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -1564,6 +1580,85 @@ mod tests {
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
         assert!(findings[0].message.contains("proved inductive"), "{findings:?}");
+    }
+
+    #[test]
+    fn dbg_mixed_render() {
+        let src = "shared a: bool = false; proc p { } invariant ok: !a;";
+        let program = parse(src);
+        let lowering = lower_program(&program).unwrap();
+        let cap = query_named(&lowering.words, &lowering.joints, &program.invariants[0].expr, "inv").unwrap();
+        eprintln!("DBGDEF {} ||| {} ||| {} ||| {} ||| {}", cap.declarations, cap.initial, cap.transition, cap.inv_cur, cap.inv_next);
+    }
+
+    #[test]
+    fn a_relation_pair_spells_agree() {
+        // The four spellings of one pair truth: the two true spellings
+        // prove, the two spellings of the FALSE claim fail (the F1
+        // regression certified a false invariant in the reversed
+        // spelling). The write keeps the true claim's induction: `bb |= 1`
+        // never lets the pair leave aa <= bb. Hold claim: `aa <= bb` /
+        // `bb >= aa` with boot (0, 1). False claim: `aa >= bb` /
+        // `bb <= aa` — true at boot but broken after the joint write.
+        for (src, expect_pass) in [
+            ("shared aa: u8 = 0; shared bb: u8 = 1; proc p { fetch bb |= 1; } invariant good: aa <= bb;", true),
+            ("shared aa: u8 = 0; shared bb: u8 = 1; proc p { fetch bb |= 1; } invariant good: bb >= aa;", true),
+            ("shared aa: u8 = 0; shared bb: u8 = 0; proc p { fetch bb |= 1; } invariant bad: aa >= bb;", false),
+            ("shared aa: u8 = 0; shared bb: u8 = 0; proc p { fetch bb |= 1; } invariant bad: bb <= aa;", false),
+        ] {
+            if !danger_rt::engines::smt_induction::z3_available() {
+                eprintln!("z3 unavailable, skipping live solver cases");
+                return;
+            }
+            let program = parse(src);
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            assert_eq!(findings.len(), 1, "{src}: {findings:?}");
+            let severity = if expect_pass { Severity::Pass } else { Severity::Error };
+            assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn the_mixed_bool_polarity_matches_the_truth() {
+        // `!(a == 1 && b)` with both true is FALSE at t=0 and must refuse
+        // the base case (the F3 regression rendered the bare bool's
+        // negation to its own inverse and certified a proof inside the
+        // mixed proposal's... the polarity fell to the identity reading).
+        for (src, expect_pass) in [
+            ("shared a: bool = false; shared b: bool = false; proc p { } invariant ok: !(a && b);", true),
+            ("shared a: bool = true; shared b: bool = true; proc p { } invariant bad: !(a && b);", false),
+        ] {
+            if !danger_rt::engines::smt_induction::z3_available() {
+                eprintln!("z3 unavailable, skipping live solver cases");
+                return;
+            }
+            let program = parse(src);
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            assert_eq!(findings.len(), 1, "{src}: {findings:?}");
+            let severity = if expect_pass { Severity::Pass } else { Severity::Error };
+            assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
+        }
+    }
+
+    #[test]
+    fn a_bool_negation_bakes_a_bare_negated_bool() {
+        // `!(a == 1)`-families: a negated bare bool on the navy group.
+        for (src, expect_pass) in [
+            ("shared a: bool = false; proc p { } invariant ok: !a;", true),
+            ("shared a: bool = true; proc p { } invariant bad: !a;", false),
+            ("shared a: bool = true; proc p { } invariant ok: a;", true),
+            ("shared a: bool = false; proc p { } invariant bad: a;", false),
+        ] {
+            if !danger_rt::engines::smt_induction::z3_available() {
+                eprintln!("z3 unavailable, skipping live solver cases");
+                return;
+            }
+            let program = parse(src);
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            assert_eq!(findings.len(), 1, "{src}: {findings:?}");
+            let severity = if expect_pass { Severity::Pass } else { Severity::Error };
+            assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
+        }
     }
 
     #[test]

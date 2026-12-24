@@ -35,8 +35,10 @@ engine's recorded mixed-tier behavior) — state the write as a `cas` or a
 packed word when the branch semantics matter.
 
 One invariant may instead compare TWO such words of the same type with each
-other (`a <= b`, `x == y`, either order — the compiler sorts the two names,
-so `a <= b` and `b >= a` are one obligation), where a `||`-disjunction binds
+other (`a <= b`, `x == y`, either order — the compiler sorts the two names
+and applies the operator AS WRITTEN over the canonical order, flipping it
+exactly once on the swap, so `a <= b` and `b >= a` prove the same claim
+and one obligation), where a `||`-disjunction binds
 that same pair in every alternative. The define-fun then reads both words
 (`x0`, `x1`); its initial condition is the declared pair; its transition is
 the model's per-statement joint writes — each statement that writes one of

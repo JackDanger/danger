@@ -443,10 +443,8 @@ fn analyze_program_with_options_sync(
         if let Some((liveness_checked, mode, variants)) = progress.map(|p| (p.0, p.1, p.2.clone())) {
             findings.extend(progress::analyze(name, program, liveness_checked, mode));
             if !variants.is_empty() {
-                // The selection is recorded, not reused: this run derived its
-                // obligations fresh, under the transition relation that
-                // forgets branch conditions, so its verdict covers every
-                // declared variant's step without standing in for one.
+                // The selection is recorded, not reused: this run derived
+                // its obligations fresh, folded to the selected branches.
                 findings.push(Finding::pass(
                     name,
                     "scope",
