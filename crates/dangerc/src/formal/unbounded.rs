@@ -293,6 +293,18 @@ impl Word<'_> {
 }
 
 pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
+    lower_program_with_variants(program, &[])
+}
+
+/// Lowers the program for induction under a `--variant` selection: a
+/// branch whose condition names a declared variant (or its negation) only
+/// contributes the side the selection takes, so the folded transition
+/// relation covers the selected run — the base selection (`[]`) keeps
+/// every variant-false arm, and a broken variant's amputation stays out
+/// of the base program's proof.
+pub(super) fn lower_program_with_variants<'a>(program: &'a Program, selected: &[String]) -> Lowered<'a> {
+    let active: BTreeSet<String> = selected.iter().cloned().collect();
+    let declared: BTreeSet<String> = program.variants.iter().map(|v| v.name.clone()).collect();
     let (_, infos) = crate::sema::analyze(program).map_err(|e| e.to_string())?;
     // Translation validation removes only the guarantees it has already proved.
     // A remaining contract can neither supply an assumption nor inherit a pass.
@@ -371,7 +383,7 @@ pub(super) fn lower_program(program: &Program) -> Lowered<'_> {
         if proc.mailbox.is_some() {
             return Err("mailboxes are unsupported".into());
         }
-        lower_statements(&proc.body, &mut words, &info.real_locals, &ghosts, &mut joints)?;
+        lower_statements(&proc.body, &mut words, &info.real_locals, &ghosts, &mut joints, &declared, &active)?;
     }
     Ok(Lowering { words, joints })
 }
@@ -382,6 +394,8 @@ fn lower_statements<'a>(
     locals: &BTreeSet<String>,
     ghosts: &BTreeSet<String>,
     joints: &mut Vec<Joint<'a>>,
+    declared: &BTreeSet<String>,
+    active: &BTreeSet<String>,
 ) -> Result<(), String> {
     for stmt in stmts {
         let op = match &stmt.kind {
@@ -390,19 +404,36 @@ fn lower_statements<'a>(
             // variant it can gate. Statements that only observe (an `aux`
             // assertion) and labels contribute nothing.
             StmtKind::Loop { body } | StmtKind::Block(body) | StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
-                lower_statements(body, words, locals, ghosts, joints)?;
+                lower_statements(body, words, locals, ghosts, joints, declared, active)?;
                 continue;
             }
-            StmtKind::If { cond: _, then, otherwise } => {
-                lower_statements(then, words, locals, ghosts, joints)?;
-                if let Some(otherwise) = otherwise {
-                    lower_statements(otherwise, words, locals, ghosts, joints)?;
+            StmtKind::If { cond, then, otherwise } => {
+                // A branch whose condition names a declared variant (or
+                // its negation) contributes only the side the selection
+                // takes: the folded relation then covers exactly the
+                // selected run. Every other condition folds both sides as
+                // before.
+                match variant_side(cond, declared, active) {
+                    Some(true) => {
+                        lower_statements(then, words, locals, ghosts, joints, declared, active)?;
+                    }
+                    Some(false) => {
+                        if let Some(otherwise) = otherwise {
+                            lower_statements(otherwise, words, locals, ghosts, joints, declared, active)?;
+                        }
+                    }
+                    None => {
+                        lower_statements(then, words, locals, ghosts, joints, declared, active)?;
+                        if let Some(otherwise) = otherwise {
+                            lower_statements(otherwise, words, locals, ghosts, joints, declared, active)?;
+                        }
+                    }
                 }
                 continue;
             }
             StmtKind::Match { arms, .. } => {
                 for (_, body) in arms {
-                    lower_statements(body, words, locals, ghosts, joints)?;
+                    lower_statements(body, words, locals, ghosts, joints, declared, active)?;
                 }
                 continue;
             }
@@ -504,6 +535,25 @@ fn lower_aux_block<'a>(
         joints.push(group);
     }
     Ok(())
+}
+
+/// Whether an `if` condition is a plain variant gate (the identifier of a
+/// declared variant, or its negation, optionally parenthesized): `Some`
+/// carries whether the selected run takes the `then` branch. Only a
+/// declared variant gates — any other identifier folds both sides, exactly
+/// as before.
+fn variant_side(cond: &[Token], declared: &BTreeSet<String>, active: &BTreeSet<String>) -> Option<bool> {
+    let cond = unparen(cond);
+    let (negative, ident) = match cond {
+        [t] if t.is_ident() => (false, t.text.clone()),
+        [bang, t] if bang.is("!") && t.is_ident() => (true, t.text.clone()),
+        _ => return None,
+    };
+    if !declared.contains(&ident) {
+        return None;
+    }
+    let taken = active.contains(&ident);
+    Some(if negative { !taken } else { taken })
 }
 
 fn unparen(tokens: &[Token]) -> &[Token] {
@@ -1219,6 +1269,36 @@ mod tests {
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
             assert!(findings[0].message.contains(expected), "{src}: {findings:?}");
         }
+    }
+
+    #[test]
+    fn a_variant_gate_scopes_the_induction_to_the_selected_branches() {
+        // The base selection folds the else arm: the invariant is proved
+        // inductively. Selecting the amputating variant folds the then arm
+        // instead, and z3 reports the break the run can now reach.
+        let src = "
+            shared row: u8 = 0;
+            variant amputate;
+            proc w { if amputate { store row = 9; } else { cas row: 0 => 1; } }
+            invariant closed: row <= 3;
+        ";
+        if !danger_rt::engines::smt_induction::z3_available() {
+            eprintln!("z3 unavailable, skipping live solver cases");
+            return;
+        }
+        let program = parse(src);
+        let base = analyze_with_smt("test", &program, Some(&lower_program_with_variants(&program, &[])));
+        assert_eq!(base.len(), 1, "{base:?}");
+        assert_eq!(base[0].severity, Severity::Pass, "{base:?}");
+        assert!(base[0].message.contains("proved inductive"), "{base:?}");
+        let amputated = analyze_with_smt(
+            "test",
+            &program,
+            Some(&lower_program_with_variants(&program, &["amputate".to_owned()])),
+        );
+        assert_eq!(amputated.len(), 1, "{amputated:?}");
+        assert_eq!(amputated[0].severity, Severity::Error, "{amputated:?}");
+        assert!(amputated[0].message.contains("induction step"), "{amputated:?}");
     }
 
     #[test]

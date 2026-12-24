@@ -431,7 +431,13 @@ fn analyze_program_with_options_sync(
     } else {
         std::borrow::Cow::Borrowed(program)
     };
-    let lowered = proof.as_ref().map(|_| unbounded::lower_program(&induction));
+    // The prove lowering carries the run's --variant selection: a branch
+    // that names a declared variant contributes only the selected side,
+    // matching the branches this exploration can reach.
+    let selected: Vec<String> =
+        progress.as_ref().map(|(_, _, v)| (*v).clone()).unwrap_or_default();
+    let lowered =
+        proof.as_ref().map(|_| unbounded::lower_program_with_variants(&induction, &selected));
     findings.extend(unbounded::analyze_with_smt(name, &induction, lowered.as_ref()));
     if proof.is_some() {
         if let Some((liveness_checked, mode, variants)) = progress.map(|p| (p.0, p.1, p.2.clone())) {
@@ -446,7 +452,7 @@ fn analyze_program_with_options_sync(
                     "scope",
                     None,
                     format!(
-                        "proved with `--variant {}`: this run derived every obligation fresh from these model bytes, under a transition relation that covers every declared variant's steps; nothing from an earlier model, variant, mode or solver is reused",
+                        "proved with `--variant {}`: this run derived every obligation fresh from these model bytes, under a transition relation folded to the selected branches (a branch that names a declared variant contribute only the side the selection takes); nothing from an earlier model, variant, mode or solver is reused",
                         variants.join(", ")
                     ),
                 ));

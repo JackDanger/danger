@@ -67,9 +67,13 @@ contract makes the proof request fail.
 Declared `variant`s, `property` obligations, `fair` items and `recovery`
 blocks do not block the request. Declared ghost words (`aux`) and their
 well-formed `aux { .. }` statements do not block it either: they join the
-transition relation like shared words. The transition relation forgets the
-branches' conditions, so its update set covers every declared variant's
-steps, and a pass covers them all. `--prove --variant NAME` checks that the
+transition relation like shared words. The transition relation forgets
+the branches' conditions — except that a branch whose condition names a
+declared `variant` (or its negation) contributes only the side the run's
+`--variant` selection takes: the folded relation covers exactly the
+selected run, the default selection folds every variant-false arm and
+proves the base program, and a selected variant's amputation is proved
+(the report records the selection). `--prove --variant NAME` checks that the
 name is declared and records the selection in the report; the run derives
 every obligation fresh from the current model bytes and reuses nothing from
 an earlier model, variant, atomicity mode or solver run. The temporal
