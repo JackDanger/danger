@@ -11,7 +11,7 @@ const IMPORTS: &str = "\
 from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌, ◌<◌, bit_and, bit_or, bit_xor
 from std.Bool use Bool, true, false, cond, not, ◌||◌
 from std.Path use refl, ◌≡◌
-from native.Bool use of_all_below, eqb, ltb, leb
+from native.Bool use of_all_below, all_below, eqb, ltb, leb
 ";
 
 pub(super) struct Generated {
@@ -20,6 +20,7 @@ pub(super) struct Generated {
     pub lemmas: Vec<String>,
     pub initial: usize,
     pub steps: usize,
+    pub pair_all_emitted: bool,
 }
 
 impl Generated {
@@ -30,6 +31,7 @@ impl Generated {
             lemmas: Vec::new(),
             initial: 0,
             steps: 0,
+            pair_all_emitted: false,
         };
         let mut next = IMPORTS.lines().count() + 1;
         let words = match lowered {
@@ -117,8 +119,8 @@ impl Generated {
                         }
                     }
                     tokens => {
-                        let group = match unbounded::predicate_group(words, tokens) {
-                            Ok(group) => group,
+                        let atoms = match unbounded::parse_group(words, tokens) {
+                            Ok(atoms) => atoms,
                             Err(reason) => {
                                 findings.push(Finding::error(
                                     module,
@@ -132,39 +134,151 @@ impl Generated {
                                 continue;
                             }
                         };
-                        let p = &group[0];
-                        emit(format!("abbrev {stem} : ℕ → Bool"));
-                        emit(format!("{stem} x = {}", unbounded::antt_compare_group(&group)));
-                        if p.word.bits == 8 {
-                            updates.extend(p.word.writes.iter().copied().map(byte_update));
-                        } else {
-                            let mut has_non_closed = false;
-                            for write in &p.word.writes {
-                                match *write {
-                                    Update::Set(value) => {
-                                        const_sets.insert(value);
-                                    }
-                                    Update::Cas(old, new) => {
-                                        wide_cas.insert((old, new));
-                                    }
-                                    Update::Fetch(_, _) => {
-                                        has_non_closed = true;
+                        let empty_joints: Vec<unbounded::Joint<'_>> = Vec::new();
+                        let joints = lowered.as_ref().map(|lw| &lw.joints).unwrap_or(&empty_joints);
+                        if let Some(unbounded::Atomic::Relation(_)) = atoms.first() {
+                            // The relational machinery: the two-var
+                            // definition over the canonical pair, the
+                            // initial pair, and per-joint step lemmas when
+                            // the words are bytes (a two-var all_below
+                            // grid); wider pairs check only the initial
+                            // pair, and the report states that z3 carries
+                            // their induction.
+                            let rel = match &atoms[0] {
+                                unbounded::Atomic::Relation(rel) => rel,
+                                _ => unreachable!("matched above"),
+                            };
+                            let [(w0name, w0), (w1name, w1)] = rel.words;
+                            if w0.bits != w1.bits || w0.prim != w1.prim {
+                                findings.push(Finding::error(
+                                    module,
+                                    "antt",
+                                    Some(line),
+                                    format!(
+                                        "AnTT lowering unsupported for invariant `{}` {conjunct}a relational comparison must read two words of one type and width (`{w0name}` is `{}`, `{w1name}` is `{}`)",
+                                        inv.name, w0.prim, w1.prim
+                                    ),
+                                ));
+                                continue;
+                            }
+                            if rel.masks.iter().any(Option::is_some) {
+                                findings.push(Finding::error(
+                                    module,
+                                    "antt",
+                                    Some(line),
+                                    format!(
+                                        "AnTT lowering unsupported for invariant `{}` {conjunct}a masked pair does not lower",
+                                        inv.name
+                                    ),
+                                ));
+                                continue;
+                            }
+                            emit(format!("abbrev {stem} : ℕ → ℕ → Bool"));
+                            let negative = rel.words[0].1.prim.starts_with('i');
+                            let pair_compare = |x0: &str, x1: &str| match (rel.comparison, negative) {
+                                (unbounded::Comparison::Eq, _) => format!("eqb {x0} {x1}"),
+                                (unbounded::Comparison::Ne, _) => format!("not (eqb {x0} {x1})"),
+                                (unbounded::Comparison::Lt, false) => format!("ltb {x0} {x1}"),
+                                (unbounded::Comparison::Le, false) => format!("leb {x0} {x1}"),
+                                (unbounded::Comparison::Gt, false) => format!("ltb {x1} {x0}"),
+                                (unbounded::Comparison::Ge, false) => format!("leb {x1} {x0}"),
+                                (_, true) => {
+                                    let modulus = 1u128 << rel.words[0].1.bits;
+                                    let half = modulus / 2;
+                                    let ra = format!("(({x0} + {half}) % {modulus})");
+                                    let rb = format!("(({x1} + {half}) % {modulus})");
+                                    match rel.comparison {
+                                        unbounded::Comparison::Eq => format!("eqb {ra} {rb}"),
+                                        unbounded::Comparison::Ne => format!("not (eqb {ra} {rb})"),
+                                        unbounded::Comparison::Lt => format!("ltb {ra} {rb}"),
+                                        unbounded::Comparison::Le => format!("leb {ra} {rb}"),
+                                        unbounded::Comparison::Gt => format!("ltb {rb} {ra}"),
+                                        _ => format!("leb {rb} {ra}"),
                                     }
                                 }
-                            }
-                            if has_non_closed {
+                            };
+                            emit(format!("{stem} x0 x1 = {}", pair_compare("x0", "x1")));
+                            if w0.bits == 8 && !negative {
+                                if !out.pair_all_emitted {
+                                    out.pair_all_emitted = true;
+                                    emit("abbrev pair_all : ℕ → ℕ → (ℕ → ℕ → Bool) → Bool".to_owned());
+                                    emit(
+                                        "pair_all n m p = all_below n (λ a. all_below m (λ b. p a b))"
+                                            .to_owned(),
+                                    );
+                                }
+                                for (step_index, joint) in joints.iter().enumerate() {
+                                    let (u0, u1) = (joint.get(w0name), joint.get(w1name));
+                                    if u0.is_none() && u1.is_none() {
+                                        continue;
+                                    }
+                                    let step = format!("step_{i}{suffix}_{step_index}");
+                                    let closure = format!("closure_{i}{suffix}_{step_index}");
+                                    let ta = u0.map_or_else(|| "a".to_owned(), |u| byte_update_in(*u, "a"));
+                                    let tb = u1.map_or_else(|| "b".to_owned(), |u| byte_update_in(*u, "b"));
+                                    emit(format!("abbrev {step} : ℕ → ℕ → Bool"));
+                                    emit(format!("{step} a b = not ({stem} a b) || {stem} {ta} {tb}"));
+                                    emit(format!("pub {closure} : pair_all 256 256 {step} ≡ true"));
+                                    emit(format!("{closure} = refl"));
+                                    out.lemmas.push(closure);
+                                    out.steps += 1;
+                                }
+                            } else if joints.iter().any(|joint| {
+                                joint.contains_key(w0name) || joint.contains_key(w1name)
+                            }) {
                                 findings.push(Finding::info(
                                     module,
                                     "antt",
                                     Some(line),
                                     format!(
-                                        "AnTT step unsupported for {} invariant `{}` {conjunct}initial state only, Z3 checks induction",
-                                        p.word.prim, inv.name
+                                        "AnTT pair step unsupported for {} (`{}`/`{}`) {conjunct}initial pair only, Z3 checks induction",
+                                        w0.prim, w0name, w1name
                                     ),
                                 ));
                             }
+                            format!("{stem} {} {}", w0.init, w1.init)
+                        } else {
+                            let group: Vec<unbounded::Predicate<'_>> = atoms
+                                .into_iter()
+                                .map(|atom| match atom {
+                                    unbounded::Atomic::OneWord(p) => p,
+                                    _ => unreachable!("unified above"),
+                                })
+                                .collect();
+                            let p = &group[0];
+                            emit(format!("abbrev {stem} : ℕ → Bool"));
+                            emit(format!("{stem} x = {}", unbounded::antt_compare_group(&group)));
+                            if p.word.bits == 8 {
+                                updates.extend(p.word.writes.iter().copied().map(byte_update));
+                            } else {
+                                let mut has_non_closed = false;
+                                for write in &p.word.writes {
+                                    match *write {
+                                        Update::Set(value) => {
+                                            const_sets.insert(value);
+                                        }
+                                        Update::Cas(old, new) => {
+                                            wide_cas.insert((old, new));
+                                        }
+                                        Update::Fetch(_, _) => {
+                                            has_non_closed = true;
+                                        }
+                                    }
+                                }
+                                if has_non_closed {
+                                    findings.push(Finding::info(
+                                        module,
+                                        "antt",
+                                        Some(line),
+                                        format!(
+                                            "AnTT step unsupported for {} invariant `{}` {conjunct}initial state only, Z3 checks induction",
+                                            p.word.prim, inv.name
+                                        ),
+                                    ));
+                                }
+                            }
+                            format!("{stem} {}", p.word.init)
                         }
-                        format!("{stem} {}", p.word.init)
                     }
                 };
                 let initial = match count {
@@ -213,15 +327,19 @@ impl Generated {
 }
 
 fn byte_update(update: Update) -> String {
+    byte_update_in(update, "x")
+}
+
+fn byte_update_in(update: Update, var: &str) -> String {
     match update {
         Update::Set(value) => value.to_string(),
-        Update::Cas(old, new) => format!("(cond (eqb x {old}) {new} x)"),
+        Update::Cas(old, new) => format!("(cond (eqb {var} {old}) {new} {var})"),
         Update::Fetch(op, value) => match op {
-            FetchOp::Add => format!("((x + {value}) % 256)"),
-            FetchOp::Sub => format!("((x + {}) % 256)", 256 - value),
-            FetchOp::And => format!("(bit_and x {value})"),
-            FetchOp::Or => format!("(bit_or x {value})"),
-            FetchOp::Xor => format!("(bit_xor x {value})"),
+            FetchOp::Add => format!("(({var} + {value}) % 256)"),
+            FetchOp::Sub => format!("(({var} + {}) % 256)", 256 - value),
+            FetchOp::And => format!("(bit_and {var} {value})"),
+            FetchOp::Or => format!("(bit_or {var} {value})"),
+            FetchOp::Xor => format!("(bit_xor {var} {value})"),
         },
     }
 }

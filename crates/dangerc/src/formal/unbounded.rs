@@ -745,15 +745,15 @@ fn parse_side<'a>(words: &'a Words<'a>, side: &[Token], unsupported: &str) -> Re
 /// two-word relational comparison. The relation's words are stored in
 /// canonical order (sorted by name), with the comparison already carried
 /// over that order.
-enum Atomic<'a> {
+pub(super) enum Atomic<'a> {
     OneWord(Predicate<'a>),
     Relation(Relation<'a>),
 }
 
-struct Relation<'a> {
-    words: [(&'a str, &'a Word<'a>); 2],
-    masks: [Option<u64>; 2],
-    comparison: Comparison,
+pub(super) struct Relation<'a> {
+    pub(super) words: [(&'a str, &'a Word<'a>); 2],
+    pub(super) masks: [Option<u64>; 2],
+    pub(super) comparison: Comparison,
 }
 
 impl Comparison {
@@ -825,7 +825,7 @@ fn parse_alternative<'a>(words: &'a Words<'a>, tokens: &[Token], unsupported: &s
 /// before, the define-fun reads one word's state), or every alternative
 /// compares the SAME canonical pair of words (the define-fun reads the
 /// pair; the transition is the model's joint statement writes).
-fn parse_group<'a>(words: &'a Words<'a>, tokens: &'a [Token]) -> Result<Vec<Atomic<'a>>, String> {
+pub(super) fn parse_group<'a>(words: &'a Words<'a>, tokens: &'a [Token]) -> Result<Vec<Atomic<'a>>, String> {
     let alternatives = crate::sugar::split_top(tokens, "||");
     let disjoined = alternatives.len() > 1;
     let mut atoms = Vec::with_capacity(alternatives.len());
