@@ -12,9 +12,9 @@ For end-user installation instructions, see [Install Danger](installation.md).
 | Target Triple | CLI Archive (`release.yml`) | Rattle + `mir-llvm` Toolchain (`release-toolchain.yml`) | Notes |
 |---|---|---|---|
 | `x86_64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Primary proof/build target; supports full bootstrap (`bootstrap.sh`) and trusted proof kits (`scripts/release.sh`) |
-| `aarch64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Built via `scripts/aarch64-rattle.sh` or `seed_release` |
-| `aarch64-apple-darwin` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Requires `seed_release` on CI (or local `fastloop.sh` with a prebuilt ARM64 seed) |
-| `x86_64-apple-darwin` | Automated + smoke-tested | Optional (`build_intel_macos: true`) | Requires `seed_release` on CI |
+| `aarch64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Built via `dev/aarch64-native.sh` using `seed_release` |
+| `aarch64-apple-darwin` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Built via `dev/aarch64-native.sh` using `seed_release` (installs Homebrew `bash`/GNU tools on CI) |
+| `x86_64-apple-darwin` | Automated + smoke-tested | Not yet supported | Rattle (`--target x86_64-linux\|aarch64-linux\|arm64-macos`) and `mir-llvm` have no Darwin x86-64 backend yet |
 | `x86_64-pc-windows-msvc` | Automated + PowerShell smoke-tested | Not yet supported | Uses `rustc` fallback backend today; Rattle/`mir-llvm` toolchain archives are POSIX-only |
 
 ## Release Checklist
@@ -40,15 +40,15 @@ Verify that the published GitHub release `vX.Y.Z` contains:
 gh workflow run release-toolchain.yml --ref main \
   -f version=X.Y.Z \
   -f attach_to_release=true \
-  -f build_intel_macos=true \
   -f seed_release=vPREV
 ```
 Verify that `vX.Y.Z` now also contains:
 - `danger-rattle-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
 - `danger-rattle-X.Y.Z-aarch64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
 - `danger-rattle-X.Y.Z-aarch64-apple-darwin.tar.gz` (+ `.sha256`)
-- `danger-rattle-X.Y.Z-x86_64-apple-darwin.tar.gz` (+ `.sha256`, when enabled)
 - `TOOLCHAIN_SHA256SUMS`
+
+> Note: `x86_64-apple-darwin` and `x86_64-pc-windows-msvc` ship CLI archives via `release.yml`, but do not yet have native Rattle/`mir-llvm` toolchain archives.
 
 Each job runs `danger toolchain install --archive ... --version X.Y.Z` and `danger doctor --backend llvm` before uploading.
 

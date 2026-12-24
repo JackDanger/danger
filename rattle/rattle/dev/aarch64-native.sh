@@ -67,7 +67,7 @@ if [ -n "$library" ]; then
   echo "Stage 1: this checkout's compiler over $library"
   "$seeded/dev/aarch64-native.sh" "$given"
   mkdir -p build/aarch64-seed/compiler
-  install -m 755 "$seeded"/build/aarch64/{rattle,libantt_facade.so} build/aarch64-seed/compiler/
+  install -m 755 "$seeded"/build/aarch64/{rattle,libantt_facade.*} build/aarch64-seed/compiler/
   echo "Stage 2: this checkout with that compiler"
   exec "$script" "$PWD/build/aarch64-seed/compiler/rattle"
 fi
@@ -75,14 +75,28 @@ source bootstrap/steps.sh
 # steps.sh sets these up for the x86-64 musl image; this script builds natively.
 unset RUSTFLAGS RUSTC_WRAPPER
 
-[ "$(uname -s)-$(uname -m)" = Linux-aarch64 ] || { echo "error: run this on AArch64 Linux" >&2; exit 2; }
+host_os_arch="$(uname -s)-$(uname -m)"
+case "$host_os_arch" in
+  Linux-aarch64)
+    rattle_target=aarch64-linux
+    facade_lib=libantt_facade.so
+    ;;
+  Darwin-arm64)
+    rattle_target=arm64-macos
+    facade_lib=libantt_facade.dylib
+    ;;
+  *)
+    echo "error: run this on AArch64 Linux or Apple Silicon macOS (got $host_os_arch)" >&2
+    exit 2
+    ;;
+esac
 
 out=build/aarch64
 keys=$out/keys
 mkdir -p "$keys"
-jobs=${JOBS:-$(nproc)}
+jobs=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
 compiler_sum=$(sha256sum < "$given")
-target=(--target aarch64-linux)
+target=(--target "$rattle_target")
 
 if [ ! -x build/cargo/release/antt ]; then
   # CARGO_TARGET_DIR, from steps.sh, puts it at build/cargo/release/antt.
@@ -203,14 +217,14 @@ EOF2
 env -C ../antt cargo build --release --manifest-path "$PWD/$facade/Cargo.toml" --package antt_facade_shared \
   --target-dir "$PWD/build/cargo/aarch64-facade" \
   > "$out/facade.log" 2>&1 || { cat "$out/facade.log" >&2; exit 1; }
-install -m 755 build/cargo/aarch64-facade/release/libantt_facade.so "$out/libantt_facade.so"
+install -m 755 "build/cargo/aarch64-facade/release/$facade_lib" "$out/$facade_lib"
 
 echo "Link (facade took $((SECONDS - phase)) seconds)"
 mirs=$(for crate in $all; do echo "$out/$(name "$crate").mir"; done)
 ${RUN_UNDER:-} "$given" arm64-link --library-crates core,os,access,heap,global,alloc,std \
   --crate-name rattle --output "$out/rattle.link" --unproved "${target[@]}" \
-  --image "$out/libantt_facade.so" $mirs
+  --image "$out/$facade_lib" $mirs
 require_plain_files "$out/rattle.link"
 mv --no-target-directory "$out/rattle.link" "$out/rattle"
 chmod +x "$out/rattle"
-echo "build/aarch64/rattle is a native dev compiler that no theorem covers, made in $((SECONDS - start)) seconds."
+echo "build/aarch64/rattle is a native dev compiler ($rattle_target) that no theorem covers, made in $((SECONDS - start)) seconds."
