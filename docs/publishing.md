@@ -23,30 +23,35 @@ For end-user installation instructions, see [Install Danger](installation.md).
 - Ensure `cargo clippy --all-targets -- -D warnings` and `cargo test -p dangerc --bin danger` are green on `main`.
 - Ensure the intended version bump PR updates `version=` in `install.sh` and `-Version` in `install.ps1` (keeping the previous pinned `SHA256SUMS` guard intact for older `--version` installs).
 
-### 2. Publish the 5 CLI archives
+### 2. Cut the release (one command)
+Push a version tag (or run `release.yml` via `workflow_dispatch`):
 ```sh
-gh workflow run release.yml --ref main -f version=X.Y.Z
+git tag vX.Y.Z && git push origin vX.Y.Z
 ```
-Verify that the published GitHub release `vX.Y.Z` contains:
+That single push automatically:
+1. Builds, smoke-tests, and publishes all **5 CLI archives** + `SHA256SUMS` to `vX.Y.Z`.
+2. Chains [`release-toolchain.yml`](../.github/workflows/release-toolchain.yml) with `seed_release: auto` to auto-select the latest prior release holding each target's seed binary, build and smoke-test all **3 supported Rattle + `mir-llvm` toolchains**, and attach them + `TOOLCHAIN_SHA256SUMS` to `vX.Y.Z`.
+
+Verify that `vX.Y.Z` contains:
 - `danger-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz`
 - `danger-X.Y.Z-aarch64-unknown-linux-gnu.tar.gz`
 - `danger-X.Y.Z-aarch64-apple-darwin.tar.gz`
 - `danger-X.Y.Z-x86_64-apple-darwin.tar.gz`
 - `danger-X.Y.Z-x86_64-pc-windows-msvc.tar.gz`
 - `SHA256SUMS`
-
-### 3. Publish the Rattle + `mir-llvm` toolchain archives
-```sh
-gh workflow run release-toolchain.yml --ref main \
-  -f version=X.Y.Z \
-  -f attach_to_release=true \
-  -f seed_release=vPREV
-```
-Verify that `vX.Y.Z` now also contains:
 - `danger-rattle-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
 - `danger-rattle-X.Y.Z-aarch64-unknown-linux-gnu.tar.gz` (+ `.sha256`)
 - `danger-rattle-X.Y.Z-aarch64-apple-darwin.tar.gz` (+ `.sha256`)
 - `TOOLCHAIN_SHA256SUMS`
+
+### 3. Re-run toolchains alone (optional)
+If you only need to rebuild or re-attach toolchains for an existing release:
+```sh
+gh workflow run release-toolchain.yml --ref main \
+  -f version=X.Y.Z \
+  -f attach_to_release=true \
+  -f seed_release=auto
+```
 
 > Note: `x86_64-apple-darwin` and `x86_64-pc-windows-msvc` ship CLI archives via `release.yml`, but do not yet have native Rattle/`mir-llvm` toolchain archives.
 
