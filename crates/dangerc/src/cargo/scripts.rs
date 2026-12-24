@@ -64,6 +64,23 @@ pub struct Report {
     pub artifacts: HashMap<String, Vec<String>>,
 }
 
+/// When a cross build reaches C code with no cross C toolchain, cc-rs's failure
+/// names a tool the PATH lacks and tells the driver nothing about why it looked.
+/// Point at the two ways out. Emits nothing for native builds or foreign errors.
+fn cross_cc_hint(errors: &str, host_triple: Option<&str>, platform_triple: &str) -> String {
+    if host_triple == Some(platform_triple) {
+        return String::new();
+    }
+    if !(errors.contains("Compiler family detection failed") || errors.contains("failed to find tool \"")) {
+        return String::new();
+    }
+    let native = match host_triple {
+        Some(host) => format!(" or build for this machine with `--target {host}`"),
+        None => String::new(),
+    };
+    format!("The dependency crate compiled C for the cross target `{platform_triple}` and no cross C toolchain is in the PATH. Install the target's cross C toolchain{native}.\n")
+}
+
 /// Runs `cargo check` on the graph's root package, which runs every build script, and returns
 /// what each printed, by package, along with the features Cargo actually enabled per package
 /// (avoiding workspace-wide feature unification leaks from `cargo metadata`). `bin` limits the
@@ -94,7 +111,8 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let platform = graph.platform;
-    let cross = host_target_triple().as_deref() != Some(platform.triple);
+    let host_triple = host_target_triple();
+    let cross = host_triple.as_deref() != Some(platform.triple);
     // Cargo runs build scripts on the host, but their TARGET and CARGO_CFG_*
     // must describe the output. Host cfgs can select the wrong assembly kernel.
     // Ask Cargo even without a local rust-std. A .dg root can need only
@@ -183,7 +201,7 @@ pub fn run(
         {
             format!("The Rust target is missing. Install it with `{install}`.\n")
         } else {
-            String::new()
+            cross_cc_hint(&format!("{rendered}{errors}"), host_triple.as_deref(), platform.triple)
         };
         return Err(format!(
             "Cargo could not prepare this package for Rattle.\n{hint}{rendered}{errors}"
@@ -229,8 +247,24 @@ pub fn split_cfg(cfg: &str) -> Result<(String, Option<String>), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_output, split_cfg};
+    use super::{cross_cc_hint, read_output, split_cfg};
     use crate::cargo::json::Json;
+
+    #[test]
+    fn hints_the_missing_cross_c_toolchain_only_on_cross_failures() {
+        let failure = r#"cargo:warning=Compiler family detection failed due to error: ToolNotFound: failed to find tool "x86_64-linux-gnu-gcc": No such file or directory"#;
+        let host = "aarch64-unknown-linux-gnu";
+        let hint = cross_cc_hint(failure, Some(host), "x86_64-unknown-linux-gnu");
+        assert!(hint.contains("cross C toolchain"), "got: {hint}");
+        assert!(hint.contains("--target aarch64-unknown-linux-gnu"), "got: {hint}");
+        // A native build (or a non-cross failure) gets no hint.
+        assert_eq!(cross_cc_hint(failure, Some(host), host), "");
+        assert_eq!(
+            cross_cc_hint(failure, None, "x86_64-unknown-linux-gnu"),
+            "The dependency crate compiled C for the cross target `x86_64-unknown-linux-gnu` and no cross C toolchain is in the PATH. Install the target's cross C toolchain.\n"
+        );
+        assert_eq!(cross_cc_hint("another script failed", Some(host), "x86_64-unknown-linux-gnu"), "");
+    }
 
     #[test]
     fn reads_a_build_script_report() {
