@@ -535,11 +535,11 @@ expect [] => assertion;
     let check = p.run(&["check", "finite.dg", "--explorer=local"]);
     assert_eq!(check.status.code(), Some(2));
     let text = String::from_utf8(check.stdout).unwrap();
-    assert!(text.contains("INCOMPLETE, local step limit reached"), "{text}");
+    assert!(text.contains("RESULT: INCOMPLETE") && text.contains("local steps without reaching another operation"), "{text}");
     assert!(!text.contains("ASSERTION FAILED"), "{text}");
     assert!(!String::from_utf8_lossy(&check.stderr).contains("--max-states"));
     let test = p.run(&["test", "finite.dg", "--explorer=local", "--json"]);
-    assert_eq!(test.status.code(), Some(1));
+    assert_eq!(test.status.code(), Some(2));
     let data = String::from_utf8(test.stdout).unwrap();
     assert!(data.contains("\"complete\":false"), "{data}");
     assert_eq!(data.matches("\"matched\":false").count(), 2, "{data}");
@@ -765,7 +765,7 @@ fn json_errors_remain_machine_readable_before_the_checker_starts() {
         vec!["doctor", "--json", "--backend=missing"],
     ] {
         let result = p.run(&args);
-        assert_eq!(result.status.code(), Some(2));
+        assert_eq!(result.status.code(), Some(4));
         let json = String::from_utf8(result.stdout).unwrap();
         assert_eq!(json.lines().count(), 1);
         assert!(
@@ -830,7 +830,7 @@ fn local_expectation_validates_attributes_even_on_an_unexecuted_mir_plan() {
         p.file("wait.dg", &format!("variant a; variant b; proc p {{}} {declaration}"));
         let out = p.run(&["test", "wait.dg", "--explorer", "mir", "--list", "--json"]);
         let json = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(2), "{declaration}\n{json}");
+        assert_eq!(out.status.code(), Some(4), "{declaration}\n{json}");
         assert!(json.contains(error) && json.contains(r#""outcome":"error""#), "{json}");
     }
     p.file("wait.dg", "variant miss; proc worker {} property sent: eventually true;
@@ -855,7 +855,8 @@ fn mir_script_success_is_a_replay_even_with_an_older_toolchain() {
             .args(args)
             .output().unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(output.status.code(), Some(code), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
+        let expected = if text.contains("INCOMPLETE") { 2 } else { code };
+        assert_eq!(output.status.code(), Some(expected), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
         text
     };
     for word in ["REPLAYED", "PASS"] {
@@ -896,7 +897,7 @@ cat response"#)
     let proof = p.cmd().env("DANGER_BUILD_HOST", "cat > unexpected")
         .args(["check", "model.dg", "--explorer", "mir", "--prove", "--json", "--", "--replay", "0"])
         .output().unwrap();
-    assert_eq!(proof.status.code(), Some(2));
+    assert_eq!(proof.status.code(), Some(4));
     assert!(String::from_utf8(proof.stdout).unwrap().contains(r#""outcome":"error","verdict":null"#));
     assert!(!p.0.join("unexpected").exists());
 }
@@ -914,7 +915,7 @@ fn mir_script_selects_one_module_and_never_certifies_a_package() {
         .env("DANGER_BUILD_HOST", "cat > request; echo 'Replay:'; echo 'RESULT: PASS, 0 states, 0 transitions'")
         .args(["check", "--explorer", "mir", "--json"]).args(extra).output().unwrap();
     let ambiguous = run(&["--", "--replay", "0"]);
-    assert_eq!(ambiguous.status.code(), Some(2));
+    assert_eq!(ambiguous.status.code(), Some(4));
     assert!(String::from_utf8(ambiguous.stdout).unwrap().contains("--module"));
     assert!(!p.0.join("request").exists());
 
@@ -1772,20 +1773,17 @@ exit 1"#,
         cmd.output().unwrap()
     };
     let human = run(false);
-    assert_eq!(human.status.code(), Some(1));
+    assert_eq!(human.status.code(), Some(2));
     let trace = String::from_utf8(human.stdout).unwrap();
     assert_eq!(trace.matches("RESULT: INCOMPLETE").count(), 1, "{trace}");
     let message = String::from_utf8(human.stderr).unwrap();
-    assert!(
-        message.contains("exploring schedules") && message.contains("--max-states 262144"),
-        "{message}"
-    );
+    assert!(message.contains("exploring schedules") && trace.contains("next: check again with --max-states 262144"), "{message}\n{trace}");
     let json = run(true);
-    assert_eq!(json.status.code(), Some(1));
+    assert_eq!(json.status.code(), Some(2));
     let report = String::from_utf8(json.stdout).unwrap();
     assert_eq!(report.lines().count(), 1);
     assert!(
-        report.contains(r#""outcome":"incomplete","verdict":null"#) && !report.contains("262144"),
+        report.contains(r#""outcome":"incomplete","verdict":null"#) && report.contains(r#""next":"check again with --max-states 262144""#),
         "{report}"
     );
 }
@@ -1889,7 +1887,7 @@ fn standalone_rust_json_separates_type_checks_from_model_verdicts() {
         assert!(ok.contains(field), "{ok}");
     }
     let bad = p.run(&["c", "invalid.rs", "--json"]);
-    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(bad.status.code(), Some(4));
     let json = String::from_utf8(bad.stdout).unwrap();
     assert_eq!(json.lines().count(), 1);
     assert!(
@@ -1924,12 +1922,12 @@ fn library_type_check_json_needs_a_real_receipt_and_retains_diagnostics() {
         assert!(ok.contains(field), "{ok}");
     }
     let broken = call("cat >/dev/null; echo other");
-    assert_eq!(broken.status.code(), Some(2));
+    assert_eq!(broken.status.code(), Some(4));
     assert!(String::from_utf8(broken.stdout)
         .unwrap()
         .contains("did not confirm"));
     let bad = call("cat >/dev/null; echo ' --> /tmp/math-rattle-x86_64.5BcaDE/crate/src/lib.rt:1:8' >&2; exit 17");
-    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(bad.status.code(), Some(4));
     let json = String::from_utf8(bad.stdout).unwrap();
     assert_eq!(json.lines().count(), 1);
     assert!(
@@ -2249,7 +2247,7 @@ fn json_changes_the_report_without_changing_the_checker_in_mixed_packages() {
         vec!["c", "--json", "--cargo", "--module", "model"],
     ] {
         let out = p.run(&flags);
-        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(out.status.code(), Some(4));
         let report = String::from_utf8(out.stdout).unwrap();
         assert_eq!(report.lines().count(), 1);
         assert!(report.contains(r#""outcome":"error""#), "{report}");
@@ -2403,7 +2401,6 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
         retry.ends_with("--module queue::dispatch --max-states 32"),
         "{hint}"
     );
-    assert!(!hint.contains("stopped after"), "{hint}");
     let verbose = p.run(&["check", "--max-states=16", "--verbose"]);
     assert_eq!(verbose.status.code(), Some(2));
     assert!(String::from_utf8(verbose.stdout).unwrap().contains("stopped after"));
@@ -2456,7 +2453,7 @@ fn all_models_check_keeps_failures_failures_even_if_expected_and_continues() {
     );
     p.file("src/broken.dg", "proc worker { store unknown = 1; }");
     let out = p.run(&["check", "--json"]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(4));
     let report = String::from_utf8(out.stdout).unwrap();
     assert!(
         report.contains(r#""passed":1,"failed":1,"complete":false"#)
@@ -2655,7 +2652,7 @@ exec "$real_cargo" "$@"
         &format!("fn invalid() -> usize {{ false }}\n{counter}"),
     );
     let failure = run("check");
-    assert_eq!(failure.status.code(), Some(2), "{failure:?}");
+    assert_eq!(failure.status.code(), Some(4), "{failure:?}");
     let json = String::from_utf8(failure.stdout).unwrap();
     assert!(
         json.contains(r#""passed":1,"failed":1,"complete":false"#)

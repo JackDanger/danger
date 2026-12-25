@@ -29,6 +29,7 @@ mod repeat_payload;
 mod single_slot;
 mod ops;
 mod parser;
+mod search;
 mod sema;
 mod sugar;
 mod suite;
@@ -264,7 +265,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(message) => {
             cli::report::error(&message);
-            ExitCode::from(2)
+            ExitCode::from(cli::report::INVALID)
         }
     }
 }
@@ -756,6 +757,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         };
         let mut output = output;
         relaxed::judge_sources(&mut output, invocation, &sources);
+        search::mir(&mut output, invocation, None);
         return Ok(cli::report::check(invocation, "mir", output));
     }
     let backend = match invocation.backend {
@@ -932,6 +934,12 @@ fn drive() -> Result<ExitCode, String> {
 
 fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String> {
     let source = Source::load(file)?;
+    // The local explorer looks for a bug before it waits for a proof.
+    let searches_first = invocation.prove && invocation.command == "check"
+        && invocation.explorer != Some(Explorer::Mir) && !source.program.unwinds;
+    if searches_first {
+        return drive_loaded_model(invocation, file, source, None);
+    }
     let analysis = formal::Analysis::check(invocation, [(source.stem.as_str(), &source)])?;
     if let Some(code) = cli::report::start_analysis(invocation, analysis.as_ref(), false) {
         return Ok(code);
@@ -966,7 +974,10 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         .run()?;
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
         let mut output = output;
-        relaxed::judge(&mut output, invocation, &source, &cli::report::Case::selected(invocation));
+        let case = cli::report::Case::selected(invocation);
+        relaxed::judge(&mut output, invocation, &source, &case);
+        search::mir(&mut output, invocation, Some((&source, &case)));
+        prove_into(&mut output, analysis);
         return Ok(cli::report::checked_model(invocation, "mir", output, analysis));
     }
     if invocation.command == "check" && source.program.unwinds {
@@ -988,28 +999,36 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         return source.drive_native(invocation);
     }
     cli::report::local_intro(invocation, &source);
-    let mut run = Command::new(source.build_checker(&invocation.variants)?);
-    run.args(&invocation.passthrough);
-    if invocation.fine {
-        run.arg("--fine");
+    let binary = source.build_checker(&invocation.variants)?;
+    let case = cli::report::Case::selected(invocation);
+    let show = if invocation.json { search::Show::Nothing } else { search::Show::Everything };
+    if !invocation.prove {
+        let output = search::local(&binary, &source, invocation, &case, show, None)?;
+        return Ok(cli::report::checked_model(invocation, "local", output, analysis));
     }
-    if let Some(trace) = &invocation.trace {
-        run.arg("--trace").arg(trace);
-    }
-    if let Some(spec) = &invocation.spec {
-        run.env("DANGER_SPEC", spec);
-    } else {
-        run.env_remove("DANGER_SPEC");
-    }
-    if invocation.json || invocation.prove {
-        let output = run.output().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
-        if !invocation.json {
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    let mut proof = None;
+    let output = search::with_proof(&binary, &source, invocation, &case, show, true, || {
+        if let Some(done) = analysis {
+            return Ok(done.answers(None));
         }
-        return Ok(cli::report::checked_model(invocation, "local", output.into(), analysis));
+        let name = invocation.module.as_deref().unwrap_or(&source.stem);
+        let found = formal::Analysis::check(invocation, [(name, &source)])?;
+        let answers = found.as_ref().map(|a| a.answers(None)).unwrap_or_default();
+        proof = found;
+        Ok(answers)
+    })?;
+    let proof = proof.as_ref().or(analysis);
+    if let Some(code) = cli::report::start_analysis(invocation, proof, false) {
+        return Ok(code);
     }
-    let status = run.status().map_err(|e| format!("cannot run the checker for {}: {e}", source.display))?;
-    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+    Ok(cli::report::checked_model(invocation, "local", output, proof))
+}
+
+/// Adds what the prover answered to what an explorer did.
+fn prove_into(output: &mut backend::ExploreOutput, analysis: Option<&formal::Analysis>) {
+    if let (Some(report), Some(analysis)) = (&mut output.report, analysis.filter(|a| a.proves())) {
+        report.proved(&analysis.answers(None));
+    }
 }
 
 fn verdict_of(output: &str) -> Option<Verdict> {

@@ -565,10 +565,10 @@ expect [] => pass;
         &["check", "--json", "--max-states", "1", "--", "--max-states", "2"],
         &["test", "--go", "--json", "--max-states", "1"],
     ] {
-        let text = run(args, 2);
+        let text = run(args, 4);
         assert!(text.contains(r#""outcome":"error","verdict":null"#), "{text}");
     }
-    let tests = run(&["test", "--json", "--", "--max-states", "1"], 1);
+    let tests = run(&["test", "--json", "--", "--max-states", "1"], 2);
     assert!(tests.contains(r#""complete":false"#) && tests.matches(cutoff).count() == 2, "{tests}");
 
     // Go can finish at exactly five states. The .dg chain still has work.

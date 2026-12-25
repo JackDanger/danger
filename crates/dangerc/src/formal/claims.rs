@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use danger_rt::claims::{Claim, Kind, Scope, Status};
 
 use super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope, Severity};
-use crate::ast::Program;
+use crate::ast::{Program, SharedKind};
 
 /// Which claim a finding answers, for a finding without a certificate.
 #[derive(Debug, Clone)]
@@ -18,6 +18,8 @@ pub struct Subject {
     pub reason: String,
     /// The step the proof could not get past, which the program may never take.
     pub stuck: Option<String>,
+    /// The prover came to `stuck` by a run, at values of the params other than the model's.
+    pub elsewhere: bool,
     pub next: String,
 }
 
@@ -76,6 +78,20 @@ fn covers(proof: &Certificate, program: &Program) -> String {
     out
 }
 
+/// Withdraws the proofs that say nothing of a `--fine` run. A proof takes an unlock or a send as part
+/// of the step before it, and `--fine` makes each a step of its own, with states between.
+pub(crate) fn coarse_only(claims: &mut [Claim], program: &Program) {
+    let locks = program.shared.iter().any(|s| matches!(s.kind, SharedKind::Mutex { .. }));
+    if !locks && program.procs.iter().all(|p| p.mailbox.is_none()) {
+        return;
+    }
+    for claim in claims.iter_mut().filter(|c| matches!(c.status, Status::Proved { .. })) {
+        claim.status = Status::Unchecked;
+        claim.reason = "the proof takes an unlock or a send as part of the step before it, and --fine makes each its own step".into();
+        claim.next = "prove it without --fine".into();
+    }
+}
+
 /// The prover's answers. Findings that name no claim say nothing about any.
 pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[String]) -> Vec<Claim> {
     let mut out = Vec::new();
@@ -99,9 +115,29 @@ pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[Strin
                 kind: about.kind,
                 id: about.id.clone(),
                 line: finding.line,
-                status: Status::Unproved { stuck: about.stuck.clone() },
+                status: Status::Unproved { stuck: about.stuck.clone(), elsewhere: about.elsewhere },
                 reason: about.reason.clone(),
                 next: about.next.clone(),
+                accepted: None,
+            });
+        }
+    }
+    // A refusal of the whole program is an answer of a kind for each claim the prover is for.
+    let refusals: Vec<&str> = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error && f.analysis == "unbounded" && f.subject.is_none())
+        .map(|f| f.message.as_str())
+        .collect();
+    let declared = [(Kind::Invariant, &program.invariants), (Kind::Transition, &program.transitions)];
+    for (kind, claim) in declared.into_iter().flat_map(|(kind, list)| list.iter().map(move |c| (kind, c))) {
+        if !refusals.is_empty() && !out.iter().any(|c| c.id == claim.name) {
+            out.push(Claim {
+                kind,
+                id: claim.name.clone(),
+                line: claim.expr.first().map(|t| t.line),
+                status: Status::Unchecked,
+                reason: format!("the prover declined: {}", refusals.join("; ")),
+                next: String::new(),
                 accepted: None,
             });
         }
@@ -160,10 +196,10 @@ mod tests {
 
     #[test]
     fn a_failed_proof_carries_its_stuck_step_and_an_unnamed_finding_answers_nothing() {
-        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), next: "n".into() };
+        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, next: "n".into() };
         let failed = Finding::error("m", "unbounded", Some(3), "long").about(subject);
         let all = answers(&[failed, Finding::pass("m", "scope", None, "x")], &program(""), &[]);
         assert_eq!(all.len(), 1);
-        assert_eq!((all[0].line, all[0].status.clone()), (Some(3), Status::Unproved { stuck: Some("s".into()) }));
+        assert_eq!((all[0].line, all[0].status.clone()), (Some(3), Status::Unproved { stuck: Some("s".into()), elsewhere: false }));
     }
 }

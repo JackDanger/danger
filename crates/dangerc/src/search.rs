@@ -1,0 +1,270 @@
+//! Runs an explorer and turns what it found into an answer for every claim.
+
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use danger_rt::claims::{Answers, Claim, Kind, Scope, Status, ANSWERS};
+
+use crate::ast::{Only, Verdict};
+use crate::backend::{code_of, ExploreOutput};
+use crate::claims::Report;
+use crate::cli::report::{Case, Outcome};
+use crate::{Invocation, Source};
+
+/// How many states to look at before a proof. Most bugs show within them, at a fraction of the
+/// time a proof takes.
+const FIRST: usize = 20_000;
+/// The bound of the search that follows a proof, since a model that needs one is often endless.
+const REST: usize = 1_000_000;
+
+/// What the person or agent waiting for a search sees of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Show {
+    Nothing,
+    /// A state count on the terminal's status line.
+    Progress,
+    /// The checker's own output as it comes.
+    Everything,
+}
+
+/// A file that only this search writes, gone when the search is over.
+struct Slip(PathBuf);
+
+impl Slip {
+    fn new(source: &Source) -> Result<Self, String> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = source.home.work.join("danger");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let path = dir.join(format!("answers-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let slip = Slip(path);
+        slip.clear();
+        Ok(slip)
+    }
+
+    fn clear(&self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+
+    fn read(&self) -> Option<Answers> {
+        Answers::decode(&std::fs::read_to_string(&self.0).ok()?)
+    }
+}
+
+impl Drop for Slip {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// The checker's options, with its bound replaced by `limit` when there is one.
+fn options(inv: &Invocation, limit: Option<usize>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut given = inv.passthrough.iter();
+    while let Some(arg) = given.next() {
+        match (limit, arg.as_str()) {
+            (Some(_), "--max-states") => drop(given.next()),
+            _ => out.push(arg.clone()),
+        }
+    }
+    if let Some(limit) = limit {
+        out.extend(["--max-states".into(), limit.to_string()]);
+    }
+    out
+}
+
+fn bound(inv: &Invocation) -> Option<usize> {
+    let at = inv.passthrough.iter().position(|a| a == "--max-states")?;
+    inv.passthrough.get(at + 1)?.replace('_', "").parse().ok()
+}
+
+/// Everything after `RESULT:` is said again, for all engines together, once they have answered.
+fn relay(from: impl Read) -> String {
+    let mut all = String::new();
+    let mut over = false;
+    let mut from = std::io::BufReader::new(from);
+    let mut line = Vec::new();
+    while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let text = String::from_utf8_lossy(&line).into_owned();
+        over |= text.starts_with("RESULT: ");
+        if !over {
+            print!("{text}");
+        }
+        all.push_str(&text);
+        line.clear();
+    }
+    all
+}
+
+/// The claims of one case, before any engine has answered.
+pub(crate) fn open(source: &Source, case: &Case) -> Report {
+    let program = source.program.for_build(Only::Model);
+    let default = case.variants.is_empty() && case.model.is_none();
+    Report::of(&program, &source.display, case.spec.as_deref(), default)
+}
+
+/// Explores one case with the checker built for it.
+pub(crate) fn local(
+    binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>,
+) -> Result<ExploreOutput, String> {
+    let slip = Slip::new(source)?;
+    let mut cmd = Command::new(binary);
+    cmd.args(options(inv, limit)).env(ANSWERS, &slip.0).env_remove("DANGER_CHECK_PROGRESS").env_remove("DANGER_SPEC");
+    if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
+        cmd.arg("--fine");
+    }
+    if let Some(spec) = &case.spec {
+        cmd.env("DANGER_SPEC", spec);
+    }
+    if let Some(trace) = &inv.trace {
+        cmd.arg("--trace").arg(trace);
+    }
+    let failed = |e| format!("cannot run the checker built for {}: {e}", source.display);
+    let mut output: ExploreOutput = match show {
+        Show::Nothing => cmd.output().map_err(failed)?.into(),
+        Show::Progress => cmd.env("DANGER_CHECK_PROGRESS", "1").stderr(Stdio::inherit()).output().map_err(failed)?.into(),
+        Show::Everything => {
+            let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(failed)?;
+            let stdout = relay(child.stdout.take().expect("the output is piped"));
+            let status = child.wait().map_err(failed)?;
+            ExploreOutput { exit_code: code_of(status), stdout, stderr: String::new(), report: None }
+        }
+    };
+    if inv.trace.is_some() {
+        return Ok(output);
+    }
+    let mut report = open(source, case);
+    if let Some(answers) = slip.read() {
+        report.searched(&answers);
+        output.report = Some(Box::new(report));
+    } else if let Some(why) = crate::cli::report::interrupted(output.exit_code) {
+        report.searched(&unanswered(&report, why, "give the params smaller values in the `model { .. }` block, and check again"));
+        output.report = Some(Box::new(report));
+    }
+    Ok(output)
+}
+
+fn unanswered(report: &Report, reason: &str, next: &str) -> Answers {
+    let claims = report.ids().map(|(kind, id)| answer(kind, id, Status::Unchecked, reason, next)).collect();
+    Answers { claims, ..Answers::default() }
+}
+
+fn answer(kind: Kind, id: &str, status: Status, reason: &str, next: &str) -> Claim {
+    Claim { kind, id: id.to_owned(), line: None, status, reason: reason.to_owned(), next: next.to_owned(), accepted: None }
+}
+
+/// A short search, then the proof, then with `on` the rest of the search if it could still settle
+/// something.
+pub(crate) fn with_proof(
+    binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, on: bool,
+    prove: impl FnOnce() -> Result<Vec<Claim>, String>,
+) -> Result<ExploreOutput, String> {
+    let quiet = if show == Show::Everything { Show::Nothing } else { show };
+    let most = bound(inv);
+    let first = most.map_or(FIRST, |most| most.min(FIRST));
+    let mut early = local(binary, source, inv, case, quiet, Some(first))?;
+    let say = |output: &ExploreOutput| {
+        if show == Show::Everything {
+            eprint!("{}", output.stderr);
+            relay_text(&output.stdout);
+        }
+    };
+    let searched = early.report.as_ref().map(|r| (r.overall(), r.stopped_at_bound()));
+    let Some((overall, cut)) = searched else {
+        say(&early);
+        return Ok(early);
+    };
+    if overall == crate::claims::Overall::Broken {
+        say(&early);
+        return Ok(early);
+    }
+    let proofs = prove()?;
+    let report = early.report.as_mut().expect("the search answered");
+    report.proved(&proofs);
+    let enough = !on || !cut || most.is_some_and(|most| most <= first) || report.needs_no_search();
+    if enough {
+        say(&early);
+        return Ok(early);
+    }
+    let mut rest = local(binary, source, inv, case, show, Some(most.unwrap_or(REST)))?;
+    if let Some(report) = &mut rest.report {
+        report.proved(&proofs);
+    }
+    Ok(rest)
+}
+
+fn relay_text(text: &str) {
+    relay(text.as_bytes());
+}
+
+/// Reads an answer for every claim from what the MIR explorer prints.
+///
+/// It stops at the first failure and names it, and otherwise speaks of all claims at once. `source`
+/// is absent for a Rust or Rattle program, which makes only the built-in claims.
+pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(&Source, &Case)>) {
+    let read = Outcome::read(output);
+    if read.only_replayed(inv, output) {
+        return;
+    }
+    if read.status == "error" && crate::cli::report::interrupted(output.exit_code).is_none() {
+        return;
+    }
+    let file = inv.file.display().to_string();
+    let mut report = source.map_or_else(|| Report::built_in(&file), |(source, case)| open(source, case));
+    let constrained = source.is_some_and(|(source, case)| {
+        source.program.models.iter().any(|m| m.name == case.model && !m.constraints.is_empty())
+    });
+    let scope = if constrained { Scope::Constrained } else { Scope::Model };
+    let safety_only = inv.passthrough.iter().any(|a| a == "--no-liveness");
+    let mut answers = match read.status {
+        "pass" => {
+            let claims = report.ids().map(|(kind, id)| match kind {
+                Kind::LeadsTo if safety_only => {
+                    answer(kind, id, Status::Unchecked, "--no-liveness left it out", "check again without --no-liveness")
+                }
+                Kind::LeadsTo => answer(kind, id, Status::Checked { scope }, "no fair run the MIR explorer found breaks it, and it does not say whether the left side was ever reached", ""),
+                _ => answer(kind, id, Status::Checked { scope }, "it holds in every state the MIR explorer reached", ""),
+            });
+            Answers { claims: claims.collect(), ..Answers::default() }
+        }
+        "fail" => {
+            let kind = match &read.verdict {
+                Some(Verdict::Violates(name)) => report.ids().find(|(_, id)| *id == name).map(|(kind, id)| (kind, id.to_owned())),
+                Some(Verdict::Assertion) => Some((Kind::Panic, Kind::Panic.slug().to_owned())),
+                Some(Verdict::Overflow) => Some((Kind::Overflow, Kind::Overflow.slug().to_owned())),
+                Some(Verdict::Deadlock) => Some((Kind::Deadlock, Kind::Deadlock.slug().to_owned())),
+                Some(Verdict::Leak | Verdict::Barrier) => Some((Kind::Leak, Kind::Leak.slug().to_owned())),
+                _ => None,
+            };
+            let broken = kind.as_ref().map_or("a claim it does not name", |(_, id)| id.as_str());
+            let why = format!("the search stopped at the run that breaks `{broken}`, before it saw every state");
+            let mut answers = unanswered(&report, &why, &format!("fix `{broken}`, then check again"));
+            match &kind {
+                Some((kind, id)) => {
+                    answers.claims.retain(|c| c.id != *id);
+                    let trace = Status::Broken { trace: Some(output.stdout.clone()) };
+                    answers.claims.push(answer(*kind, id, trace, "a run breaks it", ""));
+                }
+                None => report.failed_without_a_name("the MIR explorer found a failing run, and its output does not name the claim it breaks"),
+            }
+            answers
+        }
+        "refused" => {
+            let why = output.stdout.lines().skip_while(|l| !l.starts_with("RESULT: ")).nth(1).map_or("", str::trim).to_owned();
+            let next = "write acquire on loads, release on stores and acqrel on updates, and check again";
+            Answers { refused: Some(why.clone()), ..unanswered(&report, &why, next) }
+        }
+        _ => {
+            let why = crate::cli::report::interrupted(output.exit_code).unwrap_or("the MIR explorer stopped before it saw every state");
+            let next = match read.retry_limit {
+                Some(limit) => format!("check again with --max-states {limit}"),
+                None => "check again without the option that bounds the search".to_owned(),
+            };
+            unanswered(&report, why, &next)
+        }
+    };
+    answers.states = read.states.map(|n| n as u64);
+    report.searched(&answers);
+    output.report = Some(Box::new(report));
+}

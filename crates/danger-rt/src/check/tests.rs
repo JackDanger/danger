@@ -136,9 +136,9 @@ fn cycle(limit: usize) -> (Explorer<Cycle>, Options) {
 
 #[test]
 fn colliding_revisits_close_the_cycle_at_exact_capacity() {
-    let (ex, options) = cycle(5);
+    let (mut ex, options) = cycle(5);
     assert!(matches!(ex.run(&options), Ok(Verdict::Pass)));
-    let (ex, options) = cycle(4);
+    let (mut ex, options) = cycle(4);
     assert!(matches!(ex.run(&options), Ok(Verdict::Incomplete)));
 }
 

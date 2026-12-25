@@ -21,10 +21,38 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
 - Inspect valid `.dg` syntax with `danger demo --source` or `danger example` before writing a new model.
 - Always include at least one positive `expect [] => pass;` and one fault-injection
   `expect [bug_variant] => violates <invariant>;` so the model proves it can catch the bug.
+- `danger check models/<file>.dg --json` answers each claim in `claims[]`. Follow `next` until none is
+  `undecided` or `broken`. A `stuck` step of a failed proof is not a bug: the program may never take it.
 - Verify with `danger test models/<file>.dg --json` and require `.complete and .failed == 0`.
   (Note: the local explorer runs each `expect` in both `coarse` and `fine` atomicity modes, so 2 `expect` lines produce 4 checks.)
 - Replay any failing case with the exact argv array in `.results[].replay`.
 ```
+
+## The loop: settle every claim
+
+`danger check FILE --json` answers each claim of the model by name: what the file declares, and
+`panic`, `overflow`, `deadlock` and `leak`. The exit code says what to do:
+
+| Exit | Do this |
+|---|---|
+| 0 | Nothing. Every claim is settled or accepted in the source |
+| 1 | Fix the program. `claims[]` with `outcome: "broken"` has a `trace`, which is a real run |
+| 2 | Do what `next` says for each claim with `outcome: "undecided"`, then check again |
+| 3 | Read the reason. The checker does not cover what the program does |
+| 4 | Fix the input or the command line, or install the tool it names. No claim was tried |
+
+```sh
+danger check src/queue.dg --json | jq '.claims[] | select(.outcome != "settled") | {id, outcome, file, line, reason, next}'
+```
+
+- If the search does not end, make the `model` smaller or use `--prove`, which can settle a claim for every
+  number of steps. Never read `undecided` as a pass.
+- `stuck` is a step that a proof could not rule out. The program may never take it, so do not "fix" it.
+  State the fact that rules it out as `lemma NAME: ..;`. If you believe that a run does reach it, shrink the
+  model until the search finds the run.
+- `scope: "model"` holds for the model's values only, and `constrained` only within its `constraint`s.
+- When a gap is acceptable, write `accept CLAIM: "REASON";` in the file. Do that only for a gap that a person
+  would sign off on, and say so in your summary. It never excuses a broken claim.
 
 ## Minimal `.dg` syntax cheat sheet
 
@@ -73,7 +101,7 @@ danger test src/queue.dg --json > results.json && \
 # Inspect a single failing trace in human-readable form
 danger check src/queue.dg --variant bug
 
-# Or in JSON (check .outcome, .verdict, .states, .stdout)
+# Or in JSON (check .overall, .claims, .exit_code)
 danger check src/queue.dg --variant bug --json
 ```
 

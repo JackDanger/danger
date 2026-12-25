@@ -194,8 +194,8 @@ fn e2e_smt_induction_pass_and_fail() {
     if available {
         assert!(out.status.success() && text.contains("proved inductive"), "{text}");
     } else {
-        assert_eq!(out.status.code(), Some(2), "{text}");
-        assert!(text.contains("z3") && text.contains("unbounded"), "{text}");
+        assert_eq!(out.status.code(), Some(4), "{text}");
+        assert!(text.contains("z3"), "{text}");
     }
 
     // The bounded execution passes in every case. A claim that more
@@ -211,10 +211,10 @@ fn e2e_smt_induction_pass_and_fail() {
         let path = write_temp_dg(name, &source);
         let out = run_check(&path, &["--prove", "--json"]);
         let text = combined_of(&out);
-        assert_eq!(out.status.code(), Some(2), "{text}");
-        assert!(text.contains("unbounded") && text.contains("bad") && !text.contains("proved for runs"), "{text}");
+        assert_eq!(out.status.code(), Some(if available { 2 } else { 4 }), "{text}");
+        assert!(!text.contains("proved for runs"), "{text}");
         if available {
-            assert!(text.contains(expected), "{text}");
+            assert!(text.contains(expected) && text.contains("--model other"), "{text}");
         }
     }
 }
@@ -232,7 +232,7 @@ fn e2e_tv_bv_equiv_pass_and_fail() {
         invariant dummy_nonneg: dummy >= 0;
         "#,
     );
-    let out_good = run_check(&good, &["--prove"]);
+    let out_good = run_check(&good, &["--prove", "--verbose"]);
     let txt_good = combined_of(&out_good);
     if !live_z3() {
         assert!(!out_good.status.success() && txt_good.contains("Z3"), "{txt_good}");
@@ -344,11 +344,11 @@ fn formal_errors_and_module_selection_agree_in_human_and_json_results() {
     for args in [vec!["--module=bad"], vec!["--module=bad", "--json"]] {
         let bad = run(&args);
         let text = stdout_of(&bad);
-        assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+        assert_eq!(bad.status.code(), Some(3), "{bad:?}");
         assert!(text.contains("SB violation") && !text.contains("RESULT: PASS"), "{text}");
         if args.len() == 2 {
             assert_eq!(text.lines().count(), 1, "{text}");
-            assert!(text.contains(r#""outcome":"error","verdict":null,"exit_code":1"#), "{text}");
+            assert!(text.contains(r#""outcome":"refused","verdict":null,"exit_code":3"#), "{text}");
         }
     }
     let batch = run(&["--json"]);

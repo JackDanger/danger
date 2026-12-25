@@ -77,7 +77,7 @@ struct literal is not allowed.
 
 ```
 item        := shared | aux_item | param | variant | proc | machine | invariant | transition
-             | property | fair | spec | refines | monitor | model | expect | rattle_item
+             | property | fair | spec | refines | monitor | model | expect | accept | rattle_item
 
 shared      := "shared" IDENT ":" type ["level" expr] "=" expr ";"
 aux_item    := "aux" IDENT ":" type "=" expr ";"
@@ -117,7 +117,8 @@ monitor     := "monitor" IDENT "observes" type "{" {mvar | state} "}"
 
 model       := "model" [IDENT] "{" {IDENT "=" expr ";" | "constraint" expr ";"} "}"
 expect      := "expect" "[" [IDENT {"," IDENT}] "]" ["model" IDENT] "=>" verdict ";"
-verdict     := "pass" | "violates" IDENT | "assertion" | "deadlock" | "race" | "leak"
+accept      := "accept" IDENT ":" STRING ";"
+verdict     := "proved" IDENT ["given" IDENT {"," IDENT}] | "pass" | "violates" IDENT | "assertion" | "deadlock" | "race" | "leak"
 
 clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "total_if" antt | ..
 ```

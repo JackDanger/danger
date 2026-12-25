@@ -254,8 +254,9 @@ fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, 
             let subject = super::claims::Subject {
                 kind: danger_rt::claims::Kind::Invariant,
                 id: inv.name.clone(),
-                reason: "it is not inductive over the updates of the words it reads".into(),
-                stuck: Some(reason.clone()),
+                reason: format!("no proof of it: {reason}"),
+                stuck: None,
+                elsewhere: false,
                 next: String::new(),
             };
             Finding::error(module, "unbounded", line, format!("invariant `{}` not proved: {reason}", inv.name)).about(subject)
@@ -2018,7 +2019,6 @@ mod tests {
             "shared x: u8 = 0; proc p { fetch x += 1; }",
             "shared x: u8 = 0; proc p { fetch x += 1; } invariant bad: xx >= 0;",
             "shared x: u8 = 0; invariant bad: x >= 0 && false;",
-            "shared x: u8 = 0; invariant bad: x >= 0; invariant bad: x != 0;",
             "shared x: u8 = 0; assumed invariant assumed_ok: x >= 0;",
             "shared x: u8 = 0; guarantees wrong: false; invariant bad: x >= 0;",
             "shared x: u8 = 0; requires assumption: true; invariant bad: x >= 0;",

@@ -17,11 +17,12 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use crate::ast::Only;
-use crate::backend::{Backend, ExploreOutput};
+use crate::backend::Backend;
 use crate::cargo::json::Json;
-use crate::cli::{quoted, report::Outcome};
+use crate::cli::quoted;
+use crate::cli::report::{Case, Outcome};
 use crate::home::Home;
-use crate::{helpers, sema, suite, Invocation, Source};
+use crate::{helpers, search, sema, suite, Invocation, Source};
 
 /// Returns the `go.mod` path if `path` is `go.mod` or a directory containing `go.mod`.
 pub(crate) fn manifest_of(path: &Path) -> Option<PathBuf> {
@@ -1527,8 +1528,9 @@ impl CheckStatus {
         match self {
             Self::Pass => 0,
             Self::Fail => 1,
-            Self::Incomplete | Self::Error => 2,
+            Self::Incomplete => 2,
             Self::Refused => 3,
+            Self::Error => 4,
         }
     }
 }
@@ -1558,23 +1560,22 @@ fn run_dg_checks(
         let _lock = crate::home::lock(&source.crate_dir)?;
         source.generate(model_name)?;
         let bin = source.build_checker(variants)?;
-        let output = suite::local_check(&bin, &source, &inv, fine, spec_name, false)?;
-        let status = CheckStatus::read(Outcome::read(&output).status);
+        let mut output = search::local(&bin, &source, &inv, &Case::selected(&inv), search::Show::Nothing, None)?;
+        let outcome = Outcome::for_run(&inv, "local", &mut output);
+        let status = CheckStatus::read(outcome.status);
         overall = overall.max(status);
         if json {
             let _ = crate::cli::report::check(&inv, "local", output);
         } else {
             let mark = status.name().to_uppercase();
-            let summary = output
-                .stdout
-                .lines()
-                .rev()
-                .find(|l| l.starts_with("RESULT: "))
-                .unwrap_or("");
+            let summary = output.report.as_ref().map(|r| outcome.summary(r)).unwrap_or_default();
             println!("  {mark}  {label}.dg  {summary}");
             if status != CheckStatus::Pass {
                 for line in output.stdout.lines().filter(|l| !l.trim().is_empty()) {
                     println!("        {line}");
+                }
+                if let Some(report) = &output.report {
+                    print!("{}", report.text());
                 }
                 eprint!("{}", output.stderr);
             }
@@ -1636,8 +1637,8 @@ fn run_mixed_go_check_json(
         let _lock = crate::home::lock(&source.crate_dir)?;
         source.generate(None)?;
         let bin = source.build_checker(&[])?;
-        let output: ExploreOutput = suite::local_check(&bin, &source, &inv, fine, None, false)?;
-        let result = Outcome::read(&output);
+        let mut output = search::local(&bin, &source, &inv, &Case::selected(&inv), search::Show::Nothing, None)?;
+        let result = Outcome::for_run(&inv, "local", &mut output);
         let status = CheckStatus::read(result.status);
         overall = overall.max(status);
         match status {

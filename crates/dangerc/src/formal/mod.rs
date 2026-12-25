@@ -340,21 +340,14 @@ impl VerifyReport {
             }
         }
         orderings.push(']');
-        let claims: Vec<String> = self
-            .modules
-            .iter()
-            .flat_map(|m| m.claims.iter().map(|c| format!("{{\"module\":\"{}\",{}}}", esc(&m.name), crate::claims::json(c))))
-            .collect();
-
         format!(
-            "{{\"version\":1,\"command\":\"check\",\"memory_model\":\"{}\",\"modules\":{},\"errors\":{},\"warnings\":{},\"findings\":{},\"orderings\":{},\"claims\":[{}]}}",
+            "{{\"version\":1,\"command\":\"check\",\"memory_model\":\"{}\",\"modules\":{},\"errors\":{},\"warnings\":{},\"findings\":{},\"orderings\":{}}}",
             self.model.slug(),
             self.modules.len(),
             self.error_count(),
             self.warning_count(),
             findings,
-            orderings,
-            claims.join(",")
+            orderings
         )
     }
 }
@@ -365,6 +358,7 @@ pub(crate) struct Analysis {
     pub report: VerifyReport,
     inputs: Vec<(PathBuf, String)>,
     antt: antt::Checks,
+    proves: bool,
 }
 
 impl Analysis {
@@ -395,6 +389,10 @@ impl Analysis {
             } else {
                 Ok(None)
             };
+        }
+        if inv.prove {
+            let found = std::process::Command::new("z3").arg("--version").stdin(std::process::Stdio::null()).output();
+            found.map_err(|e| format!("--prove needs z3 on PATH, and it does not start: {e}"))?;
         }
         let synthesize = inv.optimize || inv.verbose;
         // The progress argument the explorer must have machine-checked for
@@ -463,20 +461,14 @@ impl Analysis {
         let antt = antt.into_inner().expect("antt checks mutex poisoned");
         let mut parsed = Vec::new();
         let mut modules = Vec::with_capacity(results.len());
-        for ((name, _source, program), module) in prepared.into_iter().zip(results) {
+        for ((name, _source, program), mut module) in prepared.into_iter().zip(results) {
+            if inv.spec.is_some() {
+                // The proof is of the program, and this run explores a specification by itself.
+                module.claims.clear();
+            } else if inv.fine {
+                claims::coarse_only(&mut module.claims, &program);
+            }
             if inv.variants.is_empty() && inv.spec.is_none() {
-                if inv.prove {
-                    let proved = module
-                        .findings
-                        .iter()
-                        .filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass)
-                        .count();
-                    if (proved == 0 || proved != program.invariants.len())
-                        && !module.findings.iter().any(|f| f.severity == Severity::Error)
-                    {
-                        return Err(format!("--prove: {name} lacks an inductive proof for every invariant"));
-                    }
-                }
                 parsed.push((name.to_owned(), program));
             }
             modules.push(module);
@@ -486,20 +478,45 @@ impl Analysis {
             modules,
             cross_module_findings: contracts::analyze_composition(&parsed),
         };
-        let analysis = Self { report, inputs, antt };
+        let analysis = Self { report, inputs, antt, proves: inv.prove };
         if inv.prove {
-            if let Some(reason) = analysis.failure(inv.strict, None) {
-                return Err(format!("--prove: {reason}"));
-            }
             analysis.ensure_current()?;
         }
         Ok(Some(analysis))
     }
 
+    /// Whether a proof was asked for, so that the claims have the prover's answers.
+    pub(crate) fn proves(&self) -> bool {
+        self.proves
+    }
+
+    /// The prover's answers, by claim.
+    pub(crate) fn answers(&self, module: Option<&str>) -> Vec<danger_rt::claims::Claim> {
+        let chosen = self.report.modules.iter().filter(|m| module.is_none_or(|name| name == m.name));
+        chosen.flat_map(|m| m.claims.iter().cloned()).collect()
+    }
+
+    /// Why this analysis does not prove every invariant, for a build that relies on them all.
+    pub(crate) fn shortfall(&self, invariants: usize, strict: bool) -> Option<String> {
+        let failed = self.listed(|f| f.severity == Severity::Error || (strict && f.severity == Severity::Warning));
+        let proved = self.report.all_findings().filter(|f| f.analysis == "unbounded" && f.severity == Severity::Pass).count();
+        failed.or_else(|| (proved == 0 || proved != invariants).then(|| "no inductive proof for every invariant".to_owned()))
+    }
+
+    /// The faults that no claim speaks of. A proof that failed is not one: its claim says so.
     pub(crate) fn failure(&self, strict: bool, module: Option<&str>) -> Option<String> {
+        let by_word = self.report.all_findings().filter_map(|f| f.certificate.as_ref()).any(|c| c.engine == Engine::Word);
+        self.listed(|f| {
+            let told = matches!(f.analysis, "unbounded" | "lemma" | "transition" | "progress")
+                || (!by_word && f.analysis == "antt" && f.message.starts_with("AnTT lowering unsupported"));
+            let counts = (f.severity == Severity::Error && !told) || (strict && f.severity == Severity::Warning);
+            counts && module.is_none_or(|m| m == f.module)
+        })
+    }
+
+    fn listed(&self, wanted: impl Fn(&Finding) -> bool) -> Option<String> {
         let errors: Vec<_> = self.report.all_findings()
-            .filter(|f| module.is_none_or(|m| m == f.module))
-            .filter(|f| f.severity == Severity::Error || (strict && f.severity == Severity::Warning))
+            .filter(|f| wanted(f))
             .map(|f| format!("{} [{}] {}", f.module, f.analysis, f.message))
             .collect();
         (!errors.is_empty()).then(|| errors.join("\n"))

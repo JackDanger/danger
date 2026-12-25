@@ -125,8 +125,8 @@ fn killing_liveness_kills_the_progress_argument() {
     let output = p.cmd().args(["check", "sweep.dg", "--json", "--prove", "--", "--no-liveness"]).output().unwrap();
     let out = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(output.status.code(), Some(2), "{out}");
-    assert!(out.contains(r#""outcome":"error","verdict":null"#), "{out}");
-    assert!(out.contains("[progress] property `the_failed_object_clears_after_recovery` has no progress argument"), "{out}");
+    assert!(out.contains(r#""outcome":"incomplete","verdict":null"#), "{out}");
+    assert!(out.contains("property `the_failed_object_clears_after_recovery` has no progress argument"), "{out}");
     assert!(out.contains("no progress argument"), "{out}");
     assert!(out.contains("safety only"), "{out}");
 }

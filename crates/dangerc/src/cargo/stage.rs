@@ -76,6 +76,9 @@ impl Copy<'_> {
         let Ok(text) = fs::read_to_string(path) else {
             return Ok(());
         };
+        if let Some(plain) = path.extension().filter(|e| *e == "dg").and_then(|_| crate::claims::plain(&text)) {
+            fs::write(&dest, plain).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+        }
         if !text.contains("include") && !text.contains("path") {
             return Ok(());
         }

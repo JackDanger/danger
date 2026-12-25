@@ -147,7 +147,7 @@ danger test counter.dg --json > results.json &&
 | `test --list --json` | `planned`, `skipped`, `deferred` and `cases[]`. No checks run. |
 | `test --json` | `passed`, `failed`, `skipped`, `deferred`, `complete` and `results[]`. Each result includes `expected`, `matched`, `outcome`, `verdict`, `states`, `elapsed_ms` and `replay`. |
 | Several models, `check --json` | `kind: "model_checks"`, `explorer`, `passed`, `failed`, `complete` and `results[]`. Each result has a module, mode, state count and replay arguments. Only a clean sweep reports an aggregate `pass`. Inspect each result for failures, incomplete searches or errors. |
-| One model, `check --json` | `outcome`, `verdict`, `states`, `exit_code`, `stdout` and `stderr`. Setup failures have an `error` field. |
+| One model, `check --json` | `overall`, [`claims[]`](#claims), `outcome`, `verdict`, `states`, `exit_code`, `stdout` and `stderr`. Setup failures have an `error` field. |
 | Cargo `check --json` | `kind: "type_check"`, `compiler: "cargo"` and `input` naming the manifest. `library` is true for `--lib` and null otherwise because Cargo can select many targets. Both `verdict` and `states` are null. |
 | Standalone type check, e.g. `danger check lib.rs --json` or `danger check math --lib --json` | `kind: "type_check"`, `compiler`, `library`, `outcome`, `exit_code`, `stdout` and `stderr`. Success is `type_checked`. Both `verdict` and `states` are null. |
 | `doctor --json` | The CLI version, `ok` and `checks[]`. Use `--backend NAME` to require a particular compiler. |
@@ -170,7 +170,48 @@ subprocess.run(case["replay"], check=False)
 
 A local `pass` with a nonzero `cut_states` holds only inside the model's `constraint`s: that many states broke one, were checked, and were not searched past. `outcome: "vacuous"` has a null verdict. Nothing failed, but the model has no process or a `leads_to` listed in `vacuous` never triggered. A vacuous case does not satisfy `expect [] => pass`.
 
-Local `check` exits 0 on a pass, 1 on a violation, 2 on an incomplete or vacuous search and 3 on a refusal. A MIR pass that rests on `relaxed` accesses is also a refusal with exit 3; see [relaxed accesses](explorer.md#relaxed-accesses). Command or setup errors can also return 2. The MIR explorer can return 1 for either a failure or an incomplete search. Use `outcome` to distinguish `pass`, `fail`, `vacuous`, `incomplete`, `refused`, `replayed` and `error`. A null verdict establishes nothing.
+### Claims
+
+A model check answers each [claim](claims.md) by name: every `invariant`, `transition`, `property`
+and refinement, and `panic`, `overflow`, `deadlock` and `leak`. The text report gives each claim a
+line, then says of each open one why it is open and what to do next. The last line sums up.
+
+```
+claims
+  OPEN      exclusion  proved, every value of the params, given `overflow`  ticket.dg:20
+  OPEN      overflow   unchecked
+
+exclusion  ticket.dg:20
+  why: proved for runs of every length, given `overflow`, but `overflow` is not settled
+  next: settle `overflow`
+```
+
+With `--json` the same facts are in `overall` (`settled`, `accepted`, `undecided`, `refused`,
+`broken` or `stale_acceptance`) and `claims[]`:
+
+| Field | Value |
+|---|---|
+| `id`, `kind`, `file`, `line` | Which claim. `line` is null for a built-in one |
+| `outcome` | `settled`, `accepted`, `undecided` or `broken` |
+| `status`, `scope`, `given` | The [status](claims.md) of the answer shown, how far it reaches and what it rests on |
+| `reason`, `next` | Why, and the one thing to do. `next` is null when there is nothing to do |
+| `trace` | For a broken claim, the run that breaks it |
+| `stuck` | For a failed proof, the step it could not get past. The program may never take it |
+| `accepted` | The reason that the source gives for living with the gap |
+
+`check` and `test` share these exit codes, and `exit_code` in the JSON is the same number:
+
+| Code | Meaning |
+|---|---|
+| 0 | Every claim is settled or accepted. For `test`, every case that ran matches |
+| 1 | A claim is broken |
+| 2 | A claim is undecided: an incomplete, vacuous or interrupted search, or a failed proof |
+| 3 | The checker refuses the program. A MIR pass that rests on [relaxed accesses](explorer.md#relaxed-accesses) is one case |
+| 4 | The input or command line is not valid, or a tool is missing. No claim was tried |
+
+Several models or cases give the code of the worst: 1, then 4, then 3, then 2. In `test`, a case that passes where a failure was expected counts as 1. Cargo and rustc commands keep the exit codes of those tools. `outcome` is `pass`, `fail`, `vacuous`, `incomplete`, `refused`, `replayed` or `error`. A null verdict establishes nothing.
+
+`check --prove` looks through a small part of the state space first, since that finds most bugs fastest, then asks for proofs, and searches on only if a claim is still open. That last search stops at a million states unless `--max-states` says otherwise. The MIR explorer runs in full after the proofs.
 
 Use `danger check counter.dg --explorer mir --json -- --replay 0` to run a script of picks.
 For a package with multiple models, select the model with `--module NAME`. The picks can

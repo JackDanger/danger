@@ -85,7 +85,7 @@ fn result(output: Output, success: bool) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         output.status.code(),
-        Some(if success { 0 } else { 2 }),
+        Some(if success { 0 } else { 4 }),
         "{text}\n{stderr}"
     );
     assert_eq!(text.lines().count(), 1, "{text}\n{stderr}");
@@ -139,7 +139,7 @@ fn prove_never_becomes_a_native_tool_flag_or_a_type_check() {
         "build", "run", "test", "emit", "cargo", "clippy", "doctor", "demo",
     ] {
         let output = p.cmd().args([command, "--prove"]).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{command}: {output:?}");
+        assert_eq!(output.status.code(), Some(4), "{command}: {output:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("--prove"));
     }
     assert!(!p.0.join("forwarded").exists());
@@ -152,14 +152,9 @@ fn prove_never_becomes_a_native_tool_flag_or_a_type_check() {
 fn proof_rejects_unsupported_cases_and_wrongly_forwarded_options() {
     let p = Project::new("cases");
     p.write("broken.dg", "proc worker { invalid syntax }");
-    p.write(
-        "empty.dg",
-        "shared seq: u8 = 0; proc w { fetch seq += 1; } expect [] => pass;",
-    );
     p.write("variant.dg", &format!("variant changed;\n{EVEN}"));
     for args in [
         vec!["check", "broken.dg", "--prove"],
-        vec!["check", "empty.dg", "--prove"],
         vec!["check", "even.dg", "--prove", "--spec", "incorrect"],
         vec!["check", "even.dg", "--prove", "--model", "missing"],
     ] {
@@ -184,8 +179,17 @@ fn proof_rejects_unsupported_cases_and_wrongly_forwarded_options() {
     assert!(!p.0.join("host-input").exists());
 }
 
+/// A proof that failed takes nothing from the search, and is never shown as a proof.
+fn only_checked(output: Output) -> String {
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains(r#""id":"even","kind":"invariant""#) && text.contains(r#""status":"checked","scope":"model""#), "{text}");
+    assert!(!text.contains(r#""status":"proved""#) && text.contains("no proof reaches further"), "{text}");
+    text
+}
+
 #[test]
-fn require_induction_before_either_explorer() {
+fn a_failed_induction_leaves_the_claim_to_the_search() {
     let p = Project::new("solver");
     p.script(
         "z3",
@@ -196,28 +200,12 @@ fn require_induction_before_either_explorer() {
         fi"#,
     );
     for engine in ["local", "mir"] {
-        let out = p.json(
-            &["check", "even.dg", "--prove", "--explorer", engine],
-            false,
-        );
-        assert!(out.contains("unbounded") && out.contains("induction step"), "{out}");
-        let output = p
-            .cmd()
-            .env("PATH", "")
-            .args([
-                "check",
-                "--prove",
-                "even.dg",
-                "--json",
-                "--explorer",
-                engine,
-            ])
-            .output()
-            .unwrap();
-        let error = result(output, false);
-        assert!(error.to_lowercase().contains("z3"), "{error}");
+        let args = ["check", "--prove", "even.dg", "--json", "--explorer", engine];
+        let out = only_checked(p.cmd().args(args).output().unwrap());
+        assert!(out.contains("induction step"), "{out}");
     }
-    assert!(!p.0.join("host-input").exists());
+    let bare = p.cmd().env("PATH", "").args(["check", "--prove", "even.dg", "--json", "--explorer=mir"]).output().unwrap();
+    assert!(result(bare, false).contains("--prove needs z3 on PATH"));
 }
 
 #[test]
@@ -234,10 +222,14 @@ fn a_clean_base_case_cannot_cover_a_missing_or_invalid_step() {
             "z3",
             &format!("if grep -Fq '(assert (inv x))'; then {step}; else printf 'unsat\\ndone\\n'; fi"),
         );
-        let out = p.json(&["check", "even.dg", "--prove", "--explorer=mir"], false);
-        assert!(out.contains("unbounded") && out.contains("z3"), "{out}");
+        let out = p.cmd().args(["check", "even.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
+        assert!(only_checked(out).contains("z3"));
+        let undecided = p.cmd().env("DANGER_BUILD_HOST", "cat >/dev/null; echo 'RESULT: INCOMPLETE, 10 states'")
+            .args(["check", "even.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
+        let text = String::from_utf8(undecided.stdout).unwrap();
+        assert_eq!(undecided.status.code(), Some(2), "{text}");
+        assert!(text.contains(r#""overall":"undecided""#) && !text.contains(r#""outcome":"settled""#), "{text}");
     }
-    assert!(!p.0.join("host-input").exists());
 }
 
 #[test]
@@ -272,8 +264,8 @@ fn a_solver_pass_cannot_replace_an_explorer_verdict() {
             result(cmd.arg("--json").output().unwrap(), false);
         } else {
             let out = cmd.output().unwrap();
-            assert_eq!(out.status.code(), Some(2));
-            assert!(!String::from_utf8_lossy(&out.stdout).contains("proved inductive"));
+            assert_eq!(out.status.code(), Some(4));
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("proved"));
         }
     }
 }
@@ -299,7 +291,8 @@ fn conjunctions_prove_one_conjunct_at_a_time_and_name_the_failing_one() {
         "z3",
         "body=$(cat)\nprintf '%s' \"$body\" | grep -q 'y' && printf 'sat\\ndone\\n' || printf 'unsat\\ndone\\n'",
     );
-    let bad = p.json(&["check", "mixed.dg", "--prove", "--explorer=local"], false);
+    let bad = p.cmd().args(["check", "mixed.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
+    let bad = String::from_utf8(bad.stdout).unwrap();
     assert!(
         (bad.contains("mixed.dg:4") || bad.contains("conjunct 2"))
             && !bad.contains(r#""analysis":"unbounded","severity":"pass""#),

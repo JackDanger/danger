@@ -439,6 +439,8 @@ pub struct Failure {
     pub real: bool,
     pub reason: String,
     pub example: Option<String>,
+    /// The values of the params in `example`, for a run that the simulation took.
+    pub values: Vec<(String, u64)>,
 }
 
 pub struct Outcome {
@@ -840,7 +842,7 @@ impl Search<'_, '_> {
                 let failure = match self.refute(&mut z3, &[t], &mut declared)? {
                     Verdict::Unsat => None,
                     Verdict::Unknown => {
-                        Some(Failure { real: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None })
+                        Some(Failure { real: false, reason: format!("z3 gave up on it{}", self.during(step)), example: None, values: Vec::new() })
                     }
                     Verdict::Sat => {
                         let example = self.example(&mut z3, &mut declared, step)?;
@@ -849,7 +851,7 @@ impl Search<'_, '_> {
                             Some(_) if goal.step => format!("a step breaks it{}", self.during(step)),
                             Some(_) => format!("it is not inductive{}", self.during(step)),
                         };
-                        Some(Failure { real: step.is_none(), reason, example: Some(example) })
+                        Some(Failure { real: step.is_none(), reason, example: Some(example), values: Vec::new() })
                     }
                 };
                 z3.send("(pop)\n")?;
@@ -1132,7 +1134,9 @@ impl Search<'_, '_> {
                     if let (Some(t), false) = (t, failures.contains_key(&g)) {
                         if terms.value(*t, &mut env, &mut pick).word() == 0 {
                             let example = self.reached(&env);
-                            failures.insert(g, Failure { real: true, reason: "a run reaches a state that violates it".into(), example: Some(example) });
+                            let values = system.params.iter().map(|(name, t, _)| (name.clone(), fixed.get(t).map_or(0, Value::word))).collect();
+                            let reason = "a run reaches a state that violates it".into();
+                            failures.insert(g, Failure { real: true, reason, example: Some(example), values });
                         }
                     }
                 }

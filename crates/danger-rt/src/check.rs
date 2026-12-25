@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -20,7 +21,49 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use crate::claims::{Answers, Claim, Kind, Scope, Status as Answer, ANSWERS};
 use crate::oracle::{Oracle, StepLimit, STEP_FUEL};
+
+/// What was printed since [`evidence`] began, which is the trace of the claim that broke.
+static SAID: Mutex<String> = Mutex::new(String::new());
+
+/// Prints a line, and keeps it for the claim it may be evidence of.
+macro_rules! say {
+    ($($text:tt)*) => {{
+        let line = format!($($text)*);
+        println!("{line}");
+        let mut said = SAID.lock().unwrap();
+        said.push_str(&line);
+        said.push('\n');
+    }};
+}
+
+fn evidence() -> String {
+    std::mem::take(&mut *SAID.lock().unwrap())
+}
+
+/// The members of a `for p in ..` family are one claim.
+fn family(name: &str) -> &str {
+    name.split('[').next().unwrap_or(name)
+}
+
+/// The line that a process position names.
+fn line_of(location: &str) -> Option<u32> {
+    location.strip_prefix("line ")?.split(':').next()?.parse().ok()
+}
+
+/// What a search found out, beside its verdict.
+#[derive(Default)]
+struct Found {
+    broken: Vec<Claim>,
+    /// Properties that hold, by family. A family with a broken member is in `broken` too.
+    held: BTreeSet<String>,
+    vacuous: BTreeSet<String>,
+    /// Every state within the constraints was expanded, and there was a process to expand.
+    finished: bool,
+    race: Option<String>,
+    cut: u64,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -52,6 +95,9 @@ pub trait Refinement<S> {
     }
     fn noun(&self) -> &'static str {
         "refinement"
+    }
+    fn claim(&self) -> Kind {
+        Kind::Refinement
     }
     fn check_init(&self, s: &S) -> Result<(), String>;
     fn check_step(&self, from: &S, to: &S) -> Result<(), String>;
@@ -111,6 +157,10 @@ impl<S> Refinement<S> for Transition<S> {
         "transition"
     }
 
+    fn claim(&self) -> Kind {
+        Kind::Transition
+    }
+
     fn check_init(&self, _: &S) -> Result<(), String> {
         Ok(())
     }
@@ -134,8 +184,8 @@ struct Unanswered {
 impl Unanswered {
     fn print(&self) {
         let what = if is_overflow(&self.message) { "OVERFLOW" } else { "ASSERTION FAILED" };
-        println!("\n{what} in {} `{}`:\n  {}", self.kind, self.name, self.message);
-        println!("  It panicked instead of being true or false in the last state below: for example an index out of range or an unwrap of None.");
+        say!("\n{what} in {} `{}`:\n  {}", self.kind, self.name, self.message);
+        say!("  It panicked instead of being true or false in the last state below: for example an index out of range or an unwrap of None.");
     }
 }
 
@@ -438,7 +488,9 @@ fn silence_panics() {
 
 /// Whether a panic is Rust's report of an arithmetic overflow, which a release build would wrap.
 pub(crate) fn is_overflow(message: &str) -> bool {
-    message.starts_with("attempt to ") && message.ends_with(" with overflow")
+    let operator = message.starts_with("attempt to ") && message.ends_with(" with overflow");
+    let fetch = message.starts_with("fetch ") && message.ends_with("= overflowed");
+    operator || fetch
 }
 
 #[derive(Debug)]
@@ -469,15 +521,22 @@ pub fn check<M: Model>(name: &str, options: Options) {
     let started = Instant::now();
     let (verdict, why) = match &options.trace {
         Some(path) => crate::trace::replay_trace::<M>(name, path, &options),
-        None => (
-            History::new()
-                .and_then(|history| Explorer::<M>::new(name, &options, history).run(&options))
-                .unwrap_or_else(|error| {
-                    println!("State storage unavailable: {error}");
-                    Verdict::Storage
-                }),
-            None,
-        ),
+        None => {
+            let unavailable = |error: io::Error| {
+                println!("State storage unavailable: {error}");
+                Verdict::Storage
+            };
+            let (verdict, found, states) = match History::new() {
+                Err(error) => (unavailable(error), Found::default(), 0),
+                Ok(history) => {
+                    let mut explorer = Explorer::<M>::new(name, &options, history);
+                    let verdict = explorer.run(&options).unwrap_or_else(unavailable);
+                    (verdict, explorer.found.take(), explorer.history.len())
+                }
+            };
+            leave(&answers::<M>(&verdict, found, states, &options));
+            (verdict, None)
+        }
     };
     let seconds = started.elapsed().as_secs_f64();
     let (word, code, next) = match verdict {
@@ -523,13 +582,95 @@ pub fn check<M: Model>(name: &str, options: Options) {
             "The checker explores sequentially consistent runs only, so it gives no verdict on a program whose weak accesses race.",
         ),
     };
-    println!("\nRESULT: {word} ({seconds:.2}s)");
+    say!("\nRESULT: {word} ({seconds:.2}s)");
     if let Some(why) = why {
-        println!("  {why}");
+        say!("  {why}");
     } else {
-        println!("  {next}");
+        say!("  {next}");
     }
     std::process::exit(code)
+}
+
+/// Hands the answers to the `danger` process that asked for them.
+fn leave(answers: &Answers) {
+    let Some(path) = std::env::var_os(ANSWERS) else { return };
+    if let Err(error) = std::fs::write(&path, answers.encode()) {
+        eprintln!("error: cannot write the answers to {}: {error}", PathBuf::from(path).display());
+        std::process::exit(70);
+    }
+}
+
+/// Every claim of the model with what the search says of it.
+fn answers<M: Model>(verdict: &Verdict, mut found: Found, states: usize, options: &Options) -> Answers {
+    let (stopped, resume) = match verdict {
+        Verdict::Fail => {
+            let broken = found.broken.first().map_or("a failure", |c| c.id.as_str());
+            (
+                format!("the search stopped at the run that breaks `{broken}`, before it saw every state"),
+                format!("fix `{broken}`, then check again"),
+            )
+        }
+        Verdict::Incomplete => (
+            format!("the search stopped after {states} states, the bound that --max-states sets"),
+            format!("check again with --max-states {}", states.saturating_mul(4)),
+        ),
+        Verdict::StepLimit => (
+            format!("a process took over {STEP_FUEL} local steps without reaching another operation on shared state"),
+            "shorten or bound the local loop at the line the search names above".to_owned(),
+        ),
+        Verdict::SlowStorage => (
+            format!("the search stopped after {states} states, where reading older ones back from disk would take over a minute"),
+            "lower the values in the `model { .. }` block, or check again with --allow-slow-storage".to_owned(),
+        ),
+        Verdict::Storage => (
+            "the search ran out of room for its states".to_owned(),
+            "set DANGER_STATE_DIR to a directory on a volume with free space, and check again".to_owned(),
+        ),
+        Verdict::Vacuous if !found.finished => (
+            "the model has no processes, so only its initial state was seen".to_owned(),
+            "give a param in the `model { .. }` block a value at which a process runs".to_owned(),
+        ),
+        _ => ("the search ended without an answer".to_owned(), String::new()),
+    };
+    let scope = if found.cut > 0 { Scope::Constrained } else { Scope::Model };
+    let race = found.race.take();
+    let mut named: Vec<(Kind, String)> = M::invariants().into_iter().map(|i| (Kind::Invariant, i.name)).collect();
+    named.extend(M::refinements().iter().map(|r| (r.claim(), r.name().to_owned())));
+    let properties = M::properties().into_iter().map(|p| p.name).chain(M::persistence().into_iter().map(|p| p.name));
+    let families: BTreeSet<String> = properties.map(|name| family(&name).to_owned()).collect();
+    named.extend(families.into_iter().map(|name| (Kind::LeadsTo, name)));
+    named.extend([Kind::Panic, Kind::Overflow, Kind::Deadlock, Kind::Leak].map(|kind| (kind, kind.slug().to_owned())));
+    let undecided = |reason: String, next: String| (Answer::Unchecked, reason, next);
+    let claims = named.into_iter().map(|(kind, id)| {
+        if let Some(at) = found.broken.iter().position(|c| c.id == id) {
+            return found.broken.swap_remove(at);
+        }
+        let (status, reason, next) = if kind == Kind::LeadsTo && !options.check_liveness {
+            undecided("--no-liveness left it out".into(), "check again without --no-liveness".into())
+        } else if !found.finished {
+            undecided(stopped.clone(), resume.clone())
+        } else if let Some(race) = &race {
+            let next = if M::mir_decides() {
+                "check again with --explorer mir, which follows acquire and release accesses"
+            } else {
+                "give one of the two racing accesses a stronger ordering"
+            };
+            undecided(format!("the program may have runs that are not sequentially consistent: {race}"), next.into())
+        } else if kind != Kind::LeadsTo {
+            (Answer::Checked { scope }, format!("it holds in all {states} states"), String::new())
+        } else if found.vacuous.contains(&id) {
+            undecided(
+                "its left side held in no state, so it was never put to the test".into(),
+                format!("change the `model {{ .. }}` values so that the left side of `{id}` is reached"),
+            )
+        } else if found.held.contains(&id) {
+            (Answer::Checked { scope }, format!("no fair run among the {states} states breaks it"), String::new())
+        } else {
+            undecided(stopped.clone(), resume.clone())
+        };
+        Claim { kind, id, line: None, status, reason, next, accepted: None }
+    });
+    Answers { claims: claims.collect(), refused: race, states: Some(states as u64), cut: found.cut, stopped: matches!(verdict, Verdict::Incomplete) }
 }
 
 fn replay_diverged() -> ! {
@@ -636,6 +777,7 @@ struct Explorer<M: Model> {
     /// The first race on a weak access: its description, the state, and the process that stepped.
     race: Option<(String, usize, usize)>,
     symmetry: Symmetry,
+    found: RefCell<Found>,
 }
 
 /// A last step to show after the path to a state: the process, the state it reached, and which of
@@ -685,7 +827,15 @@ impl<M: Model> Explorer<M> {
             outside: HashSet::new(),
             race: None,
             symmetry: if options.symmetry && !checks_liveness { Symmetry::of::<M>() } else { Symmetry::none() },
+            found: RefCell::default(),
         }
+    }
+
+    /// Records the claim that the lines just printed show to be broken.
+    fn broke(&self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
+        let trace = Some(evidence().trim_matches('\n').to_owned());
+        let status = Answer::Broken { trace };
+        self.found.borrow_mut().broken.push(Claim { kind, id: id.to_owned(), line, status, reason, next: String::new(), accepted: None });
     }
 
     fn admit(&mut self, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
@@ -713,6 +863,8 @@ impl<M: Model> Explorer<M> {
             on_state || !["invariant", "transition", "refinement"].contains(&why.kind)
                 || self.refinements.iter().filter(|r| r.name() == why.name).any(|r| ask("", "", || r.check_step(a, b)).is_err())
         })?;
+        let kind = if is_overflow(&why.message) { Kind::Overflow } else { Kind::Panic };
+        self.broke(kind, kind.slug(), None, format!("{} `{}` panicked instead of being true or false: {}", why.kind, why.name, why.message));
         Ok(Verdict::Fail)
     }
 
@@ -831,7 +983,7 @@ impl<M: Model> Explorer<M> {
         Ok(Rc::new(state))
     }
 
-    fn run(mut self, options: &Options) -> io::Result<Verdict> {
+    fn run(&mut self, options: &Options) -> io::Result<Verdict> {
         let fair: Vec<String> = (0..self.processes).filter(|&p| M::is_fair(p)).map(M::process_name).collect();
         let count = |n, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let mut summary = vec![count(self.processes, "process", "processes")];
@@ -842,24 +994,25 @@ impl<M: Model> Explorer<M> {
         ] {
             if n > 0 { summary.push(count(n, one, many)); }
         }
-        println!("danger check {}  ·  {}", self.name, summary.join("  ·  "));
+        say!("danger check {}  ·  {}", self.name, summary.join("  ·  "));
         if self.liveness.is_some() {
             let strong: Vec<String> = (0..self.processes).filter(|&p| M::is_strong(p)).map(M::process_name).collect();
             if !fair.is_empty() {
-                println!("Assuming weak fairness for {}", fair.join(", "));
+                say!("Assuming weak fairness for {}", fair.join(", "));
             }
             if !strong.is_empty() {
-                println!("Assuming strong fairness for {}", strong.join(", "));
+                say!("Assuming strong fairness for {}", strong.join(", "));
             }
         }
         for group in &self.symmetry.groups {
-            println!(
+            say!(
                 "{} {} {} are interchangeable: states that differ only in which is which count once (--no-symmetry explores them all)",
                 M::process_name(group.start),
                 if group.len() == 2 { "and" } else { "to" },
                 M::process_name(group.end - 1)
             );
         }
+        evidence();
         let init = M::init();
         let (init_fp, init_fp2) = fingerprint_pair(&init);
         self.admit(init_fp, init_fp2, ROOT, 0, 0)?;
@@ -869,9 +1022,10 @@ impl<M: Model> Explorer<M> {
         match first_broken("invariant", &self.invariants, &init) {
             Ok(None) => {}
             Ok(Some(broken)) => {
-                println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
-                println!("  It is false before any process moves: check the initial values of the shared and aux state it reads.");
+                say!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
+                say!("  It is false before any process moves: check the initial values of the shared and aux state it reads.");
                 self.print_trace(0, None)?;
+                self.broke(Kind::Invariant, &broken.name, None, "it is false before any process moves".into());
                 return Ok(Verdict::Fail);
             }
             Err(why) => return self.unanswered(&why, 0, None),
@@ -882,9 +1036,10 @@ impl<M: Model> Explorer<M> {
                 Err(why) => return self.unanswered(&why, 0, None),
             };
             if let Err(why) = checked {
-                println!("\n{} VIOLATED: `{}`: {why}", refinement.kind(), refinement.name());
-                println!("  The mapping fails before any process moves.");
+                say!("\n{} VIOLATED: `{}`: {why}", refinement.kind(), refinement.name());
+                say!("  The mapping fails before any process moves.");
                 self.print_trace(0, None)?;
+                self.broke(refinement.claim(), refinement.name(), None, why);
                 return Ok(Verdict::Fail);
             }
         }
@@ -930,7 +1085,7 @@ impl<M: Model> Explorer<M> {
                             continue;
                         }
                         Err(StepError::StepLimit) => {
-                            println!("stopped after {} states, {} at {} exceeded {STEP_FUEL} local transitions in one step",
+                            say!("stopped after {} states, {} at {} exceeded {STEP_FUEL} local transitions in one step",
                                 self.history.len(), M::process_name(pid), M::location(state, pid));
                             return Ok(Verdict::StepLimit);
                         }
@@ -938,17 +1093,19 @@ impl<M: Model> Explorer<M> {
                             let overflow = is_overflow(&message);
                             let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
                             let who = self.shown_name(current, None, pid, &|_, _| true)?;
-                            println!("\n{kind} in {who} at {}:\n  {message}", M::location(state, pid));
+                            say!("\n{kind} in {who} at {}:\n  {message}", M::location(state, pid));
                             if overflow {
-                                println!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
+                                say!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
                             } else {
-                                println!("  A step panicked: for example a failed assert!, an unwrap of None, an index out of range, a message no arm handles, or a broken contract.");
+                                say!("  A step panicked: for example a failed assert!, an unwrap of None, an index out of range, a message no arm handles, or a broken contract.");
                             }
                             if !choices.is_empty() {
-                                println!("  (nondeterministic choices in the failing step: {choices:?})");
+                                say!("  (nondeterministic choices in the failing step: {choices:?})");
                             }
                             self.print_trace(current, None)?;
-                            println!("  then {who} panics in its next step, from {}", M::location(state, pid));
+                            say!("  then {who} panics in its next step, from {}", M::location(state, pid));
+                            let kind = if overflow { Kind::Overflow } else { Kind::Panic };
+                            self.broke(kind, kind.slug(), line_of(&M::location(state, pid)), format!("{who}: {message}"));
                             return Ok(Verdict::Fail);
                         }
                     };
@@ -968,7 +1125,7 @@ impl<M: Model> Explorer<M> {
                         None => {
                             // Re-visiting the last admitted state is still allowed at the limit.
                             if self.history.len() >= options.max_states {
-                                println!("stopped after {} states, the bound that --max-states sets", self.history.len());
+                                say!("stopped after {} states, the bound that --max-states sets", self.history.len());
                                 return Ok(Verdict::Incomplete);
                             }
                             let id = self.admit(fp, fp2, current, pid, choice)?;
@@ -980,11 +1137,12 @@ impl<M: Model> Explorer<M> {
                                 Err(why) => return self.unanswered(&why, id, None),
                             };
                             if let Some(broken) = broken {
-                                println!("\nINVARIANT VIOLATED: `{}`", broken.name);
-                                println!("  It holds in every state before the last one of this trace, and is false in that one.");
-                                println!("explored {} states and {transitions} transitions before the violation", self.history.len());
+                                say!("\nINVARIANT VIOLATED: `{}`", broken.name);
+                                say!("  It holds in every state before the last one of this trace, and is false in that one.");
+                                say!("explored {} states and {transitions} transitions before the violation", self.history.len());
                                 self.print_shown(id, None, &|_, s| !matches!(ask("", "", || (broken.holds)(s)), Ok(true)))?;
-                                println!("  `{}` is false here.", broken.name);
+                                say!("  `{}` is false here.", broken.name);
+                                self.broke(Kind::Invariant, &broken.name, None, "a run reaches a state in which it is false".into());
                                 return Ok(Verdict::Fail);
                             }
                             if self.history.len().is_multiple_of(1_000_000) {
@@ -1005,7 +1163,7 @@ impl<M: Model> Explorer<M> {
                         if let Err(why) = checked {
                             let rejects = |a: &M::State, b: &M::State| !matches!(ask("", "", || refinement.check_step(a, b)), Ok(Ok(())));
                             let last = Some((pid, target, choice));
-                            println!(
+                            say!(
                                 "\n{} VIOLATED: `{}`: {why}\n  (in the step {} takes from {})",
                                 refinement.kind(),
                                 refinement.name(),
@@ -1013,7 +1171,8 @@ impl<M: Model> Explorer<M> {
                                 M::location(state, pid)
                             );
                             self.print_shown(current, last, &rejects)?;
-                            println!("  The last step is the one `{}` rejects.", refinement.name());
+                            say!("  The last step is the one `{}` rejects.", refinement.name());
+                            self.broke(refinement.claim(), refinement.name(), line_of(&M::location(state, pid)), why);
                             return Ok(Verdict::Fail);
                         }
                     }
@@ -1025,12 +1184,12 @@ impl<M: Model> Explorer<M> {
                             let mibs = std::env::var_os("DANGER_STATE_MEMORY_MB")
                                 .and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok()))
                                 .unwrap_or(256);
-                            println!(
+                            say!(
                                 "stopped after {} states, {} of them spilled to the state file",
                                 self.history.len(),
                                 self.history.spilled_records()
                             );
-                            println!(
+                            say!(
                                 "  Re-reading older states from the state file now dominates the run: each\n  new state costs about 19\u{b5}s of disk reading, so finishing would take more than a\n  minute. Raise DANGER_STATE_MEMORY_MB (currently {mibs} MiB) so the visited set stays\n  in memory, shrink the model's bounds, or pass --allow-slow-storage to keep going."
                             );
                             return Ok(Verdict::SlowStorage);
@@ -1058,44 +1217,53 @@ impl<M: Model> Explorer<M> {
                 let unfinished: Vec<usize> =
                     (0..self.processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(state, pid)).collect();
                 if !waiting_on_lock.is_empty() || !unfinished.is_empty() {
-                    println!("\nDEADLOCK: no process can take a step");
+                    say!("\nDEADLOCK: no process can take a step");
                     for pid in waiting_on_lock.iter().chain(unfinished.iter().filter(|p| !waiting_on_lock.contains(p))) {
-                        println!("  {} is stuck at {}", self.shown_name(current, None, *pid, &|_, _| true)?, M::location(state, *pid));
+                        say!("  {} is stuck at {}", self.shown_name(current, None, *pid, &|_, _| true)?, M::location(state, *pid));
                     }
-                    println!("  Each one waits on a lock, a `receive` or a `load .. until` that no process left can satisfy.");
-                    println!("  A process that should be allowed to wait forever, such as a server, is declared `daemon`.");
+                    say!("  Each one waits on a lock, a `receive` or a `load .. until` that no process left can satisfy.");
+                    say!("  A process that should be allowed to wait forever, such as a server, is declared `daemon`.");
                     self.print_trace(current, None)?;
+                    let stuck = waiting_on_lock.iter().chain(&unfinished).next().and_then(|&pid| line_of(&M::location(state, pid)));
+                    self.broke(Kind::Deadlock, Kind::Deadlock.slug(), stuck, "a run reaches a state in which no process can move".into());
                     return Ok(Verdict::Fail);
                 }
                 if let Some(why) = M::leaked(state) {
-                    println!("\nLEAK: {why}");
-                    println!("  Every process has stopped, and a linear message was never received: a message must be consumed exactly once.");
+                    say!("\nLEAK: {why}");
+                    say!("  Every process has stopped, and a linear message was never received: a message must be consumed exactly once.");
                     self.print_trace(current, None)?;
+                    self.broke(Kind::Leak, Kind::Leak.slug(), None, why);
                     return Ok(Verdict::Fail);
                 }
             }
         }
-        println!(
+        say!(
             "explored {} distinct states, {transitions} transitions: no invariant, assertion, deadlock or refinement violation",
             self.history.len()
         );
         if cut > 0 {
-            println!("{cut} of these states broke a `constraint`: each was checked, and the search did not go past it");
+            say!("{cut} of these states broke a `constraint`: each was checked, and the search did not go past it");
+        }
+        {
+            let mut found = self.found.borrow_mut();
+            found.finished = self.processes > 0;
+            found.cut = cut as u64;
+            found.race = self.race.as_ref().map(|(race, _, _)| race.clone());
         }
         if let Some((race, at, pid)) = self.race.take() {
-            println!("\nNOT ROBUST: {race}");
-            println!("  No violation is reachable under sequential consistency, but a pass needs every race to be between two seqcst accesses.");
-            println!("  Use a stronger ordering on one of the two accesses, or mark the location #[model(havoc)].");
+            say!("\nNOT ROBUST: {race}");
+            say!("  No violation is reachable under sequential consistency, but a pass needs every race to be between two seqcst accesses.");
+            say!("  Use a stronger ordering on one of the two accesses, or mark the location #[model(havoc)].");
             if M::mir_decides() {
-                println!("  This model orders its weak accesses with acquire and release only, which `--explorer mir` can explore: add it to get a verdict.");
+                say!("  This model orders its weak accesses with acquire and release only, which `--explorer mir` can explore: add it to get a verdict.");
             }
             self.print_trace(at, None)?;
-            println!("  then {} makes the racing access in its next step", M::process_name(pid));
+            say!("  then {} makes the racing access in its next step", M::process_name(pid));
             return Ok(Verdict::NotRobust);
         }
         if M::weak_orderings() && self.liveness.is_some() {
-            println!("robust: every race in every explored execution is between two seqcst accesses");
-            println!("assuming every write eventually becomes visible to every thread (needed for liveness under weak orderings)");
+            say!("robust: every race in every explored execution is between two seqcst accesses");
+            say!("assuming every write eventually becomes visible to every thread (needed for liveness under weak orderings)");
         }
         if let Some(live) = &mut self.liveness {
             live.edges.seal();
@@ -1103,18 +1271,21 @@ impl<M: Model> Explorer<M> {
         let mut verdict = if cut > 0 { Verdict::PassWithin } else { Verdict::Pass };
         let untested = self.untested();
         for what in &untested {
-            println!("VACUOUS: {what}");
+            say!("VACUOUS: {what}");
         }
         if !untested.is_empty() {
             verdict = Verdict::Vacuous;
         }
-        for k in 0..self.properties.len() {
-            if !self.check_leads_to(k)? {
-                verdict = Verdict::Fail;
-            }
-        }
-        for k in 0..self.persistence.len() {
-            if !self.check_eventually_always(k)? {
+        for k in 0..self.properties.len() + self.persistence.len() {
+            evidence();
+            let (name, held) = match k.checked_sub(self.properties.len()) {
+                None => (&self.properties[k].name, self.check_leads_to(k)?),
+                Some(k) => (&self.persistence[k].name, self.check_eventually_always(k)?),
+            };
+            if held {
+                self.found.borrow_mut().held.insert(family(name).to_owned());
+            } else {
+                self.broke(Kind::LeadsTo, family(name), None, "a fair run never reaches what it promises".into());
                 verdict = Verdict::Fail;
             }
         }
@@ -1129,10 +1300,11 @@ impl<M: Model> Explorer<M> {
             untested.push("the model has no processes, so only its initial state was checked".to_string());
         }
         let Some(live) = &self.liveness else { return untested };
-        let family = |k: usize| self.properties[k].name.split('[').next().unwrap_or_default();
+        let family = |k: usize| family(&self.properties[k].name);
         for k in 0..self.properties.len() {
             let first = (0..k).all(|j| family(j) != family(k));
             if first && (k..self.properties.len()).all(|j| family(j) != family(k) || !live.p[j].any()) {
+                self.found.borrow_mut().vacuous.insert(family(k).to_owned());
                 untested.push(format!("`{}` was never triggered: its left side is false in every explored state", family(k)));
             }
         }
@@ -1261,18 +1433,18 @@ impl<M: Model> Explorer<M> {
         let mut state = M::init();
         let mut previous = M::describe(&state);
         let plural = if count == 1 { "" } else { "s" };
-        println!("\nCounterexample, {count} step{plural}. Each step names the process that moved, the statement it");
-        println!("moved from and the one it stopped at, then every variable it changed (old -> new).");
-        println!("Initial state:");
+        say!("\nCounterexample, {count} step{plural}. Each step names the process that moved, the statement it");
+        say!("moved from and the one it stopped at, then every variable it changed (old -> new).");
+        say!("Initial state:");
         for (key, value) in &previous {
-            println!("    {key} = {value}");
+            say!("    {key} = {value}");
         }
         for number in 0..count {
             if loop_from == Some(number) {
-                println!("  ---- from here the behavior repeats forever: steps {} to {} form a cycle ----", number + 1, count);
+                say!("  ---- from here the behavior repeats forever: steps {} to {} form a cycle ----", number + 1, count);
             }
             let (pid, next) = take(&state, number)?;
-            println!(
+            say!(
                 "  {:>3}. {:<14} {}\n         {:<14} -> {}",
                 number + 1,
                 M::process_name(pid),
@@ -1283,7 +1455,7 @@ impl<M: Model> Explorer<M> {
             let current = M::describe(&next);
             for ((key, old), (_, new)) in previous.iter().zip(current.iter()) {
                 if old != new && !key.ends_with(".pc") {
-                    println!("         {key}: {old} -> {new}");
+                    say!("         {key}: {old} -> {new}");
                 }
             }
             previous = current;
@@ -1301,7 +1473,7 @@ impl<M: Model> Explorer<M> {
         // A bad suffix must be able to stutter or complete a cycle
         // avoiding the goal, including the path back after a return.
         if triggers == 0 || (live.goals_at_rest[k] && live.cuts.covers_returns(k)) {
-            println!("liveness `{name}` holds (triggered in {triggers} states)");
+            say!("liveness `{name}` holds (triggered in {triggers} states)");
             return Ok(true);
         }
         let pending = live.edges.pending(p, q, None)?;
@@ -1337,21 +1509,21 @@ impl<M: Model> Explorer<M> {
                 let row = live.edges.row(id)?;
                 if row.permits_stutter(live.fair) {
                     let stuck = row.get(0).is_none();
-                    println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
-                    println!("  The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
+                    say!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
+                    say!("  The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
                     self.print_behavior(&prefix_to(id)?, None)?;
                     if stuck {
-                        println!("  (no process can move again)");
+                        say!("  (no process can move again)");
                     } else {
-                        println!("  (only processes without fairness can move, and they may never do so)");
+                        say!("  (only processes without fairness can move, and they may never do so)");
                     }
                     return Ok(false);
                 }
             }
         }
         if let Some((component, members)) = live.edges.fair_component(live.fair, &|id| pending.get(id), None)? {
-            println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
-            println!("  The cycle respects fairness, but the program never reaches the goal.");
+            say!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
+            say!("  The cycle respects fairness, but the program never reaches the goal.");
             let entry = component[0];
             let mut steps = prefix_to(entry)?;
             let loop_from = steps.len();
@@ -1361,7 +1533,7 @@ impl<M: Model> Explorer<M> {
             self.print_behavior(&steps, Some(loop_from))?;
             return Ok(false);
         }
-        println!("liveness `{name}` holds (triggered in {triggers} states)");
+        say!("liveness `{name}` holds (triggered in {triggers} states)");
         Ok(true)
     }
 }
@@ -1374,7 +1546,7 @@ impl<M: Model> Explorer<M> {
         let name = &self.persistence[k].name;
         let goal = &live.persistent[k];
         if live.persistent_at_rest[k] && live.edges.cycle_goals_hold(goal) {
-            println!("liveness `{name}` holds");
+            say!("liveness `{name}` holds");
             return Ok(true);
         }
         let outside_p = |id| !goal.get(id);
@@ -1384,16 +1556,16 @@ impl<M: Model> Explorer<M> {
                     continue;
                 }
                 if live.edges.row(id)?.permits_stutter(live.fair) {
-                    println!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
-                    println!("  The trace ends in a state where it is false and no fair process can move again.");
+                    say!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
+                    say!("  The trace ends in a state where it is false and no fair process can move again.");
                     self.print_behavior(&self.path_from_root(id)?, None)?;
                     return Ok(false);
                 }
             }
         }
         if let Some((component, members)) = live.edges.fair_component(live.fair, &|_| true, Some(&outside_p))? {
-            println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
-            println!("  The cycle respects fairness and passes through states where the property is false.");
+            say!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
+            say!("  The cycle respects fairness and passes through states where the property is false.");
             let entry = *component.iter().find(|&&s| outside_p(s)).unwrap_or(&component[0]);
             let mut steps = self.path_from_root(entry)?;
             let loop_from = steps.len();
@@ -1403,7 +1575,7 @@ impl<M: Model> Explorer<M> {
             self.print_behavior(&steps, Some(loop_from))?;
             return Ok(false);
         }
-        println!("liveness `{name}` holds");
+        say!("liveness `{name}` holds");
         Ok(true)
     }
 }

@@ -705,8 +705,8 @@ They assume correct recognition of revisits and sufficient resources.
 This does not prove that the state space is finite. Older MIR binaries
 can impose their own defaults.
 
-Treat incomplete or refused runs as missing verdicts. On the MIR path the
-same nonzero status may indicate different outcomes, so inspect `--json` in scripts.
+Treat incomplete or refused runs as missing verdicts. `danger check` gives each its own
+[exit code](cli.md#claims) on both paths.
 
 ```sh
 # Explore a .dg file with the MIR explorer instead of the prototype interpreter

@@ -1,10 +1,16 @@
 //! A single interpretation of checker output for humans and JSON consumers.
 use super::quoted;
 use crate::backend::ExploreOutput;
+use crate::claims::{Overall, Report as ClaimReport};
 use crate::{verdict_of, Invocation, Verdict};
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::Duration;
+
+/// The exit code for input or a command line that is not valid, and for a missing tool.
+pub(crate) const INVALID: u8 = 4;
+/// The exit code for a program that the checker refuses.
+pub(crate) const REFUSED: u8 = 3;
 
 /// Even syntax and setup errors must be readable by clients that requested
 /// JSON. Arguments after -- belong to the program, test runner or checker.
@@ -17,7 +23,7 @@ pub(crate) fn error(message: &str) {
     if matches!(name, "check" | "test" | "doctor")
         && args.take_while(|v| v != "--").any(|v| v == "--json")
     {
-        println!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":2,\"error\":{}}}", quoted(name), quoted(message));
+        println!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":{INVALID},\"error\":{}}}", quoted(name), quoted(message));
     }
     eprintln!("error: {message}");
 }
@@ -94,10 +100,10 @@ fn excerpt(output: &str) -> Vec<&str> {
     lines
 }
 
-fn interrupted(code: i32) -> Option<&'static str> {
+pub(crate) fn interrupted(code: i32) -> Option<&'static str> {
     match code {
         124 => Some("The checker timed out. No verdict was produced."),
-        137 | 143 => Some("The checker was terminated. No verdict was produced. Check the host's resource limits or try a smaller model."),
+        129.. => Some("The checker was terminated. No verdict was produced. Check the host's resource limits or try a smaller model."),
         _ => None,
     }
 }
@@ -152,29 +158,76 @@ impl Case {
 
 pub(crate) struct Outcome {
     pub(crate) status: &'static str,
-    verdict: Option<Verdict>,
-    states: Option<usize>,
-    retry_limit: Option<usize>,
+    pub(crate) verdict: Option<Verdict>,
+    pub(crate) states: Option<usize>,
+    pub(crate) retry_limit: Option<usize>,
     /// States the checker did not search past because they break a `constraint`.
     cut_states: usize,
     vacuous: Vec<String>,
+    /// The process exit code this run asks for.
+    code: u8,
+    /// `"overall":..,"claims":[..]` when the run answered for its claims.
+    claims: Option<String>,
+}
+
+/// Which of two exit codes says the worst: a real failure first, then a run that never happened.
+fn worse(a: u8, b: u8) -> u8 {
+    let rank = |code| match code {
+        0 => 0,
+        2 => 1,
+        3 => 2,
+        1 => 4,
+        _ => 3,
+    };
+    if rank(b) > rank(a) { b } else { a }
 }
 
 impl Outcome {
-    fn for_run(inv: &Invocation, explorer: &str, output: &mut ExploreOutput) -> Self {
+    /// Whether a MIR run took only the picks of a script. Older tools print PASS after those.
+    pub(crate) fn only_replayed(&self, inv: &Invocation, output: &ExploreOutput) -> bool {
+        let picks = || self.states == Some(0) && output.stdout.lines().any(|s| s == "Replay:");
+        self.status == "replayed" || (self.status == "pass" && (inv.scripted_replay() || picks()))
+    }
+
+    pub(crate) fn for_run(inv: &Invocation, explorer: &str, output: &mut ExploreOutput) -> Self {
         let mut outcome = Self::read(output);
-        // Older MIR tools printed PASS after just the requested picks. Change
-        // only the final summary, leaving program output inside the trace intact.
-        if explorer == "mir" && outcome.status == "pass"
-            && (inv.scripted_replay()
-                || (outcome.states == Some(0) && output.stdout.lines().any(|s| s == "Replay:")))
-        {
+        // Change only the final summary, leaving program output inside the trace intact.
+        if explorer == "mir" && outcome.status == "pass" && outcome.only_replayed(inv, output) {
             let start = output.stdout.rfind("\nRESULT: ").map_or(0, |i| i + 1);
             output.stdout.replace_range(start..start + "RESULT: PASS".len(), "RESULT: REPLAYED");
             outcome.status = "replayed";
             outcome.verdict = None;
+            outcome.code = 0;
+            return outcome;
         }
+        let Some(report) = &output.report else { return outcome };
+        let overall = report.overall();
+        outcome.code = overall.code();
+        outcome.states = outcome.states.or(report.states());
+        outcome.claims = Some(report.json());
+        (outcome.status, outcome.verdict) = match overall {
+            Overall::Settled | Overall::Accepted => ("pass", Some(Verdict::Pass)),
+            Overall::Broken => ("fail", outcome.verdict.filter(|v| *v != Verdict::Pass)),
+            Overall::Undecided if report.vacuous() => ("vacuous", None),
+            Overall::Undecided => ("incomplete", None),
+            Overall::Refused => ("refused", None),
+            Overall::Stale => ("error", None),
+        };
         outcome
+    }
+
+    /// The last line of a report, which speaks for every engine.
+    pub(crate) fn summary(&self, report: &ClaimReport) -> String {
+        let word = match self.status {
+            "pass" => "PASS",
+            "fail" => "FAIL",
+            "vacuous" => "VACUOUS",
+            "refused" => "REFUSED",
+            "error" => "ERROR",
+            _ => "INCOMPLETE",
+        };
+        let states = self.states.map_or_else(String::new, |n| format!(", {n} states"));
+        format!("RESULT: {word}{states}, {}", report.tally())
     }
 
     pub(crate) fn read(output: &ExploreOutput) -> Self {
@@ -242,6 +295,14 @@ impl Outcome {
             .lines()
             .filter_map(|line| line.strip_prefix("VACUOUS: ").map(str::to_owned))
             .collect();
+        let code = match status {
+            "pass" | "replayed" => 0,
+            "fail" => 1,
+            "incomplete" | "vacuous" => 2,
+            "refused" => REFUSED,
+            _ if interrupted(output.exit_code).is_some() => 2,
+            _ => INVALID,
+        };
         Self {
             status,
             verdict,
@@ -249,6 +310,8 @@ impl Outcome {
             retry_limit,
             cut_states,
             vacuous,
+            code,
+            claims: None,
         }
     }
     pub(crate) fn json(&self, output: &ExploreOutput, trace: bool) -> String {
@@ -258,8 +321,11 @@ impl Outcome {
             "\"outcome\":{},\"verdict\":{},\"states\":{state},\"exit_code\":{}",
             quoted(self.status),
             string(verdict.as_deref()),
-            output.exit_code
+            self.code
         );
+        if let Some(claims) = &self.claims {
+            json.push_str(&format!(",{claims}"));
+        }
         if self.cut_states > 0 {
             json.push_str(&format!(",\"cut_states\":{}", self.cut_states));
         }
@@ -332,7 +398,7 @@ pub(crate) fn type_check(
         };
         Some(message)
     };
-    let code = if error.is_some() { 2 } else { 0 };
+    let code = if error.is_some() { INVALID } else { 0 };
     type_result(
         &inv.file,
         backend.name(),
@@ -355,7 +421,7 @@ pub(crate) fn cargo_check(
         .status
         .code()
         .and_then(|c| u8::try_from(c).ok())
-        .unwrap_or(2);
+        .unwrap_or(INVALID);
     let error =
         (!output.status.success()).then(|| format!("cargo check failed ({})", output.status));
     type_result(
@@ -449,42 +515,33 @@ pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> 
     checked_model(inv, explorer, output, None)
 }
 
-/// A formal failure is not an explorer counterexample. Stop before printing
-/// a contradictory PASS. A batch still checks each unaffected sibling.
+/// A static analysis that finds fault with a program refuses it: no search can overrule that, and
+/// a PASS after it would contradict it. A batch still checks each unaffected sibling.
 pub(crate) fn start_analysis(
     inv: &Invocation, analysis: Option<&crate::formal::Analysis>, batch: bool,
 ) -> Option<ExitCode> {
     let analysis = analysis?;
-    if inv.prove {
-        return None;
-    }
-    if !inv.json {
+    let failure = analysis.failure(inv.strict, None).filter(|_| !batch);
+    if !inv.json && (!inv.prove || inv.verbose || inv.optimize || failure.is_some()) {
         print!("{}", analysis.report.to_text(inv.optimize || inv.verbose));
     }
-    if batch {
-        return None;
-    }
-    let failure = analysis.failure(inv.strict, None)?;
+    let failure = failure?;
     if inv.json {
-        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":1,\"error\":{},\"formal\":{}}}",
+        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"outcome\":\"refused\",\"verdict\":null,\"exit_code\":{REFUSED},\"error\":{},\"formal\":{}}}",
             quoted(&inv.file.to_string_lossy()), quoted(&failure), analysis.report.to_json());
+    } else {
+        println!("\nRESULT: REFUSED, a static analysis finds fault with the program\n  {}", failure.replace('\n', "\n  "));
     }
-    Some(ExitCode::from(1))
+    Some(ExitCode::from(REFUSED))
 }
 
-fn analysis_result(inv: &Invocation, analysis: Option<&crate::formal::Analysis>) -> Result<String, String> {
-    if !inv.prove {
-        return Ok(analysis.filter(|_| inv.json)
-            .map(|a| format!(",\"formal\":{}", a.report.to_json())).unwrap_or_default());
+fn analysis_json(inv: &Invocation, analysis: Option<&crate::formal::Analysis>) -> Result<String, String> {
+    let Some(analysis) = analysis else { return Ok(String::new()) };
+    if inv.prove {
+        analysis.ensure_current()?;
     }
-    let proof = analysis.ok_or("--prove: no inductive proof for the selected model")?;
-    proof.ensure_current()?;
-    if inv.json {
-        Ok(format!(",\"proof\":{}", proof.report.to_json()))
-    } else {
-        print!("{}", proof.report.to_text(inv.optimize || inv.verbose));
-        Ok(String::new())
-    }
+    let name = if inv.prove { "proof" } else { "formal" };
+    Ok(if inv.json { format!(",\"{name}\":{}", analysis.report.to_json()) } else { String::new() })
 }
 
 pub(crate) fn checked_model(
@@ -493,36 +550,45 @@ pub(crate) fn checked_model(
     mut output: ExploreOutput,
     analysis: Option<&crate::formal::Analysis>,
 ) -> ExitCode {
+    let shown = !inv.json && explorer == "local" && inv.trace.is_none();
     let result = Outcome::for_run(inv, explorer, &mut output);
     // Induction cannot stand in for an explorer that returned no verdict.
-    if inv.prove && output.exit_code == 0 && result.status != "pass" {
+    if inv.prove && output.exit_code == 0 && result.status == "error" && output.report.is_none() {
         error("--prove: the explorer exited successfully without a passing verdict");
-        return ExitCode::from(2);
+        return ExitCode::from(INVALID);
     }
-    let details = match analysis_result(inv, analysis) {
+    let details = match analysis_json(inv, analysis) {
         Ok(field) => field,
         Err(message) => {
             error(&message);
-            return ExitCode::from(2);
+            return ExitCode::from(INVALID);
         }
     };
     if inv.json {
         println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"trace\":{},\"fine\":{},\"options\":[{}],{}{details} }}",
             quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),string(inv.trace.as_ref().map(|p| p.to_string_lossy()).as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true));
-        if output.exit_code == 0 && !matches!(result.status, "pass" | "replayed") {
-            return ExitCode::from(2);
-        }
-    } else {
-        // MIR progress is streamed on stderr during the search. Show the
-        // final trace once, even when this is a single-module check.
-        print!("{}", output.stdout);
-        if let Some(reason) = interrupted(output.exit_code) {
-            eprintln!("danger: {reason}");
-        } else if let Some(limit) = result.retry_limit {
-            eprintln!("danger: No verdict. Retry with a higher state limit, for example --max-states {limit}.");
-        }
+        return ExitCode::from(result.code);
     }
-    ExitCode::from(output.exit_code as u8)
+    match &output.report {
+        Some(report) => {
+            if !shown {
+                // One RESULT line speaks for the whole run, so the explorer's own gives way.
+                for line in output.stdout.lines().filter(|l| !l.starts_with("RESULT: ")) {
+                    println!("{line}");
+                }
+            }
+            print!("{}", report.text());
+            println!("\n{}", result.summary(report));
+        }
+        None if !shown => print!("{}", output.stdout),
+        None => {}
+    }
+    if let Some(reason) = interrupted(output.exit_code) {
+        eprintln!("danger: {reason}");
+    } else if output.report.is_none() && result.status == "error" {
+        eprintln!("error: the explorer ended without an answer (exit code {})", output.exit_code);
+    }
+    ExitCode::from(result.code)
 }
 
 /// A transient status line only on an interactive terminal. Captured
@@ -546,6 +612,8 @@ pub(crate) struct Report<'a> {
     missing_verdicts: usize,
     pub skipped: usize,
     pub deferred: usize,
+    /// The worst exit code of a case that did not match.
+    exit: u8,
 }
 
 impl<'a> Report<'a> {
@@ -576,6 +644,7 @@ impl<'a> Report<'a> {
             missing_verdicts: 0,
             skipped: 0,
             deferred: 0,
+            exit: 0,
         }
     }
 
@@ -662,7 +731,6 @@ impl<'a> Report<'a> {
         let short = !inv.json && crate::cargo::models::current_package(&inv.file);
         let mut status = "pass";
         let mut exit = 0u8;
-        let mut priority = 0;
         let mut passed = 0;
         let mut complete = true;
         for (module, path) in modules {
@@ -674,32 +742,33 @@ impl<'a> Report<'a> {
                 eprint!("  Checking {name}");
             }
             let started = std::time::Instant::now();
-            let run_result = match analysis.and_then(|a| a.failure(inv.strict, Some(name))) {
-                Some(failure) => Err(failure),
+            let refusal = analysis.and_then(|a| a.failure(inv.strict, Some(name)));
+            let run_result = match &refusal {
+                Some(failure) => Err(failure.clone()),
                 None => run(module, path),
             };
             let mut output = run_result.unwrap_or_else(|message| ExploreOutput {
-                exit_code: 2,
+                exit_code: INVALID.into(),
                 stdout: String::new(),
                 stderr: message,
+                report: None,
             });
             let elapsed = started.elapsed();
             drop(progress);
-            let outcome = Outcome::for_run(inv, self.explorer, &mut output);
+            let mut outcome = Outcome::for_run(inv, self.explorer, &mut output);
             let ok = outcome.verdict == Some(Verdict::Pass);
             passed += usize::from(ok);
             complete &= outcome.verdict.is_some();
-            let (rank, code) = match outcome.status {
-                "pass" => (0, 0),
-                "fail" => (1, 1),
-                "incomplete" | "replayed" | "vacuous" => (2, 2),
-                "refused" => (3, 3),
-                _ => (4, 2),
-            };
-            if rank > priority {
-                priority = rank;
+            if outcome.status == "replayed" {
+                // A replay answers for the picks it took, and a package needs a search.
+                outcome.code = 2;
+            }
+            if refusal.is_some() {
+                (outcome.status, outcome.code) = ("refused", REFUSED);
+            }
+            if worse(exit, outcome.code) != exit {
                 status = if outcome.status == "replayed" { "incomplete" } else { outcome.status };
-                exit = code;
+                exit = outcome.code;
             }
             let mut replay = self.replay(Some(name), &case);
             if inv.json {
@@ -754,6 +823,11 @@ impl<'a> Report<'a> {
                         println!("        {line}");
                     }
                 }
+                if let Some(report) = &output.report {
+                    for line in report.text().lines().filter(|l| !l.is_empty()) {
+                        println!("        {line}");
+                    }
+                }
                 if let Some(reason) = interrupted(output.exit_code) {
                     println!("        {reason}");
                 }
@@ -764,11 +838,11 @@ impl<'a> Report<'a> {
             }
         }
         let failed = total - passed;
-        let details = match analysis_result(inv, analysis) {
+        let details = match analysis_json(inv, analysis) {
             Ok(field) => field,
             Err(message) => {
                 error(&message);
-                return ExitCode::from(2);
+                return ExitCode::from(INVALID);
             }
         };
         if inv.json {
@@ -855,10 +929,20 @@ impl<'a> Report<'a> {
         elapsed: Duration,
     ) {
         let outcome = Outcome::for_run(self.inv, self.explorer, &mut output);
+        let mut outcome = outcome;
+        if let (Verdict::Proved { claim, given }, Some(report)) = (&case.expected, &output.report) {
+            // The search may still be open, but it must not have found a failure.
+            let exact = |g: &std::collections::BTreeSet<String>| g.iter().eq(given.iter().collect::<std::collections::BTreeSet<_>>());
+            if report.overall() != Overall::Broken && report.proofs(claim).any(exact) {
+                outcome.verdict = Some(case.expected.clone());
+            }
+        }
         let ok = outcome.verdict.as_ref() == Some(&case.expected);
         self.total += 1;
         if !ok {
             self.failed += 1;
+            // A case that passes where a failure was expected is a broken expectation.
+            self.exit = worse(self.exit, if outcome.code == 0 { 1 } else { outcome.code });
         }
         if outcome.verdict.is_none() {
             self.missing_verdicts += 1;
@@ -908,6 +992,11 @@ impl<'a> Report<'a> {
                     println!("    | {line}");
                 }
             }
+            if let Some(report) = output.report.as_ref().filter(|_| outcome.status != "pass") {
+                for line in report.text().lines().filter(|l| !l.is_empty()) {
+                    println!("    {line}");
+                }
+            }
             if let Some(reason) = interrupted(output.exit_code) {
                 println!("    {reason}");
             }
@@ -949,11 +1038,7 @@ impl<'a> Report<'a> {
                 println!("{}", unwind_notice(self.inv));
             }
         }
-        if self.failed == 0 {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(1)
-        }
+        ExitCode::from(self.exit)
     }
 }
 
@@ -978,6 +1063,7 @@ mod tests {
                 exit_code: 1,
                 stdout: text.into(),
                 stderr: String::new(),
+                report: None,
             })
             .retry_limit
         };
@@ -1038,6 +1124,7 @@ mod tests {
             exit_code: 1,
             stdout: format!("{reason}\nCounterexample:\ndanger: expect barrier\npanicked at handler.dg:3:5\nRESULT: FAIL, 5 states"),
             stderr: String::new(),
+            report: None,
         })
         };
         let abort = "the run aborted (UserAbort), as a failed assertion or a panic does";
@@ -1066,6 +1153,7 @@ mod tests {
                 exit_code: code,
                 stdout: text.into(),
                 stderr: "".into(),
+                report: None,
             };
             assert_eq!(Outcome::read(&out).verdict, None);
         }

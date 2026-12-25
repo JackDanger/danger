@@ -41,6 +41,7 @@ pub(crate) fn check(
         }
         let mut output = prepare_check(request, manifest, None, !request.json)?.run(&[], None, None)?;
         crate::relaxed::judge_sources(&mut output, request, &package_sources(manifest));
+        crate::search::mir(&mut output, request, None);
         return Ok(crate::cli::report::check(request, "mir", output));
     }
 
@@ -64,7 +65,9 @@ pub(crate) fn check(
             return Err(format!("ambiguous model module `{label}`"));
         }
     }
-    let analysis = crate::formal::Analysis::check(request, loaded.iter().map(|(&name, source)| (name, source)))?;
+    let single = modules.len() == 1 && request.prove && models::explorer(request) == Explorer::Prototype;
+    // A single local model is searched for a bug first, and proved after that.
+    let analysis = if single { None } else { crate::formal::Analysis::check(request, loaded.iter().map(|(&name, source)| (name, source)))? };
     if let Some(code) = crate::cli::report::start_analysis(request, analysis.as_ref(), modules.len() > 1) {
         return Ok(code);
     }
@@ -98,8 +101,11 @@ pub(crate) fn check(
             request.spec.as_deref(),
         )?;
         let source = load(name, path)?;
-        crate::relaxed::judge(&mut output, &selected, &source, &Case::selected(&selected));
-        crate::relaxed::note_package(&mut output, &selected, &package_sources(manifest));
+        let case = Case::selected(&selected);
+        crate::relaxed::judge(&mut output, &selected, &source, &case);
+        crate::relaxed::judge_package(&mut output, &selected, &source, &package_sources(manifest));
+        crate::search::mir(&mut output, &selected, Some((&source, &case)));
+        crate::prove_into(&mut output, analysis.as_ref());
         return Ok(crate::cli::report::checked_model(&selected, "mir", output, analysis.as_ref()));
     }
 
@@ -114,8 +120,13 @@ pub(crate) fn check(
     if !local {
         return Ok(report.defaults(&modules, analysis.as_ref(), |name, path| {
             let mut output = prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)?;
-            crate::relaxed::judge(&mut output, request, &load(name, path)?, &Case::selected(request));
-            crate::relaxed::note_package(&mut output, request, &package_sources(manifest));
+            let (source, case) = (load(name, path)?, Case::selected(request));
+            crate::relaxed::judge(&mut output, request, &source, &case);
+            crate::relaxed::judge_package(&mut output, request, &source, &package_sources(manifest));
+            crate::search::mir(&mut output, request, Some((&source, &case)));
+            if let (Some(report), Some(proof)) = (&mut output.report, analysis.as_ref().filter(|a| a.proves())) {
+                report.proved(&proof.answers(Some(models::label(name))));
+            }
             Ok(output)
         }));
     }
@@ -139,7 +150,11 @@ pub(crate) fn check(
     Ok(report.defaults(&modules, analysis.as_ref(), |name, _| {
         let (source, id) = plans[name].as_ref().map_err(Clone::clone)?;
         let (binary, _) = batch.binary(id, source)?;
-        crate::suite::local_check(binary, source, request, request.fine, None, false)
+        let (case, show) = (Case::selected(request), crate::search::Show::Nothing);
+        match analysis.as_ref().filter(|a| a.proves()) {
+            Some(proof) => crate::search::with_proof(binary, source, request, &case, show, true, || Ok(proof.answers(Some(models::label(name))))),
+            None => crate::search::local(binary, source, request, &case, show, None),
+        }
     }))
 }
 

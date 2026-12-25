@@ -97,15 +97,12 @@ impl Drop for Project {
 fn run(cmd: &mut Command, success: bool) -> String {
     let out = cmd.output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(if success { 0 } else { 2 }),
-        "{text}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let code = out.status.code();
+    assert!(if success { code == Some(0) } else { matches!(code, Some(3 | 4)) }, "{text}\n{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(text.lines().count(), 1, "{text}");
     if !success {
-        assert!(text.contains(r#""outcome":"error","verdict":null"#), "{text}");
+        let outcome = if code == Some(3) { r#""outcome":"refused","verdict":null"# } else { r#""outcome":"error","verdict":null"# };
+        assert!(text.contains(outcome), "{text}");
     }
     text
 }
@@ -242,15 +239,9 @@ fn refuse_project_changes_between_proof_and_explorer_publication() {
 fn unsupported_predicate_names_the_gap_and_cannot_become_a_proof() {
     let p = Project::new();
     p.write("model.dg", &EVEN.replace("(x & 1) == 0", "x >= 0 || false"));
-    let text = p.prove(false);
-    assert!(
-        text.contains("cannot prove") && text.contains("expected a comparison"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("AnTT verified") && !p.0.join("host-input").exists(),
-        "{text}"
-    );
+    let text = p.prove(true);
+    assert!(text.contains("cannot prove") && text.contains("expected a comparison"), "{text}");
+    assert!(!text.contains("AnTT verified") && !text.contains(r#""status":"proved""#), "{text}");
 }
 
 #[test]

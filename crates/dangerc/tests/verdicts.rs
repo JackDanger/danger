@@ -176,8 +176,8 @@ fn a_property_nothing_triggers_and_a_model_without_processes_are_vacuous() {
     assert!(!text.contains("VACUOUS: `some"), "{text}");
     let (_, json) = checked("vacuous.dg", &["--json", "--model", "empty"]);
     assert!(json.contains(r#""outcome":"vacuous","verdict":null"#) && json.contains("the model has no processes"), "{json}");
-    let (code, _) = checked("vacuous.dg", &["--", "--no-liveness"]);
-    assert_eq!(code, Some(0));
+    let (code, text) = checked("vacuous.dg", &["--", "--no-liveness"]);
+    assert!(code == Some(2) && text.contains("--no-liveness left it out"), "{text}");
 }
 
 #[test]

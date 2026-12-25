@@ -132,6 +132,7 @@ fn decode(mut bytes: &[u8], count: usize) -> Option<Results> {
                 exit_code,
                 stdout,
                 stderr,
+                report: None,
             },
             elapsed,
         ));

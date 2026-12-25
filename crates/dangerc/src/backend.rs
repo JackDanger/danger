@@ -575,6 +575,18 @@ pub struct ExploreOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// What the run says of each claim, once the program it ran is known.
+    pub report: Option<Box<crate::claims::Report>>,
+}
+
+/// The exit code of a process, with a signal as shells report it. A checker that was killed has
+/// decided nothing, so it must not share the code of a failure it found.
+pub(crate) fn code_of(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(137)
 }
 
 /// Write exact source bytes, even without a final newline. The returned shell
@@ -620,7 +632,8 @@ fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &
         Ok(format!("\"$dir/crate/\"{}", shell_quote(rel)))
     } else {
         let input = std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
-        let encoded = base64_encode(&input);
+        let plain = std::str::from_utf8(&input).ok().filter(|_| source.extension().is_some_and(|e| e == "dg")).and_then(crate::claims::plain);
+        let encoded = base64_encode(plain.as_deref().map_or(&input, str::as_bytes));
         let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("rs");
         let file = format!("\"$dir/{name}.{ext}\"");
         script.push_str(&format!("base64 -d > {file} <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"));
@@ -815,9 +828,10 @@ pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String
 impl From<std::process::Output> for ExploreOutput {
     fn from(output: std::process::Output) -> Self {
         Self {
-            exit_code: output.status.code().unwrap_or(1),
+            exit_code: code_of(output.status),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            report: None,
         }
     }
 }

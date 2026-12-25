@@ -35,6 +35,9 @@ impl Facts {
         };
         let analysis = Analysis::check(&check, [(source.stem.as_str(), source)])?
             .ok_or("--prove: the prover returned no result")?;
+        if let Some(reason) = analysis.shortfall(program.invariants.len(), invocation.strict) {
+            return Err(format!("--prove: {reason}"));
+        }
         let wraps = |c: &&Certificate| c.kind == claims::Kind::Invariant && c.arithmetic == Arithmetic::UntilOverflow;
         if let Some(c) = analysis.report.all_findings().filter_map(|f| f.certificate.as_ref()).find(wraps) {
             return Err(format!(
@@ -155,6 +158,7 @@ mod tests {
         assert!(licenses("shared x: u8 = 1; proc p { fetch x |= 1; } invariant low: x >= 1;", none));
         assert!(!licenses(&capped("param N: u8 = 200; model { N = 2; constraint N <= 5; }", "", "N"), none), "a param bound");
         assert!(!licenses("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a;", none), "no overflow");
+        assert!(!licenses("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a; accept overflow: \"it wraps too rarely to matter\";", none), "an accepted overflow");
         assert!(!licenses("shared x: u8 = 1; proc p { fetch@relaxed x |= 1; } invariant low: x >= 1;", none), "a weak ordering");
     }
 

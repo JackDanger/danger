@@ -18,10 +18,15 @@ the built-in ones that no declaration asks for: no `panic`, no `overflow`, no `d
 - Answers add up. A search that stops early takes nothing from a proof.
 - A proof reaches no further than what it rests on. An invariant proved up to the first overflow
   is settled only when `overflow` is, and then for the narrower of the two scopes.
+- When the prover itself comes to a failing state by a run, at values of the params that the model
+  does not use, a full search of the model does not settle the claim. `next` names the values to
+  search.
 - Proofs that rest on each other settle nothing until something else settles one of them.
 
 The scope of a settled claim is `every` for every value of the params, `model` for the model's
-values, or `constrained` for the states that the model's `constraint`s allow.
+values, or `constrained` for the states that the model's `constraint`s allow. A proof takes an unlock
+or a send as part of the step before it, so with `--fine` it does not count for a model with locks
+or mailboxes.
 
 ## Exit codes
 
@@ -44,3 +49,19 @@ in every report. It never excuses a broken claim, never settles a proof that res
 and never lets an optimization rely on it. Accepting a claim that is settled anyway is an error,
 so an acceptance goes away once it has done its job. There is no flag for it: a gap belongs in the
 source, where a review sees it.
+
+An acceptance speaks for the default case, where it must still be needed. A run of a `variant` or a
+named `model` never calls it stale, and `--spec` does not read it.
+
+## Expecting a proof
+
+`expect [] => pass;` needs every claim settled or accepted. A model whose states never end can
+state instead what is proved:
+
+```rust
+expect [] => proved exclusion given overflow;
+```
+
+`danger test` then runs the prover, and the case matches only if the claim is proved, the proof
+rests on exactly the claims listed, and a short search finds nothing broken. A proof that comes to rest on more, or
+on less, fails the case, so the line stays true.

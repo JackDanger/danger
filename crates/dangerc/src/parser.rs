@@ -181,6 +181,11 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 p.bump();
                 program.models.push(p.model_config(line)?);
             }
+            "accept" if next_is_ident && p.peek_at_is(2, ":") => {
+                p.expect_attrs_empty(&attrs, "accept")?;
+                p.bump();
+                program.acceptances.push(p.acceptance(line)?);
+            }
             "expect" if p.peek_at_is(1, "[") => {
                 p.bump();
                 program.expectations.push(p.expectation(&attrs, line)?);
@@ -211,6 +216,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     if program.expectations.iter().any(|e| e.local_verdict.is_some()) {
         check_local_expectations(&program)?;
     }
+    crate::claims::distinct(&program)?;
     Ok(program)
 }
 
@@ -1230,6 +1236,19 @@ impl Parser {
         Ok(ModelConfig { name, values, constraints, line })
     }
 
+    fn acceptance(&mut self, line: u32) -> Result<Acceptance> {
+        let claim = self.ident()?;
+        self.expect(":")?;
+        let at = self.line();
+        let text = self.tokens.get(self.at).filter(|t| t.kind == Kind::Literal).and_then(|t| crate::cargo::unquote(&t.text));
+        let reason = text.filter(|r| !r.trim().is_empty()).ok_or_else(|| {
+            Error::at(at, format!("say why the gap is acceptable, in quotes and without escapes: `accept {claim}: \"REASON\";`"))
+        })?;
+        self.bump();
+        self.expect(";")?;
+        Ok(Acceptance { claim, reason, line })
+    }
+
     fn expectation(&mut self, attrs: &[Token], line: u32) -> Result<Expectation> {
         let mut slow = false;
         let mut local_verdict = None;
@@ -1290,6 +1309,17 @@ impl Parser {
             "deadlock" => Verdict::Deadlock,
             "leak" => Verdict::Leak,
             "barrier" => Verdict::Barrier,
+            "proved" => {
+                let claim = self.ident()?;
+                let mut given = Vec::new();
+                if self.eat("given") {
+                    given.push(self.ident()?);
+                    while self.eat(",") {
+                        given.push(self.ident()?);
+                    }
+                }
+                Verdict::Proved { claim, given }
+            }
             "race" => {
                 return Err(Error::at(
                     line,
@@ -1297,7 +1327,7 @@ impl Parser {
                 ))
             }
             other => {
-                return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, overflow, deadlock, leak or barrier")))
+                return Err(Error::at(line, format!("unknown verdict `{other}`: expected pass, violates NAME, assertion, overflow, deadlock, leak, barrier or proved CLAIM")))
             }
         })
     }

@@ -160,8 +160,8 @@ Model options
   --arch MODEL      Execution-graph model for MP/SB checks (rc11, x86_64 or aarch64)
   --optimize        Show orderings preserving the checked graph property
   --strict          Fail the check on formal analysis warnings
-  --prove           Require Z3 induction for each selected .dg invariant
-                    before exploration. Unsupported cases fail the check.
+  --prove           Also prove claims by induction with Z3, for runs of
+                    every length. A search still covers what is not proved.
   --spec NAME       Check a .dg specification on its own
   --module PATH     Select one model by path or unique short name
   --rattle-deps     Include local libraries listed in BUILD.bazel
@@ -177,6 +177,18 @@ Model options
                     minute or more re-reading older states.
   --json            Emit one result for a model, Cargo or standalone type check
   -v, --verbose     Show compiler timings
+
+A model check answers each claim by name: every invariant, transition,
+property and refinement, and panic, overflow, deadlock and leak. An open
+claim shows why and what to do next. A step where a proof is stuck may
+never happen, so it is no bug.
+
+Exit codes of check and test for models
+  0  every claim is settled, or accepted in the source
+  1  a claim is broken: the trace is a real run
+  2  a claim is undecided
+  3  the checker refuses the program
+  4  the input or command line is not valid, or a tool is missing
 
 For large local models, older state records spill to temporary storage.
 DANGER_STATE_DIR chooses the directory. DANGER_STATE_MEMORY_MB sets an

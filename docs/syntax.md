@@ -48,6 +48,7 @@ at the end.
 | `refines NAME { VAR: EXPR, .. }` | A refinement mapping from the program's state to the spec's |
 | `monitor NAME observes TYPE { .. }` | A P-style specification machine, fed by `announce` |
 | `model [NAME] { CONST = EXPR; .. }` | Constants for checking; the unnamed block is the default, `--model NAME` picks another |
+| `accept CLAIM: "REASON";` | Lives with not knowing whether [a claim](claims.md#accepting-a-gap) holds. The reason is a plain string without escapes. An unknown claim, a second acceptance of the same claim and an acceptance of a settled claim are errors. |
 | `expect [FEATURES] [model NAME] => VERDICT;` | A claim that `danger test` checks. Supports `#[slow]` and `#[expect_local(VERDICT)]`. |
 
 Constants are ordinary `const` items holding the native build's values, which a `model` block
@@ -306,12 +307,13 @@ explorers only when their selected verdicts agree.
 - `violates NAME`: an invariant, transition, property, monitor or `refines` (named by its spec)
 - `assertion`: including panics and unhandled messages
 - `deadlock`
+- `proved CLAIM` or `proved CLAIM given CLAIM, ..`: [a proof](claims.md#expecting-a-proof) that rests on exactly those claims
 
 **`danger test FILE`**
 - **Runs:** checks each expectation in both local modes or the selected MIR mode,
   then each spec that states properties.
 - **Output:** prints one line per run, with the state count and time.
-- **Exit code:** fails if any verdict differs.
+- **Exit code:** 0 if every verdict matches, otherwise [the worst mismatch](cli.md#claims).
 - `--quick` skips expectations marked `#[slow]`.
 - `scripts/verify.sh` runs it on every example.
 

@@ -1,9 +1,11 @@
 //! Build a test plan with one exact expected verdict per case and explorer.
 use crate::backend::Explore;
 use crate::cli::report::{Case, Report};
+use crate::search::{self, Show};
 use crate::{cargo, relaxed, Explorer, Invocation, Source, Verdict};
+use danger_rt::claims::Claim;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Instant;
 
 fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool) -> Vec<Case> {
@@ -24,6 +26,8 @@ fn cases(source: &Source, report: &mut Report<'_>, inv: &Invocation, local: bool
         } else {
             &["coarse"]
         };
+        // A proof takes the coarse steps, whatever step size a search runs at.
+        let modes = if matches!(e.expected(local), Verdict::Proved { .. }) { &modes[..1] } else { modes };
         for mode in modes {
             cases.push(Case {
                 mode,
@@ -149,14 +153,7 @@ fn local_package(
                 weak |= is_weak;
                 let started = Instant::now();
                 let progress = report.checking(&case);
-                let output = local_check(
-                    binary,
-                    &source,
-                    inv,
-                    case.mode == "fine",
-                    case.spec.as_deref(),
-                    progress.0,
-                )?;
+                let output = local_check(binary, &source, inv, &case, progress.0)?;
                 drop(progress);
                 report.record(Some(label), &case, output, started.elapsed());
             }
@@ -239,14 +236,7 @@ fn file_cases(
                 binary = source.build_checker(&case.variants)?;
             }
             previous = Some(case);
-            local_check(
-                &binary,
-                source,
-                inv,
-                case.mode == "fine",
-                case.spec.as_deref(),
-                progress.0,
-            )?
+            local_check(&binary, source, inv, case, progress.0)?
         };
         drop(progress);
         report.record(module, case, output, started.elapsed());
@@ -263,6 +253,10 @@ fn judged(
 ) -> Result<crate::backend::CheckResults, String> {
     for ((output, _), case) in results.iter_mut().zip(cases) {
         relaxed::judge(output, inv, source, case);
+        search::mir(output, inv, Some((source, case)));
+        if let (Some(report), Verdict::Proved { .. }) = (&mut output.report, &case.expected) {
+            report.proved(&proofs(source, inv, case)?);
+        }
     }
     Ok(results)
 }
@@ -273,31 +267,34 @@ fn weak_note(weak: bool, inv: &Invocation) {
     }
 }
 
+/// One case, with a proof if it expects one.
 pub(crate) fn local_check(
     binary: &Path,
     source: &Source,
     inv: &Invocation,
-    fine: bool,
-    spec: Option<&str>,
+    case: &Case,
     progress: bool,
 ) -> Result<crate::backend::ExploreOutput, String> {
-    let mut cmd = Command::new(binary);
-    if progress {
-        cmd.env("DANGER_CHECK_PROGRESS", "1")
-            .stderr(std::process::Stdio::inherit());
-    } else {
-        cmd.env_remove("DANGER_CHECK_PROGRESS");
+    let show = if progress { Show::Progress } else { Show::Nothing };
+    if !matches!(case.expected, Verdict::Proved { .. }) {
+        return search::local(binary, source, inv, case, show, None);
     }
-    cmd.args(&inv.passthrough);
-    if fine {
-        cmd.arg("--fine");
+    search::with_proof(binary, source, inv, case, show, false, || proofs(source, inv, case))
+}
+
+/// The prover's answers for a case that expects one.
+fn proofs(source: &Source, inv: &Invocation, case: &Case) -> Result<Vec<Claim>, String> {
+    let check = Invocation {
+        command: "check".into(),
+        variants: case.variants.clone(),
+        model: case.model.clone(),
+        fine: case.mode == "fine",
+        prove: true,
+        ..inv.clone()
+    };
+    let Some(analysis) = crate::formal::Analysis::check(&check, [(source.stem.as_str(), source)])? else { return Ok(Vec::new()) };
+    match analysis.failure(inv.strict, None) {
+        Some(fault) => Err(format!("a static analysis finds fault with {}: {fault}", source.display)),
+        None => Ok(analysis.answers(None)),
     }
-    if let Some(spec) = spec {
-        cmd.env("DANGER_SPEC", spec);
-    } else {
-        cmd.env_remove("DANGER_SPEC");
-    }
-    cmd.output()
-        .map(Into::into)
-        .map_err(|e| format!("cannot run the checker built for {}: {e}", source.display))
 }

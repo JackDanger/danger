@@ -79,7 +79,7 @@ The initial state counts as one. At the limit, the search can still finish
 a cycle by revisiting a known state. The first unseen state beyond the
 limit stops that entry with exactly N states. If no entry failed, a cutoff
 returns exit code 2 with JSON `"outcome":"incomplete"` and `"verdict":null`.
-An invalid limit also exits with code 2 and gives `"outcome":"error"`.
+An invalid limit exits with code 4 and gives `"outcome":"error"`.
 A failing entry takes precedence over incomplete entries in the summary.
 
 In a Go module, `danger check --json -- --max-states 5` applies the same

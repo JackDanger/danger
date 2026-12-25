@@ -396,12 +396,23 @@ fn report(
                 if analysis == "lemma" {
                     finding
                 } else {
+                    // Reads of a weakly ordered location return any value here, so such a run may not exist.
+                    let model = |name: &str| system.params.iter().find(|(n, _, _)| n == name).and_then(|(_, _, v)| *v);
+                    let other = if f.values.is_empty() { !system.params.is_empty() } else { f.values.iter().any(|(n, v)| model(n) != Some(*v)) };
+                    let elsewhere = f.real && other && system.world.weak.is_empty();
+                    let values: Vec<String> = f.values.iter().map(|(n, v)| format!("{n} = {v};")).collect();
+                    let next = match (elsewhere, values.is_empty()) {
+                        (false, _) => String::new(),
+                        (true, false) => format!("add `model other {{ {} }}`, and check again with --model other for the run's trace", values.join(" ")),
+                        (true, true) => "add a `model other { .. }` with the values that the params have below, and check again with --model other".into(),
+                    };
                     finding.about(Subject {
                         kind: if goal.step { claims::Kind::Transition } else { claims::Kind::Invariant },
                         id: goal.name.to_owned(),
                         reason: f.reason.clone(),
                         stuck: f.example.clone(),
-                        next: String::new(),
+                        elsewhere,
+                        next,
                     })
                 }
             }

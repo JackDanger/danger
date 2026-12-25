@@ -32,6 +32,7 @@ pub struct Program {
     pub monitors: Vec<Monitor>,
     pub models: Vec<ModelConfig>,
     pub expectations: Vec<Expectation>,
+    pub acceptances: Vec<Acceptance>,
     /// `#![panic(unwind)]`: a panic unwinds, and only the fork's explorer judges what a caught one does.
     pub unwinds: bool,
     /// Rely-guarantee contracts (`requires` / `guarantees`).
@@ -353,6 +354,8 @@ pub enum Verdict {
     Deadlock,
     Leak,
     Barrier,
+    /// A proof of one claim that rests on the claims `given` and no other.
+    Proved { claim: String, given: Vec<String> },
 }
 
 impl std::fmt::Display for Verdict {
@@ -365,8 +368,18 @@ impl std::fmt::Display for Verdict {
             Verdict::Deadlock => write!(f, "deadlock"),
             Verdict::Leak => write!(f, "leak"),
             Verdict::Barrier => write!(f, "barrier"),
+            Verdict::Proved { claim, given } if given.is_empty() => write!(f, "proved {claim}"),
+            Verdict::Proved { claim, given } => write!(f, "proved {claim} given {}", given.join(", ")),
         }
     }
+}
+
+/// `accept CLAIM: "REASON";`: the source lives with not knowing whether the claim holds.
+#[derive(Debug, Clone)]
+pub struct Acceptance {
+    pub claim: String,
+    pub reason: String,
+    pub line: u32,
 }
 
 /// `expect [VARIANTS] [model NAME] => VERDICT;`

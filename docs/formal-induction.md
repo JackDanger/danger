@@ -15,9 +15,10 @@ expect [] => pass;
 
 The induction check establishes that the low bit stays clear after **any
 finite sequence** of those additions, including when the byte wraps from
-254 to 0. The explorer separately checks the two workers. Changing the
-predicate to `seq == 0` breaks the induction step. Changing it to
-`seq > 7` fails before a worker starts.
+254 to 0. The explorer separately checks the two workers, and the report
+puts [both answers](claims.md) under the claim's name. A proof that fails
+leaves the claim to the search. Without a supported proof the search alone
+decides, and the claim is then `checked` for the model's values only.
 
 ## What the checker accepts
 
@@ -75,14 +76,14 @@ it. A claim about two words also needs the read to be current. That holds
 when every write of the word holds the same lock and none follows the read.
 It checks each invariant independently. It declines unsupported syntax,
 including data-dependent operands, arbitrary Rust, arrays, assumptions,
-multiple-word predicates and quantified formulas. Requesting induction
-without a state invariant is an error. Without `--prove` this analysis
+multiple-word predicates and quantified formulas. A model without a state
+invariant has nothing to prove. Without `--prove` this analysis
 does not invoke Z3.
 
 A supported `guarantees tv_...` identity can accompany the invariant.
 Translation validation must first prove that identity independently.
 Induction never assumes a contract. A remaining unsupported or unproved
-contract makes the proof request fail.
+contract refuses the program, with exit code 3.
 
 Declared `variant`s, `property` obligations, `fair` items and `recovery`
 blocks do not block the request. Declared ghost words (`aux`) and their
@@ -99,8 +100,8 @@ every obligation fresh from the current model bytes and reuses nothing from
 an earlier model, variant, atomicity mode or solver run. The temporal
 properties are separately machine-checked by the explorer, whose progress
 argument the proof report records with its explicit fairness and recovery
-assumptions; `--no-liveness` leaves that argument out and the proof still
-fails without it.
+assumptions; `--no-liveness` leaves each property `unchecked`, so the run
+ends undecided.
 
 ## What a pass establishes
 
@@ -133,6 +134,7 @@ violates `x >= 1`, so that predicate fails the second check.
 Each query needs its own `unsat` answer, completion marker, successful Z3
 exit and empty diagnostic stream. Missing Z3, timeout, `unknown`, malformed
 or incomplete output, and unsupported models leave the obligation unproved.
+A `z3` that cannot start ends the run with exit code 4.
 
 [FormalInduction.antt](../proofs/src/FormalInduction.antt), declaration
 `from_runtime_queries`, proves the rule for arbitrary concrete states,

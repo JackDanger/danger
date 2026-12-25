@@ -126,7 +126,7 @@ fn the_recorded_atomicity_mode_must_match_the_selection() {
     let (code, _, err) = s.run(&[
         "check", &model(QUORUM), "--fine", "--trace", &trace("quorum_ack.json"),
     ]);
-    assert_eq!(code, 2, "{err}");
+    assert_eq!(code, 4, "{err}");
     assert!(
         err.contains("recorded under coarse atomicity, but this run selected fine"),
         "{err}"
@@ -144,12 +144,12 @@ fn the_trace_is_reported_in_json_and_single_use_only() {
 
     // --prove and a recorded trace answer different questions.
     let (code, _, err) = s.run(&["check", &model(QUORUM), "--prove", "--trace", &trace("quorum_ack.json")]);
-    assert_eq!(code, 2, "{err}");
+    assert_eq!(code, 4, "{err}");
     assert!(err.contains("--prove proves every schedule"), "{err}");
 
     // --trace is a check option on a .dg model, not a test or explorer flag.
     let (code, _, err) = s.run(&["test", &model(QUORUM), "--trace", &trace("quorum_ack.json")]);
-    assert_eq!(code, 2, "{err}");
+    assert_eq!(code, 4, "{err}");
     assert!(err.contains("--trace replays one observed schedule"), "{err}");
     // A missing trace file is refused before any replay runs.
     let (code, _, err) = s.run(&["check", &model(QUORUM), "--trace", &trace("nowhere.json")]);

@@ -157,6 +157,7 @@ pub(crate) fn explore(inv: &Invocation, direct: &DirectSource) -> Result<ExitCod
     if let Some(root) = &direct.project_root {
         crate::relaxed::judge_sources(&mut output, inv, &crate::relaxed::sources(&root.join("src")));
     }
+    crate::search::mir(&mut output, inv, None);
     Ok(cli::report::check(inv, "mir", output))
 }
 

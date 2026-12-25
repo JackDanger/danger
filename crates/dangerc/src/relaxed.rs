@@ -10,7 +10,7 @@
 use crate::ast::{walk, Op, Ordering, Program, Tokens};
 use crate::backend::ExploreOutput;
 use crate::cli::report::{Case, Outcome};
-use crate::{cargo, suite, Invocation, Source};
+use crate::{cargo, search, Invocation, Source};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -86,7 +86,7 @@ fn refuse(output: &mut ExploreOutput, why: &str) {
            The MIR explorer runs `relaxed` as acquire or release, so the order this pass relied on may not exist on the hardware.\n  \
            Write acquire on loads, release on stores and acqrel on updates to get a verdict.\n"
     ));
-    output.exit_code = 3;
+    output.exit_code = crate::cli::report::REFUSED.into();
 }
 
 fn passed(inv: &Invocation, output: &ExploreOutput) -> bool {
@@ -127,7 +127,7 @@ fn robust(inv: &Invocation, source: &Source, case: &Case) -> Result<bool, String
     let binary = source.build_checker(&case.variants)?;
     let mut local = inv.clone();
     local.passthrough = vec!["--no-liveness".into()];
-    let output = suite::local_check(&binary, source, &local, case.mode == "fine", None, false)?;
+    let output = search::local(&binary, source, &local, case, search::Show::Nothing, None)?;
     match Outcome::read(&output).status {
         "pass" => Ok(true),
         "refused" | "fail" => Ok(false),
@@ -145,17 +145,15 @@ pub(crate) fn judge_sources(output: &mut ExploreOutput, inv: &Invocation, source
     }
 }
 
-/// A model in a package can call the package's Rust. Whether it reaches a relaxed access there is
-/// not known, so its pass says what it leaves open.
-pub(crate) fn note_package(output: &mut ExploreOutput, inv: &Invocation, sources: &[PathBuf]) {
-    if !passed(inv, output) {
+/// A model that names the package's own modules can reach the relaxed accesses in them. Which of
+/// them it runs is not known, so a pass is refused.
+pub(crate) fn judge_package(output: &mut ExploreOutput, inv: &Invocation, source: &Source, sources: &[PathBuf]) {
+    let outside = |text: &str| crate::lexer::lex(text).is_ok_and(|all| all.iter().any(|t| t.is("crate") || t.is("super")));
+    if !passed(inv, output) || !outside(&source.text) {
         return;
     }
     if let Some(path) = weak_source(sources) {
-        output.stdout.push_str(&format!(
-            "  {} uses relaxed orderings, which the MIR explorer runs as acquire or release. If the model calls that code, this pass does not cover them.\n",
-            path.display()
-        ));
+        refuse(output, &format!("the model uses its package's Rust, and {} uses relaxed orderings", path.display()));
     }
 }
 
