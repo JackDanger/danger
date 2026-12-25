@@ -2600,8 +2600,7 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         out = out
             .replace("query : & 'life1 T", "query : T")
             .replace("statement : & 'life1 T", "statement : T")
-            .replace("T : ? Sized + ToStatement", "T : ToStatement")
-            .replace(", 'life1 : 'async_trait", "");
+            .replace("T : ? Sized + ToStatement", "T : ToStatement");
     }
     if out.contains("let rows = transaction.query(query, &[]).await?;") {
         out = out.replace(
