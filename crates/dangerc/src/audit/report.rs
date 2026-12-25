@@ -53,6 +53,9 @@ fn place(suggestion: &Suggestion) -> String {
 /// The one thing to do about a finding.
 fn next(request: &Request, audit: &Audit, k: usize) -> String {
     let finding = &audit.findings[k];
+    if finding.status == Status::Undecided && (audit.cut.as_deref() == Some("memory") || request.states.is_some()) {
+        return "shrink the values in the `model` block, so that a search can finish".into();
+    }
     if finding.status == Status::Undecided {
         let bound = audit.states.max(300_000).saturating_mul(4);
         return format!("shrink the values in the `model` block, or run `{} --max-states {bound}`", command(request, audit, "audit"));
@@ -116,10 +119,19 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     }
     let undecided: Vec<usize> = (0..audit.findings.len()).filter(|&k| audit.findings[k].status == Status::Undecided && audit.findings[k].accepted.is_none()).collect();
     if let Some(&first) = undecided.first() {
-        println!("\nUndecided, so neither noticed nor known to be harmless:");
-        for &k in &undecided {
-            let f = &audit.findings[k];
-            println!("  {}  {file}:{}: {} ({})", f.made.id, f.made.line, f.made.what, f.detail);
+        if let Some(cut) = &audit.cut {
+            let (n, states) = (undecided.len(), audit.states);
+            let lines: std::collections::BTreeSet<u32> = undecided.iter().map(|&k| audit.findings[k].made.line).collect();
+            let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+            let limit = if cut == "memory" { "the audit's memory bound" } else { "the audit's bound" };
+            println!("\nUndecided: {n} breaks, because the model itself has more states than {limit} allows ({states})");
+            println!("  at lines {}. Each one is in --json.", lines.join(", "));
+        } else {
+            println!("\nUndecided, so neither noticed nor known to be harmless:");
+            for &k in &undecided {
+                let f = &audit.findings[k];
+                println!("  {}  {file}:{}: {}\n    {}", f.made.id, f.made.line, f.made.what, f.detail);
+            }
         }
         println!("  next: {}", next(request, audit, first));
     }
@@ -218,11 +230,12 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
     });
     format!(
-        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"orderings\":{{\"count\":{},\"reason\":{}}},\"seconds\":{:.2}}}",
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"orderings\":{{\"count\":{},\"reason\":{}}},\"seconds\":{:.2}}}",
         quoted(&request.file.to_string_lossy()),
         list(audit.variants.iter().map(|v| quoted(v)).collect()),
         text(&audit.model),
         audit.states,
+        audit.cut.is_none() && audit.stopped.is_none(),
         list(findings),
         list(remarks),
         audit.orderings,

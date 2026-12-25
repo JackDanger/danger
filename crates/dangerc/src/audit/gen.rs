@@ -141,6 +141,11 @@ pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize) -> String {
     }));
     out.push_str("    fn label_names(pid: usize) -> Vec<&'static str> {\n");
     out.push_str(&per_process("Vec::new()", &|k| format!("return vec!{:?};", labels(&program.procs[k]))));
+    out.push_str("    fn bytes(s: &State) -> usize {\n        std::mem::size_of_val(s)");
+    for proc in &program.procs {
+        write!(out, " + std::mem::size_of_val(&s.{}[..])", proc.name).unwrap();
+    }
+    out.push_str("\n    }\n\n");
     let values = each_value(program, infos);
     out.push_str("    fn cells(s: &State) -> Vec<danger_rt::audit::Cell> {\n        use danger_rt::audit::{Anything, Cell, Look, Number, What};\n        let mut all = Vec::new();\n");
     out.push_str("        macro_rules! emit { ($e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { all.push(Cell { expr: $e, ty: (&Look($v)).ty(), member: $m, element: $i, what: $w }) } }\n");

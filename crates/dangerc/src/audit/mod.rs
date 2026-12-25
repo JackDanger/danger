@@ -71,6 +71,8 @@ pub struct Audit {
     pub variants: Vec<String>,
     pub model: Option<String>,
     pub states: usize,
+    /// What stopped the search of the original before its end: `states` or `memory`.
+    pub cut: Option<String>,
     pub orderings: usize,
     pub findings: Vec<Finding>,
     pub suggestions: Vec<Suggestion>,
@@ -82,6 +84,14 @@ pub struct Audit {
     pub run_seconds: f64,
 }
 
+/// How the checker is built. A quick one compiles in a fraction of the time and runs slower, so it
+/// gives up on a model of more than a few thousand states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Build {
+    Quick,
+    Optimized,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Request {
     pub file: PathBuf,
@@ -91,6 +101,9 @@ pub struct Request {
     pub model: Option<String>,
     pub states: Option<usize>,
 }
+
+/// The runtime library keeps the settings it has in every other checker, so it is built once.
+const QUICK_PROFILE: &str = "[profile.release]\ndebug = 0\nopt-level = 0\npanic = \"unwind\"\noverflow-checks = true\n\n[profile.release.package.danger-rt]\ndebug = 1\nopt-level = 3\noverflow-checks = false\n";
 
 const USAGE: &str = "See `danger help audit`.";
 
@@ -161,21 +174,35 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     let _lock = crate::home::lock(&source.crate_dir)?;
     let mut options = Vec::new();
     if let Some(states) = request.states {
-        options.extend(["--states".to_string(), states.to_string(), "--fresh".to_string(), states.to_string()]);
+        options.extend(["--max-states".to_string(), states.to_string()]);
     }
-    let output = checker(source, &mut audit, &[], &options)?;
-    read(&output, &mut audit)?;
-    if audit.suggestions.is_empty() {
-        return Ok(audit);
+    let mut build = Build::Quick;
+    if request.states.is_none() {
+        let output = checker(source, &mut audit, &[], &[], build)?;
+        read(&output, &mut audit)?;
     }
-    confirm(source, &mut audit, &options)?;
+    if request.states.is_some() || !audit.finished() {
+        build = Build::Optimized;
+        let output = checker(source, &mut audit, &[], &options, build)?;
+        read(&output, &mut audit)?;
+    }
+    if !audit.suggestions.is_empty() {
+        confirm(source, &mut audit, &options, build)?;
+    }
     Ok(audit)
+}
+
+impl Audit {
+    /// Whether a larger bound could not decide more.
+    fn finished(&self) -> bool {
+        self.stopped.as_ref().is_none_or(|(how, _, _)| how != "undecided") && self.cut.is_none() && !self.findings.iter().any(|f| f.status == Status::Undecided)
+    }
 }
 
 /// Checks the suggested claims as the source would state them: the original keeps each, and each
 /// break it is meant for fails it. A claim that does not do so is dropped, and so is an assertion
 /// whose line is not one that a statement starts.
-fn confirm(source: &Source, audit: &mut Audit, options: &[String]) -> Result<(), String> {
+fn confirm(source: &Source, audit: &mut Audit, options: &[String], build: Build) -> Result<(), String> {
     for _ in 0..3 {
         if audit.suggestions.is_empty() {
             return Ok(());
@@ -185,7 +212,7 @@ fn confirm(source: &Source, audit: &mut Audit, options: &[String]) -> Result<(),
         let mut options = options.to_vec();
         options.extend(["--no-suggest".to_string(), "--only".to_string(), only.join(",")]);
         let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), ..Audit::default() };
-        let run = checker(source, &mut again, &claims, &options).and_then(|output| read(&output, &mut again));
+        let run = checker(source, &mut again, &claims, &options, build).and_then(|output| read(&output, &mut again));
         audit.build_seconds += again.build_seconds;
         audit.run_seconds += again.run_seconds;
         if run.is_err() {
@@ -230,7 +257,7 @@ fn with_claims(text: &str, claims: &[Suggestion]) -> String {
 }
 
 /// Builds the checker that holds every break, with `claims` added to the file, and runs it.
-fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String]) -> Result<String, String> {
+fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String], build: Build) -> Result<String, String> {
     let started = Instant::now();
     let text = with_claims(&source.text, claims);
     let at = |e| located(&source.display, &text, e);
@@ -253,12 +280,13 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
     let code = gen::code(&program, &infos, broken.breaks.len());
     let checker = crate::model::generated(&broken.program, &symbols, &infos, &constraints, &source.stem, Some(&code)).map_err(at)?;
 
-    let dir = source.crate_dir.join("audit");
+    let quick = build == Build::Quick;
+    let dir = source.crate_dir.join(if quick { "audit-quick" } else { "audit" });
     let src = dir.join("src");
     std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
-    let bin = format!("{}-{}-audit", source.stem, source.key);
+    let bin = format!("{}-{}-audit{}", source.stem, source.key, if quick { "-quick" } else { "" });
     let package = source.checker_package(&format!("dg_{}_audit", source.stem), &bin);
-    write_if_changed(&dir.join("Cargo.toml"), &format!("{package}[workspace]\n\n{CHECKER_PROFILE}"))?;
+    write_if_changed(&dir.join("Cargo.toml"), &format!("{package}[workspace]\n\n{}", if quick { QUICK_PROFILE } else { CHECKER_PROFILE }))?;
     write_if_changed(&src.join("check.rs"), &checker)?;
     let target = source.home.work.join("danger-build");
     let mut cargo = Command::new("cargo");
@@ -269,7 +297,7 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
     let built = cargo
         .output()
         .map_err(|e| format!("cannot run cargo ({e}). `danger audit` builds its checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH"))?;
-    audit.build_seconds = started.elapsed().as_secs_f64();
+    audit.build_seconds += started.elapsed().as_secs_f64();
     if !built.status.success() {
         let shown: Vec<String> = String::from_utf8_lossy(&built.stderr).lines().take(12).map(str::to_string).collect();
         return Err(format!(
@@ -282,8 +310,8 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
     }
     let started = Instant::now();
     let binary = target.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-    let output = Command::new(&binary).args(options).output().map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
-    audit.run_seconds = started.elapsed().as_secs_f64();
+    let output = Command::new(&binary).args(quick.then_some("--quick")).args(options).output().map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
+    audit.run_seconds += started.elapsed().as_secs_f64();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
         return Err(format!("the audit's checker stopped ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
@@ -299,8 +327,9 @@ fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
         let fields: Vec<&str> = line.split('\t').collect();
         let number = |text: &str| text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&k| k < ran.len()).ok_or(format!("the audit's checker wrote `{line}`"));
         match fields[..] {
-            ["original", "pass", states, _] => {
+            ["original", "pass", states, end] => {
                 started = true;
+                audit.cut = (end != "complete").then(|| end.to_string());
                 audit.states = states.parse().unwrap_or(0);
             }
             ["original", how, claim, why] => {

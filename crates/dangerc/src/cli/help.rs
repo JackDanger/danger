@@ -18,6 +18,7 @@ Work on a project
   run, r     Build and run a program, passing arguments after --
   check, c   Type-check Rust or model-check Go and .dg concurrency
   test, t    Run Rust/Go tests or compare model results with expect lines
+  audit      Break a .dg model on purpose and show what its claims miss
   emit       Write the Rust or Go (--go) generated from a .dg model
   cargo      Pass commands and options directly to Cargo
 
@@ -34,6 +35,33 @@ Try it
 
 Use danger help <COMMAND> for options or danger help backends for setup.
 Use danger --version to see the installed version and platform.";
+
+const AUDIT: &str = "Break a .dg model on purpose and report each break no claim notices.
+
+Usage: danger audit FILE.dg [OPTIONS]
+
+Each break mirrors a real concurrency bug: an atomic update split in two,
+a lock left out, two operations swapped, a missing store, wait or check,
+a bound off by one. A break that changes nothing any process can see is
+left out. For the rest a claim of the model has to fail on a real run.
+
+For each break that no claim notices, the report gives a run, the value
+that differs and one line to add. The line was checked: the model keeps
+it and the break does not.
+
+  --variant NAME     Audit a variant (repeatable)
+  --model NAME       Audit under another model block
+  --max-states N     Search further before giving up on a break
+  --json             Print the same facts as one JSON object
+  -v, --verbose      Show build and run times
+
+Without --variant and --model it audits the first case that the file
+expects to pass. To keep a gap on purpose, write in the source:
+  accept break_worker_drop_flag: \"the flag is only a hint\";
+
+Exit codes: 0 every break is noticed or accepted, 1 the model itself
+breaks a claim, 2 a gap or an undecided break is left, 3 the checker
+refuses the model, 4 the input is not valid. See docs/audit.md.";
 
 const BUILD: &str = "Compile a project or a single file.
 
@@ -357,6 +385,7 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "run" => RUN,
         "check" => CHECK,
         "test" => TEST,
+        "audit" => AUDIT,
         "backends" => BACKENDS,
         "demo" => "See a lost update in the bundled counter model.\n\nUsage: danger demo [--trace | --source]\n\n  --trace    Show the complete failing schedule\n  --source   Print the exact .dg source without compiling it\n\nThe demo succeeds when the atomic variant passes and the racy one fails.",
         "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",

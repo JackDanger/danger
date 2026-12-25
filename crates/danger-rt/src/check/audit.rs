@@ -7,8 +7,8 @@
 //! original never reaches. Every claim already holds in the original's states.
 //!
 //! A break that no claim notices is a gap only if something in the program can tell: a process
-//! that reaches a position with values it never had there, a set of labels held at once that never
-//! was, a different end, or progress that is lost.
+//! that reaches a position with values it never had there, two processes at labels they were never at
+//! together, a different end, or progress that is lost.
 
 use std::cell::{Cell as Slot, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -106,6 +106,8 @@ pub trait Audited: Model {
     fn memory<H: Hasher>(s: &Self::State, h: &mut H);
     /// The labels the process is at, one bit each.
     fn labels(s: &Self::State, pid: usize) -> u64;
+    /// What one state takes in memory.
+    fn bytes(s: &Self::State) -> usize;
     /// The names of those labels.
     fn label_names(pid: usize) -> Vec<&'static str>;
     fn cells(s: &Self::State) -> Vec<Cell>;
@@ -144,11 +146,15 @@ struct Original<S> {
 struct Seen {
     views: HashSet<u64>,
     labels: HashSet<u64>,
+    together: HashSet<Together>,
     ends: HashSet<u64>,
     memories: HashSet<u64>,
     /// Goals that every fair run of the original reaches again and again.
     progress: Vec<Goal>,
 }
+
+/// Two processes, each at a label.
+type Together = [(u8, u8); 2];
 
 /// A process that finishes, or that comes back to a label.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -231,6 +237,36 @@ fn view_hash<M: Audited>(s: &M::State, pid: usize) -> Option<u64> {
 
 fn labels_hash<M: Audited>(s: &M::State, processes: usize) -> u64 {
     hash_with(2, |h| (0..processes).for_each(|pid| h.write_u64(M::labels(s, pid))))
+}
+
+fn set_of(name: &str) -> &str {
+    name.split('[').next().unwrap_or_default()
+}
+
+/// The labels that two processes are at together. Two processes of one set count only at the same
+/// label, which is how a model marks a region that excludes others: any other pair of labels is
+/// at once or not by the accident of where the source puts them.
+fn together<M: Audited>(s: &M::State, sets: &[String]) -> Vec<Together> {
+    let at: Vec<Vec<u8>> = (0..sets.len())
+        .map(|pid| {
+            let bits = M::labels(s, pid);
+            (0..64).filter(|k| bits & (1 << k) != 0).collect()
+        })
+        .collect();
+    let mut all = Vec::new();
+    for a in 0..sets.len() {
+        for b in a + 1..sets.len() {
+            for &x in &at[a] {
+                let others = at[b].iter().filter(|&&y| sets[a] != sets[b] || x == y);
+                all.extend(others.map(|&y| [(a as u8, x), (b as u8, y)]));
+            }
+        }
+    }
+    all
+}
+
+fn sets<M: Audited>(processes: usize) -> Vec<String> {
+    (0..processes).map(|pid| set_of(&M::process_name(pid)).to_string()).collect()
 }
 
 fn memory_hash<M: Audited>(s: &M::State) -> u64 {
@@ -361,9 +397,12 @@ impl<S: Clone + Eq + Hash> Original<S> {
         if let Some(race) = race {
             return Err(Failure::Refused(race));
         }
+        let sets = sets::<M>(processes);
         for state in &all.states {
             all.seen.views.extend((0..processes).filter_map(|pid| view_hash::<M>(state, pid)));
-            all.seen.labels.insert(labels_hash::<M>(state, processes));
+            if all.seen.labels.insert(labels_hash::<M>(state, processes)) {
+                all.seen.together.extend(together::<M>(state, &sets));
+            }
             all.seen.memories.insert(memory_hash::<M>(state));
         }
         Ok(all)
@@ -425,6 +464,15 @@ struct Gap<S> {
 /// A difference in words, and the values those words name.
 type Told = (String, Vec<String>);
 
+/// What the original's states, and the new states of one broken program, may take in memory. The
+/// bound is a number of states found from the size of one, so it is the same on every machine.
+const ORIGINAL_BYTES: usize = 1 << 30;
+const FRESH_BYTES: usize = 1 << 27;
+/// States of a quick audit, whose checker is built without optimization.
+const QUICK_STATES: usize = 2_000;
+/// Broken programs searched at the same time, at most.
+const THREADS: usize = 8;
+
 const TOO_MANY: &str = "the original program has more states than the audit explores";
 
 /// The search of one broken program.
@@ -450,8 +498,8 @@ struct Difference {
 enum Shows {
     /// A process has values it never had at that position.
     View(usize),
-    /// Processes are at labels they were never at together.
-    Labels,
+    /// Two processes are at labels they were never at together.
+    Labels(Together),
     /// The program ends as it never ended.
     End,
     /// A goal that every fair run reached can be missed forever.
@@ -632,6 +680,7 @@ impl<'a, M: Audited> Search<'a, M> {
         if witness >= base {
             states.push(self.state(witness).clone());
         }
+        self.fresh.truncate(suggest::GAP_STATES);
         states.append(&mut self.fresh);
         Answer::Unnoticed(Gap { differs: what, run, states, lost, odd, here })
     }
@@ -657,21 +706,21 @@ impl<'a, M: Audited> Search<'a, M> {
                 return Some(Shows::View(pid));
             }
         }
-        (!self.original.seen.labels.contains(&labels_hash::<M>(s, processes))).then_some(Shows::Labels)
+        if self.original.seen.labels.contains(&labels_hash::<M>(s, processes)) {
+            return None;
+        }
+        let new = together::<M>(s, &sets::<M>(processes)).into_iter().find(|t| !self.original.seen.together.contains(t));
+        new.map(Shows::Labels)
     }
 
     fn words(&self, s: &M::State, shows: &Shows) -> Told {
         let processes = self.original.processes;
         match shows {
             Shows::Lost(goal) => (format!("`{}` can stay false forever, which it never did before", goal.expr::<M>()), Vec::new()),
-            Shows::Labels => {
-                let at: Vec<String> = (0..processes)
-                    .flat_map(|pid| {
-                        let bits = M::labels(s, pid);
-                        M::label_names(pid).into_iter().enumerate().filter(move |(k, _)| bits & (1 << k) != 0).map(move |(_, l)| format!("{} at {l}", M::process_name(pid)))
-                    })
-                    .collect();
-                (format!("{} at once, which never happened before", at.join(" and ")), Vec::new())
+            Shows::Labels(pair) => {
+                let goals = pair.map(|(pid, label)| Goal { pid: pid as usize, label: Some(u32::from(label)) }.expr::<M>());
+                let at = pair.map(|(pid, label)| format!("{} at {}", M::process_name(pid as usize), M::label_names(pid as usize)[label as usize]));
+                (format!("{} at once, which never happened before", at.join(" and ")), goals.to_vec())
             }
             Shows::End => {
                 let ends = (0..self.original.expanded as u32)
@@ -733,7 +782,7 @@ impl<'a, M: Audited> Search<'a, M> {
         let at = M::location(s, pid);
         let line = at.strip_prefix("line ")?.split(':').next()?.parse().ok()?;
         let (_, local) = cell.split_once("].")?;
-        let kind = |p: usize| M::process_name(p).split('[').next().unwrap_or_default().to_string();
+        let kind = |p: usize| set_of(&M::process_name(p)).to_string();
         let cells = M::cells(s);
         let own: Vec<(usize, usize)> = (0..self.original.processes)
             .filter(|&p| kind(p) == kind(pid))
@@ -899,19 +948,26 @@ struct Options {
     /// States of the original, and new states of each broken program.
     states: usize,
     fresh: usize,
+    /// The command line asks for more than the default, and so gets more memory too.
+    wide: bool,
+    /// Stop as soon as the original turns out too large to finish.
+    quick: bool,
     only: Option<Vec<u32>>,
     suggest: bool,
 }
 
 impl Options {
     fn from_args() -> Self {
-        let mut options = Options { states: 300_000, fresh: 100_000, only: None, suggest: true };
+        let mut options = Options { states: 300_000, fresh: 100_000, wide: false, quick: false, only: None, suggest: true };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             let mut number = || args.next().and_then(|v| v.parse().ok()).unwrap_or(1);
             match arg.as_str() {
-                "--states" => options.states = number(),
-                "--fresh" => options.fresh = number(),
+                "--max-states" => {
+                    let states = number();
+                    options = Options { states, fresh: states, wide: true, ..options };
+                }
+                "--quick" => options = Options { states: QUICK_STATES, fresh: QUICK_STATES, quick: true, ..options },
                 "--no-suggest" => options.suggest = false,
                 "--only" => options.only = Some(args.next().unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect()),
                 _ => {}
@@ -938,7 +994,12 @@ where
 {
     super::silence_panics();
     super::SPLITS_LOCKS.store(true, Ordering::Relaxed);
-    let options = Options::from_args();
+    let mut options = Options::from_args();
+    let bytes = M::bytes(&M::init()) + 64;
+    let asked = options.states;
+    let room = if options.wide { 4 } else { 1 };
+    options.states = options.states.min(room * ORIGINAL_BYTES / bytes);
+    options.fresh = options.fresh.min(room * FRESH_BYTES / bytes);
     let mut original = match Original::explore::<M>(options.states) {
         Ok(original) => original,
         Err(failure) => {
@@ -963,7 +1024,11 @@ where
             }
         }
     }
-    println!("original\tpass\t{}\t{}", original.states.len(), original.complete());
+    let bound = if options.states < asked { "memory" } else { "states" };
+    println!("original\tpass\t{}\t{}", original.states.len(), if original.complete() { "complete" } else { bound });
+    if options.quick && !original.complete() {
+        return;
+    }
 
     let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::BREAKS).collect());
     let answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| {
@@ -1058,7 +1123,7 @@ fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Vec<Goal
 /// thread computes which.
 fn in_parallel<T: Send, C>(count: usize, each: impl Fn() -> C + Sync, work: impl Fn(&C, usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(count.max(1));
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS).min(count.max(1));
     let mut all: Vec<(usize, T)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {

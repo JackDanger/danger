@@ -15,7 +15,7 @@ pub(super) struct Claim {
 
 /// Values the table of the original's states holds at most, and the states kept of each gap.
 const TABLE: usize = 40_000_000;
-const GAP_STATES: usize = 2_000;
+pub(super) const GAP_STATES: usize = 2_000;
 const FACTS: usize = 48;
 const GUARDS: usize = 24;
 const PAIRS: usize = 400;
@@ -361,7 +361,10 @@ impl Table {
                 found.push((2 + paid + self.cost(c) + constant, Rule { when: when.clone(), then: Some(atom) }));
             }
             for atom in alive {
-                let cost: i64 = atom.cells().iter().map(|&c| self.cost(c)).sum();
+                let cells = atom.cells();
+                let array = |c: usize| self.cells[c].element.and(self.cells[c].expr.split_once('[')).map(|(name, _)| name);
+                let elements = array(cells[0]).is_some_and(|a| array(cells[1]) == Some(a));
+                let cost = cells.iter().map(|&c| self.cost(c)).sum::<i64>() + if elements { 4 } else { 0 };
                 found.push((2 + paid + cost, Rule { when: when.clone(), then: Some(atom) }));
             }
         }
