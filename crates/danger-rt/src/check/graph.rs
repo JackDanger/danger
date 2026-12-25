@@ -313,6 +313,18 @@ impl Graph {
         self.pending.iter().all(|e| e.sender == NO_SENDER)
     }
 
+    /// `finish` for a graph small enough to keep in memory.
+    pub fn finish_in_memory(&mut self, state: usize) -> io::Result<()> {
+        debug_assert_eq!(self.count, state);
+        self.current.push(state, &self.pending)?;
+        self.pending.clear();
+        self.count += 1;
+        if self.count.is_multiple_of(PAGE) {
+            self.seal();
+        }
+        Ok(())
+    }
+
     pub fn finish(&mut self, state: usize, history: &mut History) -> io::Result<()> {
         debug_assert_eq!(self.count, state);
         self.current.push(state, &self.pending)?;

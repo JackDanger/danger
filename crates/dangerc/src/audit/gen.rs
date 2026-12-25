@@ -1,0 +1,155 @@
+//! The code that tells the audit's engine about one model's states.
+
+use std::fmt::Write;
+
+use super::breaks::{read_locals, ASK};
+use crate::ast::*;
+use crate::lexer::render;
+use crate::sema::ProcInfo;
+
+/// Array elements past this many are not named in suggested claims.
+const ELEMENTS: usize = 64;
+
+/// The named fields of a struct the file declares, each with whether it is an array.
+fn fields(program: &Program, ty: &str) -> Option<Vec<(String, bool)>> {
+    let item = program.rust_items.iter().find(|i| i.keyword == "struct" && i.name.as_deref() == Some(ty.trim()))?;
+    let open = item.body.iter().position(|t| t.is("{"))?;
+    let inner = &item.body[open + 1..item.body.len() - 1];
+    let parts = crate::sugar::split_top(inner, ",");
+    Some(
+        parts
+            .iter()
+            .filter_map(|part| {
+                let colon = part.iter().position(|t| t.is(":"))?;
+                Some((part[colon.checked_sub(1)?].text.clone(), part.get(colon + 1)?.is("[")))
+            })
+            .collect(),
+    )
+}
+
+/// Statements that call `emit(name, value, member, element, kind)` for every value a claim can
+/// name. `emit` is a macro the caller defines.
+fn each_value(program: &Program, infos: &[ProcInfo]) -> String {
+    let mut out = String::new();
+    let scalar = |out: &mut String, expr: &str, value: &str, what: &str| {
+        writeln!(out, "        emit!(format!(\"{expr}\"), {value}, None, None, {what});").unwrap();
+    };
+    let array = |out: &mut String, expr: &str, value: &str, what: &str| {
+        writeln!(
+            out,
+            "        for (k, v) in {value}.iter().enumerate().take({ELEMENTS}) {{ emit!(format!(\"{expr}[{{k}}]\"), v, None, Some(k), {what}); }}"
+        )
+        .unwrap();
+    };
+    let structured = |out: &mut String, name: &str, ty: &str, value: &str, what: &str| -> bool {
+        let Some(fields) = fields(program, ty) else { return false };
+        for (field, is_array) in fields {
+            let (expr, value) = (format!("{name}.{field}"), format!("{value}.{field}"));
+            if is_array { array(out, &expr, &value, what) } else { scalar(out, &expr, &format!("&{value}"), what) }
+        }
+        true
+    };
+    for s in &program.shared {
+        let (name, value) = (&s.name, format!("s.g.{}", s.name));
+        match &s.kind {
+            SharedKind::Atomic { .. } => scalar(&mut out, name, &format!("&{value}"), "What::Shared"),
+            SharedKind::AtomicArray { .. } | SharedKind::Mutex { len: Some(_), .. } => array(&mut out, name, &value, "What::Shared"),
+            SharedKind::Mutex { inner, len: None } => {
+                let ty = render(inner);
+                if !structured(&mut out, name, &ty, &value, "What::Shared") {
+                    scalar(&mut out, &format!("*{name}"), &format!("&{value}"), "What::Shared");
+                }
+            }
+        }
+    }
+    for a in &program.auxes {
+        let (ty, value) = (render(&a.ty), format!("s.g.{}", a.name));
+        if a.ty.first().is_some_and(|t| t.is("[")) {
+            array(&mut out, &a.name, &value, "What::Aux");
+        } else if !structured(&mut out, &a.name, &ty, &value, "What::Aux") {
+            scalar(&mut out, &a.name, &format!("&{value}"), "What::Aux");
+        }
+    }
+    for (set, (proc, info)) in program.procs.iter().zip(infos).enumerate() {
+        let n = &proc.name;
+        let read = read_locals(program, proc);
+        writeln!(out, "        for (k, l) in s.{n}.iter().enumerate() {{").unwrap();
+        for h in info.hoisted.iter().filter(|h| !h.name.starts_with("__")) {
+            if !read.contains(&h.name) || proc.index.as_ref().is_some_and(|(v, _, _)| *v == h.name) {
+                continue;
+            }
+            writeln!(out, "            emit!(format!(\"{n}[{{k}}].{0}\"), &l.{0}, Some(({set}, k)), None, What::Local);", h.name).unwrap();
+        }
+        for label in labels(proc) {
+            writeln!(out, "            emit!(format!(\"{n}[{{k}}].at({label})\"), &l.at_{label}(), Some(({set}, k)), None, What::Label);").unwrap();
+        }
+        writeln!(out, "            emit!(format!(\"{n}[{{k}}].done()\"), &l.done(), Some(({set}, k)), None, What::Done);\n        }}").unwrap();
+    }
+    out
+}
+
+fn labels(proc: &Proc) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    walk(&proc.body, &mut |s| {
+        if let StmtKind::Label(name) = &s.kind {
+            if !all.contains(name) && all.len() < 64 {
+                all.push(name.clone());
+            }
+        }
+    });
+    all
+}
+
+/// The `Audited` implementation and the `main` of an audit's checker.
+pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize) -> String {
+    let mut out = format!("fn {ASK}(number: u32) -> bool {{ danger_rt::audit::broken(number) }}\n\nimpl danger_rt::audit::Audited for TheModel {{\n    const BREAKS: u32 = {breaks};\n\n");
+    let per_process = |otherwise: &str, body: &dyn Fn(usize) -> String| -> String {
+        let mut text = String::new();
+        for (k, proc) in program.procs.iter().enumerate() {
+            writeln!(
+                text,
+                "        if pid >= pid::base_{0}() && pid < pid::base_{0}() + pid::count_{0}() {{ {1} }}",
+                proc.name,
+                body(k)
+            )
+            .unwrap();
+        }
+        writeln!(text, "        {otherwise}\n    }}\n").unwrap();
+        text
+    };
+    let local = |k: usize| format!("let l = &s.{0}[pid - pid::base_{0}()];", program.procs[k].name);
+    out.push_str("    fn view<H: std::hash::Hasher>(s: &State, pid: usize, h: &mut H) -> Option<()> {\n        use std::hash::Hash;\n");
+    out.push_str(&per_process("None", &|k| {
+        let proc = &program.procs[k];
+        let read = read_locals(program, proc);
+        let hashes: String = infos[k]
+            .hoisted
+            .iter()
+            .filter(|h| !h.name.starts_with("__danger_") && !h.name.starts_with("__end_") && (h.name.starts_with("__") || read.contains(&h.name)))
+            .map(|h| format!(" l.{}.hash(h);", h.name))
+            .collect();
+        format!("{} if broken_{}(l.pc) {{ return None; }} l.pc.hash(h); l.__pending.hash(h);{hashes} return Some(());", local(k), proc.name)
+    }));
+    out.push_str("    fn memory<H: std::hash::Hasher>(s: &State, h: &mut H) {\n        use std::hash::Hash;\n");
+    for name in program.shared.iter().map(|s| &s.name).chain(program.auxes.iter().map(|a| &a.name)) {
+        writeln!(out, "        s.g.{name}.hash(h);").unwrap();
+    }
+    out.push_str("    }\n\n    fn labels(s: &State, pid: usize) -> u64 {\n");
+    out.push_str(&per_process("0", &|k| {
+        let bits: String = labels(&program.procs[k]).iter().enumerate().map(|(b, l)| format!(" | (u64::from(l.at_{l}()) << {b})")).collect();
+        format!("{} return 0{bits};", local(k))
+    }));
+    out.push_str("    fn label_names(pid: usize) -> Vec<&'static str> {\n");
+    out.push_str(&per_process("Vec::new()", &|k| format!("return vec!{:?};", labels(&program.procs[k]))));
+    let values = each_value(program, infos);
+    out.push_str("    fn cells(s: &State) -> Vec<danger_rt::audit::Cell> {\n        use danger_rt::audit::{Anything, Cell, Look, Number, What};\n        let mut all = Vec::new();\n");
+    out.push_str("        macro_rules! emit { ($e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { all.push(Cell { expr: $e, ty: (&Look($v)).ty(), member: $m, element: $i, what: $w }) } }\n");
+    write!(out, "{values}        all\n    }}\n\n    fn values(s: &State, out: &mut Vec<i64>) {{\n        use danger_rt::audit::{{Anything, Look, Number}};\n").unwrap();
+    out.push_str("        macro_rules! emit { ($e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { out.push((&Look($v)).look()) } }\n");
+    write!(out, "{values}    }}\n\n    fn params() -> Vec<(&'static str, &'static str, i64)> {{\n        use danger_rt::audit::{{Anything, Look, Number}};\n        vec![").unwrap();
+    for p in &program.params {
+        write!(out, "(\"{0}\", (&Look(&{0})).ty(), (&Look(&{0})).look()), ", p.name).unwrap();
+    }
+    out.push_str("]\n    }\n}\n\nfn main() {\n    danger_rt::audit::run::<TheModel>();\n}\n");
+    out
+}

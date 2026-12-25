@@ -6,6 +6,8 @@ use std::io;
 use std::mem::size_of;
 use std::rc::Rc;
 
+#[doc(hidden)]
+pub mod audit;
 mod graph;
 mod history;
 mod symmetry;
@@ -209,7 +211,7 @@ fn ask<T>(kind: &'static str, name: &str, predicate: impl FnOnce() -> T) -> Resu
     catch_unwind(AssertUnwindSafe(predicate)).map_err(|_| Unanswered {
         kind,
         name: name.to_string(),
-        message: PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default(),
+        message: PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default(),
     })
 }
 
@@ -487,7 +489,9 @@ struct Liveness {
 
 type Component = (Vec<usize>, HashSet<usize>);
 
-static PANIC_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
+thread_local! {
+    static PANIC_MESSAGE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
 fn silence_panics() {
     std::panic::set_hook(Box::new(|info| {
@@ -497,7 +501,7 @@ fn silence_panics() {
             .map(|s| s.to_string())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panic".to_string());
-        *PANIC_MESSAGE.lock().unwrap() = Some(message);
+        PANIC_MESSAGE.with(|m| *m.borrow_mut() = Some(message));
     }));
 }
 
@@ -730,7 +734,7 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
         Some(match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
             Err(payload) if payload.is::<StepLimit>() => Err(StepError::StepLimit),
             Err(_) => {
-                let message = PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default();
+                let message = PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default();
                 Err(StepError::Panic { message, choices: oracle.choices_made().to_vec() })
             }
             Ok(Status::Ran) => {

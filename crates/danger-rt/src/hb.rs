@@ -8,7 +8,7 @@
 //! release writes read by acquire reads, and unlock-to-lock. Release sequences, fences and
 //! messages add nothing.
 
-use std::sync::Mutex;
+use std::cell::RefCell;
 
 /// One access to a location, as the tracker needs it.
 pub struct Access {
@@ -125,17 +125,18 @@ impl Hb {
     }
 }
 
-static RACE: Mutex<Option<String>> = Mutex::new(None);
+thread_local! {
+    static RACE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
 /// Records a race on a weak access found in the current step. The explorer takes it after the
 /// step; it is not part of the state.
 pub fn report(message: String) {
-    let mut race = RACE.lock().unwrap();
-    if race.is_none() {
-        *race = Some(message);
-    }
+    RACE.with(|race| {
+        race.borrow_mut().get_or_insert(message);
+    });
 }
 
 pub fn take() -> Option<String> {
-    RACE.lock().unwrap().take()
+    RACE.with(|race| race.borrow_mut().take())
 }

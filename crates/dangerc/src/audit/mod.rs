@@ -1,0 +1,419 @@
+//! `danger audit`: breaks the program on purpose and reports each break that no claim notices.
+
+pub mod breaks;
+mod gen;
+mod report;
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use crate::ast::{Only, Program, Property, StmtKind, Temporal, Tokens, Verdict};
+use crate::lexer::render;
+use crate::sema::{self, free_identifiers};
+use crate::{helpers, lexer, located, parser, write_if_changed, Source, CHECKER_PROFILE};
+use breaks::Break;
+
+/// How a broken program differs from the original, step by step.
+#[derive(Debug, Clone)]
+pub struct Taken {
+    pub who: String,
+    pub from: String,
+    pub changes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// A claim fails on a real run of it.
+    Noticed,
+    /// The checker gives it no pass, though no claim fails.
+    Refused,
+    /// No process can tell it from the original.
+    Same,
+    /// It reaches new shared state that no process looks at.
+    Unobserved,
+    Unnoticed,
+    Undecided,
+    /// The model never runs the statement.
+    Unreached,
+}
+
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub made: Break,
+    pub status: Status,
+    pub detail: String,
+    pub run: Vec<Taken>,
+    pub accepted: Option<String>,
+}
+
+/// A claim that the original keeps and the named breaks do not.
+#[derive(Debug, Clone)]
+pub struct Suggestion {
+    pub line: String,
+    /// The line of the file it goes before, or nothing when it is an item of its own.
+    pub before: Option<u32>,
+    pub breaks: Vec<usize>,
+}
+
+/// Something about the claims themselves that a reader can see without running anything.
+#[derive(Debug, Clone)]
+pub struct Remark {
+    pub id: String,
+    pub line: u32,
+    pub reason: String,
+    pub next: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Audit {
+    pub variants: Vec<String>,
+    pub model: Option<String>,
+    pub states: usize,
+    pub orderings: usize,
+    pub findings: Vec<Finding>,
+    pub suggestions: Vec<Suggestion>,
+    pub remarks: Vec<Remark>,
+    /// Why the original itself could not be audited: `broken`, `refused` or `undecided`, the
+    /// claim, and the reason.
+    pub stopped: Option<(String, String, String)>,
+    pub build_seconds: f64,
+    pub run_seconds: f64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Request {
+    pub file: PathBuf,
+    pub json: bool,
+    pub verbose: bool,
+    pub variants: Vec<String>,
+    pub model: Option<String>,
+    pub states: Option<usize>,
+}
+
+const USAGE: &str = "See `danger help audit`.";
+
+fn request(args: &[OsString]) -> Result<Request, String> {
+    let mut request = Request::default();
+    let mut args = args.iter().map(|a| a.to_str().ok_or("`danger audit` arguments must be UTF-8"));
+    let mut files = Vec::new();
+    while let Some(arg) = args.next() {
+        let arg = arg?;
+        let mut value = |what: &str| args.next().transpose()?.map(str::to_string).ok_or(format!("{arg} takes {what}"));
+        match arg {
+            "--json" => request.json = true,
+            "--verbose" | "-v" => request.verbose = true,
+            "--variant" => request.variants.push(value("a name")?),
+            "--model" => request.model = Some(value("a name")?),
+            "--max-states" => {
+                let n = value("a positive integer")?;
+                request.states = Some(n.replace('_', "").parse().ok().filter(|&n| n > 0).ok_or(format!("--max-states takes a positive integer, not `{n}`"))?);
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`. {USAGE}")),
+            file => files.push(PathBuf::from(file)),
+        }
+    }
+    let [file] = &files[..] else { return Err(format!("`danger audit` takes one .dg file. {USAGE}")) };
+    if file.extension().is_none_or(|e| e != "dg") {
+        return Err(format!("{} is not a .dg file. {USAGE}", file.display()));
+    }
+    request.file.clone_from(file);
+    Ok(request)
+}
+
+/// The command. A bad input is reported here, because its exit code is not that of a verdict.
+pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
+    let json = args.iter().any(|a| a == "--json");
+    let audited = request(args).and_then(|request| {
+        let source = Source::load(&request.file)?;
+        let audit = audit(&source, &request)?;
+        Ok((request, audit))
+    });
+    match audited {
+        Ok((request, audit)) => Ok(report::print(&request, &audit)),
+        Err(message) => {
+            report::error(json, &message);
+            Ok(ExitCode::from(4))
+        }
+    }
+}
+
+/// The program that the file expects to pass: the variants and model of its first such line.
+fn passing(program: &Program) -> (Vec<String>, Option<String>) {
+    let pass = |e: &&crate::ast::Expectation| e.verdict == Verdict::Pass && e.local_verdict.is_none();
+    let plain = program.expectations.iter().filter(pass).find(|e| e.variants.is_empty() && e.model.is_none());
+    plain.or_else(|| program.expectations.iter().find(pass)).map_or((Vec::new(), None), |e| (e.variants.clone(), e.model.clone()))
+}
+
+pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
+    let (mut variants, mut model) = (request.variants.clone(), request.model.clone());
+    if variants.is_empty() && model.is_none() {
+        (variants, model) = passing(&source.program);
+    }
+    source.validate_case(&variants, model.as_deref(), None)?;
+    let mut audit = Audit { variants, model, remarks: remarks(&source.program), ..Audit::default() };
+    if source.program.unwinds {
+        let why = "it catches panics, which the local checker does not follow".to_string();
+        audit.stopped = Some(("refused".into(), String::new(), why));
+        return Ok(audit);
+    }
+    let _lock = crate::home::lock(&source.crate_dir)?;
+    let mut options = Vec::new();
+    if let Some(states) = request.states {
+        options.extend(["--states".to_string(), states.to_string(), "--fresh".to_string(), states.to_string()]);
+    }
+    let output = checker(source, &mut audit, &[], &options)?;
+    read(&output, &mut audit)?;
+    if audit.suggestions.is_empty() {
+        return Ok(audit);
+    }
+    confirm(source, &mut audit, &options)?;
+    Ok(audit)
+}
+
+/// Checks the suggested claims as the source would state them: the original keeps each, and each
+/// break it is meant for fails it. A claim that does not do so is dropped, and so is an assertion
+/// whose line is not one that a statement starts.
+fn confirm(source: &Source, audit: &mut Audit, options: &[String]) -> Result<(), String> {
+    for _ in 0..3 {
+        if audit.suggestions.is_empty() {
+            return Ok(());
+        }
+        let claims = audit.suggestions.clone();
+        let only: Vec<String> = audit.suggestions.iter().flat_map(|s| &s.breaks).map(|k| (k + 1).to_string()).collect();
+        let mut options = options.to_vec();
+        options.extend(["--no-suggest".to_string(), "--only".to_string(), only.join(",")]);
+        let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), ..Audit::default() };
+        let run = checker(source, &mut again, &claims, &options).and_then(|output| read(&output, &mut again));
+        audit.build_seconds += again.build_seconds;
+        audit.run_seconds += again.run_seconds;
+        if run.is_err() {
+            let before = audit.suggestions.len();
+            audit.suggestions.retain(|s| s.before.is_none());
+            if audit.suggestions.len() == before {
+                audit.suggestions.clear();
+            }
+            continue;
+        }
+        let named = |line: &str, claim: &str| line.split([' ', ':']).nth(1) == Some(claim.split('[').next().unwrap_or_default());
+        if let Some((_, claim, _)) = &again.stopped {
+            let before = audit.suggestions.len();
+            audit.suggestions.retain(|s| if s.before.is_some() { claim != "panic" } else { !named(&s.line, claim) });
+            if audit.suggestions.len() == before {
+                audit.suggestions.clear();
+            }
+            continue;
+        }
+        for suggestion in &mut audit.suggestions {
+            suggestion.breaks.retain(|&k| again.findings.iter().any(|f| f.made.id == audit.findings[k].made.id && f.status == Status::Noticed));
+        }
+        audit.suggestions.retain(|s| !s.breaks.is_empty());
+        return Ok(());
+    }
+    audit.suggestions.clear();
+    Ok(())
+}
+
+/// The file with the claims added to it.
+fn with_claims(text: &str, claims: &[Suggestion]) -> String {
+    let mut out = String::new();
+    for (k, line) in text.lines().enumerate() {
+        for claim in claims.iter().filter(|c| c.before == Some(k as u32 + 1)) {
+            out.push_str(&format!("{}\n", claim.line));
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    claims.iter().filter(|c| c.before.is_none()).for_each(|c| out.push_str(&format!("{}\n", c.line)));
+    out
+}
+
+/// Builds the checker that holds every break, with `claims` added to the file, and runs it.
+fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String]) -> Result<String, String> {
+    let started = Instant::now();
+    let text = with_claims(&source.text, claims);
+    let at = |e| located(&source.display, &text, e);
+    let program = if claims.is_empty() {
+        source.program.clone()
+    } else {
+        parser::parse(lexer::lex(&text).map_err(at)?).map_err(at)?
+    };
+    program.check_inlined().map_err(at)?;
+    let mut program = helpers::with_sources(&program, &source.file).map_err(at)?.for_build(Only::Model);
+    let constraints = program.apply_model(audit.model.as_deref()).map_err(at)?;
+    let (symbols, mut infos) = sema::analyze(&program).map_err(at)?;
+    let broken = breaks::all(&program, &symbols, &mut infos, &audit.variants);
+    audit.orderings = broken.orderings;
+    audit.findings = broken
+        .breaks
+        .iter()
+        .map(|made| Finding { made: made.clone(), status: Status::Undecided, detail: String::new(), run: Vec::new(), accepted: None })
+        .collect();
+    let code = gen::code(&program, &infos, broken.breaks.len());
+    let checker = crate::model::generated(&broken.program, &symbols, &infos, &constraints, &source.stem, Some(&code)).map_err(at)?;
+
+    let dir = source.crate_dir.join("audit");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
+    let bin = format!("{}-{}-audit", source.stem, source.key);
+    let package = source.checker_package(&format!("dg_{}_audit", source.stem), &bin);
+    write_if_changed(&dir.join("Cargo.toml"), &format!("{package}[workspace]\n\n{CHECKER_PROFILE}"))?;
+    write_if_changed(&src.join("check.rs"), &checker)?;
+    let target = source.home.work.join("danger-build");
+    let mut cargo = Command::new("cargo");
+    cargo.args(["build", "--release", "--quiet", "--bin", &bin, "--manifest-path"]).arg(dir.join("Cargo.toml")).env("CARGO_TARGET_DIR", &target);
+    if !audit.variants.is_empty() {
+        cargo.arg("--features").arg(audit.variants.join(","));
+    }
+    let built = cargo
+        .output()
+        .map_err(|e| format!("cannot run cargo ({e}). `danger audit` builds its checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH"))?;
+    audit.build_seconds = started.elapsed().as_secs_f64();
+    if !built.status.success() {
+        let shown: Vec<String> = String::from_utf8_lossy(&built.stderr).lines().take(12).map(str::to_string).collect();
+        return Err(format!(
+            "the audit's checker for {} does not compile. If `danger check {}` works, this is a defect of the audit. The generated file is {}.\n{}",
+            source.display,
+            source.display,
+            src.join("check.rs").display(),
+            shown.join("\n")
+        ));
+    }
+    let started = Instant::now();
+    let binary = target.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+    let output = Command::new(&binary).args(options).output().map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
+    audit.run_seconds = started.elapsed().as_secs_f64();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        return Err(format!("the audit's checker stopped ({}): {}", output.status, String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(text)
+}
+
+/// Reads the checker's lines into the audit.
+fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
+    let mut ran = vec![false; audit.findings.len()];
+    let mut started = false;
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let number = |text: &str| text.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|&k| k < ran.len()).ok_or(format!("the audit's checker wrote `{line}`"));
+        match fields[..] {
+            ["original", "pass", states, _] => {
+                started = true;
+                audit.states = states.parse().unwrap_or(0);
+            }
+            ["original", how, claim, why] => {
+                audit.stopped = Some((how.into(), claim.into(), why.into()));
+                audit.findings.clear();
+                return Ok(());
+            }
+            ["break", k, status, detail] => {
+                let k = number(k)?;
+                ran[k] = true;
+                let finding = &mut audit.findings[k];
+                finding.detail = detail.to_string();
+                finding.status = match status {
+                    "noticed" => Status::Noticed,
+                    "refused" => Status::Refused,
+                    "same" => Status::Same,
+                    "unobserved" => Status::Unobserved,
+                    "unnoticed" => Status::Unnoticed,
+                    "unreached" => Status::Unreached,
+                    _ => Status::Undecided,
+                };
+            }
+            ["step", k, who, from, changes] => {
+                let k = number(k)?;
+                audit.findings[k].run.push(Taken { who: who.into(), from: from.into(), changes: changes.into() });
+            }
+            ["claim", kind, numbers, name, expr] => {
+                let breaks = numbers.split(',').map(number).collect::<Result<_, _>>()?;
+                audit.suggestions.push(match (kind, name.parse()) {
+                    ("assert", Ok(line)) => Suggestion { line: format!("aux {{ assert!({expr}); }}"), before: Some(line), breaks },
+                    _ => Suggestion { line: format!("{kind} {name}: {expr};"), before: None, breaks },
+                });
+            }
+            _ => return Err(format!("the audit's checker wrote `{line}`")),
+        }
+    }
+    if !started {
+        return Err("the audit's checker wrote no result".into());
+    }
+    let mut ran = ran.into_iter();
+    audit.findings.retain(|_| ran.next().unwrap_or(false));
+    Ok(())
+}
+
+/// Every name some process writes: shared and aux state, and the processes themselves, whose
+/// locals and positions change as they run.
+fn written(program: &Program) -> Vec<String> {
+    let mut names: Vec<String> = program.procs.iter().map(|p| p.name.clone()).collect();
+    names.extend(program.monitors.iter().map(|m| m.name.clone()));
+    let mut aux = Vec::new();
+    for proc in &program.procs {
+        crate::ast::walk(&proc.body, &mut |s| {
+            if let Some(place) = s.op().filter(|op| !matches!(op, crate::ast::Op::Load { .. })).and_then(crate::ast::Op::place) {
+                names.push(place.name.clone());
+            }
+            match &s.kind {
+                StmtKind::Lock { lock, .. } => names.push(lock.clone()),
+                StmtKind::Aux(tokens) => aux.extend(tokens.iter().map(|t| t.text.clone())),
+                _ => {}
+            }
+        });
+    }
+    names.extend(program.auxes.iter().map(|a| a.name.clone()).filter(|a| aux.contains(a)));
+    names.extend(program.shared.iter().filter(|s| s.havoc).map(|s| s.name.clone()));
+    names
+}
+
+/// Whether a type alone makes the claim true: an unsigned value is never below zero.
+fn trivial(program: &Program, tokens: &Tokens) -> bool {
+    let [name, sign, zero] = &tokens[..] else { return false };
+    let ty = program.shared.iter().find(|s| name.is(&s.name)).map(|s| render(&s.ty)).or_else(|| program.auxes.iter().find(|a| name.is(&a.name)).map(|a| render(&a.ty)));
+    sign.is(">=") && zero.text == "0" && ty.is_some_and(|t| t.trim().starts_with('u'))
+}
+
+fn remarks(program: &Program) -> Vec<Remark> {
+    let written = written(program);
+    let still = |tokens: &Tokens| !free_identifiers(tokens).iter().any(|t| written.iter().any(|w| t.is(w)));
+    let line = |tokens: &Tokens| tokens.first().map_or(0, |t| t.line);
+    let mut all = Vec::new();
+    let mut constant = |id: &str, line: u32, reason: String| {
+        let next = format!("make `{id}` name state that a process writes, or remove it");
+        all.push(Remark { id: id.to_string(), line, reason, next });
+    };
+    for claim in program.invariants.iter().chain(&program.transitions) {
+        if still(&claim.expr) {
+            constant(&claim.name, line(&claim.expr), "nothing it reads is ever written by a process, so no run can change it".into());
+        } else if trivial(program, &claim.expr) {
+            constant(&claim.name, line(&claim.expr), "its type alone makes it true".into());
+        }
+    }
+    for Property { name, formula, .. } in &program.properties {
+        let goal = match formula {
+            Temporal::LeadsTo { q, .. } => q,
+            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => p,
+        };
+        if still(goal) {
+            constant(name, line(goal), "nothing its goal reads is ever written by a process, so no run can change it".into());
+        }
+    }
+    for refines in &program.refinements {
+        if refines.fields.iter().all(|(_, e)| still(e)) {
+            constant(&refines.spec, refines.line, "nothing it maps is ever written by a process, so no run can change it".into());
+        }
+    }
+    for variant in &program.variants {
+        if !program.expectations.iter().any(|e| e.variants.contains(&variant.name)) {
+            all.push(Remark {
+                id: variant.name.clone(),
+                line: variant.line,
+                reason: "no `expect` line runs this variant, so nothing says what it should do".into(),
+                next: format!("run `danger check --variant {0}`, then add `expect [{0}] => VERDICT;` with the verdict it must have", variant.name),
+            });
+        }
+    }
+    all
+}

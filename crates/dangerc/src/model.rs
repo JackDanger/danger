@@ -23,6 +23,8 @@ struct Block {
     boundary: bool,
     head: String,
     label: Option<String>,
+    /// Whether only a broken program of an audit runs it.
+    broken: bool,
     guards: Vec<Guard>,
     code: Vec<String>,
     term: Term,
@@ -34,6 +36,20 @@ struct Guard {
     name: String,
     lock: String,
     index: Option<String>,
+    hold: Hold,
+}
+
+/// How a region treats its lock. Only an audit's broken programs do anything but own it.
+#[derive(Clone, PartialEq)]
+enum Hold {
+    Owned,
+    /// The region works on the lock's value without owning it.
+    Ignored,
+    /// The region works on a copy that it read a step earlier: the locals holding the copy and
+    /// what it was.
+    Torn(String, String),
+    /// The region never releases the lock.
+    Forever,
 }
 
 /// A loop being lowered: where `break` and `continue` go, and how many locks were held outside it.
@@ -54,6 +70,8 @@ struct Lowerer<'a> {
     loops: Vec<Loop>,
     /// The code that forgets the value of each `match` being lowered, innermost last.
     matches: Vec<String>,
+    /// How many broken statements of an audit surround the one being lowered.
+    broken: usize,
 }
 
 /// Each atomic location and each lock gets a number, for the happens-before tracker.
@@ -73,6 +91,18 @@ fn location_module(program: &Program) -> String {
 }
 
 pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], name: &str) -> Result<String> {
+    generated(program, symbols, infos, constraints, name, None)
+}
+
+/// The checker's source. With `audit`, code that `crate::audit` wrote, the program runs the audit.
+pub fn generated(
+    program: &Program,
+    symbols: &Symbols,
+    infos: &[ProcInfo],
+    constraints: &[Tokens],
+    name: &str,
+    audit: Option<&str>,
+) -> Result<String> {
     let tracked = symbols.weak_orderings();
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Invariant, LeadsTo, Pid, Refinement, RefinementOf, Sender, Status, Transition};\n");
@@ -200,7 +230,7 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
         out.push_str(&spec_code(spec)?);
     }
 
-    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(program, proc, info, symbols)).collect::<Result<Vec<_>>>()?;
+    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols)).collect::<Result<Vec<_>>>()?;
     out.extend(steps.iter().map(String::as_str));
 
     out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct State {\n    pub g: Globals,\n");
@@ -215,7 +245,7 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
     out.push_str("});\n\n");
 
     out.push_str(&gen::view_struct(program, symbols));
-    let symmetry = crate::symmetry::code(program, symbols, infos, constraints, &steps);
+    let symmetry = if audit.is_some() { String::new() } else { crate::symmetry::code(program, symbols, infos, constraints, &steps) };
     out.push_str(&model_impl(program, symbols, infos, constraints, &symmetry));
     out.push_str("fn __is_initial(s: &State) -> bool {\n    static INITIAL: std::sync::OnceLock<State> = std::sync::OnceLock::new();\n    s == INITIAL.get_or_init(<TheModel as danger_rt::Model>::init)\n}\n\n");
     for r in &program.refinements {
@@ -224,6 +254,10 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
         writeln!(out, "fn refmap_{0}(__s: &State) -> {0} {{\n{view}{0} {{ {1} }}\n}}", r.spec, fields.join(", ")).unwrap();
         writeln!(out, "fn refinit_{0}(a: &{0}) -> bool {{ *a == {0}::init() }}", r.spec).unwrap();
         writeln!(out, "fn refnext_{0}(a: &{0}, b: &{0}) -> bool {{ a.successors().contains(b) }}\n", r.spec).unwrap();
+    }
+    if let Some(audit) = audit {
+        out.push_str(audit);
+        return Ok(out);
     }
     out.push_str("fn main() {\n    let options = danger_rt::Options::from_args();\n    match std::env::var(\"DANGER_SPEC\").ok().as_deref() {\n        None => {\n");
     for r in &program.refinements {
@@ -249,9 +283,9 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
     Ok(out)
 }
 
-fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Result<String> {
+fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Result<String> {
     let mut lowerer =
-        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new() };
+        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0 };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
     let end = lowerer.lower(&proc.body, entry)?;
     lowerer.blocks[end].term = Term::Done;
@@ -302,6 +336,10 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
         writeln!(out, "pub trait {n}_Labels {{\n{signatures}}}\n\nimpl {n}_Labels for Vec<{n}Locals> {{\n{bodies}}}\n\n").unwrap();
     }
 
+    if audit {
+        let broken: Vec<String> = lowerer.blocks.iter().enumerate().filter(|(_, b)| b.broken).map(|(id, _)| format!("{id} | ")).collect();
+        writeln!(out, "fn broken_{n}(pc: u32) -> bool {{ matches!(pc, {}4294967294) }}\n", broken.concat()).unwrap();
+    }
     writeln!(out, "fn location_{n}(pc: u32) -> &'static str {{\n    match pc {{").unwrap();
     for (id, b) in lowerer.blocks.iter().enumerate() {
         if b.boundary {
@@ -340,8 +378,12 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
             writeln!(out, "                {}{}", line_mark(b.line), b.head).unwrap();
         }
         out.push_str("                {\n");
-        for Guard { name, lock, index } in &b.guards {
+        for Guard { name, lock, index, hold } in &b.guards {
             match index {
+                _ if matches!(hold, Hold::Torn(..)) => {
+                    let Hold::Torn(copy, _) = hold else { unreachable!() };
+                    writeln!(out, "                    let {name} = &mut {copy};").unwrap()
+                }
                 None => writeln!(out, "                    let {name} = &mut __g.{lock};").unwrap(),
                 Some(at) => {
                     writeln!(out, "                    let {name} = unsafe {{ &mut *std::ptr::addr_of_mut!(__g.{lock}[{at}]) }};").unwrap();
@@ -368,7 +410,6 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
         }
     }
     out.push_str("    __status\n}\n\n");
-    let _ = program;
     Ok(out.replace("__dg_choose (", "__o.choose_range ("))
 }
 
@@ -414,6 +455,7 @@ impl Lowerer<'_> {
             boundary,
             head: String::new(),
             label: None,
+            broken: self.broken > 0,
             guards: self.guards.clone(),
             code: Vec::new(),
             term: Term::Open,
@@ -599,6 +641,17 @@ impl Lowerer<'_> {
             Err(_) => format!("({index} >= 64 || __step_acquired & (1u64 << ({index} % 64)) != 0)"),
         };
         let forget = held.index.as_ref().map(|at| format!(" {at} = 0;")).unwrap_or_default();
+        match &held.hold {
+            Hold::Owned => {}
+            Hold::Ignored | Hold::Forever => return forget,
+            Hold::Torn(copy, before) => {
+                let at = held.index.as_ref().map(|i| format!("[{i}]")).unwrap_or_default();
+                return format!(
+                    "if {copy} != {before} {{ __g.{}{at} = {copy}.clone(); }} {copy} = Default::default(); {before} = Default::default();{forget}",
+                    held.lock
+                );
+            }
+        }
         format!(
             "if danger_rt::fine() || (danger_rt::splits_locks() && {taken_here}) {{ L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __unlock(__g, {index}, __me); }}{forget}"
         )
@@ -672,7 +725,8 @@ impl Lowerer<'_> {
                 StmtKind::Lock { guard, lock, index, until, body } => {
                     let element = index.as_ref().map(|i| render(i));
                     let at = element.as_ref().map(|i| format!("[{i}]")).unwrap_or_default();
-                    let held = Guard { name: guard.clone(), lock: lock.clone(), index: element.clone() };
+                    let (hold, until) = holds(until.as_deref());
+                    let held = Guard { name: guard.clone(), lock: lock.clone(), index: element.clone(), hold: hold.clone() };
                     let condition = match until {
                         Some(cond) => format!("if !{{ let {guard} = &__g.{lock}{at}; {} }} {{ break 'run Status::Blocked; }} ", render(cond)),
                         None => String::new(),
@@ -684,11 +738,18 @@ impl Lowerer<'_> {
                         Ok(_) => String::new(),
                         Err(_) => format!(" if {number} < 64 {{ __step_acquired |= 1u64 << {number}; }}"),
                     };
-                    let head = format!(
+                    let free = matches!(hold, Hold::Ignored | Hold::Torn(..));
+                    let head = if free { condition } else { format!(
                         "if __g.{lock}__owner{at}.is_some() {{ break 'run Status::BlockedOnLock; }} {condition}__g.{lock}__owner{at} = Some(__me);{hb}{noted}"
-                    );
-                    self.guards.push(held.clone());
-                    let acquired = self.boundary(cur, s, head);
+                    ) };
+                    let acquired = if let Hold::Torn(copy, before) = &hold {
+                        let read = self.boundary(cur, s, format!("{head}{copy} = __g.{lock}{at}.clone();"));
+                        self.guards.push(held.clone());
+                        self.boundary(read, s, format!("{before} = {copy}.clone();"))
+                    } else {
+                        self.guards.push(held.clone());
+                        self.boundary(cur, s, head)
+                    };
                     let last = self.lower(body, acquired)?;
                     self.guards.pop();
                     let unlock = self.unlock(&held);
@@ -701,7 +762,10 @@ impl Lowerer<'_> {
                     let resets = self.reset_temporaries(&render(cond), None);
                     self.blocks[t].code.push(resets.clone());
                     self.blocks[e].code.push(resets);
+                    let broken = usize::from(crate::audit::breaks::asks(cond));
+                    self.broken += broken;
                     let t_end = self.lower(then, t)?;
+                    self.broken -= broken;
                     self.goto(t_end, join);
                     let e_end = self.lower(otherwise.as_deref().unwrap_or(&[]), e)?;
                     self.goto(e_end, join);
@@ -972,6 +1036,19 @@ impl Lowerer<'_> {
             StmtKind::Goto(_) => unreachable!("the parser resolves goto"),
         }
     }
+}
+
+/// What an audit wrote ahead of a lock's condition, and the condition.
+fn holds(until: Option<&[Token]>) -> (Hold, Option<&[Token]>) {
+    use crate::audit::breaks::{HELD, TORN, UNLOCKED};
+    let Some([mark, number, condition @ ..]) = until else { return (Hold::Owned, until) };
+    let hold = match mark.text.as_str() {
+        UNLOCKED => Hold::Ignored,
+        HELD => Hold::Forever,
+        TORN => Hold::Torn(format!("__danger_copy_{}", number.text), format!("__danger_before_{}", number.text)),
+        _ => return (Hold::Owned, until),
+    };
+    (hold, (!condition.is_empty()).then_some(condition))
 }
 
 fn top_level_range(iter: &[Token]) -> Option<usize> {

@@ -1,0 +1,232 @@
+//! What an audit says, as text and as JSON. Both carry the same facts.
+
+use std::process::ExitCode;
+
+use super::{Audit, Finding, Request, Status, Suggestion, Taken};
+use crate::cli::quoted;
+
+/// The exit codes of docs/claims.md: a gap is something left to do, as an undecided claim is.
+fn verdict(audit: &Audit) -> (&'static str, u8) {
+    match audit.stopped.as_ref().map(|(how, _, _)| how.as_str()) {
+        Some("broken") => return ("broken", 1),
+        Some("refused") => return ("refused", 3),
+        Some(_) => return ("undecided", 2),
+        None => {}
+    }
+    let open = |status: Status| audit.findings.iter().any(|f| f.status == status && f.accepted.is_none());
+    if open(Status::Unnoticed) || !audit.remarks.is_empty() {
+        ("weak", 2)
+    } else if open(Status::Undecided) {
+        ("undecided", 2)
+    } else {
+        ("strong", 0)
+    }
+}
+
+pub fn error(json: bool, message: &str) {
+    if json {
+        println!("{{\"version\":1,\"command\":\"audit\",\"outcome\":\"error\",\"exit_code\":4,\"error\":{}}}", quoted(message));
+    }
+    eprintln!("error: {message}");
+}
+
+fn step(taken: &Taken) -> String {
+    let changes = if taken.changes.is_empty() { String::new() } else { format!("  [{}]", taken.changes) };
+    format!("{} {}{changes}", taken.who, taken.from)
+}
+
+fn command(request: &Request, audit: &Audit, verb: &str) -> String {
+    let mut text = format!("danger {verb} {}", request.file.display());
+    for v in &audit.variants {
+        text.push_str(&format!(" --variant {v}"));
+    }
+    if let Some(m) = &audit.model {
+        text.push_str(&format!(" --model {m}"));
+    }
+    text
+}
+
+fn place(suggestion: &Suggestion) -> String {
+    suggestion.before.map_or(String::new(), |line| format!(" before line {line}"))
+}
+
+/// The one thing to do about a finding.
+fn next(request: &Request, audit: &Audit, k: usize) -> String {
+    let finding = &audit.findings[k];
+    if finding.status == Status::Undecided {
+        let bound = audit.states.max(300_000).saturating_mul(4);
+        return format!("shrink the values in the `model` block, or run `{} --max-states {bound}`", command(request, audit, "audit"));
+    }
+    match audit.suggestions.iter().find(|s| s.breaks.contains(&k)) {
+        Some(suggestion) => format!("add `{}`{}, which holds here and fails with this break", suggestion.line, place(suggestion)),
+        None => "add an `assert!` or an `invariant` that is false in the last state of this run".into(),
+    }
+}
+
+fn count(audit: &Audit, status: Status) -> usize {
+    audit.findings.iter().filter(|f| f.status == status).count()
+}
+
+pub fn print(request: &Request, audit: &Audit) -> ExitCode {
+    let (outcome, code) = verdict(audit);
+    if request.json {
+        println!("{}", json(request, audit, outcome, code));
+    } else {
+        text(request, audit, outcome);
+    }
+    ExitCode::from(code)
+}
+
+/// Steps of one run, and characters of one step, that the text report shows. JSON has them all.
+const LONGEST_RUN: usize = 8;
+const LONGEST_STEP: usize = 200;
+
+fn text(request: &Request, audit: &Audit, outcome: &str) {
+    let file = request.file.display();
+    let mut with: Vec<String> = audit.variants.iter().map(|v| format!("+{v}")).collect();
+    with.extend(audit.model.iter().map(|m| format!("model {m}")));
+    let with = if with.is_empty() { String::new() } else { format!(" ({})", with.join(" ")) };
+    println!("danger audit {file}{with}");
+    if let Some((how, claim, why)) = &audit.stopped {
+        let what = match how.as_str() {
+            "broken" => format!("the program itself breaks `{claim}`: {why}"),
+            "refused" => format!("the checker refuses the program: {why}"),
+            _ => format!("the program itself could not be explored: {why}"),
+        };
+        println!("{what}\n  next: run `{}` and fix that first", command(request, audit, "check"));
+    }
+    let gaps: Vec<usize> = (0..audit.findings.len()).filter(|&k| audit.findings[k].status == Status::Unnoticed && audit.findings[k].accepted.is_none()).collect();
+    let mut told = Vec::new();
+    for suggestion in &audit.suggestions {
+        let its: Vec<usize> = gaps.iter().copied().filter(|k| suggestion.breaks.contains(k) && !told.contains(k)).collect();
+        if its.is_empty() {
+            continue;
+        }
+        println!("\nNo claim notices {}:", if its.len() == 1 { "this break" } else { "these breaks" });
+        its.iter().for_each(|&k| gap(request, &audit.findings[k]));
+        run(&audit.findings[its[0]], its.len() > 1);
+        println!("  next: add `{}`{}\n        It holds here and fails with {}.", suggestion.line, place(suggestion), if its.len() == 1 { "this break" } else { "each of them" });
+        told.extend(its);
+    }
+    for &k in gaps.iter().filter(|k| !told.contains(k)) {
+        println!("\nNo claim notices this break:");
+        gap(request, &audit.findings[k]);
+        run(&audit.findings[k], false);
+        println!("  next: {}", next(request, audit, k));
+    }
+    let undecided: Vec<usize> = (0..audit.findings.len()).filter(|&k| audit.findings[k].status == Status::Undecided && audit.findings[k].accepted.is_none()).collect();
+    if let Some(&first) = undecided.first() {
+        println!("\nUndecided, so neither noticed nor known to be harmless:");
+        for &k in &undecided {
+            let f = &audit.findings[k];
+            println!("  {}  {file}:{}: {} ({})", f.made.id, f.made.line, f.made.what, f.detail);
+        }
+        println!("  next: {}", next(request, audit, first));
+    }
+    for remark in &audit.remarks {
+        println!("\n{file}:{}: `{}`: {}\n  next: {}", remark.line, remark.id, remark.reason, remark.next);
+    }
+    for f in audit.findings.iter().filter(|f| f.accepted.is_some()) {
+        println!("\naccepted  {}  {file}:{}: {}\n  because {}", f.made.id, f.made.line, f.made.what, f.accepted.as_deref().unwrap_or_default());
+    }
+    let mut lines: Vec<u32> = audit.findings.iter().filter(|f| f.status == Status::Unreached).map(|f| f.made.line).collect();
+    lines.dedup();
+    if !lines.is_empty() {
+        let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+        println!("\nThe model never runs these lines, so no claim is tested on them: {}", lines.join(", "));
+    }
+    if audit.stopped.is_none() {
+        println!(
+            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} undecided, {} refused by the checker, {} change nothing a process can see, {} never run",
+            audit.findings.len(),
+            audit.states,
+            count(audit, Status::Noticed),
+            count(audit, Status::Unnoticed),
+            count(audit, Status::Undecided),
+            count(audit, Status::Refused),
+            count(audit, Status::Same) + count(audit, Status::Unobserved),
+            count(audit, Status::Unreached),
+        );
+        if audit.orderings > 0 {
+            println!("Weaker orderings are not tried: {ORDERINGS}.");
+        }
+    }
+    if request.verbose {
+        eprintln!("danger: audit checker build {:.2} s, run {:.2} s", audit.build_seconds, audit.run_seconds);
+    }
+    println!("RESULT: {} ({:.2}s)", outcome.to_uppercase(), audit.build_seconds + audit.run_seconds);
+}
+
+const ORDERINGS: &str = "the local checker refuses any program whose weak accesses race, and one without such races runs the same";
+
+fn gap(request: &Request, f: &Finding) {
+    println!("  {}  {}:{}: {}\n    {}", f.made.id, request.file.display(), f.made.line, f.made.what, f.detail);
+}
+
+fn run(f: &Finding, first: bool) {
+    println!("  the run{}:", if first { " with the first" } else { "" });
+    let telling: Vec<&Taken> = f.run.iter().enumerate().filter(|(k, t)| !t.changes.is_empty() || k + 1 == f.run.len()).map(|(_, t)| t).collect();
+    let shown = &telling[telling.len().saturating_sub(LONGEST_RUN)..];
+    for taken in shown {
+        let line = step(taken);
+        let short: String = line.chars().take(LONGEST_STEP).collect();
+        println!("    {short}{}", if short.len() < line.len() { " …" } else { "" });
+    }
+    if shown.len() < f.run.len() {
+        println!("    ({} more steps, most of which change nothing, are in --json)", f.run.len() - shown.len());
+    }
+}
+
+fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
+    let text = |t: &Option<String>| t.as_deref().map_or("null".to_string(), quoted);
+    let list = |all: Vec<String>| format!("[{}]", all.join(","));
+    let findings = (0..audit.findings.len())
+        .map(|k| {
+            let f = &audit.findings[k];
+            let open = matches!(f.status, Status::Unnoticed | Status::Undecided) && f.accepted.is_none();
+            let status = match f.status {
+                Status::Noticed => "noticed",
+                Status::Refused => "refused",
+                Status::Same => "same",
+                Status::Unobserved => "unobserved",
+                Status::Unnoticed => "unnoticed",
+                Status::Undecided => "undecided",
+                Status::Unreached => "unreached",
+            };
+            let claim = audit.suggestions.iter().find(|s| s.breaks.contains(&k)).map(|s| format!("{}{}", s.line, place(s)));
+            let run = if f.status == Status::Unnoticed { f.run.iter().map(|t| quoted(&step(t))).collect() } else { Vec::new() };
+            format!(
+                "{{\"id\":{},\"file\":{},\"line\":{},\"break\":{},\"status\":\"{status}\",\"detail\":{},\"run\":{},\"claim\":{},\"accepted\":{},\"next\":{}}}",
+                quoted(&f.made.id),
+                quoted(&request.file.to_string_lossy()),
+                f.made.line,
+                quoted(&f.made.what),
+                quoted(&f.detail),
+                list(run),
+                text(&claim),
+                text(&f.accepted),
+                text(&open.then(|| next(request, audit, k))),
+            )
+        })
+        .collect();
+    let remarks = audit
+        .remarks
+        .iter()
+        .map(|r| format!("{{\"id\":{},\"line\":{},\"reason\":{},\"next\":{}}}", quoted(&r.id), r.line, quoted(&r.reason), quoted(&r.next)))
+        .collect();
+    let stopped = audit.stopped.as_ref().map_or("null".to_string(), |(how, claim, why)| {
+        format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
+    });
+    format!(
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"orderings\":{{\"count\":{},\"reason\":{}}},\"seconds\":{:.2}}}",
+        quoted(&request.file.to_string_lossy()),
+        list(audit.variants.iter().map(|v| quoted(v)).collect()),
+        text(&audit.model),
+        audit.states,
+        list(findings),
+        list(remarks),
+        audit.orderings,
+        quoted(ORDERINGS),
+        audit.build_seconds + audit.run_seconds,
+    )
+}

@@ -234,7 +234,7 @@ fn check_expectations(program: &Program) -> Result<()> {
 }
 
 /// Every predicate over the program's states.
-fn predicates(program: &Program) -> Vec<&Tokens> {
+pub fn predicates(program: &Program) -> Vec<&Tokens> {
     let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).map(|p| &p.expr).collect();
     for p in &program.properties {
         match &p.formula {

@@ -1,0 +1,449 @@
+//! Claims that hold in every state of the original program and fail in a broken one, looked for
+//! among the short ones an agent would write: two things never at once, a value fixed or bounded
+//! whenever some fact holds, two values that agree or stay in order.
+
+use std::collections::HashSet;
+
+use super::{Audited, Cell, Gap, Goal, Original, What, OPAQUE};
+
+pub(super) struct Claim {
+    pub kind: &'static str,
+    pub name: String,
+    pub expr: String,
+    pub breaks: Vec<u32>,
+}
+
+/// Values the table of the original's states holds at most, and the states kept of each gap.
+const TABLE: usize = 40_000_000;
+const GAP_STATES: usize = 2_000;
+const FACTS: usize = 48;
+const GUARDS: usize = 24;
+const PAIRS: usize = 400;
+const KEPT: usize = 16;
+/// States of one broken program that a claim is looked for in.
+const TARGETS: usize = 6;
+/// What an assertion at one line costs, against the cost of a rule about every state.
+const HERE: i64 = 6;
+/// How much a rule gains by naming a value that the difference was explained with.
+const NAMED: i64 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Atom {
+    Is(usize, i64),
+    AtMost(usize, i64),
+    AtLeast(usize, i64),
+    Same(usize, usize),
+    Below(usize, usize),
+}
+
+/// Whenever every fact of `when` holds, so does `then`. Without a `then` they never all hold.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Rule {
+    when: Vec<(usize, i64)>,
+    then: Option<Atom>,
+}
+
+impl Atom {
+    fn holds(self, row: &[i64]) -> bool {
+        match self {
+            Atom::Is(c, v) => row[c] == v,
+            Atom::AtMost(c, v) => row[c] <= v,
+            Atom::AtLeast(c, v) => row[c] >= v,
+            Atom::Same(c, d) => row[c] == row[d],
+            Atom::Below(c, d) => row[c] <= row[d],
+        }
+    }
+
+    fn moved(self, to: &dyn Fn(usize) -> Option<usize>) -> Option<Self> {
+        Some(match self {
+            Atom::Is(c, v) => Atom::Is(to(c)?, v),
+            Atom::AtMost(c, v) => Atom::AtMost(to(c)?, v),
+            Atom::AtLeast(c, v) => Atom::AtLeast(to(c)?, v),
+            Atom::Same(c, d) => Atom::Same(to(c)?, to(d)?),
+            Atom::Below(c, d) => Atom::Below(to(c)?, to(d)?),
+        })
+    }
+
+    fn cells(self) -> Vec<usize> {
+        match self {
+            Atom::Is(c, _) | Atom::AtMost(c, _) | Atom::AtLeast(c, _) => vec![c],
+            Atom::Same(c, d) | Atom::Below(c, d) => vec![c, d],
+        }
+    }
+}
+
+impl Rule {
+    fn holds(&self, row: &[i64]) -> bool {
+        !self.when.iter().all(|&(c, v)| row[c] == v) || self.then.is_some_and(|t| t.holds(row))
+    }
+
+    fn cells(&self) -> Vec<usize> {
+        self.when.iter().map(|&(c, _)| c).chain(self.then.into_iter().flat_map(Atom::cells)).collect()
+    }
+}
+
+struct Table {
+    cells: Vec<Cell>,
+    rows: Vec<i64>,
+    count: usize,
+    /// The last cell: every process that must finish has.
+    finished: usize,
+    few: Vec<bool>,
+    params: Vec<(&'static str, &'static str, i64)>,
+}
+
+fn row_of<M: Audited>(s: &M::State, buffer: &mut Vec<i64>, all: usize, kept: &[usize], out: &mut Vec<i64>) {
+    buffer.clear();
+    M::values(s, buffer);
+    let whole = buffer.len() == all;
+    out.extend(kept.iter().map(|&k| if whole { buffer[k] } else { OPAQUE }));
+    let done = (0..M::processes(s)).all(|pid| M::is_daemon(pid) || M::is_done(s, pid));
+    out.push(i64::from(done));
+}
+
+/// `(0..n)` as every process set's `done()`, for the members that must finish.
+fn finished_expr<M: Audited>(processes: usize) -> String {
+    let mut sets: Vec<(String, bool)> = Vec::new();
+    for pid in (0..processes).filter(|&p| !M::is_daemon(p)) {
+        let name = M::process_name(pid);
+        let set = (name.split('[').next().unwrap_or_default().to_string(), name.contains('['));
+        if !sets.contains(&set) {
+            sets.push(set);
+        }
+    }
+    sets.iter()
+        .map(|(set, indexed)| if *indexed { format!("forall p in {set} {{ p.done() }}") } else { format!("{set}[0].done()") })
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::State>)]) -> Vec<Claim> {
+    let mut found = progress::<M>(original, gaps);
+    let init = &original.states[0];
+    let every = M::cells(init);
+    let mut buffer = Vec::new();
+    M::values(init, &mut buffer);
+    if buffer.len() != every.len() {
+        return found;
+    }
+    let all = every.len();
+    let kept: Vec<usize> = (0..all).filter(|&k| buffer[k] != OPAQUE && !every[k].expr.contains("__")).collect();
+    let mut cells: Vec<Cell> = kept.iter().map(|&k| every[k].clone()).collect();
+    let finished = cells.len();
+    cells.push(Cell { expr: finished_expr::<M>(original.processes), ty: "bool", member: None, element: None, what: What::Done });
+    let stride = (original.states.len() * cells.len()).div_ceil(TABLE).max(1);
+    let mut rows = Vec::new();
+    for s in original.states.iter().step_by(stride) {
+        row_of::<M>(s, &mut buffer, all, &kept, &mut rows);
+    }
+    let width = cells.len();
+    let few = (0..width)
+        .map(|c| {
+            let mut values = HashSet::new();
+            rows.chunks(width).all(|row| {
+                values.insert(row[c]);
+                values.len() <= 8
+            })
+        })
+        .collect();
+    let table = Table { count: rows.len() / width, cells, rows, finished, few, params: M::params() };
+
+    let broken: Vec<(u32, Vec<i64>)> = gaps
+        .iter()
+        .filter(|(_, gap)| gap.lost.is_none())
+        .map(|(number, gap)| {
+            let mut rows = Vec::new();
+            for s in gap.states.iter().take(GAP_STATES) {
+                row_of::<M>(s, &mut buffer, all, &kept, &mut rows);
+            }
+            (*number, rows)
+        })
+        .collect();
+    let named = |number: u32| {
+        let gap = gaps.iter().find(|(n, _)| *n == number).map(|(_, gap)| gap);
+        let odd = gap.map(|g| g.odd.as_slice()).unwrap_or_default();
+        (0..table.width()).filter(|&c| odd.contains(&table.cells[c].expr)).collect::<Vec<_>>()
+    };
+    let named: Vec<Vec<usize>> = broken.iter().map(|(number, _)| named(*number)).collect();
+    let rules = super::in_parallel(broken.len(), || (), |(), k| table.rules(&broken[k].1, &named[k]));
+    let catches = |rule: &Rule, rows: &[i64]| rows.chunks(width).any(|row| !rule.holds(row));
+    let mut covered: HashSet<u32> = HashSet::new();
+    let mut picked: Vec<(Rule, Vec<u32>)> = Vec::new();
+    for ((number, _), rules) in broken.iter().zip(&rules) {
+        if covered.contains(number) {
+            continue;
+        }
+        let best = rules
+            .iter()
+            .map(|(cost, rule)| {
+                let breaks: Vec<u32> = broken.iter().filter(|(n, rows)| !covered.contains(n) && catches(rule, rows)).map(|(n, _)| *n).collect();
+                (*cost - 2 * (breaks.len() as i64 - 1).min(4), rule, breaks)
+            })
+            .min_by_key(|(cost, _, _)| *cost);
+        let here = gaps.iter().find(|(n, _)| n == number).and_then(|(_, gap)| gap.here.clone());
+        if let (Some((line, holds)), true) = (here, best.as_ref().is_none_or(|(cost, _, _)| *cost > HERE)) {
+            covered.insert(*number);
+            found.push(Claim { kind: "assert", name: line.to_string(), expr: holds, breaks: vec![*number] });
+            continue;
+        }
+        if let Some((_, rule, breaks)) = best {
+            covered.extend(&breaks);
+            picked.push((rule.clone(), breaks));
+        }
+    }
+    for (rule, breaks) in picked {
+        let expr = table.expr(&rule);
+        found.push(Claim { kind: "invariant", name: format!("suggested_{}", found.len() + 1), expr, breaks });
+    }
+    found
+}
+
+/// One property for each goal that a break loses.
+fn progress<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::State>)]) -> Vec<Claim> {
+    let mut found: Vec<(Goal, Vec<u32>)> = Vec::new();
+    for (number, gap) in gaps {
+        let Some(goal) = gap.lost else { continue };
+        match found.iter_mut().find(|(g, _)| *g == goal) {
+            Some((_, breaks)) => breaks.push(*number),
+            None => found.push((goal, vec![*number])),
+        }
+    }
+    let set = |pid: usize| M::process_name(pid).split('[').next().unwrap_or_default().to_string();
+    found
+        .into_iter()
+        .enumerate()
+        .map(|(k, (goal, breaks))| {
+            let members: Vec<usize> = (0..original.processes).filter(|&p| set(p) == set(goal.pid)).collect();
+            let everyone = members.len() > 1 && members.iter().all(|&pid| original.seen.progress.contains(&Goal { pid, ..goal }));
+            let expr = goal.expr::<M>();
+            let (name, expr) = match (everyone, expr.split_once(']')) {
+                (true, Some((_, rest))) => (format!("suggested_{} for i in 0..{}", k + 1, members.len()), format!("{}[i]{rest}", set(goal.pid))),
+                _ => (format!("suggested_{}", k + 1), expr),
+            };
+            Claim { kind: "property", name, expr: format!("always eventually {expr}"), breaks }
+        })
+        .collect()
+}
+
+impl Table {
+    fn width(&self) -> usize {
+        self.cells.len()
+    }
+
+    fn row(&self, k: usize) -> &[i64] {
+        &self.rows[k * self.width()..(k + 1) * self.width()]
+    }
+
+    fn everywhere(&self, rule: &Rule) -> bool {
+        self.rows.chunks(self.width()).all(|row| rule.holds(row))
+    }
+
+    /// The cheapest rules that the original keeps and one of these states breaks.
+    fn rules(&self, broken: &[i64], named: &[usize]) -> Vec<(i64, Rule)> {
+        let width = self.width();
+        let count = broken.len() / width;
+        let ends = (1..count).filter(|k| broken[k * width + self.finished] == 1);
+        let mut targets: Vec<usize> = (0..count.min(1)).chain(ends.take(TARGETS / 2)).chain(1..count.min(TARGETS)).collect();
+        let mut seen = HashSet::new();
+        targets.retain(|t| seen.insert(*t));
+        targets.truncate(TARGETS);
+        let mut best: Vec<(i64, Rule)> = Vec::new();
+        for t in targets {
+            let mut rules = self.against(&broken[t * width..(t + 1) * width]);
+            for (cost, rule) in &mut rules {
+                *cost -= if rule.cells().iter().any(|c| named.contains(c)) { NAMED } else { 0 };
+            }
+            rules.sort_by_key(|(cost, _)| *cost);
+            rules.truncate(KEPT);
+            best.extend(rules);
+        }
+        let mut wider: Vec<(i64, Rule)> = best;
+        wider.sort_by_key(|(cost, _)| *cost);
+        let mut seen = HashSet::new();
+        wider.retain(|(_, rule)| seen.insert(rule.clone()));
+        wider.truncate(KEPT);
+        wider
+    }
+
+    fn cost(&self, c: usize) -> i64 {
+        match self.cells[c].what {
+            What::Label | What::Done => 0,
+            What::Shared | What::Aux => 1,
+            What::Local => 3,
+        }
+    }
+
+    fn constant(value: i64) -> i64 {
+        if matches!(value, 0 | 1) { 0 } else { 2 }
+    }
+
+    fn against(&self, target: &[i64]) -> Vec<(i64, Rule)> {
+        let mut found = Vec::new();
+        let numeric = |c: usize| matches!(self.cells[c].what, What::Shared | What::Aux | What::Local);
+        let mut facts: Vec<(usize, i64)> = (0..self.width())
+            .filter(|&c| target[c] != OPAQUE && if numeric(c) { self.few[c] } else { target[c] == 1 })
+            .map(|c| (c, target[c]))
+            .collect();
+        facts.sort_by_key(|&(c, v)| (if c == self.finished { -1 } else { self.cost(c) + Self::constant(v) }, c));
+        facts.truncate(FACTS);
+        let words = self.count.div_ceil(64);
+        let sets: Vec<Vec<u64>> = facts
+            .iter()
+            .map(|&(c, v)| {
+                let mut set = vec![0u64; words];
+                for k in (0..self.count).filter(|&k| self.row(k)[c] == v) {
+                    set[k / 64] |= 1 << (k % 64);
+                }
+                set
+            })
+            .collect();
+        let price = |(c, v): (usize, i64)| self.cost(c) + if numeric(c) { 1 + Self::constant(v) } else { 0 };
+        for (i, &fact) in facts.iter().enumerate() {
+            if sets[i].iter().all(|w| *w == 0) {
+                found.push((2 + 2 * price(fact), Rule { when: vec![fact], then: None }));
+                continue;
+            }
+            for (j, &other) in facts.iter().enumerate().skip(i + 1) {
+                if sets[j].iter().any(|w| *w != 0) && sets[i].iter().zip(&sets[j]).all(|(a, b)| a & b == 0) {
+                    let values = i64::from(numeric(fact.0)) + i64::from(numeric(other.0));
+                    found.push((2 + 2 * values + price(fact) + price(other), Rule { when: vec![fact, other], then: None }));
+                }
+            }
+        }
+
+        let values: Vec<usize> = (0..self.width()).filter(|&c| numeric(c) && target[c] != OPAQUE).collect();
+        let mut pairs: Vec<Atom> = Vec::new();
+        for &c in &values {
+            for &d in &values {
+                let alike = c != d && self.cells[c].ty == self.cells[d].ty && self.cells[c].ty != "bool";
+                if alike && target[c] != target[d] && c < d {
+                    pairs.push(Atom::Same(c, d));
+                }
+                if alike && target[c] > target[d] {
+                    pairs.push(Atom::Below(c, d));
+                }
+            }
+        }
+        pairs.sort_by_key(|a| a.cells().iter().map(|&c| self.cost(c)).sum::<i64>());
+        pairs.truncate(PAIRS);
+        let guards = std::iter::once(None).chain((0..facts.len().min(GUARDS)).map(Some));
+        for guard in guards {
+            let when: Vec<(usize, i64)> = guard.map(|g| facts[g]).into_iter().collect();
+            let paid = when.iter().map(|&f| 1 + price(f)).sum::<i64>();
+            let mut range: Vec<(i64, i64)> = vec![(i64::MAX, i64::MIN); values.len()];
+            let mut alive = pairs.clone();
+            let mut any = false;
+            for k in 0..self.count {
+                if guard.is_some_and(|g| sets[g][k / 64] & (1 << (k % 64)) == 0) {
+                    continue;
+                }
+                any = true;
+                let row = self.row(k);
+                for (r, &c) in range.iter_mut().zip(&values) {
+                    *r = (r.0.min(row[c]), r.1.max(row[c]));
+                }
+                alive.retain(|a| a.holds(row));
+            }
+            if !any {
+                continue;
+            }
+            for (&(low, high), &c) in range.iter().zip(&values) {
+                let v = target[c];
+                let (atom, constant) = if low == high && v != low {
+                    (Atom::Is(c, low), 1 + Self::constant(low))
+                } else if v > high {
+                    (Atom::AtMost(c, high), 4 + Self::constant(high))
+                } else if v < low {
+                    (Atom::AtLeast(c, low), 4 + Self::constant(low))
+                } else {
+                    continue;
+                };
+                found.push((2 + paid + self.cost(c) + constant, Rule { when: when.clone(), then: Some(atom) }));
+            }
+            for atom in alive {
+                let cost: i64 = atom.cells().iter().map(|&c| self.cost(c)).sum();
+                found.push((2 + paid + cost, Rule { when: when.clone(), then: Some(atom) }));
+            }
+        }
+        found
+    }
+
+    /// The rule for every member of the one process set it speaks of, when it holds for each.
+    fn for_all(&self, rule: &Rule) -> Option<(usize, usize)> {
+        let cells = rule.cells();
+        let members: HashSet<(usize, usize)> = cells.iter().filter_map(|&c| self.cells[c].member).collect();
+        let [&(set, member)] = members.iter().collect::<Vec<_>>()[..] else { return None };
+        if cells.iter().any(|&c| self.cells[c].element.is_some_and(|e| e != member)) {
+            return None;
+        }
+        let count = self.cells.iter().filter_map(|c| c.member).filter(|m| m.0 == set).map(|m| m.1 + 1).max()?;
+        let holds = (0..count).all(|k| {
+            let to = |c: usize| self.sibling(c, k);
+            let when: Option<Vec<(usize, i64)>> = rule.when.iter().map(|&(c, v)| Some((to(c)?, v))).collect();
+            let then = match rule.then {
+                Some(atom) => atom.moved(&to).map(Some),
+                None => Some(None),
+            };
+            when.zip(then).is_some_and(|(when, then)| self.everywhere(&Rule { when, then }))
+        });
+        (count > 1 && holds).then_some((member, count))
+    }
+
+    /// The same local, label or element for member `k`.
+    fn sibling(&self, c: usize, k: usize) -> Option<usize> {
+        let cell = &self.cells[c];
+        let from = match (cell.member, cell.element) {
+            (Some((_, m)), _) | (None, Some(m)) => m,
+            (None, None) => return Some(c),
+        };
+        let wanted = cell.expr.replacen(&format!("[{from}]"), &format!("[{k}]"), 1);
+        self.cells.iter().position(|other| other.expr == wanted)
+    }
+
+    fn expr(&self, rule: &Rule) -> String {
+        let all = self.for_all(rule);
+        let name = |c: usize| {
+            let cell = &self.cells[c];
+            match all {
+                Some((member, _)) if cell.member.is_some() || cell.element.is_some() => {
+                    cell.expr.replacen(&format!("[{member}]"), "[i]", 1)
+                }
+                _ => cell.expr.clone(),
+            }
+        };
+        let value = |c: usize, v: i64| {
+            let ty = self.cells[c].ty;
+            let param = self.params.iter().find(|(_, t, p)| *p == v && *t == ty && v > 1);
+            match param {
+                Some((name, _, _)) => (*name).to_string(),
+                None if v == i64::MAX => format!("{ty}::MAX"),
+                None => v.to_string(),
+            }
+        };
+        let is = |c: usize, v: i64, number: &str| match (self.cells[c].ty, v) {
+            ("bool", 0) => format!("!({})", name(c)),
+            ("bool", _) => name(c),
+            _ => format!("{} == {number}", name(c)),
+        };
+        let when: Vec<String> = rule.when.iter().map(|&(c, v)| is(c, v, &v.to_string())).collect();
+        let then = rule.then.map(|atom| match atom {
+            Atom::Is(c, v) => is(c, v, &value(c, v)),
+            Atom::AtMost(c, v) => format!("{} <= {}", name(c), value(c, v)),
+            Atom::AtLeast(c, v) => format!("{} >= {}", name(c), value(c, v)),
+            Atom::Same(c, d) => format!("{} == {}", name(c), name(d)),
+            Atom::Below(c, d) => format!("{} <= {}", name(c), name(d)),
+        });
+        let text = match (when.is_empty(), then) {
+            (true, Some(then)) => then,
+            (false, Some(then)) => format!("!({}) || {then}", when.join(" && ")),
+            (_, None) => match &rule.when[..] {
+                [(c, v)] if self.cells[*c].ty != "bool" => format!("{} != {v}", name(*c)),
+                _ => format!("!({})", when.join(" && ")),
+            },
+        };
+        match all {
+            Some((_, count)) => format!("forall i in 0..{count} {{ {text} }}"),
+            None => text,
+        }
+    }
+}

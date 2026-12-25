@@ -1,0 +1,1083 @@
+//! Runs a program with one of its breaks on, for each break, and says which breaks no claim
+//! notices.
+//!
+//! The original program is explored once, and every step records the breaks it could have taken
+//! part in. A broken program differs from the original only in those steps, so its search walks
+//! the original's graph as numbers and runs code only where the break matters and in states the
+//! original never reaches. Every claim already holds in the original's states.
+//!
+//! A break that no claim notices is a gap only if something in the program can tell: a process
+//! that reaches a position with values it never had there, a set of labels held at once that never
+//! was, a different end, or progress that is lost.
+
+use std::cell::{Cell as Slot, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::graph::{Flags, Graph};
+use super::{successors, Edge, Invariant, LeadsTo, Model, Refinement, StateHash, Step, StepError, Status, PANIC_MESSAGE};
+
+mod suggest;
+
+thread_local! {
+    static ON: Slot<u32> = const { Slot::new(0) };
+    static ASKED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether the break `number` is on. Every break has a number above zero.
+pub fn broken(number: u32) -> bool {
+    ASKED.with(|asked| asked.borrow_mut().push(number));
+    ON.with(Slot::get) == number
+}
+
+/// A value of the state that a claim can name.
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub expr: String,
+    pub ty: &'static str,
+    /// The process set and member whose local, label or end this is.
+    pub member: Option<(usize, usize)>,
+    /// The element of an array this is.
+    pub element: Option<usize>,
+    pub what: What,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    Shared,
+    Aux,
+    Local,
+    Label,
+    Done,
+}
+
+/// Stands for a value no claim here can compare.
+pub const OPAQUE: i64 = i64::MIN;
+
+pub struct Look<'a, T>(pub &'a T);
+
+pub trait Number {
+    fn look(&self) -> i64;
+    fn ty(&self) -> &'static str;
+}
+
+pub trait Anything {
+    fn look(&self) -> i64;
+    fn ty(&self) -> &'static str;
+}
+
+impl<T> Anything for &Look<'_, T> {
+    fn look(&self) -> i64 {
+        OPAQUE
+    }
+    fn ty(&self) -> &'static str {
+        ""
+    }
+}
+
+macro_rules! numbers {
+    ($($t:ident)*) => {$(
+        impl Number for Look<'_, $t> {
+            fn look(&self) -> i64 { i64::try_from(*self.0).unwrap_or(i64::MAX) }
+            fn ty(&self) -> &'static str { stringify!($t) }
+        }
+    )*};
+}
+numbers!(u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize);
+
+impl Number for Look<'_, bool> {
+    fn look(&self) -> i64 {
+        i64::from(*self.0)
+    }
+    fn ty(&self) -> &'static str {
+        "bool"
+    }
+}
+
+/// What the generated checker tells the audit about its states.
+pub trait Audited: Model {
+    /// How many breaks the checker holds.
+    const BREAKS: u32;
+    /// Everything the process can see of itself: where it stands and the locals something reads.
+    /// `None` inside a broken statement, where the original has no such position.
+    fn view<H: Hasher>(s: &Self::State, pid: usize, h: &mut H) -> Option<()>;
+    /// The shared and aux state.
+    fn memory<H: Hasher>(s: &Self::State, h: &mut H);
+    /// The labels the process is at, one bit each.
+    fn labels(s: &Self::State, pid: usize) -> u64;
+    /// The names of those labels.
+    fn label_names(pid: usize) -> Vec<&'static str>;
+    fn cells(s: &Self::State) -> Vec<Cell>;
+    fn values(s: &Self::State, out: &mut Vec<i64>);
+    /// Each param a claim can name: its name, type and value.
+    fn params() -> Vec<(&'static str, &'static str, i64)>;
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    to: u32,
+    pid: u8,
+    sender: u16,
+    spurious: bool,
+}
+
+/// The original program's reachable states and steps.
+struct Original<S> {
+    states: Vec<S>,
+    index: HashMap<u64, Vec<u32>>,
+    /// Where the steps of each process in each state start.
+    rows: Vec<u32>,
+    links: Vec<Link>,
+    /// The set of breaks each process's steps in each state asked about.
+    asked: Vec<u32>,
+    sets: Vec<HashSet<u32>>,
+    outside: Vec<bool>,
+    seen: Seen,
+    /// States whose steps are known.
+    expanded: usize,
+    processes: usize,
+}
+
+/// Everything about the original that its processes, or its end, can show.
+#[derive(Default)]
+struct Seen {
+    views: HashSet<u64>,
+    labels: HashSet<u64>,
+    ends: HashSet<u64>,
+    memories: HashSet<u64>,
+    /// Goals that every fair run of the original reaches again and again.
+    progress: Vec<Goal>,
+}
+
+/// A process that finishes, or that comes back to a label.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Goal {
+    pid: usize,
+    label: Option<u32>,
+}
+
+impl Goal {
+    fn holds<M: Audited>(self, s: &M::State) -> bool {
+        match self.label {
+            None => M::is_done(s, self.pid),
+            Some(label) => M::labels(s, self.pid) & (1 << label) != 0,
+        }
+    }
+
+    fn expr<M: Audited>(self) -> String {
+        let name = M::process_name(self.pid);
+        let name = if name.ends_with(']') { name } else { format!("{name}[0]") };
+        match self.label {
+            None => format!("{name}.done()"),
+            Some(label) => format!("{name}.at({})", M::label_names(self.pid)[label as usize]),
+        }
+    }
+}
+
+struct Claims<S> {
+    invariants: Vec<Invariant<S>>,
+    steps: Vec<Box<dyn Refinement<S>>>,
+    leads_to: Vec<LeadsTo<S>>,
+    persistence: Vec<Invariant<S>>,
+    constraints: Vec<Invariant<S>>,
+}
+
+impl<S> Claims<S> {
+    fn of<M: Model<State = S>>() -> Self {
+        Claims {
+            invariants: M::invariants(),
+            steps: M::refinements(),
+            leads_to: M::properties(),
+            persistence: M::persistence(),
+            constraints: M::constraints(),
+        }
+    }
+
+    fn within(&self, s: &S) -> bool {
+        self.constraints.iter().all(|c| quietly(|| (c.holds)(s)).unwrap_or(false))
+    }
+}
+
+fn message() -> String {
+    PANIC_MESSAGE.with(|m| m.borrow_mut().take()).unwrap_or_default()
+}
+
+/// The answer of code from the model, or its panic.
+fn quietly<T>(ask: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).map_err(|_| message())
+}
+
+fn panic_claim(message: &str) -> &'static str {
+    if super::is_overflow(message) || message.contains("overflowed") { "overflow" } else { "panic" }
+}
+
+fn hash_with(kind: u64, fill: impl FnOnce(&mut StateHash)) -> u64 {
+    let mut h = StateHash::default();
+    h.write_u64(kind);
+    fill(&mut h);
+    h.finish()
+}
+
+fn hash_of<S: Hash>(s: &S) -> u64 {
+    hash_with(0, |h| s.hash(h))
+}
+
+fn view_hash<M: Audited>(s: &M::State, pid: usize) -> Option<u64> {
+    let mut known = true;
+    let hash = hash_with(1 + pid as u64, |h| known = M::view(s, pid, h).is_some());
+    known.then_some(hash)
+}
+
+fn labels_hash<M: Audited>(s: &M::State, processes: usize) -> u64 {
+    hash_with(2, |h| (0..processes).for_each(|pid| h.write_u64(M::labels(s, pid))))
+}
+
+fn memory_hash<M: Audited>(s: &M::State) -> u64 {
+    hash_with(3, |h| M::memory(s, h))
+}
+
+fn end_hash<M: Audited>(s: &M::State, processes: usize) -> u64 {
+    hash_with(4, |h| {
+        M::memory(s, h);
+        for pid in 0..processes {
+            M::is_done(s, pid).hash(h);
+        }
+    })
+}
+
+/// What a state in which no process can move breaks, if anything.
+fn stopped<M: Model>(s: &M::State, processes: usize) -> Option<(&'static str, String)> {
+    let stuck: Vec<String> = (0..processes)
+        .filter(|&pid| {
+            let on_lock = || successors::<M>(s, pid).any(|step| matches!(step, Ok(Step::Stopped(Status::BlockedOnLock))));
+            (!M::is_daemon(pid) && !M::is_done(s, pid)) || on_lock()
+        })
+        .map(M::process_name)
+        .collect();
+    crate::hb::take();
+    if !stuck.is_empty() {
+        return Some(("deadlock", format!("{} can never move again", stuck.join(" and "))));
+    }
+    M::leaked(s).map(|why| ("leak", why))
+}
+
+enum Failure {
+    Broken { claim: String, why: String },
+    Refused(String),
+    Unfinished(String),
+}
+
+impl<S: Clone + Eq + Hash> Original<S> {
+    fn explore<M: Audited<State = S>>(limit: usize) -> Result<Self, Failure> {
+        let claims = Claims::of::<M>();
+        let init = M::init();
+        let processes = M::processes(&init);
+        let mut all = Original {
+            states: vec![init.clone()],
+            index: HashMap::from([(hash_of(&init), vec![0])]),
+            rows: vec![0],
+            links: Vec::new(),
+            asked: Vec::new(),
+            sets: vec![HashSet::new()],
+            outside: Vec::new(),
+            seen: Seen::default(),
+            expanded: 0,
+            processes,
+        };
+        let mut known: HashMap<Vec<u32>, u32> = HashMap::from([(Vec::new(), 0)]);
+        let fail = |claim: &str, why: String| Failure::Broken { claim: claim.to_string(), why };
+        let holds = |s: &S| {
+            for i in &claims.invariants {
+                match quietly(|| (i.holds)(s)) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(fail(&i.name, "it is false in a reachable state".into())),
+                    Err(why) => return Err(fail(&i.name, why)),
+                }
+            }
+            Ok(())
+        };
+        holds(&init)?;
+        for step in &claims.steps {
+            if let Ok(Err(why)) | Err(why) = quietly(|| step.check_init(&init)) {
+                return Err(fail(step.name(), why));
+            }
+        }
+        let mut race = None;
+        while all.expanded < all.states.len() && all.states.len() < limit {
+            let at = all.expanded;
+            let state = all.states[at].clone();
+            let outside = at != 0 && !claims.within(&state);
+            all.outside.push(outside);
+            let first = all.links.len();
+            for pid in 0..processes {
+                ASKED.with(|a| a.borrow_mut().clear());
+                if !outside {
+                    for stepped in successors::<M>(&state, pid) {
+                        race = race.or(crate::hb::take());
+                        let next = match stepped {
+                            Ok(Step::Ran(next)) => next,
+                            Ok(Step::Stopped(_)) => continue,
+                            Err(StepError::StepLimit) => return Err(Failure::Unfinished("one step runs too long".into())),
+                            Err(StepError::Panic { message, .. }) => return Err(fail(panic_claim(&message), message)),
+                        };
+                        let to = match all.find(&next.state) {
+                            Some(id) => id,
+                            None => {
+                                holds(&next.state)?;
+                                let id = all.states.len() as u32;
+                                all.index.entry(hash_of(&next.state)).or_default().push(id);
+                                all.states.push(next.state.clone());
+                                id
+                            }
+                        };
+                        for step in &claims.steps {
+                            if let Ok(Err(why)) | Err(why) = quietly(|| step.check_step(&state, &next.state)) {
+                                return Err(fail(step.name(), why));
+                            }
+                        }
+                        all.links.push(Link { to, pid: pid as u8, sender: next.sender, spurious: next.spurious });
+                    }
+                }
+                let mut set = ASKED.with(|a| a.borrow().clone());
+                set.sort_unstable();
+                set.dedup();
+                let fresh = known.len() as u32;
+                let set = *known.entry(set).or_insert_with_key(|set| {
+                    all.sets.push(set.iter().copied().collect());
+                    fresh
+                });
+                all.asked.push(set);
+                all.rows.push(all.links.len() as u32);
+            }
+            if first == all.links.len() && !outside {
+                if let Some((claim, why)) = stopped::<M>(&state, processes) {
+                    return Err(fail(claim, why));
+                }
+                all.seen.ends.insert(end_hash::<M>(&state, processes));
+            }
+            all.expanded += 1;
+        }
+        if let Some(race) = race {
+            return Err(Failure::Refused(race));
+        }
+        for state in &all.states {
+            all.seen.views.extend((0..processes).filter_map(|pid| view_hash::<M>(state, pid)));
+            all.seen.labels.insert(labels_hash::<M>(state, processes));
+            all.seen.memories.insert(memory_hash::<M>(state));
+        }
+        Ok(all)
+    }
+
+    fn complete(&self) -> bool {
+        self.expanded == self.states.len()
+    }
+
+    fn find(&self, s: &S) -> Option<u32> {
+        self.index.get(&hash_of(s))?.iter().copied().find(|&id| self.states[id as usize] == *s)
+    }
+
+    fn cell(&self, id: u32, pid: usize) -> usize {
+        id as usize * self.processes + pid
+    }
+
+    fn asks(&self, id: u32, pid: usize, number: u32) -> bool {
+        self.sets[self.asked[self.cell(id, pid)] as usize].contains(&number)
+    }
+
+    fn links(&self, id: u32, pid: usize) -> &[Link] {
+        let at = self.cell(id, pid);
+        &self.links[self.rows[at] as usize..self.rows[at + 1] as usize]
+    }
+}
+
+/// One step of a run, as an agent reads it.
+struct Shown {
+    who: String,
+    from: String,
+    changes: Vec<String>,
+}
+
+enum Answer<S> {
+    /// A claim fails on a real run of the broken program.
+    Noticed { claim: String, run: Vec<Shown> },
+    /// The checker gives no pass, though no claim fails.
+    Refused(String),
+    /// Nothing in the program can tell.
+    Same { memory: bool, fewer: bool },
+    Unnoticed(Gap<S>),
+    Undecided(String),
+    Unreached,
+}
+
+struct Gap<S> {
+    differs: String,
+    run: Vec<Shown>,
+    /// States only the broken program reaches, the one that shows the difference first.
+    states: Vec<S>,
+    lost: Option<Goal>,
+    /// The values the difference was put in words with, as a claim names them.
+    odd: Vec<String>,
+    /// A condition that held at a line whenever the original stood there, and does not now.
+    here: Option<(u32, String)>,
+}
+
+/// A difference in words, and the values those words name.
+type Told = (String, Vec<String>);
+
+const TOO_MANY: &str = "the original program has more states than the audit explores";
+
+/// The search of one broken program.
+struct Search<'a, M: Audited> {
+    original: &'a Original<M::State>,
+    claims: &'a Claims<M::State>,
+    number: u32,
+    limit: usize,
+    fresh: Vec<M::State>,
+    fresh_index: HashMap<u64, Vec<u32>>,
+    /// Each state in the order it was found, with the state and process it was found from.
+    order: Vec<(u32, u32, u8)>,
+    place: HashMap<u32, u32>,
+}
+
+/// The first thing the broken program shows that the original never does.
+struct Difference {
+    at: usize,
+    shows: Shows,
+}
+
+/// What a new state shows, before it is put in words.
+enum Shows {
+    /// A process has values it never had at that position.
+    View(usize),
+    /// Processes are at labels they were never at together.
+    Labels,
+    /// The program ends as it never ended.
+    End,
+    /// A goal that every fair run reached can be missed forever.
+    Lost(Goal),
+}
+
+impl<'a, M: Audited> Search<'a, M> {
+    fn state(&self, id: u32) -> &M::State {
+        let base = self.original.states.len();
+        if (id as usize) < base { &self.original.states[id as usize] } else { &self.fresh[id as usize - base] }
+    }
+
+    fn run(&self, at: usize) -> Vec<Shown> {
+        let mut path = Vec::new();
+        let mut at = at;
+        while at != 0 {
+            let (id, from, pid) = self.order[at];
+            path.push((id, pid));
+            at = from as usize;
+        }
+        path.reverse();
+        let mut before = self.order[0].0;
+        path.into_iter()
+            .map(|(id, pid)| {
+                let step = shown::<M>(self.state(before), self.state(id), pid as usize);
+                before = id;
+                step
+            })
+            .collect()
+    }
+
+    fn answer(mut self) -> Answer<M::State> {
+        let processes = self.original.processes;
+        let base = self.original.states.len() as u32;
+        self.order.push((0, 0, 0));
+        self.place.insert(0, 0);
+        let liveness = !self.claims.leads_to.is_empty() || !self.claims.persistence.is_empty() || !self.original.seen.progress.is_empty();
+        let mut rows: Vec<Vec<Edge>> = Vec::new();
+        let mut outside = Vec::new();
+        let mut difference: Option<Difference> = None;
+        let mut undecided = None;
+        let mut race = None;
+        let mut memory = false;
+        let mut reached = false;
+        let mut at = 0;
+        while at < self.order.len() {
+            let id = self.order[at].0;
+            let own = id < base;
+            let mut row = Vec::new();
+            if own && id as usize >= self.original.expanded {
+                undecided.get_or_insert_with(|| TOO_MANY.to_string());
+                rows.push(row);
+                outside.push(false);
+                at += 1;
+                continue;
+            }
+            let cut = at != 0 && if own { self.original.outside[id as usize] } else { !self.claims.within(self.state(id)) };
+            outside.push(cut);
+            if cut {
+                rows.push(row);
+                at += 1;
+                continue;
+            }
+            let mut ran = !own;
+            for pid in 0..processes {
+                if own && !self.original.asks(id, pid, self.number) {
+                    let original = self.original;
+                    for link in original.links(id, pid) {
+                        let to = self.visit(link.to, at, pid);
+                        row.push(Edge { to, pid: link.pid as u16, sender: link.sender, spurious: link.spurious });
+                    }
+                    continue;
+                }
+                ran = true;
+                reached |= own;
+                let state = self.state(id).clone();
+                for stepped in successors::<M>(&state, pid) {
+                    race = race.or(crate::hb::take());
+                    let next = match stepped {
+                        Ok(Step::Ran(next)) => next,
+                        Ok(Step::Stopped(_)) => continue,
+                        Err(StepError::StepLimit) => return Answer::Undecided("one step runs too long".into()),
+                        Err(StepError::Panic { message, .. }) => {
+                            let mut run = self.run(at);
+                            run.push(Shown { who: M::process_name(pid), from: M::location(&state, pid), changes: vec![format!("panics: {message}")] });
+                            return Answer::Noticed { claim: panic_claim(&message).to_string(), run };
+                        }
+                    };
+                    let to = match self.original.find(&next.state).or_else(|| self.find_fresh(&next.state)) {
+                        Some(id) => self.visit(id, at, pid),
+                        None => {
+                            if self.fresh.len() >= self.limit {
+                                return Answer::Undecided(format!("it reaches more than {} states that the original does not", self.limit));
+                            }
+                            let id = base + self.fresh.len() as u32;
+                            self.fresh_index.entry(hash_of(&next.state)).or_default().push(id);
+                            self.fresh.push(next.state.clone());
+                            let to = self.visit(id, at, pid);
+                            for i in &self.claims.invariants {
+                                if !matches!(quietly(|| (i.holds)(&next.state)), Ok(true)) {
+                                    return Answer::Noticed { claim: i.name.clone(), run: self.run(to) };
+                                }
+                            }
+                            memory |= !self.original.seen.memories.contains(&memory_hash::<M>(&next.state));
+                            if difference.is_none() {
+                                difference = self.differs(&next.state).map(|shows| Difference { at: to, shows });
+                            }
+                            to
+                        }
+                    };
+                    for step in &self.claims.steps {
+                        if !matches!(quietly(|| step.check_step(&state, &next.state)), Ok(Ok(()))) {
+                            let mut run = self.run(at);
+                            run.push(shown::<M>(&state, &next.state, pid));
+                            return Answer::Noticed { claim: step.name().to_string(), run };
+                        }
+                    }
+                    row.push(Edge { to, pid: pid as u16, sender: next.sender, spurious: next.spurious });
+                }
+            }
+            if ran && row.is_empty() {
+                let state = self.state(id);
+                if let Some((claim, _)) = stopped::<M>(state, processes) {
+                    return Answer::Noticed { claim: claim.to_string(), run: self.run(at) };
+                }
+                if difference.is_none() && !self.original.seen.ends.contains(&end_hash::<M>(state, processes)) {
+                    difference = Some(Difference { at, shows: Shows::End });
+                }
+            }
+            rows.push(if liveness { row } else { Vec::new() });
+            at += 1;
+        }
+        if let Some(why) = undecided {
+            return Answer::Undecided(why);
+        }
+        if !reached {
+            return Answer::Unreached;
+        }
+        let ran = Ran::<M> { search: &self, rows, outside };
+        let mut lost = None;
+        if liveness {
+            match ran.liveness() {
+                Err(why) => return Answer::Undecided(why),
+                Ok(Some(answer)) => return answer,
+                Ok(None) => {}
+            }
+        }
+        if let Some(race) = race {
+            return Answer::Refused(race);
+        }
+        if difference.is_none() {
+            for &goal in &self.original.seen.progress {
+                match ran.reaches_again(goal) {
+                    Err(why) => return Answer::Undecided(why),
+                    Ok(None) => {}
+                    Ok(Some(at)) => {
+                        lost = Some(goal);
+                        difference = Some(Difference { at, shows: Shows::Lost(goal) });
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(Difference { at, shows }) = difference else {
+            return Answer::Same { memory, fewer: self.order.len() < base as usize + self.fresh.len() };
+        };
+        if !self.original.complete() {
+            return Answer::Undecided(TOO_MANY.into());
+        }
+        let run = self.run(at);
+        let witness = self.order[at].0;
+        let (what, odd) = self.words(self.state(witness), &shows);
+        let here = match shows {
+            Shows::View(pid) => odd.first().and_then(|cell| self.held_here(self.state(witness), pid, cell)),
+            _ => None,
+        };
+        let mut states = Vec::new();
+        if witness >= base {
+            states.push(self.state(witness).clone());
+        }
+        states.append(&mut self.fresh);
+        Answer::Unnoticed(Gap { differs: what, run, states, lost, odd, here })
+    }
+
+    fn find_fresh(&self, s: &M::State) -> Option<u32> {
+        self.fresh_index.get(&hash_of(s))?.iter().copied().find(|&id| self.state(id) == s)
+    }
+
+    fn visit(&mut self, id: u32, from: usize, pid: usize) -> usize {
+        let next = self.order.len() as u32;
+        let place = *self.place.entry(id).or_insert(next);
+        if place == next {
+            self.order.push((id, from as u32, pid as u8));
+        }
+        place as usize
+    }
+
+    /// What a state that the original never reaches shows to the processes of the program.
+    fn differs(&self, s: &M::State) -> Option<Shows> {
+        let processes = self.original.processes;
+        for pid in 0..processes {
+            if view_hash::<M>(s, pid).is_some_and(|v| !self.original.seen.views.contains(&v)) {
+                return Some(Shows::View(pid));
+            }
+        }
+        (!self.original.seen.labels.contains(&labels_hash::<M>(s, processes))).then_some(Shows::Labels)
+    }
+
+    fn words(&self, s: &M::State, shows: &Shows) -> Told {
+        let processes = self.original.processes;
+        match shows {
+            Shows::Lost(goal) => (format!("`{}` can stay false forever, which it never did before", goal.expr::<M>()), Vec::new()),
+            Shows::Labels => {
+                let at: Vec<String> = (0..processes)
+                    .flat_map(|pid| {
+                        let bits = M::labels(s, pid);
+                        M::label_names(pid).into_iter().enumerate().filter(move |(k, _)| bits & (1 << k) != 0).map(move |(_, l)| format!("{} at {l}", M::process_name(pid)))
+                    })
+                    .collect();
+                (format!("{} at once, which never happened before", at.join(" and ")), Vec::new())
+            }
+            Shows::End => {
+                let ends = (0..self.original.expanded as u32)
+                    .filter(|&id| !self.original.outside[id as usize] && (0..processes).all(|pid| self.original.links(id, pid).is_empty()))
+                    .map(|id| self.state(id));
+                self.odd(s, ends, "the program ends", |cell| matches!(cell.what, What::Shared | What::Aux))
+            }
+            &Shows::View(pid) => {
+                let (name, at) = (M::process_name(pid), M::location(s, pid));
+                let own = if name.ends_with(']') { format!("{name}.") } else { format!("{name}[0].") };
+                let there = self.original.states.iter().filter(|other| M::location(other, pid) == at);
+                self.odd(s, there, &format!("{name} is at {at}"), |cell| cell.what == What::Local && cell.expr.starts_with(&own))
+            }
+        }
+    }
+
+    /// Says which value a state has that none of the `others` has.
+    fn odd<'s>(&self, s: &M::State, others: impl Iterator<Item = &'s M::State>, place: &str, about: impl Fn(&Cell) -> bool) -> Told
+    where
+        M::State: 's,
+    {
+        let cells = M::cells(s);
+        let mut mine = Vec::new();
+        M::values(s, &mut mine);
+        let chosen: Vec<usize> = (0..cells.len().min(mine.len())).filter(|&c| mine[c] != OPAQUE && about(&cells[c])).collect();
+        let mut had: Vec<std::collections::BTreeSet<i64>> = vec![Default::default(); chosen.len()];
+        let mut row = Vec::new();
+        for other in others {
+            row.clear();
+            M::values(other, &mut row);
+            for (set, &c) in had.iter_mut().zip(&chosen) {
+                if set.len() < 64 {
+                    set.extend(row.get(c));
+                }
+            }
+        }
+        let say = |c: usize, v: i64| if cells[c].ty == "bool" { (v != 0).to_string() } else { v.to_string() };
+        let (new, odd): (Vec<String>, Vec<String>) = chosen
+            .iter()
+            .zip(&had)
+            .filter(|(&c, set)| set.len() < 64 && !set.contains(&mine[c]))
+            .map(|(&c, set)| {
+                let before: Vec<String> = set.iter().take(4).map(|&v| say(c, v)).collect();
+                let more = if set.len() > 4 { " and others" } else { "" };
+                (format!("{} = {}, which was only ever {}{more}", cells[c].expr, say(c, mine[c]), before.join(", ")), cells[c].expr.clone())
+            })
+            .take(3)
+            .unzip();
+        if new.is_empty() {
+            (format!("{place} with values it never had together there"), odd)
+        } else {
+            (format!("{place} with {}", new.join("; ")), odd)
+        }
+    }
+
+    /// The bound that the original's processes of this kind keep on one of their locals whenever
+    /// they stand where `pid` stands now.
+    fn held_here(&self, s: &M::State, pid: usize, cell: &str) -> Option<(u32, String)> {
+        let at = M::location(s, pid);
+        let line = at.strip_prefix("line ")?.split(':').next()?.parse().ok()?;
+        let (_, local) = cell.split_once("].")?;
+        let kind = |p: usize| M::process_name(p).split('[').next().unwrap_or_default().to_string();
+        let cells = M::cells(s);
+        let own: Vec<(usize, usize)> = (0..self.original.processes)
+            .filter(|&p| kind(p) == kind(pid))
+            .filter_map(|p| {
+                let name = M::process_name(p);
+                let wanted = if name.ends_with(']') { format!("{name}.{local}") } else { format!("{name}[0].{local}") };
+                Some((p, cells.iter().position(|c| c.expr == wanted)?))
+            })
+            .collect();
+        let mut row = Vec::new();
+        M::values(s, &mut row);
+        let (value, ty) = own.iter().find(|(p, _)| *p == pid).map(|&(_, c)| (row[c], cells[c].ty))?;
+        let (mut low, mut high, mut seen) = (i64::MAX, i64::MIN, false);
+        for other in &self.original.states {
+            if own.iter().all(|&(p, _)| M::location(other, p) != at) {
+                continue;
+            }
+            row.clear();
+            M::values(other, &mut row);
+            for &(p, c) in &own {
+                if M::location(other, p) == at {
+                    (low, high) = (low.min(row[c]), high.max(row[c]));
+                    seen |= row[c] == value;
+                }
+            }
+        }
+        if seen || low > high {
+            return None;
+        }
+        let param = |v: i64| M::params().into_iter().find(|(_, t, p)| *p == v && *t == ty && v > 1).map(|(name, _, _)| name.to_string());
+        let shown = |v: i64| param(v).unwrap_or_else(|| v.to_string());
+        let holds = if ty == "bool" {
+            if value == 0 { local.to_string() } else { format!("!{local}") }
+        } else if low == high {
+            format!("{local} == {}", shown(low))
+        } else if value > high {
+            param(high + 1).map_or_else(|| format!("{local} <= {}", shown(high)), |p| format!("{local} < {p}"))
+        } else if value < low {
+            format!("{local} >= {}", shown(low))
+        } else {
+            format!("{local} != {value}")
+        };
+        Some((line, holds))
+    }
+}
+
+/// A finished search of a broken program that broke no claim about single states or steps.
+struct Ran<'a, M: Audited> {
+    search: &'a Search<'a, M>,
+    rows: Vec<Vec<Edge>>,
+    outside: Vec<bool>,
+}
+
+fn fair_mask<M: Model>(processes: usize) -> u64 {
+    (0..processes).filter(|&p| M::is_fair(p)).fold(0, |mask, p| mask | 1 << p)
+}
+
+fn graph_of(rows: &[Vec<Edge>]) -> Result<Graph, String> {
+    let mut graph = Graph::default();
+    for (at, row) in rows.iter().enumerate() {
+        for edge in row {
+            graph.push(*edge).map_err(|e| e.to_string())?;
+        }
+        graph.finish_in_memory(at).map_err(|e| e.to_string())?;
+    }
+    graph.seal();
+    Ok(graph)
+}
+
+/// A state from which a fair run never satisfies `q` again after `p`, if there is one.
+fn escapes(graph: &Graph, p: &Flags, q: &Flags, fair: u64, outside: &dyn Fn(usize) -> bool) -> Result<Option<usize>, String> {
+    let text = |e: std::io::Error| e.to_string();
+    if p.count_without(q) == 0 {
+        return Ok(None);
+    }
+    let pending = graph.pending(p, q, None).map_err(text)?;
+    for id in 0..graph.len() {
+        if pending.get(id) && !outside(id) && graph.row(id).map_err(text)?.permits_stutter(fair) {
+            return Ok(Some(id));
+        }
+    }
+    let component = graph.fair_component(fair, &|id| pending.get(id), None).map_err(text)?;
+    Ok(component.map(|(states, _)| states[0]))
+}
+
+/// A state outside `p` that a fair run comes back to forever, if there is one.
+fn leaves(graph: &Graph, p: &Flags, fair: u64, outside: &dyn Fn(usize) -> bool) -> Result<Option<usize>, String> {
+    let text = |e: std::io::Error| e.to_string();
+    for id in 0..graph.len() {
+        if !p.get(id) && !outside(id) && graph.row(id).map_err(text)?.permits_stutter(fair) {
+            return Ok(Some(id));
+        }
+    }
+    let component = graph.fair_component(fair, &|_| true, Some(&|id| !p.get(id))).map_err(text)?;
+    Ok(component.map(|(states, _)| states[0]))
+}
+
+fn flags<S>(states: impl Iterator<Item = S>, holds: impl Fn(S) -> Result<bool, String>) -> Result<Flags, String> {
+    let mut all = Flags::default();
+    for s in states {
+        all.push(holds(s)?);
+    }
+    Ok(all)
+}
+
+impl<M: Audited> Ran<'_, M> {
+    fn states(&self) -> impl Iterator<Item = &M::State> {
+        self.search.order.iter().map(|&(id, _, _)| self.search.state(id))
+    }
+
+    /// The claim about whole runs that fails, or the one that was never put to the test.
+    fn liveness(&self) -> Result<Option<Answer<M::State>>, String> {
+        let claims = self.search.claims;
+        if claims.leads_to.is_empty() && claims.persistence.is_empty() {
+            return Ok(None);
+        }
+        let graph = graph_of(&self.rows)?;
+        let fair = fair_mask::<M>(self.search.original.processes);
+        let outside = |id: usize| self.outside[id];
+        let noticed = |claim: &str, at: usize| {
+            let claim = claim.split('[').next().unwrap_or_default().to_string();
+            Ok(Some(Answer::Noticed { claim, run: self.search.run(at) }))
+        };
+        let mut triggered: HashMap<&str, bool> = HashMap::new();
+        for property in &claims.leads_to {
+            let p = flags(self.states(), |s| quietly(|| (property.p)(s)))?;
+            let q = flags(self.states(), |s| quietly(|| (property.q)(s)))?;
+            if let Some(at) = escapes(&graph, &p, &q, fair, &outside)? {
+                return noticed(&property.name, at);
+            }
+            *triggered.entry(property.name.split('[').next().unwrap_or_default()).or_default() |= p.any();
+        }
+        for property in &claims.persistence {
+            let p = flags(self.states(), |s| quietly(|| (property.holds)(s)))?;
+            if let Some(at) = leaves(&graph, &p, fair, &outside)? {
+                return noticed(&property.name, at);
+            }
+        }
+        let idle = triggered.iter().filter(|(_, any)| !**any).map(|(name, _)| *name).min();
+        Ok(idle.map(|name| Answer::Refused(format!("`{name}` is never triggered, so the checker gives no pass"))))
+    }
+
+    /// A state after which a fair run never reaches the goal again.
+    fn reaches_again(&self, goal: Goal) -> Result<Option<usize>, String> {
+        let graph = graph_of(&self.rows)?;
+        let always = flags(self.states(), |_| Ok(true))?;
+        let q = flags(self.states(), |s| Ok(goal.holds::<M>(s)))?;
+        escapes(&graph, &always, &q, fair_mask::<M>(self.search.original.processes), &|id| self.outside[id])
+    }
+}
+
+fn shown<M: Model>(before: &M::State, after: &M::State, pid: usize) -> Shown {
+    let changes = M::describe(before)
+        .into_iter()
+        .zip(M::describe(after))
+        .filter(|((key, old), (_, new))| old != new && !key.ends_with(".pc") && !key.contains("__danger"))
+        .map(|((key, old), (_, new))| format!("{key}: {old} -> {new}"))
+        .collect();
+    Shown { who: M::process_name(pid), from: M::location(before, pid), changes }
+}
+
+struct Options {
+    /// States of the original, and new states of each broken program.
+    states: usize,
+    fresh: usize,
+    only: Option<Vec<u32>>,
+    suggest: bool,
+}
+
+impl Options {
+    fn from_args() -> Self {
+        let mut options = Options { states: 300_000, fresh: 100_000, only: None, suggest: true };
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            let mut number = || args.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            match arg.as_str() {
+                "--states" => options.states = number(),
+                "--fresh" => options.fresh = number(),
+                "--no-suggest" => options.suggest = false,
+                "--only" => options.only = Some(args.next().unwrap_or_default().split(',').filter_map(|n| n.parse().ok()).collect()),
+                _ => {}
+            }
+        }
+        options
+    }
+}
+
+fn field(text: &str) -> String {
+    text.replace(['\t', '\n', '\r'], " ")
+}
+
+fn print_run(number: u32, run: &[Shown]) {
+    for step in run {
+        println!("step\t{number}\t{}\t{}\t{}", field(&step.who), field(&step.from), field(&step.changes.join("; ")));
+    }
+}
+
+/// Audits the model and prints one tab-separated line for each fact, for `danger audit` to read.
+pub fn run<M: Audited>()
+where
+    M::State: Send + Sync,
+{
+    super::silence_panics();
+    super::SPLITS_LOCKS.store(true, Ordering::Relaxed);
+    let options = Options::from_args();
+    let mut original = match Original::explore::<M>(options.states) {
+        Ok(original) => original,
+        Err(failure) => {
+            match failure {
+                Failure::Broken { claim, why } => println!("original\tbroken\t{}\t{}", field(&claim), field(&why)),
+                Failure::Refused(why) => println!("original\trefused\t\t{}", field(&why)),
+                Failure::Unfinished(why) => println!("original\tundecided\t\t{}", field(&why)),
+            }
+            return;
+        }
+    };
+    if original.complete() {
+        match progress::<M>(&original) {
+            Ok(Ok(goals)) => original.seen.progress = goals,
+            Ok(Err(claim)) => {
+                println!("original\tbroken\t{}\tit fails on a fair run", field(&claim));
+                return;
+            }
+            Err(why) => {
+                println!("original\tundecided\t\t{}", field(&why));
+                return;
+            }
+        }
+    }
+    println!("original\tpass\t{}\t{}", original.states.len(), original.complete());
+
+    let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::BREAKS).collect());
+    let answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| {
+        ON.with(|on| on.set(numbers[k]));
+        let search = Search::<M> {
+            original: &original,
+            claims,
+            number: numbers[k],
+            limit: options.fresh,
+            fresh: Vec::new(),
+            fresh_index: HashMap::new(),
+            order: Vec::new(),
+            place: HashMap::new(),
+        };
+        let answer = search.answer();
+        crate::hb::take();
+        ON.with(|on| on.set(0));
+        answer
+    });
+    let mut gaps = Vec::new();
+    for (&number, answer) in numbers.iter().zip(answers) {
+        let say = |status: &str, detail: &str, run: &[Shown]| {
+            println!("break\t{number}\t{status}\t{}", field(detail));
+            print_run(number, run);
+        };
+        match answer {
+            Answer::Noticed { claim, run } => say("noticed", &claim, &run),
+            Answer::Refused(why) => say("refused", &why, &[]),
+            Answer::Same { memory: true, .. } => say("unobserved", "", &[]),
+            Answer::Same { fewer, .. } => say("same", if fewer { "fewer" } else { "" }, &[]),
+            Answer::Undecided(why) => say("undecided", &why, &[]),
+            Answer::Unreached => say("unreached", "", &[]),
+            Answer::Unnoticed(gap) => {
+                say("unnoticed", &gap.differs, &gap.run);
+                gaps.push((number, gap));
+            }
+        }
+    }
+    if options.suggest && !gaps.is_empty() {
+        for claim in suggest::claims::<M>(&original, &gaps) {
+            let numbers: Vec<String> = claim.breaks.iter().map(u32::to_string).collect();
+            println!("claim\t{}\t{}\t{}\t{}", claim.kind, numbers.join(","), field(&claim.name), field(&claim.expr));
+        }
+    }
+}
+
+/// The goals that every fair run of the original reaches again and again, or a claim about whole
+/// runs that the original breaks.
+fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Vec<Goal>, String>, String> {
+    let claims = Claims::of::<M>();
+    let rows: Vec<Vec<Edge>> = (0..original.states.len() as u32)
+        .map(|id| {
+            (0..original.processes)
+                .flat_map(|pid| original.links(id, pid))
+                .map(|l| Edge { to: l.to as usize, pid: l.pid as u16, sender: l.sender, spurious: l.spurious })
+                .collect()
+        })
+        .collect();
+    let graph = graph_of(&rows)?;
+    drop(rows);
+    let fair = fair_mask::<M>(original.processes);
+    let outside = |id: usize| original.outside[id];
+    for property in &claims.leads_to {
+        let p = flags(original.states.iter(), |s| quietly(|| (property.p)(s)))?;
+        let q = flags(original.states.iter(), |s| quietly(|| (property.q)(s)))?;
+        if escapes(&graph, &p, &q, fair, &outside)?.is_some() {
+            return Ok(Err(property.name.clone()));
+        }
+    }
+    for property in &claims.persistence {
+        let p = flags(original.states.iter(), |s| quietly(|| (property.holds)(s)))?;
+        if leaves(&graph, &p, fair, &outside)?.is_some() {
+            return Ok(Err(property.name.clone()));
+        }
+    }
+    let always = flags(original.states.iter(), |_| Ok(true))?;
+    let mut goals = Vec::new();
+    for pid in 0..original.processes {
+        let labels = (0..M::label_names(pid).len().min(64) as u32).map(Some);
+        for label in std::iter::once(None).chain(labels) {
+            let goal = Goal { pid, label };
+            let q = flags(original.states.iter(), |s| Ok(goal.holds::<M>(s)))?;
+            if q.any() && escapes(&graph, &always, &q, fair, &outside)?.is_none() {
+                goals.push(goal);
+            }
+        }
+    }
+    Ok(Ok(goals))
+}
+
+/// `work(k)` for each `k`, in order, computed on every core. The answers do not depend on which
+/// thread computes which.
+fn in_parallel<T: Send, C>(count: usize, each: impl Fn() -> C + Sync, work: impl Fn(&C, usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(count.max(1));
+    let mut all: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let context = each();
+                    let mut mine = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= count {
+                            return mine;
+                        }
+                        mine.push((k, work(&context, k)));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().expect("an audit thread does not panic")).collect()
+    });
+    all.sort_by_key(|(k, _)| *k);
+    all.into_iter().map(|(_, t)| t).collect()
+}
+

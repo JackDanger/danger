@@ -1,4 +1,5 @@
 mod ast;
+mod audit;
 mod backend;
 mod cargo;
 mod checker_cache;

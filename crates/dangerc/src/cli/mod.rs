@@ -227,6 +227,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         "-V" | "--version" | "version" => println!("{}", crate::version()),
         "completions" => completions::run(options)?,
         "doctor" => return doctor::run(options).map(Some),
+        "audit" => return crate::audit::run(options).map(Some),
         "example" => examples::run(options)?,
         "toolchain" => return toolchain::run(options).map(Some),
         "demo" => match options {
