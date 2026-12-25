@@ -1,6 +1,7 @@
 //! Partial evaluation for closed, scalar integer folds. No user code runs in
 //! the compiler. An unknown operation, a trap or exhausted fuel means fallback.
 use crate::ast::*;
+use crate::flow;
 use crate::lexer::{render, Token};
 
 type Env = [u64; 3];
@@ -36,10 +37,10 @@ fn number(t: &Token) -> Option<u64> {
     t.text.replace('_', "").parse().ok()
 }
 
-fn parameter(program: &Program, t: &Token) -> Option<u64> {
+fn parameter(program: &Program, t: &Token, ty: &str) -> Option<u64> {
     let p = program.params.iter().find(|p| t.is(&p.name))?;
     let [n] = p.value.as_slice() else { return None };
-    (render(&p.ty) == "u64").then(|| number(n))?
+    (render(&p.ty) == ty).then(|| number(n))?
 }
 
 // One infix operator per nesting level avoids guessing Rust precedence.
@@ -82,7 +83,7 @@ fn parse(ts: &[Token], names: &[&str], program: &Program) -> Option<Expr> {
             if let Some(i) = names.iter().position(|n| v.is(n)) {
                 return Some(Expr::Var(i));
             }
-            Some(Expr::Constant(number(v).or_else(|| parameter(program, v))?))
+            Some(Expr::Constant(number(v).or_else(|| parameter(program, v, "u64"))?))
         }
         [l, inside @ .., r] if l.is("(") && r.is(")") => parse(inside, names, program),
         [v, dot, method, l, arg @ .., r] if dot.is(".") && l.is("(") && r.is(")") => {
@@ -99,6 +100,7 @@ fn parse(ts: &[Token], names: &[&str], program: &Program) -> Option<Expr> {
 }
 
 pub(crate) struct Kernel<'a> {
+    pub source: &'a RustItem,
     pub name: &'a str,
     pub input: &'a str,
     pub acc: &'a str,
@@ -112,11 +114,13 @@ pub(crate) struct Kernel<'a> {
     finish: Expr,
 }
 
-pub(crate) fn kernel(program: &Program) -> Option<Kernel<'_>> {
-    let [item] = program.rust_items.as_slice() else {
+/// The pure fold that `name` calls, whatever else the program declares.
+pub(crate) fn kernel<'a>(program: &'a Program, name: &str) -> Option<Kernel<'a>> {
+    let mut named = program.rust_items.iter().filter(|i| i.keyword == "fn" && i.name.as_deref() == Some(name));
+    let (Some(item), None) = (named.next(), named.next()) else {
         return None;
     };
-    if !item.attrs.is_empty() || program.procs.len() != 1 || item.body.len() > 96 {
+    if !item.attrs.is_empty() || item.body.len() > 96 {
         return None;
     }
     let [kw, func, lp, x, colon, ty, rp, arrow, ret, open, bind, mutable, acc, eq, body @ ..] =
@@ -147,7 +151,7 @@ pub(crate) fn kernel(program: &Program) -> Option<Kernel<'_>> {
     {
         return None;
     }
-    let n = parameter(program, bound)?;
+    let n = parameter(program, bound, "u64")?;
     let end = rest.iter().position(|t| t.is(";"))?;
     let [close, result @ .., last] = &rest[end + 1..] else {
         return None;
@@ -162,6 +166,7 @@ pub(crate) fn kernel(program: &Program) -> Option<Kernel<'_>> {
     let step = parse(&rest[..end], &[&x.text, &acc.text, &j.text], program)?;
     let finish = parse(result, &[&x.text, &acc.text], program)?;
     Some(Kernel {
+        source: item,
         name: &func.text,
         input: &x.text,
         acc: &acc.text,
@@ -176,39 +181,47 @@ pub(crate) fn kernel(program: &Program) -> Option<Kernel<'_>> {
     })
 }
 
-pub fn specialize(program: &Program, proc: &Proc) -> Option<String> {
-    let (index, lo, hi) = proc.index.as_ref()?;
-    let ([lo], [hi]) = (lo.as_slice(), hi.as_slice()) else {
-        return None;
-    };
-    let (lo, hi) = (number(lo)?, number(hi)?);
-    let workers = hi.checked_sub(lo)?;
-    if !(1..=16).contains(&workers) {
-        return None;
+/// What the compiler may still spend on evaluating folds for one program.
+pub struct Budget(std::cell::Cell<u64>);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget(std::cell::Cell::new(800_000_000))
     }
-    let StmtKind::Let {
-        rhs: Rhs::Expr(call),
-        aux: false,
-        ..
-    } = &proc.body.first()?.kind
-    else {
-        return None;
-    };
-    let [f, l, args @ .., r] = call.as_slice() else {
+}
+
+/// A call to a closed fold whose argument depends only on constants and the
+/// process index. The result is the same wherever the call appears.
+pub fn specialize(program: &Program, proc: &Proc, call: &[Token], budget: &Budget) -> Option<String> {
+    let [f, l, args @ .., r] = call else {
         return None;
     };
     if !l.is("(") || !r.is(")") || args.len() > 32 {
         return None;
     }
-    let kernel = kernel(program)?;
-    let n = kernel.count;
-    if !f.is(kernel.name)
-        || n.checked_mul(kernel.update.len() as u64)?
-            .checked_mul(workers)?
-            > 800_000_000
-    {
+    let kernel = kernel(program, &f.text)?;
+    if flow::binds(proc, kernel.name) {
         return None;
     }
+    let indexed = proc.index.as_ref().filter(|(index, _, _)| args.iter().any(|t| t.is(index)));
+    let (index, lo, hi) = match indexed {
+        None => ("", 0, 1),
+        Some((index, lo, hi)) => {
+            let ([lo], [hi]) = (lo.as_slice(), hi.as_slice()) else {
+                return None;
+            };
+            let bound = |t| number(t).or_else(|| parameter(program, t, "usize"));
+            flow::declared(proc, index)?;
+            (index.as_str(), bound(lo)?, bound(hi)?)
+        }
+    };
+    let workers = hi.checked_sub(lo)?;
+    if !(1..=16).contains(&workers) {
+        return None;
+    }
+    let n = kernel.count;
+    let cost = n.checked_mul(kernel.update.len() as u64)?.checked_mul(workers)?;
+    let left = budget.0.get().checked_sub(cost)?;
     // The argument is evaluated by Rust. Only use a precomputed value for
     // a matching argument, and retain the original call for type checking.
     let mut input = args.to_vec();
@@ -218,6 +231,7 @@ pub fn specialize(program: &Program, proc: &Proc) -> Option<String> {
         }
     }
     let input = parse(&input, &[index], program)?;
+    budget.0.set(left);
     let mut arms = String::new();
     let mut inputs = std::collections::BTreeSet::new();
     for i in lo..hi {

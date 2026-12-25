@@ -2,15 +2,14 @@
 //! remain individual SC operations. Only private, total arithmetic crosses
 //! a later claim and the final partial group uses the original helper.
 use crate::ast::*;
-use crate::fold;
 use crate::lexer::render;
-use std::collections::BTreeSet;
+use crate::{flow, fold};
 
 const WIDTH: usize = 8;
 
 struct Updates<'a> {
     program: &'a Program,
-    locals: BTreeSet<&'a str>,
+    proc: &'a Proc,
     function: &'a str,
     key: &'a str,
     calls: usize,
@@ -27,7 +26,7 @@ impl Updates<'_> {
                     let [local, op, rhs @ .., semi] = tokens.as_slice() else {
                         return None;
                     };
-                    if !self.locals.contains(local.text.as_str())
+                    if flow::declared(self.proc, &local.text) != Some("u64")
                         || !semi.is(";")
                         || !matches!(op.text.as_str(), "+=" | "-=" | "^=" | "|=" | "&=" | "*=")
                     {
@@ -68,12 +67,22 @@ impl Updates<'_> {
 }
 
 pub fn group(program: &Program, proc: &Proc, stmt: &Stmt, claim: &str) -> Option<String> {
-    let kernel = fold::kernel(program)?;
+    let mut folds = program
+        .rust_items
+        .iter()
+        .filter(|i| i.keyword == "fn")
+        .filter_map(|i| i.name.as_deref())
+        .filter(|name| flow::uses(proc, name) && !flow::binds(proc, name));
+    let (Some(function), None) = (folds.next(), folds.next()) else {
+        return None;
+    };
+    let kernel = fold::kernel(program, function)?;
     // Only literal, nonzero remainder divisors. The other admitted integer
     // operations are total with release overflow checks disabled.
     if kernel.count < 256
         || program.unwinds
-        || program.rust_items[0]
+        || kernel
+            .source
             .body
             .windows(3)
             .any(|w| w[0].is("%") && (w[2].is(".") || !matches!(w[1].text.parse::<u64>(), Ok(1..))))
@@ -94,8 +103,8 @@ pub fn group(program: &Program, proc: &Proc, stmt: &Stmt, claim: &str) -> Option
             Rhs::Op(Op::Fetch {
                 place,
                 kind: FetchOp::Add,
-                order: Ordering::SeqCst,
                 value,
+                ..
             }),
         ..
     } = &first.kind
@@ -103,7 +112,7 @@ pub fn group(program: &Program, proc: &Proc, stmt: &Stmt, claim: &str) -> Option
         return None;
     };
     if place.index.is_some()
-        || render(value) != "1"
+        || !value.iter().all(|t| t.text.parse::<u64>().is_ok() || program.params.iter().any(|p| t.is(&p.name)))
         || !program.shared.iter().any(|s| {
             s.name == place.name && matches!(&s.kind,SharedKind::Atomic{prim} if prim=="u64")
         })
@@ -137,26 +146,9 @@ pub fn group(program: &Program, proc: &Proc, stmt: &Stmt, claim: &str) -> Option
     {
         return None;
     }
-    let at = proc.body.iter().position(|s| std::ptr::eq(s, stmt))?;
-    let mut locals = BTreeSet::new();
-    for binding in &proc.body[..at] {
-        let StmtKind::Let {
-            name,
-            ty: Some(ty),
-            aux: false,
-            mutable: true,
-            ..
-        } = &binding.kind
-        else {
-            return None;
-        };
-        if render(ty) != "u64" || name == key || name.starts_with("__dg_") {
-            return None;
-        }
-        locals.insert(name.as_str());
-    }
     if key.starts_with("__dg_")
-        || program.rust_items[0]
+        || kernel
+            .source
             .body
             .iter()
             .any(|t| t.text.starts_with("__dg_"))
@@ -167,7 +159,7 @@ pub fn group(program: &Program, proc: &Proc, stmt: &Stmt, claim: &str) -> Option
     }
     let mut updates = Updates {
         program,
-        locals,
+        proc,
         function: kernel.name,
         key,
         calls: 0,

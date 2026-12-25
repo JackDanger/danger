@@ -121,40 +121,71 @@ pub fn uses(proc: &Proc, name: &str) -> bool {
     found
 }
 
-/// The declared type of a name bound exactly once in the process. A pattern
-/// that mentions the name counts as a second binding.
-pub fn declared<'a>(proc: &'a Proc, name: &str) -> Option<&'a str> {
+/// Whether an operation or a native expression in the process names a shared word.
+pub fn touches(proc: &Proc, word: &str) -> bool {
+    let mut found = uses(proc, word);
+    walk(&proc.body, &mut |s| {
+        found |= s.op().and_then(Op::place).is_some_and(|p| p.name == word);
+        found |= matches!(&s.kind, StmtKind::Lock { lock, .. } if lock == word);
+    });
+    found
+}
+
+/// The type of each binding of `name` in the process, `None` where it is not written.
+fn bindings<'a>(proc: &'a Proc, name: &str) -> Vec<Option<&'a str>> {
     let mut types = Vec::new();
-    let mut unknown = false;
-    if let Some((index, _, _)) = &proc.index {
-        if index == name {
-            types.push("usize");
+    if proc.index.as_ref().is_some_and(|(index, _, _)| index == name) {
+        types.push(Some("usize"));
+    }
+    walk_all(&proc.body, &mut |s| {
+        let untyped = match &s.kind {
+            StmtKind::Let { name: bound, ty, .. } => {
+                if bound == name {
+                    types.push(match ty.as_deref() {
+                        Some([ty]) => Some(ty.text.as_str()),
+                        _ => None,
+                    });
+                }
+                false
+            }
+            StmtKind::For { var, .. } => var == name,
+            StmtKind::Lock { guard, .. } => guard == name,
+            StmtKind::Match { arms, .. } => arms.iter().flat_map(|(p, _)| p).any(|t| t.is(name)),
+            StmtKind::Receive { arms, .. } => arms
+                .iter()
+                .any(|a| a.from.as_deref() == Some(name) || a.pattern.iter().any(|t| t.is(name))),
+            StmtKind::Rust(ts) => {
+                ts.iter().any(|t| matches!(t.text.as_str(), "let" | "fn" | "use" | "macro_rules" | "|"))
+                    && ts.iter().any(|t| t.is(name))
+            }
+            _ => false,
+        };
+        if untyped {
+            types.push(None);
+        }
+    });
+    types
+}
+
+fn walk_all<'a>(stmts: &'a [Stmt], visit: &mut dyn FnMut(&'a Stmt)) {
+    for s in stmts {
+        visit(s);
+        for child in s.children() {
+            walk_all(child, visit);
         }
     }
-    let mut stack: Vec<&'a Stmt> = proc.body.iter().collect();
-    while let Some(s) = stack.pop() {
-        match &s.kind {
-            StmtKind::Let { name: bound, ty, .. } if bound == name => match ty.as_deref() {
-                Some([ty]) => types.push(ty.text.as_str()),
-                _ => unknown = true,
-            },
-            StmtKind::For { var, .. } => unknown |= var == name,
-            StmtKind::Lock { guard, .. } => unknown |= guard == name,
-            StmtKind::Match { arms, .. } => {
-                unknown |= arms.iter().flat_map(|(p, _)| p).any(|t| t.is(name));
-            }
-            StmtKind::Receive { arms, .. } => {
-                unknown |= arms.iter().any(|a| {
-                    a.from.as_deref() == Some(name) || a.pattern.iter().any(|t| t.is(name))
-                });
-            }
-            StmtKind::Rust(ts) => unknown |= ts.iter().any(|t| t.is("let")) && ts.iter().any(|t| t.is(name)),
-            _ => {}
-        }
-        stack.extend(s.children().into_iter().flatten());
+}
+
+pub fn binds(proc: &Proc, name: &str) -> bool {
+    !bindings(proc, name).is_empty()
+}
+
+/// The declared type of a name the process binds exactly once.
+pub fn declared<'a>(proc: &'a Proc, name: &str) -> Option<&'a str> {
+    match bindings(proc, name).as_slice() {
+        [ty] => *ty,
+        _ => None,
     }
-    let [ty] = types.as_slice() else { return None };
-    (!unknown).then_some(ty)
 }
 
 pub fn unsigned(ty: &str) -> bool {

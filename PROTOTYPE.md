@@ -215,8 +215,9 @@ sequentially consistent atomic. The compiler requires two unindexed workers,
 one writer of a half-open unsigned range and one reader. The writer must
 wait for an empty slot before storing the range element and publishing it.
 The reader must wait for publication and load the payload before it clears
-the flag. Additional shared accesses, another process, weak orderings or
-an unsupported iterator keep the original code. Debug builds, the model
+the flag. Other processes and items may exist as long as none of them names
+the flag or the payload. Additional accesses to either word, weak orderings
+or an unsupported iterator keep the original code. Debug builds, the model
 checker and an explicitly selected publish-before-write branch retain the
 separate flag and payload.
 
@@ -279,8 +280,11 @@ The conditions on observation are compiler code covered by tests.
 
 ### Closed scalar folds
 
-For one indexed worker declaration, the native emitter considers a leading
-call to a single Rust function without attributes with a u64 argument and result.
+The native emitter considers a `let` whose value is a call to a Rust function
+without attributes, with a u64 argument and result. The argument depends only on
+constants and the process index, whose bounds are literals or params. The call can
+be anywhere in a process, and the program can hold any other items and processes.
+All folds share one work budget.
 It recognizes a scalar accumulator initialized from that argument, one
 zero-based range with a literal u64 parameter as its bound, and a final
 integer expression. The evaluator supports checked unsigned arithmetic,
@@ -299,13 +303,13 @@ The model uses the original function with its own bounds.
 
 A release worker can claim eight keys and evaluate the same integer fold
 for all eight in one loop. Each position has its own accumulator. The
-compiler retains every sequentially consistent fetch-add, including the
-claim that ends the loop. A partial final group calls the scalar helper.
+compiler retains every fetch-add with its ordering, including the claim that
+ends the loop. A partial final group calls the scalar helper.
 The keys need not be consecutive. Private results are applied to local
 variables in claim order.
 
-The current pass recognizes a unit fetch on a u64 counter followed by
-an upper-bound exit, then local u64 updates using a single pure helper.
+The current pass recognizes a fetch of a constant step on a u64 counter
+followed by an upper-bound exit, then local u64 updates using a single pure helper.
 It requires an unconditional call, at least 256 fold steps and no unwind
 mode. It rejects additional shared effects, arbitrary function calls and
 potentially zero divisors. Arithmetic uses release wrapping semantics.

@@ -289,6 +289,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
         args.push_str(", gates");
     }
     let channel = crate::single_slot::find(program);
+    let folds = crate::fold::Budget::default();
     let aligned: Vec<String> = program.shared.iter().filter(|s| s.align.is_some()).map(|s| s.name.clone()).collect();
     for proc in &program.procs {
         if specialize(proc) {
@@ -319,7 +320,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
         let mut emitter = Emitter {
-            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, fresh: 0,
+            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, folds: &folds, fresh: 0,
         };
         if let Some(burst) = producers.get(&proc.name) {
             emitter.line(&burst.publish(range.is_some()));
@@ -401,6 +402,7 @@ struct Emitter<'a> {
     batched: &'a BTreeSet<String>,
     delivery: Delivery,
     channel: Option<crate::single_slot::Channel<'a>>,
+    folds: &'a crate::fold::Budget,
     fresh: usize,
 }
 
@@ -663,19 +665,14 @@ impl Emitter<'_> {
     }
 
     fn stmt(&mut self, s: &Stmt) {
-        let is_first = self.proc.body.first().is_some_and(|first| std::ptr::eq(first, s));
         match &s.kind {
             StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) => {}
             StmtKind::Let { name, ty, mutable, rhs, .. } => {
                 let ty = ty.as_ref().map(|t| format!(": {}", render(t))).unwrap_or_default();
                 let value = match rhs {
                     Rhs::Expr(e) => {
-                        if is_first {
-                            crate::fold::specialize(self.program, self.proc)
-                                .unwrap_or_else(|| render(e))
-                        } else {
-                            render(e)
-                        }
+                        crate::fold::specialize(self.program, self.proc, e, self.folds)
+                            .unwrap_or_else(|| render(e))
                     }
                     Rhs::Op(op) => self.op(op),
                 };

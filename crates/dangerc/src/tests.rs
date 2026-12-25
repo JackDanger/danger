@@ -615,6 +615,10 @@ fn direct_repeated_payload_requires_only_in_bounds_copies() {
                 } }
             }
         }";
+    assert!(compiles(&format!("fn unrelated(x: u8) -> u8 {{ x }} struct Other {{ x: u8 }} {source}")).0.contains("__dg_repeated"));
+    for item in ["impl Drop for Packet { fn drop(&mut self) {} }", "struct Vec<T> { x: T }"] {
+        assert!(!compile(&format!("{item} {source}")).map(|(rs, _)| rs).unwrap_or_default().contains("__dg_repeated"));
+    }
     let (rs, model) = compiles(source);
     assert!(rs.contains("let __dg_repeated: u16 = i as u16;"));
     assert!(rs.contains("sum += __dg_repeated as u64;"));
@@ -1251,8 +1255,100 @@ fn interleaving_matches_scalar_execution_including_partial_groups() {
     }
     for changed in [source.replace("answer ^=", "store ticket = 1; answer ^="),
                     source.replace(" ^ seed", " % seed"),
-                    source.replace("ticket += 1", "ticket += 2")] {
-        assert!(!compiles(&changed).0.contains("__dg_states"));
+                    source.replace("ticket += 1", "ticket += answer"),
+                    source.replace("answer: u64", "answer: u32").replace("answer ^= mix(job)", "answer ^= mix(job) as u32"),
+                    source.replace("proc drain {", "proc drain { let mix = |x: u64| x + 1;")] {
+        let changed = compile(&changed).map(|(rs, _)| rs).unwrap_or_default();
+        assert!(!changed.contains("__dg_states"));
+    }
+}
+
+#[test]
+fn folds_apply_beside_unrelated_items_and_processes() {
+    let source = "param END: u64 = 41; param STEPS: u64 = 300; param WORKERS: usize = 3;
+        model { END = 2; STEPS = 2; WORKERS = 2; }
+        shared ticket: u64 = 0; shared total: u64 = 0; shared left: u64 = 3;
+        struct Label { text: u8 }
+        fn mix(seed: u64) -> u64 {
+            let mut x = seed;
+            for round in 0..STEPS { x = x.wrapping_mul(31) ^ round; }
+            x
+        }
+        fn doubled(value: u64) -> u64 { value.wrapping_mul(2) }
+        proc drain[i in 0..WORKERS] {
+            let label: Label = Label { text: 7 };
+            let mut answer: u64 = 0;
+            loop {
+                let job = fetch@acqrel ticket += 2;
+                if job >= END { break; }
+                answer ^= mix(job);
+            }
+            fetch total ^= answer;
+            let own: u64 = mix(i as u64);
+            log!(\"own {i} {own} {}\", label.text);
+            fetch left -= 1;
+        }
+        proc report {
+            load left until |v| v == 0;
+            let fixed: u64 = mix(5);
+            let sum = load total;
+            log!(\"total {} {fixed}\", doubled(sum));
+        }";
+    let mix = |seed: u64| (0..300).fold(seed, |x, round| x.wrapping_mul(31) ^ round);
+    let (rs, model) = compiles(source);
+    assert!(rs.contains("__dg_states"));
+    assert!(rs.contains(&format!("5u64 => {}u64", mix(5))));
+    assert!(rs.contains(&format!("2u64 => {}u64", mix(2))));
+    assert!(!model.contains("__dg_"));
+    let total = (0..41).step_by(2).fold(0, |x, job| x ^ mix(job));
+    let mut expected: Vec<_> = (0..3).map(|i| format!("own {i} {} 7", mix(i))).collect();
+    expected.push(format!("total {} {}", total.wrapping_mul(2), mix(5)));
+    for release in [false, true] {
+        assert_eq!(native_output("folds", source, &[], release), expected);
+    }
+    for changed in [
+        source.replace("let own: u64 = mix(i as u64);", "let i: usize = 9; let own: u64 = mix(i as u64);"),
+        source.replace("let own: u64 = mix(i as u64);", "let own: u64 = mix(answer);"),
+        source.replace("fn mix", "#[inline] fn mix"),
+        source.replace("WORKERS: usize = 3", "WORKERS: usize = 17"),
+    ] {
+        assert!(!compiles(&changed).0.contains(&format!("2u64 => {}u64", mix(2))));
+    }
+}
+
+#[test]
+fn pack_a_slot_beside_processes_that_cannot_see_it() {
+    let source = "param END: u32 = 500; model { END = 2; }
+        shared other: u64 = 0; shared data: u32 = 0; shared full: bool = false;
+        fn half(x: u32) -> u32 { x / 2 }
+        proc noise[i in 0..2] { for j in 0..9u64 { fetch other += j; } }
+        proc sink {
+            let mut total: u32 = 0;
+            for j in 0..END {
+                loop { let seen = load full; if seen { break; } }
+                let got = load data;
+                total += half(got);
+                store full = false;
+            }
+            log!(\"total {total}\");
+        }
+        proc sender {
+            for n in 0..END {
+                loop { let busy = load full; if !busy { break; } }
+                store data = n;
+                store full = true;
+            }
+        }";
+    assert!(compiles(source).0.contains("__dg_word"));
+    for release in [false, true] {
+        assert_eq!(native_output("slot", source, &[], release), ["total 62250"]);
+    }
+    for changed in [
+        source.replace("fetch other += j;", "let peek = load data;"),
+        source.replace("fetch other += j;", "store full = false;"),
+        source.replace("proc sender {", "proc sender { store other = 1;"),
+    ] {
+        assert!(!compiles(&changed).0.contains("__dg_word"));
     }
 }
 

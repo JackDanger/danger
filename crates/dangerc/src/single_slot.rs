@@ -1,6 +1,7 @@
 //! Encode a single-producer, single-consumer readiness flag in a spare
 //! payload value. See proofs/src/SingleSlot.antt for the SC simulation.
 use crate::ast::*;
+use crate::flow;
 use crate::lexer::{render, Token};
 
 #[derive(Clone, Copy)]
@@ -8,6 +9,7 @@ pub struct Channel<'a> {
     pub send: &'a Stmt,
     pub receive: &'a Stmt,
     pub payload: &'a Place,
+    pub flag: &'a String,
     pub binding: &'a str,
     pub work: &'a [Stmt],
     pub disabled_by: Option<&'a str>,
@@ -252,6 +254,7 @@ fn pair<'a>(program: &'a Program, sender: &'a Proc, reader: &'a Proc) -> Option<
         send,
         receive,
         payload,
+        flag: &program.shared.iter().find(|s| s.name == flag)?.name,
         binding,
         work,
         disabled_by,
@@ -261,18 +264,27 @@ fn pair<'a>(program: &'a Program, sender: &'a Proc, reader: &'a Proc) -> Option<
     Some(channel)
 }
 
+/// The first pair of workers that share a flag and a payload with nobody
+/// else. What the rest of the program does cannot reveal the encoding.
 pub fn find(program: &Program) -> Option<Channel<'_>> {
-    let [a, b] = program.procs.as_slice() else {
-        return None;
-    };
-    if program.unwinds
-        || !program.rust_items.is_empty()
-        || program.shared.len() != 2
-        || [a, b].iter().any(|p| {
-            p.index.is_some() || p.daemon || p.dormant || p.mailbox.is_some() || p.may_panic
-        })
-    {
+    if program.unwinds || program.requires_mir_explorer().is_some() {
         return None;
     }
-    pair(program, a, b).or_else(|| pair(program, b, a))
+    let plain = |p: &&Proc| {
+        p.index.is_none() && !p.daemon && !p.dormant && p.mailbox.is_none() && !p.may_panic
+    };
+    let private = |c: &Channel, pair: [&Proc; 2]| {
+        [&c.payload.name, c.flag].iter().all(|word| {
+            program.procs.iter().all(|p| pair.iter().any(|q| std::ptr::eq(*q, p)) || !flow::touches(p, word))
+                && !program.rust_items.iter().any(|i| i.body.iter().any(|t| t.text == **word))
+        })
+    };
+    program.procs.iter().filter(plain).find_map(|sender| {
+        program
+            .procs
+            .iter()
+            .filter(plain)
+            .filter(|reader| !std::ptr::eq(*reader, sender))
+            .find_map(|reader| pair(program, sender, reader).filter(|c| private(c, [sender, reader])))
+    })
 }
