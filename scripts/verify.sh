@@ -10,16 +10,31 @@ export DANGER_STATE_MEMORY_MB
 quick=false
 parallel=false
 mir_unwind=false
+only=
+skip=
 while (( $# )); do
     case $1 in
         --quick) quick=true ;;
         --parallel) parallel=true ;;
         --mir-unwind) mir_unwind=true ;;
-        -h|--help) echo "usage: scripts/verify.sh [--quick] [--parallel] [--mir-unwind]"; exit 0 ;;
+        --only) only+=" ${2:?--only needs an example name} "; shift ;;
+        --skip) skip+=" ${2:?--skip needs an example name} "; shift ;;
+        -h|--help) echo "usage: scripts/verify.sh [--quick] [--parallel] [--mir-unwind] [--only NAME]... [--skip NAME]..."; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+for name in $only $skip; do
+    if [[ ! -e $root/examples/$name ]]; then
+        echo "no such example: $name" >&2
+        exit 2
+    fi
+done
+
+selected() {
+    [[ ( -z $only || $only == *" $1 "* ) && $skip != *" $1 "* ]]
+}
 
 check_example() {
     local example=$1
@@ -40,7 +55,7 @@ check_example() {
 # Give the largest state space its own worker. Only overlap one other
 # model at a time, and keep output from the two checkers separate.
 pid=
-if $parallel && [[ -f $root/examples/paxos.dg ]]; then
+if $parallel && selected paxos.dg && [[ -f $root/examples/paxos.dg ]]; then
     log=$(mktemp "${TMPDIR:-/tmp}/danger-paxos.XXXXXXXX") || exit 1
     trap 'rm -f -- "$log"' EXIT
     check_example "$root/examples/paxos.dg" > "$log" 2>&1 &
@@ -53,7 +68,7 @@ failed=
 # DrainCheck`) where coarse passes it, and the fine step semantics that
 # would prove that sound are unproved, so the fine pass waits for that
 # work (docs/explorer.md, "Liveness over coarse steps").
-if [[ -d $root/examples/mixed_cargo ]]; then
+if selected mixed_cargo && [[ -d $root/examples/mixed_cargo ]]; then
     if "$root/danger" doctor --backend rattle --probe > /dev/null 2>&1; then
         if ! check_example "$root/examples/mixed_cargo" --explorer mir; then
             failed+=" mixed_cargo/mir"
@@ -63,6 +78,7 @@ if [[ -d $root/examples/mixed_cargo ]]; then
     fi
 fi
 for example in "$root"/examples/*.dg; do
+    if ! selected "${example##*/}"; then continue; fi
     if [[ -n $pid && $example == "$root/examples/paxos.dg" ]]; then continue; fi
     if ! check_example "$example"; then
         failed+=" ${example##*/}"
