@@ -204,7 +204,7 @@ printf '@DIR@/native/libfoo.a\n-lz\n' > "$work/stage8/native-links.txt"
 run_build "$work/stage8" "$work/out8"
 [ ! -s "$log" ] || { echo "expected warm cache for hosted link test:"; cat "$log"; exit 1; }
 grep -q 'compile.sh hosted=1 ' "$link_log"
-grep -q "clang --target=x86_64-unknown-linux-gnu -O3 $work/stage8/out/app.hosted.o -Wl,--start-group $work/stage8/native/libfoo.a -lz -Wl,--end-group -lpthread -ldl -lm -o $work/out8" "$link_log"
+grep -q "clang --target=x86_64-unknown-linux-gnu -fuse-ld=lld -O3 $work/stage8/out/app.hosted.o -Wl,--start-group $work/stage8/native/libfoo.a -lz -Wl,--end-group -lpthread -ldl -lm -o $work/out8" "$link_log"
 [ "$(cat "$work/out8")" = linked-binary ]
 
 # 8. An unwinding build marks every crate, shares nothing with an aborting one and unwinds in LLVM.
