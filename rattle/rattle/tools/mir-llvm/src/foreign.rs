@@ -38,6 +38,7 @@ impl Foreign {
             let symbol = match crossing.role {
                 Role::ShimImport => shim_symbol(&crossing, shims)?,
                 Role::Import => crossing.symbol.clone().ok_or_else(|| format!("{}: an import with no symbol", crossing.path))?,
+                Role::CallOfPointer => String::new(),
                 _ => continue,
             };
             calls.insert(adapter_id(&crossing.path), ForeignCall { crossing, symbol });

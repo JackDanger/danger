@@ -2823,16 +2823,26 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
 
     fn foreign_call(&mut self, target: Local, foreign: &ForeignCall, arguments: &[Operand]) -> Result<()> {
         let crossing = &foreign.crossing;
+        let is_indirect = crossing.role == Role::CallOfPointer;
+        let (callee_symbol, call_args) = if is_indirect {
+            let Some((first, rest)) = arguments.split_first() else {
+                return Err(format!("{}: CallOfPointer with no function pointer argument", crossing.path));
+            };
+            (self.pointer_operand(first)?, rest)
+        } else {
+            (format!("@\"{}\"", foreign.symbol), arguments)
+        };
         let (mut parameters, mut texts) = (Vec::new(), Vec::new());
         let mut fixed_c_params = 0usize;
-        for (index, argument) in arguments.iter().enumerate() {
+        for (index, argument) in call_args.iter().enumerate() {
+            let slice_index = if is_indirect { index + 1 } else { index };
             match self.operand(argument)? {
                 Value::Empty | Value::Scalar(Ty::Unit, _) => {}
                 Value::Scalar(ty, text) => {
                     parameters.push(c_parameter_type(ty));
                     texts.push(format!("{} {text}", c_parameter_type(ty)));
                 }
-                Value::Memory(ty, pointer) if crossing.slices.get(index) == Some(&true) => {
+                Value::Memory(ty, pointer) if crossing.slices.get(slice_index) == Some(&true) => {
                     let (start_offset, length_offset) = self
                         .module
                         .slice_words(ty)?
@@ -2852,8 +2862,22 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     parameters.push("ptr".to_string());
                     texts.push(format!("ptr {boxed}"));
                 }
-                Value::Memory(ty, _) => {
-                    return Err(format!("{}: parameter {index}, a {}, by value to foreign code", crossing.path, self.module.terms.describe(ty)));
+                Value::Memory(ty, pointer) => {
+                    let int_ty = match self.module.layout(ty)?.size {
+                        1 => Some("i8"),
+                        2 => Some("i16"),
+                        4 => Some("i32"),
+                        8 => Some("i64"),
+                        _ => None,
+                    };
+                    if let Some(int_ty) = int_ty {
+                        let loaded = self.fresh();
+                        self.line(&format!("{loaded} = load {int_ty}, ptr {pointer}"));
+                        parameters.push(int_ty.to_string());
+                        texts.push(format!("{int_ty} {loaded}"));
+                    } else {
+                        return Err(format!("{}: parameter {index}, a {}, by value to foreign code", crossing.path, self.module.terms.describe(ty)));
+                    }
                 }
             }
             if crossing.variadic_fixed.is_some_and(|fixed| index < fixed as usize) {
@@ -2862,7 +2886,7 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         }
         let target_ty = self.locals[target as usize].ty;
         let target_layout = self.module.layout(target_ty)?;
-        let symbol = format!("@\"{}\"", foreign.symbol);
+        let symbol = callee_symbol;
         let list = texts.join(", ");
         let (declared, call_sig) = if crossing.variadic_fixed.is_some() {
             let sig = if fixed_c_params == 0 {
@@ -2875,19 +2899,25 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             (parameters.join(", "), String::new())
         };
         if target_layout.size == 0 {
-            self.module.declare(&format!("declare void {symbol}({declared})"));
+            if !is_indirect {
+                self.module.declare(&format!("declare void {symbol}({declared})"));
+            }
             return self.call_line(None, &format!("void{call_sig} {symbol}({list})"));
         }
         if let Some(scalar) = self.concrete_scalar(target_ty).filter(|&scalar| scalar != Ty::Unit) {
             let returned = value_type(scalar);
-            self.module.declare(&format!("declare {returned} {symbol}({declared})"));
+            if !is_indirect {
+                self.module.declare(&format!("declare {returned} {symbol}({declared})"));
+            }
             let value = self.fresh();
             self.call_line(Some(&value), &format!("{returned}{call_sig} {symbol}({list})"))?;
             return self.write_local(target, Value::Scalar(scalar, value));
         }
         let slot = self.locals[target as usize].slot.clone().ok_or("a foreign result with no slot")?;
         if let Some((start_offset, length_offset)) = self.module.slice_words(target_ty)? {
-            self.module.declare(&format!("declare {{ ptr, i64 }} {symbol}({declared})"));
+            if !is_indirect {
+                self.module.declare(&format!("declare {{ ptr, i64 }} {symbol}({declared})"));
+            }
             let pair = self.fresh();
             self.call_line(Some(&pair), &format!("{{ ptr, i64 }}{call_sig} {symbol}({list})"))?;
             let (start, length) = (self.fresh(), self.fresh());
@@ -2900,10 +2930,27 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             return Ok(());
         }
         if crossing.role == Role::ShimImport && target_layout.size == 8 {
-            self.module.declare(&format!("declare ptr {symbol}({declared})"));
+            if !is_indirect {
+                self.module.declare(&format!("declare ptr {symbol}({declared})"));
+            }
             let boxed = self.fresh();
             self.call_line(Some(&boxed), &format!("ptr{call_sig} {symbol}({list})"))?;
             self.line(&format!("store ptr {boxed}, ptr {slot}"));
+            return Ok(());
+        }
+        if let Some(int_ty) = match target_layout.size {
+            1 => Some("i8"),
+            2 => Some("i16"),
+            4 => Some("i32"),
+            8 => Some("i64"),
+            _ => None,
+        } {
+            if !is_indirect {
+                self.module.declare(&format!("declare {int_ty} {symbol}({declared})"));
+            }
+            let value = self.fresh();
+            self.call_line(Some(&value), &format!("{int_ty}{call_sig} {symbol}({list})"))?;
+            self.line(&format!("store {int_ty} {value}, ptr {slot}"));
             return Ok(());
         }
         Err(format!("{}: a {} returned by value from foreign code", crossing.path, self.module.terms.describe(target_ty)))

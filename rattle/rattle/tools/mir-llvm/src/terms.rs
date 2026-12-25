@@ -171,13 +171,37 @@ impl<'p> Terms<'p> {
         self.lookup(&environment, term)
     }
 
+    fn find_impl_for_trait(&mut self, witness: Concrete, trait_id: ItemId, depth: usize) -> Option<(ItemId, Environment)> {
+        let (id, environment) = self.impl_environment(witness).ok()?;
+        let program = self.program;
+        let implementation = program.impls.get(&id)?;
+        if implementation.trait_id == trait_id {
+            return Some((id, environment));
+        }
+        if depth == 0 {
+            return None;
+        }
+        let parts = implementation.parts.clone();
+        for term in parts {
+            if let Ok(part_witness) = self.lookup(&environment, term)
+                && let Some(found) = self.find_impl_for_trait(part_witness, trait_id, depth - 1)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     pub fn method(&mut self, witness: Concrete, trait_id: ItemId, index: u32) -> Result<(ItemId, Vec<Concrete>), String> {
-        let (id, environment) = self.impl_environment(witness)?;
+        let (id, environment) = match self.find_impl_for_trait(witness, trait_id, 8) {
+            Some(found) => found,
+            None => {
+                let (id, _) = self.impl_environment(witness)?;
+                return Err(format!("impl {id:#x} is not of trait {trait_id:#x}"));
+            }
+        };
         let program = self.program;
         let implementation = &program.impls[&id];
-        if implementation.trait_id != trait_id {
-            return Err(format!("impl {id:#x} is not of trait {trait_id:#x}"));
-        }
         let method = implementation
             .methods
             .get(index as usize)
