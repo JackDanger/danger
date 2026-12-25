@@ -69,7 +69,7 @@ impl<'a> Scope<'a> {
         let origin_id = self.alias_form_origin(item.id()).unwrap_or(item.id());
         let forms = &self.definitions().forms;
         if forms.is_origin(origin_id)
-            && let Some(shape) = self.shape_of_arguments(item, segment)
+            && let Some(shape) = self.shape_of_arguments(item, segment)?
         {
             let resolved = if let Some(target) = forms.find(origin_id, shape) {
                 Some((target, shape))
@@ -88,56 +88,60 @@ impl<'a> Scope<'a> {
         Ok((item, None))
     }
 
-    pub(crate) fn shape_of_arguments(&mut self, item: &Item, segment: Segment<'a>) -> Option<Shape>
+    pub(crate) fn shape_of_arguments(
+        &mut self,
+        item: &Item,
+        segment: Segment<'a>,
+    ) -> Outcome<Option<Shape>>
         ensures { Stays self.old self.new }
     {
         let mut position = after_levels(item, segment, self.level_argument_count(item, segment));
-        let GenericArgument::Type(first) = next_term(item, segment, &mut position)? else {
-            return None;
+        let Some(GenericArgument::Type(first)) = next_term(item, segment, &mut position) else {
+            return Ok(None);
         };
 
-        let shape = self.shape_of(first);
+        let shape = self.shape_of(first)?;
         if shape == Shape::Sized && next_term(item, segment, &mut position).is_some() {
-            return None;
+            return Ok(None);
         }
-        Some(shape)
+        Ok(Some(shape))
     }
 
-    fn shape_of(&mut self, written: Type<'a>) -> Shape
+    fn shape_of(&mut self, written: Type<'a>) -> Outcome<Shape>
         ensures { Stays self.old self.new }
     {
         match written.kind() {
-            TypeKind::Slice(_) => return Shape::Slice,
-            TypeKind::Dyn(_) => return Shape::Dyn,
+            TypeKind::Slice(_) => return Ok(Shape::Slice),
+            TypeKind::Dyn(_) => return Ok(Shape::Dyn),
             _ => {}
         }
         if self.has_dyn_self && is_self(written) {
-            return Shape::Dyn;
+            return Ok(Shape::Dyn);
         }
         if is_self(written)
             && let Some(shape) = self.unsized_self_shape
         {
-            return shape;
+            return Ok(shape);
         }
         if self.is_str(written) {
-            return Shape::Str;
+            return Ok(Shape::Str);
         }
         if self.tailed(written).is_some() {
-            return Shape::Tail;
+            return Ok(Shape::Tail);
         }
         if self.dyn_alias(written).is_some() {
-            return Shape::Dyn;
+            return Ok(Shape::Dyn);
         }
         if self.slice_alias(written).is_some() {
-            return Shape::Slice;
+            return Ok(Shape::Slice);
         }
-        if self.is_custom_dst_path(written) {
-            return Shape::CustomDst;
+        if self.is_custom_dst_path(written)? {
+            return Ok(Shape::CustomDst);
         }
-        match self.unsized_name(written) {
+        Ok(match self.unsized_name(written) {
             Some(name) => Shape::Named(name),
             None => Shape::Sized,
-        }
+        })
     }
 
     /// The item, if this is one of the library's names with no size.
@@ -197,44 +201,54 @@ impl<'a> Scope<'a> {
     }
 
     /// If `written` names a `#[repr(transparent)]` custom slice DST struct, gives `(Dst, Elem)`.
-    pub(crate) fn is_custom_dst_path(&mut self, written: Type<'a>) -> bool
+    pub(crate) fn is_custom_dst_path(&mut self, written: Type<'a>) -> Outcome<bool>
         ensures { Stays self.old self.new }
     {
         if !self.settings().unsized_syntax {
-            return false;
+            return Ok(false);
         }
         let TypeKind::Path(path) = written.kind() else {
-            return false;
+            return Ok(false);
         };
         let Some(id) = self.item_named(path) else {
-            return false;
+            return Ok(false);
         };
-        self.custom_dst_elem_in_item(id, 0).is_some()
+        Ok(at(written.span(), self.custom_dst_elem_in_item(id, 0))?.is_some())
     }
 
-    fn custom_dst_elem_in_item(&self, id: ItemId, depth: usize) -> Option<(ItemId, Ty)> {
+    fn custom_dst_elem_in_item(&self, id: ItemId, depth: usize) -> Result<Option<(ItemId, Ty)>, Error> {
         if depth > 8 {
-            return None;
+            return Ok(None);
         }
-        let item = self.item(id).ok()?;
+        let item = match self.item(id) {
+            Ok(it) => it,
+            Err(Error::Unavailable) => return Err(Error::Unavailable),
+            Err(_) => return Ok(None),
+        };
         let target_id = match item.kind() {
             ItemKind::Type(_) => id,
             ItemKind::Alias(aliased_ty) => {
                 let Head::Named(next_id) = item.own_table().head_at(*aliased_ty) else {
-                    return None;
+                    return Ok(None);
                 };
                 next_id
             }
-            _ => return None,
+            _ => return Ok(None),
         };
-        let target_item = self.item(target_id).ok()?;
+        let target_item = match self.item(target_id) {
+            Ok(it) => it,
+            Err(Error::Unavailable) => return Err(Error::Unavailable),
+            Err(_) => return Ok(None),
+        };
         let ItemKind::Type(def) = target_item.kind() else {
-            return None;
+            return Ok(None);
         };
         if def.is_enum() {
-            return None;
+            return Ok(None);
         }
-        let variant = def.variants().first()?;
+        let Some(variant) = def.variants().first() else {
+            return Ok(None);
+        };
         let marker = slice_marker_id();
         for field in variant.fields() {
             let fty = field.ty();
@@ -243,17 +257,17 @@ impl<'a> Scope<'a> {
             }
             if target_item.own_table().head_at(fty) == Head::Named(marker) {
                 if let Some(&elem) = target_item.own_table().children_at(fty).first() {
-                    return Some((target_id, elem));
+                    return Ok(Some((target_id, elem)));
                 }
             }
             if let Head::Named(field_id) = target_item.own_table().head_at(fty)
                 && field_id != target_id
-                && let Some((inner_id, inner_elem)) = self.custom_dst_elem_in_item(field_id, depth + 1)
+                && let Some((inner_id, inner_elem)) = self.custom_dst_elem_in_item(field_id, depth + 1)?
             {
-                return Some((inner_id, inner_elem));
+                return Ok(Some((inner_id, inner_elem)));
             }
         }
-        None
+        Ok(None)
     }
 
     pub(crate) fn custom_dst(&mut self, types: &mut Inference, written: Type<'a>) -> Option<(Ty, Ty)>
@@ -278,7 +292,7 @@ impl<'a> Scope<'a> {
         };
         let id = self.item_named(path)?;
         let item = self.item(id).ok()?;
-        let (owner_id, elem_in_owner) = self.custom_dst_elem_in_item(id, 0)?;
+        let (owner_id, elem_in_owner) = self.custom_dst_elem_in_item(id, 0).ok()??;
         let owner_item = self.item(owner_id).ok()?;
         let dst = self
             .named_type(types, item, last_segment(path), Omitted::Defaults)
