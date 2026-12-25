@@ -423,9 +423,14 @@ if [ -s "$dir/native-links.txt" ]; then
   while IFS= read -r word; do
     [ -z "$word" ] || native_args+=("${word//@DIR@/$dir}")
   done < "$dir/native-links.txt"
+  rm -f "$out/$program.hosted.rsp"
   MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --hosted --crate "$program" --target "$target" \
-    --output "$out/$program.hosted.o" "${library_mir[@]}" "${mirs[@]}"
-  "$clang" --target="$triple" -O3 "$out/$program.hosted.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group -lpthread -ldl -lm -o "$output"
+    --response-file "$out/$program.hosted.rsp" --output "$out/$program.hosted.o" "${library_mir[@]}" "${mirs[@]}"
+  if [ -s "$out/$program.hosted.rsp" ]; then
+    "$clang" --target="$triple" -fuse-ld=lld -O3 @"$out/$program.hosted.rsp" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group -lpthread -ldl -lm -o "$output"
+  else
+    "$clang" --target="$triple" -fuse-ld=lld -O3 "$out/$program.hosted.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group -lpthread -ldl -lm -o "$output"
+  fi
   exit 0
 fi
 # Cargo needs only the executable from this unproved, disposable build.

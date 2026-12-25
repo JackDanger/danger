@@ -497,7 +497,7 @@ impl<'p> Module<'p> {
         Ok(if layout.size == 0 { Pass::Skip } else { Pass::Pointer })
     }
 
-    pub fn emit_program(&mut self, main: ItemId) -> Result<String> {
+    fn prepare_program(&mut self, main: ItemId) -> (String, Vec<String>) {
         let main_instance = self.instance(main, Vec::new());
         let main_name = self.instance_name(main_instance);
         let inventory_prefixes: BTreeSet<String> = self
@@ -527,10 +527,26 @@ impl<'p> Module<'p> {
                 self.instance_name(inst)
             })
             .collect();
+        (main_name, ctors)
+    }
+
+    pub fn emit_program(&mut self, main: ItemId) -> Result<String> {
+        let (main_name, ctors) = self.prepare_program(main);
         self.emit_module(Some(&main_name), &ctors)
     }
 
-    pub fn emit_library(&mut self, crate_name: &str) -> Result<String> {
+    pub fn emit_program_sharded(
+        &mut self,
+        main: ItemId,
+        shard_dir: &std::path::Path,
+        num_shards: usize,
+        cache: Option<&crate::shard::ShardCache<'_>>,
+    ) -> Result<()> {
+        let (main_name, ctors) = self.prepare_program(main);
+        self.emit_module_sharded(Some(&main_name), &ctors, shard_dir, num_shards, cache)
+    }
+
+    fn prepare_library(&mut self, crate_name: &str) {
         let prefix = format!("{crate_name}::");
         let roots: Vec<ItemId> = self
             .program
@@ -542,10 +558,25 @@ impl<'p> Module<'p> {
         for id in roots {
             self.instance(id, Vec::new());
         }
+    }
+
+    pub fn emit_library(&mut self, crate_name: &str) -> Result<String> {
+        self.prepare_library(crate_name);
         self.emit_module(None, &[])
     }
 
-    fn emit_module(&mut self, main_name: Option<&str>, ctors: &[String]) -> Result<String> {
+    pub fn emit_library_sharded(
+        &mut self,
+        crate_name: &str,
+        shard_dir: &std::path::Path,
+        num_shards: usize,
+        cache: Option<&crate::shard::ShardCache<'_>>,
+    ) -> Result<()> {
+        self.prepare_library(crate_name);
+        self.emit_module_sharded(None, &[], shard_dir, num_shards, cache)
+    }
+
+    fn emit_module_chunks(&mut self, main_name: Option<&str>, ctors: &[String], mut sink: impl FnMut(&str)) -> Result<()> {
         loop {
             while let Some(instance) = self.queue.pop_front() {
                 self.emit_instance(instance);
@@ -570,49 +601,53 @@ impl<'p> Module<'p> {
                 break;
             }
         }
-        let mut out = String::new();
-        writeln!(out, "target datalayout = \"{}\"", self.target.datalayout()).unwrap();
-        writeln!(out, "target triple = \"{}\"", self.target.triple()).unwrap();
-        out.push_str(&self.module_assembly()?);
-        out.push_str(&self.globals);
+        let mut head = String::new();
+        writeln!(head, "target datalayout = \"{}\"", self.target.datalayout()).unwrap();
+        writeln!(head, "target triple = \"{}\"", self.target.triple()).unwrap();
+        head.push_str(&self.module_assembly()?);
+        sink(&head);
+        sink(&self.globals);
         for text in self.statics.values() {
-            out.push_str(text);
+            sink(text);
         }
+        let mut tables_out = String::new();
         for (witness, name) in &self.tables.clone() {
             let (size, align) = match self.layout(*witness) {
                 Ok(layout) => (layout.size, layout.align),
                 Err(_) => (0, 1),
             };
-            writeln!(out, "{name} = internal constant {{ i64, i64 }} {{ i64 {size}, i64 {align} }}, align 8").unwrap();
+            writeln!(tables_out, "{name} = internal constant {{ i64, i64 }} {{ i64 {size}, i64 {align} }}, align 8").unwrap();
         }
+        sink(&tables_out);
         let reserved = self.runtime_thread_local_bytes();
+        let mut entry_out = String::new();
         if let Some(main_name) = main_name {
             let entry_name = if ctors.is_empty() {
                 main_name
             } else {
-                writeln!(out, "define internal void @rattle.init_and_main() #{FUNCTION_ATTRIBUTES} {{").unwrap();
-                writeln!(out, "entry:").unwrap();
+                writeln!(entry_out, "define internal void @rattle.init_and_main() #{FUNCTION_ATTRIBUTES} {{").unwrap();
+                writeln!(entry_out, "entry:").unwrap();
                 for ctor in ctors {
-                    writeln!(out, "  call void {ctor}()").unwrap();
+                    writeln!(entry_out, "  call void {ctor}()").unwrap();
                 }
-                writeln!(out, "  call void {main_name}()").unwrap();
-                writeln!(out, "  ret void").unwrap();
-                writeln!(out, "}}").unwrap();
+                writeln!(entry_out, "  call void {main_name}()").unwrap();
+                writeln!(entry_out, "  ret void").unwrap();
+                writeln!(entry_out, "}}").unwrap();
                 "@rattle.init_and_main"
             };
             if self.unwind.is_some() {
                 writeln!(
-                    out,
+                    entry_out,
                     "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr @rattle.root\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable \"probe-stack\"=\"inline-asm\" }}",
                     self.thread_local_size.max(reserved)
                 )
                 .unwrap();
                 self.declare("declare i32 @rattle_personality(...)");
                 self.declare("declare void @rattle_caught(ptr) nounwind");
-                out.push_str(&crate::unwind::root_text(entry_name));
+                entry_out.push_str(&crate::unwind::root_text(entry_name));
             } else {
                 writeln!(
-                    out,
+                    entry_out,
                     "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {entry_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
                     self.thread_local_size.max(reserved)
                 )
@@ -620,29 +655,54 @@ impl<'p> Module<'p> {
             }
         } else {
             writeln!(
-                out,
+                entry_out,
                 "@rattle_thread_local_size = constant i64 {}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
                 self.thread_local_size.max(reserved)
             )
             .unwrap();
         }
+        sink(&entry_out);
         for (part, is_size) in self.part_queries.clone() {
-            out.push_str(&self.part_query_text(part, is_size));
+            let text = self.part_query_text(part, is_size);
+            sink(&text);
         }
         for part in self.part_tables.clone() {
-            out.push_str(&self.part_table_text(part));
+            let text = self.part_table_text(part);
+            sink(&text);
         }
         for (key, (name, candidates)) in self.dispatchers.clone() {
-            out.push_str(&self.dispatcher_text(&key, &name, &candidates)?);
+            let text = self.dispatcher_text(&key, &name, &candidates)?;
+            sink(&text);
         }
         for text in self.function_texts.values() {
-            out.push_str(text);
+            sink(text);
         }
         for line in &self.declarations {
-            out.push_str(line);
-            out.push('\n');
+            sink(line);
+            sink("\n");
         }
+        Ok(())
+    }
+
+    fn emit_module(&mut self, main_name: Option<&str>, ctors: &[String]) -> Result<String> {
+        let mut out = String::new();
+        self.emit_module_chunks(main_name, ctors, |chunk| out.push_str(chunk))?;
         Ok(out)
+    }
+
+    fn emit_module_sharded(
+        &mut self,
+        main_name: Option<&str>,
+        ctors: &[String],
+        shard_dir: &std::path::Path,
+        num_shards: usize,
+        cache: Option<&crate::shard::ShardCache<'_>>,
+    ) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        let mut sharder = crate::shard::Sharder::new();
+        self.emit_module_chunks(main_name, ctors, |chunk| sharder.push_chunk(chunk))?;
+        eprintln!("mir-llvm: emit+classify {:.1}s", t0.elapsed().as_secs_f64());
+        sharder.write_to(shard_dir, num_shards, cache)
     }
 
     fn emit_instance(&mut self, instance: InstanceId) {

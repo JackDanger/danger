@@ -10,6 +10,7 @@ mod mir;
 mod ops_test;
 mod program;
 mod sha256;
+mod shard;
 mod system_calls;
 mod target;
 mod terms;
@@ -91,6 +92,10 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
     let mut target_cpu = None;
     let mut target_features = Vec::new();
     let mut output = None;
+    let mut shard_dir = None;
+    let mut shards: usize = 64;
+    let mut shard_cache = None;
+    let mut cache_salt = String::new();
     let mut target = Target::X86_64;
     let mut alias_attributes = true;
     let mut unwinds = false;
@@ -114,6 +119,16 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
                 target_features.extend(flags.split(',').filter(|flag| !flag.is_empty()).map(str::to_string));
             }
             "--output" => output = words.next().cloned(),
+            "--shard-dir" => shard_dir = words.next().cloned(),
+            "--shard-cache" => shard_cache = words.next().cloned(),
+            "--cache-salt" => cache_salt = words.next().ok_or(USAGE)?.clone(),
+            "--shards" => {
+                let n = words.next().ok_or(USAGE)?;
+                shards = n.parse().map_err(|_| format!("invalid --shards {n}\n{USAGE}"))?;
+                if shards == 0 {
+                    return Err(format!("--shards must be at least 1\n{USAGE}"));
+                }
+            }
             "--no-alias-attributes" => alias_attributes = false,
             "--unwind" => unwinds = true,
             "--hosted" => hosted = true,
@@ -134,7 +149,9 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
             _ => inputs.push(word.clone()),
         }
     }
-    let output = output.ok_or(USAGE)?;
+    if output.is_none() && shard_dir.is_none() {
+        return Err(USAGE.to_string());
+    }
     let verified = verdict.is_some();
     if shims.is_some() && !hosted {
         return Err(format!("--shims goes with --hosted\n{USAGE}"));
@@ -197,11 +214,24 @@ fn emit_command(arguments: &[String]) -> Result<(), String> {
         }
         module.unwind = Some(unwind::Facts::read(&inputs)?);
     }
-    let text = match lib_crate.as_deref() {
-        Some(name) => module.emit_library(name)?,
-        None => module.emit_program(main)?,
-    };
-    std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
+    if let Some(dir) = shard_dir.as_deref() {
+        let dir = std::path::Path::new(dir);
+        let cache = shard_cache.as_deref().map(|c| shard::ShardCache {
+            dir: std::path::Path::new(c),
+            salt: &cache_salt,
+        });
+        match lib_crate.as_deref() {
+            Some(name) => module.emit_library_sharded(name, dir, shards, cache.as_ref())?,
+            None => module.emit_program_sharded(main, dir, shards, cache.as_ref())?,
+        }
+    } else {
+        let output = output.unwrap();
+        let text = match lib_crate.as_deref() {
+            Some(name) => module.emit_library(name)?,
+            None => module.emit_program(main)?,
+        };
+        std::fs::write(&output, text).map_err(|e| format!("{output}: {e}"))?;
+    }
     if !module.failures.is_empty() {
         for failure in &module.failures {
             eprintln!("unsupported: {failure}");

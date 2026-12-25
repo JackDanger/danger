@@ -27,11 +27,12 @@ compiler-rt's helpers (runtime/outline_atomics.sh) that use LSE when the core ha
 rustc's -C target-cpu and -C target-feature do: on AArch64 an acquire load is \`ldar\`, and \`ldapr\`,
 which faults on a core without RCpc such as Cortex-A72, only with --target-cpu native or
 neoverse-n1 or --target-feature +rcpc. The runtime and the unwinder are built for the baseline."
-crate= verdict= output= target=x86_64 opt=3 unwind=false hosted=false library=false lto=true inputs=() emit_options=() target_cpu= target_features=
+crate= verdict= output= response_file= target=x86_64 opt=3 unwind=false hosted=false library=false lto=true inputs=() emit_options=() target_cpu= target_features=
 while [ $# -gt 0 ]; do
   case $1 in
     --crate) crate=$2; shift 2 ;;
     --output) output=$2; shift 2 ;;
+    --response-file) response_file=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
     --opt) opt=$2; shift 2 ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
@@ -103,22 +104,23 @@ done
 
 emit_options+=(--target-cpu "${target_cpu:-$cpu}")
 [ -n "$target_features" ] && emit_options+=(--target-feature "$target_features")
-"$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll" "${program[@]}"
-if [ "$library" = true ]; then
-  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output"
-  exit 0
-fi
-if [ "$hosted" = true ]; then
+if [ "$hosted" = true ] && [ "$library" = false ]; then
   shards=${SHARDS:-0}
-  ll_bytes=$(wc -c < "$output.ll" | tr -d ' ')
-  if [ "$shards" -eq 0 ] && [ "$ll_bytes" -gt 104857600 ]; then
-    shards=64
+  if [ "$shards" -eq 0 ]; then
+    mir_bytes=0
+    if [ -n "$verdict" ]; then
+      mir_bytes=$(wc -c < "$verdict" | tr -d ' ')
+    else
+      mir_bytes=$(wc -c "${inputs[@]}" 2>/dev/null | tail -n 1 | awk '{print $1}')
+    fi
+    if [ "${mir_bytes:-0}" -gt 5242880 ]; then
+      shards=64
+    fi
   fi
   if [ "$shards" -gt 1 ]; then
     shard_dir="$output.shards"
     rm -rf "$shard_dir"
-    mkdir -p "$shard_dir/ll" "$shard_dir/obj"
-    python3 "$here/shard-ll.py" --shards "$shards" "$output.ll" "$shard_dir/ll"
+    mkdir -p "$shard_dir/ll"
     shard_opt=$opt
     [ "$shard_opt" = 3 ] && shard_opt=2
     jobs=${PARALLEL:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}
@@ -126,36 +128,35 @@ if [ "$hosted" = true ]; then
     mkdir -p "$shard_cache"
     clang_ver=$("$clang" --version | head -n 1)
     cache_salt="$clang_ver|$triple|${program_machine[*]}|-O$shard_opt"
-    hits_file="$shard_dir/hits"
-    misses_file="$shard_dir/misses"
-    : > "$hits_file"
-    : > "$misses_file"
-    printf '%s\0' "$shard_dir"/ll/shard_*.ll | xargs -0 -n 1 -P "$jobs" bash -c '
-      set -euo pipefail
-      src=$1
-      base=$(basename "${src%.ll}")
-      out_obj="'"$shard_dir"'/obj/$base.o"
-      key=$( (printf "%s\n" "'"$cache_salt"'"; cat "$src") | sha256sum | cut -d" " -f1 )
-      cached="'"$shard_cache"'/$key.o"
-      if [ -f "$cached" ]; then
-        cp -f "$cached" "$out_obj"
-        echo 1 >> "'"$hits_file"'"
-      else
+    "$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} \
+      --shard-dir "$shard_dir/ll" --shards "$shards" \
+      --shard-cache "$shard_cache" --cache-salt "$cache_salt" "${program[@]}"
+    if [ -s "$shard_dir/ll/compile.txt" ]; then
+      xargs -a "$shard_dir/ll/compile.txt" -d '\n' -n 1 -P "$jobs" bash -c '
+        set -euo pipefail
+        IFS=$'\''\t'\'' read -r src cached <<< "$1"
         tmp="$cached.tmp.$$"
         "'"$clang"'" --target="'"$triple"'" '"${program_machine[*]}"' -O"'"$shard_opt"'" -fPIC -c "$src" -o "$tmp"
         mv -f "$tmp" "$cached"
-        cp -f "$cached" "$out_obj"
-        echo 1 >> "'"$misses_file"'"
-      fi
-    ' _
-    hits=$(wc -l < "$hits_file" | tr -d ' ')
-    misses=$(wc -l < "$misses_file" | tr -d ' ')
-    echo "shard-cache: hits=$hits misses=$misses total=$((hits + misses))" >&2
+      ' _
+    fi
     "$clang" --target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
-    "$lld" -r "$shard_dir"/obj/shard_*.o "$output.hosted.o" -o "$output"
+    if [ -n "$response_file" ]; then
+      { cat "$shard_dir/ll/objects.txt"; printf '%s\n' "$output.hosted.o"; } > "$response_file"
+    else
+      mapfile -t shard_objs < "$shard_dir/ll/objects.txt"
+      "$lld" -r "${shard_objs[@]}" "$output.hosted.o" -o "$output"
+    fi
     rm -rf "$shard_dir"
     exit 0
   fi
+fi
+"$tool" emit --target "$target" ${emit_options[@]+"${emit_options[@]}"} --output "$output.ll" "${program[@]}"
+if [ "$library" = true ]; then
+  "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output"
+  exit 0
+fi
+if [ "$hosted" = true ]; then
   "$clang" --target=$triple "${program_machine[@]}" -O"$opt" -fPIC -c "$output.ll" -o "$output.program.o"
   "$clang" --target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
   "$lld" -r "$output.program.o" "$output.hosted.o" -o "$output"

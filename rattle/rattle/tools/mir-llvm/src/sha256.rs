@@ -12,19 +12,64 @@ const ROUND_CONSTANTS: [u32; 64] = [
 const INITIAL_STATE: [u32; 8] =
     [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
+pub struct Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Hasher {
+    pub fn new() -> Self {
+        Self { state: INITIAL_STATE, buf: [0; 64], buf_len: 0, total_len: 0 }
+    }
+
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        self.total_len += bytes.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(bytes.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&bytes[..take]);
+            self.buf_len += take;
+            bytes = &bytes[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        let (chunks, rest) = bytes.as_chunks::<64>();
+        for block in chunks {
+            compress(&mut self.state, block);
+        }
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.buf_len = rest.len();
+        }
+    }
+
+    pub fn finish_hex(mut self) -> String {
+        let bit_len = self.total_len * 8;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        compress(&mut self.state, &block);
+        self.state.iter().map(|word| format!("{word:08x}")).collect()
+    }
+}
+
 /// The SHA-256 digest of `bytes`, as lowercase hex, which is what `sha256sum` prints.
 pub fn hex_digest(bytes: &[u8]) -> String {
-    let mut state = INITIAL_STATE;
-    let mut padded = bytes.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&((bytes.len() as u64) * 8).to_be_bytes());
-    for block in padded.as_chunks::<64>().0 {
-        compress(&mut state, block);
-    }
-    state.iter().map(|word| format!("{word:08x}")).collect()
+    let mut hasher = Hasher::new();
+    hasher.update(bytes);
+    hasher.finish_hex()
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
