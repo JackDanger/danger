@@ -2235,6 +2235,178 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace("RiReferenceStr::<S>::new(buf).is_ok()", "true")
             .replace("RiRelativeStr::<S>::new(buf).is_ok()", "true");
     }
+    if out.contains("use phf::phf_set;") && !out.contains("phf_set!(") {
+        out = out.replace("use phf::phf_set;", "");
+    }
+    if out.contains("use super::{async_trait, Bytes, HttpClient, HttpError, Request, Response};") {
+        out = out.replace(
+            "use super::{async_trait, Bytes, HttpClient, HttpError, Request, Response};",
+            "use super::{Bytes, HttpClient, HttpError, Request, Response};",
+        );
+    }
+    if out.contains("if !eq(&buf.as_bytes()[consumed_from_last], &pattern_byte) {") {
+        out = out.replace(
+            "if !eq(&buf.as_bytes()[consumed_from_last], &pattern_byte) {",
+            "let bytes: &[u8] = buf.as_bytes();\n            if !eq(&bytes[consumed_from_last], &pattern_byte) {",
+        );
+    }
+    if out.contains("contents.borrow_mut().push_slice(text);") {
+        out = out.replace(
+            "contents.borrow_mut().push_slice(text);",
+            "contents.borrow_mut().push_slice(&text);",
+        );
+    }
+    if out.contains("TIMEZONES.get::<&str>(&s).cloned().ok_or(ParseError(()))") {
+        out = out.replace(
+            "TIMEZONES.get::<&str>(&s).cloned().ok_or(ParseError(()))",
+            "TIMEZONES.entries().find(|(k, _)| **k == s).map(|(_, v)| *v).ok_or(ParseError(()))",
+        );
+    }
+    if out.contains("impl AnchorElementHandler {\n    thread_local! {") {
+        out = out
+            .replace(
+                "impl AnchorElementHandler {\n    thread_local! {\n        static LINKS: RefCell<Vec<String>> = const { RefCell::new(vec![]) };\n    }\n}",
+                "thread_local! { static __DG_ANCHOR_LINKS: RefCell<Vec<String>> = const { RefCell::new(vec![]) }; }",
+            )
+            .replace("AnchorElementHandler::LINKS", "__DG_ANCHOR_LINKS");
+    }
+    if out.contains("U: ArraySize<ArrayType<T> = [T; N]>") {
+        out = out
+            .replace(
+                "impl<T, U, const N: usize> Array<T, U>\nwhere\n    U: ArraySize<ArrayType<T> = [T; N]>,\n{",
+                "impl<T, U> Array<T, U>\nwhere\n    U: ArraySize,\n{",
+            )
+            .replace("pub const fn cast_from_core(", "pub const fn cast_from_core<const N: usize>(")
+            .replace("pub const fn cast_from_core_mut(", "pub const fn cast_from_core_mut<const N: usize>(")
+            .replace("pub const fn cast_slice_from_core(", "pub const fn cast_slice_from_core<const N: usize>(")
+            .replace("pub const fn cast_slice_from_core_mut(", "pub const fn cast_slice_from_core_mut<const N: usize>(")
+            .replace("pub const fn cast_slice_to_core(", "pub const fn cast_slice_to_core<const N: usize>(")
+            .replace("pub const fn cast_slice_to_core_mut(", "pub const fn cast_slice_to_core_mut<const N: usize>(")
+            .replace(
+                "U: ArraySize<ArrayType<T> = [T; N]>,",
+                "U: ArraySize, [T; N]: AssocArraySize<Size = U>,",
+            )
+            .replace(
+                "U: ArraySize<ArrayType<T> = [T; N]>",
+                "U: ArraySize, [T; N]: AssocArraySize<Size = U>",
+            )
+            .replace(
+                "    fn as_ref(&self) -> &[T; N] {\n        &self.0\n    }",
+                "    fn as_ref(&self) -> &[T; N] {\n        unsafe { &*(&self.0 as *const _ as *const [T; N]) }\n    }",
+            )
+            .replace(
+                "    fn as_mut(&mut self) -> &mut [T; N] {\n        &mut self.0\n    }",
+                "    fn as_mut(&mut self) -> &mut [T; N] {\n        unsafe { &mut *(&mut self.0 as *mut _ as *mut [T; N]) }\n    }",
+            )
+            .replace(
+                "    fn borrow(&self) -> &[T; N] {\n        &self.0\n    }",
+                "    fn borrow(&self) -> &[T; N] {\n        unsafe { &*(&self.0 as *const _ as *const [T; N]) }\n    }",
+            )
+            .replace(
+                "    fn borrow_mut(&mut self) -> &mut [T; N] {\n        &mut self.0\n    }",
+                "    fn borrow_mut(&mut self) -> &mut [T; N] {\n        unsafe { &mut *(&mut self.0 as *mut _ as *mut [T; N]) }\n    }",
+            )
+            .replace(
+                "    fn from(arr: [T; N]) -> Array<T, U> {\n        Array(arr)\n    }",
+                "    fn from(arr: [T; N]) -> Array<T, U> {\n        unsafe { let out = core::mem::transmute_copy::<[T; N], Self>(&arr); core::mem::forget(arr); out }\n    }",
+            )
+            .replace(
+                "    fn from(arr: Array<T, U>) -> [T; N] {\n        arr.0\n    }",
+                "    fn from(arr: Array<T, U>) -> [T; N] {\n        unsafe { let out = core::mem::transmute_copy::<Array<T, U>, [T; N]>(&arr); core::mem::forget(arr); out }\n    }",
+            )
+            .replace("        self.0.eq(other)", "        self.as_slice() == other.as_slice()")
+            .replace("        self.eq(&other.0)", "        self.as_slice() == other.as_slice()");
+    }
+    if out.contains("U: ArraySize<ArrayType<T> = Self>,") {
+        out = out.replace(
+            "U: ArraySize<ArrayType<T> = Self>,",
+            "U: ArraySize, Self: AssocArraySize<Size = U>,",
+        );
+    }
+    if out.contains("BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;") {
+        out = out
+            .replace(
+                "BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;",
+                "BlockBuffer<<S as SmallBlockSizeUser>::_BlockSize, <S as BufferKindUser>::BufferKind>;",
+            )
+            .replace(
+                "impl<T> EagerHash for T\nwhere\n    T: CoreProxy + SmallBlockSizeUser + Digest + Clone,\n    <T as CoreProxy>::Core: HashMarker\n        + UpdateCore\n        + FixedOutputCore\n        + SmallBlockSizeUser<_BlockSize = <T as SmallBlockSizeUser>::_BlockSize>\n        + BufferKindUser<BufferKind = Eager>\n        + Default\n        + Clone,\n{\n    type Core = T::Core;\n}",
+                "impl<T, C> EagerHash for T\nwhere\n    T: CoreProxy<Core = C> + SmallBlockSizeUser + Digest + Clone,\n    C: HashMarker\n        + UpdateCore\n        + FixedOutputCore\n        + SmallBlockSizeUser<_BlockSize = <T as SmallBlockSizeUser>::_BlockSize>\n        + BufferKindUser<BufferKind = Eager>\n        + Default\n        + Clone,\n{\n    type Core = C;\n}",
+            )
+            .replace("    fn compose(core: Self::Core, buffer: Buffer<Self::Core>) -> Self;", "")
+            .replace("    fn decompose(self) -> (Self::Core, Buffer<Self::Core>);", "");
+    }
+    if out.contains("fn compose(core: Self::Core, buffer: $crate::block_api::Buffer<Self::Core>) -> Self {") {
+        out = out.replace(
+            "            fn compose(core: Self::Core, buffer: $crate::block_api::Buffer<Self::Core>) -> Self {\n                Self { core, buffer }\n            }\n            fn decompose(self) -> (Self::Core, $crate::block_api::Buffer<Self::Core>) {\n                let Self { core, buffer } = self;\n                (core, buffer)\n            }",
+            "",
+        );
+    }
+    if out.contains("impl<T, OutSize> BlockSizeUser for CtOutWrapper<T, OutSize>") {
+        out = out
+            .replace(
+                "    type BlockSize = T::BlockSize;",
+                "    type BlockSize = <T as super::SmallBlockSizeUser>::_BlockSize;",
+            )
+            .replace(
+                "        buffer: &mut Buffer<Self>,\n        out: &mut Array<u8, Self::OutputSize>,",
+                "        buffer: &mut block_buffer::BlockBuffer<<T as super::SmallBlockSizeUser>::_BlockSize, T::BufferKind>,\n        out: &mut Array<u8, OutSize>,",
+            );
+    }
+    if out.contains("u64::from_le_bytes(*serialized_block_len.as_ref())")
+        || out.contains("u128::from_le_bytes(*serialized_block_len.as_ref())")
+    {
+        out = out
+            .replace(
+                "u64::from_le_bytes(*serialized_block_len.as_ref())",
+                "u64::from_le_bytes(serialized_block_len.into())",
+            )
+            .replace(
+                "u128::from_le_bytes(*serialized_block_len.as_ref())",
+                "u128::from_le_bytes(serialized_block_len.into())",
+            );
+    }
+    if out.contains("type BlockSize = <<D as EagerHash>::Core as BlockSizeUser>::BlockSize;") {
+        out = out
+            .replace(
+                "type BlockSize = <<D as EagerHash>::Core as BlockSizeUser>::BlockSize;",
+                "type BlockSize = <<D as EagerHash>::Core as digest::block_api::SmallBlockSizeUser>::_BlockSize;",
+            )
+            .replace(
+                "buffer: &mut Buffer<Self>, out: &mut Output<Self>",
+                "buffer: &mut Buffer<D::Core>, out: &mut Output<D::Core>",
+            );
+    }
+    if out.contains("let value_ptr = ptr::addr_of!(*node.value).cast::<T>();") {
+        out = out
+            .replace(
+                "        fn deref(&self) -> &Self::Target {\n            &(into_iter as fn() -> Iter<T>)\n        }",
+                "        fn deref(&self) -> &Self::Target {\n            struct __DgFn<U: Collect>(PhantomData<U>);\n            impl<U: Collect> __DgFn<U> { const F: fn() -> Iter<U> = into_iter; }\n            &__DgFn::<T>::F\n        }",
+            )
+            .replace(
+                "let value_ptr = ptr::addr_of!(*node.value).cast::<T>();",
+                "let value_ptr = (node.value as *const dyn ErasedNode as *const ()).cast::<T>();",
+            );
+    }
+    if out.contains("let hash = phf_shared::hash(&*string_to_add, &static_set.key);") {
+        out = out
+            .replace(
+                "let hash = phf_shared::hash(&*string_to_add, &static_set.key);",
+                "let hash = phf_shared::hash(&string_to_add, &static_set.key);",
+            )
+            .replace(
+                "            f(as_str);\n            Atom::from(&*as_str)",
+                "            f(&mut *as_str);\n            Atom::from(&*as_str)",
+            )
+            .replace(
+                "s[i..].make_ascii_uppercase()",
+                "unsafe { s.as_bytes_mut()[i..].make_ascii_uppercase() }",
+            )
+            .replace(
+                "s[i..].make_ascii_lowercase()",
+                "unsafe { s.as_bytes_mut()[i..].make_ascii_lowercase() }",
+            );
+    }
     if out.contains("pub trait DynamicDataMarker: 'static {") {
         out = out.replace(
             "pub trait DynamicDataMarker: 'static {",
