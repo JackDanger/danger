@@ -24,7 +24,7 @@ cat > "$work/bin/rattle" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = --help ]; then
-  echo "rattle mock --library-crates --target TARGET"
+  echo "rattle mock --library-crates --target TARGET --panic STRATEGY"
   exit 0
 fi
 cmd=$1
@@ -116,6 +116,7 @@ export RATTLE_SOURCES="$work/sources"
 export MIR_LLVM="$work/mir-llvm"
 export MIR_CACHE="$work/cache"
 export CLANG="$work/bin/clang"
+export LLD="$work/bin/clang"
 export MOCK_LOG="$log"
 export MOCK_LINK_LOG="$link_log"
 export DANGER_LLVM_CACHE=off
@@ -205,5 +206,22 @@ run_build "$work/stage8" "$work/out8"
 grep -q 'compile.sh hosted=1 ' "$link_log"
 grep -q "clang --target=x86_64-unknown-linux-gnu -O3 $work/stage8/out/app.hosted.o -Wl,--start-group $work/stage8/native/libfoo.a -lz -Wl,--end-group -lpthread -ldl -lm -o $work/out8" "$link_log"
 [ "$(cat "$work/out8")" = linked-binary ]
+
+# 8. An unwinding build marks every crate, shares nothing with an aborting one and unwinds in LLVM.
+make_stage "$work/stage9" 'pub fn v() -> i32 { 2 }' 'fn main() { let _ = dep::v() + 1; }' '' 'extra'
+run_build "$work/stage9" "$work/out9" --panic-unwind-all
+grep -qx 'mir dep' "$log"
+grep -qx 'mir app' "$log"
+grep -q '^#!\[panic(unwind)\] pub fn v' "$work/stage9/units/dep/src/lib.rs"
+grep -q '^#!\[panic(unwind)\] fn main' "$work/stage9/units/app/src/main.rs"
+grep -q 'args=--unwind ' "$link_log"
+
+# 9. A program with native links cannot unwind.
+make_stage "$work/stage10" 'pub fn v() -> i32 { 2 }' 'fn main() { dep::v(); }'
+printf -- '-lz\n' > "$work/stage10/native-links.txt"
+if run_build "$work/stage10" "$work/out10" --panic-unwind-all 2> "$work/refused"; then
+  echo "expected a native link to refuse unwinding" >&2; exit 1
+fi
+grep -q 'cannot unwind yet' "$work/refused"
 
 echo "test-cargo-cache.sh: ok"
