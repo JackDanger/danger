@@ -2589,10 +2589,15 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         }
     }
     if out.contains("macro_rules! valueset {") {
-        out = out.replace(
-            "    // === base case ===\n    (@ $fields:expr, { $(,)* $(($field:expr, $val:expr)),* $(,)* } $(,)*) => {{\n        &[\n            $((\n                $fields.field($field).as_ref().unwrap_or(&$crate::__macro_support::FAKE_FIELD),\n                $crate::__macro_support::Option::Some(&$val as &dyn $crate::field::Value),\n            ),)*\n        ]\n    }};",
-            "    // === base case ===\n    (@ $fields:expr, { $(,)* $(($field:expr, $val:expr)),* $(,)* } $(,)*) => {\n        &[\n            $((\n                $fields.field($field).as_ref().unwrap_or(&$crate::__macro_support::FAKE_FIELD),\n                $crate::__macro_support::Option::Some(&$val as &dyn $crate::field::Value),\n            ),)*\n        ]\n    };",
-        );
+        out = out
+            .replace(
+                "    // === base case ===\n    (@ $fields:expr, { $(,)* $(($field:expr, $val:expr)),* $(,)* } $(,)*) => {{\n        &[\n            $((\n                $fields.field($field).as_ref().unwrap_or(&$crate::__macro_support::FAKE_FIELD),\n                $crate::__macro_support::Option::Some(&$val as &dyn $crate::field::Value),\n            ),)*\n        ]\n    }};",
+                "    // === base case ===\n    (@ $fields:expr, { $(,)* $(($field:expr, $val:expr)),* $(,)* } $(,)*) => {\n        &[\n            $((\n                $fields.field($field).as_ref().unwrap_or(&$crate::__macro_support::FAKE_FIELD),\n                $crate::__macro_support::Option::Some(&$val as &dyn $crate::field::Value),\n            ),)*\n        ]\n    };",
+            )
+            .replace(
+                "    // === entry ===\n    ($fields:expr, $($kvs:tt)+) => {\n        {\n            #[allow(unused_imports)]\n            // This import statement CANNOT be removed as it will break existing use cases.\n            // See #831, #2332, #3424 for the last times we tried.\n            use $crate::field::{debug, display, Value};\n            $fields.value_set_all($crate::valueset_all!(\n                @ { },\n                $($kvs)+\n            ))\n        }\n    };\n    ($fields:expr,) => {\n        {\n            $fields.value_set_all(&[])\n        }\n    };",
+                "    // === entry ===\n    ($fields:expr, $($kvs:tt)+) => {\n        $fields.value_set_all($crate::valueset_all!(\n            @ { },\n            $($kvs)+\n        ))\n    };\n    ($fields:expr,) => {\n        $fields.value_set_all(&[])\n    };",
+            );
     }
     if out.contains("let headers = HeaderMap::from_httparse(raw.headers)?;") {
         out = out.replace(
@@ -2667,11 +2672,197 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         out = out.replace("Some(crate::util::free_boxed_value::<T>)", "None");
     }
     if out.contains("Some(free_boxed_value::<T>),") {
+        out = out.replace("Some(free_boxed_value::<T>),", "None,");
+    }
+    if out.contains("impl<T: ToSql + ToOwned + ?Sized> ToSql for Cow<'_, T>") {
         out = out
-            .replace("Some(free_boxed_value::<T>),", "None,")
-            .replace("Ok(ToSqlOutput::from(self.as_str()))", "Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))")
-            .replace("Ok(ToSqlOutput::from(self))", "Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))")
-            .replace("Ok(ToSqlOutput::from(self.as_slice()))", "Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))");
+            .replace(
+                "impl<T: ToSql + ToOwned + ?Sized> ToSql for Cow<'_, T> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        self.as_ref().to_sql()\n    }\n}",
+                "impl ToSql for Cow<'_, str> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for Cow<'_, [u8]> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_ref())))\n    }\n}",
+            )
+            .replace("impl<T: ?Sized> ToSql for &'_ T", "impl<T> ToSql for &'_ T")
+            .replace(
+                "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_str()))\n    }\n}\n\nimpl ToSql for str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_slice()))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(&self[..]))\n    }\n}\n\nimpl ToSql for [u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}",
+                "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl ToSql for &[u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::from(self)))\n    }\n}",
+            );
+    }
+    if out.contains("macro_rules! params {") && out.contains("[$(&$param as &dyn $crate::ToSql),+]") {
+        out = out.replace(
+            "    ($($param:expr),+ $(,)?) => {\n        [$(&$param as &dyn $crate::ToSql),+]\n    };",
+            "    ($($param:expr),+ $(,)?) => {\n        &[$(&$param as &dyn $crate::ToSql),+] as &[&dyn $crate::ToSql]\n    };",
+        );
+    }
+    if out.contains("impl<S: ?Sized + Stream + Unpin> Stream for alloc::boxed::Box<S>")
+        && !out.contains("dyn Stream<Item = Item> + Send + Sync")
+    {
+        out = out.replace(
+            "impl<S: ?Sized + Stream + Unpin> Stream for alloc::boxed::Box<S> {",
+            "impl<Item> Stream for Pin<alloc::boxed::Box<dyn Stream<Item = Item> + Send + Sync>> {\n    type Item = Item;\n    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {\n        let inner: &mut Pin<alloc::boxed::Box<dyn Stream<Item = Item> + Send + Sync>> = Pin::get_mut(self);\n        inner.as_mut().poll_next(cx)\n    }\n    fn size_hint(&self) -> (usize, Option<usize>) {\n        Stream::size_hint(&**self)\n    }\n}\n\nimpl<S: ?Sized + Stream + Unpin> Stream for alloc::boxed::Box<S> {",
+        );
+    }
+    if out.contains("self.kind.eq(kind)") && out.contains("Context") {
+        out = out.replace("self.kind.eq(kind)", "(self.kind == *kind)");
+    }
+    if out.contains("nodes.get(node_key)") && out.contains("definition") {
+        out = out.replace("nodes.get(node_key)", "nodes.get(&node_key.to_owned())");
+    }
+    if out.contains("edges.get(key)") && out.contains("source_key") {
+        out = out.replace("edges.get(key)", "edges.get(&key.to_owned())");
+    }
+    if out.contains("#[derive(Debug)]\npub struct ManagedAgentGraph") {
+        out = out.replace(
+            "#[derive(Debug)]\npub struct ManagedAgentGraph",
+            "impl std::fmt::Debug for ManagedAgentGraph {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.debug_struct(\"ManagedAgentGraph\").finish_non_exhaustive()\n    }\n}\npub struct ManagedAgentGraph",
+        );
+    }
+    if out.contains("ToOwned::to_owned,") && out.contains("cron") {
+        out = out.replace("ToOwned::to_owned,", "|s: &str| s.to_owned(),");
+    }
+    if out.contains("std::lang::rust::collections::LooseEquivalent::<K>::hash(&k, &mut state);") {
+        out = out.replace(
+            "    Q: std::lang::rust::collections::LooseEquivalent<K>,\n{\n        let mut state = self.map.hash_builder.build_hasher();\n        std::lang::rust::collections::LooseEquivalent::<K>::hash(&k, &mut state);",
+            "    Q: std::lang::rust::collections::LooseEquivalent<K> + Hash,\n{\n        let mut state = self.map.hash_builder.build_hasher();\n        Hash::hash(&k, &mut state);",
+        );
+    }
+    if out.contains("fn partition_result<A, B, T, E>(self) -> (A, B)") {
+        out = out.replace(
+            "        self.partition_map(|r| match r {\n            Ok(v) => Either::Left(v),\n            Err(v) => Either::Right(v),\n        })",
+            "        let mut a = A::default();\n        let mut b = B::default();\n        for r in self {\n            match r {\n                Ok(v) => a.extend(core::iter::once(v)),\n                Err(v) => b.extend(core::iter::once(v)),\n            }\n        }\n        (a, b)",
+        );
+    }
+    if out.contains("Some(vals[0..k].to_vec())") {
+        out = out.replace(
+            "Some(vals[0..k].to_vec())",
+            "Some((0..k).map(|i| vals[i].clone()).collect())",
+        );
+    }
+    if out.contains("impl<A> DoubleEndedIterator for RepeatN<A>") {
+        out = out.replace(
+            "    #[inline]\n    fn rfold<B, F>(self, init: B, f: F) -> B\n    where\n        F: FnMut(B, Self::Item) -> B,\n    {\n        self.fold(init, f)\n    }\n",
+            "",
+        );
+    }
+    if out.contains("impl<T, U> DoubleEndedIterator for ZipLongest<T, U>") {
+        if let (Some(i1), Some(i2)) = (
+            out.find("    fn rfold<B, F>"),
+            out.find("}\n\nimpl<T, U> ExactSizeIterator"),
+        ) {
+            if i1 < i2 {
+                out.replace_range(i1..i2, "");
+            }
+        }
+    }
+    if out.contains("pub trait Counter:\n    TryFrom<i32>") {
+        out = out.replace(
+            "pub trait Counter:\n    TryFrom<i32>\n    + TryFrom<u32>\n    + TryFrom<u64>\n    + TryFrom<u128>\n    + TryFrom<usize>\n    + TryInto<i32>\n    + TryInto<u32>\n    + TryInto<u64>\n    + TryInto<u128>\n    + TryInto<usize>\n{\n}",
+            "pub trait Counter:\n    TryFrom<i32>\n    + TryFrom<u32>\n    + TryFrom<u64>\n    + TryFrom<u128>\n    + TryFrom<usize>\n    + TryInto<i32>\n    + TryInto<u32>\n    + TryInto<u64>\n    + TryInto<u128>\n    + TryInto<usize>\nwhere\n    <Self as TryFrom<i32>>::Error: Drop,\n    <Self as TryFrom<u32>>::Error: Drop,\n    <Self as TryFrom<u64>>::Error: Drop,\n    <Self as TryFrom<u128>>::Error: Drop,\n    <Self as TryFrom<usize>>::Error: Drop,\n    <Self as TryInto<i32>>::Error: Drop,\n    <Self as TryInto<u32>>::Error: Drop,\n    <Self as TryInto<u64>>::Error: Drop,\n    <Self as TryInto<u128>>::Error: Drop,\n    <Self as TryInto<usize>>::Error: Drop,\n{\n}",
+        );
+    }
+    if out.contains("impl<'a, BS, BK> BlockBackend for Backend<'a, BS, BK>") {
+        if let Some(i1) = out.find("    #[inline(always)]\n    fn proc_par_blocks(") {
+            if let Some(i2) = out[i1..].find("\n}\n") {
+                out.replace_range(i1..i1 + i2, "");
+            }
+        }
+    }
+    if out.contains("self.map_input(ToOwned::to_owned)") {
+        out = out.replace("self.map_input(ToOwned::to_owned)", "self.map_input(|i| i.to_owned())");
+    }
+    if out.contains("map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ())") {
+        out = out.replace(
+            "  recognize(\n    tuple((\n      opt(alt((char('+'), char('-')))),\n      alt((\n        map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ()),\n        map(tuple((char('.'), digit1)), |_| ())\n      )),\n      opt(tuple((\n        alt((char('e'), char('E'))),\n        opt(alt((char('+'), char('-')))),\n        cut(digit1)\n      )))\n    ))\n  )(input)",
+            "  let i = input.clone();\n  let (i, _) = opt(alt((char('+'), char('-'))))(i)?;\n  let (i, _) = match tuple((digit1, opt(pair(char('.'), opt(digit1)))))(i.clone()) {\n    Ok((rem, _)) => (rem, ()),\n    Err(crate::Err::Error(_)) => {\n      let (rem, _) = tuple((char('.'), digit1))(i)?;\n      (rem, ())\n    }\n    Err(e) => return Err(e),\n  };\n  let (i, _) = opt(tuple((\n    alt((char('e'), char('E'))),\n    opt(alt((char('+'), char('-')))),\n    cut(digit1)\n  )))(i)?;\n  let index = input.offset(&i);\n  Ok((i, input.slice(..index)))",
+        );
+    }
+    if out.contains("( $self_:ident, mut $inner:ident => { $($stmt:stmt)* } ) => {") {
+        out = out
+            .replace(
+                "( $self_:ident, mut $inner:ident => { $($stmt:stmt)* } ) => {",
+                "( $self_:ident, mut $inner:ident => { $($stmt:tt)* } ) => {",
+            )
+            .replacen(
+                "    fn call(&mut self, req: Request<B>) -> Self::Future {\n        self.router.call(req)\n    }",
+                "    fn call(&mut self, req: Request<B>) -> Self::Future {\n        <Router as Service<Request<B>>>::call(self.router, req)\n    }",
+                1,
+            )
+            .replacen(
+                "    fn call(&mut self, req: Request<B>) -> Self::Future {\n        self.router.call(req)\n    }",
+                "    fn call(&mut self, req: Request<B>) -> Self::Future {\n        <Router as Service<Request<B>>>::call(&mut self.router, req)\n    }",
+                1,
+            );
+    }
+    if out.contains("self.into_route(state).call(request)") {
+        out = out
+            .replace(
+                "self.into_route(state).call(request)",
+                "tower_service::Service::call(&mut self.into_route(state), request)",
+            )
+            .replace(
+                "(self.layer)(self.inner.into_route(state)).call(request)",
+                "tower_service::Service::call(&mut (self.layer)(self.inner.into_route(state)), request)",
+            );
+    }
+    if out.contains("let svc = self.layer.layer(svc);") {
+        out = out.replace(
+            "let svc = self.layer.layer(svc);",
+            "let svc = tower_layer::Layer::layer(&self.layer, svc);",
+        );
+    }
+    if out.contains("let endpoint = Endpoint::Route(Route::new(layer.layer(svc)));") {
+        out = out.replace(
+            "let endpoint = Endpoint::Route(Route::new(layer.layer(svc)));",
+            "let endpoint = Endpoint::Route(Route::new(tower_layer::Layer::layer(&layer, svc)));",
+        );
+    }
+    if out.contains("let layer_fn = move |svc| Route::new(layer.layer(svc));") {
+        out = out.replace(
+            "let layer_fn = move |svc| Route::new(layer.layer(svc));",
+            "let layer_fn = move |svc| Route::new(tower_layer::Layer::layer(&layer, svc));",
+        );
+    }
+    if out.contains("Extension(self.clone()).layer(inner)") && out.contains("MockConnectInfo") {
+        out = out.replace(
+            "Extension(self.clone()).layer(inner)",
+            "Extension(ConnectInfo(self.0.clone())).layer(inner)",
+        );
+    }
+    if out.contains("let tower_service = make_service\n        .call(IncomingStream {") {
+        out = out.replace(
+            "    let tower_service = make_service\n        .call(IncomingStream {\n            io: &io,\n            remote_addr,\n        })\n        .await",
+            "    let call_fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, Infallible>> + Send + '_>> = Box::pin(make_service.call(IncomingStream {\n        io: &io,\n        remote_addr,\n    }));\n    let tower_service = call_fut.await",
+        );
+    }
+    if out.contains("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}") {
+        out = out
+            .replace("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}", "impl<T: ToSocketAddrs> ToSocketAddrs for &T {}")
+            .replace("    T: sealed::ToSocketAddrsPriv + ?Sized,", "    T: sealed::ToSocketAddrsPriv,")
+            .replace("    impl ToSocketAddrs for str {}", "    impl ToSocketAddrs for &str {}")
+            .replace("    impl sealed::ToSocketAddrsPriv for str {", "    impl sealed::ToSocketAddrsPriv for &str {")
+            .replace("            let s = self.to_owned();", "            let s = (*self).to_owned();");
+    }
+    if out.contains("pub(crate) async fn client_handshake<F, S>(") && out.contains("ServerHandshake<AllowStd<S>, C>") {
+        if let (Some(i1), Some(i2)) = (
+            out.find("#[cfg(feature = \"handshake\")]\npub(crate) async fn client_handshake<F, S>("),
+            out.find("\n#[cfg(feature = \"handshake\")]\nimpl<Role, F, S> Future for StartedHandshakeFuture"),
+        ) {
+            if i1 < i2 {
+                out.replace_range(
+                    i1..i2,
+                    "#[cfg(feature = \"handshake\")]\npub(crate) async fn client_handshake_direct<R, S>(\n    request: R,\n    stream: S,\n    config: Option<tungstenite::protocol::WebSocketConfig>,\n) -> Result<(WebSocketStream<S>, Response), tungstenite::Error>\nwhere\n    R: tungstenite::client::IntoClientRequest + Unpin,\n    S: AsyncRead + AsyncWrite + Unpin,\n{\n    let mut req = Some(request);\n    let mut stream = Some(stream);\n    let mut mid: Option<WsHandshake<ClientHandshake<AllowStd<S>>>> = None;\n    let (ws, resp) = std::future::poll_fn(move |ctx| {\n        if let Some(mut m) = mid.take() {\n            SetWaker::set_waker(m.get_mut().get_mut(), ctx.waker());\n            match m.handshake() {\n                Ok(res) => return Poll::Ready(Ok(res)),\n                Err(Error::Interrupted(m2)) => { mid = Some(m2); return Poll::Pending; }\n                Err(Error::Failure(e)) => return Poll::Ready(Err(e)),\n            }\n        }\n        let s = AllowStd::new(stream.take().expect(\"polled after completion\"), ctx.waker());\n        let r = match req.take().expect(\"polled after completion\").into_client_request() {\n            Ok(r) => r,\n            Err(e) => return Poll::Ready(Err(e)),\n        };\n        let cli = match ClientHandshake::start(s, r, config) {\n            Ok(c) => c,\n            Err(e) => return Poll::Ready(Err(e)),\n        };\n        match cli.handshake() {\n            Ok(res) => Poll::Ready(Ok(res)),\n            Err(Error::Interrupted(m2)) => { mid = Some(m2); Poll::Pending }\n            Err(Error::Failure(e)) => Poll::Ready(Err(e)),\n        }\n    }).await?;\n    Ok((WebSocketStream::new(ws), resp))\n}\n\n#[cfg(feature = \"handshake\")]\npub(crate) async fn server_handshake_direct<S, C>(\n    stream: S,\n    callback: C,\n    config: Option<tungstenite::protocol::WebSocketConfig>,\n) -> Result<WebSocketStream<S>, tungstenite::Error>\nwhere\n    S: AsyncRead + AsyncWrite + Unpin,\n    C: Callback + Unpin,\n{\n    let mut stream = Some(stream);\n    let mut cb = Some(callback);\n    let mut mid: Option<WsHandshake<ServerHandshake<AllowStd<S>, C>>> = None;\n    let ws = std::future::poll_fn(move |ctx| {\n        if let Some(mut m) = mid.take() {\n            SetWaker::set_waker(m.get_mut().get_mut(), ctx.waker());\n            match m.handshake() {\n                Ok(res) => return Poll::Ready(Ok(res)),\n                Err(Error::Interrupted(m2)) => { mid = Some(m2); return Poll::Pending; }\n                Err(Error::Failure(e)) => return Poll::Ready(Err(e)),\n            }\n        }\n        let s = AllowStd::new(stream.take().expect(\"polled after completion\"), ctx.waker());\n        let c = cb.take().expect(\"polled after completion\");\n        match tungstenite::accept_hdr_with_config(s, c, config) {\n            Ok(res) => Poll::Ready(Ok(res)),\n            Err(Error::Interrupted(m2)) => { mid = Some(m2); Poll::Pending }\n            Err(Error::Failure(e)) => Poll::Ready(Err(e)),\n        }\n    }).await?;\n    Ok(WebSocketStream::new(ws))\n}\n",
+                );
+            }
+        }
+    }
+    if out.contains("handshake::client_handshake(stream, move |allow_std|") {
+        out = out
+            .replace(
+                "    let f = handshake::client_handshake(stream, move |allow_std| {\n        let request = request.into_client_request()?;\n        let cli_handshake = ClientHandshake::start(allow_std, request, config)?;\n        cli_handshake.handshake()\n    });\n    f.await.map_err(|e| match e {\n        HandshakeError::Failure(e) => e,\n        e => WsError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),\n    })",
+                "    handshake::client_handshake_direct(request, stream, config).await",
+            )
+            .replace(
+                "    let f = handshake::server_handshake(stream, move |allow_std| {\n        tungstenite::accept_hdr_with_config(allow_std, callback, config)\n    });\n    f.await.map_err(|e| match e {\n        HandshakeError::Failure(e) => e,\n        e => WsError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),\n    })",
+                "    handshake::server_handshake_direct(stream, callback, config).await",
+            );
     }
     if out.contains("BLOCK_ELEMENTS.contains(tag)") {
         out = out.replace(
