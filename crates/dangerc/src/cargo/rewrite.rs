@@ -2692,12 +2692,12 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "    ($($param:expr),+ $(,)?) => {\n        &[$(&$param as &dyn $crate::ToSql),+] as &[&dyn $crate::ToSql]\n    };",
         );
     }
-    if out.contains("impl<S: ?Sized + Stream + Unpin> Stream for alloc::boxed::Box<S>")
-        && !out.contains("dyn Stream<Item = Item> + Send + Sync")
+    if out.contains("impl<S: ?Sized + Stream + Unpin> Stream for Box<S> {")
+        && !out.contains("dyn Stream<Item = __DgItem> + Send + Sync")
     {
         out = out.replace(
-            "impl<S: ?Sized + Stream + Unpin> Stream for alloc::boxed::Box<S> {",
-            "impl<Item> Stream for Pin<alloc::boxed::Box<dyn Stream<Item = Item> + Send + Sync>> {\n    type Item = Item;\n    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {\n        let inner: &mut Pin<alloc::boxed::Box<dyn Stream<Item = Item> + Send + Sync>> = Pin::get_mut(self);\n        inner.as_mut().poll_next(cx)\n    }\n    fn size_hint(&self) -> (usize, Option<usize>) {\n        Stream::size_hint(&**self)\n    }\n}\n\nimpl<S: ?Sized + Stream + Unpin> Stream for alloc::boxed::Box<S> {",
+            "impl<S: ?Sized + Stream + Unpin> Stream for Box<S> {",
+            "impl<'__dg, __DgItem> Stream for Pin<alloc::boxed::Box<dyn Stream<Item = __DgItem> + Send + Sync + '__dg>> {\n    type Item = __DgItem;\n    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {\n        self.get_mut().as_mut().poll_next(cx)\n    }\n    fn size_hint(&self) -> (usize, Option<usize>) {\n        Stream::size_hint(&**self)\n    }\n}\n\nimpl<S: ?Sized + Stream + Unpin> Stream for Box<S> {",
         );
     }
     if out.contains("self.kind.eq(kind)") && out.contains("Context") {
