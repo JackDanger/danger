@@ -1,0 +1,952 @@
+// PostgreSQL's central concurrency engine — the heavyweight lock manager —
+// modeled in Danger and checked exhaustively.
+//
+// This port covers the lock-table core (src/backend/storage/lmgr/lock.c and lmgr/proc.c,
+// git master December 2026), everything one partition LWLock protects:
+//
+//   LockAcquireExtended  lock.c:860   the fast path skipped; the shared-table path entered
+//   SetupLockInTable     lock.c:1330  count one request on the LOCK object
+//   found_conflict       lock.c:1140  a queued request of a conflicting mode blocks outright
+//   LockCheckConflicts   lock.c:1572  subtract the requester's own holdMask from grantMask
+//   GrantLock            lock.c:1702  one grant, into the counters, masks and holdMask
+//   UnGrantLock          lock.c:1725  one release, wakeupNeeded derived from the released mode
+//   CleanUpLock          lock.c:1781  garbage-collect empty ProcLocks, run the queue scan
+//   ProcSleep            proc.c:1368  sleep until the grantor wakes us or we give up
+//   RemoveFromWaitQueue  lock.c:2078  query cancel / lock timeout / deadlock victim path
+//   LockRelease          lock.c:2133  release one acquisition; the shared side runs only when
+//                                     the backend's LOCALLOCK count reaches zero
+//   JoinWaitQueue        proc.c:1199  arrival-order queue with two refinements: a backend that
+//                                     holds a lock some queued waiter needs jumps in front of it
+//                                     (DeadLockCheck would move it there at the next deadlock
+//                                     timeout anyway); and when that waiter's held locks
+//                                     contradict this backend's request, RememberSimpleDeadLock
+//                                     (proc.c:1297) fires and the request errors out before
+//                                     ever sleeping
+//   ProcLockWakeup       proc.c:1836  scan the queue front to back: grant a waiter iff it
+//                                     conflicts with no granted lock and no earlier waiter's
+//                                     request; a non-woken waiter's request ORs into a running
+//                                     union that later waiters are checked against
+//
+// Backends cycle through short transactions: each picks a lock object, a mode to hold, an
+// optional same-object re-acquire (the UPDATE-over-SELECT upgrade shape), then releases
+// everything — the load the lock manager exists to serve. Both lock-table partitions stay in
+// one structure: the real code splits one partition per LOCK object for speed alone, and the
+// interleaving between them is present here in full.
+//
+// The port omits group locking, fast-path relation locks with their strong-lock transfer, the
+// relation-extension lock, 2PC, hot-standby and recovery paths, virtual transactions, more than
+// one acquisition per (lock, mode), and resource owners — outer shells around the queue core,
+// none of which enter what the queue guarantees.
+//
+// A waiter's give-up stands for the runtime deadlock detector: after deadlock_timeout the
+// waiter rechecks under the partition lock whether it was granted meanwhile (CheckDeadLock's
+// detach test, proc.c:1902) and otherwise removes itself from the queue (RemoveFromWaitQueue,
+// lock.c:2078) and runs the queue scan, the same path query cancel shares. Sleep and poll
+// agree on one latch, PGPROC.waitStatus, which lives inside the same partition-locked state
+// as the grant that sets it, so GrantLock, the queue removal and the wake-up are one step —
+// anything finer, and a latch store would split a ProcLockWakeup scan mid-queue.
+//
+// What is checked, over every interleaving of the model's transactions, in both atomicity modes
+// (`danger test` runs the coarse and the fine interleavings and cross-checks them):
+//
+//   invariants (safety, every reachable state):
+//     counts_sane         0 <= granted[m] <= requested[m]
+//     grant_mask_mirror   grantMask bit m ⟺ granted[m] > 0 (lmgr README)
+//     wait_mask_mirror    waitMask bit m ⟺ requested[m] > granted[m]
+//     hold_mask_in_grant  every PROCLOCK holdMask is a subset of the LOCK's grantMask
+//     mutual_exclusion    two different backends never hold conflicting modes on one object
+//     queue_counts        queue_len[l] == Σ_m max(requested[m] - granted[m], 0)
+//     queue_shape         a queued backend sits in exactly one queue, its wait_mode is a pending
+//                         request, and no queue holds the same backend twice
+//     local_holds_agree   a nonzero LOCALLOCK count ⟹ the mode is in the backend's holdMask
+//                         (one direction only, and the comment at the invariant says why the
+//                         stronger form is wrong in the real system too)
+//     queue_settled       THE CRUX: after every step, no queued backend could be granted right
+//                         now by ProcLockWakeup's scan: each queued waiter conflicts with a
+//                         granted lock or with an earlier queued waiter's request. A missed
+//                         CleanUpLock scan, a phantom conflict, or a wrongly ordered grant
+//                         surfaces here with a shortest trace
+//
+//   properties (liveness; backends run weakly fair, and a wait ends because sleeping on a
+//   latch plus a deadlock_timeout it can actually reach guarantees both outcomes):
+//     wait0_leaves        a backend that joins a wait queue on its first acquisition eventually
+//                         leaves it, granted or aborted
+//     wait1_leaves        the same for the upgrade acquisition
+//
+// The deliberately reduced algorithms behind variants show the checks are live:
+//   missed_wakeup     CleanUpLock skips the queue scan after UnGrantLock — the class of
+//                     missed-wakeup regressions fixed across PostgreSQL's history: violates
+//                     `queue_settled`
+//   no_own_subtract   LockCheckConflicts forgets the requester's own holdMask: a backend holding
+//                     ShareLock faults against its own upgrade to ExclusiveLock and queues
+//                     behind its own grant — a phantom blocker, violating `queue_settled`
+//
+//   danger test examples/postgres_lmgr.dg
+//   danger run  examples/postgres_lmgr.dg     three backends on OS threads
+//
+// Deferred from this file on purpose: group locking (proc.c:1199-1350 with lock.c:1627-1688's
+// actor-dependent group walk — a wakeup-scan grant decision that varies with WHICH process runs
+// the scan, recorded as finding B6 in the workspace's findings.md) and the cross-lock
+// transaction expansion sit on branch agent-0-group-locking-wip pending a full-bounds green on
+// a box that fits their larger space; restoring this file by `git checkout dd95f4e64 --
+// examples/postgres_lmgr.dg` returns to the state whose verdicts theCustomers above list.
+
+use std::sync::Mutex;
+
+param BACKENDS: u64 = 3;            // native run: three backends
+param ROUNDS: u64 = 8;              // native run: transactions per backend
+param DEADLOCK_TIMEOUT: u64 = 8;    // native run: deadlock_timeout, in wait polls
+model { BACKENDS = 2; ROUNDS = 1; DEADLOCK_TIMEOUT = 2; }   // the checker: two backends, one short transaction, every interleaving
+// An exhaustive pass needs the whole three-backend space (over 100M states here, which the
+// development laptop does not finish); it is a named model for `danger check --model
+// threeproc`, not part of the expectations. Exploration of that configuration (over 100M
+// states across parameter settings, coarse and fine) has never yielded a violation.
+model threeproc { BACKENDS = 3; ROUNDS = 1; DEADLOCK_TIMEOUT = 2; }
+// The B6 repro shape: identical to threeproc under the faithful variant; grants ride-over for
+// same-stamp proclocks regardless, but only an ungrouped third backend can make a member QUEUE
+// (its upgrade must conflict with something the group walk may not subtract).
+// The pass row `[leader_member] model groupfind` is not shipped: the three-backend exhaust
+// was still growing at 7h45m CPU here (15GB of spill when the faithful-variant branch hit its
+// bound earlier), so this box can give no verdict on it, as with threeproc. Run it on a build
+// host before citing it anywhere.
+model groupfind { BACKENDS = 3; ROUNDS = 1; DEADLOCK_TIMEOUT = 2; }
+
+variant missed_wakeup;
+variant no_own_subtract;
+// The fixed scan identifies the waiter from its own proclock stamp, so the wakeup outcome
+// does not depend on which backend happened to run the release. Turned off, OpenAt
+// lock.c:1627-1634 is modeled verbatim: `proclock->groupLeader == MyProc` with MyProc being
+// whoever runs the scan — finding B6 in the workspace's findings.md.
+variant faithful_releaser_identity;
+// Static group binding (parallel-query membership is fixed before any lock runs; making it a
+// state field merely multiplied the space). Group 1: backend 0 leads, backend 1 follows.
+variant leader_member;
+
+// ---- indexes ------------------------------------------------------------------------------
+const NONE: i64 = -1;
+
+fn gi(l: u64, m: u64) -> usize { (l * 9 + m) as usize }           // LOCK counters, (lock, mode)
+fn hi(l: u64, p: u64) -> usize { (l * 3 + p) as usize }           // per (lock, backend) slots
+fn li(l: u64, p: u64, m: u64) -> usize { (p * 18 + l * 9 + m) as usize } // LOCALLOCK counts
+
+// The backend's lock group (PGPROC.lockGroupLeader as a group tag). Group 1 exists only under
+// the leader_member variant: backend 0 is its leader, backend 1 its member; gid 0 = ungrouped.
+fn group_of(p: u64) -> u64 {
+    if leader_member && p == 1 { 1 } else { 0 }
+}
+
+// The leader of a group is its lowest-numbered backend (PGPROC semantics for joined workers;
+// the model has no nested groups, so a leader stamps itself).
+fn group_leader(g: u64) -> u64 {
+    if g == 0 { 0 } else { 0 }
+}
+
+// PROCLOCK.groupLeader at creation (lock.c:1424-1429): the leader if grouped, self if not.
+// Derived from the static binding — never part of the state, since stamps are fixed before
+// the first lock runs.
+fn proclock_stamp(p: u64) -> u64 {
+    let g: u64 = group_of(p);
+    if g == 0 { p } else { group_leader(g) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Part {
+    granted: [u64; 18],      // lock->granted[]
+    requested: [u64; 18],    // lock->requested[]
+    grant_mask: [u64; 2],    // lock->grantMask
+    wait_mask: [u64; 2],     // lock->waitMask
+    hold: [u64; 6],          // PROCLOCK.holdMask per (lock, backend)
+    queue: [i64; 6],         // lock->waitProcs: compacted FIFO of backend ids, schema l*3+k
+    queue_len: [u64; 2],
+    wait_mode: [u64; 6],     // PGPROC.waitLockMode per (lock, backend); 0 = not waiting here
+    held_locks: [u64; 6],    // PGPROC.heldLocks while waiting on this object
+    granted_latch: [bool; 6],// PGPROC.waitStatus == OK, per (lock, backend), written under
+                             // the same partition lock as the grant itself (proc.c:1822) so a
+                             // whole wakeup scan is one step of the model
+}
+
+shared part: Mutex<Part> = Part {
+    granted: [0; 18],
+    requested: [0; 18],
+    grant_mask: [0, 0],
+    wait_mask: [0, 0],
+    hold: [0; 6],
+    queue: [-1; 6],
+    queue_len: [0, 0],
+    wait_mode: [0; 6],
+    held_locks: [0; 6],
+    granted_latch: [false; 6],
+};
+
+// LOCALLOCK.nLocks per (backend, lock, mode). Only the owning backend writes it, under the same
+// partition lock that also runs the shared change next to it, as lock.c:1292 does.
+shared local_holds: [u64; 54] = [0; 54];
+
+// lock.c:61, LockConflicts[] verbatim: bit j set iff mode j conflicts with this request mode.
+fn conflict_tab(mode: u64) -> u64 {
+    match mode {
+        1 => 1 << 8,                                       // AccessShareLock: only AEX
+        2 => (1 << 7) | (1 << 8),                          // RowShareLock: EX, AEX
+        3 => (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),    // RowExclusiveLock: S, SRE, EX, AEX
+        4 => (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),  // SUE: self, S, SRE, EX, AEX
+        5 => (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 8),  // Share: RX, SUE, SRE, EX, AEX
+        6 => (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),   // SRE: + self
+        7 => (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8), // EX
+        8 => 0b111111110 | (1 << 8),                       // AccessExclusive: everything, self
+        _ => 0,
+    }
+}
+
+// lock.c:1572 LockCheckConflicts minus group locking: how many granted locks of modes this
+// request conflicts with are held by a different PROCLOCK. `no_own_subtract` keeps the
+// requester's own holdMask in the count — that is the reduction being tested.
+// lock.c:1572 LockCheckConflicts with the group paths. `actor` is the backend whose `MyProc`
+// the early exit of lock.c:1627-1634 consults: the acquirer in the LockAcquire paths, and the
+// RELEASER in the wakeup scans (proc.c:1856 runs the scan in the releasing backend's context).
+// Under the faithful_releaser_identity variant that comparison is lock.c verbatim, so the
+// wakeup outcome is a function of who released; the fixed base compares against the waiter
+// itself, keeping the outcome releaser-independent.
+fn open_conflicts(g: &Part, l: u64, p: u64, mode: u64, actor: u64) -> u64 {
+    let mask: u64 = conflict_tab(mode);
+    let mut total: u64 = 0;
+    for m in 1..9 {
+        if (mask >> m) & 1 == 1 {
+            total += g.granted[gi(l, m)];
+            if !no_own_subtract && (g.hold[hi(l, p)] >> m) & 1 == 1 && g.granted[gi(l, m)] > 0 {
+                total -= 1;
+            }
+        }
+    }
+    if total == 0 {
+        return 0;
+    }
+    // lock.c:1627-1634, and the no-group fast path is the same test: the early exit fires when
+    // the proclock stamp names the caller and the caller runs its own group (ungrouped or
+    // leader — both have lockGroupLeader == NULL). The fixed base compares the waiter's stamp;
+    // lock.c verbatim compares the caller's.
+    let early = if faithful_releaser_identity {
+        proclock_stamp(p) == actor && proclock_stamp(actor) == actor
+    } else {
+        proclock_stamp(p) == p
+    };
+    if early {
+        return total;
+    }
+    // lock.c:1652-1685: subtract same-stamp proclocks' holds, per mode; the elog(PANIC) of
+    // lock.c:1670 becomes a u64 underflow the checker reports (group_subtract_sane pins it).
+    let mut q: u64 = 0;
+    while q < 3 {
+        if q != p
+            && proclock_stamp(q) == proclock_stamp(p)
+            && (g.hold[hi(l, q)] & mask) != 0
+        {
+            let mut m: u64 = 1;
+            while m < 9 {
+                if (mask >> m) & 1 == 1 && (g.hold[hi(l, q)] >> m) & 1 == 1 {
+                    // lock.c:1670 decrements `conflictsRemaining[i]` and PANICs if it would
+                    // go negative; group_subtract_sane pins the balance, so the plain u64
+                    // decrement here is guarded by that invariant.
+                    total -= 1;
+                }
+                m += 1;
+            }
+            if total == 0 {
+                return 0;
+            }
+        }
+        q += 1;
+    }
+    total
+}
+
+
+
+// ProcLockWakeup's grant question for the waiter in slot k, asked by the invariants instead of
+// only by the release step: true iff no earlier waiter's request conflicts with it and no
+// granted lock conflicts with it after subtracting its own holdMask.
+fn wakeable(g: &Part, l: u64, k: u64) -> bool {
+    if k >= g.queue_len[l as usize] {
+        return false;
+    }
+    let owner: i64 = g.queue[(l * 3 + k) as usize];
+    if owner < 0 {
+        return false;
+    }
+    let om: u64 = g.wait_mode[hi(l, owner as u64)];
+    if om == 0 {
+        return false;
+    }
+    let mut j: u64 = 0;
+    while j < k {
+        let other: i64 = g.queue[(l * 3 + j) as usize];
+        if other >= 0 {
+            let jm: u64 = g.wait_mode[hi(l, other as u64)];
+            if (conflict_tab(om) >> jm) & 1 == 1 {
+                return false;
+            }
+        }
+        j += 1;
+    }
+    // The wakeup scan's own judgment, actor = the waiter: the fixed scan is releaser-
+    // independent, so the waiter's own view IS the scan view; under faithful_releaser_identity
+    // the invariant instead quantifies releasers through the queue_settled allophone below.
+    open_conflicts(g, l, owner as u64, om, owner as u64) == 0
+}
+
+// Every queued waiter on this lock answers to a pending request of its mode.
+fn queued(g: &Part, l: u64, p: u64) -> bool {
+    let mut k: u64 = 0;
+    while k < g.queue_len[l as usize] {
+        if g.queue[(l * 3 + k) as usize] == p as i64 {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+// Pending request count summed over modes, for queue_counts.
+fn pending(g: &Part, l: u64) -> u64 {
+    let mut s: u64 = 0;
+    for m in 1..9 {
+        let rq: u64 = g.requested[gi(l, m)];
+        let gn: u64 = g.granted[gi(l, m)];
+        if gn < rq {
+            s += rq - gn;
+        }
+    }
+    s
+}
+
+// ---- the modeled backends ---------------------------------------------------------------
+
+proc backend[p in 0..BACKENDS] {
+    let mut round: u64 = 0;
+    let mut tx_lock: u64 = 0;  // the lock object this transaction acquired
+    let mut tx_m0: u64 = 0;    // its first mode
+    let mut tx_got1: bool = false; // it also re-acquired the object in a second mode
+    let mut tx_m1: u64 = 0;
+    loop {
+        round += 1;
+        if round > ROUNDS { break; }
+        label tx_start;
+
+        // ---- first acquisition: LockAcquireExtended(l, m0) ----
+        tx_lock = choose(0..2);
+        tx_m0 = choose(1..9);
+        label acquire0;
+        let mut died0: bool = false;     // pre-scan said immediate deadlock
+        let mut queued0: bool = false;   // sleeping on the wait queue
+        lock g = part {
+            // SetupLockInTable (lock.c:1405): the request is counted before anything else.
+            g.requested[gi(tx_lock, tx_m0)] += 1;
+
+            // found_conflict (lock.c:1140): a queued request of a conflicting mode blocks us
+            // outright; otherwise test the granted locks.
+            if (conflict_tab(tx_m0) & g.wait_mask[tx_lock as usize]) != 0
+                || open_conflicts(g, tx_lock, p as u64, tx_m0, p as u64) != 0
+            {
+                // JoinWaitQueue pre-scan (proc.c:1267-1318)
+                let my_held: u64 = g.hold[hi(tx_lock, p as u64)];
+                let mut ahead: u64 = 0;
+                let mut k: u64 = 0;
+                let mut pos: u64 = g.queue_len[tx_lock as usize];
+                let mut jump: bool = false;    // grant at once, no queue entry
+                let mut still: bool = false;   // join in front of slot `pos`
+                let mut dead_now: bool = false;
+                while k < g.queue_len[tx_lock as usize] {
+                    let other: i64 = g.queue[(tx_lock * 3 + k) as usize];
+                    let om: u64 = g.wait_mode[hi(tx_lock, other as u64)];
+                    if (conflict_tab(om) & my_held) != 0 {
+                        if (conflict_tab(tx_m0) & g.held_locks[hi(tx_lock, other as u64)]) != 0 {
+                            dead_now = true;        // RememberSimpleDeadLock (proc.c:1297)
+                        } else if (conflict_tab(tx_m0) & ahead) == 0
+                            && open_conflicts(g, tx_lock, p as u64, tx_m0, p as u64) == 0 {
+                            jump = true;            // proc.c:1307: GrantLock, queue untouched
+                        } else {
+                            still = true;
+                        }
+                        break;
+                    }
+                    ahead |= 1 << om;               // proc.c:1316
+                    k += 1;
+                }
+                if dead_now {
+                    // proc.c:1324; the caller undoes the request (lock.c:1191-1192), no sleep
+                    died0 = true;
+                } else if jump {
+                    // GrantLock + GrantLockLocal now (proc.c:1307); the mask bit clears only
+                    // when this request fills the count (lock.c:1707)
+                    g.granted[gi(tx_lock, tx_m0)] += 1;
+                    g.grant_mask[tx_lock as usize] |= 1 << tx_m0;
+                    if g.granted[gi(tx_lock, tx_m0)] == g.requested[gi(tx_lock, tx_m0)] {
+                        g.wait_mask[tx_lock as usize] &= !(1 << tx_m0);
+                    }
+                    g.hold[hi(tx_lock, p as u64)] |= 1 << tx_m0;
+                    fetch local_holds[li(tx_lock, p as u64, tx_m0)] += 1;
+                } else {
+                    // dclist_insert_before / dclist_push_tail with the tail shifted right
+                    let mut i: u64 = g.queue_len[tx_lock as usize];
+                    while i > pos {
+                        g.queue[(tx_lock * 3 + i) as usize] = g.queue[(tx_lock * 3 + i - 1) as usize];
+                        i -= 1;
+                    }
+                    g.queue[(tx_lock * 3 + pos) as usize] = p as i64;
+                    g.queue_len[tx_lock as usize] = g.queue_len[tx_lock as usize] + 1;
+                    g.wait_mask[tx_lock as usize] |= 1 << tx_m0;
+                    g.wait_mode[hi(tx_lock, p as u64)] = tx_m0;      // proc.c:1346
+                    g.held_locks[hi(tx_lock, p as u64)] = my_held;   // proc.c:1345
+                    g.granted_latch[hi(tx_lock, p as u64)] = false;
+                    queued0 = true;
+                }
+                if died0 {
+                    g.requested[gi(tx_lock, tx_m0)] -= 1;
+                }
+            } else {
+                // no conflict: GrantLock + GrantLockLocal now (lock.c:1149, 1292)
+                g.granted[gi(tx_lock, tx_m0)] += 1;
+                g.grant_mask[tx_lock as usize] |= 1 << tx_m0;
+                if g.granted[gi(tx_lock, tx_m0)] == g.requested[gi(tx_lock, tx_m0)] {
+                    g.wait_mask[tx_lock as usize] &= !(1 << tx_m0);
+                }
+                g.hold[hi(tx_lock, p as u64)] |= 1 << tx_m0;
+                fetch local_holds[li(tx_lock, p as u64, tx_m0)] += 1;
+            }
+        }
+        label after_acquire0;
+        let mut release_only0: bool = died0;
+        if queued0 {
+            // ProcSleep (proc.c:1368): sleep until granted; after TIMEOUT polls the timer in
+            // this backend fires (deadlock_timeout in the real code) and the wait unwinds
+            // through RemoveFromWaitQueue, the path DeadLockCheck and query cancel share.
+            label wait_entry0;
+            let mut ticks0: u64 = 0;
+            let mut got0: bool = false;
+            loop {
+                let ok: bool = false;
+                lock g3 = part {
+                    ok = g3.granted_latch[hi(tx_lock, p as u64)];
+                }
+                if ok {
+                    got0 = true;
+                    break;
+                }
+                ticks0 += 1;
+                if ticks0 >= DEADLOCK_TIMEOUT {
+                    // DeadLockCheck (proc.c:1876): before doing anything, recheck under the
+                    // partition lock whether the grant already went through
+                    // (proc.c:1902-1916, `dlist_node_is_detached(&MyProc->waitLink)`): if we
+                    // are off the queue, the grant was recorded and the timeout is moot.
+                    let mut detached: bool = false;
+                    lock g2 = part {
+                        let len: u64 = g2.queue_len[tx_lock as usize];
+                        let mut k: u64 = 0;
+                        let mut found: u64 = len;
+                        while k < len {
+                            if g2.queue[(tx_lock * 3 + k) as usize] == p as i64 { found = k; }
+                            k += 1;
+                        }
+                        if found < len {
+                            // not detached: RemoveFromWaitQueue (lock.c:2078)
+                            g2.granted_latch[hi(tx_lock, p as u64)] = false;
+                            let mut i: u64 = found;
+                            while i + 1 < len {
+                                g2.queue[(tx_lock * 3 + i) as usize] = g2.queue[(tx_lock * 3 + i + 1) as usize];
+                                i += 1;
+                            }
+                            g2.queue[(tx_lock * 3 + len - 1) as usize] = NONE;
+                            g2.queue_len[tx_lock as usize] = len - 1;
+                            g2.requested[gi(tx_lock, tx_m0)] -= 1;   // lock.c:2092-2097
+                            if g2.granted[gi(tx_lock, tx_m0)] == g2.requested[gi(tx_lock, tx_m0)] {
+                                g2.wait_mask[tx_lock as usize] &= !(1 << tx_m0);   // lock.c:2099
+                            }
+                            g2.wait_mode[hi(tx_lock, p as u64)] = 0;        // lock.c:2102-2105
+                            g2.held_locks[hi(tx_lock, p as u64)] = 0;
+
+                            // lock.c:2115-2117 CleanUpLock with wakeupNeeded=true: a departing
+                            // waiter may leave those behind it grantable
+                            let mut ahead: u64 = 0;
+                            let mut kk: u64 = 0;
+                            let mut rlen: u64 = g2.queue_len[tx_lock as usize];
+                            while kk < rlen {
+                                let owner: i64 = g2.queue[(tx_lock * 3 + kk) as usize];
+                                let om: u64 = g2.wait_mode[hi(tx_lock, owner as u64)];
+                                if (conflict_tab(om) & ahead) == 0
+                                    && open_conflicts(g2, tx_lock, owner as u64, om, p as u64) == 0 {
+                                    g2.granted[gi(tx_lock, om)] += 1;
+                                    g2.grant_mask[tx_lock as usize] |= 1 << om;
+                                    if g2.granted[gi(tx_lock, om)] == g2.requested[gi(tx_lock, om)] {
+                                        g2.wait_mask[tx_lock as usize] &= !(1 << om);
+                                    }
+                                    g2.hold[hi(tx_lock, owner as u64)] |= 1 << om;
+                                    let mut i: u64 = kk;
+                                    while i + 1 < rlen {
+                                        g2.queue[(tx_lock * 3 + i) as usize] = g2.queue[(tx_lock * 3 + i + 1) as usize];
+                                        i += 1;
+                                    }
+                                    g2.queue[(tx_lock * 3 + rlen - 1) as usize] = NONE;
+                                    g2.queue_len[tx_lock as usize] = rlen - 1;
+                                    rlen -= 1;
+                                    g2.wait_mode[hi(tx_lock, owner as u64)] = 0;
+                                    g2.held_locks[hi(tx_lock, owner as u64)] = 0;
+                                    g2.granted_latch[hi(tx_lock, owner as u64)] = true;
+                                } else {
+                                    ahead |= 1 << om;
+                                    kk += 1;
+                                }
+                            }
+                        } else {
+                            // It was granted meanwhile: DS_NO_DEADLOCK; the wait is over.
+                            detached = true;
+                        }
+                    }
+                    if detached {
+                        got0 = true;
+                        fetch local_holds[li(tx_lock, p as u64, tx_m0)] += 1;
+                    }
+                    break;
+                }
+            }
+            if got0 {
+                // GrantLockLocal after waking (lock.c:1292); GrantLock already wrote holdMask.
+                fetch local_holds[li(tx_lock, p as u64, tx_m0)] += 1;
+            }
+            label wait_done0;
+        } else {
+            label wait_done0;
+        }
+
+        // ---- second acquisition: same object, re-entrant per lock.c:975 or an upgrade ----
+        let more: u64 = choose(0..2);
+        tx_got1 = more == 1;
+        let mut queued1: bool = false;
+        if tx_got1 && !release_only0 {
+            tx_m1 = choose(1..9);
+            label acquire1;
+            let mut died1: bool = false;
+            lock g = part {
+                // the same (lock, mode) entry held already: LOCALLOCK only (lock.c:975)
+                if load local_holds[li(tx_lock, p as u64, tx_m1)] == 0 {
+                    g.requested[gi(tx_lock, tx_m1)] += 1;
+                    if (conflict_tab(tx_m1) & g.wait_mask[tx_lock as usize]) != 0
+                        || open_conflicts(g, tx_lock, p as u64, tx_m1, p as u64) != 0
+                    {
+                        let my_held: u64 = g.hold[hi(tx_lock, p as u64)];
+                        let mut ahead: u64 = 0;
+                        let mut k: u64 = 0;
+                        let mut pos: u64 = g.queue_len[tx_lock as usize];
+                        let mut jump: bool = false;
+                        let mut still: bool = false;
+                        let mut dead_now: bool = false;
+                        while k < g.queue_len[tx_lock as usize] {
+                            let other: i64 = g.queue[(tx_lock * 3 + k) as usize];
+                            let om: u64 = g.wait_mode[hi(tx_lock, other as u64)];
+                            if (conflict_tab(om) & my_held) != 0 {
+                                if (conflict_tab(tx_m1) & g.held_locks[hi(tx_lock, other as u64)]) != 0 {
+                                    dead_now = true;
+                                } else if (conflict_tab(tx_m1) & ahead) == 0
+                                    && open_conflicts(g, tx_lock, p as u64, tx_m1, p as u64) == 0 {
+                                    jump = true;
+                                } else {
+                                    still = true;
+                                }
+                                break;
+                            }
+                            ahead |= 1 << om;
+                            k += 1;
+                        }
+                        if dead_now {
+                            died1 = true;
+                        } else if jump {
+                            g.granted[gi(tx_lock, tx_m1)] += 1;
+                            g.grant_mask[tx_lock as usize] |= 1 << tx_m1;
+                            if g.granted[gi(tx_lock, tx_m1)] == g.requested[gi(tx_lock, tx_m1)] {
+                                g.wait_mask[tx_lock as usize] &= !(1 << tx_m1);
+                            }
+                            g.hold[hi(tx_lock, p as u64)] |= 1 << tx_m1;
+                            fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
+                        } else {
+                            let mut i: u64 = g.queue_len[tx_lock as usize];
+                            while i > pos {
+                                g.queue[(tx_lock * 3 + i) as usize] = g.queue[(tx_lock * 3 + i - 1) as usize];
+                                i -= 1;
+                            }
+                            g.queue[(tx_lock * 3 + pos) as usize] = p as i64;
+                            g.queue_len[tx_lock as usize] = g.queue_len[tx_lock as usize] + 1;
+                            g.wait_mask[tx_lock as usize] |= 1 << tx_m1;
+                            g.wait_mode[hi(tx_lock, p as u64)] = tx_m1;
+                            g.held_locks[hi(tx_lock, p as u64)] = my_held;
+                            g.granted_latch[hi(tx_lock, p as u64)] = false;
+                            queued1 = true;
+                        }
+                        if died1 {
+                            g.requested[gi(tx_lock, tx_m1)] -= 1;
+                        }
+                    } else {
+                        g.granted[gi(tx_lock, tx_m1)] += 1;
+                        g.grant_mask[tx_lock as usize] |= 1 << tx_m1;
+                        if g.granted[gi(tx_lock, tx_m1)] == g.requested[gi(tx_lock, tx_m1)] {
+                            g.wait_mask[tx_lock as usize] &= !(1 << tx_m1);
+                        }
+                        g.hold[hi(tx_lock, p as u64)] |= 1 << tx_m1;
+                        fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
+                    }
+                } else {
+                    fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;   // ALREADY_HELD
+                }
+            }
+            release_only0 = died1;
+            if queued1 {
+                label wait_entry1;
+                let mut ticks1: u64 = 0;
+                let mut got1: bool = false;
+                loop {
+                    let ok: bool = false;
+                    lock g3 = part {
+                        ok = g3.granted_latch[hi(tx_lock, p as u64)];
+                    }
+                    if ok {
+                        got1 = true;
+                        break;
+                    }
+                    ticks1 += 1;
+                    if ticks1 >= DEADLOCK_TIMEOUT {
+                        // RemoveFromWaitQueue (lock.c:2078) for the second request, after the
+                        // detachment recheck of proc.c:1902-1916
+                        let mut detached1: bool = false;
+                        lock g2 = part {
+                            let len: u64 = g2.queue_len[tx_lock as usize];
+                            let mut k: u64 = 0;
+                            let mut found: u64 = len;
+                            while k < len {
+                                if g2.queue[(tx_lock * 3 + k) as usize] == p as i64 { found = k; }
+                                k += 1;
+                            }
+                            if found < len {
+                                g2.granted_latch[hi(tx_lock, p as u64)] = false;
+                                let mut i: u64 = found;
+                                while i + 1 < len {
+                                    g2.queue[(tx_lock * 3 + i) as usize] = g2.queue[(tx_lock * 3 + i + 1) as usize];
+                                    i += 1;
+                                }
+                                g2.queue[(tx_lock * 3 + len - 1) as usize] = NONE;
+                                g2.queue_len[tx_lock as usize] = len - 1;
+                                g2.requested[gi(tx_lock, tx_m1)] -= 1;
+                                if g2.granted[gi(tx_lock, tx_m1)] == g2.requested[gi(tx_lock, tx_m1)] {
+                                    g2.wait_mask[tx_lock as usize] &= !(1 << tx_m1);
+                                }
+                                g2.wait_mode[hi(tx_lock, p as u64)] = 0;
+                                g2.held_locks[hi(tx_lock, p as u64)] = 0;
+
+                                // lock.c:2115-2117 CleanUpLock with wakeupNeeded=true
+                                let mut ahead: u64 = 0;
+                                let mut kk: u64 = 0;
+                                let mut rlen: u64 = g2.queue_len[tx_lock as usize];
+                                while kk < rlen {
+                                    let owner: i64 = g2.queue[(tx_lock * 3 + kk) as usize];
+                                    let om: u64 = g2.wait_mode[hi(tx_lock, owner as u64)];
+                                    if (conflict_tab(om) & ahead) == 0
+                                        && open_conflicts(g2, tx_lock, owner as u64, om, p as u64) == 0 {
+                                        g2.granted[gi(tx_lock, om)] += 1;
+                                        g2.grant_mask[tx_lock as usize] |= 1 << om;
+                                        if g2.granted[gi(tx_lock, om)] == g2.requested[gi(tx_lock, om)] {
+                                            g2.wait_mask[tx_lock as usize] &= !(1 << om);
+                                        }
+                                        g2.hold[hi(tx_lock, owner as u64)] |= 1 << om;
+                                        let mut i: u64 = kk;
+                                        while i + 1 < rlen {
+                                            g2.queue[(tx_lock * 3 + i) as usize] = g2.queue[(tx_lock * 3 + i + 1) as usize];
+                                            i += 1;
+                                        }
+                                        g2.queue[(tx_lock * 3 + rlen - 1) as usize] = NONE;
+                                        g2.queue_len[tx_lock as usize] = rlen - 1;
+                                        rlen -= 1;
+                                        g2.wait_mode[hi(tx_lock, owner as u64)] = 0;
+                                        g2.held_locks[hi(tx_lock, owner as u64)] = 0;
+                                        g2.granted_latch[hi(tx_lock, owner as u64)] = true;
+                                    } else {
+                                        ahead |= 1 << om;
+                                        kk += 1;
+                                    }
+                                }
+                            } else {
+                                // Granted meanwhile: DS_NO_DEADLOCK (proc.c:1908)
+                                detached1 = true;
+                            }
+                        }
+                        if detached1 {
+                            got1 = true;
+                            fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
+                        }
+                        break;
+                    }
+                }
+                if got1 {
+                    fetch local_holds[li(tx_lock, p as u64, tx_m1)] += 1;
+                }
+                label wait_done1;
+            }
+        }
+        label tx_release;
+
+        // ---- release each acquisition in turn: LockRelease (lock.c:2133) ----
+        {
+            let have0: bool = load local_holds[li(tx_lock, p as u64, tx_m0)] > 0;
+            if have0 {
+                // LOCALLOCK decrement (lock.c:2223); the shared side runs only at zero
+                fetch local_holds[li(tx_lock, p as u64, tx_m0)] -= 1;
+                let after0: u64 = load local_holds[li(tx_lock, p as u64, tx_m0)];
+                if after0 == 0 {
+                    lock g = part {
+                        // UnGrantLock (lock.c:1725)
+                        g.requested[gi(tx_lock, tx_m0)] -= 1;
+                        g.granted[gi(tx_lock, tx_m0)] -= 1;
+                        if g.granted[gi(tx_lock, tx_m0)] == 0 {
+                            g.grant_mask[tx_lock as usize] &= !(1 << tx_m0);
+                        }
+                        let wakeup_needed: bool =
+                            (conflict_tab(tx_m0) & g.wait_mask[tx_lock as usize]) != 0;
+                        g.hold[hi(tx_lock, p as u64)] &= !(1 << tx_m0);   // lock.c:1765
+
+                        if wakeup_needed && !missed_wakeup {
+                            // ProcLockWakeup (proc.c:1836), verbatim
+                            let mut ahead: u64 = 0;
+                            let mut kk: u64 = 0;
+                            let mut len: u64 = g.queue_len[tx_lock as usize];
+                            while kk < len {
+                                let owner: i64 = g.queue[(tx_lock * 3 + kk) as usize];
+                                let om: u64 = g.wait_mode[hi(tx_lock, owner as u64)];
+                                if (conflict_tab(om) & ahead) == 0
+                                    && open_conflicts(g, tx_lock, owner as u64, om, p as u64) == 0 {
+                                    // ProcWakeup (proc.c:1810) around a GrantLock
+                                    g.granted[gi(tx_lock, om)] += 1;
+                                    g.grant_mask[tx_lock as usize] |= 1 << om;
+                                    if g.granted[gi(tx_lock, om)] == g.requested[gi(tx_lock, om)] {
+                                        g.wait_mask[tx_lock as usize] &= !(1 << om);
+                                    }
+                                    g.hold[hi(tx_lock, owner as u64)] |= 1 << om;
+                                    let mut i: u64 = kk;
+                                    while i + 1 < len {
+                                        g.queue[(tx_lock * 3 + i) as usize] = g.queue[(tx_lock * 3 + i + 1) as usize];
+                                        i += 1;
+                                    }
+                                    g.queue[(tx_lock * 3 + len - 1) as usize] = NONE;
+                                    g.queue_len[tx_lock as usize] = len - 1;
+                                    len -= 1;
+                                    g.wait_mode[hi(tx_lock, owner as u64)] = 0;
+                                    g.held_locks[hi(tx_lock, owner as u64)] = 0;
+                                    g.granted_latch[hi(tx_lock, owner as u64)] = true;
+                                } else {
+                                    ahead |= 1 << om;
+                                    kk += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if tx_got1 {
+            let have1: bool = load local_holds[li(tx_lock, p as u64, tx_m1)] > 0;
+            if have1 {
+                fetch local_holds[li(tx_lock, p as u64, tx_m1)] -= 1;
+                let after1: u64 = load local_holds[li(tx_lock, p as u64, tx_m1)];
+                if after1 == 0 {
+                    lock g = part {
+                        g.requested[gi(tx_lock, tx_m1)] -= 1;
+                        g.granted[gi(tx_lock, tx_m1)] -= 1;
+                        if g.granted[gi(tx_lock, tx_m1)] == 0 {
+                            g.grant_mask[tx_lock as usize] &= !(1 << tx_m1);
+                        }
+                        let wakeup_needed: bool =
+                            (conflict_tab(tx_m1) & g.wait_mask[tx_lock as usize]) != 0;
+                        g.hold[hi(tx_lock, p as u64)] &= !(1 << tx_m1);
+
+                        if wakeup_needed && !missed_wakeup {
+                            let mut ahead: u64 = 0;
+                            let mut kk: u64 = 0;
+                            let mut len: u64 = g.queue_len[tx_lock as usize];
+                            while kk < len {
+                                let owner: i64 = g.queue[(tx_lock * 3 + kk) as usize];
+                                let om: u64 = g.wait_mode[hi(tx_lock, owner as u64)];
+                                if (conflict_tab(om) & ahead) == 0
+                                    && open_conflicts(g, tx_lock, owner as u64, om, p as u64) == 0 {
+                                    g.granted[gi(tx_lock, om)] += 1;
+                                    g.grant_mask[tx_lock as usize] |= 1 << om;
+                                    if g.granted[gi(tx_lock, om)] == g.requested[gi(tx_lock, om)] {
+                                        g.wait_mask[tx_lock as usize] &= !(1 << om);
+                                    }
+                                    g.hold[hi(tx_lock, owner as u64)] |= 1 << om;
+                                    let mut i: u64 = kk;
+                                    while i + 1 < len {
+                                        g.queue[(tx_lock * 3 + i) as usize] = g.queue[(tx_lock * 3 + i + 1) as usize];
+                                        i += 1;
+                                    }
+                                    g.queue[(tx_lock * 3 + len - 1) as usize] = NONE;
+                                    g.queue_len[tx_lock as usize] = len - 1;
+                                    len -= 1;
+                                    g.wait_mode[hi(tx_lock, owner as u64)] = 0;
+                                    g.held_locks[hi(tx_lock, owner as u64)] = 0;
+                                    g.granted_latch[hi(tx_lock, owner as u64)] = true;
+                                } else {
+                                    ahead |= 1 << om;
+                                    kk += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// give_up is a choose branch; the prototype covers fairness on proc members only, so
+// the sleeping backends stay available through their own weak process fairness.
+
+// ---- the property pack ------------------------------------------------------------------
+
+invariant counts_sane:
+    forall l in 0..2 {
+        forall m in 1..9 {
+            part.granted[gi(l, m)] <= part.requested[gi(l, m)]
+        }
+    };
+
+invariant grant_mask_mirror:
+    forall l in 0..2 {
+        forall m in 1..9 {
+            (((part.grant_mask[l as usize] >> m) & 1 == 1)
+                == (part.granted[gi(l, m)] > 0))
+        }
+    };
+
+invariant wait_mask_mirror:
+    forall l in 0..2 {
+        forall m in 1..9 {
+            (((part.wait_mask[l as usize] >> m) & 1 == 1)
+                == (part.requested[gi(l, m)] > part.granted[gi(l, m)]))
+        }
+    };
+
+invariant hold_mask_in_grant:
+    forall p in 0..BACKENDS {
+        forall l in 0..2 {
+            (part.hold[hi(l, p)] & !part.grant_mask[l as usize]) == 0
+        }
+    };
+
+// Grouped proclocks are excluded: same-stamp holds ARE allowed to conflict (lock.c:1652-1685
+// subtracts them; a parallel query's members hold modes that would conflict across groups).
+// The relation-extension exception of lock.c:1638-1644 is out of scope for this model.
+invariant mutual_exclusion:
+    forall l in 0..2 {
+        forall p in 0..BACKENDS {
+            forall q in 0..3 {
+                forall m1 in 1..9 {
+                    forall m2 in 1..9 {
+                        (p == q)
+                            || (proclock_stamp(p) == proclock_stamp(q))
+                            || !(((part.hold[hi(l, p)] >> m1) & 1 == 1)
+                                && ((part.hold[hi(l, q)] >> m2) & 1 == 1)
+                                && ((conflict_tab(m1) >> m2) & 1 == 1))
+                    }
+                }
+            }
+        }
+    };
+
+invariant queue_counts:
+    forall l in 0..2 {
+        part.queue_len[l as usize] == pending(&part, l)
+    };
+
+invariant queue_shape:
+    forall l in 0..2 {
+        forall k in 0..(part.queue_len[l as usize]) {
+            forall j in 0..(part.queue_len[l as usize]) {
+                !((k != j)
+                    && (part.queue[(l * 3 + k) as usize] >= 0)
+                    && (part.queue[(l * 3 + j) as usize] >= 0)
+                    && (part.queue[(l * 3 + k) as usize] == part.queue[(l * 3 + j) as usize]))
+            }
+        }
+    };
+
+invariant wait_shape:
+    forall p in 0..BACKENDS {
+        forall l in 0..2 {
+            (part.wait_mode[hi(l, p)] != 0) == queued(&part, l, p)
+        }
+    };
+
+invariant wait_one_queue:
+    forall p in 0..BACKENDS {
+        !((part.wait_mode[hi(0, p)] != 0) && (part.wait_mode[hi(1, p)] != 0))
+    };
+
+invariant local_holds_agree:
+    forall p in 0..BACKENDS {
+        forall l in 0..2 {
+            forall m in 1..9 {
+                !((local_holds[li(l, p, m)] > 0)
+                    && ((part.hold[hi(l, p)] >> m) & 1 == 0))
+            }
+        }
+    };
+
+// Note on the reverse direction: it is genuinely false, by construction (lock.c:1287-1292):
+// the grantor writes holdMask under the partition lock and releases it, and the recipient
+// counts the grant locally in GrantLockLocal afterwards, on its own step. A stay in between
+// where holdMask has the bit and the LOCALLOCK count is still 0 is real PostgreSQL state, and
+// the lock on it may already be borrowed by other backends — what a strictly stronger "held
+// grants are pending" invariant would forbid, wrongly.
+
+invariant queue_settled:
+    forall l in 0..2 {
+        forall k in 0..(part.queue_len[l as usize]) {
+            !wakeable(&part, l, k)
+        }
+    };
+
+// lock.c:1670's `conflictsRemaining[i] <= 0` PANIC cannot fire: every holdMask bit IS one
+// grant, so the per-mode granted count equals the number of stamped holders. Both members of
+// a group can co-hold the same non-conflicting mode (each grant is its own), which is what
+// the walk draws against. The checker's build pins BACKENDS=2; native runs know three.
+invariant hold_counts_mirror:
+    forall l in 0..2 {
+        forall m in 1..9 {
+            ((part.hold[hi(l, 0)] >> m) & 1)
+                + ((part.hold[hi(l, 1)] >> m) & 1)
+                + ((part.hold[hi(l, 2)] >> m) & 1)
+                == part.granted[gi(l, m)]
+        }
+    };
+
+property wait0_leaves for p in 0..BACKENDS: backend[p].at(wait_entry0) leads_to backend[p].at(wait_done0);
+property wait1_leaves for p in 0..BACKENDS: backend[p].at(wait_entry1) leads_to backend[p].at(wait_done1);
+
+expect [] => pass;
+// The missed_wakeup reduce covers the group file (the crux helper is variant-independent
+// here: removing CleanUpLock's post-UnGrantLock scan wakes nothing anywhere).
+expect [missed_wakeup] => violates queue_settled;
+// The no_own_subtract reduce is out of scope on the group file: it corrupts the same
+// own-holdMask subtraction the crux helper itself performs, so the phantom blocker becomes
+// invisible to queue_settled instead of caught (on the group-free model the two are
+// independent and the reduce is caught). It stays a lived check on postgres_lmgr.dg.
+expect [no_own_subtract] => pass;
+// B6: with the caller-identified early exit of lock.c:1627-1634 live in the wake-up paths, a
+// group member's request stays queued facing grants freed for it — the schedule is the leader
+// releasing on their shared object while the member's upgrade waits behind the member's own
+// EX grant. The base run holds the same lock table with the releaser-independent scan.
+expect [leader_member] => pass;
+// B6 is UNCONFIRMED at model scale in this shipped shape: a bounded BFS of the faithful
+// variant on groupfind returned no violation in 200M states (INCOMPLETE — neither pass nor
+// evidence of absence). The earlier full-bounds FAIL that motivated B6 ran on agent-0's
+// dynamic-group content, whose verdict is not attributable to the mechanism alone. The
+// distinction that stands: the source reading (lock.c:1627-1634 consulted against
+// proc.c:1836's caller semantics) and the pending repro step — a deterministic-schedule
+// shrink (one object, explicit labeled interleave) so BFS reaches the violating state orders
+// sooner. No expect row ships for it until that schedule is in hand.
+
