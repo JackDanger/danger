@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::gen;
-use crate::lexer::{render, Token};
+use crate::lexer::{line_mark, render, Token};
 use crate::rename::{arm_parts, binders};
 use crate::sema::{free_identifiers, Hoisted, ProcInfo, Symbols};
 
@@ -264,7 +264,7 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
     )
     .unwrap();
     for h in &info.hoisted {
-        writeln!(out, "    pub {}: {},", h.name, saved_type(&h.ty)).unwrap();
+        writeln!(out, "    {}pub {}: {},", line_mark(h.line), h.name, saved_type(&h.ty)).unwrap();
     }
     if symbols.weak_orderings() {
         out.push_str("    /// Whether this wait's first failed load is recorded: on hardware the wait spins, and a failed\n    /// load can race with the store that ends it.\n    pub __waited: bool,\n");
@@ -296,12 +296,9 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
         // name. The labels have to be reachable through the set for those references to
         // compile; the set carries them through to its single instance. Indexed procs keep
         // refusing a bare `p.at(...)`: without an index there is no single instance to name.
-        let signatures: String =
-            labels.iter().map(|(label, _)| format!("    fn at_{label}(&self) -> bool;\n")).collect();
-        let bodies: String = labels
-            .iter()
-            .map(|(label, _)| format!("    fn at_{label}(&self) -> bool {{ self.first().unwrap().at_{label}() }}\n"))
-            .collect();
+        let methods: Vec<String> = labels.iter().map(|(label, _)| format!("at_{label}")).chain(["done".into(), "panicked".into()]).collect();
+        let signatures: String = methods.iter().map(|m| format!("    fn {m}(&self) -> bool;\n")).collect();
+        let bodies: String = methods.iter().map(|m| format!("    fn {m}(&self) -> bool {{ self.first().unwrap().{m}() }}\n")).collect();
         writeln!(out, "pub trait {n}_Labels {{\n{signatures}}}\n\nimpl {n}_Labels for Vec<{n}Locals> {{\n{bodies}}}\n\n").unwrap();
     }
 
@@ -328,7 +325,7 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
     out.push_str("    if L.pc == DONE { return Status::Done; }\n    let mut __pc = L.pc;\n    let mut __step_acquired: u64 = 0;\n");
     for h in &info.hoisted {
         let unwrap = if saved_type(&h.ty) == h.ty { "" } else { ".0" };
-        writeln!(out, "    let mut {0}: {1} = std::mem::take(&mut L.{0}){unwrap};", h.name, h.ty).unwrap();
+        writeln!(out, "    {2}let mut {0}: {1} = std::mem::take(&mut L.{0}){unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
     }
     out.push_str("    let mut __first = true;\n    let __status = 'run: loop {\n        __o.tick();\n        match __pc {\n");
     for (id, b) in lowerer.blocks.iter().enumerate() {
@@ -340,7 +337,7 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
             writeln!(out, "                {}", b.prologue).unwrap();
         }
         if !b.head.is_empty() {
-            writeln!(out, "                {}", b.head).unwrap();
+            writeln!(out, "                {}{}", line_mark(b.line), b.head).unwrap();
         }
         out.push_str("                {\n");
         for Guard { name, lock, index } in &b.guards {
@@ -917,6 +914,10 @@ impl Lowerer<'_> {
     }
 
     fn structured(&self, s: &Stmt, hoisted_level: bool) -> String {
+        line_mark(s.line) + &self.structured_statement(s, hoisted_level)
+    }
+
+    fn structured_statement(&self, s: &Stmt, hoisted_level: bool) -> String {
         match &s.kind {
             StmtKind::Let { name, aux: true, rhs: Rhs::Expr(e), .. } => format!("{name} = {};", self.aux_code(e, true)),
             StmtKind::Let { name, ty, rhs, .. } => {

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::lexer::{render, Kind, Token};
-use crate::rename::{arm_parts, binders, leaves, let_pattern, Leaves};
+use crate::rename::{arm_parts, binders, group_end, leaves, let_pattern, Leaves};
 use crate::sugar::split_top;
 
 /// What a `send to` can name: a process set, whether it is indexed, and what its mailbox takes.
@@ -42,6 +42,7 @@ pub struct Hoisted {
     pub name: String,
     pub ty: String,
     pub aux: bool,
+    pub line: u32,
 }
 
 pub struct ProcInfo {
@@ -73,7 +74,7 @@ pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
         let mut info = ProcInfo { hoisted: Vec::new(), aux_locals: BTreeSet::new(), real_locals: BTreeSet::new() };
         let mut types = BTreeMap::new();
         if let Some((var, _, _)) = &proc.index {
-            info.hoisted.push(Hoisted { name: var.clone(), ty: "usize".into(), aux: false });
+            info.hoisted.push(Hoisted { name: var.clone(), ty: "usize".into(), aux: false, line: proc.line });
             info.real_locals.insert(var.clone());
             types.insert(var.clone(), "usize".to_string());
         }
@@ -232,7 +233,43 @@ fn check_expectations(program: &Program) -> Result<()> {
     Ok(())
 }
 
+/// Every predicate over the program's states.
+fn predicates(program: &Program) -> Vec<&Tokens> {
+    let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).map(|p| &p.expr).collect();
+    for p in &program.properties {
+        match &p.formula {
+            Temporal::LeadsTo { p, q } => all.extend([p, q]),
+            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => all.push(p),
+        }
+    }
+    all.extend(program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e)));
+    all
+}
+
+/// A process answers a predicate only through its locals and `at(LABEL)`, `done()` and
+/// `panicked()`.
+fn check_process_methods(program: &Program) -> Result<()> {
+    for tokens in predicates(program) {
+        for (i, t) in tokens.iter().enumerate() {
+            let named = t.is_ident() && !(i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "::"));
+            let Some(proc) = program.procs.iter().find(|p| named && t.is(&p.name)) else { continue };
+            let member = tokens.get(i + 1).is_some_and(|n| n.is("["));
+            let end = if member { group_end(tokens, i + 1) } else { i + 1 };
+            let [dot, method, open, ..] = &tokens[end..] else { continue };
+            let known = matches!(method.text.as_str(), "done" | "panicked") || method.text.starts_with("at_");
+            if dot.is(".") && open.is("(") && !known && (member || method.is("enabled")) {
+                return Err(Error::at(
+                    method.line,
+                    format!("a process has no `{}()`: a predicate reads the locals of `{}`, `at(LABEL)`, `done()` and `panicked()`", method.text, proc.name),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_predicates(program: &Program) -> Result<()> {
+    check_process_methods(program)?;
     let proc_names: BTreeSet<&str> = program.procs.iter().map(|p| p.name.as_str()).collect();
     for t in &program.transitions {
         if let Some(bad) = free_identifiers(&t.expr).into_iter().find(|i| proc_names.contains(i.text.as_str())) {
@@ -630,7 +667,7 @@ fn hoist(info: &mut ProcInfo, name: &str, ty: String, aux: bool, line: u32) -> R
         }
         return Ok(());
     }
-    info.hoisted.push(Hoisted { name: name.to_string(), ty, aux });
+    info.hoisted.push(Hoisted { name: name.to_string(), ty, aux, line });
     Ok(())
 }
 

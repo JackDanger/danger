@@ -52,7 +52,7 @@ fn acts(tokens: &[Token], i: usize) -> bool {
     }
 }
 
-fn calls<'t>(tokens: &'t [Token], i: usize) -> Option<&'t str> {
+fn calls(tokens: &[Token], i: usize) -> Option<&str> {
     let called = tokens[i].is_ident()
         && tokens.get(i + 1).is_some_and(|t| t.is("("))
         && !(i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "::" | "fn"));

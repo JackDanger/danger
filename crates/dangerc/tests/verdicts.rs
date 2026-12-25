@@ -126,3 +126,28 @@ fn a_lock_of_an_array_orders_only_the_accesses_under_that_element() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success() && stdout.contains("NOT ROBUST"), "{stdout}");
 }
+
+/// Rust's errors in the generated programs name the `.dg` line, in the model and natively, and
+/// never the generated file.
+#[test]
+fn a_rust_error_points_at_the_dg_line() {
+    let dir = std::env::temp_dir().join(format!("danger-errors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, source, line, native) in [
+        ("mismatch", "shared x: u64 = 0;\nproc a {\n    if true {\n        store x = \"one\";\n    }\n}\n", 4, true),
+        ("function", "shared x: u64 = 0;\nfn f(a: u64) -> u64 {\n    let b = a;\n    b + nothing\n}\nproc a { store x = f(1); }\n", 4, true),
+        ("guard", "shared m: Mutex<Vec<u64>> = Mutex::new(vec![]);\nproc a {\n    lock g = m {\n        g.push(1);\n        g.shove(2);\n    }\n}\n", 5, true),
+        ("predicate", "shared x: u64 = 0;\nproc w[i in 0..2] { store x = 1; }\ninvariant i: x < 5\n    && w[0].missing == 1;\n", 4, false),
+        ("aux", "aux n: u64 = 0;\nproc a {\n    aux {\n        n += 1;\n        n = \"two\";\n    }\n}\n", 5, false),
+    ] {
+        let path = dir.join(format!("{name}.dg"));
+        std::fs::write(&path, source).unwrap();
+        for command in ["check", "run"].into_iter().take(if native { 2 } else { 1 }) {
+            let output = danger(&[command, path.to_str().unwrap()]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && stderr.contains(&format!("{name}.dg:{line}: ")), "{command} {name}:\n{stderr}");
+            assert!(!stderr.contains("check.rs") && !stderr.contains(&format!("{name}.rs")), "{command} {name} shows generated Rust:\n{stderr}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

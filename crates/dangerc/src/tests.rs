@@ -1620,3 +1620,19 @@ fn an_array_of_locks_remembers_the_element_it_locked() {
     rejected_with(&program("lock g = m[0] { }"), "`m` is not an array");
     rejected_with("shared ms: [Mutex<u64>; 2] level 1 = [0; 2];\nproc p { lock a = ms[0] { lock b = ms[1] { } } }", "must have a strictly lower level");
 }
+
+#[test]
+fn a_predicate_asks_a_process_only_what_it_answers() {
+    rejected_with("proc p { }\nproc w[i in 0..2] { }\ninvariant i: w[0].enabled();", "line 3: a process has no `enabled()`");
+    rejected_with("proc p { }\ninvariant i: true ||\n p.enabled();", "line 3: a process has no `enabled()`");
+    let (_, model_rs) = compiles("proc p { label a; }\nproperty ends: eventually p.done();");
+    assert!(model_rs.contains("fn done(&self) -> bool { self.first().unwrap().done() }"), "{model_rs}");
+}
+
+#[test]
+fn line_marks_reach_only_the_programs_that_ask_for_them() {
+    let tokens = lexer::lex("a +\nb").unwrap();
+    assert_eq!(lexer::render(&tokens), "a + b");
+    assert_eq!(lexer::with_line_marks(|| lexer::render(&tokens)), "/*dg:1*/ a + /*dg:2*/ b");
+    assert_eq!(lexer::render(&tokens), "a + b");
+}

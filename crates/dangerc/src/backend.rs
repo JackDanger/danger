@@ -327,6 +327,15 @@ impl Build<'_> {
         rustc
     }
 
+    /// Compiles with rustc as `compile` does, and returns what it prints instead of printing it.
+    pub fn rustc_output(&self, source: &Path, extra: &[&str]) -> Result<std::process::Output, String> {
+        self.validate()?;
+        if let Some(dir) = self.output.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        Build { source, ..*self }.rustc_command("2021", &[]).args(extra).output().map_err(Self::no_rustc)
+    }
+
     fn no_rustc(e: std::io::Error) -> String {
         format!("cannot run rustc: {e}. Install Rust from https://rustup.rs and put rustc on PATH.")
     }

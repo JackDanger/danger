@@ -31,6 +31,9 @@ two Rust programs it becomes:
   sets with `--cfg` and Rattle with `--feature`.
 * **model:** each process is a resumable state machine that the explorer in `danger-rt` steps.
 
+An error rustc finds in either program is reported at the `.dg` line it came from. An error that
+has no such line is shown as rustc prints it, with the path of the generated file.
+
 Any Rust item passes through to both builds. A `struct` or `enum` gets `Clone, Debug, PartialEq,
 Eq, Hash, PartialOrd, Ord` added to the derives it lists, plus `Default` unless it has one,
 because model state must be hashable. `aux` state must be `Clone + Eq + Hash + Debug + Default`.

@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use crate::diag::{Error, Result};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,11 +172,37 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+thread_local! {
+    static MARKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `generate` with every rendered token's source line marked by a comment, `/*dg:LINE*/`, so
+/// that an error rustc finds in the result can name its line in the source.
+pub fn with_line_marks<T>(generate: impl FnOnce() -> T) -> T {
+    MARKED.set(true);
+    let result = generate();
+    MARKED.set(false);
+    result
+}
+
+/// The marker of `line`, or nothing outside `with_line_marks`.
+pub fn line_mark(line: u32) -> String {
+    if MARKED.get() && line > 0 {
+        format!("/*dg:{line}*/ ")
+    } else {
+        String::new()
+    }
+}
+
 pub fn render(tokens: &[Token]) -> String {
+    let marked = MARKED.get();
     let mut out = String::new();
     for (i, token) in tokens.iter().enumerate() {
         if i > 0 {
             out.push(' ');
+        }
+        if marked && (i == 0 || tokens[i - 1].line != token.line) {
+            out.push_str(&line_mark(token.line));
         }
         out.push_str(&token.text);
     }

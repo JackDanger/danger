@@ -5,6 +5,7 @@ mod checker_cache;
 mod cli;
 mod daemon;
 mod diag;
+mod diagnose;
 mod demo;
 mod formal;
 mod gen;
@@ -317,18 +318,26 @@ impl Source {
 
     /// Run the same validation for a standalone file and a batch of package models.
     fn lower(&self, model: Option<&str>, native: bool) -> Result<Generated, String> {
+        self.generated(model, native, false)
+    }
+
+    fn generated(&self, model: Option<&str>, native: bool, marked: bool) -> Result<Generated, String> {
         let located = |e: diag::Error| located(&self.display, &self.text, e);
         let started = Instant::now();
         self.program.check_inlined().map_err(located)?;
         let program = helpers::with_sources(&self.program, &self.file).map_err(located)?;
         let native_program = program.for_build(ast::Only::Native);
         let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
-        let native_rs = native.then(|| native::standalone(&native_program, &native_symbols, &self.facts, &self.stem));
+        let native_rs = native.then(|| {
+            let generate = || native::standalone(&native_program, &native_symbols, &self.facts, &self.stem);
+            if marked { lexer::with_line_marks(generate) } else { generate() }
+        });
         let mut model_program = program.for_build(ast::Only::Model);
         let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
-        let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, &self.stem).map_err(located)?;
-        if self.show_timings {
+        let generate = || model::generate(&model_program, &symbols, &infos, &constraints, &self.stem);
+        let model_rs = if marked { lexer::with_line_marks(generate) } else { generate() }.map_err(located)?;
+        if self.show_timings && !marked {
             eprintln!("danger: front end {:.1} ms ({})", started.elapsed().as_secs_f64() * 1e3, self.display);
         }
 
@@ -412,7 +421,11 @@ impl Source {
             output: &output,
         };
         if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
-        build.compile("2021", &[], invocation.verbose)?;
+        if backend == Backend::Rustc {
+            self.compile_native(&build, invocation.verbose)?;
+        } else {
+            build.compile("2021", &[], invocation.verbose)?;
+        }
         if invocation.command == "build" {
             println!("{}", output.display());
             return Ok(ExitCode::SUCCESS);
@@ -420,10 +433,40 @@ impl Source {
         backend::run_program(&output, backend, target, &invocation.passthrough)
     }
 
+    /// Builds the native program with rustc, whose errors are told as errors in the `.dg` file.
+    fn compile_native(&self, build: &backend::Build, verbose: bool) -> Result<(), String> {
+        let started = Instant::now();
+        let output = build.rustc_output(build.source, &[])?;
+        let rendered = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
+            eprint!("{rendered}");
+            if verbose {
+                eprintln!("danger: rustc back end {:.2} s", started.elapsed().as_secs_f64());
+            }
+            return Ok(());
+        }
+        let marked = self.crate_dir.join("marked.rs");
+        let explained = self.marked(None, true).ok().and_then(|generated| {
+            let native = generated.native?;
+            write_if_changed(&marked, &native).ok()?;
+            let output = build.rustc_output(&marked, &["--error-format=json"]).ok()?;
+            diagnose::explain(&self.display, &self.text, &native, &String::from_utf8_lossy(&output.stderr), &rendered)
+        });
+        Err(explained.unwrap_or_else(|| {
+            eprint!("{rendered}");
+            format!("rustc rejected {}", build.source.display())
+        }))
+    }
+
+    /// The generated programs again, with the `.dg` line of each piece marked.
+    fn marked(&self, model: Option<&str>, native: bool) -> Result<Generated, String> {
+        self.generated(model, native, true)
+    }
+
     fn checker_error(&self, dir: &Path) -> String {
         format!(
             "could not compile the checker for {}. See the Rust diagnostic above and the generated file {}.\n  \
-             The local checker compiles one .dg file in isolation. If {} uses Cargo dependencies or Danger operations inside Rust functions, check its package with --explorer mir.",
+             The local checker compiles one .dg file in isolation. If {} uses Cargo dependencies, check its package with --explorer mir.",
             self.display,
             dir.join("src").join("check.rs").display(),
             self.display
@@ -435,20 +478,36 @@ impl Source {
         let target_dir = self.home.work.join("danger-build");
         let bin = format!("{}-{}-check", self.stem, self.key);
         let started = Instant::now();
-        let mut cargo = Command::new("cargo");
-        cargo
-            .args(["build", "--release", "--quiet", "--bin", &bin, "--manifest-path"])
-            .arg(self.crate_dir.join("Cargo.toml"))
-            .env("CARGO_TARGET_DIR", &target_dir);
-        if !variants.is_empty() {
-            cargo.arg("--features").arg(variants.join(","));
+        let build = |format: &str| {
+            let mut cargo = Command::new("cargo");
+            cargo
+                .args(["build", "--release", "--quiet", "--bin", &bin, format, "--manifest-path"])
+                .arg(self.crate_dir.join("Cargo.toml"))
+                .env("CARGO_TARGET_DIR", &target_dir);
+            if !variants.is_empty() {
+                cargo.arg("--features").arg(variants.join(","));
+            }
+            cargo.output().map_err(|e| {
+                format!("cannot run cargo ({e}). `danger check` and `danger test` build the checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH")
+            })
+        };
+        let output = build("--message-format=human")?;
+        let rendered = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            let source = self.crate_dir.join("src").join("check.rs");
+            let unmarked = std::fs::read_to_string(&source).unwrap_or_default();
+            let explained = self.marked(None, false).ok().and_then(|generated| {
+                write_if_changed(&source, &generated.checker).ok()?;
+                let output = build("--message-format=json").ok()?;
+                diagnose::explain(&self.display, &self.text, &generated.checker, &String::from_utf8_lossy(&output.stdout), &rendered)
+            });
+            write_if_changed(&source, &unmarked)?;
+            return Err(explained.unwrap_or_else(|| {
+                eprint!("{rendered}");
+                self.checker_error(&self.crate_dir)
+            }));
         }
-        let status = cargo.status().map_err(|e| {
-            format!("cannot run cargo ({e}). `danger check` and `danger test` build the checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH")
-        })?;
-        if !status.success() {
-            return Err(self.checker_error(&self.crate_dir));
-        }
+        eprint!("{rendered}");
         if self.show_timings {
             eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
         }
