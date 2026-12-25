@@ -2795,7 +2795,7 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("(boxed as Box<Any + 'static>)") {
         out = out.replace("Box<Any + 'static>", "Box<dyn Any + 'static>");
     }
-    if out.contains("let raw = self.downcast_raw(TypeId::of::<T>())?;") {
+    if out.contains("let raw = self.downcast_raw(TypeId::of::<T>())?;") && out.contains("struct Layered<") {
         out = out.replace(
             "let raw = self.downcast_raw(TypeId::of::<T>())?;",
             "let raw = tracing_core::Subscriber::downcast_raw(self, TypeId::of::<T>())?;",
