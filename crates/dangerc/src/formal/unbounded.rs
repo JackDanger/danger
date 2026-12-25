@@ -12,7 +12,7 @@ use danger_rt::engines::smt_induction::{prove_inductive, prove_inductive_batch, 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{FetchOp, InvariantScope, Op, Ordering, Place, Program, Rhs, SharedKind, Stmt, StmtKind, Tokens};
-use crate::formal::Finding;
+use crate::formal::{Arithmetic, Certificate, Engine, Finding};
 use crate::lexer::{Kind, Token};
 
 pub(super) type Lowered<'a> = Result<Lowering<'a>, String>;
@@ -26,7 +26,12 @@ pub(super) type Lowered<'a> = Result<Lowering<'a>, String>;
 /// conjunct keeps the conjunction.
 type Grouped<'a> = BTreeMap<String, Vec<((usize, &'a crate::ast::Invariant), Vec<(usize, Tokens)>)>>;
 
-pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<&Lowered<'_>>) -> Vec<Finding> {
+pub(super) fn analyze_with_smt(
+    module: &str,
+    program: &Program,
+    lowered: Option<&Lowered<'_>>,
+    variants: &[String],
+) -> Vec<Finding> {
     let Some(lowered) = lowered else {
         return program
             .invariants
@@ -49,7 +54,7 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
         Ok(lowering) => lowering,
         Err(reason) => {
             if super::loc_prove::supports(program) {
-                return super::loc_prove::analyze_with_smt(module, program);
+                return super::loc_prove::analyze_with_smt(module, program, variants);
             }
             return vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))];
         }
@@ -193,7 +198,7 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
             Vec::new()
         };
         let mut index = 0usize;
-        for ((k, inv), expected_parts) in &obligations {
+        for ((_, inv), expected_parts) in &obligations {
             let mut proved = true;
             let mut why = String::new();
             for part in 0..expected_parts.len() {
@@ -211,7 +216,9 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program, lowered: Option<
                 }
                 index += 1;
             }
-            findings.extend(judge(module, inv, *k, proved.then_some(()).ok_or(why), expected_parts.len() > 1));
+            let certificate =
+                Certificate::at_model_values(&inv.name, Engine::Word, Arithmetic::Wraps, program, variants);
+            findings.push(judge(module, inv, proved.then_some(certificate).ok_or(why), expected_parts.len() > 1));
         }
         continue;
     }
@@ -232,37 +239,20 @@ fn part_name(k: usize, j: usize) -> String {
     format!("inv_{k}_{j}")
 }
 
-fn judge(
-    module: &str,
-    inv: &crate::ast::Invariant,
-    k: usize,
-    result: Result<(), String>,
-    verbosed: bool,
-) -> Vec<Finding> {
-    let _ = k;
+fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, String>, split: bool) -> Finding {
     let line = inv.expr.first().map(|t| t.line);
     match result {
-        Ok(()) => vec![Finding::pass(
-            module,
-            "unbounded",
-            line,
-            match verbosed {
-                true => format!(
-                    "invariant `{}` proved inductive under arbitrary sequences of atomic updates, one solver session per conjunct (z3)",
-                    inv.name
-                ),
-                false => format!(
-                    "invariant `{}` proved inductive under arbitrary sequences of atomic updates (z3)",
-                    inv.name
-                ),
-            },
-        )],
-        Err(reason) => vec![Finding::error(
-            module,
-            "unbounded",
-            line,
-            format!("invariant `{}` not proved: {reason}", inv.name),
-        )],
+        Ok(certificate) => {
+            let sessions = if split { ", one solver session per conjunct" } else { "" };
+            let message = format!(
+                "invariant `{}` proved inductive under arbitrary sequences of atomic updates{sessions} (z3)",
+                inv.name
+            );
+            Finding::pass(module, "unbounded", line, message).certified(certificate)
+        }
+        Err(reason) => {
+            Finding::error(module, "unbounded", line, format!("invariant `{}` not proved: {reason}", inv.name))
+        }
     }
 }
 
@@ -1989,7 +1979,7 @@ mod tests {
                  fn same(w: u8) -> u8 {{ w }} fn next(w: u8) -> u8 {{ w + 1 }}
                  proc a {{ lock g = m {{ {body} }} }} {rest} invariant claim: {claim};"
             ));
-            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             findings.iter().all(|f| f.severity == Severity::Pass)
         };
         for body in [
@@ -2037,7 +2027,7 @@ mod tests {
             "shared x: u8 = 0; proc p { loop { f(); } } invariant bad: x >= 0;",
         ] {
             let program = parse(src);
-            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert!(!findings.is_empty());
             for finding in findings {
                 assert_eq!(finding.severity, Severity::Error, "{src}");
@@ -2085,7 +2075,7 @@ mod tests {
 
     #[test]
     fn z3_checks_initial_state_closure_and_fixed_width_arithmetic() {
-        if !danger_rt::engines::smt_induction::z3_available() {
+        if !crate::formal::live_z3() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }
@@ -2107,7 +2097,7 @@ mod tests {
         ] {
             let src = format!("shared x: {ty} = {init}; proc p[i in 0..2] {{ {body} }} invariant test: {predicate};");
             let program = parse(&src);
-            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1);
             let severity = if expected == "proved inductive" { Severity::Pass } else { Severity::Error };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
@@ -2149,11 +2139,11 @@ mod tests {
             invariant wrap_or_below: x == 255 || x < 255;
         ";
         let program = parse(src);
-        if !danger_rt::engines::smt_induction::z3_available() {
+        if !crate::formal::live_z3() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }
-        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
     }
@@ -2200,11 +2190,11 @@ mod tests {
             (&refuted, "induction step"),
         ] {
             let program = parse(src);
-            if !danger_rt::engines::smt_induction::z3_available() {
+            if !crate::formal::live_z3() {
                 eprintln!("z3 unavailable, skipping live solver cases");
                 return;
             }
-            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{findings:?}");
             let severity = if expected == "proved inductive" { Severity::Pass } else { Severity::Error };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
@@ -2227,12 +2217,12 @@ mod tests {
             }
             invariant even: (x & 1) == 0;
         ";
-        if !danger_rt::engines::smt_induction::z3_available() {
+        if !crate::formal::live_z3() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }
         let program = parse(src);
-        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
     }
@@ -2245,12 +2235,12 @@ mod tests {
         // the over-approximation rather than the explorer's reach. This is
         // the engine's honest mixed-tier behavior.
         let src = "shared row: u64 = 0; shared marker: bool = false; proc p { cas row: 0 => 2; } invariant ok: !(row == 1 && marker);";
-        if !danger_rt::engines::smt_induction::z3_available() {
+        if !crate::formal::live_z3() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }
         let program = parse(src);
-        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
         assert!(findings[0].message.contains("proved inductive"), "{findings:?}");
@@ -2280,12 +2270,12 @@ mod tests {
             ("shared aa: u8 = 0; shared bb: u8 = 0; proc p { fetch bb |= 1; } invariant bad: aa >= bb;", false),
             ("shared aa: u8 = 0; shared bb: u8 = 0; proc p { fetch bb |= 1; } invariant bad: bb <= aa;", false),
         ] {
-            if !danger_rt::engines::smt_induction::z3_available() {
+            if !crate::formal::live_z3() {
                 eprintln!("z3 unavailable, skipping live solver cases");
                 return;
             }
             let program = parse(src);
-            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{src}: {findings:?}");
             let severity = if expect_pass { Severity::Pass } else { Severity::Error };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
@@ -2317,12 +2307,12 @@ mod tests {
             ("shared a: u8 = 0; shared b: u8 = 0; proc p { } invariant ok: !(a > 0 && !(b < 1));", true),
             ("shared a: u8 = 1; shared b: u8 = 1; proc p { fetch a += 1; } invariant bad: !(a > 0 && !(b < 1));", false),
         ] {
-            if !danger_rt::engines::smt_induction::z3_available() {
+            if !crate::formal::live_z3() {
                 eprintln!("z3 unavailable, skipping live solver cases");
                 return;
             }
             let program = parse(src);
-            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{src}: {findings:?}");
             let severity = if expect_pass { Severity::Pass } else { Severity::Error };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
@@ -2339,12 +2329,12 @@ mod tests {
             ("shared a: bool = false; shared b: bool = false; proc p { } invariant ok: !(a && b);", true),
             ("shared a: bool = true; shared b: bool = true; proc p { } invariant bad: !(a && b);", false),
         ] {
-            if !danger_rt::engines::smt_induction::z3_available() {
+            if !crate::formal::live_z3() {
                 eprintln!("z3 unavailable, skipping live solver cases");
                 return;
             }
             let program = parse(src);
-            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{src}: {findings:?}");
             let severity = if expect_pass { Severity::Pass } else { Severity::Error };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
@@ -2360,12 +2350,12 @@ mod tests {
             ("shared a: bool = true; proc p { } invariant ok: a;", true),
             ("shared a: bool = false; proc p { } invariant bad: a;", false),
         ] {
-            if !danger_rt::engines::smt_induction::z3_available() {
+            if !crate::formal::live_z3() {
                 eprintln!("z3 unavailable, skipping live solver cases");
                 return;
             }
             let program = parse(src);
-            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+            let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{src}: {findings:?}");
             let severity = if expect_pass { Severity::Pass } else { Severity::Error };
             assert_eq!(findings[0].severity, severity, "{src}: {findings:?}");
@@ -2383,19 +2373,19 @@ mod tests {
             proc w { if amputate { store row = 9; } else { cas row: 0 => 1; } }
             invariant closed: row <= 3;
         ";
-        if !danger_rt::engines::smt_induction::z3_available() {
+        if !crate::formal::live_z3() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }
         let program = parse(src);
-        let base = analyze_with_smt("test", &program, Some(&lower_program_with_variants(&program, &[])));
+        let base = analyze_with_smt("test", &program, Some(&lower_program_with_variants(&program, &[])), &[]);
         assert_eq!(base.len(), 1, "{base:?}");
         assert_eq!(base[0].severity, Severity::Pass, "{base:?}");
         assert!(base[0].message.contains("proved inductive"), "{base:?}");
         let amputated = analyze_with_smt(
             "test",
             &program,
-            Some(&lower_program_with_variants(&program, &["amputate".to_owned()])),
+            Some(&lower_program_with_variants(&program, &["amputate".to_owned()])), &[],
         );
         assert_eq!(amputated.len(), 1, "{amputated:?}");
         assert_eq!(amputated[0].severity, Severity::Error, "{amputated:?}");
@@ -2450,12 +2440,12 @@ mod tests {
         ";
         for (src, expected) in [(&pair, "proved inductive"), (&split, "induction step")] {
             let program = parse(src);
-            if !danger_rt::engines::smt_induction::z3_available() {
+            if !crate::formal::live_z3() {
                 eprintln!("z3 unavailable, skipping live solver cases");
                 return;
             }
             let findings =
-                analyze_with_smt("test", &program, Some(&lower_program(&program)));
+                analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
             assert_eq!(findings.len(), 1, "{findings:?}");
             let severity =
                 if expected == "proved inductive" { Severity::Pass } else { Severity::Error };
@@ -2475,11 +2465,11 @@ mod tests {
             invariant synced: a == b || b == a;
         ";
         let program = parse(src);
-        if !danger_rt::engines::smt_induction::z3_available() {
+        if !crate::formal::live_z3() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }
-        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
         assert!(findings[0].message.contains("proved inductive"), "{findings:?}");
@@ -2507,7 +2497,7 @@ mod tests {
             let program = parse(src);
             let lowered = lower_program(&program);
             assert!(lowered.is_err(), "{src}");
-            let findings = analyze_with_smt("test", &program, Some(&lowered));
+            let findings = analyze_with_smt("test", &program, Some(&lowered), &[]);
             assert!(!findings.is_empty(), "{src}");
             for finding in findings {
                 assert_eq!(finding.severity, Severity::Error, "{src}");
@@ -2539,11 +2529,11 @@ mod tests {
             invariant both: (x & 1) == 0 && (y & 1) == 0;
         ";
         let program = parse(src);
-        if !danger_rt::engines::smt_induction::z3_available() {
+        if !crate::formal::live_z3() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }
-        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Pass, "{findings:?}");
         assert!(findings[0].message.contains("one solver session per conjunct"), "{findings:?}");
@@ -2558,11 +2548,11 @@ mod tests {
             invariant mixed: (x & 1) == 0 && y == 0;
         ";
         let program = parse(src);
-        if !danger_rt::engines::smt_induction::z3_available() {
+        if !crate::formal::live_z3() {
             eprintln!("z3 unavailable, skipping live solver cases");
             return;
         }
-        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)));
+        let findings = analyze_with_smt("test", &program, Some(&lower_program(&program)), &[]);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].severity, Severity::Error, "{findings:?}");
         assert!(findings[0].message.contains("conjunct 2"), "{findings:?}");

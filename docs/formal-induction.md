@@ -1,4 +1,7 @@
-# Induction for scalar atomic invariants
+# Induction
+
+`--prove` first tries induction over the shared words alone. What that
+cannot prove goes to [induction through control flow](#induction-through-control-flow).
 
 Run `danger check even.dg --prove` with `z3` on the executable search path.
 This example has two workers, each of which adds two to the same byte.
@@ -65,6 +68,11 @@ Processes can use scalar loads, stores, swaps, fetch operations, strong
 or weak compare-and-swap, and fences, and may name ghosts in `aux`
 blocks as above. The checker follows blocks and
 `loop` bodies, including updates whose result goes into an inferred local.
+Inside a lock region a store may compute its value from a local that holds
+an earlier read of the same word. The local stands for that one read until
+the next write, a shadowing binding, or a branch or loop that may change
+it. A claim about two words also needs the read to be current. That holds
+when every write of the word holds the same lock and none follows the read.
 It checks each invariant independently. It declines unsupported syntax,
 including data-dependent operands, arbitrary Rust, arrays, assumptions,
 multiple-word predicates and quantified formulas. Requesting induction
@@ -135,16 +143,80 @@ and Z3's answers are trusted inputs to that theorem. Run `proofs/check.sh` for t
 `cargo test -p dangerc formal::` with Z3 available for the translation
 and live solver checks.
 
+## Induction through control flow
+
+This engine follows each process's position, locals and branch conditions.
+Peterson's lock, a ticket lock and two processes that each add one with a
+claim of `<= 2` need it.
+
+```rust
+param N: usize = 8;
+model { N = 2; }
+shared next: u32 = 0;
+shared serving: u32 = 0;
+proc worker[i in 0..N] {
+    let mine: u32 = fetch next += 1;
+    load serving until |now| now == mine;
+    label critical;
+    fetch serving += 1;
+}
+invariant exclusion: forall a in 0..N { forall b in 0..N { a == b || !(worker[a].at(critical) && worker[b].at(critical)) } };
+```
+
+Read the scope in the message before relying on a proof.
+
+- `every N` covers every value that the type and the constraints allow.
+  `only with CAP = 2` covers the model's value alone. Params that size an
+  array or divide are held at the model's value when no proof covers all.
+- `up to the first integer overflow` leaves overflow unproved at the lines
+  it lists. `up to the first panic` does the same for panics.
+- An access weaker than `seqcst` outside a mutex returns an arbitrary value.
+  A proof that survives this holds under the weaker orderings. A claim that
+  reads such a word directly is refused.
+
+The engine guesses helper facts, discards those that a small run breaks and
+keeps the largest set that Z3 proves inductive. When a claim is left over,
+the report shows a step that breaks it, with each process's position. That
+step may start from an unreachable state. State the missing fact as a
+`lemma`, which must itself be proved. `transition` obligations are proved
+over each step.
+
+It refuses these by line: mailboxes, `if let`, arrays of locks, dormant
+processes, unwinding, contracts, a claim over more than two processes of a
+set of unknown size, and an existential claim over a range whose bounds are
+not literals. A refusal or a search that runs out of time proves nothing.
+Lock-free queues usually run out of time.
+
+## What a proof may license
+
+With `--prove --release` a proved bound can become a range that LLVM
+assumes. Each proof carries a certificate naming its engine, variants,
+param values, assumptions, memory order and arithmetic. A bound is used
+only if arithmetic wraps everywhere in the proof, the order is sequentially
+consistent, no assumption remains, no panic is left open, and each param is
+unconstrained or equal to the built value.
+
+## Holding the engines to real runs
+
+`formal::soundness` proves random programs and runs every interleaving of
+each accepted one. `tests/soundness.rs` compares those runs with the
+checker. Both need Z3. After changing an engine, search further.
+
+```sh
+DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_PROGRAMS=100000 DANGER_SOUNDNESS_CONTROL=1000 \
+  cargo test --release -p dangerc soundness -- --nocapture
+```
+
 ## Checking the same model with AnTT
 
 With a prebuilt AnTT checker, `danger check even.dg --prove --json` runs
 both backends. Set `ANTT` to the executable and `ANTT_HOME` to the
 `rattle/antt` directory containing `lib/native`. Without overrides, Danger
 looks under its own `rattle/antt` for a release or debug build. An ordinary
-`check` does not start AnTT. With no configured checker and no project
-proofs, a proof request reports that it skipped AnTT. The Z3 induction
-checks and explorer are still required. An explicit checker that cannot
-run or a project requiring a missing checker fails the request.
+`check` does not start AnTT. With no configured checker a proof request
+reports that it skipped AnTT, and warns if that left project proofs
+unchecked. The Z3 induction checks and explorer are still required. An
+explicit checker that cannot run fails the request.
 
 The compiler shares the validated word widths, two’s-complement literals,
 masks and update operations with the SMT backend. Ghost words (`aux`)
@@ -209,8 +281,8 @@ shape forward in declaration order.
 
 ## Hand-written project proofs
 
-Danger also checks the nearest `proofs/src` up to the containing Cargo
-package. It copies the actual `.antt` files recursively, preserving
+Danger also checks `proofs/src` beside the model or at the root of its
+Cargo package or repository. It copies the actual `.antt` files recursively, preserving
 `Lib.antt`, nested modules and any project-owned `Obligations.antt`.
 Without a root module, Danger lists the top-level modules in a generated
 root. This convention uses the standard and native libraries and the

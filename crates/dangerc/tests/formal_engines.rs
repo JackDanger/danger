@@ -39,6 +39,13 @@ fn stdout_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// CI installs Z3, so its absence there is a failure.
+fn live_z3() -> bool {
+    let live = Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success());
+    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
+    live
+}
+
 #[test]
 fn e2e_exec_graph_mp_pass_and_fail_on_arm64() {
     let bad = write_temp_dg(
@@ -172,7 +179,7 @@ fn e2e_csl_framing_pass_and_fail() {
 
 #[test]
 fn e2e_smt_induction_pass_and_fail() {
-    let available = Command::new("z3").arg("--version").output().is_ok();
+    let available = live_z3();
     let good = write_temp_dg(
         "smt_good",
         r#"
@@ -191,22 +198,22 @@ fn e2e_smt_induction_pass_and_fail() {
         assert!(text.contains("z3") && text.contains("unbounded"), "{text}");
     }
 
-    // The bounded execution passes in every case. A missing induction
-    // obligation must still fail the request before the explorer starts.
+    // The bounded execution passes in every case. A claim that more
+    // processes break must still fail the request before the explorer starts.
     for (name, initial, body, predicate, expected) in [
-        ("wrap", 1, "fetch x += 1;", "x >= 1", "induction step"),
-        ("hidden", 1, "fetch x += 0; cas x: 2 => 0;", "x >= 1", "induction step"),
-        ("suffix", 0, "fetch x += 1;", "x >= 0 && x != 2", "conjunct 2"),
+        ("one_more", 0, "fetch x += 1;", "x <= 1", "a run reaches a state that violates it"),
+        ("hidden", 1, "fetch x += 1; cas x: 3 => 0;", "x >= 1", "a run reaches a state that violates it"),
+        ("suffix", 0, "fetch x += 1;", "x >= 0 && x != 2", "a run reaches a state that violates it"),
     ] {
         let source = format!(
-            "shared x: u8 = {initial}; proc worker {{ {body} }} invariant bad: {predicate}; expect [] => pass;"
+            "param N: usize = 8; model {{ N = 1; }} shared x: u8 = {initial}; proc worker[i in 0..N] {{ {body} }} invariant bad: {predicate}; expect [] => pass;"
         );
         let path = write_temp_dg(name, &source);
         let out = run_check(&path, &["--prove", "--json"]);
         let text = combined_of(&out);
         assert_eq!(out.status.code(), Some(2), "{text}");
-        assert!(text.contains("unbounded") && text.contains("bad") && !text.contains("proved inductive"), "{text}");
-        if available || name == "suffix" {
+        assert!(text.contains("unbounded") && text.contains("bad") && !text.contains("proved for runs"), "{text}");
+        if available {
             assert!(text.contains(expected), "{text}");
         }
     }
@@ -227,7 +234,7 @@ fn e2e_tv_bv_equiv_pass_and_fail() {
     );
     let out_good = run_check(&good, &["--prove"]);
     let txt_good = combined_of(&out_good);
-    if !Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success()) {
+    if !live_z3() {
         assert!(!out_good.status.success() && txt_good.contains("Z3"), "{txt_good}");
         return;
     }

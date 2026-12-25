@@ -1,0 +1,561 @@
+//! The Rust expressions a model step may evaluate, parsed from tokens.
+
+use crate::lexer::{Kind, Token};
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub line: u32,
+    pub kind: Box<ExprKind>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub stmts: Vec<Item>,
+    pub value: Option<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Item {
+    Let { line: u32, name: String, ty: Option<Vec<Token>>, value: Option<Expr> },
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    Any,
+    Bind(String),
+    Int(i128),
+    Bool(bool),
+    Variant(String, Option<Box<Pattern>>),
+    Tuple(Vec<Pattern>),
+    Or(Vec<Pattern>),
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Int(i128, Option<String>),
+    Bool(bool),
+    Name(String),
+    Unary(char, Expr),
+    Binary(String, Expr, Expr),
+    Assign(String, Expr, Expr),
+    Cast(Expr, String),
+    Call(String, Vec<Expr>),
+    Method(Expr, String, Vec<Expr>),
+    Field(Expr, String),
+    Index(Expr, Expr),
+    If(Expr, Block, Option<Expr>),
+    Match(Expr, Vec<(Pattern, Option<Expr>, Expr)>),
+    Block(Block),
+    Array(Vec<Expr>),
+    Repeat(Expr, Expr),
+    Tuple(Vec<Expr>),
+    Struct(String, Vec<(String, Expr)>),
+    Range(Expr, Expr, bool),
+    Closure(String, Expr),
+    For(String, Expr, Block),
+    While(Expr, Block),
+    Loop(Block),
+    Break,
+    Continue,
+    Return(Option<Expr>),
+    Macro(String, Vec<Token>),
+}
+
+pub struct Refusal {
+    pub line: u32,
+    pub what: String,
+}
+
+pub type Result<X> = std::result::Result<X, Refusal>;
+
+pub fn refuse<X>(line: u32, what: impl Into<String>) -> Result<X> {
+    Err(Refusal { line, what: what.into() })
+}
+
+pub struct Parser<'a> {
+    tokens: &'a [Token],
+    at: usize,
+    line: u32,
+}
+
+const LEVELS: &[&[&str]] = &[
+    &["||"],
+    &["&&"],
+    &["==", "!=", "<", ">", "<=", ">="],
+    &["|"],
+    &["^"],
+    &["&"],
+    &["<<", ">>"],
+    &["+", "-"],
+    &["*", "/", "%"],
+];
+
+pub fn expression(tokens: &[Token], line: u32) -> Result<Expr> {
+    let mut p = Parser::new(tokens, line);
+    let e = p.expr(true)?;
+    p.finish()?;
+    Ok(e)
+}
+
+pub fn statements(tokens: &[Token], line: u32) -> Result<Block> {
+    let mut p = Parser::new(tokens, line);
+    let b = p.items()?;
+    p.finish()?;
+    Ok(b)
+}
+
+pub fn number(text: &str) -> Option<(i128, Option<String>)> {
+    let clean = text.replace('_', "");
+    let (body, suffix) = ["usize", "isize", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128"]
+        .iter()
+        .find(|s| clean.ends_with(**s) && !(clean.starts_with("0x") && !s.starts_with(['u', 'i'])))
+        .map_or((clean.as_str(), None), |s| (&clean[..clean.len() - s.len()], Some((*s).to_owned())));
+    let value = if let Some(hex) = body.strip_prefix("0x") {
+        i128::from_str_radix(hex, 16)
+    } else if let Some(bits) = body.strip_prefix("0b") {
+        i128::from_str_radix(bits, 2)
+    } else if let Some(octal) = body.strip_prefix("0o") {
+        i128::from_str_radix(octal, 8)
+    } else {
+        body.parse()
+    };
+    value.ok().map(|v| (v, suffix))
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(tokens: &'a [Token], line: u32) -> Self {
+        Parser { tokens, at: 0, line }
+    }
+
+    fn peek(&self) -> &str {
+        self.nth(0)
+    }
+
+    fn nth(&self, n: usize) -> &str {
+        match self.tokens.get(self.at + n) {
+            Some(t) if t.kind != Kind::Literal => &t.text,
+            _ => "",
+        }
+    }
+
+    fn here(&self) -> u32 {
+        self.tokens.get(self.at).or(self.tokens.last()).map_or(self.line, |t| t.line)
+    }
+
+    fn eat(&mut self, text: &str) -> bool {
+        let hit = self.peek() == text;
+        self.at += usize::from(hit);
+        hit
+    }
+
+    fn expect(&mut self, text: &str) -> Result<()> {
+        if self.eat(text) {
+            return Ok(());
+        }
+        let found = self.tokens.get(self.at).map_or("the end", |t| t.text.as_str());
+        refuse(self.here(), format!("unsupported syntax: expected `{text}`, found `{found}`"))
+    }
+
+    fn finish(&self) -> Result<()> {
+        match self.tokens.get(self.at) {
+            None => Ok(()),
+            Some(t) => refuse(t.line, format!("unsupported syntax at `{}`", t.text)),
+        }
+    }
+
+    fn ident(&mut self) -> Result<String> {
+        match self.tokens.get(self.at) {
+            Some(t) if t.is_ident() => {
+                self.at += 1;
+                Ok(t.text.clone())
+            }
+            _ => refuse(self.here(), "unsupported syntax: expected a name"),
+        }
+    }
+
+    fn make(&self, line: u32, kind: ExprKind) -> Expr {
+        Expr { line, kind: Box::new(kind) }
+    }
+
+    /// The tokens up to `stop` outside brackets, which stays unread.
+    pub fn until(&mut self, stops: &[&str]) -> Vec<Token> {
+        let start = self.at;
+        let mut depth = 0i32;
+        while let Some(t) = self.tokens.get(self.at) {
+            let text = if t.kind == Kind::Literal { "" } else { t.text.as_str() };
+            if depth == 0 && stops.contains(&text) {
+                break;
+            }
+            match text {
+                "(" | "[" | "{" | "<" => depth += 1,
+                ")" | "]" | "}" | ">" => depth -= 1,
+                _ => {}
+            }
+            self.at += 1;
+        }
+        self.tokens[start..self.at].to_vec()
+    }
+
+    fn block(&mut self) -> Result<Block> {
+        self.expect("{")?;
+        let b = self.items()?;
+        self.expect("}")?;
+        Ok(b)
+    }
+
+    fn items(&mut self) -> Result<Block> {
+        let mut stmts = Vec::new();
+        while self.at < self.tokens.len() && self.peek() != "}" {
+            let line = self.here();
+            if self.eat(";") {
+                continue;
+            }
+            if self.eat("let") {
+                self.eat("mut");
+                let name = self.ident()?;
+                let ty = if self.eat(":") { Some(self.until(&["=", ";"])) } else { None };
+                let value = if self.eat("=") { Some(self.expr(true)?) } else { None };
+                self.expect(";")?;
+                stmts.push(Item::Let { line, name, ty, value });
+                continue;
+            }
+            let blockish = matches!(self.peek(), "if" | "match" | "for" | "while" | "loop" | "{");
+            let e = if blockish { self.primary(true)? } else { self.expr(true)? };
+            let ends = self.at >= self.tokens.len() || self.peek() == "}";
+            if ends {
+                return Ok(Block { stmts, value: Some(e) });
+            }
+            if !self.eat(";") && !blockish {
+                return refuse(self.here(), format!("unsupported syntax at `{}`", self.peek()));
+            }
+            stmts.push(Item::Expr(e));
+        }
+        Ok(Block { stmts, value: None })
+    }
+
+    fn expr(&mut self, structs: bool) -> Result<Expr> {
+        let line = self.here();
+        if self.eat("|") {
+            self.eat("&");
+            let name = self.ident()?;
+            self.expect("|")?;
+            let body = self.expr(true)?;
+            return Ok(self.make(line, ExprKind::Closure(name, body)));
+        }
+        if self.eat("return") {
+            let value = if matches!(self.peek(), ";" | "}") || self.at >= self.tokens.len() { None } else { Some(self.expr(structs)?) };
+            return Ok(self.make(line, ExprKind::Return(value)));
+        }
+        let left = self.binary(0, structs)?;
+        for op in ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="] {
+            if self.eat(op) {
+                let right = self.expr(structs)?;
+                return Ok(self.make(line, ExprKind::Assign(op.trim_end_matches('=').to_owned(), left, right)));
+            }
+        }
+        for (op, inclusive) in [("..", false), ("..=", true)] {
+            if self.eat(op) {
+                let right = self.binary(0, structs)?;
+                return Ok(self.make(line, ExprKind::Range(left, right, inclusive)));
+            }
+        }
+        Ok(left)
+    }
+
+    fn binary(&mut self, level: usize, structs: bool) -> Result<Expr> {
+        if level == LEVELS.len() {
+            return self.cast(structs);
+        }
+        let mut left = self.binary(level + 1, structs)?;
+        loop {
+            let op = self.peek().to_owned();
+            if !LEVELS[level].contains(&op.as_str()) {
+                return Ok(left);
+            }
+            let line = self.here();
+            self.at += 1;
+            let right = self.binary(level + 1, structs)?;
+            left = self.make(line, ExprKind::Binary(op, left, right));
+        }
+    }
+
+    fn cast(&mut self, structs: bool) -> Result<Expr> {
+        let mut e = self.unary(structs)?;
+        while self.eat("as") {
+            let line = self.here();
+            let ty = self.ident()?;
+            e = self.make(line, ExprKind::Cast(e, ty));
+        }
+        Ok(e)
+    }
+
+    fn unary(&mut self, structs: bool) -> Result<Expr> {
+        let line = self.here();
+        for op in ["!", "-", "*"] {
+            if self.eat(op) {
+                let e = self.unary(structs)?;
+                return Ok(self.make(line, ExprKind::Unary(op.chars().next().unwrap(), e)));
+            }
+        }
+        if self.eat("&") {
+            self.eat("mut");
+            let e = self.unary(structs)?;
+            return Ok(self.make(line, ExprKind::Unary('&', e)));
+        }
+        let e = self.primary(structs)?;
+        self.postfix(e)
+    }
+
+    fn postfix(&mut self, mut e: Expr) -> Result<Expr> {
+        loop {
+            let line = self.here();
+            if self.eat(".") {
+                let name = match self.tokens.get(self.at) {
+                    Some(t) if t.is_ident() || t.kind == Kind::Literal => t.text.clone(),
+                    _ => return refuse(line, "unsupported syntax after `.`"),
+                };
+                self.at += 1;
+                if self.peek() == "::" {
+                    return refuse(line, format!("the generic call `.{name}::<..>`"));
+                }
+                e = if self.eat("(") {
+                    let args = self.list(")")?;
+                    self.make(line, ExprKind::Method(e, name, args))
+                } else {
+                    self.make(line, ExprKind::Field(e, name))
+                };
+            } else if self.eat("[") {
+                let index = self.expr(true)?;
+                self.expect("]")?;
+                e = self.make(line, ExprKind::Index(e, index));
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn list(&mut self, close: &str) -> Result<Vec<Expr>> {
+        let mut out = Vec::new();
+        while !self.eat(close) {
+            out.push(self.expr(true)?);
+            if !self.eat(",") {
+                self.expect(close)?;
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn primary(&mut self, structs: bool) -> Result<Expr> {
+        let line = self.here();
+        let Some(t) = self.tokens.get(self.at) else { return refuse(line, "an expression ends early") };
+        if t.kind == Kind::Literal {
+            self.at += 1;
+            return match number(&t.text) {
+                Some((v, suffix)) => Ok(self.make(line, ExprKind::Int(v, suffix))),
+                None => refuse(line, format!("the literal `{}`", t.text)),
+            };
+        }
+        if self.eat("(") {
+            let mut parts = Vec::new();
+            let mut tuple = false;
+            while !self.eat(")") {
+                parts.push(self.expr(true)?);
+                if self.eat(",") {
+                    tuple = true;
+                } else {
+                    self.expect(")")?;
+                    break;
+                }
+            }
+            if parts.len() == 1 && !tuple {
+                return Ok(parts.remove(0));
+            }
+            return Ok(self.make(line, ExprKind::Tuple(parts)));
+        }
+        if self.eat("[") {
+            if self.eat("]") {
+                return Ok(self.make(line, ExprKind::Array(Vec::new())));
+            }
+            let first = self.expr(true)?;
+            if self.eat(";") {
+                let count = self.expr(true)?;
+                self.expect("]")?;
+                return Ok(self.make(line, ExprKind::Repeat(first, count)));
+            }
+            let mut parts = vec![first];
+            if self.eat(",") {
+                parts.extend(self.list("]")?);
+            } else {
+                self.expect("]")?;
+            }
+            return Ok(self.make(line, ExprKind::Array(parts)));
+        }
+        if self.peek() == "{" {
+            let b = self.block()?;
+            return Ok(self.make(line, ExprKind::Block(b)));
+        }
+        if !t.is_ident() {
+            return refuse(line, format!("unsupported syntax at `{}`", t.text));
+        }
+        let mut name = self.ident()?;
+        match name.as_str() {
+            "true" | "false" => return Ok(self.make(line, ExprKind::Bool(name == "true"))),
+            "break" | "continue" => {
+                if !matches!(self.peek(), ";" | "}" | ",") && self.at < self.tokens.len() {
+                    return refuse(line, format!("`{name}` with a label or value"));
+                }
+                return Ok(self.make(line, if name == "break" { ExprKind::Break } else { ExprKind::Continue }));
+            }
+            "if" => {
+                if self.peek() == "let" {
+                    return refuse(line, "`if let`");
+                }
+                let cond = self.expr(false)?;
+                let then = self.block()?;
+                let otherwise = if self.eat("else") {
+                    let line = self.here();
+                    Some(if self.peek() == "if" {
+                        self.primary(structs)?
+                    } else {
+                        let b = self.block()?;
+                        self.make(line, ExprKind::Block(b))
+                    })
+                } else {
+                    None
+                };
+                return Ok(self.make(line, ExprKind::If(cond, then, otherwise)));
+            }
+            "match" => {
+                let on = self.expr(false)?;
+                self.expect("{")?;
+                let mut arms = Vec::new();
+                while !self.eat("}") {
+                    let pattern = self.pattern()?;
+                    let guard = if self.eat("if") { Some(self.expr(true)?) } else { None };
+                    self.expect("=>")?;
+                    let body = self.expr(true)?;
+                    self.eat(",");
+                    arms.push((pattern, guard, body));
+                }
+                return Ok(self.make(line, ExprKind::Match(on, arms)));
+            }
+            "while" => {
+                if self.peek() == "let" {
+                    return refuse(line, "`while let`");
+                }
+                let cond = self.expr(false)?;
+                let body = self.block()?;
+                return Ok(self.make(line, ExprKind::While(cond, body)));
+            }
+            "loop" => {
+                let body = self.block()?;
+                return Ok(self.make(line, ExprKind::Loop(body)));
+            }
+            "for" => {
+                let var = self.ident()?;
+                self.expect("in")?;
+                let range = self.expr(false)?;
+                let body = self.block()?;
+                return Ok(self.make(line, ExprKind::For(var, range, body)));
+            }
+            "move" | "unsafe" | "async" | "let" => return refuse(line, format!("`{name}`")),
+            _ => {}
+        }
+        while self.eat("::") {
+            if self.peek() == "<" {
+                return refuse(line, format!("the generic path `{name}::<..>`"));
+            }
+            name = format!("{name}::{}", self.ident()?);
+        }
+        if self.peek() == "!" && matches!(self.nth(1), "(" | "[" | "{") {
+            self.at += 2;
+            let mut depth = 1;
+            let start = self.at;
+            while depth > 0 {
+                match self.tokens.get(self.at) {
+                    None => return refuse(line, "an unclosed macro call"),
+                    Some(t) if t.kind == Kind::Literal => {}
+                    Some(t) => match t.text.as_str() {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => depth -= 1,
+                        _ => {}
+                    },
+                }
+                self.at += 1;
+            }
+            let body = self.tokens[start..self.at - 1].to_vec();
+            return Ok(self.make(line, ExprKind::Macro(name, body)));
+        }
+        if self.eat("(") {
+            let args = self.list(")")?;
+            return Ok(self.make(line, ExprKind::Call(name, args)));
+        }
+        if structs && self.peek() == "{" && name.chars().next().is_some_and(char::is_uppercase) {
+            self.at += 1;
+            let mut fields = Vec::new();
+            while !self.eat("}") {
+                let line = self.here();
+                let field = self.ident()?;
+                let value = if self.eat(":") { self.expr(true)? } else { self.make(line, ExprKind::Name(field.clone())) };
+                fields.push((field, value));
+                self.eat(",");
+            }
+            return Ok(self.make(line, ExprKind::Struct(name, fields)));
+        }
+        Ok(self.make(line, ExprKind::Name(name)))
+    }
+
+    fn pattern(&mut self) -> Result<Pattern> {
+        let first = self.single_pattern()?;
+        if self.peek() != "|" {
+            return Ok(first);
+        }
+        let mut all = vec![first];
+        while self.eat("|") {
+            all.push(self.single_pattern()?);
+        }
+        Ok(Pattern::Or(all))
+    }
+
+    fn single_pattern(&mut self) -> Result<Pattern> {
+        let line = self.here();
+        let Some(t) = self.tokens.get(self.at) else { return refuse(line, "a pattern ends early") };
+        self.at += 1;
+        if t.kind == Kind::Literal {
+            return match number(&t.text) {
+                Some((v, _)) if !matches!(self.peek(), ".." | "..=" | "...") => Ok(Pattern::Int(v)),
+                _ => refuse(line, format!("the pattern `{}`", t.text)),
+            };
+        }
+        match t.text.as_str() {
+            "_" => return Ok(Pattern::Any),
+            "true" => return Ok(Pattern::Bool(true)),
+            "false" => return Ok(Pattern::Bool(false)),
+            "(" => {
+                let mut parts = Vec::new();
+                while !self.eat(")") {
+                    parts.push(self.pattern()?);
+                    self.eat(",");
+                }
+                return Ok(Pattern::Tuple(parts));
+            }
+            _ => {}
+        }
+        if t.is_ident() && matches!(t.text.as_str(), "Some" | "Ok" | "Err") {
+            self.expect("(")?;
+            let inner = self.pattern()?;
+            self.expect(")")?;
+            return Ok(Pattern::Variant(t.text.clone(), Some(Box::new(inner))));
+        }
+        if t.is("None") {
+            return Ok(Pattern::Variant("None".into(), None));
+        }
+        let plain = t.is_ident() && t.text.chars().next().is_some_and(|c| c.is_lowercase() || c == '_');
+        if plain && matches!(self.peek(), "=>" | "if" | ")" | "," | "|") {
+            return Ok(Pattern::Bind(t.text.clone()));
+        }
+        refuse(line, format!("the pattern at `{}`", t.text))
+    }
+}

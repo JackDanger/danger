@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use danger_rt::engines::smt_induction::{prove_inductive, SmtResult};
 
 use crate::ast::{FetchOp, Invariant, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, StmtKind};
-use crate::formal::Finding;
+use crate::formal::{Arithmetic, Certificate, Engine, Finding};
 use crate::lexer::{Kind, Token};
 
 const MAX_STATES: usize = 16_384;
@@ -790,7 +790,7 @@ fn check_invariant(
     prove_over_graph(states.len(), edges, &holds)
 }
 
-pub(super) fn analyze_with_smt(module: &str, program: &Program) -> Vec<Finding> {
+pub(super) fn analyze_with_smt(module: &str, program: &Program, variants: &[String]) -> Vec<Finding> {
     match explore_and_prove(program) {
         Ok(explored) => explored
             .inv_results
@@ -804,7 +804,8 @@ pub(super) fn analyze_with_smt(module: &str, program: &Program) -> Vec<Finding> 
                         "invariant `{name}` proved inductive over {} reachable states and {} transitions (z3)",
                         explored.state_count, explored.transition_count
                     ),
-                ),
+                )
+                .certified(Certificate::at_model_values(&name, Engine::Locations, Arithmetic::Unbounded, program, variants)),
                 Err(reason) => Finding::error(
                     module,
                     "unbounded",
@@ -846,7 +847,7 @@ mod tests {
                 program.bindings.len(),
                 program.recoveries.len(),
             );
-            let findings = analyze_with_smt(name, &program);
+            let findings = analyze_with_smt(name, &program, &[]);
             for f in &findings {
                 assert_eq!(f.severity, crate::formal::Severity::Pass, "{name}: {f:?}");
             }
@@ -877,13 +878,9 @@ invariant done_implies_one: !worker[0].at(finished) || (done && count == 1);
 "#;
         let program = parser::parse(lexer::lex(src).unwrap()).unwrap();
         assert!(supports(&program));
-        let findings = analyze_with_smt("bool_cas_if_let", &program);
+        let findings = analyze_with_smt("bool_cas_if_let", &program, &[]);
         assert_eq!(findings.len(), 1);
-        let has_z3 = std::process::Command::new("z3")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if has_z3 {
+        if crate::formal::live_z3() {
             assert_eq!(findings[0].severity, crate::formal::Severity::Pass, "{findings:?}");
         } else {
             assert!(

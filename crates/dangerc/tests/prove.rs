@@ -106,6 +106,13 @@ fn result(output: Output, success: bool) -> String {
     text
 }
 
+/// CI installs Z3, so its absence there is a failure.
+fn live_z3() -> bool {
+    let live = Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success());
+    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
+    live
+}
+
 #[test]
 fn prove_never_becomes_a_native_tool_flag_or_a_type_check() {
     let p = Project::new("route");
@@ -349,12 +356,12 @@ fn a_build_relies_on_a_range_only_after_its_own_proof() {
     p.write("ring.dg", &format!("param N: u32 = 9; model {{ N = 2; }} {RING}"));
     let refused = run(&["--prove"]);
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("different code or params"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot prove"));
 }
 
 #[test]
 fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
-    if Command::new("z3").arg("--version").output().is_err() {
+    if !live_z3() {
         eprintln!("skipped: z3 is not on PATH");
         return;
     }

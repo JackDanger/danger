@@ -34,6 +34,7 @@ pub fn analyze_module(module: &str, program: &Program) -> Vec<Finding> {
                 "invariants stratified: {local_count} local, {assumed_count} assumed, {} unspecified",
                 program.invariants.len().saturating_sub(local_count + assumed_count)
             ),
+            certificate: None,
         });
     }
 
@@ -54,6 +55,7 @@ pub fn analyze_module(module: &str, program: &Program) -> Vec<Finding> {
             severity: Severity::Info,
             line: None,
             message: format!("declared {reqs} rely obligation(s) and {guars} guarantee(s)"),
+            certificate: None,
         });
     }
 

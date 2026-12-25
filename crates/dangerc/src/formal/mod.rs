@@ -7,13 +7,15 @@
 //!    `recovery { .. }` blocks (`durability`).
 //! 3. Rely-guarantee contract composition (`requires` / `guarantees`) and `local` vs `assumed`
 //!    invariant stratification (`contracts`).
-//! 4. Inductive invariant checking over supported atomic updates (`unbounded`).
+//! 4. Inductive invariant checking: over supported atomic updates (`unbounded`), and over process
+//!    positions, locals and parameters (`control`).
 //! 5. Drift-resistant model-to-Rust bindings (`binds "path::item";`) (`bind`).
 //! 6. Lock-to-atomic single-word state-packing analysis (`pack`).
 
 pub mod abstract_interp;
 pub mod antt;
 pub mod bind;
+mod control;
 pub mod contracts;
 pub mod csl;
 pub mod distributed;
@@ -91,6 +93,80 @@ impl Severity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    /// `unbounded`: any sequence of the program's updates to a word.
+    Word,
+    /// `loc_prove`: the reachable graph of a finite model.
+    Locations,
+    /// `control`: process positions, locals and parameters.
+    Control,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arithmetic {
+    /// Shared words and locals wrap wherever they can overflow, as a release build does.
+    Wraps,
+    /// The proof stops at the first overflow.
+    UntilOverflow,
+    /// Integers have no width.
+    Unbounded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryOrder {
+    /// Every shared access is `seqcst` or under a mutex.
+    SequentiallyConsistent,
+    /// Some access is weaker, so an execution need not be an interleaving.
+    Weaker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamScope {
+    Every,
+    /// Only this value, as the model gives it.
+    Only(String),
+}
+
+/// What a proved invariant holds of. A consumer compares every field with the program it builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Certificate {
+    pub invariant: String,
+    pub engine: Engine,
+    pub variants: Vec<String>,
+    pub params: Vec<(String, ParamScope)>,
+    /// Constraints on the params that the proof assumes.
+    pub assumptions: Vec<String>,
+    pub order: MemoryOrder,
+    pub arithmetic: Arithmetic,
+    /// Whether the proof also covers runs in which a process panics.
+    pub outlives_panics: bool,
+}
+
+impl Certificate {
+    /// The scope of an engine that reads each param at the model's value.
+    fn at_model_values(invariant: &str, engine: Engine, arithmetic: Arithmetic, program: &Program, variants: &[String]) -> Self {
+        let params = program.params.iter().map(|p| (p.name.clone(), ParamScope::Only(crate::lexer::render(&p.value))));
+        Certificate {
+            invariant: invariant.to_owned(),
+            engine,
+            variants: variants.to_vec(),
+            params: params.collect(),
+            assumptions: Vec::new(),
+            order: memory_order(program),
+            arithmetic,
+            outlives_panics: true,
+        }
+    }
+}
+
+fn memory_order(program: &Program) -> MemoryOrder {
+    match crate::sema::analyze(program) {
+        Ok((symbols, _)) if symbols.weak.is_empty() && symbols.havoc.is_empty() => MemoryOrder::SequentiallyConsistent,
+        _ => MemoryOrder::Weaker,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub module: String,
@@ -98,23 +174,30 @@ pub struct Finding {
     pub severity: Severity,
     pub line: Option<u32>,
     pub message: String,
+    /// What an inductive proof of an invariant covers.
+    pub certificate: Option<Certificate>,
 }
 
 impl Finding {
     pub fn pass(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Pass, line, message: message.into() }
+        Self { module: module.to_owned(), analysis, severity: Severity::Pass, line, message: message.into(), certificate: None }
+    }
+
+    fn certified(mut self, certificate: Certificate) -> Self {
+        self.certificate = Some(certificate);
+        self
     }
 
     pub fn info(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Info, line, message: message.into() }
+        Self { module: module.to_owned(), analysis, severity: Severity::Info, line, message: message.into(), certificate: None }
     }
 
     pub fn warn(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Warning, line, message: message.into() }
+        Self { module: module.to_owned(), analysis, severity: Severity::Warning, line, message: message.into(), certificate: None }
     }
 
     pub fn error(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Error, line, message: message.into() }
+        Self { module: module.to_owned(), analysis, severity: Severity::Error, line, message: message.into(), certificate: None }
     }
 }
 
@@ -440,7 +523,12 @@ fn analyze_program_with_options_sync(
         progress.as_ref().map(|(_, _, v)| (*v).clone()).unwrap_or_default();
     let lowered =
         proof.as_ref().map(|_| unbounded::lower_program_with_variants(&induction, &selected));
-    findings.extend(unbounded::analyze_with_smt(name, &induction, lowered.as_ref()));
+    let mut inductive = unbounded::analyze_with_smt(name, &induction, lowered.as_ref(), &selected);
+    let mut by_control = false;
+    if let Some(lowered) = &lowered {
+        (inductive, by_control) = control::settle(name, &induction, &selected, inductive, lowered.is_ok());
+    }
+    findings.extend(inductive);
     if proof.is_some() {
         if let Some((liveness_checked, mode, variants)) = progress.map(|p| (p.0, p.1, p.2.clone())) {
             findings.extend(progress::analyze(name, program, liveness_checked, mode));
@@ -461,7 +549,11 @@ fn analyze_program_with_options_sync(
     }
     if let (Some(checks), Some(lowered)) = (proof, lowered) {
         let mut guard = checks.lock().expect("antt checks mutex poisoned");
-        findings.extend(guard.analyze(name, path, &induction, &lowered));
+        let mut checked = guard.analyze(name, path, &induction, &lowered);
+        for f in checked.iter_mut().filter(|f| by_control && f.message.starts_with("AnTT lowering unsupported")) {
+            f.severity = Severity::Info;
+        }
+        findings.extend(checked);
     }
     findings.extend(bind::analyze(name, path, program));
     findings.extend(translation_val::analyze(name, path, program));
@@ -474,6 +566,24 @@ fn analyze_program_with_options_sync(
         findings,
         orderings,
     }
+}
+
+/// Whether the live solver cases can run. CI installs Z3, so its absence there is a failure.
+#[cfg(test)]
+pub(crate) fn live_z3() -> bool {
+    let live = danger_rt::engines::smt_induction::z3_available();
+    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
+    if !live {
+        eprintln!("skipped: z3 is not on PATH");
+    }
+    live
+}
+
+#[cfg(test)]
+pub(crate) fn inductive(name: &str, program: &Program, selected: &[String]) -> Vec<Finding> {
+    let lowered = unbounded::lower_program_with_variants(program, selected);
+    let scalar = unbounded::analyze_with_smt(name, program, Some(&lowered), selected);
+    control::settle(name, program, selected, scalar, lowered.is_ok()).0
 }
 
 #[cfg(test)]

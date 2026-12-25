@@ -1,0 +1,203 @@
+use super::super::{live_z3, Arithmetic, Certificate, MemoryOrder, ParamScope, Severity};
+use super::{prove, Report};
+use crate::ast::{Only, Program, Verdict};
+use crate::{lexer, parser};
+
+const TICKET: &str = "param N: usize = 8;
+model { N = 2; }
+variant torn;
+shared next: u32 = 0;
+shared serving: u32 = 0;
+proc worker[i in 0..N] {
+    loop {
+        let mut mine: u32 = 0;
+        if torn {
+            mine = load next;
+            store next = mine + 1;
+        } else {
+            mine = fetch next += 1;
+        }
+        load serving until |now| now == mine;
+        label critical;
+        fetch serving += 1;
+    }
+}
+invariant exclusion: forall a in 0..N { forall b in 0..N { a == b || !(worker[a].at(critical) && worker[b].at(critical)) } };";
+
+fn model(source: &str) -> Program {
+    let program = parser::parse(lexer::lex(source).unwrap()).unwrap();
+    let mut program = program.for_build(Only::Model);
+    program.apply_model(None).unwrap();
+    program
+}
+
+fn attempt(source: &str, variants: &[&str]) -> Result<Report, String> {
+    let variants: Vec<String> = variants.iter().map(|v| (*v).to_owned()).collect();
+    prove("test", &model(source), &variants, super::BUDGET)
+}
+
+fn proof(source: &str) -> Certificate {
+    let report = attempt(source, &[]).unwrap();
+    assert!(report.proved, "{:?}", report.findings);
+    report.findings.into_iter().find_map(|f| f.certificate).unwrap()
+}
+
+fn proves(source: &str, variants: &[&str]) -> bool {
+    attempt(source, variants).is_ok_and(|r| r.proved)
+}
+
+fn refused(source: &str, line: u32, what: &str) {
+    match attempt(source, &[]) {
+        Err(reason) => assert!(reason.contains(&format!("line {line}: ")) && reason.contains(what), "{reason}"),
+        Ok(report) => panic!("{what}: {:?}", report.findings),
+    }
+}
+
+#[test]
+fn counts_the_updates_of_two_processes() {
+    if !live_z3() {
+        return;
+    }
+    let source = |bound: u32| {
+        format!("shared n: u32 = 0;\nproc p[i in 0..2] {{ fetch n += 1; }}\ninvariant most: n <= {bound};")
+    };
+    assert_eq!(proof(&source(2)).arithmetic, Arithmetic::Wraps);
+    assert!(!proves(&source(1), &[]));
+}
+
+#[test]
+fn a_ticket_lock_excludes_every_number_of_processes() {
+    if !live_z3() {
+        return;
+    }
+    let proof = proof(TICKET);
+    assert_eq!(proof.params, [("N".to_owned(), ParamScope::Every)]);
+    assert_eq!(proof.arithmetic, Arithmetic::UntilOverflow, "more processes than tickets share one");
+    assert!(!proves(TICKET, &["torn"]));
+}
+
+#[test]
+fn a_bound_that_only_more_processes_break_is_not_proved() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param N: usize = 9; model { N = 2; } shared n: u32 = 0;
+        proc p[i in 0..N] { fetch n += 1; } invariant few: n <= 3;";
+    assert!(!proves(source, &[]));
+    let pairs = "param N: usize = 9; model { N = 2; } shared n: u32 = 0;
+        proc p[i in 0..N] { let seen = fetch n += 1; label held; }
+        invariant apart: forall a in 0..N { forall b in 0..N { !(p[a].at(held) && p[b].at(held)) || a == b || p[a].seen < 2 } };";
+    assert!(!proves(pairs, &[]));
+}
+
+#[test]
+fn a_shipped_variant_that_breaks_an_invariant_is_never_proved() {
+    if !live_z3() {
+        return;
+    }
+    let mut tried = 0;
+    for source in [
+        include_str!("../../../../../examples/peterson.dg"),
+        include_str!("../../../../../examples/stale_generation.dg"),
+        include_str!("../../../../../examples/s3_cleanup.dg"),
+        include_str!("../../../../../examples/even.dg"),
+        include_str!("../../../../../examples/three_counters.dg"),
+    ] {
+        for expected in &model(source).expectations {
+            let Verdict::Violates(name) = &expected.verdict else { continue };
+            let program = model(source);
+            if !program.invariants.iter().any(|i| i.name == *name) {
+                continue;
+            }
+            tried += 1;
+            if let Ok(report) = prove("test", &program, &expected.variants, super::BUDGET) {
+                let broken = report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).unwrap();
+                assert_eq!(broken.severity, Severity::Error, "{name} {:?}", expected.variants);
+            }
+        }
+    }
+    assert!(tried >= 3, "{tried}");
+}
+
+#[test]
+fn the_shipped_peterson_and_stale_generation_are_proved() {
+    if !live_z3() {
+        return;
+    }
+    let peterson = proof(include_str!("../../../../../examples/peterson.dg"));
+    assert_eq!(peterson.params, [("ROUNDS".to_owned(), ParamScope::Every)]);
+    assert_eq!((peterson.arithmetic, peterson.order), (Arithmetic::Wraps, MemoryOrder::SequentiallyConsistent));
+    proof(include_str!("../../../../../examples/stale_generation.dg"));
+}
+
+#[test]
+fn a_mutex_a_log_and_a_param_do_not_stop_a_proof() {
+    if !live_z3() {
+        return;
+    }
+    let source = |step: &str| {
+        format!(
+            "use std::sync::Mutex; param N: usize = 8; param MOST: u64 = 5; model {{ N = 2; }}
+            struct Pool {{ used: u64, peak: u64 }}
+            shared pool: Mutex<Pool> = Pool {{ used: 0, peak: 0 }};
+            proc p[i in 0..N] {{ loop {{ lock g = pool {{ if g.used < MOST {{ {step} }} if g.used > g.peak {{ g.peak = g.used; }} }} log!(\"process {{i}} is done\"); }} }}
+            invariant bounded: pool.used <= MOST && pool.used <= pool.peak;"
+        )
+    };
+    let proof = proof(&source("g.used += 1;"));
+    assert!(proof.params.iter().all(|(_, scope)| *scope == ParamScope::Every));
+    assert_eq!(proof.arithmetic, Arithmetic::Wraps);
+    assert!(!proves(&source("g.used += 2;"), &[]));
+}
+
+#[test]
+fn a_weak_ordering_carries_no_sequential_proof() {
+    if !live_z3() {
+        return;
+    }
+    let source = |store: &str, load: &str| {
+        format!(
+            "shared data: u64 = 0; shared flag: bool = false; shared wrong: bool = false;
+            proc w {{ store{store} data = 42; store{store} flag = true; }}
+            proc r {{ load{load} flag until |v| v; let d = load{load} data; if d != 42 {{ store wrong = true; }} }}
+            invariant seen: !wrong;"
+        )
+    };
+    assert_eq!(proof(&source("", "")).order, MemoryOrder::SequentiallyConsistent);
+    assert!(!proves(&source("@relaxed", "@relaxed"), &[]));
+    let beside = "shared hint: u64 = 0; shared n: u8 = 0;
+        proc p { store@relaxed hint = 1; let h = load@relaxed hint; if h < 9 { store n = 1; } } invariant small: n <= 1;";
+    assert_eq!(proof(beside).order, MemoryOrder::Weaker);
+}
+
+#[test]
+fn a_proof_states_the_overflow_the_constraint_and_the_panic_it_stops_at() {
+    if !live_z3() {
+        return;
+    }
+    let ordered = proof("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a;");
+    assert_eq!(ordered.arithmetic, Arithmetic::UntilOverflow);
+    let bounded = proof("param N: u8 = 200; model { N = 3; constraint N <= 5; } shared a: u8 = 0; proc p { store a = N; } invariant small: a <= 5;");
+    assert_eq!(bounded.assumptions.len(), 1);
+    let panics = proof("shared a: u8 = 0; shared l: [u8; 2] = [0, 0]; proc p { let k: usize = choose(0..9); store l[k] = 1; store a = k as u8; } invariant small: a <= 1;");
+    assert!(!panics.outlives_panics);
+}
+
+#[test]
+fn a_shared_transition_is_proved_or_reported() {
+    if !live_z3() {
+        return;
+    }
+    let source = |step: &str| {
+        format!("shared n: u64 = 3;\nproc p[i in 0..2] {{ let v = load n; if v < 9 {{ {step} }} }}\ninvariant most: n <= 9;\ntransition up: old.n <= n;")
+    };
+    assert!(proves(&source("cas n: v => v + 1;"), &[]));
+    assert!(!proves(&source("cas n: v => 0;"), &[]));
+}
+
+#[test]
+fn an_unsupported_construct_is_refused_by_line() {
+    refused("proc b { send to a: 1u8; }\nproc a mailbox<u8> { receive { x => {} } }\nshared n: u8 = 0;\ninvariant i: n == 0;", 2, "mailbox");
+    refused("shared n: u64 = 0;\nproc p {\nlet v = load n;\nlet w: u32 = v.leading_zeros();\nif w == 3 { store n = 1; }\n}\ninvariant i: n <= 1;", 4, "leading_zeros");
+    refused("param N: usize = 9;\nshared n: u8 = 0;\nproc p[i in 0..N] { store n = 1; label at; }\ninvariant i: forall a in 0..N { forall b in 0..N { forall c in 0..N { p[a].at(at) || p[b].at(at) || p[c].at(at) || n <= 1 } } };", 4, "more than two processes");
+}
