@@ -97,11 +97,17 @@ pub(super) fn inline_local_path_mods(text: &str, folder: &Path) -> Result<String
                 if let Some(rel) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
                     // Skip any subsequent outer attributes (`#[doc = ...]`, `#[cfg(...)]`) and visibility.
                     let mut j = attr_close + 1;
-                    while j + 1 < tokens.len()
-                        && tokens.is_punct(j, b'#')
-                        && tokens.kind(j + 1) == Some(Kind::Open(b'['))
-                    {
-                        j = tokens.partner[j + 1] + 1;
+                    while j < tokens.len() {
+                        if j + 1 < tokens.len()
+                            && tokens.is_punct(j, b'#')
+                            && tokens.kind(j + 1) == Some(Kind::Open(b'['))
+                        {
+                            j = tokens.partner[j + 1] + 1;
+                        } else if tokens.kind(j) == Some(Kind::OuterDoc) {
+                            j += 1;
+                        } else {
+                            break;
+                        }
                     }
                     let vis_start = j;
                     if j < tokens.len() && tokens.is_ident(j, "pub") {
