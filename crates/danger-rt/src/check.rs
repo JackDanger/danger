@@ -48,6 +48,9 @@ pub trait Refinement<S> {
     fn kind(&self) -> &str {
         "REFINEMENT"
     }
+    fn noun(&self) -> &'static str {
+        "refinement"
+    }
     fn check_init(&self, s: &S) -> Result<(), String>;
     fn check_step(&self, from: &S, to: &S) -> Result<(), String>;
 }
@@ -102,6 +105,10 @@ impl<S> Refinement<S> for Transition<S> {
         "TRANSITION"
     }
 
+    fn noun(&self) -> &'static str {
+        "transition"
+    }
+
     fn check_init(&self, _: &S) -> Result<(), String> {
         Ok(())
     }
@@ -113,6 +120,40 @@ impl<S> Refinement<S> for Transition<S> {
             Err("the step breaks it".to_string())
         }
     }
+}
+
+/// A predicate that panicked, so it is neither true nor false.
+struct Unanswered {
+    kind: &'static str,
+    name: String,
+    message: String,
+}
+
+impl Unanswered {
+    fn print(&self) {
+        let what = if is_overflow(&self.message) { "OVERFLOW" } else { "ASSERTION FAILED" };
+        println!("\n{what} in {} `{}`:\n  {}", self.kind, self.name, self.message);
+        println!("  It panicked instead of being true or false in the last state below: for example an index out of range or an unwrap of None.");
+    }
+}
+
+/// Asks a predicate from the model, which is user code and may panic.
+fn ask<T>(kind: &'static str, name: &str, predicate: impl FnOnce() -> T) -> Result<T, Unanswered> {
+    catch_unwind(AssertUnwindSafe(predicate)).map_err(|_| Unanswered {
+        kind,
+        name: name.to_string(),
+        message: PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default(),
+    })
+}
+
+/// The first of these that is false in the state.
+fn first_broken<'a, S>(kind: &'static str, all: &'a [Invariant<S>], state: &S) -> Result<Option<&'a Invariant<S>>, Unanswered> {
+    for predicate in all {
+        if !ask(kind, &predicate.name, || (predicate.holds)(state))? {
+            return Ok(Some(predicate));
+        }
+    }
+    Ok(None)
 }
 
 pub trait Model {
@@ -601,18 +642,27 @@ impl<M: Model> Explorer<M> {
         }
     }
 
-    fn admit(&mut self, state: &M::State, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
-        let id = self.history.push(hash, hash2, parent, pid, choice)?;
-        if let Some(live) = &mut self.liveness {
-            for (k, property) in self.properties.iter().enumerate() {
-                live.p[k].push((property.p)(state));
-                live.q[k].push((property.q)(state));
-            }
-            for (k, property) in self.persistence.iter().enumerate() {
-                live.persistent[k].push((property.holds)(state));
-            }
+    fn admit(&mut self, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
+        self.history.push(hash, hash2, parent, pid, choice)
+    }
+
+    /// Records what the liveness properties say about the state just admitted.
+    fn record_properties(&mut self, state: &M::State) -> Result<(), Unanswered> {
+        let Some(live) = &mut self.liveness else { return Ok(()) };
+        for (k, property) in self.properties.iter().enumerate() {
+            live.p[k].push(ask("property", &property.name, || (property.p)(state))?);
+            live.q[k].push(ask("property", &property.name, || (property.q)(state))?);
         }
-        Ok(id)
+        for (k, property) in self.persistence.iter().enumerate() {
+            live.persistent[k].push(ask("property", &property.name, || (property.holds)(state))?);
+        }
+        Ok(())
+    }
+
+    fn unanswered(&self, why: &Unanswered, at: usize, extra: Option<(usize, usize)>) -> io::Result<Verdict> {
+        why.print();
+        self.print_trace(at, extra)?;
+        Ok(Verdict::Fail)
     }
 
     fn remember(&mut self, state: M::State, cursor: usize) -> io::Result<()> {
@@ -709,15 +759,26 @@ impl<M: Model> Explorer<M> {
         }
         let init = M::init();
         let (init_fp, init_fp2) = fingerprint_pair(&init);
-        self.admit(&init, init_fp, init_fp2, ROOT, 0, 0)?;
-        if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&init)) {
-            println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
-            println!("  It is false before any process moves: check the initial values of the shared and aux state it reads.");
-            self.print_trace(0, None)?;
-            return Ok(Verdict::Fail);
+        self.admit(init_fp, init_fp2, ROOT, 0, 0)?;
+        if let Err(why) = self.record_properties(&init) {
+            return self.unanswered(&why, 0, None);
+        }
+        match first_broken("invariant", &self.invariants, &init) {
+            Ok(None) => {}
+            Ok(Some(broken)) => {
+                println!("\nINVARIANT VIOLATED: `{}` fails in the initial state", broken.name);
+                println!("  It is false before any process moves: check the initial values of the shared and aux state it reads.");
+                self.print_trace(0, None)?;
+                return Ok(Verdict::Fail);
+            }
+            Err(why) => return self.unanswered(&why, 0, None),
         }
         for refinement in &self.refinements {
-            if let Err(why) = refinement.check_init(&init) {
+            let checked = match ask(refinement.noun(), refinement.name(), || refinement.check_init(&init)) {
+                Ok(checked) => checked,
+                Err(why) => return self.unanswered(&why, 0, None),
+            };
+            if let Err(why) = checked {
                 println!("\n{} VIOLATED: `{}`: {why}", refinement.kind(), refinement.name());
                 println!("  The mapping fails before any process moves.");
                 self.print_trace(0, None)?;
@@ -735,7 +796,11 @@ impl<M: Model> Explorer<M> {
             cursor += 1;
             let state_rc = self.state(current)?;
             let state: &M::State = &state_rc;
-            if current != 0 && !self.constraints.iter().all(|c| (c.holds)(state)) {
+            let within = match first_broken("constraint", &self.constraints, state) {
+                Ok(broken) => broken.is_none(),
+                Err(why) => return self.unanswered(&why, current, None),
+            };
+            if current != 0 && !within {
                 cut += 1;
                 if let Some(live) = &mut self.liveness {
                     self.outside.insert(current);
@@ -800,8 +865,15 @@ impl<M: Model> Explorer<M> {
                                 println!("stopped after {} states, the bound that --max-states sets", self.history.len());
                                 return Ok(Verdict::Incomplete);
                             }
-                            let id = self.admit(&next, fp, fp2, current, pid, choice)?;
-                            if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&next)) {
+                            let id = self.admit(fp, fp2, current, pid, choice)?;
+                            if let Err(why) = self.record_properties(&next) {
+                                return self.unanswered(&why, id, None);
+                            }
+                            let broken = match first_broken("invariant", &self.invariants, &next) {
+                                Ok(broken) => broken,
+                                Err(why) => return self.unanswered(&why, id, None),
+                            };
+                            if let Some(broken) = broken {
                                 println!("\nINVARIANT VIOLATED: `{}`", broken.name);
                                 println!("  It holds in every state before the last one of this trace, and is false in that one.");
                                 println!("explored {} states and {transitions} transitions before the violation", self.history.len());
@@ -820,7 +892,11 @@ impl<M: Model> Explorer<M> {
                         }
                     };
                     for refinement in &self.refinements {
-                        if let Err(why) = refinement.check_step(state, &next) {
+                        let checked = match ask(refinement.noun(), refinement.name(), || refinement.check_step(state, &next)) {
+                            Ok(checked) => checked,
+                            Err(why) => return self.unanswered(&why, current, Some((pid, target))),
+                        };
+                        if let Err(why) = checked {
                             println!(
                                 "\n{} VIOLATED: `{}`: {why}\n  (in the step {} takes from {})",
                                 refinement.kind(),

@@ -179,3 +179,18 @@ fn a_property_nothing_triggers_and_a_model_without_processes_are_vacuous() {
     let (code, _) = checked("vacuous.dg", &["--", "--no-liveness"]);
     assert_eq!(code, Some(0));
 }
+
+#[test]
+fn a_predicate_that_panics_fails_the_run_and_is_named_with_a_trace() {
+    expectations_hold("panicking.dg");
+    for (args, name) in [
+        (&["--variant", "invariant_too"][..], "ASSERTION FAILED in invariant `in_range`"),
+        (&["--variant", "bound_too"][..], "ASSERTION FAILED in constraint `constraint 0`"),
+        (&[][..], "ASSERTION FAILED in transition `stays`"),
+    ] {
+        let (code, text) = checked("panicking.dg", args);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(name) && text.contains("index out of bounds"), "{text}");
+        assert!(text.contains("Counterexample, 3 steps") && text.contains("RESULT: FAIL"), "{text}");
+    }
+}
