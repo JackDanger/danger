@@ -27,8 +27,11 @@ thread_local! {
 
 /// Whether the break `number` is on. Every break has a number above zero.
 pub fn broken(number: u32) -> bool {
-    ASKED.with(|asked| asked.borrow_mut().push(number));
-    ON.with(Slot::get) == number
+    let on = ON.with(Slot::get);
+    if on == 0 {
+        ASKED.with(|asked| asked.borrow_mut().push(number));
+    }
+    on == number
 }
 
 /// A value of the state that a claim can name.
@@ -472,6 +475,12 @@ const ORIGINAL_BYTES: usize = 1 << 30;
 const FRESH_BYTES: usize = 1 << 27;
 /// States of a quick audit, whose checker is built without optimization.
 const QUICK_STATES: usize = 2_000;
+/// Schedules followed past the bound of a search, the steps of one, the steps of all of them for
+/// one broken program, and the ways to take one step that are looked at.
+const DIVES: usize = 64;
+const DIVE_LENGTH: usize = 2_000;
+const DIVE_STEPS: usize = 40_000;
+const DIVE_WAYS: usize = 64;
 /// Broken programs searched at the same time, at most.
 const THREADS: usize = 8;
 
@@ -533,7 +542,92 @@ impl<'a, M: Audited> Search<'a, M> {
             .collect()
     }
 
-    fn answer(mut self) -> Answer<M::State> {
+    /// The answer of the search, or where that stops early, of single runs that go on from the
+    /// states it reached.
+    fn answer(mut self, dives: usize) -> Answer<M::State> {
+        match self.search() {
+            Answer::Undecided(why) => self.dive(dives).unwrap_or(Answer::Undecided(why)),
+            answer => answer,
+        }
+    }
+
+    /// Looks for a claim that fails far beyond what the search reached. Each dive follows one
+    /// schedule, picked by a generator with a fixed seed, until nothing can move.
+    fn dive(&self, dives: usize) -> Option<Answer<M::State>> {
+        let base = self.original.states.len() as u32;
+        let processes = self.original.processes;
+        let asks = |id: u32| (0..processes).any(|pid| self.original.asks(id, pid, self.number));
+        let broken = |id: u32| id >= base || (id as usize) < self.original.expanded && asks(id);
+        let starts: Vec<usize> = (0..self.order.len()).filter(|&at| broken(self.order[at].0)).collect();
+        let dives = dives.min(starts.len());
+        let mut steps = DIVE_STEPS;
+        for k in 0..dives {
+            let start = starts[k * starts.len() / dives];
+            let mut random = (u64::from(self.number) << 32 | k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut below = |n: usize| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                ((random >> 11) % n as u64) as usize
+            };
+            let mut path: Vec<(M::State, usize)> = Vec::new();
+            let mut state = self.state(self.order[start].0).clone();
+            let noticed = |claim: &str, path: &[(M::State, usize)], last: Option<Shown>| {
+                let mut run = self.run(start);
+                let mut before = self.state(self.order[start].0);
+                for (after, pid) in path {
+                    run.push(shown::<M>(before, after, *pid));
+                    before = after;
+                }
+                run.extend(last);
+                Some(Answer::Noticed { claim: claim.to_string(), run })
+            };
+            while path.len() < DIVE_LENGTH && self.claims.within(&state) {
+                steps = steps.checked_sub(1)?;
+                let first = below(processes);
+                let mut next = None;
+                for pid in (0..processes).map(|k| (first + k) % processes) {
+                    let mut ways = Vec::new();
+                    for step in successors::<M>(&state, pid).take(DIVE_WAYS) {
+                        match step {
+                            Ok(Step::Ran(after)) => ways.push(after.state),
+                            Ok(Step::Stopped(_)) => {}
+                            Err(StepError::StepLimit) => return None,
+                            Err(StepError::Panic { message, .. }) => {
+                                let last = Shown {
+                                    who: M::process_name(pid),
+                                    from: M::location(&state, pid),
+                                    changes: vec![format!("panics: {message}")],
+                                };
+                                return noticed(panic_claim(&message), &path, Some(last));
+                            }
+                        }
+                    }
+                    if !ways.is_empty() {
+                        next = Some((ways.swap_remove(below(ways.len())), pid));
+                        break;
+                    }
+                }
+                let Some((after, pid)) = next else {
+                    if let Some((claim, _)) = stopped::<M>(&state, processes) {
+                        return noticed(claim, &path, None);
+                    }
+                    break;
+                };
+                let mut steps_of = self.claims.steps.iter();
+                let step = steps_of.find(|s| !matches!(quietly(|| s.check_step(&state, &after)), Ok(Ok(())))).map(|s| s.name().to_string());
+                path.push((after.clone(), pid));
+                let fails = |i: &&Invariant<M::State>| !matches!(quietly(|| (i.holds)(&after)), Ok(true));
+                if let Some(claim) = step.or_else(|| self.claims.invariants.iter().find(fails).map(|i| i.name.clone())) {
+                    return noticed(&claim, &path, None);
+                }
+                state = after;
+            }
+        }
+        None
+    }
+
+    fn search(&mut self) -> Answer<M::State> {
         let processes = self.original.processes;
         let base = self.original.states.len() as u32;
         self.order.push((0, 0, 0));
@@ -640,7 +734,7 @@ impl<'a, M: Audited> Search<'a, M> {
         if !reached {
             return Answer::Unreached;
         }
-        let ran = Ran::<M> { search: &self, rows, outside };
+        let ran = Ran::<M> { search: self, rows, outside };
         let mut lost = None;
         if liveness {
             match ran.liveness() {
@@ -1048,7 +1142,7 @@ where
             order: Vec::new(),
             place: HashMap::new(),
         };
-        let answer = search.answer();
+        let answer = search.answer(if options.quick { 0 } else { DIVES });
         crate::hb::take();
         ON.with(|on| on.set(0));
         answer
