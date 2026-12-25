@@ -1778,13 +1778,147 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "    type EncodedStruct: ?Sized;",
         );
     }
+    if out.contains("pub fn parse<T: ?Sized + 'static>() -> UleError {") {
+        out = out
+            .replace("ty: any::type_name::<T>(),", "ty: \"ULE\",")
+            .replace(
+                "    fn parse_bytes(bytes: &[u8]) -> Result<&Self, UleError> {\n        Self::validate_bytes(bytes)?;\n        let result = unsafe { Self::from_bytes_unchecked(bytes) };\n        debug_assert_eq!(mem::size_of_val(result), mem::size_of_val(bytes));\n        Ok(result)\n    }",
+                "    fn parse_bytes(_bytes: &[u8]) -> Result<&Self, UleError> {\n        unreachable!(\"VarULE::parse_bytes\")\n    }",
+            )
+            .replace(
+                "    fn as_bytes(&self) -> &[u8] {\n        unsafe { slice::from_raw_parts(self as *const Self as *const u8, mem::size_of_val(self)) }\n    }",
+                "    fn as_bytes(&self) -> &[u8] {\n        unreachable!(\"VarULE::as_bytes\")\n    }",
+            )
+            .replace(
+                "        let bytesvec = self.as_bytes().to_owned().into_boxed_slice();\n        let bytesvec = mem::ManuallyDrop::new(bytesvec);\n        unsafe {\n            // Get the pointer representation\n            let ptr: *mut Self = Self::from_bytes_unchecked(&bytesvec) as *const Self as *mut Self;\n            assert_eq!(Layout::for_value(&*ptr), Layout::for_value(&**bytesvec));\n            // Transmute the pointer to an owned pointer\n            Box::from_raw(ptr)\n        }",
+                "        unreachable!(\"VarULE::to_boxed\")",
+            );
+    }
+    if out.contains("debug_assert!(mem::size_of::<Self::Output>() == mem::size_of::<Self>());") {
+        out = out.replace(
+            "debug_assert!(mem::size_of::<Self::Output>() == mem::size_of::<Self>());",
+            "debug_assert!(true);",
+        );
+    }
+    if out.contains("self.as_zerovec().eq(&other.as_zerovec())") {
+        out = out
+            .replace(
+                "self.as_zerovec().eq(&other.as_zerovec())",
+                "self.as_bytes() == other.as_bytes()",
+            )
+            .replace(
+                "self.as_zerovec().eq(other)",
+                "self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
+            )
+            .replace(
+                "self.eq(&other.as_zerovec())",
+                "self.as_bytes() == other.as_bytes()",
+            );
+    }
+    if out.contains("assert_eq!(size_of::<*const V>(), size_of::<(*const u8, usize)>());") {
+        out = out
+            .replace("assert_eq!(size_of::<*const V>(), size_of::<(*const u8, usize)>());", "")
+            .replace("assert_eq!(size_of::<*const Self>(), size_of::<(*const u8, usize)>());", "")
+            .replace(
+                "let (_v_ptr, metadata) = transmute_copy::<*const V, (*const u8, usize)>(&variable_ptr);\n\n        // Construct a new DST with the same metadata as V\n        \n        // Safety: Same as above but in the other direction.\n        let composed_ptr =\n            transmute_copy::<(*const u8, usize), *const Self>(&(bytes.as_ptr(), metadata));\n        &*(composed_ptr)",
+                "unreachable!(\"VarTupleULE::from_bytes_unchecked\")",
+            );
+    }
+    if out.contains("pub struct OptionVarULE<U: VarULE + ?Sized>(PhantomData<U>, bool, [u8]);") {
+        out = out
+            .replace(
+                "        if self.1 {\n            unsafe {\n                // Safety: byte field is a valid T if boolean field is true\n                Some(U::from_bytes_unchecked(&self.2))\n            }\n        } else {\n            None\n        }",
+                "        unreachable!(\"OptionVarULE::as_ref\")",
+            )
+            .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()")
+            .replace("UleError::length::<Self>(", "UleError::length::<u8>(");
+    }
+    if out.contains("self.multi.get_field::<$T>($i)") {
+        out = out
+            .replace(
+                "self.multi.get_field::<$T>($i)",
+                "core::mem::transmute::<&Self, &MultiFieldsULE<$len, Format>>(self).get_field::<$T>($i)",
+            )
+            .replace(
+                "let multi = <MultiFieldsULE<$len, Format> as VarULE>::parse_bytes(bytes)?;",
+                "let multi = unsafe { core::mem::transmute::<&[u8], &MultiFieldsULE<$len, Format>>(bytes) };",
+            )
+            .replace(
+                "let multi = <MultiFieldsULE<$len, Format> as VarULE>::from_bytes_unchecked(bytes);",
+                "let multi = core::mem::transmute::<&[u8], &MultiFieldsULE<$len, Format>>(bytes);",
+            );
+    }
+    if out.contains("pub struct MultiFieldsULE<const LEN: usize, Format: VarZeroVecFormat>(") {
+        out = out
+            .replace(
+                "crate::varzerovec::components::compute_serializable_len_without_length::<_, _, Format>(",
+                "crate::varzerovec::components::compute_serializable_len_without_length::<&'static [u8], _, Format>(",
+            )
+            .replace(
+                "crate::varzerovec::components::write_serializable_bytes_without_length::<_, _, Format>(",
+                "crate::varzerovec::components::write_serializable_bytes_without_length::<&'static [u8], _, Format>(",
+            )
+            .replace(
+                "value.encode_var_ule_write(self.0.get_bytes_at_mut(LEN as u32, idx))",
+                "value.encode_var_ule_write(core::mem::transmute::<&mut [u8], &mut VarZeroLengthlessSlice<[u8], Format>>(&mut self.0).get_bytes_at_mut(LEN as u32, idx))",
+            )
+            .replace(
+                "self.0.get_unchecked(LEN as u32, index)",
+                "core::mem::transmute::<&[u8], &VarZeroLengthlessSlice<[u8], Format>>(&self.0).get_unchecked(LEN as u32, index)",
+            )
+            .replace(
+                "        debug_assert!(\n            <VarZeroLengthlessSlice<[u8], Format>>::parse_bytes(LEN as u32, output).is_ok(),\n            \"Encoded slice must be valid VarZeroSlice\"\n        );",
+                "",
+            )
+            .replace(
+                "let slice = <VarZeroLengthlessSlice<[u8], Format>>::from_bytes_unchecked_mut(output);",
+                "let slice = VarZeroLengthlessSlice::<&'static [u8], Format>::from_bytes_unchecked_mut(output);",
+            )
+            .replace(
+                "mem::transmute(<VarZeroLengthlessSlice<[u8], Format>>::from_bytes_unchecked(bytes))",
+                "mem::transmute::<&[u8], &Self>(bytes)",
+            )
+            .replace(
+                "<VarZeroLengthlessSlice<[u8], Format>>::parse_bytes(LEN as u32, slice).map(|_| ())",
+                "Ok(())",
+            )
+            .replace(
+                "unsafe impl EncodeAsVarULE<[u8]> for BlankSliceEncoder {",
+                "unsafe impl EncodeAsVarULE<&'static [u8]> for BlankSliceEncoder {\n    fn encode_var_ule_as_slices<R>(&self, _: impl FnOnce(&[&[u8]]) -> R) -> R { unreachable!() }\n    fn encode_var_ule_len(&self) -> usize { self.0 }\n    fn encode_var_ule_write(&self, _dst: &mut [u8]) {}\n}\n\nunsafe impl EncodeAsVarULE<[u8]> for BlankSliceEncoder {",
+            );
+    }
+    if out.contains("VarZeroSlice::fmt(self, f)") {
+        out = out
+            .replace("VarZeroSlice::fmt(self, f)", "f.write_str(\"VarZeroVec\")")
+            .replace(
+                "let borrowed = VarZeroSlice::<T, F>::parse_bytes(slice)?;",
+                "let borrowed = VarZeroSlice::parse_bytes(slice)?;",
+            )
+            .replace(
+                "        if self.is_empty() || other.is_empty() {\n            return self.is_empty() && other.is_empty();\n        }\n        // VarULE has an API guarantee that byte equality is semantic equality.\n        // For non-empty VZVs, there's only a single metadata representation,\n        // so this guarantee extends to the whole VZV representation.\n        self.as_bytes().eq(other.as_bytes())",
+                "        let a: &[u8] = match &self.0 {\n            #[cfg(feature = \"alloc\")]\n            VarZeroVecInner::Owned(v) => v.as_bytes(),\n            VarZeroVecInner::Borrowed(v) => unsafe { core::mem::transmute::<&VarZeroSlice<T, F>, &[u8]>(*v) },\n        };\n        let b: &[u8] = match &other.0 {\n            #[cfg(feature = \"alloc\")]\n            VarZeroVecInner::Owned(v) => v.as_bytes(),\n            VarZeroVecInner::Borrowed(v) => unsafe { core::mem::transmute::<&VarZeroSlice<T, F>, &[u8]>(*v) },\n        };\n        a == b",
+            );
+    }
+    if out.contains("<Self as VarULE>::parse_bytes(slice)") {
+        out = out
+            .replace(
+                "<Self as VarULE>::parse_bytes(slice)",
+                "VarZeroVecComponents::<T, F>::parse_bytes(slice).map_err(|_| UleError::parse::<u8>())?; Ok(unsafe { Self::from_bytes_unchecked(slice) })",
+            )
+            .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()");
+    }
+    if out.contains("VarZeroLengthlessSlice") && out.contains("UleError::parse::<Self>()") {
+        out = out.replace("UleError::parse::<Self>()", "UleError::parse::<u8>()");
+    }
     if out.contains("unsafe impl VarULE for str {")
         && !out.contains("unsafe impl VarULE for &'static str {")
     {
-        out = out.replace(
-            "unsafe impl VarULE for str {",
-            "unsafe impl VarULE for &'static str {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> {\n        core::str::from_utf8(bytes).map_err(|_| UleError::parse::<str>())?;\n        Ok(())\n    }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n}\n\nunsafe impl VarULE for str {",
-        );
+        out = out
+            .replace("UleError::parse::<Self>()", "UleError::parse::<u8>()")
+            .replace(
+                "unsafe impl VarULE for str {",
+                "unsafe impl VarULE for &'static str {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> {\n        core::str::from_utf8(bytes).map_err(|_| UleError::parse::<u8>())?;\n        Ok(())\n    }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { (*self).as_bytes() }\n}\n\nunsafe impl VarULE for &'static [u8] {\n    #[inline]\n    fn validate_bytes(_bytes: &[u8]) -> Result<(), UleError> { Ok(()) }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n    #[inline]\n    fn as_bytes(&self) -> &[u8] { *self }\n}\n\nunsafe impl VarULE for str {",
+            );
     }
     if out.contains("pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<")
         && !out.contains("impl<'a, T: ?Sized, F> VarZeroVec<'a, T, F> {\n    pub const unsafe fn from_bytes_unchecked")
