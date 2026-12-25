@@ -1818,6 +1818,90 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
                 "pub fn iter(&self) -> impl DoubleEndedIterator<Item = Script> + 'a {\n        self.values.as_ule_slice().iter().copied().map(<Script as zerovec::ule::AsULE>::from_unaligned)\n    }",
             );
     }
+    if out.contains("pub(crate) struct RequestConfig<T: RequestConfigValue>(Option<T::Value>);")
+        && !out.contains("struct __DgConfigSlot")
+    {
+        out = out
+            .replace(
+                "pub(crate) struct RequestConfig<T: RequestConfigValue>(Option<T::Value>);",
+                "pub(crate) struct RequestConfig<T: RequestConfigValue>(Option<T::Value>);\nstruct __DgConfigSlot<K, V>(Option<V>, std::marker::PhantomData<fn() -> K>);\nimpl<K, V> Default for __DgConfigSlot<K, V> {\n    fn default() -> Self { Self(None, std::marker::PhantomData) }\n}\nimpl<K, V: Clone> Clone for __DgConfigSlot<K, V> {\n    fn clone(&self) -> Self { Self(self.0.clone(), std::marker::PhantomData) }\n}",
+            )
+            .replace(
+                "ext.get::<RequestConfig<T>>()",
+                "ext.get::<__DgConfigSlot<T, T::Value>>()",
+            )
+            .replace(
+                "ext.get_or_insert_default::<RequestConfig<T>>()",
+                "ext.get_or_insert_default::<__DgConfigSlot<T, T::Value>>()",
+            );
+    }
+    if out.contains("impl Read for Conn {\n        fn poll_read(")
+        && out.contains("Read::poll_read(this.inner, cx, buf)")
+    {
+        let target = "    impl Read for Conn {\n        fn poll_read(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: ReadBufCursor<'_>,\n        ) -> Poll<io::Result<()>> {\n            let this = self.project();\n            Read::poll_read(this.inner, cx, buf)\n        }\n    }\n\n    impl Write for Conn {\n        fn poll_write(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: &[u8],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            Write::poll_write(this.inner, cx, buf)\n        }\n\n        fn poll_write_vectored(\n            self: Pin<&mut Self>,\n            cx: &mut Context<'_>,\n            bufs: &[IoSlice<'_>],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            Write::poll_write_vectored(this.inner, cx, bufs)\n        }\n\n        fn is_write_vectored(&self) -> bool {\n            self.inner.is_write_vectored()\n        }\n\n        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            Write::poll_flush(this.inner, cx)\n        }\n\n        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            Write::poll_shutdown(this.inner, cx)\n        }\n    }";
+        let repl = "    impl Read for Conn {\n        fn poll_read(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: ReadBufCursor<'_>,\n        ) -> Poll<io::Result<()>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Read::poll_read(inner.as_mut(), cx, buf)\n        }\n    }\n\n    impl Write for Conn {\n        fn poll_write(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: &[u8],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Write::poll_write(inner.as_mut(), cx, buf)\n        }\n\n        fn poll_write_vectored(\n            self: Pin<&mut Self>,\n            cx: &mut Context<'_>,\n            bufs: &[IoSlice<'_>],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Write::poll_write_vectored(inner.as_mut(), cx, bufs)\n        }\n\n        fn is_write_vectored(&self) -> bool {\n            self.inner.is_write_vectored()\n        }\n\n        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Write::poll_flush(inner.as_mut(), cx)\n        }\n\n        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            let inner: &mut Pin<BoxConn> = unsafe { &mut *(this.inner.get_mut() as *mut BoxConn as *mut Pin<BoxConn>) };\n            Write::poll_shutdown(inner.as_mut(), cx)\n        }\n    }";
+        out = out.replace(target, repl);
+    }
+    if out.contains("kind: Kind::Reader(Box::from(reader), None),") {
+        out = out
+            .replace(
+                "kind: Kind::Reader(Box::from(reader), None),",
+                "kind: Kind::Reader(Box::new(reader) as Box<dyn Read + Send>, None),",
+            )
+            .replace(
+                "kind: Kind::Reader(Box::from(reader), Some(len)),",
+                "kind: Kind::Reader(Box::new(reader) as Box<dyn Read + Send>, Some(len)),",
+            );
+    }
+    if out.contains("self.with_inner(|inner| inner.dns_resolver(resolver))") {
+        out = out.replace(
+            "self.with_inner(|inner| inner.dns_resolver(resolver))",
+            "self.with_inner(|inner| inner.dns_resolver(resolver as Arc<dyn Resolve>))",
+        );
+    }
+    if out.contains("wait::timeout(self.body_mut().read(buf), timeout)") {
+        out = out.replace(
+            "wait::timeout(self.body_mut().read(buf), timeout)",
+            "wait::timeout(futures_util::future::poll_fn(|cx| futures_util::io::AsyncRead::poll_read(self.body_mut(), cx, buf)), timeout)",
+        );
+    }
+    if out.contains("pub fn backing_cart(&self) -> &C {")
+        && !out.contains("pub fn __dg_with_cart(")
+    {
+        out = out.replace(
+            "pub fn backing_cart(&self) -> &C {",
+            "pub fn __dg_with_cart(yokeable: Y, cart: C) -> Self {\n        Self { yokeable: KindaSortaDangling::new(yokeable), cart }\n    }\n    pub fn backing_cart(&self) -> &C {",
+        );
+    }
+    if out.contains("M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,") {
+        out = out.replace(
+            "M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,",
+            "M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,\n    <M::DataStruct as MaybeAsVarULE>::EncodedStruct: zerovec::ule::VarULE,",
+        );
+    }
+    if out.contains("DataPayloadInner::Yoke(yoke) => yoke.map_project_cloned(f),") {
+        out = out
+            .replace(
+                "DataPayloadInner::Yoke(yoke) => yoke.map_project_cloned(f),",
+                "DataPayloadInner::Yoke(yoke) => Yoke::__dg_with_cart(unsafe { M2::DataStruct::make(f(yoke.get(), PhantomData)) }, yoke.backing_cart().clone()),",
+            )
+            .replace(
+                "DataPayloadInner::Yoke(yoke) => yoke.try_map_project_cloned(f)?,",
+                "DataPayloadInner::Yoke(yoke) => Yoke::__dg_with_cart(unsafe { M2::DataStruct::make(f(yoke.get(), PhantomData)?) }, yoke.backing_cart().clone()),",
+            )
+            .replace(
+                "        DataPayload(match self.0 {\n            DataPayloadInner::Yoke(yoke) => DataPayloadInner::Yoke(yoke),\n            DataPayloadInner::StaticRef(r) => DataPayloadInner::StaticRef(r),\n        })",
+                "        unsafe {\n            let out = core::mem::transmute_copy::<Self, DataPayload<M2>>(&self);\n            core::mem::forget(self);\n            out\n        }",
+            )
+            .replace(
+                "        let mut option_self = Some(self);\n        let mut option_out = None::<DataPayload<M2>>;\n        if let Some(x) = (&mut option_out as &mut dyn core::any::Any).downcast_mut() {\n            core::mem::swap(&mut option_self, x);\n            debug_assert!(option_out.is_some());\n            if let Some(out) = option_out {\n                return Ok(out);\n            }\n        }",
+                "        if core::any::TypeId::of::<M>() == core::any::TypeId::of::<M2>() {\n            unsafe {\n                let out = core::mem::transmute_copy::<Self, DataPayload<M2>>(&self);\n                core::mem::forget(self);\n                return Ok(out);\n            }\n        }",
+            )
+            .replace(
+                "        let this: &mut dyn core::any::Any = self;\n        if let Some(this) = this.downcast_mut() {\n            Ok(this)\n        } else {",
+                "        if core::any::TypeId::of::<M>() == core::any::TypeId::of::<M2>() {\n            Ok(unsafe { &mut *(self as *mut Self as *mut DataPayload<M2>) })\n        } else {",
+            );
+    }
     if out.contains("impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}") {
         out = out.replace(
             "impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}",
