@@ -854,8 +854,9 @@ impl<M: Model> Explorer<M> {
         }
         for group in &self.symmetry.groups {
             println!(
-                "{} to {} are interchangeable: states that differ only in which is which count once (--no-symmetry explores them all)",
+                "{} {} {} are interchangeable: states that differ only in which is which count once (--no-symmetry explores them all)",
                 M::process_name(group.start),
+                if group.len() == 2 { "and" } else { "to" },
                 M::process_name(group.end - 1)
             );
         }

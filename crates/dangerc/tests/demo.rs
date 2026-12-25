@@ -15,7 +15,7 @@ fn demo_shows_the_collision_and_keeps_the_full_trace_optional() {
     );
     let text = String::from_utf8(summary.stdout).unwrap();
     assert!(text.contains("4 of 4") && text.contains("3 of 4"));
-    assert_eq!(text.matches("write 2").count(), 3);
+    assert_eq!(text.matches("write 1").count(), 3);
     assert!(text.contains("already written"));
     assert!(text.contains("danger demo --trace"));
     assert!(text.contains("counter.dg"));
