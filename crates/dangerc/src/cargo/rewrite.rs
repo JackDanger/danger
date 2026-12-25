@@ -2787,6 +2787,7 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     }
     if out.contains("pub struct AnsiGenericString<'a, S: 'a + ToOwned + ?Sized>") {
         out = out
+            .replace("\r\n", "\n")
             .replace("        let f: &mut dyn fmt::Write = f;\n", "")
             .replace("let w: &mut dyn fmt::Write = f;\n        self.write_to_any(w)", "self.write_to_any(&mut crate::write::FmtWrite(f, core::marker::PhantomData))")
             .replace("let w: &mut dyn std::io::Write = w;\n        self.write_to_any(w)", "self.write_to_any(&mut crate::write::IoWrite(w, core::marker::PhantomData))")
