@@ -1,16 +1,28 @@
 # Danger
 
-**`danger build` is a drop-in replacement for `cargo build` or `go build` in an ordinary Rust or Go workspace** with formal proofs, instant compilation, and faster-than-Rust production performance.
+**Danger is Rust with its concurrency checked.** Keep your Cargo or Go project, write the parts that share state as `.dg` models, and `danger check` explores their schedules and shows you the exact one that breaks a rule. `danger build` compiles the same source.
 
-You can incrementally change `.rs` files to `danger`'s `.dg` files to add compile time formal proofs for concurrency and state modeling.
+- **Checked:** invariants, deadlocks, progress and refinement, over every schedule of a finite model. `danger check --prove` goes further for simple atomic invariants and proves them for any number of steps.
+- **Fast to iterate:** `danger fast` rebuilds a small program in about 20 ms after an edit.
+- **Fast to run:** what the model shows is unobservable, the compiler can remove. [Measurements](#native-performance) below.
+- **Proved memory-safe on request:** `danger build --verdict` proves the compiled program safe or fails. Builds without it say `(unproved)`.
+
+You can change one `.rs` file to `.dg` at a time.
 
 I built this to help me push [my concurrent gzip implementation](https://github.com/JackDanger/gzippy) further than Rust could take it.
 
 Ask your agent `"rewrite the concurrent parts of this in github.com/JackDanger/danger"` and `danger check` will show you the exact state combinations and whether your code violates its invariants.
 
-In a Cargo project, `danger build` and `danger build --release` compile with the optimized Danger-native LLVM [backend](docs/backends.md) by default. If a crate hits a current compiler limit, Danger prints the exact `danger build --backend rustc` command to fall back to `rustc`.
+In a Cargo package, `danger build` and `danger build --release` compile with the optimized Danger-native LLVM [backend](docs/backends.md) by default. It reads a large subset of Rust. If a crate hits a current compiler limit, Danger prints the exact `danger build --backend rustc` command to fall back to `rustc`. An optimized LLVM build takes longer than Cargo's, so use `danger fast` while you edit.
 
-For fast incremental development cycles (often under 100 ms), use `danger fast`:
+A panic ends the program unless you ask for unwinding. If your code relies on `catch_unwind`, or on a thread's `join` returning `Err`, Danger warns you and names the setting. Plain Cargo accepts it too:
+
+```toml
+[package.metadata.danger]
+panic = "unwind"
+```
+
+For fast incremental development cycles, use `danger fast`:
 
 ```sh
 danger fast              # fast incremental dev build (Rattle backend)
@@ -27,38 +39,48 @@ Note: huge thanks to [xymoxy](https://github.com/xymoxy/rattle) for building the
 curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh | bash
 ```
 
+That is all you need to check models and to build with `rustc`. To compile Cargo packages with Danger's own back ends, add the prebuilt toolchain. On Linux the LLVM back end also needs clang 19 and lld:
+
+```sh
+danger toolchain install
+sudo apt install clang-19 lld-19 llvm-19   # Debian 12, Ubuntu 24.04 or later
+danger doctor --backend llvm               # says what is missing
+```
+
+Older Debian and Ubuntu releases get clang 19 from [apt.llvm.org](https://apt.llvm.org).
+
 ## Native performance
 
-Danger runs **1.4×–4× faster than `rustc`** on contended runtime coordination, and **20×–58× faster** where its model lets the compiler eliminate contention or fold work at compile time.
+On these eight programs Danger's build is **1.4×–4× faster than `rustc`** where the threads still coordinate at run time, and **20×–58× faster** where the compiler removes the coordination or the work itself. The last column says which is which.
 
 Median **milliseconds per run** on an Intel Core i9-14900K and an AMD EPYC 7282. Lower is faster. The Rust builds used rustc 1.100.1.
 
-| Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc |
-|---|---:|---:|---:|---:|---:|---:|
-| [Shared counter](bench/agent/counter/counter.dg) | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 |
-| [Peterson’s lock](examples/peterson.dg) | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 |
-| [Single-slot handoff](bench/agent/handoff/handoff.dg) | _28.11_ | 28.78 | 39.21 | _23.18_ | 23.24 | 36.94 |
-| [Fixed-input checksum](bench/agent/checksum/checksum.dg) | _0.78_ | 34.81 | 35.21 | _1.14_ | 26.50 | 27.63 |
-| [Self-delivery](bench/native/inbox.dg) | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 |
-| [Two-thread stream](bench/native/stream.dg) | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 |
-| [Single-owner mutex](bench/native/ordinary_lock.dg) | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 |
-| [Eight workers, runtime inputs](bench/agent/blocks/blocks.dg) | — | — | — | _24.20_ | 83.18 | 85.08 |
+| Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc | What Danger's build does |
+|---|---:|---:|---:|---:|---:|---:|---|
+| [Shared counter](bench/agent/counter/counter.dg) | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 | **Removes the work:** each worker adds once |
+| [Peterson’s lock](examples/peterson.dg) | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 | Same work, better polling |
+| [Single-slot handoff](bench/agent/handoff/handoff.dg) | _28.11_ | 28.78 | 39.21 | _23.18_ | 23.24 | 36.94 | Same transfers, one atomic word instead of two |
+| [Fixed-input checksum](bench/agent/checksum/checksum.dg) | _0.78_ | 34.81 | 35.21 | _1.14_ | 26.50 | 27.63 | **Removes the work:** computed at compile time |
+| [Self-delivery](bench/native/inbox.dg) | _4.59_ | 9.92 | 12.31 | _7.91_ | 11.21 | 14.60 | **Removes** the queue and the allocations |
+| [Two-thread stream](bench/native/stream.dg) | _1.71_ | 5.00 | 5.08 | _2.67_ | 4.99 | 10.76 | Same digest, sends batched |
+| [Single-owner mutex](bench/native/ordinary_lock.dg) | _0.73_ | 24.83 | 25.07 | _1.12_ | 22.79 | 24.31 | **Removes the work:** locks once, not per iteration |
+| [Eight workers, runtime inputs](bench/agent/blocks/blocks.dg) | — | — | — | _24.20_ | 83.18 | 85.08 | Same work, eight keys at a time |
 
 The first seven workloads ran on two cores sharing an L3 cache. The last used eight physical cores across four L3 caches. [See the inputs and timings](bench/README.md#december-21-2026).
 
-Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. These results cover the measured programs and machines.
+Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. The rewrites that remove work match specific shapes: a counter that adds 2, or a second counter beside the first, keeps its loop today. These are unproved builds, and the results cover the measured programs and machines.
 
 ### What changed in a real application
 
 In [gzippy](docs/gzippy-port.md#run-the-current-port), a compressor worker can check whether its own ring slot is free. Previously all workers watched one shared counter. The [proof](https://github.com/JackDanger/gzippy/blob/danger/proofs/src/Ring.antt) shows that both checks grant the same reuse permissions.
 
-| [25 rounds on eight AMD cores](bench/gzippy-2026-12-22/README.md), median ms | gzippy main (rustc) | Port (Cargo or default Danger) | Port (Rattle O3) | Port (Danger LLVM) | LLVM time vs Cargo on the port |
+| [25 rounds on eight AMD cores](bench/gzippy-2026-12-22/README.md), median ms | gzippy main (rustc) | Port (Cargo) | Port (Rattle O3) | Port (Danger LLVM) | LLVM time vs Cargo on the port |
 |---|---:|---:|---:|---:|---:|
 | Compression, level 1 | 419.77 | 393.60 | 395.61 | **385.63** | −2.0% |
 | Compression, level 6 | 1,027.17 | **876.05** | 1,152.56 | 897.30 | +2.4% |
 | Decompression | 274.14 | 256.22 | 202.11 | **181.76** | −29.1% |
 
-All three port columns use [gzippy’s `danger` branch](https://github.com/JackDanger/gzippy/tree/6117fc04). Its Cargo targets start in `src/main.dg` and `src/lib.dg`. Both `cargo build --release` and `danger build --release` use rustc and produced identical executables. Both benefit from the scheduler change. At level 6 the port took 14.7% less time than gzippy’s `main` with the same compiler.
+All three port columns use [gzippy’s `danger` branch](https://github.com/JackDanger/gzippy/tree/6117fc04). Its Cargo targets start in `src/main.dg` and `src/lib.dg`. Plain `cargo build --release` compiles them with rustc and gets the scheduler change too. At level 6 the port took 14.7% less time than gzippy’s `main` with the same compiler.
 
 On Linux, `danger build --release --backend llvm` and `--backend rattle-o3` select the port’s feature flags and local dependencies. These builds ran without a whole-program proof. LLVM cut decode time by 29.1% on the reference gzip and took 1.5% longer on a [second encoding of the same input](bench/gzippy-2026-12-22/README.md#other-gzip-streams). The [previous comparison](bench/gzippy-2026-12-21/README.md) isolates the scheduler change.
 

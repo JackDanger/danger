@@ -191,7 +191,7 @@ is, and prints that assumption.
 **What a pass here means.** For `N = 3` nodes and the `model` block's `WORK = 2`, every
 interleaving and every choice is safe, and every run that is fair in those two ways detects
 termination. power.md lists one trusted assumption for mailboxes: a send never blocks. Natively,
-the prototype's network panics past 32 queued messages.
+a mailbox has no bound, so a receiver that falls behind uses memory without limit.
 
 ## 3. Machines, lossy links and monitors: `alternating_bit.dg`
 
@@ -372,7 +372,7 @@ power.md is the full account. In short:
 - **Checked within the model:** every invariant, assertion, deadlock, leak, temporal property and
   refinement, for the sizes in the `model` block. A `PASS` says nothing about larger sizes.
 - **Trusted:** both explorers themselves; that the checkers split a step at a lock acquire when
-  judging liveness; that sends never block (the native network panics past 32 queued messages);
+  judging liveness; that sends never block (native mailboxes have no bound);
   that the step semantics is an instance of RC11, and RC11's DRF-SC theorem; and, for LLVM
   builds, mir-llvm's lowering, LLVM, lld and the C runtime.
 - **A release verdict** (`danger build --release` with `rattle`, `rattle-o3` or `llvm` on x86-64)

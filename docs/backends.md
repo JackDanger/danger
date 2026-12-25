@@ -1,6 +1,6 @@
 # Backends
 
-Run `danger help backends` for setup and `danger build --help` for compiler flags. The standard installation contains the CLI, local checker runtime, examples and compiled demo. Rust builds use the Cargo and rustc you have installed. A Rattle installation is optional.
+Run `danger help backends` for setup and `danger build --help` for compiler flags. The standard installation contains the CLI, local checker runtime, examples and compiled demo. A bare `danger build` of a Cargo package uses `llvm`, which needs the [prebuilt toolchain](#install-the-prebuilt-rattle--llvm-toolchain) and, on Linux, clang 19 and lld (`sudo apt install clang-19 lld-19 llvm-19`). `danger run`, `danger test`, virtual workspaces, `-p` and flags that only Cargo knows use the Cargo and rustc you have installed, as does `--backend rustc`. A panic aborts on every back end but rustc's unless the program [asks for unwinding](unwinding.md#ask-for-unwinding).
 
 | `--backend` | Compiler | Targets |
 |---|---|---|
@@ -71,6 +71,7 @@ Rattle from source:
 ```sh
 danger toolchain install
 danger doctor --backend rattle-o3 --probe
+danger doctor --backend llvm     # also looks for clang and lld on this machine
 ```
 
 This downloads and SHA-256-verifies the prebuilt `danger-rattle` + `mir-llvm` archive from GitHub Releases into `~/.danger/toolchain/<target>/`, where Danger discovers it automatically (no environment variables required). Check the active toolchain with `danger toolchain status` or print its path with `danger toolchain path`.
@@ -198,7 +199,7 @@ is `~/.cache/danger/build/llvm`.
 
 ## Proof selection
 
-For standalone x86-64 Linux programs, `--release` on a Rattle or LLVM backend requests a memory-safety verdict. Cargo builds, ARM64 builds and development builds require an explicit `--verdict`. A missing proof kit stops the build. Use `--unproved` only to opt out deliberately. The default Rust backend uses the standard Rust toolchain and does not issue a Rattle verdict.
+For standalone x86-64 Linux programs, `--release` on a Rattle or LLVM backend requests a memory-safety verdict. Cargo builds, ARM64 builds and development builds require an explicit `--verdict`. A missing proof kit stops the build. Use `--unproved` only to opt out deliberately. A build without a verdict says `(unproved)`. The rustc backend uses the standard Rust toolchain and issues no verdict.
 
 A safety verdict and a model check answer different questions. The verdict concerns the compiled program under the proof kit’s assumptions. For `.dg`, that program is the generated native code. To check an invariant or find a failing schedule, run `danger check` on the model. The local explorer searches sequentially consistent schedules and checks for races involving weaker atomic orderings. A refusal or incomplete search gives no pass. Neither command certifies all weak-memory behaviors of an arbitrary program. See [what Danger checks](power.md).
 
