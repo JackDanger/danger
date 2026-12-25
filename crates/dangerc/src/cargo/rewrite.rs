@@ -2778,8 +2778,83 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace("Self::Link { url: u } => Self::Link { url: u.clone() },", "Self::Link { url: u } => Self::Link { url: match u { Cow::Borrowed(b) => Cow::Borrowed(*b), Cow::Owned(o) => Cow::Owned(std::borrow::Borrow::<S>::borrow(o).to_owned()) } },")
             .replace("string: self.string.clone(),", "string: match &self.string { Cow::Borrowed(b) => Cow::Borrowed(*b), Cow::Owned(o) => Cow::Owned(std::borrow::Borrow::<S>::borrow(o).to_owned()) },")
             .replace("#[derive(Eq, PartialEq, Debug)]\nenum OSControl", "#[derive(Eq, PartialEq)]\nenum OSControl")
-            .replace("#[derive(Eq, PartialEq, Debug)]\npub struct AnsiGenericString", "#[derive(Eq, PartialEq)]\npub struct AnsiGenericString");
-        out.push_str("\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for OSControl<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        match self { Self::Link { url } => f.debug_struct(\"Link\").field(\"url\", &url.as_ref().to_owned()).finish(), Self::Title => f.write_str(\"Title\") }\n    }\n}\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for AnsiGenericString<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        f.debug_struct(\"AnsiGenericString\").field(\"style\", &self.style).field(\"string\", &self.string.as_ref().to_owned()).field(\"oscontrol\", &self.oscontrol).finish()\n    }\n}\n");
+            .replace("#[derive(Eq, PartialEq, Debug)]\npub struct AnsiGenericString", "#[derive(Eq, PartialEq)]\npub struct AnsiGenericString")
+            .replace("I: Into<Cow<'a, S>>,", "I: PaintInput<'a, S>,")
+            .replace("impl<'a, I, S: 'a + ToOwned + ?Sized> From<I> for AnsiGenericString<'a, S>\nwhere\n    I: PaintInput<'a, S>,", "impl<'a, I, S: 'a + ToOwned + ?Sized> From<I> for AnsiGenericString<'a, S>\nwhere\n    I: Into<Cow<'a, S>>,")
+            .replace("string: input.into(),", "string: input.into_cow(),")
+            .replace("    fn from(input: I) -> AnsiGenericString<'a, S> {\n        AnsiGenericString {\n            string: input.into_cow(),", "    fn from(input: I) -> AnsiGenericString<'a, S> {\n        AnsiGenericString {\n            string: input.into(),")
+            .replace("string: s.into(),", "string: s.into_cow(),")
+            .replace("url: url.into()", "url: url.into_cow()");
+        out.push_str("\npub trait PaintInput<'a, S: 'a + ToOwned + ?Sized> { fn into_cow(self) -> Cow<'a, S>; }\nimpl<'a, S: 'a + ToOwned + ?Sized> PaintInput<'a, S> for Cow<'a, S> { fn into_cow(self) -> Cow<'a, S> { self } }\nimpl<'a> PaintInput<'a, &'a str> for &'a str { fn into_cow(self) -> Cow<'a, &'a str> { Cow::Owned(self) } }\nimpl<'a> PaintInput<'a, &'a str> for &'a String { fn into_cow(self) -> Cow<'a, &'a str> { Cow::Owned(self.as_str()) } }\nimpl<'a> PaintInput<'a, &'a str> for String { fn into_cow(self) -> Cow<'a, &'a str> { let s: &'static str = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.as_ptr(), self.len())) }; core::mem::forget(self); Cow::Owned(s) } }\nimpl<'a> PaintInput<'a, &'a [u8]> for &'a [u8] { fn into_cow(self) -> Cow<'a, &'a [u8]> { Cow::Owned(self) } }\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for OSControl<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        match self { Self::Link { url } => f.debug_struct(\"Link\").field(\"url\", &url.as_ref().to_owned()).finish(), Self::Title => f.write_str(\"Title\") }\n    }\n}\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for AnsiGenericString<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        f.debug_struct(\"AnsiGenericString\").field(\"style\", &self.style).field(\"string\", &self.string.as_ref().to_owned()).field(\"oscontrol\", &self.oscontrol).finish()\n    }\n}\n");
+    }
+    if out.contains("macro_rules! filter_impl_body") || out.contains("macro_rules! layer_impl_body") {
+        out = out
+            .replace("self.deref().", "(**self).")
+            .replace("self.deref_mut().", "(**self).");
+    }
+    if out.contains("(boxed as Box<Any + 'static>)") {
+        out = out.replace("Box<Any + 'static>", "Box<dyn Any + 'static>");
+    }
+    if out.contains("let raw = self.downcast_raw(TypeId::of::<T>())?;") {
+        out = out.replace(
+            "let raw = self.downcast_raw(TypeId::of::<T>())?;",
+            "let raw = tracing_core::Subscriber::downcast_raw(self, TypeId::of::<T>())?;",
+        );
+    }
+    if out.contains("pub trait MakeWriter<'a> {") && !out.contains("pub struct StdoutMaker") {
+        out.push_str("\n#[derive(Debug, Clone, Copy, Default)]\npub struct StdoutMaker;\nimpl<'a> MakeWriter<'a> for StdoutMaker {\n    type Writer = io::Stdout;\n    fn make_writer(&'a self) -> Self::Writer { io::stdout() }\n}\n");
+    }
+    if out.contains("W = fn() -> io::Stdout") {
+        out = out
+            .replace("W = fn() -> io::Stdout", "W = crate::fmt::writer::StdoutMaker")
+            .replace("make_writer: io::stdout as fn() -> io::Stdout", "make_writer: crate::fmt::writer::StdoutMaker")
+            .replace("make_writer: io::stdout,", "make_writer: crate::fmt::writer::StdoutMaker,")
+            .replace("std::any::type_name::<E>()", "\"<formatter>\"");
+    }
+    if out.contains("impl<N, E, F, W> tracing_core::Subscriber for Subscriber<N, E, F, W>") {
+        out = out
+            .replace("self.inner.register_callsite(meta)", "tracing_core::Subscriber::register_callsite(&self.inner, meta)")
+            .replace("self.inner.enabled(meta)", "tracing_core::Subscriber::enabled(&self.inner, meta)")
+            .replace("self.inner.new_span(attrs)", "tracing_core::Subscriber::new_span(&self.inner, attrs)")
+            .replace("self.inner.record(span, values)", "tracing_core::Subscriber::record(&self.inner, span, values)")
+            .replace("self.inner.record_follows_from(span, follows)", "tracing_core::Subscriber::record_follows_from(&self.inner, span, follows)")
+            .replace("self.inner.event_enabled(event)", "tracing_core::Subscriber::event_enabled(&self.inner, event)")
+            .replace("self.inner.event(event)", "tracing_core::Subscriber::event(&self.inner, event)")
+            .replace("self.inner.enter(id);", "tracing_core::Subscriber::enter(&self.inner, id);")
+            .replace("self.inner.exit(id);", "tracing_core::Subscriber::exit(&self.inner, id);")
+            .replace("self.inner.current_span()", "tracing_core::Subscriber::current_span(&self.inner)")
+            .replace("self.inner.clone_span(id)", "tracing_core::Subscriber::clone_span(&self.inner, id)")
+            .replace("self.inner.try_close(id)", "tracing_core::Subscriber::try_close(&self.inner, id)")
+            .replace("self.inner.max_level_hint()", "tracing_core::Subscriber::max_level_hint(&self.inner)")
+            .replace("self.inner.downcast_raw(id)", "tracing_core::Subscriber::downcast_raw(&self.inner, id)")
+            .replace(
+                "impl<N, E, F, W> SubscriberBuilder<N, E, F, W>\nwhere\n    N: for<'writer> FormatFields<'writer> + 'static,\n    E: FormatEvent<Registry, N> + 'static,\n    W: for<'writer> MakeWriter<'writer> + 'static,\n    F: layer::Layer<Formatter<N, E, W>> + Send + Sync + 'static,\n    fmt_layer::Layer<Registry, N, E, W>: layer::Layer<Registry> + Send + Sync + 'static,\n{\n    /// Finish the builder, returning a new `FmtSubscriber`.",
+                "impl<N, E, F, W> SubscriberBuilder<N, E, F, W>\nwhere\n    N: for<'writer> FormatFields<'writer> + Send + Sync + 'static,\n    E: FormatEvent<Registry, N> + Send + Sync + 'static,\n    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,\n    F: layer::Layer<Formatter<N, E, W>> + Send + Sync + 'static,\n    fmt_layer::Layer<Registry, N, E, W>: layer::Layer<Registry> + Send + Sync + 'static,\n{\n    /// Finish the builder, returning a new `FmtSubscriber`.",
+            )
+            .replace(
+                "impl<N, E, F, W> From<SubscriberBuilder<N, E, F, W>> for tracing_core::Dispatch\nwhere\n    N: for<'writer> FormatFields<'writer> + 'static,\n    E: FormatEvent<Registry, N> + 'static,\n    W: for<'writer> MakeWriter<'writer> + 'static,",
+                "impl<N, E, F, W> From<SubscriberBuilder<N, E, F, W>> for tracing_core::Dispatch\nwhere\n    N: for<'writer> FormatFields<'writer> + Send + Sync + 'static,\n    E: FormatEvent<Registry, N> + Send + Sync + 'static,\n    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,",
+            );
+    }
+    if out.contains("let normalized_meta = event.normalized_metadata();") {
+        out = out
+            .replace(
+                "        #[cfg(feature = \"tracing-log\")]\n        let normalized_meta = event.normalized_metadata();\n        #[cfg(feature = \"tracing-log\")]\n        let meta = normalized_meta.as_ref().unwrap_or_else(|| event.metadata());",
+                "        #[cfg(feature = \"tracing-log\")]\n        let meta = event.metadata();",
+            )
+            .replace(
+                "        for span in ctx\n            .event_scope()\n            .into_iter()\n            .flat_map(crate::registry::Scope::from_root)\n        {\n            let exts = span.extensions();\n            if let Some(fields) = exts.get::<FormattedFields<N>>() {\n                if !fields.is_empty() {\n                    write!(writer, \" {}\", dimmed.paint(&fields.fields))?;\n                }\n            }\n        }",
+                "        if let Some(scope) = ctx.event_scope() {\n            for span in scope.from_root() {\n                let exts = span.extensions();\n                if let Some(fields) = exts.get::<FormattedFields<N>>() {\n                    if !fields.is_empty() {\n                        write!(writer, \" {}{}{}\", dimmed.prefix(), fields.fields.as_str(), dimmed.suffix())?;\n                    }\n                }\n                drop(exts);\n            }\n        }",
+            );
+    }
+    if out.contains("let warn = |msg: &str| {") && out.contains("Color::Yellow.paint(\"warning\")") {
+        out = out
+            .replace("let warn = |msg: &str| {", "fn warn(msg: &str) {")
+            .replace("let ctx_prefixed = |prefix: &str, msg: &str| {", "fn ctx_prefixed(prefix: &str, msg: &str) {")
+            .replace("let ctx = |msg: &str| {", "fn ctx(msg: &str) {")
+            .replace("                eprintln!(\"{}\", msg);\n            };", "                eprintln!(\"{}\", msg);\n            }")
+            .replace("format!(\"{}{} {}\", warning, bold.paint(\":\"), bold.paint(msg))", "format!(\"warning: {}\", msg)")
+            .replace("format!(\" {} {} {}\", equal, Style::new().bold().paint(prefix), msg)", "format!(\" = {} {}\", prefix, msg)");
     }
     if out.contains("vec.push(i.style_ref().paint(String::from(&i.string[pos..pos_end])));") {
         out = out.replace(
