@@ -48,6 +48,10 @@ impl Flags {
         self.words[i / 64] |= 1 << (i % 64);
     }
 
+    pub fn any(&self) -> bool {
+        self.words.iter().any(|&word| word != 0)
+    }
+
     pub fn count_without(&self, goal: &Self) -> usize {
         debug_assert_eq!(self.count, goal.count);
         self.words.iter().zip(&goal.words).map(|(p, q)| (p & !q).count_ones() as usize).sum()

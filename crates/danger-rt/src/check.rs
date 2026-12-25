@@ -370,6 +370,10 @@ pub(crate) fn is_overflow(message: &str) -> bool {
 #[derive(Debug)]
 pub(crate) enum Verdict {
     Pass,
+    /// Every state the `constraint`s allow passed, and some state broke one.
+    PassWithin,
+    /// Nothing failed, and something the model asks for was never put to the test.
+    Vacuous,
     Fail,
     Incomplete,
     StepLimit,
@@ -404,6 +408,16 @@ pub fn check<M: Model>(name: &str, options: Options) {
     let seconds = started.elapsed().as_secs_f64();
     let (word, code, next) = match verdict {
         Verdict::Pass => ("PASS", 0, "Every reachable state within the model’s bounds passed."),
+        Verdict::PassWithin => (
+            "PASS",
+            0,
+            "Every state the model's `constraint`s allow passed. What the program does past a state that breaks one is unchecked.",
+        ),
+        Verdict::Vacuous => (
+            "VACUOUS, nothing failed because something above was never tested",
+            2,
+            "No verdict. Change the `model { .. }` values so the property's left side is reached or a process runs, or remove what cannot happen.",
+        ),
         Verdict::Fail => (
             "FAIL",
             1,
@@ -714,6 +728,7 @@ impl<M: Model> Explorer<M> {
         self.remember(init, 0)?;
         let mut cursor = 0;
         let mut transitions: u64 = 0;
+        let mut cut = 0;
         let show_progress = std::env::var_os("DANGER_CHECK_PROGRESS").is_some();
         while cursor < self.history.len() {
             let current = cursor;
@@ -721,6 +736,7 @@ impl<M: Model> Explorer<M> {
             let state_rc = self.state(current)?;
             let state: &M::State = &state_rc;
             if current != 0 && !self.constraints.iter().all(|c| (c.holds)(state)) {
+                cut += 1;
                 if let Some(live) = &mut self.liveness {
                     self.outside.insert(current);
                     live.edges.finish(current, &mut self.history)?;
@@ -879,6 +895,9 @@ impl<M: Model> Explorer<M> {
             "explored {} distinct states, {transitions} transitions: no invariant, assertion, deadlock or refinement violation",
             self.history.len()
         );
+        if cut > 0 {
+            println!("{cut} of these states broke a `constraint`: each was checked, and the search did not go past it");
+        }
         if let Some((race, at, pid)) = self.race.take() {
             println!("\nNOT ROBUST: {race}");
             println!("  No violation is reachable under sequential consistency, but a pass needs every race to be between two seqcst accesses.");
@@ -894,7 +913,14 @@ impl<M: Model> Explorer<M> {
         if let Some(live) = &mut self.liveness {
             live.edges.seal();
         }
-        let mut verdict = Verdict::Pass;
+        let mut verdict = if cut > 0 { Verdict::PassWithin } else { Verdict::Pass };
+        let untested = self.untested();
+        for what in &untested {
+            println!("VACUOUS: {what}");
+        }
+        if !untested.is_empty() {
+            verdict = Verdict::Vacuous;
+        }
         for k in 0..self.properties.len() {
             if !self.check_leads_to(k)? {
                 verdict = Verdict::Fail;
@@ -906,6 +932,24 @@ impl<M: Model> Explorer<M> {
             }
         }
         Ok(verdict)
+    }
+
+    /// What a pass would say nothing about: a model without processes, and each `leads_to` whose
+    /// left side held in no explored state. The members of a `for p in ..` family count together.
+    fn untested(&self) -> Vec<String> {
+        let mut untested = Vec::new();
+        if self.processes == 0 {
+            untested.push("the model has no processes, so only its initial state was checked".to_string());
+        }
+        let Some(live) = &self.liveness else { return untested };
+        let family = |k: usize| self.properties[k].name.split('[').next().unwrap_or_default();
+        for k in 0..self.properties.len() {
+            let first = (0..k).all(|j| family(j) != family(k));
+            if first && (k..self.properties.len()).all(|j| family(j) != family(k) || !live.p[j].any()) {
+                untested.push(format!("`{}` was never triggered: its left side is false in every explored state", family(k)));
+            }
+        }
+        untested
     }
 
     fn step_to(&self, state: &M::State, from: usize, pid: usize, target: usize) -> io::Result<M::State> {

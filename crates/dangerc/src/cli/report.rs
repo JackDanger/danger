@@ -144,6 +144,9 @@ pub(crate) struct Outcome {
     verdict: Option<Verdict>,
     states: Option<usize>,
     retry_limit: Option<usize>,
+    /// States the checker did not search past because they break a `constraint`.
+    cut_states: usize,
+    vacuous: Vec<String>,
 }
 
 impl Outcome {
@@ -190,6 +193,7 @@ impl Outcome {
                 "fail",
                 verdict_of(&output.stdout).filter(|v| *v != Verdict::Pass),
             ),
+            (_, "VACUOUS") => ("vacuous", None),
             (_, "INCOMPLETE") => ("incomplete", None),
             (_, "REFUSED") => ("refused", None),
             _ => ("error", None),
@@ -217,11 +221,23 @@ impl Outcome {
         let retry_limit = states
             .filter(|_| state_cutoff)
             .and_then(|n| n.checked_add(1)?.checked_next_power_of_two());
+        let cut_states = output
+            .stdout
+            .lines()
+            .find_map(|line| line.split_once(" of these states broke a `constraint`")?.0.parse().ok())
+            .unwrap_or(0);
+        let vacuous = output
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("VACUOUS: ").map(str::to_owned))
+            .collect();
         Self {
             status,
             verdict,
             states,
             retry_limit,
+            cut_states,
+            vacuous,
         }
     }
     pub(crate) fn json(&self, output: &ExploreOutput, trace: bool) -> String {
@@ -233,6 +249,12 @@ impl Outcome {
             string(verdict.as_deref()),
             output.exit_code
         );
+        if self.cut_states > 0 {
+            json.push_str(&format!(",\"cut_states\":{}", self.cut_states));
+        }
+        if !self.vacuous.is_empty() {
+            json.push_str(&format!(",\"vacuous\":[{}]", list(&self.vacuous)));
+        }
         if let Some(reason) = interrupted(output.exit_code) {
             json.push_str(&format!(",\"error\":{}", quoted(reason)));
         }
@@ -659,7 +681,7 @@ impl<'a> Report<'a> {
             let (rank, code) = match outcome.status {
                 "pass" => (0, 0),
                 "fail" => (1, 1),
-                "incomplete" | "replayed" => (2, 2),
+                "incomplete" | "replayed" | "vacuous" => (2, 2),
                 "refused" => (3, 3),
                 _ => (4, 2),
             };
@@ -685,6 +707,7 @@ impl<'a> Report<'a> {
                 "fail" => "FAIL",
                 "refused" => "REFUSED",
                 "incomplete" => "INCOMPLETE",
+                "vacuous" => "VACUOUS",
                 "replayed" => "REPLAYED",
                 _ => "ERROR",
             };

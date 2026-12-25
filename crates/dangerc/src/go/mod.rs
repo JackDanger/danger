@@ -1506,7 +1506,7 @@ impl CheckStatus {
     fn read(name: &str) -> Self {
         match name {
             "pass" => Self::Pass,
-            "incomplete" => Self::Incomplete,
+            "incomplete" | "vacuous" => Self::Incomplete,
             "fail" => Self::Fail,
             "refused" => Self::Refused,
             _ => Self::Error,

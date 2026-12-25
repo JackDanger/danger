@@ -151,3 +151,31 @@ fn a_rust_error_points_at_the_dg_line() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn checked(name: &str, args: &[&str]) -> (Option<i32>, String) {
+    let path = fixture(name);
+    let output = danger(&[&["check", path.to_str().unwrap()], args].concat());
+    (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[test]
+fn a_pass_cut_off_by_a_constraint_says_so() {
+    let (code, text) = checked("bounded.dg", &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains(" of these states broke a `constraint`"), "{text}");
+    assert!(!text.contains("Every reachable state"), "{text}");
+    let (_, json) = checked("bounded.dg", &["--json"]);
+    assert!(json.contains(r#""outcome":"pass""#) && json.contains(r#""cut_states":"#), "{json}");
+}
+
+#[test]
+fn a_property_nothing_triggers_and_a_model_without_processes_are_vacuous() {
+    let (code, text) = checked("vacuous.dg", &[]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("VACUOUS: `never` was never triggered") && text.contains("RESULT: VACUOUS"), "{text}");
+    assert!(!text.contains("VACUOUS: `some"), "{text}");
+    let (_, json) = checked("vacuous.dg", &["--json", "--model", "empty"]);
+    assert!(json.contains(r#""outcome":"vacuous","verdict":null"#) && json.contains("the model has no processes"), "{json}");
+    let (code, _) = checked("vacuous.dg", &["--", "--no-liveness"]);
+    assert_eq!(code, Some(0));
+}
