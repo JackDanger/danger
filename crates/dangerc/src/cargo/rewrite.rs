@@ -2860,8 +2860,15 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     }
     if out.contains("pub struct OptionULE<U>(bool, MaybeUninit<U>);")
         || out.contains("macro_rules! tuple_ule")
+        || out.contains("pub struct Iter<T>([*const T; 0], Void);")
     {
         out = out.replace("#[repr(C, packed)]", "#[repr(C)]");
+    }
+    if out.contains("#[repr(packed)]\npub(crate) struct Transition {") {
+        out = out.replace(
+            "#[repr(packed)]\npub(crate) struct Transition {",
+            "pub(crate) struct Transition {",
+        );
     }
     if out.contains("pub union NichedOptionULE<U: NicheBytes<N> + ULE, const N: usize>") {
         out = out
