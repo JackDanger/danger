@@ -2828,7 +2828,16 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             let Some((first, rest)) = arguments.split_first() else {
                 return Err(format!("{}: CallOfPointer with no function pointer argument", crossing.path));
             };
-            (self.pointer_operand(first)?, rest)
+            let callee_ptr = match self.operand(first)? {
+                Value::Scalar(_, text) => text,
+                Value::Memory(_, ptr) => {
+                    let loaded = self.fresh();
+                    self.line(&format!("{loaded} = load ptr, ptr {ptr}"));
+                    loaded
+                }
+                Value::Empty => return Err(format!("{}: empty CallOfPointer callee", crossing.path)),
+            };
+            (callee_ptr, rest)
         } else {
             (format!("@\"{}\"", foreign.symbol), arguments)
         };
