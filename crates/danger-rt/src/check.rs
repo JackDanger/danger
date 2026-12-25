@@ -194,6 +194,11 @@ pub trait Model {
     fn leaked(_s: &Self::State) -> Option<String> {
         None
     }
+    /// Whether the MIR explorer runs every weak access with the order it was written with, so it
+    /// can judge a program this checker refuses.
+    fn mir_decides() -> bool {
+        false
+    }
     /// Whether some access is weaker than `seqcst`, so a pass needs the robustness test.
     fn weak_orderings() -> bool {
         false
@@ -978,6 +983,9 @@ impl<M: Model> Explorer<M> {
             println!("\nNOT ROBUST: {race}");
             println!("  No violation is reachable under sequential consistency, but a pass needs every race to be between two seqcst accesses.");
             println!("  Use a stronger ordering on one of the two accesses, or mark the location #[model(havoc)].");
+            if M::mir_decides() {
+                println!("  This model orders its weak accesses with acquire and release only, which `--explorer mir` can explore: add it to get a verdict.");
+            }
             self.print_trace(at, None)?;
             println!("  then {} makes the racing access in its next step", M::process_name(pid));
             return Ok(Verdict::NotRobust);

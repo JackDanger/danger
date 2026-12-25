@@ -194,3 +194,12 @@ fn a_predicate_that_panics_fails_the_run_and_is_named_with_a_trace() {
         assert!(text.contains("Counterexample, 3 steps") && text.contains("RESULT: FAIL"), "{text}");
     }
 }
+
+#[test]
+fn a_refusal_names_the_mir_explorer_only_where_it_can_decide() {
+    let (code, text) = checked("handoff.dg", &[]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.contains("NOT ROBUST") && text.contains("`--explorer mir` can explore"), "{text}");
+    let (_, text) = checked("robust.dg", &["--variant", "weak_flag"]);
+    assert!(text.contains("NOT ROBUST") && !text.contains("--explorer mir"), "{text}");
+}
