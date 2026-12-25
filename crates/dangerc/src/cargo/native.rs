@@ -199,6 +199,7 @@ fn danger_options(
                 }
             }
             "--no-liveness" if inline.is_none() => extra.push(flag.into()),
+            "--allow-slow-storage" if inline.is_none() => extra.push(flag.into()),
             "--release"
             | "--lib"
             | "--verdict"
@@ -240,10 +241,10 @@ fn danger_options(
     if seen.contains("--unproved") && seen.contains("--verdict") {
         return Err("choose either --verdict or --unproved".into());
     }
-    if (seen.contains("--max-states") || seen.contains("--no-liveness"))
+    if (seen.contains("--max-states") || seen.contains("--no-liveness") || seen.contains("--allow-slow-storage"))
         && !matches!(cmd.as_str(), "check" | "test")
     {
-        return Err("--max-states and --no-liveness apply to model checking only".into());
+        return Err("--max-states, --no-liveness and --allow-slow-storage apply to model checking only".into());
     }
     let mut file = input.map(PathBuf::from).or(project).ok_or_else(|| format!(
         "no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;
@@ -332,7 +333,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
                 && iter.peek().is_some_and(|s| {
                     !matches!(
                         s.to_str(),
-                        Some("--max-states" | "--no-liveness" | "--preemptions" | "--fine")
+                        Some("--max-states" | "--no-liveness" | "--preemptions" | "--fine" | "--allow-slow-storage")
                     )
                 })
             {
@@ -374,7 +375,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
             }
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
             | "--model" | "-o" | "--output" | "-w" | "--watch" | "--module" | "--explorer" | "--spec" | "--fine"
-            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--edition" | "--json"
+            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--allow-slow-storage" | "--edition" | "--json"
             | "--on-host" | "--rattle-deps" | "--arch" | "--memory-model" | "--strict"
             | "--optimize" | "--synthesize-orderings" => {
                 danger = true;

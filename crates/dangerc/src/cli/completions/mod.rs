@@ -42,7 +42,7 @@ const SHELLS: &str = "bash zsh fish powershell";
 const EXAMPLES: &str = "counter alternating_bit epoch_reclamation gzippy_ring mpmc_queue paxos peterson termination unwind_linear unwind_worker";
 const CARGO: &str = "--cargo --go --manifest-path --package --bin --features --no-default-features --all-features --locked --offline --frozen --target-dir --quiet --verbose --release";
 const BUILD: &str = "--backend --target --target-cpu --edition --output --variant --verdict --trust-deps --unproved";
-const CHECK: &str = "--explorer --module --fine --max-states --no-liveness --json --lib --edition --workspace --all-targets";
+const CHECK: &str = "--explorer --module --fine --max-states --no-liveness --allow-slow-storage --json --lib --edition --workspace --all-targets";
 const VALUES: &[(&str, &str)] = &[
     ("--backend", "rustc go rattle rattle-o3 llvm"),
     ("--explorer", "local mir"),

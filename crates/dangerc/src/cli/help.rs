@@ -161,6 +161,10 @@ Model options
   --max-states N    Optional state limit. By default explore until the search finishes.
                     A cutoff returns INCOMPLETE with no verdict.
   --no-liveness     Skip liveness checks for a model
+  --allow-slow-storage
+                    Explore past 3M disk-spilled records. Below that
+                    budget the checker stops instead of spending a
+                    minute or more re-reading older states.
   --json            Emit one result for a model, Cargo or standalone type check
   -v, --verbose     Show compiler timings
 
@@ -213,6 +217,8 @@ Model options
   --fine            Use smaller steps in MIR. Local tests run both modes.
   --max-states N    Optional per-search state limit. No limit by default.
   --no-liveness     Skip liveness checks for a model
+  --allow-slow-storage
+                    Explore past the default limit of disk-spilled reads.
   --json            Emit one JSON object with all results and counts
   -v, --verbose     Show compiler and test timings
 

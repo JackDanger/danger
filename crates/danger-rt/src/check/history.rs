@@ -203,6 +203,11 @@ impl History {
         self.spilled + self.previous.len() + self.current.len()
     }
 
+    /// How many discovery records live in the state file, not in memory.
+    pub fn spilled_records(&self) -> usize {
+        self.spilled
+    }
+
     #[inline]
     pub fn record(&self, id: usize) -> io::Result<Record> {
         if id >= self.spilled {

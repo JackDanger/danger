@@ -164,6 +164,27 @@ pub struct Options {
     pub check_liveness: bool,
     /// `--trace PATH`: replay one observed schedule instead of exploring.
     pub trace: Option<PathBuf>,
+    /// `--allow-slow-storage`: keep exploring once older states are gone from memory.
+    pub allow_slow_storage: bool,
+    /// The storage check refuses at this many spilled records unless allowed above.
+    pub slow_storage_records: usize,
+}
+
+/// Spilled records are read back at a measured ~19µs each on the pg-lock
+/// models (12.4M spilled cost ~236s of reads); 3M therefore marks about a
+/// minute of state-file reading, past which the check is disk-bound.
+pub const SPILL_MINUTE_RECORDS: usize = 3_000_000;
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_states: usize::MAX,
+            check_liveness: true,
+            trace: None,
+            allow_slow_storage: false,
+            slow_storage_records: SPILL_MINUTE_RECORDS,
+        }
+    }
 }
 
 static FINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -182,7 +203,8 @@ pub fn splits_locks() -> bool {
     SPLITS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-const CHECKER_OPTIONS: &str = "the checker takes --max-states N, --no-liveness, --fine and --trace PATH";
+const CHECKER_OPTIONS: &str =
+    "the checker takes --max-states N, --no-liveness, --fine, --trace PATH and --allow-slow-storage";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -191,7 +213,7 @@ fn refuse_option(message: String) -> ! {
 
 impl Options {
     pub fn from_args() -> Self {
-        let mut options = Options { max_states: usize::MAX, check_liveness: true, trace: None };
+        let mut options = Options::default();
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -203,6 +225,7 @@ impl Options {
                         .unwrap_or_else(|| refuse_option(format!("--max-states needs a positive integer, got `{value}`")))
                 }
                 "--no-liveness" => options.check_liveness = false,
+                "--allow-slow-storage" => options.allow_slow_storage = true,
                 "--fine" => FINE.store(true, std::sync::atomic::Ordering::Relaxed),
                 "--trace" => {
                     let value = args.next().unwrap_or_default();
@@ -344,6 +367,7 @@ pub(crate) fn is_overflow(message: &str) -> bool {
     message.starts_with("attempt to ") && message.ends_with(" with overflow")
 }
 
+#[derive(Debug)]
 pub(crate) enum Verdict {
     Pass,
     Fail,
@@ -351,6 +375,7 @@ pub(crate) enum Verdict {
     StepLimit,
     Storage,
     NotRobust,
+    SlowStorage,
 }
 
 /// One successor of a step: the state, the sender it received from, and whether a `cas_weak`
@@ -393,6 +418,11 @@ pub fn check<M: Model>(name: &str, options: Options) {
             "INCOMPLETE, local step limit reached",
             2,
             "No verdict. Check for a long local loop or reduce the work between interleaving points.",
+        ),
+        Verdict::SlowStorage => (
+            "INCOMPLETE, spilled-state reads would exceed a minute",
+            2,
+            "No verdict. The state file holds more spilled records than the checker will re-read by default. Raise DANGER_STATE_MEMORY_MB, shrink the model's bounds, or pass --allow-slow-storage.",
         ),
         Verdict::Storage => (
             "INCOMPLETE, state storage unavailable",
@@ -789,6 +819,22 @@ impl<M: Model> Explorer<M> {
                     }
                     if known.is_none() {
                         self.remember(next, cursor)?;
+                        if !options.allow_slow_storage
+                            && self.history.spilled_records() >= options.slow_storage_records
+                        {
+                            let mibs = std::env::var_os("DANGER_STATE_MEMORY_MB")
+                                .and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok()))
+                                .unwrap_or(256);
+                            println!(
+                                "stopped after {} states, {} of them spilled to the state file",
+                                self.history.len(),
+                                self.history.spilled_records()
+                            );
+                            println!(
+                                "  Re-reading older states from the state file now dominates the run: each\n  new state costs about 19\u{b5}s of disk reading, so finishing would take more than a\n  minute. Raise DANGER_STATE_MEMORY_MB (currently {mibs} MiB) so the visited set stays\n  in memory, shrink the model's bounds, or pass --allow-slow-storage to keep going."
+                            );
+                            return Ok(Verdict::SlowStorage);
+                        }
                     }
                     if let Some(live) = &mut self.liveness {
                         let edge = Edge { to: target, pid: pid as u16, sender, spurious };

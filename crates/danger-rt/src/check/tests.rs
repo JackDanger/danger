@@ -105,7 +105,7 @@ fn stopped_siblings_keep_their_ordinals_during_replay() {
 #[test]
 fn stopped_siblings_neither_hide_errors_nor_cause_deadlock() {
     let run = |limit| {
-        let options = Options { max_states: limit, check_liveness: false, trace: None };
+        let options = Options { max_states: limit, check_liveness: false, ..Default::default() };
         let history = History::with_settings(8, std::path::PathBuf::new(), 0);
         let mut ex = Explorer::<Siblings<false>>::new("wait", &options, history);
         ex.keep = 1;
@@ -117,7 +117,7 @@ fn stopped_siblings_neither_hide_errors_nor_cause_deadlock() {
 
 #[test]
 fn a_blocked_daemon_choice_cannot_hide_a_later_violation() {
-    let options = Options { max_states: 4, check_liveness: false, trace: None };
+    let options = Options { max_states: 4, check_liveness: false, ..Default::default() };
     let history = History::with_settings(8, std::path::PathBuf::new(), 0);
     let mut ex = Explorer::<Siblings<true>>::new("wait", &options, history);
     ex.keep = 1;
@@ -126,7 +126,7 @@ fn a_blocked_daemon_choice_cannot_hide_a_later_violation() {
 }
 
 fn cycle(limit: usize) -> (Explorer<Cycle>, Options) {
-    let options = Options { max_states: limit, check_liveness: true, trace: None };
+    let options = Options { max_states: limit, check_liveness: true, ..Default::default() };
     let history = History::with_settings(4, std::path::PathBuf::new(), 0);
     let mut ex = Explorer::new("collisions", &options, history);
     // Evict the root and every preceding state before the back edge.
@@ -169,7 +169,7 @@ impl<const FAIR: bool, const BYPASS: bool> Model for Ring<FAIR, BYPASS> {
 #[test]
 fn a_midpoint_goal_needs_both_fair_progress_and_an_unavoidable_visit() {
     fn run<const FAIR: bool, const BYPASS: bool>(limit: usize) -> Verdict {
-        let options = Options { max_states: limit, check_liveness: true, trace: None };
+        let options = Options { max_states: limit, ..Default::default() };
         let history = History::with_settings(8, std::path::PathBuf::new(), 0);
         Explorer::<Ring<FAIR, BYPASS>>::new("ring", &options, history).run(&options).unwrap()
     }
@@ -290,4 +290,54 @@ fn a_distant_back_edge_starts_archiving_without_a_full_frontier() {
     assert_eq!(rows.get(47, &history), None);
     assert_eq!(rows.get(2047, &history), Some(snapshot(2047)));
     assert_eq!(rows.matches(2047, &snapshot(2048), &history), Some(false));
+}
+
+// A straight line of N states: one process walks to the end, where it is done.
+// With a block of 4 records, admitting state 8 spills the first 4 to disk.
+struct Line<const N: usize>;
+impl<const N: usize> Model for Line<N> {
+    type State = usize;
+    fn init() -> usize { 0 }
+    fn processes(_: &usize) -> usize { 1 }
+    fn process_name(_: usize) -> String { "walker".into() }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { false }
+    fn is_done(s: &usize, _: usize) -> bool { *s == N - 1 }
+    fn step(s: &mut usize, _: usize, _: &mut Oracle) -> Status {
+        if *s == N - 1 { return Status::Done; }
+        *s += 1;
+        Status::Ran
+    }
+    fn location(_: &usize, _: usize) -> String { "walk".into() }
+    fn describe(s: &usize) -> Vec<(String, String)> { vec![("step".into(), s.to_string())] }
+    fn invariants() -> Vec<Invariant<usize>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<usize>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<usize>>> { Vec::new() }
+}
+
+#[test]
+fn spilled_read_budget_refuses_the_check_until_it_is_allowed() {
+    let run = |allow: bool| {
+        let options = Options {
+            max_states: 24,
+            check_liveness: false,
+            allow_slow_storage: allow,
+            slow_storage_records: 3,
+            ..Default::default()
+        };
+        let history = History::with_test_disk(4, u64::MAX);
+        Explorer::<Line<12>>::new("line", &options, history).run(&options)
+    };
+    let spill = run(false).expect("the storage check refuses");
+    assert!(matches!(spill, Verdict::SlowStorage), "{spill:?}");
+    let full = run(true).expect("the allowed check finishes");
+    assert!(matches!(full, Verdict::Pass), "{full:?}");
+}
+
+#[test]
+fn in_memory_searches_stay_unbounded_without_the_allow_flag() {
+    let options = Options { max_states: 24, check_liveness: false, ..Default::default() };
+    let history = History::with_settings(8, std::path::PathBuf::new(), 0);
+    let verdict = Explorer::<Line<12>>::new("line", &options, history).run(&options).unwrap();
+    assert!(matches!(verdict, Verdict::Pass), "{verdict:?}");
 }

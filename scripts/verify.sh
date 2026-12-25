@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -uo pipefail
 root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# The shipped examples deliberately explore past the storage guard: their
+# visited sets cross three million spilled records at the default budget.
+# Keep most of each visited set in memory and acknowledge the disk-backed
+# remainder explicitly, so a standing green run never reads like a refusal.
+DANGER_STATE_MEMORY_MB="${DANGER_STATE_MEMORY_MB:-8192}"
+export DANGER_STATE_MEMORY_MB
 quick=false
 parallel=false
 mir_unwind=false
@@ -27,7 +33,7 @@ check_example() {
             "$root/danger" test "$example" "$@" --explorer mir --fine
         return
     fi
-    "$root/danger" test "$example" "$@" \
+    "$root/danger" test "$example" -- --allow-slow-storage "$@" \
         2> >(grep -v '^danger: ' >&2)
 }
 
