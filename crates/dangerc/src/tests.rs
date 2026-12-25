@@ -1636,3 +1636,37 @@ fn line_marks_reach_only_the_programs_that_ask_for_them() {
     assert_eq!(lexer::with_line_marks(|| lexer::render(&tokens)), "/*dg:1*/ a + /*dg:2*/ b");
     assert_eq!(lexer::render(&tokens), "a + b");
 }
+
+#[test]
+fn a_fetch_that_only_chooses_a_lock_is_observed() {
+    let program = |index: &str| parser::parse(lexer::lex(&format!(
+        "shared t: u64 = 0;\nshared ms: [Mutex<u64>; 2] = [0; 2];\n\
+         proc a {{ for _ in 0u64..9 {{ fetch t += 1; }} }}\n\
+         proc b {{ loop {{ let k = fetch t += 0; lock g = ms[{index}] {{ *g += 1; }} }} }}"
+    )).unwrap()).unwrap();
+    let chosen = program("k as usize % 2");
+    assert!(crate::flow::Flow::of(&chosen, &[]).awaited("t"));
+    assert!(crate::reduction::find(&chosen, &chosen.procs[0], &chosen.procs[0].body[0]).is_empty());
+    let ignored = program("0");
+    assert!(!crate::flow::Flow::of(&ignored, &[]).observed("t"));
+    assert_eq!(crate::reduction::find(&ignored, &ignored.procs[0], &ignored.procs[0].body[0]).len(), 1);
+}
+
+#[test]
+fn an_arm_never_binds_the_name_of_a_let() {
+    let program = parser::parse(
+        lexer::lex(
+            "shared x: u64 = 0;\nshared y: u64 = 0;\n\
+             proc a { if true { let v: u64 = load y; store y = v; } match load x { v => { store y = v; } } }",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut arms = Vec::new();
+    crate::ast::walk(&program.procs[0].body, &mut |s| {
+        if let crate::ast::StmtKind::Match { arms: found, .. } = &s.kind {
+            arms.extend(found.iter().map(|(pattern, _)| lexer::render(pattern)));
+        }
+    });
+    assert_eq!(arms, ["v__2"]);
+}

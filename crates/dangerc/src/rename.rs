@@ -308,15 +308,23 @@ pub fn unused_name(base: &str, used: &mut BTreeSet<String>) -> String {
 }
 
 /// Gives an inner local that shadows an outer one its own name. The model keeps a process's locals
-/// in one flat record, where the inner binding would otherwise overwrite the outer.
+/// in one flat record, where the inner binding would otherwise overwrite the outer. A name an arm
+/// binds is also kept apart from every `let` of the process, because induction reads a local by the
+/// one `let` that names it.
 pub fn unshadow(proc: &mut Proc) {
     let mut used = names_in(&proc.body);
     let outer: BTreeSet<String> = proc.index.iter().map(|(var, _, _)| var.clone()).collect();
     used.extend(outer.iter().cloned());
-    unshadow_block(&mut proc.body, &outer, &mut used, true);
+    let mut lets = BTreeSet::new();
+    walk(&proc.body, &mut |s| {
+        if let StmtKind::Let { name, .. } = &s.kind {
+            lets.insert(name.clone());
+        }
+    });
+    unshadow_block(&mut proc.body, &outer, &lets, &mut used, true);
 }
 
-fn unshadow_block(stmts: &mut [Stmt], outer: &BTreeSet<String>, used: &mut BTreeSet<String>, lowered: bool) {
+fn unshadow_block(stmts: &mut [Stmt], outer: &BTreeSet<String>, lets: &BTreeSet<String>, used: &mut BTreeSet<String>, lowered: bool) {
     let mut visible = outer.clone();
     for i in 0..stmts.len() {
         let (before, rest) = stmts.split_at_mut(i + 1);
@@ -345,30 +353,30 @@ fn unshadow_block(stmts: &mut [Stmt], outer: &BTreeSet<String>, used: &mut BTree
         }
         let inner = |names: Vec<String>| -> BTreeSet<String> { visible.iter().cloned().chain(names).collect() };
         match &mut s.kind {
-            StmtKind::For { var, body, .. } => unshadow_block(body, &inner(binders(&toks(var, s.line))), used, children_lowered),
-            StmtKind::Lock { guard, body, .. } => unshadow_block(body, &inner(vec![guard.clone()]), used, children_lowered),
+            StmtKind::For { var, body, .. } => unshadow_block(body, &inner(binders(&toks(var, s.line))), lets, used, children_lowered),
+            StmtKind::Lock { guard, body, .. } => unshadow_block(body, &inner(vec![guard.clone()]), lets, used, children_lowered),
             StmtKind::Match { arms, .. } => {
                 for (pattern, body) in arms {
-                    for name in binders(&arm_parts(pattern).0).into_iter().filter(|n| children_lowered && visible.contains(n)) {
+                    for name in binders(&arm_parts(pattern).0).into_iter().filter(|n| children_lowered && (visible.contains(n) || lets.contains(n))) {
                         let fresh = unused_name(&name, used);
                         *pattern = rename(pattern, &name, &fresh);
                         rename_stmts(body, &name, &fresh);
                     }
-                    unshadow_block(body, &inner(binders(&arm_parts(pattern).0)), used, children_lowered);
+                    unshadow_block(body, &inner(binders(&arm_parts(pattern).0)), lets, used, children_lowered);
                 }
             }
             StmtKind::Receive { arms, timeout, .. } => {
                 for arm in arms {
                     let names = binders(&arm.pattern).into_iter().chain(arm.from.clone()).collect();
-                    unshadow_block(&mut arm.body, &inner(names), used, children_lowered);
+                    unshadow_block(&mut arm.body, &inner(names), lets, used, children_lowered);
                 }
                 if let Some(timeout) = timeout {
-                    unshadow_block(&mut timeout.body, &visible, used, children_lowered);
+                    unshadow_block(&mut timeout.body, &visible, lets, used, children_lowered);
                 }
             }
             _ => {
                 for child in s.children_mut() {
-                    unshadow_block(child, &visible, used, children_lowered);
+                    unshadow_block(child, &visible, lets, used, children_lowered);
                 }
             }
         }
