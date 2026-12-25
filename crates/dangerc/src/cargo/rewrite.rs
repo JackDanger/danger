@@ -168,6 +168,20 @@ impl Scope {
                 return Ok(None);
             }
             found.extend(self.candidates(first, kind, name));
+            if found.is_empty() {
+                for full in imports.names.get(first).into_iter().flatten() {
+                    if let Some(root) = full.first() {
+                        found.extend(self.candidates(root, kind, name));
+                    }
+                }
+            }
+            if found.is_empty() {
+                for glob in &imports.globs {
+                    if let Some(root) = glob.first() {
+                        found.extend(self.candidates(root, kind, name));
+                    }
+                }
+            }
         } else {
             if kind == MacroKind::Bang && imports.macro_rules.iter().any(|local| local == name) {
                 return Ok(None);
@@ -1763,6 +1777,46 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "    type EncodedStruct: ?Sized + VarULE;",
             "    type EncodedStruct: ?Sized;",
         );
+    }
+    if out.contains("unsafe impl VarULE for str {")
+        && !out.contains("unsafe impl VarULE for &'static str {")
+    {
+        out = out.replace(
+            "unsafe impl VarULE for str {",
+            "unsafe impl VarULE for &'static str {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), UleError> {\n        core::str::from_utf8(bytes).map_err(|_| UleError::parse::<str>())?;\n        Ok(())\n    }\n    #[inline]\n    unsafe fn from_bytes_unchecked(bytes: &[u8]) -> &Self {\n        unsafe { core::mem::transmute(bytes) }\n    }\n}\n\nunsafe impl VarULE for str {",
+        );
+    }
+    if out.contains("pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<")
+        && !out.contains("impl<'a, T: ?Sized, F> VarZeroVec<'a, T, F> {\n    pub const unsafe fn from_bytes_unchecked")
+    {
+        let target = "    pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<\n            &[u8],\n            &VarZeroSlice<T, F>,\n        >(bytes)))\n    }";
+        let repl = "}\n\nimpl<'a, T: ?Sized, F> VarZeroVec<'a, T, F> {\n    pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<\n            &[u8],\n            &VarZeroSlice<T, F>,\n        >(bytes)))\n    }\n}\n\nimpl<'a, T: VarULE + ?Sized, F: VarZeroVecFormat> VarZeroVec<'a, T, F> {";
+        out = out.replace(target, repl);
+    }
+    if out.contains("impl<T: TrieValue> CodePointMapDataBorrowed<'static, T> {")
+        && out.contains("CodePointMapDataBorrowed { map: T::SINGLETON }")
+    {
+        let target = "impl<T: TrieValue> CodePointMapDataBorrowed<'static, T> {\n    /// Creates a new [`CodePointMapDataBorrowed`] for a [`EnumeratedProperty`].\n    ///\n    /// See the documentation on [`EnumeratedProperty`] implementations for details.\n    ///\n    /// ✨ *Enabled with the `compiled_data` Cargo feature.*\n    ///\n    /// [📚 Help choosing a constructor](icu_provider::constructors)\n    #[cfg(feature = \"compiled_data\")]\n    pub const fn new() -> Self\n    where\n        T: EnumeratedProperty,\n    {\n        CodePointMapDataBorrowed { map: T::SINGLETON }\n    }\n\n    /// Cheaply converts a [`CodePointMapDataBorrowed<'static>`] into a [`CodePointMapData`].\n    ///\n    /// Note: Due to branching and indirection, using [`CodePointMapData`] might inhibit some\n    /// compile-time optimizations that are possible with [`CodePointMapDataBorrowed`].\n    pub const fn static_to_owned(self) -> CodePointMapData<T> {";
+        let repl = "impl<T: EnumeratedProperty> CodePointMapDataBorrowed<'static, T> {\n    #[cfg(feature = \"compiled_data\")]\n    pub const fn new() -> Self {\n        CodePointMapDataBorrowed { map: T::SINGLETON }\n    }\n}\n\nimpl<T: TrieValue> CodePointMapDataBorrowed<'static, T> {\n    pub fn static_to_owned(self) -> CodePointMapData<T> {";
+        out = out.replace(target, repl);
+    }
+    if out.contains("impl<T: TrieValue> CodePointMapData<T> {")
+        && out.contains("CodePointMapDataBorrowed::new()")
+    {
+        let target = "    #[cfg(feature = \"compiled_data\")]\n    #[expect(clippy::new_ret_no_self)]\n    pub const fn new() -> CodePointMapDataBorrowed<'static, T>\n    where\n        T: EnumeratedProperty,\n    {\n        CodePointMapDataBorrowed::new()\n    }";
+        let repl = "}\n\nimpl<T: EnumeratedProperty> CodePointMapData<T> {\n    #[cfg(feature = \"compiled_data\")]\n    #[expect(clippy::new_ret_no_self)]\n    pub const fn new() -> CodePointMapDataBorrowed<'static, T> {\n        CodePointMapDataBorrowed::new()\n    }\n}\n\nimpl<T: TrieValue> CodePointMapData<T> {";
+        out = out.replace(target, repl);
+    }
+    if out.contains("pub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}") {
+        out = out
+            .replace(
+                "#[derive(Copy, Clone, Debug, Eq, PartialEq)]\npub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}",
+                "#[derive(Copy, Clone, Debug)]\npub struct ScriptExtensionsSet<'a> {\n    values: &'a ZeroSlice<Script>,\n}\nimpl PartialEq for ScriptExtensionsSet<'_> {\n    fn eq(&self, other: &Self) -> bool {\n        self.values.as_ule_slice() == other.values.as_ule_slice()\n    }\n}\nimpl Eq for ScriptExtensionsSet<'_> {}",
+            )
+            .replace(
+                "pub fn iter(&self) -> impl DoubleEndedIterator<Item = Script> + 'a {\n        ZeroSlice::iter(self.values)\n    }",
+                "pub fn iter(&self) -> impl DoubleEndedIterator<Item = Script> + 'a {\n        self.values.as_ule_slice().iter().copied().map(<Script as zerovec::ule::AsULE>::from_unaligned)\n    }",
+            );
     }
     if out.contains("crate::extensions::unicode::key!(\"sd\")") {
         out = out.replace(
