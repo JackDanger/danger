@@ -362,7 +362,9 @@ impl Terms {
                     let mut free = HashSet::new();
                     self.variables(*body, &mut free);
                     free.remove(bound);
-                    free.into_iter().collect()
+                    let mut free: Vec<T> = free.into_iter().collect();
+                    free.sort_unstable();
+                    free
                 }
                 _ => Vec::new(),
             };
@@ -467,6 +469,10 @@ pub type Env = HashMap<T, Value, std::hash::BuildHasherDefault<ByNumber>>;
 const SAMPLED_INDEXES: u64 = 64;
 
 impl Terms {
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// The value of `t` where `known` gives each constant. `pick` chooses a constant it lacks.
     pub fn value(&self, t: T, known: &mut Env, pick: &mut dyn FnMut(Sort) -> Value) -> Value {
         if let Some(v) = known.get(&t) {

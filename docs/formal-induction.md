@@ -184,8 +184,13 @@ over each step.
 It refuses these by line: mailboxes, `if let`, arrays of locks, dormant
 processes, unwinding, contracts, a claim over more than two processes of a
 set of unknown size, and an existential claim over a range whose bounds are
-not literals. A refusal or a search that runs out of time proves nothing.
-Lock-free queues usually run out of time.
+not literals. A refusal proves nothing.
+
+The search has a limit of work, which Z3 counts alike on every machine, so
+the same source gets the same verdict on a slow or busy one. Lock-free
+queues usually spend it all. A report of `undecided: time ran out on this
+machine` comes from the 15-minute guard against a hung solver and says
+nothing about the claim.
 
 ## What a proof may license
 

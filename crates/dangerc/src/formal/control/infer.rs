@@ -7,10 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::time::Instant;
 
 use super::eval::{Eval, Kind, Reading, Site, State, Ty, Val};
-use super::solver::{number, Solver, Verdict};
+use super::solver::{number, Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
 use super::syntax::Result as Parsed;
 use super::term::{Scalar, Sort, Env, Terms, Value, T};
@@ -18,6 +17,8 @@ use crate::ast::Tokens;
 
 const WORKERS: usize = 4;
 const SIMULATED: usize = 1500;
+/// The work of building one term, in the solver's units.
+const BUILT: u64 = 10;
 const MOST: usize = 60_000;
 /// The shared leaves worth relating to each other one by one.
 const PAIRED: usize = 24;
@@ -483,7 +484,7 @@ struct Search<'s, 'a> {
     system: &'s System<'a>,
     terms: Terms,
     goals: &'s [Goal<'s>],
-    deadline: Instant,
+    meter: &'s Meter,
     solvers: Mutex<Vec<Solver>>,
 }
 
@@ -514,9 +515,9 @@ pub fn run(
     literals: &BTreeSet<u64>,
     overflow: Overflow,
     level: Level,
-    deadline: Instant,
-) -> Result<(Outcome, Terms), String> {
-    let mut search = Search { system, terms, goals, deadline, solvers: Mutex::new(Vec::new()) };
+    meter: &Meter,
+) -> Result<(Outcome, Terms), Halt> {
+    let mut search = Search { system, terms, goals, meter, solvers: Mutex::new(Vec::new()) };
     let outcome = search.go(literals, overflow, level)?;
     Ok((outcome, search.terms))
 }
@@ -528,18 +529,14 @@ struct Fact {
     holds: T,
 }
 
-fn told(r: super::syntax::Refusal) -> String {
-    r.into()
-}
-
 impl Search<'_, '_> {
-    fn go(&mut self, literals: &BTreeSet<u64>, overflow: Overflow, level: Level) -> Result<Outcome, String> {
+    fn go(&mut self, literals: &BTreeSet<u64>, overflow: Overflow, level: Level) -> Result<Outcome, Halt> {
         let system = self.system;
         let mut pool = guesses(&mut self.terms, system, literals, level);
         let mut failures = BTreeMap::new();
-        self.simulate(&mut pool, &mut failures).map_err(told)?;
-        let cases = self.cases(&pool, overflow).map_err(told)?;
-        let start = self.start(&pool, overflow).map_err(told)?;
+        self.simulate(&mut pool, &mut failures)?;
+        let cases = self.cases(&pool, overflow)?;
+        let start = self.start(&pool, overflow)?;
         let mut alive: Vec<bool> = vec![true; pool.len()];
         let mut proving: Vec<bool> = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
         self.possible(&start)?;
@@ -560,27 +557,20 @@ impl Search<'_, '_> {
     }
 
     /// An empty set of instances would make every claim hold.
-    fn possible(&self, start: &Case) -> Result<(), String> {
+    fn possible(&self, start: &Case) -> Result<(), Halt> {
         let mut z3 = self.solver()?;
-        z3.send("(push)\n")?;
+        z3.reset()?;
         self.assume(&mut z3, &start.given, &mut HashSet::new())?;
-        let verdict = z3.check()?;
-        z3.send("(pop)\n")?;
+        let verdict = z3.check(self.meter)?;
         self.solvers.lock().unwrap().push(z3);
-        if verdict == Verdict::Unsat { Err("no parameters satisfy the model's constraints".into()) } else { Ok(()) }
+        if verdict == Verdict::Unsat { Err(Halt::Failed("no parameters satisfy the model's constraints".into())) } else { Ok(()) }
     }
 
-    fn late(&self) -> Result<(), String> {
-        if Instant::now() > self.deadline {
-            return Err("the search for helper facts ran out of time".into());
-        }
-        Ok(())
-    }
-
-    fn cases(&mut self, pool: &[Guess], overflow: Overflow) -> Parsed<Vec<Case>> {
+    fn cases(&mut self, pool: &[Guess], overflow: Overflow) -> Result<Vec<Case>, Halt> {
         let system = self.system;
         let mut out = Vec::new();
         for step in &system.transitions {
+            let built = self.terms.len();
             let mut pre = system.state.clone();
             pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
             let mut given = step.when.clone();
@@ -623,6 +613,7 @@ impl Search<'_, '_> {
                 known,
                 spilled,
             });
+            self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
         Ok(out)
     }
@@ -643,7 +634,7 @@ impl Search<'_, '_> {
         self.terms.and(&all)
     }
 
-    fn start(&mut self, pool: &[Guess], overflow: Overflow) -> Parsed<Case> {
+    fn start(&mut self, pool: &[Guess], overflow: Overflow) -> Result<Case, Halt> {
         let system = self.system;
         let mut given = system.shape.clone();
         given.extend(&system.starts);
@@ -671,11 +662,9 @@ impl Search<'_, '_> {
         })
     }
 
-    fn solver(&self) -> Result<Solver, String> {
-        match self.solvers.lock().unwrap().pop() {
-            Some(s) => Ok(s),
-            None => Solver::start(),
-        }
+    fn solver(&self) -> Result<Solver, Halt> {
+        let spare = self.solvers.lock().unwrap().pop();
+        spare.map_or_else(|| Solver::start(self.meter.guard()), Ok)
     }
 
     fn hypotheses(&self, case: &Case, given: Vec<T>, alive: &[bool], proving: &[bool]) -> Vec<T> {
@@ -696,7 +685,7 @@ impl Search<'_, '_> {
         out
     }
 
-    fn assume(&self, z3: &mut Solver, all: &[T], declared: &mut HashSet<T>) -> Result<(), String> {
+    fn assume(&self, z3: &mut Solver, all: &[T], declared: &mut HashSet<T>) -> Result<(), Halt> {
         let mut text = String::new();
         for t in all {
             self.terms.declare(*t, declared, &mut text);
@@ -705,7 +694,7 @@ impl Search<'_, '_> {
         z3.send(&text)
     }
 
-    fn refute(&self, z3: &mut Solver, any: &[T], declared: &mut HashSet<T>) -> Result<Verdict, String> {
+    fn refute(&self, z3: &mut Solver, any: &[T], declared: &mut HashSet<T>) -> Result<Verdict, Halt> {
         let mut text = String::new();
         for t in any {
             self.terms.declare(*t, declared, &mut text);
@@ -713,13 +702,13 @@ impl Search<'_, '_> {
         z3.send(&text)?;
         let parts: Vec<String> = any.iter().map(|t| format!("(not {})", self.terms.text(*t))).collect();
         z3.send(&format!("(push)\n(assert (or false {}))\n", parts.join(" ")))?;
-        z3.check()
+        z3.check(self.meter)
     }
 
     /// The facts among `wanted` that `hypotheses` do not imply.
-    fn unproved(&self, z3: &mut Solver, hypotheses: &[T], wanted: &[(usize, T)]) -> Result<BTreeSet<usize>, String> {
+    fn unproved(&self, z3: &mut Solver, hypotheses: &[T], wanted: &[(usize, T)]) -> Result<BTreeSet<usize>, Halt> {
         let mut lost = BTreeSet::new();
-        z3.send("(push)\n")?;
+        z3.reset()?;
         let mut declared = HashSet::new();
         self.assume(z3, hypotheses, &mut declared)?;
         let mut pending: VecDeque<Vec<(usize, T)>> = wanted.chunks(400).map(<[_]>::to_vec).collect();
@@ -727,9 +716,6 @@ impl Search<'_, '_> {
             batch.retain(|(k, _)| !lost.contains(k));
             if batch.is_empty() {
                 continue;
-            }
-            if self.late().is_err() {
-                return Err("the search for helper facts ran out of time".into());
             }
             let terms: Vec<T> = batch.iter().map(|(_, t)| *t).collect();
             let verdict = self.refute(z3, &terms, &mut declared)?;
@@ -756,7 +742,6 @@ impl Search<'_, '_> {
             }
             z3.send("(pop)\n")?;
         }
-        z3.send("(pop)\n")?;
         Ok(lost)
     }
 
@@ -777,7 +762,7 @@ impl Search<'_, '_> {
     }
 
     /// Drops guesses until those left hold at the start and across every step.
-    fn settle(&mut self, start: &Case, cases: &[Case], alive: &mut [bool], proving: &[bool]) -> Result<(), String> {
+    fn settle(&mut self, start: &Case, cases: &[Case], alive: &mut [bool], proving: &[bool]) -> Result<(), Halt> {
         for case in cases.iter().chain([start]) {
             for (k, after) in case.after.iter().enumerate() {
                 alive[k] &= after.is_some();
@@ -791,7 +776,7 @@ impl Search<'_, '_> {
             let next = AtomicUsize::new(0);
             let shared: &[bool] = alive;
             let this: &Self = self;
-            let found: Vec<Result<BTreeSet<usize>, String>> = std::thread::scope(|scope| {
+            let found: Vec<Result<BTreeSet<usize>, Halt>> = std::thread::scope(|scope| {
                 let (all, next) = (&all, &next);
                 let workers: Vec<_> = (0..WORKERS.min(all.len()))
                     .map(|_| {
@@ -810,7 +795,7 @@ impl Search<'_, '_> {
                         })
                     })
                     .collect();
-                workers.into_iter().map(|w| w.join().unwrap_or_else(|_| Err("a proof worker panicked".into()))).collect()
+                workers.into_iter().map(|w| w.join().unwrap_or_else(|_| Err(Halt::Failed("a proof worker panicked".into())))).collect()
             });
             let mut lost = BTreeSet::new();
             for part in found {
@@ -837,14 +822,14 @@ impl Search<'_, '_> {
         cases: &[Case],
         alive: &[bool],
         proving: &[bool],
-    ) -> Result<Vec<(usize, Failure)>, String> {
+    ) -> Result<Vec<(usize, Failure)>, Halt> {
         let mut out: BTreeMap<usize, Failure> = BTreeMap::new();
         let mut z3 = self.solver()?;
         for (n, case) in [start].into_iter().chain(cases).enumerate() {
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
             let mut hypotheses = self.hypotheses(case, case.given.clone(), alive, proving);
             hypotheses.extend(self.wanted(case, alive).into_iter().map(|(_, t)| t));
-            z3.send("(push)\n")?;
+            z3.reset()?;
             let mut declared = HashSet::new();
             self.assume(&mut z3, &hypotheses, &mut declared)?;
             for (g, goal) in self.goals.iter().enumerate() {
@@ -852,7 +837,6 @@ impl Search<'_, '_> {
                 if !proving[g] || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
                 }
-                self.late()?;
                 let failure = match self.refute(&mut z3, &[t], &mut declared)? {
                     Verdict::Unsat => None,
                     Verdict::Unknown => {
@@ -873,7 +857,6 @@ impl Search<'_, '_> {
                     out.insert(g, failure);
                 }
             }
-            z3.send("(pop)\n")?;
         }
         self.solvers.lock().unwrap().push(z3);
         Ok(out.into_iter().collect())
@@ -887,7 +870,7 @@ impl Search<'_, '_> {
     }
 
     /// The model's state before the step, and what the step changed.
-    fn example(&self, z3: &mut Solver, declared: &mut HashSet<T>, step: Option<&Transition>) -> Result<String, String> {
+    fn example(&self, z3: &mut Solver, declared: &mut HashSet<T>, step: Option<&Transition>) -> Result<String, Halt> {
         let system = self.system;
         let before = if step.is_some() { &system.state } else { &system.init };
         let old = view(&self.terms, before);
@@ -924,7 +907,7 @@ impl Search<'_, '_> {
             self.terms.declare(*t, declared, &mut text);
         }
         z3.send(&text)?;
-        if z3.check()? != Verdict::Sat {
+        if z3.check(self.meter)? != Verdict::Sat {
             return Ok("z3 lost the example".into());
         }
         let names: Vec<String> = asked.iter().map(|t| self.terms.text(*t)).collect();
@@ -985,7 +968,7 @@ impl Search<'_, '_> {
         lines.join("\n")
     }
 
-    fn open(&mut self, start: &Case, cases: &[Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<(u32, Kind)>, String> {
+    fn open(&mut self, start: &Case, cases: &[Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<(u32, Kind)>, Halt> {
         let mut open: BTreeSet<(u32, Kind)> = BTreeSet::new();
         for site in &self.system.start_sites {
             open.insert((site.line, site.kind));
@@ -998,7 +981,7 @@ impl Search<'_, '_> {
                 continue;
             }
             let hypotheses = self.hypotheses(case, when.iter().chain(&system.shape).copied().collect(), alive, proving);
-            z3.send("(push)\n")?;
+            z3.reset()?;
             let mut declared = HashSet::new();
             self.assume(&mut z3, &hypotheses, &mut declared)?;
             for site in sites.iter().chain(&case.spilled) {
@@ -1006,18 +989,20 @@ impl Search<'_, '_> {
                     continue;
                 }
                 let safe = self.terms.not(site.when);
-                if self.late().is_err() || self.refute(&mut z3, &[safe], &mut declared)? != Verdict::Unsat {
-                    open.insert((site.line, site.kind));
+                match self.refute(&mut z3, &[safe], &mut declared) {
+                    Ok(Verdict::Unsat) => {}
+                    Ok(_) | Err(Halt::Work) => drop(open.insert((site.line, site.kind))),
+                    Err(halt) => return Err(halt),
                 }
                 z3.send("(pop)\n")?;
             }
-            z3.send("(pop)\n")?;
         }
+        self.solvers.lock().unwrap().push(z3);
         Ok(open)
     }
 
     /// Runs small instances and discards every guess that a reached state contradicts.
-    fn simulate(&mut self, pool: &mut Vec<Guess>, failures: &mut BTreeMap<usize, Failure>) -> Parsed<()> {
+    fn simulate(&mut self, pool: &mut Vec<Guess>, failures: &mut BTreeMap<usize, Failure>) -> Result<(), Halt> {
         let system = self.system;
         let now = view(&self.terms, &system.state);
         let mut facts: HashMap<Option<(usize, u64)>, Vec<Fact>> = HashMap::new();
@@ -1076,7 +1061,6 @@ impl Search<'_, '_> {
             seed ^= seed << 17;
             seed
         };
-        let started = Instant::now();
         let mut spent = 0;
         for round in 0..8u64 {
             let mut fixed = Env::default();
@@ -1122,7 +1106,7 @@ impl Search<'_, '_> {
                 }
                 taken += 1;
                 spent += 1;
-                if taken > SIMULATED / 4 || spent > SIMULATED || started.elapsed().as_millis() > 6000 {
+                if taken > SIMULATED / 4 || spent > SIMULATED {
                     break;
                 }
                 let mut env = fixed.clone();
@@ -1152,6 +1136,7 @@ impl Search<'_, '_> {
                         }
                     }
                 }
+                let mut work = env.len();
                 for (step, after) in &steps {
                     for _ in 0..3 {
                         let mut here = env.clone();
@@ -1166,11 +1151,13 @@ impl Search<'_, '_> {
                             let next = after.iter().map(|t| t.map(|t| terms.value(t, &mut here, &mut choose))).collect();
                             queue.push_back(next);
                         }
+                        work += here.len();
                         if !drew {
                             break;
                         }
                     }
                 }
+                self.meter.charge(work as u64)?;
             }
         }
         let mut k = 0;

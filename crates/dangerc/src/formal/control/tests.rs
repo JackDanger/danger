@@ -1,8 +1,7 @@
 use super::super::{live_z3, Arithmetic, Certificate, MemoryOrder, ParamScope, Severity};
-use super::{alone, prove, Report};
+use super::{alone, prove, Report, BUDGET};
 use crate::ast::{Only, Program, Verdict};
 use crate::{lexer, parser};
-use std::time::Duration;
 
 const TICKET: &str = "param N: usize = 8;
 model { N = 2; }
@@ -32,12 +31,10 @@ fn model(source: &str) -> Program {
     program
 }
 
-const BUDGET: Duration = Duration::from_secs(200);
-
 fn attempt(source: &str, variants: &[&str]) -> Result<Report, String> {
     let variants: Vec<String> = variants.iter().map(|v| (*v).to_owned()).collect();
     let _alone = alone();
-    prove("test", &model(source), &variants, BUDGET)
+    prove("test", &model(source), &variants, BUDGET).map_err(|halt| halt.to_string())
 }
 
 fn proof(source: &str) -> Certificate {
@@ -205,4 +202,28 @@ fn an_unsupported_construct_is_refused_by_line() {
     refused("proc b { send to a: 1u8; }\nproc a mailbox<u8> { receive { x => {} } }\nshared n: u8 = 0;\ninvariant i: n == 0;", 2, "mailbox");
     refused("shared n: u64 = 0;\nproc p {\nlet v = load n;\nlet w: u32 = v.leading_zeros();\nif w == 3 { store n = 1; }\n}\ninvariant i: n <= 1;", 4, "leading_zeros");
     refused("param N: usize = 9;\nshared n: u8 = 0;\nproc p[i in 0..N] { store n = 1; label at; }\ninvariant i: forall a in 0..N { forall b in 0..N { forall c in 0..N { p[a].at(at) || p[b].at(at) || p[c].at(at) || n <= 1 } } };", 4, "more than two processes");
+}
+
+#[test]
+fn a_busy_machine_reaches_the_same_proofs() {
+    if !live_z3() {
+        return;
+    }
+    let shipped = |name: &str| {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples").join(name);
+        std::fs::read_to_string(path).unwrap()
+    };
+    let sources = [shipped("peterson.dg"), shipped("stale_generation.dg")];
+    let all = || sources.iter().map(|s| format!("{:?}", attempt(s, &[]).unwrap().findings)).collect::<Vec<_>>();
+    let quiet = all();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let busy = std::thread::scope(|scope| {
+        for _ in 0..2 * std::thread::available_parallelism().map_or(2, usize::from) {
+            scope.spawn(|| while !done.load(std::sync::atomic::Ordering::Relaxed) { std::hint::spin_loop() });
+        }
+        let busy = std::panic::catch_unwind(std::panic::AssertUnwindSafe(all));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        busy
+    });
+    assert_eq!(quiet, busy.unwrap());
 }

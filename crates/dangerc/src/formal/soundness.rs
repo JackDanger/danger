@@ -7,7 +7,6 @@ use super::{Severity, control, unbounded};
 use crate::{lexer, parser};
 use programs::{Outcome, Program, Rng};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 /// `DANGER_SOUNDNESS_PROGRAMS` and `DANGER_SOUNDNESS_SEED` widen the search.
 fn setting(name: &str, default: u64) -> u64 {
@@ -71,6 +70,6 @@ fn scalar_proofs_hold_in_every_run() {
 fn control_proofs_hold_in_every_run() {
     let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_CONTROL", 30);
-    let accepted = sweep("control", count, 2, |program| control::proves(program, Duration::from_secs(4)));
+    let accepted = sweep("control", count, 2, |program| control::proves(program, 60_000_000));
     assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");
 }

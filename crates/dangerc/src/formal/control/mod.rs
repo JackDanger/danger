@@ -14,19 +14,21 @@ mod term;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use self::eval::Kind;
 use self::infer::{Goal, Level, Overflow};
+use self::solver::{Halt, Meter, GUARD, SPENT};
 use self::steps::Setup;
 use self::term::Terms;
 use super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
 use crate::ast::{Program, SharedKind};
 use crate::lexer::{Kind as Lexeme, Token};
 
-const BUDGET: Duration = Duration::from_secs(50);
+/// In the units of [`Meter`], for every attempt together.
+const BUDGET: u64 = 1_000_000_000;
 /// The share of the budget for proving that a claim outlives an overflow.
-const UPGRADE: u32 = 5;
+const UPGRADE: u64 = 5;
 const LITERALS: usize = 8;
 
 /// The findings of `--prove`, given what the scalar engine found, and whether they come from here.
@@ -51,7 +53,7 @@ pub(super) fn settle(
             (all, false)
         }
         Err(reason) if failed && !lowered || !ordered => {
-            let mut all = vec![Finding::error(module, "unbounded", None, format!("cannot prove: {reason}"))];
+            let mut all = vec![Finding::error(module, "unbounded", None, reason.to_string())];
             all.extend(scalar.into_iter().filter(|f| ordered && f.severity == super::Severity::Error).map(|mut f| {
                 f.severity = super::Severity::Info;
                 f.message = format!("the one-word engine: {}", f.message);
@@ -63,8 +65,13 @@ pub(super) fn settle(
             let mut all = scalar;
             all.extend(program.transitions.iter().map(|t| {
                 let line = t.expr.first().map(|t| t.line);
-                Finding::warn(module, "transition", line, format!("`{}` is only explored: {reason}", t.name))
+                Finding::warn(module, "transition", line, format!("`{}` is only explored. {reason}", t.name))
             }));
+            (all, false)
+        }
+        Err(Halt::Clock) => {
+            let mut all = scalar;
+            all.push(Finding::error(module, "unbounded", None, Halt::Clock.to_string()));
             (all, false)
         }
         _ => (scalar, false),
@@ -178,9 +185,10 @@ fn structural(program: &Program, tokens: &[Token]) -> Pins {
     Pins { params: out.into_iter().collect(), needed }
 }
 
-fn prove(module: &str, program: &Program, selected: &[String], budget: Duration) -> Result<Report, String> {
-    drop(solver::Solver::start()?);
-    let deadline = Instant::now() + budget;
+fn prove(module: &str, program: &Program, selected: &[String], budget: u64) -> Result<Report, Halt> {
+    let guard = Instant::now() + GUARD;
+    solver::Solver::probe(guard)?;
+    let mut left = budget;
     let tokens = sources(program);
     let numbers = literals(&tokens);
     let pins = structural(program, &tokens);
@@ -209,10 +217,10 @@ fn prove(module: &str, program: &Program, selected: &[String], budget: Duration)
     }
     let mut best: Option<(usize, Vec<Finding>)> = None;
     let mut refusals: Vec<String> = Vec::new();
-    let run = |pinned: &[String], level: Level, overflow: Overflow, until: Instant| -> Result<Tried, String> {
+    let run = |pinned: &[String], level: Level, overflow: Overflow, meter: &Meter| -> Result<Tried, Halt> {
         let mut terms = Terms::default();
-        let system = steps::build(&Setup { program, selected, pinned, offsets: &offsets }, &mut terms).map_err(String::from)?;
-        let (outcome, _) = infer::run(&system, terms, &goals, &numbers, overflow, level, until)?;
+        let system = steps::build(&Setup { program, selected, pinned, offsets: &offsets }, &mut terms)?;
+        let (outcome, _) = infer::run(&system, terms, &goals, &numbers, overflow, level, meter)?;
         Ok(Tried {
             missed: outcome.failures.len(),
             real: outcome.failures.values().any(|f| f.real),
@@ -221,11 +229,18 @@ fn prove(module: &str, program: &Program, selected: &[String], budget: Duration)
         })
     };
     for (n, (pinned, level)) in attempts.iter().enumerate() {
-        let left = deadline.saturating_duration_since(Instant::now());
         let share = if n + 1 == attempts.len() { left } else { left / 3 };
-        let tried = match run(pinned, *level, Overflow::Excluded, Instant::now() + share) {
+        let meter = Meter::new(share, guard);
+        let tried = run(pinned, *level, Overflow::Excluded, &meter);
+        left -= meter.spent();
+        let tried = match tried {
             Ok(tried) => tried,
-            Err(reason) => {
+            Err(Halt::Clock) => return Err(Halt::Clock),
+            Err(halt) => {
+                let reason = match halt {
+                    Halt::Failed(reason) => reason,
+                    _ => SPENT.into(),
+                };
                 let reason = if pinned.is_empty() { reason } else { format!("with {} held at the model's value: {reason}", pinned.join(" and ")) };
                 if !refusals.contains(&reason) {
                     refusals.push(reason);
@@ -235,10 +250,10 @@ fn prove(module: &str, program: &Program, selected: &[String], budget: Duration)
         };
         let done = tried.missed == 0 || tried.real;
         if tried.missed == 0 && tried.overflows {
-            if let Ok(wrapping) = run(pinned, *level, Overflow::Wraps, deadline.min(Instant::now() + budget / UPGRADE)) {
-                if wrapping.missed == 0 {
-                    return Ok(Report { findings: wrapping.findings, proved: true });
-                }
+            match run(pinned, *level, Overflow::Wraps, &Meter::new(left.min(budget / UPGRADE), guard)) {
+                Ok(wrapping) if wrapping.missed == 0 => return Ok(Report { findings: wrapping.findings, proved: true }),
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                _ => {}
             }
         }
         if done || best.as_ref().is_none_or(|(least, _)| tried.missed < *least) {
@@ -250,21 +265,21 @@ fn prove(module: &str, program: &Program, selected: &[String], budget: Duration)
     }
     match best {
         Some((missed, findings)) => Ok(Report { findings, proved: missed == 0 }),
-        None => Err(refusals.join("; ")),
+        None => Err(Halt::Failed(refusals.join("; "))),
     }
 }
 
-/// Lets one test at a time use the solver, whose limits are in wall-clock time.
+/// Lets one test at a time use the solver, which starts several processes.
 #[cfg(test)]
 pub(super) fn alone() -> std::sync::MutexGuard<'static, ()> {
     static SOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SOLVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether this engine alone proves the invariants of `program` within `budget`, and whether the
+/// Whether this engine alone proves the invariants of `program` within `budget` units of work, and whether the
 /// proof covers runs in which arithmetic wraps.
 #[cfg(test)]
-pub(super) fn proves(program: &Program, budget: Duration) -> Option<bool> {
+pub(super) fn proves(program: &Program, budget: u64) -> Option<bool> {
     let report = prove("test", program, &[], budget).ok().filter(|r| r.proved)?;
     let proof = report.findings.iter().find_map(|f| f.certificate.as_ref())?;
     Some(proof.arithmetic == Arithmetic::Wraps)

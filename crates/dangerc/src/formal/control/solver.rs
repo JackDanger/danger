@@ -1,23 +1,102 @@
 //! One incremental Z3 process with a strict line protocol: anything but an exact verdict is a
-//! failure, and the process carries its own wall-clock limit.
+//! failure. Searches are limited in units of work, which Z3 counts alike on every machine.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
-const WALL_SECS: u32 = 90;
-const QUERY_MS: u32 = 1500;
-/// Bit-blasting settles the many order facts over 64-bit words that stall the default solver, which
-/// arrays need.
-const CHECK: &str = "(check-sat-using (or-else (try-for (then simplify propagate-values solve-eqs simplify bit-blast sat) 4000) smt))\n";
-/// How long any one answer may take, parsing included.
-const ANSWER: Duration = Duration::from_secs(10);
+/// Each way to answer a query and the work it may take, cheapest first. The incremental solver
+/// settles most queries at once. Bit-blasting settles the order facts over 64-bit words that stall
+/// it, and the last solver those that stall bit-blasting or need arrays.
+const LADDER: [(&str, u64); 4] = [
+    ("(check-sat)", 300_000),
+    (BIT_BLAST, 3_000_000),
+    ("(check-sat-using smt)", 3_000_000),
+    (BIT_BLAST, 12_000_000),
+];
+const BIT_BLAST: &str = "(check-sat-using (then simplify propagate-values solve-eqs simplify bit-blast sat))";
+/// A hang guard, far beyond what the work limit allows on a slow machine. Only [`Halt::Clock`]
+/// may come of it, never a verdict.
+pub const GUARD: Duration = Duration::from_secs(900);
+
+pub const SPENT: &str = "the search for helper facts spent its work limit";
+
+/// Why a search ended without an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Halt {
+    /// This machine took longer than [`GUARD`], so the result would depend on its speed.
+    Clock,
+    Work,
+    Failed(String),
+}
+
+impl From<String> for Halt {
+    fn from(reason: String) -> Self {
+        Halt::Failed(reason)
+    }
+}
+
+impl From<super::syntax::Refusal> for Halt {
+    fn from(refusal: super::syntax::Refusal) -> Self {
+        Halt::Failed(refusal.into())
+    }
+}
+
+impl std::fmt::Display for Halt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Halt::Clock => write!(
+                f,
+                "undecided: time ran out on this machine after {} minutes, before the search spent its work. A faster or less busy machine may decide it",
+                GUARD.as_secs() / 60
+            ),
+            Halt::Work => write!(f, "cannot prove: {SPENT}"),
+            Halt::Failed(reason) => write!(f, "cannot prove: {reason}"),
+        }
+    }
+}
+
+/// The work that one attempt may spend, in Z3's resource units (about ten million a second).
+///
+/// Workers charge it in any order. The total they need does not depend on that order, and any
+/// total above the limit halts, so whether an attempt halts does not depend on it either.
+pub struct Meter {
+    limit: u64,
+    spent: AtomicU64,
+    guard: Instant,
+}
+
+impl Meter {
+    pub fn new(limit: u64, guard: Instant) -> Self {
+        Meter { limit, spent: AtomicU64::new(0), guard }
+    }
+
+    pub fn charge(&self, work: u64) -> Result<(), Halt> {
+        if Instant::now() > self.guard {
+            return Err(Halt::Clock);
+        }
+        if self.spent.fetch_add(work, Relaxed) + work > self.limit { Err(Halt::Work) } else { Ok(()) }
+    }
+
+    pub fn guard(&self) -> Instant {
+        self.guard
+    }
+
+    pub fn spent(&self) -> u64 {
+        self.spent.load(Relaxed).min(self.limit)
+    }
+}
 
 pub struct Solver {
     child: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
     lines: Receiver<String>,
+    guard: Instant,
+    /// Z3's running count of work.
+    counted: u64,
+    written: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,16 +107,16 @@ pub enum Verdict {
 }
 
 impl Solver {
-    pub fn start() -> Result<Self, String> {
+    pub fn start(guard: Instant) -> Result<Self, Halt> {
         let mut child = Command::new("z3")
-            .args(["-in", "-smt2", &format!("-T:{WALL_SECS}"), "-memory:1500"])
+            .args(["-in", "-smt2", &format!("-T:{}", GUARD.as_secs()), "-memory:1500"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("cannot run `z3`: {e}. Install it and put it on PATH"))?;
-        let input = child.stdin.take().ok_or("z3 has no stdin")?;
-        let output = BufReader::new(child.stdout.take().ok_or("z3 has no stdout")?);
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().ok_or_else(|| "z3 has no stdout".to_owned())?);
         let (answers, lines) = channel();
         std::thread::spawn(move || {
             for line in output.lines().map_while(Result::ok) {
@@ -46,39 +125,87 @@ impl Solver {
                 }
             }
         });
-        let mut solver = Solver { child, input, lines };
-        solver.send(&format!("(set-option :timeout {QUERY_MS})\n(echo \"ready\")\n"))?;
+        Ok(Solver { child, input, lines, guard, counted: 0, written: 0 })
+    }
+
+    /// Whether the `z3` on PATH answers as this protocol needs.
+    pub fn probe(guard: Instant) -> Result<(), Halt> {
+        let mut solver = Solver::start(guard)?;
+        solver.send("(set-option :rlimit 1000)\n(check-sat)\n(get-info :rlimit)\n")?;
+        solver.flush()?;
+        solver.input = None;
         match solver.line()?.as_str() {
-            "ready" => Ok(solver),
-            other => Err(format!("unexpected z3 answer: {other}")),
+            "sat" => solver.count().map(drop),
+            other => Err(Halt::Failed(format!("unexpected z3 answer: {other}"))),
         }
     }
 
-    pub fn send(&mut self, text: &str) -> Result<(), String> {
-        self.input.write_all(text.as_bytes()).map_err(|e| format!("z3 stopped: {e}"))
+    /// Forgets everything asserted and learned, so the next answers do not depend on earlier ones.
+    pub fn reset(&mut self) -> Result<(), Halt> {
+        self.send("(reset)\n(get-info :rlimit)\n")?;
+        self.flush()?;
+        self.counted = self.count()?;
+        Ok(())
     }
 
-    fn line(&mut self) -> Result<String, String> {
-        self.input.flush().map_err(|e| format!("z3 stopped: {e}"))?;
-        self.lines.recv_timeout(ANSWER).map_err(|_| "z3 stopped before it answered".into())
+    pub fn send(&mut self, text: &str) -> Result<(), Halt> {
+        self.written += text.len() as u64;
+        let input = self.input.as_mut().ok_or_else(|| "z3 has no stdin".to_owned())?;
+        input.write_all(text.as_bytes()).map_err(|e| self.stopped(&e.to_string()))
     }
 
-    pub fn check(&mut self) -> Result<Verdict, String> {
-        self.send(CHECK)?;
-        match self.line()?.as_str() {
-            "sat" => Ok(Verdict::Sat),
-            "unsat" => Ok(Verdict::Unsat),
-            "unknown" | r#"(error "tactic failed: canceled")"# => Ok(Verdict::Unknown),
-            other => Err(format!("unexpected z3 answer: {other}")),
+    fn flush(&mut self) -> Result<(), Halt> {
+        let input = self.input.as_mut().ok_or_else(|| "z3 has no stdin".to_owned())?;
+        input.flush().map_err(|e| self.stopped(&e.to_string()))
+    }
+
+    fn stopped(&self, why: &str) -> Halt {
+        if Instant::now() > self.guard { Halt::Clock } else { Halt::Failed(format!("z3 stopped: {why}")) }
+    }
+
+    fn line(&mut self) -> Result<String, Halt> {
+        let left = self.guard.saturating_duration_since(Instant::now());
+        self.lines.recv_timeout(left).map_err(|e| match e {
+            RecvTimeoutError::Timeout => Halt::Clock,
+            RecvTimeoutError::Disconnected => self.stopped("no answer"),
+        })
+    }
+
+    fn count(&mut self) -> Result<u64, Halt> {
+        let line = self.line()?;
+        let count = line.strip_prefix("(:rlimit ").and_then(|l| l.strip_suffix(')')).and_then(|n| n.trim().parse().ok());
+        count.ok_or_else(|| Halt::Failed(format!("unexpected z3 answer: {line}")))
+    }
+
+    pub fn check(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
+        meter.charge(std::mem::take(&mut self.written))?;
+        for (command, most) in LADDER {
+            self.send(&format!("(set-option :rlimit {most})\n{command}\n(get-info :rlimit)\n"))?;
+            self.flush()?;
+            let verdict = match self.line()?.as_str() {
+                "sat" => Verdict::Sat,
+                "unsat" => Verdict::Unsat,
+                "unknown" => Verdict::Unknown,
+                gave_up if gave_up.starts_with("(error \"tactic failed") => Verdict::Unknown,
+                other => return Err(Halt::Failed(format!("unexpected z3 answer: {other}"))),
+            };
+            let before = self.counted;
+            self.counted = self.count()?;
+            meter.charge(self.counted.saturating_sub(before))?;
+            if verdict != Verdict::Unknown {
+                return Ok(verdict);
+            }
         }
+        Ok(Verdict::Unknown)
     }
 
     /// The value of each term in the last model, as Z3 writes it.
-    pub fn values(&mut self, terms: &[String]) -> Result<Vec<String>, String> {
+    pub fn values(&mut self, terms: &[String]) -> Result<Vec<String>, Halt> {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
         self.send(&format!("(get-value ({}))\n(echo \"end\")\n", terms.join(" ")))?;
+        self.flush()?;
         let mut text = String::new();
         loop {
             let line = self.line()?;
@@ -89,7 +216,7 @@ impl Solver {
             text.push(' ');
         }
         let out: Vec<String> = pairs(&text).into_iter().collect();
-        if out.len() == terms.len() { Ok(out) } else { Err(format!("unexpected z3 model: {text}")) }
+        if out.len() == terms.len() { Ok(out) } else { Err(Halt::Failed(format!("unexpected z3 model: {text}"))) }
     }
 }
 
@@ -155,10 +282,26 @@ pub fn number(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn values_are_read_from_nested_answers() {
         let text = "((v1 #x0a) ((select v2 #x00) true) (v3 ((as const (Array A B)) #b1)))";
-        assert_eq!(super::pairs(text), ["#x0a", "true", "((as const (Array A B)) #b1)"]);
-        assert_eq!(super::number("#x0a"), Some(10));
+        assert_eq!(pairs(text), ["#x0a", "true", "((as const (Array A B)) #b1)"]);
+        assert_eq!(number("#x0a"), Some(10));
+    }
+
+    #[test]
+    fn a_total_above_the_limit_halts_in_every_order() {
+        let guard = Instant::now() + GUARD;
+        for order in [[5, 1, 3], [1, 3, 5], [3, 5, 1]] {
+            let within = Meter::new(9, guard);
+            assert!(order.iter().all(|w| within.charge(*w).is_ok()));
+            let beyond = Meter::new(8, guard);
+            assert!(order.iter().any(|w| beyond.charge(*w) == Err(Halt::Work)));
+            assert_eq!(beyond.spent(), 8);
+        }
+        assert_eq!(Meter::new(9, Instant::now() - Duration::from_secs(1)).charge(1), Err(Halt::Clock));
+        assert!(Halt::Clock.to_string().starts_with("undecided: ") && Halt::Work.to_string().starts_with("cannot prove: "));
     }
 }
