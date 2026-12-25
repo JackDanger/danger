@@ -1818,6 +1818,43 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
                 "pub fn iter(&self) -> impl DoubleEndedIterator<Item = Script> + 'a {\n        self.values.as_ule_slice().iter().copied().map(<Script as zerovec::ule::AsULE>::from_unaligned)\n    }",
             );
     }
+    if out.contains("impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}") {
+        out = out.replace(
+            "impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}",
+            "",
+        );
+    }
+    if out.contains("#[cfg_attr(not(windows), allow(dead_code))]\nfn path_to_file_url_segments_windows(") {
+        out = out.replace(
+            "#[cfg_attr(not(windows), allow(dead_code))]\nfn path_to_file_url_segments_windows(",
+            "#[cfg(windows)]\nfn path_to_file_url_segments_windows(",
+        );
+    }
+    if out.contains("impl Uts46MapperBorrowed<'_> {")
+        && out.contains("pub fn map_normalize<'delegate, I: Iterator<Item = char> + 'delegate>(")
+    {
+        out = out
+            .replace("impl Uts46MapperBorrowed<'_> {", "impl<'a> Uts46MapperBorrowed<'a> {")
+            .replace(
+                "    pub fn map_normalize<'delegate, I: Iterator<Item = char> + 'delegate>(\n        &'delegate self,\n        iter: I,\n    ) -> impl Iterator<Item = char> + 'delegate {",
+                "    pub fn map_normalize<'delegate, I: Iterator<Item = char> + 'delegate>(\n        &'delegate self,\n        iter: I,\n    ) -> crate::Composition<'a, I> {",
+            )
+            .replace(
+                "    pub fn normalize_validate<'delegate, I: Iterator<Item = char> + 'delegate>(\n        &'delegate self,\n        iter: I,\n    ) -> impl Iterator<Item = char> + 'delegate {",
+                "    pub fn normalize_validate<'delegate, I: Iterator<Item = char> + 'delegate>(\n        &'delegate self,\n        iter: I,\n    ) -> crate::Composition<'a, I> {",
+            );
+    }
+    if out.contains("const EMPTY_U16: &ZeroSlice<u16> = zeroslice![];") {
+        out = out
+            .replace(
+                "const EMPTY_U16: &ZeroSlice<u16> = zeroslice![];",
+                "const EMPTY_U16: &ZeroSlice<u16> = core::slice::CustomDstRef(&[], core::marker::PhantomData);",
+            )
+            .replace(
+                "const EMPTY_CHAR: &ZeroSlice<char> = zeroslice![];",
+                "const EMPTY_CHAR: &ZeroSlice<char> = core::slice::CustomDstRef(&[], core::marker::PhantomData);",
+            );
+    }
     if out.contains("crate::extensions::unicode::key!(\"sd\")") {
         out = out.replace(
             "crate::extensions::unicode::key!(\"sd\")",
