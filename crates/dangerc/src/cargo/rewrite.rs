@@ -2859,7 +2859,7 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         out = out.replace("#[repr(C)] // https://github.com/rust-lang/miri/issues/3780", "");
     }
     if out.contains("pub struct OptionULE<U>(bool, MaybeUninit<U>);")
-        || out.contains("macro_rules! make_tuple_ule")
+        || out.contains("macro_rules! tuple_ule")
     {
         out = out.replace("#[repr(C, packed)]", "#[repr(C)]");
     }
