@@ -2353,6 +2353,17 @@ fn patch_blocks(package: &str, text: &str) -> String {
                 "Some(&*(self.niche.as_ptr().cast::<U>()))",
             );
     }
+    if matches!(package, "ring") && out.contains("static avx2_available: AtomicU32;") {
+        out = out
+            .replace(
+                "        // Declared as `uint32_t` in the C code.\n        prefixed_extern! {\n            static avx2_available: AtomicU32;\n        }\n        // SAFETY: The C code only reads `avx2_available`, and its reads are\n        // synchronized through the `OnceNonZeroUsize` Acquire/Release\n        // semantics as we ensure we have a `cpu::Features` instance before\n        // calling into the C code.\n        let flag = unsafe { &avx2_available };\n        flag.store(1, core::sync::atomic::Ordering::Relaxed);",
+                "        let _ = core::sync::atomic::Ordering::Relaxed;",
+            )
+            .replace(
+                "            // Declared as `uint32_t` in the C code.\n            prefixed_extern! {\n                static adx_bmi2_available: AtomicU32;\n            }\n            // SAFETY: The C code only reads `adx_bmi2_available`, and its\n            // reads are synchronized through the `OnceNonZeroUsize`\n            // Acquire/Release semantics as we ensure we have a\n            // `cpu::Features` instance before calling into the C code.\n            let flag = unsafe { &adx_bmi2_available };\n            flag.store(1, core::sync::atomic::Ordering::Relaxed);",
+                "            let _ = core::sync::atomic::Ordering::Relaxed;",
+            );
+    }
     if matches!(package, "ring") && out.contains("#[repr(C)]\npub(super) union InOut<T>") {
         out = out
             .replace(

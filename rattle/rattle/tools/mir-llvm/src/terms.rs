@@ -252,7 +252,8 @@ impl<'p> Terms<'p> {
             Some(found) => found,
             None => {
                 let (id, _) = self.impl_environment(witness)?;
-                return Err(format!("impl {id:#x} is not of trait {trait_id:#x}"));
+                let desc = self.describe(witness);
+                return Err(format!("impl {id:#x} ({desc}) is not of trait {trait_id:#x}"));
             }
         };
         let program = self.program;

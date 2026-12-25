@@ -1413,6 +1413,11 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
         let chooses = u32::from(candidates.len() > 1);
         for (witness, candidate) in candidates {
             let (is, open, next) = (self.fresh(), self.label(), self.label());
+            let saved_code = self.code.len();
+            let saved_allocas = self.allocas.len();
+            let saved_terminated = self.terminated;
+            let saved_scopes = self.scopes.len();
+            let saved_storage = self.storage.len();
             self.line(&format!("{is} = icmp eq ptr {table}, {candidate}"));
             self.terminate(&format!("br i1 {is}, label %{open}, label %{next}"));
             self.start_block(&open);
@@ -1424,7 +1429,17 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
             self.witness_choices -= chooses;
             self.environment = outer;
             self.locals.truncate(local_count);
-            opened?;
+            if let Err(err) = opened {
+                if err.contains("is not of trait") {
+                    self.code.truncate(saved_code);
+                    self.allocas.truncate(saved_allocas);
+                    self.terminated = saved_terminated;
+                    self.scopes.truncate(saved_scopes);
+                    self.storage.truncate(saved_storage);
+                    continue;
+                }
+                return Err(err);
+            }
             if !self.terminated {
                 self.terminate(&format!("br label %{join}"));
             }
@@ -2768,7 +2783,13 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
     fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Signature)> {
         let (id, arguments) = self.static_arguments(callee)?;
         let program = self.module.program;
-        let (_, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
+        let (_, function) = program.functions.get(&id).ok_or_else(|| {
+            if let Some((name, _)) = program.statics.get(&id) {
+                format!("no MIR for {id:#x} (static {name})")
+            } else {
+                format!("no MIR for {id:#x} (callee {callee:?})")
+            }
+        })?;
         let environment = self.module.terms.instantiate(&function.generics, &arguments);
         let signature = self.module.signature(&environment, function)?;
         Ok((self.callee_instance(id, arguments), signature))
