@@ -2988,6 +2988,193 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace("Tendril::from_slice(s)", "Tendril::<fmt::UTF8, A>::from_slice(s)")
             .replace("Tendril::from_slice(utf8::REPLACEMENT_CHARACTER)", "Tendril::<fmt::UTF8, A>::from_slice(utf8::REPLACEMENT_CHARACTER)");
     }
+    if out.contains("impl EncodeValue for str {")
+        && out.contains("fn value_len(&self) -> Result<Length>")
+        && !out.contains("fn header(&self) -> Result<Header> where Self: crate::Tagged")
+    {
+        out = out.replace(
+            "impl EncodeValue for str {\n",
+            "impl EncodeValue for str {\n    fn header(&self) -> Result<Header> where Self: crate::Tagged { Header::new(crate::Tag::Utf8String, self.value_len()?) }\n",
+        );
+    }
+    if out.contains("/// Utilities for safe zero-copy parsing and serialization.")
+        && out.contains("pub unsafe trait FromBytes")
+    {
+        out = r##"#![no_std]
+use core::mem;
+
+pub mod invariant {
+    pub trait Alignment {}
+    pub enum Aligned {}
+    pub enum Unaligned {}
+    impl Alignment for Aligned {}
+    impl Alignment for Unaligned {}
+}
+
+pub struct Maybe<'a, T: ?Sized, A = invariant::Unaligned>(core::marker::PhantomData<(&'a T, A)>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeError<S, D: ?Sized>(pub S, core::marker::PhantomData<D>);
+impl<S, D: ?Sized> SizeError<S, D> {
+    pub fn new(src: S) -> Self { Self(src, core::marker::PhantomData) }
+}
+
+pub unsafe trait KnownLayout {}
+pub unsafe trait Immutable {}
+pub unsafe trait Unaligned {}
+
+pub unsafe trait TryFromBytes {
+    fn is_bit_valid<A: invariant::Alignment>(_: Maybe<'_, Self, A>) -> bool { true }
+    fn only_derive_is_allowed_to_implement_this_trait() {}
+}
+
+pub unsafe trait FromZeros: TryFromBytes {
+    fn new_zeroed() -> Self where Self: Sized {
+        unsafe { mem::zeroed() }
+    }
+}
+
+pub unsafe trait FromBytes: FromZeros {
+    #[inline]
+    fn read_from_bytes(source: &[u8]) -> Result<Self, SizeError<&[u8], Self>>
+    where
+        Self: Sized,
+    {
+        if source.len() != mem::size_of::<Self>() {
+            return Err(SizeError::new(source));
+        }
+        Ok(unsafe { core::ptr::read_unaligned(source.as_ptr().cast::<Self>()) })
+    }
+
+    #[inline]
+    fn read_from_prefix(source: &[u8]) -> Result<(Self, &[u8]), SizeError<&[u8], Self>>
+    where
+        Self: Sized,
+    {
+        let n = mem::size_of::<Self>();
+        if source.len() < n {
+            return Err(SizeError::new(source));
+        }
+        let val = unsafe { core::ptr::read_unaligned(source.as_ptr().cast::<Self>()) };
+        Ok((val, &source[n..]))
+    }
+}
+
+pub unsafe trait IntoBytes {
+    #[inline]
+    fn as_bytes(&self) -> &[u8]
+    where
+        Self: Sized + Immutable,
+    {
+        unsafe { core::slice::from_raw_parts((self as *const Self).cast::<u8>(), mem::size_of::<Self>()) }
+    }
+
+    #[inline]
+    fn write_to(&self, dst: &mut [u8]) -> Result<(), SizeError<&Self, [u8]>>
+    where
+        Self: Sized + Immutable,
+    {
+        let src = self.as_bytes();
+        if dst.len() != src.len() {
+            return Err(SizeError::new(self));
+        }
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+macro_rules! impl_prim {
+    ($($t:ty),*) => {
+        $(
+            unsafe impl KnownLayout for $t {}
+            unsafe impl Immutable for $t {}
+            unsafe impl TryFromBytes for $t {}
+            unsafe impl FromZeros for $t {}
+            unsafe impl FromBytes for $t {}
+            unsafe impl IntoBytes for $t {}
+        )*
+    };
+}
+impl_prim!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, ());
+unsafe impl Unaligned for u8 {}
+unsafe impl Unaligned for i8 {}
+unsafe impl Unaligned for () {}
+
+unsafe impl<T: KnownLayout, const N: usize> KnownLayout for [T; N] {}
+unsafe impl<T: Immutable, const N: usize> Immutable for [T; N] {}
+unsafe impl<T: Unaligned, const N: usize> Unaligned for [T; N] {}
+unsafe impl<T: TryFromBytes, const N: usize> TryFromBytes for [T; N] {}
+unsafe impl<T: FromZeros, const N: usize> FromZeros for [T; N] {}
+unsafe impl<T: FromBytes, const N: usize> FromBytes for [T; N] {}
+unsafe impl<T: IntoBytes, const N: usize> IntoBytes for [T; N] {}
+
+#[macro_export]
+macro_rules! transmute {
+    ($e:expr) => {{
+        let e = $e;
+        unsafe { core::mem::transmute(e) }
+    }};
+}
+
+#[macro_export]
+macro_rules! cryptocorrosion_derive_traits {
+    (
+        #[repr($repr:ident)]
+        $(#[$attr:meta])*
+        $vis:vis struct $name:ident $(<$($tyvar:ident),*>)?
+        (
+            $($tuple_field_vis:vis $tuple_field_ty:ty),* $(,)?
+        );
+    ) => {
+        $(#[$attr])*
+        #[repr($repr)]
+        $vis struct $name $(<$($tyvar),*>)? ($($tuple_field_vis $tuple_field_ty),*);
+        unsafe impl $(<$($tyvar),*>)? $crate::KnownLayout for $name $(<$($tyvar),*>)? {}
+        unsafe impl $(<$($tyvar),*>)? $crate::Immutable for $name $(<$($tyvar),*>)? {}
+        unsafe impl $(<$($tyvar),*>)? $crate::TryFromBytes for $name $(<$($tyvar),*>)? where $($tuple_field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::FromZeros for $name $(<$($tyvar),*>)? where $($tuple_field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::FromBytes for $name $(<$($tyvar),*>)? where $($tuple_field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::IntoBytes for $name $(<$($tyvar),*>)? where $($tuple_field_ty: $crate::IntoBytes,)* {}
+    };
+    (
+        #[repr($repr:ident)]
+        $(#[$attr:meta])*
+        $vis:vis struct $name:ident $(<$($tyvar:ident),*>)?
+        {
+            $($field_vis:vis $field_name:ident: $field_ty:ty),* $(,)?
+        }
+    ) => {
+        $(#[$attr])*
+        #[repr($repr)]
+        $vis struct $name $(<$($tyvar),*>)? { $($field_vis $field_name: $field_ty,)* }
+        unsafe impl $(<$($tyvar),*>)? $crate::KnownLayout for $name $(<$($tyvar),*>)? {}
+        unsafe impl $(<$($tyvar),*>)? $crate::Immutable for $name $(<$($tyvar),*>)? {}
+        unsafe impl $(<$($tyvar),*>)? $crate::TryFromBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::FromZeros for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::FromBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::IntoBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::IntoBytes,)* {}
+    };
+    (
+        #[repr($repr:ident)]
+        $(#[$attr:meta])*
+        $vis:vis union $name:ident $(<$($tyvar:ident),*>)?
+        {
+            $($field_vis:vis $field_name:ident: $field_ty:ty),* $(,)?
+        }
+    ) => {
+        $(#[$attr])*
+        #[repr($repr)]
+        $vis union $name $(<$($tyvar),*>)? { $($field_vis $field_name: $field_ty,)* }
+        unsafe impl $(<$($tyvar),*>)? $crate::KnownLayout for $name $(<$($tyvar),*>)? {}
+        unsafe impl $(<$($tyvar),*>)? $crate::Immutable for $name $(<$($tyvar),*>)? {}
+        unsafe impl $(<$($tyvar),*>)? $crate::TryFromBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::FromZeros for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::FromBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::FromBytes,)* {}
+        unsafe impl $(<$($tyvar),*>)? $crate::IntoBytes for $name $(<$($tyvar),*>)? where $($field_ty: $crate::IntoBytes,)* {}
+    };
+}
+"##.to_string();
+    }
     if out.contains("push_utf8(Tendril::from_slice(") {
         out = out.replace("Tendril::from_slice(", "Tendril::<fmt::UTF8, A>::from_slice(");
     }
