@@ -1570,6 +1570,71 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "impl<A> Tendril<fmt::Bytes, A>\nwhere\n    A: Atomicity,",
         );
     }
+    if out.contains("TIMEZONES.get(s).cloned().ok_or(ParseError(()))") {
+        out = out.replace(
+            "TIMEZONES.get(s).cloned().ok_or(ParseError(()))",
+            "TIMEZONES.get(&s).cloned().ok_or(ParseError(()))",
+        );
+    }
+    if out.contains("impl_reflexive!(\n    str,\n    char,") {
+        out = out.replace(
+            "impl_reflexive!(\n    str,\n    char,",
+            "impl<'a> PhfBorrow<&'a str> for &'a str {\n    fn borrow(&self) -> &&'a str {\n        self\n    }\n}\n\nimpl_reflexive!(\n    str,\n    char,",
+        );
+    }
+    if out.contains("pub fn attach_to_cart_badly(") && out.contains("pub fn map_project_with_explicit_capture") {
+        out = out
+            .replace("f: for<'de> fn(", "f: impl for<'de> FnOnce(")
+            .replace("f: for<'a> fn(", "f: impl for<'a> FnOnce(")
+            .replace("            capture: T,\n", "            T,\n")
+            .replacen("\n    yokeable: KindaSortaDangling<Y>,\n", "\n    pub(crate) yokeable: KindaSortaDangling<Y>,\n", 1)
+            .replacen("\n    cart: C,\n", "\n    pub(crate) cart: C,\n", 1);
+    }
+    if out.contains("Yoke::<Y, C>::attach_to_cart(cart, |c| <Y as Yokeable>::Output::zero_from(c))") {
+        out = out.replace(
+            "Yoke::<Y, C>::attach_to_cart(cart, |c| <Y as Yokeable>::Output::zero_from(c))",
+            "{ let deserialized = <Y as Yokeable>::Output::zero_from(cart.deref()); Self { yokeable: crate::kinda_sorta_dangling::KindaSortaDangling::new(unsafe { Y::make(deserialized) }), cart } }",
+        );
+    }
+    if out.contains("pub trait StoreSlice<K: ?Sized, V: ?Sized>: Store<K, V> {") {
+        out = out.replace(
+            "pub trait StoreSlice<K: ?Sized, V: ?Sized>: Store<K, V> {\n    type Slice: ?Sized;\n\n    fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice>;\n}",
+            "pub trait StoreSlice<K, V>: Store<K, V> {\n    type Slice: ?Sized;\n\n    fn lm_get_range(&self, range: Range<usize>) -> Option<&[(K, V)]>;\n}",
+        );
+    }
+    if out.contains("pub fn get_indexed_range(&self, range: Range<usize>) -> Option<LiteMap<K, V, &S::Slice>> {") {
+        out = out.replace(
+            "impl<K: ?Sized, V: ?Sized, S> LiteMap<K, V, S>\nwhere\n    S: StoreSlice<K, V>,\n{",
+            "impl<K, V, S> LiteMap<K, V, S>\nwhere\n    S: StoreSlice<K, V>,\n{",
+        ).replace(
+            "pub fn get_indexed_range(&self, range: Range<usize>) -> Option<LiteMap<K, V, &S::Slice>> {",
+            "pub fn get_indexed_range(&self, range: Range<usize>) -> Option<LiteMap<K, V, &[(K, V)]>> {",
+        ).replace(
+            "pub fn as_sliced(&self) -> LiteMap<K, V, &S::Slice> {",
+            "pub fn as_sliced(&self) -> LiteMap<K, V, &[(K, V)]> {",
+        ).replace(
+            "pub fn as_slice(&self) -> &S::Slice {",
+            "pub fn as_slice(&self) -> &[(K, V)] {",
+        );
+    }
+    if out.contains("fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {") {
+        out = out.replace(
+            "fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {",
+            "fn lm_get_range(&self, range: Range<usize>) -> Option<&[(K, V)]> {",
+        );
+    }
+    if out.contains("fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&Self::Slice> {") {
+        out = out.replace(
+            "fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&Self::Slice> {",
+            "fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&[(K, V)]> {",
+        );
+    }
+    if out.contains("let relative = UriReferenceStr::new(relative).ok()?;") {
+        out = out.replace(
+            "let relative = UriReferenceStr::new(relative).ok()?;",
+            "let relative: &UriReferenceStr = core::convert::TryFrom::try_from(relative).ok()?;",
+        );
+    }
     let decoder_box_marker = "impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {";
     if out.contains(decoder_box_marker) && !out.contains("impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg>") {
         let companion = r#"impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg> {
