@@ -154,3 +154,34 @@ fn the_command_line_is_checked() {
     assert_eq!(code, 0);
     assert!(text.contains("Usage: danger audit FILE.dg"), "{text}");
 }
+
+#[test]
+fn a_model_named_audit_is_used_by_audits_and_by_nothing_else() {
+    let suite = Suite::new("model");
+    let model = "param N: u64 = 9;\nmodel { N = 3; }\nmodel audit { N = 2; }\nshared count: u64 = 0;\nproc worker[i in 0..N] { fetch count += 1; }\nvariant off;\ninvariant exact: !(forall p in worker { p.done() }) || (count == N && !off);\nexpect [] => pass;\nexpect [off] => violates exact;\n";
+    let (code, text) = suite.audit(model, &[]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("(model audit)"), "{text}");
+    let (code, text) = suite.run(&["test", "m.dg"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(!text.contains("model audit"), "{text}");
+}
+
+#[test]
+fn a_file_that_expects_no_pass_has_nothing_to_audit() {
+    let suite = Suite::new("nopass");
+    let (code, text) = suite.audit(&format!("{COUNTER}invariant wrong: count < 2;\nexpect [] => violates wrong;\n"), &[]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("expects no case to pass"), "{text}");
+}
+
+#[test]
+fn a_run_past_the_bound_can_notice_a_break_but_never_clears_one() {
+    let suite = Suite::new("deep");
+    let model = "shared count: u64 = 0;\nshared hint: u64 = 0;\nproc worker[i in 0..3] {\n    for k in 0u64..12 { fetch count += 1; }\n    fetch hint += 1;\n}\ninvariant exact: !(forall p in worker { p.done() }) || count == 36;\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(model, &["--max-states", "200", "--json"]);
+    assert_eq!(code, 2, "{text}");
+    let status = |id: &str| text.split(&format!("\"id\":\"{id}\"")).nth(1).and_then(|t| t.split("\"status\":\"").nth(1)).and_then(|t| t.split('"').next()).map(str::to_string);
+    assert_eq!(status("break_worker_drop_count").as_deref(), Some("noticed"), "{text}");
+    assert_eq!(status("break_worker_drop_hint").as_deref(), Some("undecided"), "{text}");
+}
