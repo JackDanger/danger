@@ -2714,8 +2714,10 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("self.kind.eq(kind)") && out.contains("Context") {
         out = out.replace("self.kind.eq(kind)", "(self.kind == *kind)");
     }
-    if out.contains("&self.inner.nodes[key]") {
-        out = out.replace("&self.inner.nodes[key]", "&self.inner.nodes[&key.to_owned()]");
+    if out.contains("&self.inner.nodes[key]") || out.contains("self.inner.nodes.get(node_key)") {
+        out = out
+            .replace("&self.inner.nodes[key]", "&self.inner.nodes[&key.to_owned()]")
+            .replace("self.inner.nodes.get(node_key)", "self.inner.nodes.get(&node_key.to_owned())");
     }
     if out.contains(".and_then(|edges| edges.get(key))") {
         out = out.replace(
