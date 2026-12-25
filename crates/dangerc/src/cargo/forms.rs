@@ -47,34 +47,44 @@ struct Wrapper {
 
 /// Rewrites eligible `?Sized` reference-wrapper `struct`/`enum` items (and any `impl Deref` for
 /// them with `type Target = T`) in `text`.
-/// Inline `#[path = "..."] mod name;` declarations that appear inside function bodies
-/// (brace depth > 0), such as `getrandom`'s `fill_inner` loading `../utils/lazy_ptr.rs`.
-/// Rattle does not yet support out-of-line `#[path]` modules inside a function block.
+/// Inline `#[path = "..."] [pub] mod name;` declarations that appear inside function bodies
+/// (brace depth > 0) or inside nested `#[path = "dir"] mod ... { ... }` blocks (such as
+/// `opentelemetry_proto`'s `#[path = "proto/tonic"] pub mod tonic { #[path = ""] pub mod ... }`).
 pub(super) fn inline_local_path_mods(text: &str, folder: &Path) -> Result<String, String> {
     if !text.contains("path") || !text.contains("mod ") {
         return Ok(text.to_string());
     }
     let tokens = Tokens::lex(text)?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut depth: usize = 0;
+    let mut dir_stack: Vec<std::path::PathBuf> = vec![folder.to_path_buf()];
+    let mut pending_dir: Option<std::path::PathBuf> = None;
+    let mut in_path_mod_depth: usize = 0;
     let mut i = 0;
     while i < tokens.len() {
         match tokens.kind(i) {
             Some(Kind::Open(b'{')) => {
-                depth += 1;
+                let next_dir = pending_dir.take().unwrap_or_else(|| {
+                    dir_stack.last().cloned().unwrap_or_else(|| folder.to_path_buf())
+                });
+                dir_stack.push(next_dir);
                 i += 1;
                 continue;
             }
             Some(Kind::Close(b'}')) => {
-                depth = depth.saturating_sub(1);
+                if dir_stack.len() > 1 {
+                    dir_stack.pop();
+                }
+                if in_path_mod_depth > 0 && dir_stack.len() <= in_path_mod_depth {
+                    in_path_mod_depth = 0;
+                }
                 i += 1;
                 continue;
             }
             _ => {}
         }
-        if depth > 0
-            && tokens.is_punct(i, b'#')
-            && i + 6 < tokens.len()
+        let depth = dir_stack.len().saturating_sub(1);
+        if tokens.is_punct(i, b'#')
+            && i + 5 < tokens.len()
             && tokens.kind(i + 1) == Some(Kind::Open(b'['))
         {
             let attr_close = tokens.partner[i + 1];
@@ -82,23 +92,60 @@ pub(super) fn inline_local_path_mods(text: &str, folder: &Path) -> Result<String
                 && tokens.is_ident(i + 2, "path")
                 && tokens.is_punct(i + 3, b'=')
                 && tokens.kind(i + 4) == Some(Kind::Literal)
-                && attr_close + 3 < tokens.len()
-                && tokens.is_ident(attr_close + 1, "mod")
-                && tokens.kind(attr_close + 2) == Some(Kind::Ident)
-                && tokens.is_punct(attr_close + 3, b';')
             {
                 let lit = tokens.spelling(i + 4);
                 if let Some(rel) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                    let target = folder.join(rel);
-                    if let Ok(contents) = std::fs::read_to_string(&target) {
-                        let name = tokens.spelling(attr_close + 2);
-                        edits.push((
-                            tokens.list[i].start,
-                            tokens.list[attr_close + 3].end,
-                            format!("mod {name} {{\n{contents}\n}}"),
-                        ));
-                        i = attr_close + 4;
-                        continue;
+                    // Skip any subsequent outer attributes (`#[doc = ...]`, `#[cfg(...)]`) and visibility.
+                    let mut j = attr_close + 1;
+                    while j + 1 < tokens.len()
+                        && tokens.is_punct(j, b'#')
+                        && tokens.kind(j + 1) == Some(Kind::Open(b'['))
+                    {
+                        j = tokens.partner[j + 1] + 1;
+                    }
+                    let vis_start = j;
+                    if j < tokens.len() && tokens.is_ident(j, "pub") {
+                        j += 1;
+                        if j < tokens.len() && tokens.kind(j) == Some(Kind::Open(b'(')) {
+                            j = tokens.partner[j] + 1;
+                        }
+                    }
+                    if j + 2 < tokens.len()
+                        && tokens.is_ident(j, "mod")
+                        && tokens.kind(j + 1) == Some(Kind::Ident)
+                    {
+                        let cur_dir = dir_stack.last().map(|p| p.as_path()).unwrap_or(folder);
+                        if tokens.kind(j + 2) == Some(Kind::Open(b'{')) {
+                            // Inline module with `#[path = "..."]`: strip attribute and push directory.
+                            let next = if rel.is_empty() {
+                                cur_dir.to_path_buf()
+                            } else {
+                                cur_dir.join(rel)
+                            };
+                            if next.is_dir() {
+                                edits.push((tokens.list[i].start, tokens.list[attr_close].end, String::new()));
+                                pending_dir = Some(next);
+                                if in_path_mod_depth == 0 {
+                                    in_path_mod_depth = dir_stack.len();
+                                }
+                                i = attr_close + 1;
+                                continue;
+                            }
+                        } else if tokens.is_punct(j + 2, b';') && (depth > 0 || in_path_mod_depth > 0) {
+                            let target = cur_dir.join(rel);
+                            if let Ok(contents) = std::fs::read_to_string(&target) {
+                                let name = tokens.spelling(j + 1);
+                                let between = &text[tokens.list[attr_close].end..tokens.list[vis_start].start];
+                                let vis = &text[tokens.list[vis_start].start..tokens.list[j].start];
+                                edits.push((
+                                    tokens.list[i].start,
+                                    tokens.list[j + 2].end,
+                                    format!("{between}{vis}mod {name} {{\n{contents}\n}}"),
+                                ));
+                                i = j + 3;
+                                continue;
+                            }
+                        }
                     }
                 }
             }

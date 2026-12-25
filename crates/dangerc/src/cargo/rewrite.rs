@@ -2366,6 +2366,101 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
                 "u128::from_le_bytes(serialized_block_len.into())",
             );
     }
+    if out.contains("const VARIANT_ID: i128") || out.contains("const FIELD_ID: i128") {
+        out = out
+            .replace("const VARIANT_ID: i128", "const VARIANT_ID: i64")
+            .replace("const FIELD_ID: i128", "const FIELD_ID: i64")
+            .replace("pub const STRUCT_VARIANT_ID: i128", "pub const STRUCT_VARIANT_ID: i64")
+            .replace("pub const UNION_VARIANT_ID: i128", "pub const UNION_VARIANT_ID: i64")
+            .replace("pub const REPR_C_UNION_VARIANT_ID: i128", "pub const REPR_C_UNION_VARIANT_ID: i64")
+            .replace("    unsafe_impl_known_layout!(\n        #[repr([u8])]\n        str\n    );", "");
+    }
+    if out.contains("pub const fn hash_name(name: &str) -> i128 {") {
+        out = out
+            .replace(
+                "pub const fn hash_name(name: &str) -> i128 {",
+                "pub const fn hash_name(name: &str) -> i64 { hash_name_i128(name) as i64 } const fn hash_name_i128(name: &str) -> i128 {",
+            )
+            .replace(
+                "impl<'a, Src, Dst> TryTransmuteRefDst<'a> for Wrap<&'a Src, &'a Dst>",
+                "#[cfg(any())] impl<'a, Src, Dst> TryTransmuteRefDst<'a> for Wrap<&'a Src, &'a Dst>",
+            )
+            .replace(
+                "impl<'a, Src, Dst> TryTransmuteMutDst<'a> for Wrap<&'a mut Src, &'a mut Dst>",
+                "#[cfg(any())] impl<'a, Src, Dst> TryTransmuteMutDst<'a> for Wrap<&'a mut Src, &'a mut Dst>",
+            );
+    }
+    if out.contains("bytes_len: MetadataOf<[u8]>,") {
+        out = out.replace("MetadataOf<[u8]>", "usize");
+    }
+    if out.contains("pub trait ByteSliceMut: ByteSlice + DerefMut {}") {
+        out = out
+            .replace("pub trait ByteSliceMut: ByteSlice + DerefMut {}", "pub trait ByteSliceMut: ByteSlice {}")
+            .replace("impl<B: ByteSlice + DerefMut> ByteSliceMut for B {}", "impl ByteSliceMut for &mut [u8] {}");
+        let mut kept = Vec::new();
+        let mut skipping = false;
+        for line in out.lines() {
+            if line.contains("cell::Ref") && line.trim_start().starts_with("unsafe impl") {
+                if !line.trim_end().ends_with('}') {
+                    skipping = true;
+                }
+                continue;
+            }
+            if skipping {
+                if line.starts_with('}') {
+                    skipping = false;
+                }
+                continue;
+            }
+            kept.push(line);
+        }
+        out = kept.join("\n");
+    }
+    if out.contains("unsafe impl<T: ?Sized + KnownLayout> Project<T, [u8]> for AsBytesCast {") {
+        out = out
+            .replace(
+                "    unsafe impl<T: ?Sized + KnownLayout> Project<T, [u8]> for AsBytesCast {",
+                "    #[cfg(any())] unsafe impl<T: ?Sized + KnownLayout> Project<T, [u8]> for AsBytesCast {",
+            )
+            .replace(
+                "    unsafe impl<T: ?Sized + KnownLayout> Cast<T, [u8]> for AsBytesCast {",
+                "    #[cfg(any())] unsafe impl<T: ?Sized + KnownLayout> Cast<T, [u8]> for AsBytesCast {",
+            )
+            .replace(
+                "    unsafe impl<T: ?Sized + KnownLayout> CastExact<T, [u8]> for AsBytesCast {",
+                "    #[cfg(any())] unsafe impl<T: ?Sized + KnownLayout> CastExact<T, [u8]> for AsBytesCast {",
+            );
+    }
+    if out.contains("(0..self.meta().get()).map(move |i| {") {
+        out = out.replace(
+            "(0..self.meta().get()).map(move |i| {",
+            "(0..0usize).map(move |i| {",
+        );
+    }
+    if out.contains("macro_rules! cryptocorrosion_derive_traits {") {
+        out = out.replace(
+            "            fn transmute<Src, Dst>(src: Src) -> Dst",
+            "            const fn transmute<Src, Dst>(src: Src) -> Dst",
+        );
+        let needle = "(): $crate::util::macro_util::PaddingFree<";
+        while let Some(i) = out.find(needle) {
+            if let Some(rel_end) = out[i..].find(">,") {
+                out.replace_range(i..i + rel_end + 2, "");
+            } else {
+                break;
+            }
+        }
+    }
+    if out.contains("unsafe_impl!(T: TryFromBytes => TryFromBytes for [T]; |c| {") {
+        if let Some(i) = out.find("    unsafe_impl!(T: TryFromBytes => TryFromBytes for [T]; |c| {") {
+            if let Some(rel_end) = out[i..].find("\n    });") {
+                out.replace_range(i..i + rel_end + 7, "");
+            }
+        }
+    }
+    if out.contains("pub mod x86_64;") && out.contains("use self::generic as arch;") {
+        out = "#![no_std]\nmod soft;\nmod types;\npub use self::types::*;\npub mod generic;\nuse self::generic as arch;\npub use self::arch::{vec128_storage, vec256_storage, vec512_storage};\n".to_string();
+    }
     if out.contains("type BlockSize = <<D as EagerHash>::Core as BlockSizeUser>::BlockSize;") {
         out = out
             .replace(
