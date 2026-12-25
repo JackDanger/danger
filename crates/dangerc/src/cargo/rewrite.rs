@@ -2714,16 +2714,19 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("self.kind.eq(kind)") && out.contains("Context") {
         out = out.replace("self.kind.eq(kind)", "(self.kind == *kind)");
     }
-    if out.contains("nodes.get(node_key)") && out.contains("definition") {
-        out = out.replace("nodes.get(node_key)", "nodes.get(&node_key.to_owned())");
+    if out.contains("&self.inner.nodes[key]") {
+        out = out.replace("&self.inner.nodes[key]", "&self.inner.nodes[&key.to_owned()]");
     }
-    if out.contains("edges.get(key)") && out.contains("source_key") {
-        out = out.replace("edges.get(key)", "edges.get(&key.to_owned())");
-    }
-    if out.contains("#[derive(Debug)]\npub struct ManagedAgentGraph") {
+    if out.contains(".and_then(|edges| edges.get(key))") {
         out = out.replace(
-            "#[derive(Debug)]\npub struct ManagedAgentGraph",
-            "impl std::fmt::Debug for ManagedAgentGraph {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.debug_struct(\"ManagedAgentGraph\").finish_non_exhaustive()\n    }\n}\npub struct ManagedAgentGraph",
+            ".and_then(|edges| edges.get(key))",
+            ".and_then(|edges| edges.get(&key.to_owned()))",
+        );
+    }
+    if out.contains("#[derive(Debug, Clone)]\npub struct ManagedAgentGraph") {
+        out = out.replace(
+            "#[derive(Debug, Clone)]\npub struct ManagedAgentGraph",
+            "impl std::fmt::Debug for ManagedAgentGraph {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.debug_struct(\"ManagedAgentGraph\").finish_non_exhaustive()\n    }\n}\n#[derive(Clone)]\npub struct ManagedAgentGraph",
         );
     }
     if out.contains("ToOwned::to_owned,") && out.contains("cron") {
