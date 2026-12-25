@@ -29,13 +29,19 @@ static SAID: Mutex<String> = Mutex::new(String::new());
 
 /// Prints a line, and keeps it for the claim it may be evidence of.
 macro_rules! say {
-    ($($text:tt)*) => {{
-        let line = format!($($text)*);
-        println!("{line}");
-        let mut said = SAID.lock().unwrap();
-        said.push_str(&line);
-        said.push('\n');
-    }};
+    ($($text:tt)*) => {
+        tell(format_args!($($text)*))
+    };
+}
+
+/// Apart from its callers, which each model compiles again.
+#[inline(never)]
+fn tell(line: std::fmt::Arguments<'_>) {
+    let line = line.to_string();
+    println!("{line}");
+    let mut said = SAID.lock().unwrap();
+    said.push_str(&line);
+    said.push('\n');
 }
 
 fn evidence() -> String {
@@ -63,6 +69,15 @@ struct Found {
     finished: bool,
     race: Option<String>,
     cut: u64,
+}
+
+impl Found {
+    #[inline(never)]
+    fn broke(&mut self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
+        let trace = Some(evidence().trim_matches('\n').to_owned());
+        let status = Answer::Broken { trace };
+        self.broken.push(Claim { kind, id: id.to_owned(), line, status, reason, next: String::new(), accepted: None });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -601,7 +616,18 @@ fn leave(answers: &Answers) {
 }
 
 /// Every claim of the model with what the search says of it.
-fn answers<M: Model>(verdict: &Verdict, mut found: Found, states: usize, options: &Options) -> Answers {
+fn answers<M: Model>(verdict: &Verdict, found: Found, states: usize, options: &Options) -> Answers {
+    let mut named: Vec<(Kind, String)> = M::invariants().into_iter().map(|i| (Kind::Invariant, i.name)).collect();
+    named.extend(M::refinements().iter().map(|r| (r.claim(), r.name().to_owned())));
+    let mut properties: Vec<String> = M::properties().into_iter().map(|p| p.name).collect();
+    properties.extend(M::persistence().into_iter().map(|p| p.name));
+    settle(named, &properties, M::mir_decides(), verdict, found, states, options)
+}
+
+fn settle(
+    mut named: Vec<(Kind, String)>, properties: &[String], mir_decides: bool, verdict: &Verdict, mut found: Found, states: usize,
+    options: &Options,
+) -> Answers {
     let (stopped, resume) = match verdict {
         Verdict::Fail => {
             let broken = found.broken.first().map_or("a failure", |c| c.id.as_str());
@@ -634,10 +660,7 @@ fn answers<M: Model>(verdict: &Verdict, mut found: Found, states: usize, options
     };
     let scope = if found.cut > 0 { Scope::Constrained } else { Scope::Model };
     let race = found.race.take();
-    let mut named: Vec<(Kind, String)> = M::invariants().into_iter().map(|i| (Kind::Invariant, i.name)).collect();
-    named.extend(M::refinements().iter().map(|r| (r.claim(), r.name().to_owned())));
-    let properties = M::properties().into_iter().map(|p| p.name).chain(M::persistence().into_iter().map(|p| p.name));
-    let families: BTreeSet<String> = properties.map(|name| family(&name).to_owned()).collect();
+    let families: BTreeSet<String> = properties.iter().map(|name| family(name).to_owned()).collect();
     named.extend(families.into_iter().map(|name| (Kind::LeadsTo, name)));
     named.extend([Kind::Panic, Kind::Overflow, Kind::Deadlock, Kind::Leak].map(|kind| (kind, kind.slug().to_owned())));
     let undecided = |reason: String, next: String| (Answer::Unchecked, reason, next);
@@ -650,7 +673,7 @@ fn answers<M: Model>(verdict: &Verdict, mut found: Found, states: usize, options
         } else if !found.finished {
             undecided(stopped.clone(), resume.clone())
         } else if let Some(race) = &race {
-            let next = if M::mir_decides() {
+            let next = if mir_decides {
                 "check again with --explorer mir, which follows acquire and release accesses"
             } else {
                 "give one of the two racing accesses a stronger ordering"
@@ -833,9 +856,7 @@ impl<M: Model> Explorer<M> {
 
     /// Records the claim that the lines just printed show to be broken.
     fn broke(&self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
-        let trace = Some(evidence().trim_matches('\n').to_owned());
-        let status = Answer::Broken { trace };
-        self.found.borrow_mut().broken.push(Claim { kind, id: id.to_owned(), line, status, reason, next: String::new(), accepted: None });
+        self.found.borrow_mut().broke(kind, id, line, reason);
     }
 
     fn admit(&mut self, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {

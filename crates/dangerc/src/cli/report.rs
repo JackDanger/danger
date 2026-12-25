@@ -522,7 +522,9 @@ pub(crate) fn start_analysis(
 ) -> Option<ExitCode> {
     let analysis = analysis?;
     let failure = analysis.failure(inv.strict, None).filter(|_| !batch);
-    if !inv.json && (!inv.prove || inv.verbose || inv.optimize || failure.is_some()) {
+    // What an analysis merely observed says nothing that a reader has to act on.
+    let telling = !inv.prove && analysis.report.all_findings().any(|f| f.severity != crate::formal::Severity::Info);
+    if !inv.json && (telling || inv.verbose || inv.optimize || failure.is_some()) {
         print!("{}", analysis.report.to_text(inv.optimize || inv.verbose));
     }
     let failure = failure?;

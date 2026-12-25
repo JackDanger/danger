@@ -24,13 +24,11 @@ impl Project {
 
     fn with(&self, source: &str, args: &[&str], env: &[(&str, &str)]) -> Run {
         fs::write(self.0.join("m.dg"), source).unwrap();
-        // The tests share one build of the runtime.
-        let shared = Path::new(env!("CARGO_TARGET_TMPDIR")).join("claims");
         let out = Command::new(env!("CARGO_BIN_EXE_danger"))
             .current_dir(&self.0)
             .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .env("DANGER_TARGET_DIR", shared.join("danger"))
-            .env("CARGO_TARGET_DIR", shared.join("cargo"))
+            .env("DANGER_TARGET_DIR", self.0.join("cache"))
+            .env("CARGO_TARGET_DIR", self.0.join("target"))
             .env("CARGO_NET_OFFLINE", "true")
             .envs(env.iter().copied())
             .args([args[0], "m.dg"])

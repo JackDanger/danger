@@ -286,7 +286,7 @@ fn e2e_mpst_and_security_and_abstract_interp() {
         }
         "#,
     );
-    let out_abs = run_check(&abs_prog, &[]);
+    let out_abs = run_check(&abs_prog, &["--verbose"]);
     let txt_abs = stdout_of(&out_abs);
     assert!(out_abs.status.success(), "expected pass, got:\n{txt_abs}");
     assert!(txt_abs.contains("interval widening on `count`"), "got:\n{txt_abs}");
