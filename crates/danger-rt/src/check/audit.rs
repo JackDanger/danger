@@ -34,6 +34,8 @@ pub fn broken(number: u32) -> bool {
 /// A value of the state that a claim can name.
 #[derive(Clone, Debug)]
 pub struct Cell {
+    /// Whether a claim in the source can write `expr`.
+    pub nameable: bool,
     pub expr: String,
     pub ty: &'static str,
     /// The process set and member whose local, label or end this is.
@@ -789,7 +791,7 @@ impl<'a, M: Audited> Search<'a, M> {
             .filter_map(|p| {
                 let name = M::process_name(p);
                 let wanted = if name.ends_with(']') { format!("{name}.{local}") } else { format!("{name}[0].{local}") };
-                Some((p, cells.iter().position(|c| c.expr == wanted)?))
+                Some((p, cells.iter().position(|c| c.expr == wanted && c.nameable)?))
             })
             .collect();
         let mut row = Vec::new();
@@ -921,8 +923,7 @@ impl<M: Audited> Ran<'_, M> {
                 return noticed(&property.name, at);
             }
         }
-        let idle = triggered.iter().filter(|(_, any)| !**any).map(|(name, _)| *name).min();
-        Ok(idle.map(|name| Answer::Refused(format!("`{name}` is never triggered, so the checker gives no pass"))))
+        Ok(idle(&triggered).map(Answer::Refused))
     }
 
     /// A state after which a fair run never reaches the goal again.
@@ -1014,8 +1015,12 @@ where
     if original.complete() {
         match progress::<M>(&original) {
             Ok(Ok(goals)) => original.seen.progress = goals,
-            Ok(Err(claim)) => {
+            Ok(Err(Stop::Broken(claim))) => {
                 println!("original\tbroken\t{}\tit fails on a fair run", field(&claim));
+                return;
+            }
+            Ok(Err(Stop::Vacuous(why))) => {
+                println!("original\tvacuous\t\t{}", field(&why));
                 return;
             }
             Err(why) => {
@@ -1075,9 +1080,21 @@ where
     }
 }
 
+/// Why the original gives no pass that a broken program could be held against.
+enum Stop {
+    Broken(String),
+    Vacuous(String),
+}
+
+/// Why a claim whose left side is never true keeps the checker from giving a pass.
+fn idle(triggered: &HashMap<&str, bool>) -> Option<String> {
+    let name = triggered.iter().filter(|(_, any)| !**any).map(|(name, _)| *name).min()?;
+    Some(format!("`{name}` is never triggered, so the checker gives no pass"))
+}
+
 /// The goals that every fair run of the original reaches again and again, or a claim about whole
 /// runs that the original breaks.
-fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Vec<Goal>, String>, String> {
+fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Vec<Goal>, Stop>, String> {
     let claims = Claims::of::<M>();
     let rows: Vec<Vec<Edge>> = (0..original.states.len() as u32)
         .map(|id| {
@@ -1091,17 +1108,22 @@ fn progress<M: Audited>(original: &Original<M::State>) -> Result<Result<Vec<Goal
     drop(rows);
     let fair = fair_mask::<M>(original.processes);
     let outside = |id: usize| original.outside[id];
+    let mut triggered: HashMap<&str, bool> = HashMap::new();
     for property in &claims.leads_to {
         let p = flags(original.states.iter(), |s| quietly(|| (property.p)(s)))?;
         let q = flags(original.states.iter(), |s| quietly(|| (property.q)(s)))?;
         if escapes(&graph, &p, &q, fair, &outside)?.is_some() {
-            return Ok(Err(property.name.clone()));
+            return Ok(Err(Stop::Broken(property.name.clone())));
         }
+        *triggered.entry(property.name.split('[').next().unwrap_or_default()).or_default() |= p.any();
+    }
+    if let Some(why) = idle(&triggered) {
+        return Ok(Err(Stop::Vacuous(why)));
     }
     for property in &claims.persistence {
         let p = flags(original.states.iter(), |s| quietly(|| (property.holds)(s)))?;
         if leaves(&graph, &p, fair, &outside)?.is_some() {
-            return Ok(Err(property.name.clone()));
+            return Ok(Err(Stop::Broken(property.name.clone())));
         }
     }
     let always = flags(original.states.iter(), |_| Ok(true))?;

@@ -1,5 +1,6 @@
 //! The code that tells the audit's engine about one model's states.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use super::breaks::{read_locals, ASK};
@@ -27,17 +28,28 @@ fn fields(program: &Program, ty: &str) -> Option<Vec<(String, bool)>> {
     )
 }
 
-/// Statements that call `emit(name, value, member, element, kind)` for every value a claim can
-/// name. `emit` is a macro the caller defines.
-fn each_value(program: &Program, infos: &[ProcInfo]) -> String {
+/// How a claim writes element `k` of an array. A field of an array of structs is an array of its
+/// own here, under a name that joins the two and that the file never uses.
+fn element(name: &str, words: &HashSet<String>) -> String {
+    let joined = |(at, _): &(usize, &str)| words.contains(&name[..*at]) && words.contains(&name[at + 1..]);
+    match name.match_indices('_').find(joined) {
+        Some((at, _)) if !words.contains(name) => format!("{}[{{k}}].{}", &name[..at], &name[at + 1..]),
+        _ => format!("{name}[{{k}}]"),
+    }
+}
+
+/// Statements that call `emit(nameable, name, value, member, element, kind)` for every value a
+/// claim could be about. `emit` is a macro the caller defines.
+fn each_value(program: &Program, infos: &[ProcInfo], words: &HashSet<String>) -> String {
     let mut out = String::new();
+    let nameable = |name: &str| words.contains(name);
     let scalar = |out: &mut String, expr: &str, value: &str, what: &str| {
-        writeln!(out, "        emit!(format!(\"{expr}\"), {value}, None, None, {what});").unwrap();
+        writeln!(out, "        emit!(true, format!(\"{expr}\"), {value}, None, None, {what});").unwrap();
     };
     let array = |out: &mut String, expr: &str, value: &str, what: &str| {
         writeln!(
             out,
-            "        for (k, v) in {value}.iter().enumerate().take({ELEMENTS}) {{ emit!(format!(\"{expr}[{{k}}]\"), v, None, Some(k), {what}); }}"
+            "        for (k, v) in {value}.iter().enumerate().take({ELEMENTS}) {{ emit!(true, format!(\"{expr}\"), v, None, Some(k), {what}); }}"
         )
         .unwrap();
     };
@@ -45,7 +57,7 @@ fn each_value(program: &Program, infos: &[ProcInfo]) -> String {
         let Some(fields) = fields(program, ty) else { return false };
         for (field, is_array) in fields {
             let (expr, value) = (format!("{name}.{field}"), format!("{value}.{field}"));
-            if is_array { array(out, &expr, &value, what) } else { scalar(out, &expr, &format!("&{value}"), what) }
+            if is_array { array(out, &format!("{expr}[{{k}}]"), &value, what) } else { scalar(out, &expr, &format!("&{value}"), what) }
         }
         true
     };
@@ -53,7 +65,7 @@ fn each_value(program: &Program, infos: &[ProcInfo]) -> String {
         let (name, value) = (&s.name, format!("s.g.{}", s.name));
         match &s.kind {
             SharedKind::Atomic { .. } => scalar(&mut out, name, &format!("&{value}"), "What::Shared"),
-            SharedKind::AtomicArray { .. } | SharedKind::Mutex { len: Some(_), .. } => array(&mut out, name, &value, "What::Shared"),
+            SharedKind::AtomicArray { .. } | SharedKind::Mutex { len: Some(_), .. } => array(&mut out, &element(name, words), &value, "What::Shared"),
             SharedKind::Mutex { inner, len: None } => {
                 let ty = render(inner);
                 if !structured(&mut out, name, &ty, &value, "What::Shared") {
@@ -65,7 +77,7 @@ fn each_value(program: &Program, infos: &[ProcInfo]) -> String {
     for a in &program.auxes {
         let (ty, value) = (render(&a.ty), format!("s.g.{}", a.name));
         if a.ty.first().is_some_and(|t| t.is("[")) {
-            array(&mut out, &a.name, &value, "What::Aux");
+            array(&mut out, &element(&a.name, words), &value, "What::Aux");
         } else if !structured(&mut out, &a.name, &ty, &value, "What::Aux") {
             scalar(&mut out, &a.name, &format!("&{value}"), "What::Aux");
         }
@@ -78,12 +90,12 @@ fn each_value(program: &Program, infos: &[ProcInfo]) -> String {
             if !read.contains(&h.name) || proc.index.as_ref().is_some_and(|(v, _, _)| *v == h.name) {
                 continue;
             }
-            writeln!(out, "            emit!(format!(\"{n}[{{k}}].{0}\"), &l.{0}, Some(({set}, k)), None, What::Local);", h.name).unwrap();
+            writeln!(out, "            emit!({1}, format!(\"{n}[{{k}}].{0}\"), &l.{0}, Some(({set}, k)), None, What::Local);", h.name, nameable(&h.name)).unwrap();
         }
         for label in labels(proc) {
-            writeln!(out, "            emit!(format!(\"{n}[{{k}}].at({label})\"), &l.at_{label}(), Some(({set}, k)), None, What::Label);").unwrap();
+            writeln!(out, "            emit!(true, format!(\"{n}[{{k}}].at({label})\"), &l.at_{label}(), Some(({set}, k)), None, What::Label);").unwrap();
         }
-        writeln!(out, "            emit!(format!(\"{n}[{{k}}].done()\"), &l.done(), Some(({set}, k)), None, What::Done);\n        }}").unwrap();
+        writeln!(out, "            emit!(true, format!(\"{n}[{{k}}].done()\"), &l.done(), Some(({set}, k)), None, What::Done);\n        }}").unwrap();
     }
     out
 }
@@ -101,7 +113,7 @@ fn labels(proc: &Proc) -> Vec<String> {
 }
 
 /// The `Audited` implementation and the `main` of an audit's checker.
-pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize) -> String {
+pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSet<String>) -> String {
     let mut out = format!("fn {ASK}(number: u32) -> bool {{ danger_rt::audit::broken(number) }}\n\nimpl danger_rt::audit::Audited for TheModel {{\n    const BREAKS: u32 = {breaks};\n\n");
     let per_process = |otherwise: &str, body: &dyn Fn(usize) -> String| -> String {
         let mut text = String::new();
@@ -146,11 +158,11 @@ pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize) -> String {
         write!(out, " + std::mem::size_of_val(&s.{}[..])", proc.name).unwrap();
     }
     out.push_str("\n    }\n\n");
-    let values = each_value(program, infos);
+    let values = each_value(program, infos, words);
     out.push_str("    fn cells(s: &State) -> Vec<danger_rt::audit::Cell> {\n        use danger_rt::audit::{Anything, Cell, Look, Number, What};\n        let mut all = Vec::new();\n");
-    out.push_str("        macro_rules! emit { ($e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { all.push(Cell { expr: $e, ty: (&Look($v)).ty(), member: $m, element: $i, what: $w }) } }\n");
+    out.push_str("        macro_rules! emit { ($n:expr, $e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { all.push(Cell { nameable: $n, expr: $e, ty: (&Look($v)).ty(), member: $m, element: $i, what: $w }) } }\n");
     write!(out, "{values}        all\n    }}\n\n    fn values(s: &State, out: &mut Vec<i64>) {{\n        use danger_rt::audit::{{Anything, Look, Number}};\n").unwrap();
-    out.push_str("        macro_rules! emit { ($e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { out.push((&Look($v)).look()) } }\n");
+    out.push_str("        macro_rules! emit { ($n:expr, $e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { out.push((&Look($v)).look()) } }\n");
     write!(out, "{values}    }}\n\n    fn params() -> Vec<(&'static str, &'static str, i64)> {{\n        use danger_rt::audit::{{Anything, Look, Number}};\n        vec![").unwrap();
     for p in &program.params {
         write!(out, "(\"{0}\", (&Look(&{0})).ty(), (&Look(&{0})).look()), ", p.name).unwrap();

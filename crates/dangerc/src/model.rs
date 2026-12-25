@@ -577,7 +577,7 @@ impl Lowerer<'_> {
     fn head_for(&self, op: &Op, target: Option<&str>) -> String {
         match (op, target) {
             (Op::Load { place, order, until: Some((name, cond)) }, target) => {
-                let assign = target.map(|t| format!("{t} = {name};")).unwrap_or_default();
+                let assign = target.map(|t| format!("{t} = __seen;")).unwrap_or_default();
                 let access = self.access(place, "load", true, false, *order);
                 let first_failure = if access.is_empty() {
                     String::new()
@@ -586,7 +586,7 @@ impl Lowerer<'_> {
                 };
                 let waited = if access.is_empty() { "" } else { "L.__waited = false; " };
                 format!(
-                    "let {name} = {}; if !{{ {} }} {{ {first_failure}break 'run Status::Blocked; }} {waited}{access}{assign}",
+                    "let __seen = {}; if !{{ let {name} = __seen; {} }} {{ {first_failure}break 'run Status::Blocked; }} {waited}{access}{assign}",
                     self.loaded(place),
                     render(cond),
                 )

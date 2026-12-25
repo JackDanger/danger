@@ -93,6 +93,7 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     if let Some((how, claim, why)) = &audit.stopped {
         let what = match how.as_str() {
             "broken" => format!("the program itself breaks `{claim}`: {why}"),
+            "vacuous" => format!("the program itself gets no pass: {why}"),
             "refused" => format!("the checker refuses the program: {why}"),
             _ => format!("the program itself could not be explored: {why}"),
         };

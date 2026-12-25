@@ -3,6 +3,8 @@
 pub mod breaks;
 mod gen;
 mod report;
+#[cfg(test)]
+mod tests;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -77,7 +79,7 @@ pub struct Audit {
     pub findings: Vec<Finding>,
     pub suggestions: Vec<Suggestion>,
     pub remarks: Vec<Remark>,
-    /// Why the original itself could not be audited: `broken`, `refused` or `undecided`, the
+    /// Why the original itself could not be audited: `broken`, `refused`, `vacuous` or `undecided`, the
     /// claim, and the reason.
     pub stopped: Option<(String, String, String)>,
     pub build_seconds: f64,
@@ -187,7 +189,7 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
         read(&output, &mut audit)?;
     }
     if !audit.suggestions.is_empty() {
-        confirm(source, &mut audit, &options, build)?;
+        confirm(source, &mut audit, &options, build);
     }
     Ok(audit)
 }
@@ -199,47 +201,40 @@ impl Audit {
     }
 }
 
-/// Checks the suggested claims as the source would state them: the original keeps each, and each
-/// break it is meant for fails it. A claim that does not do so is dropped, and so is an assertion
-/// whose line is not one that a statement starts.
-fn confirm(source: &Source, audit: &mut Audit, options: &[String], build: Build) -> Result<(), String> {
-    for _ in 0..3 {
-        if audit.suggestions.is_empty() {
-            return Ok(());
+/// Checks the suggested claims as the source would state them, and keeps those that the original
+/// keeps and that a break they are meant for fails.
+fn confirm(source: &Source, audit: &mut Audit, options: &[String], build: Build) {
+    let mut waiting = vec![std::mem::take(&mut audit.suggestions)];
+    while let Some(mut claims) = waiting.pop() {
+        if claims.is_empty() {
+            continue;
         }
-        let claims = audit.suggestions.clone();
-        let only: Vec<String> = audit.suggestions.iter().flat_map(|s| &s.breaks).map(|k| (k + 1).to_string()).collect();
+        let only: Vec<String> = claims.iter().flat_map(|s| &s.breaks).map(|k| (k + 1).to_string()).collect();
         let mut options = options.to_vec();
         options.extend(["--no-suggest".to_string(), "--only".to_string(), only.join(",")]);
         let mut again = Audit { variants: audit.variants.clone(), model: audit.model.clone(), ..Audit::default() };
         let run = checker(source, &mut again, &claims, &options, build).and_then(|output| read(&output, &mut again));
         audit.build_seconds += again.build_seconds;
         audit.run_seconds += again.run_seconds;
-        if run.is_err() {
-            let before = audit.suggestions.len();
-            audit.suggestions.retain(|s| s.before.is_none());
-            if audit.suggestions.len() == before {
-                audit.suggestions.clear();
-            }
-            continue;
-        }
-        let named = |line: &str, claim: &str| line.split([' ', ':']).nth(1) == Some(claim.split('[').next().unwrap_or_default());
+        let before = claims.len();
         if let Some((_, claim, _)) = &again.stopped {
-            let before = audit.suggestions.len();
-            audit.suggestions.retain(|s| if s.before.is_some() { claim != "panic" } else { !named(&s.line, claim) });
-            if audit.suggestions.len() == before {
-                audit.suggestions.clear();
+            let named = |line: &str| line.split([' ', ':']).nth(1) == Some(claim.split('[').next().unwrap_or_default());
+            claims.retain(|s| if s.before.is_some() { claim != "panic" } else { !named(&s.line) });
+        } else if run.is_ok() {
+            for claim in &mut claims {
+                claim.breaks.retain(|&k| again.findings.iter().any(|f| f.made.id == audit.findings[k].made.id && f.status == Status::Noticed));
             }
+            claims.retain(|s| !s.breaks.is_empty());
+            audit.suggestions.extend(claims);
             continue;
         }
-        for suggestion in &mut audit.suggestions {
-            suggestion.breaks.retain(|&k| again.findings.iter().any(|f| f.made.id == audit.findings[k].made.id && f.status == Status::Noticed));
+        if claims.len() < before {
+            waiting.push(claims);
+        } else if before > 1 {
+            let rest = claims.split_off(before / 2);
+            waiting.extend([rest, claims]);
         }
-        audit.suggestions.retain(|s| !s.breaks.is_empty());
-        return Ok(());
     }
-    audit.suggestions.clear();
-    Ok(())
 }
 
 /// The file with the claims added to it.
@@ -256,9 +251,8 @@ fn with_claims(text: &str, claims: &[Suggestion]) -> String {
     out
 }
 
-/// Builds the checker that holds every break, with `claims` added to the file, and runs it.
-fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String], build: Build) -> Result<String, String> {
-    let started = Instant::now();
+/// The source of the checker that holds every break, with `claims` added to the file.
+fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<String, String> {
     let text = with_claims(&source.text, claims);
     let at = |e| located(&source.display, &text, e);
     let program = if claims.is_empty() {
@@ -277,9 +271,12 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
         .iter()
         .map(|made| Finding { made: made.clone(), status: Status::Undecided, detail: String::new(), run: Vec::new(), accepted: None })
         .collect();
-    let code = gen::code(&program, &infos, broken.breaks.len());
-    let checker = crate::model::generated(&broken.program, &symbols, &infos, &constraints, &source.stem, Some(&code)).map_err(at)?;
+    let words = lexer::lex(&source.text).map_err(at)?.into_iter().map(|t| t.text).collect();
+    let code = gen::code(&program, &infos, broken.breaks.len(), &words);
+    crate::model::generated(&broken.program, &symbols, &infos, &constraints, &source.stem, Some(&code)).map_err(at)
+}
 
+fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -> Result<PathBuf, String> {
     let quick = build == Build::Quick;
     let dir = source.crate_dir.join(if quick { "audit-quick" } else { "audit" });
     let src = dir.join("src");
@@ -287,17 +284,16 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
     let bin = format!("{}-{}-audit{}", source.stem, source.key, if quick { "-quick" } else { "" });
     let package = source.checker_package(&format!("dg_{}_audit", source.stem), &bin);
     write_if_changed(&dir.join("Cargo.toml"), &format!("{package}[workspace]\n\n{}", if quick { QUICK_PROFILE } else { CHECKER_PROFILE }))?;
-    write_if_changed(&src.join("check.rs"), &checker)?;
+    write_if_changed(&src.join("check.rs"), checker)?;
     let target = source.home.work.join("danger-build");
     let mut cargo = Command::new("cargo");
     cargo.args(["build", "--release", "--quiet", "--bin", &bin, "--manifest-path"]).arg(dir.join("Cargo.toml")).env("CARGO_TARGET_DIR", &target);
-    if !audit.variants.is_empty() {
-        cargo.arg("--features").arg(audit.variants.join(","));
+    if !variants.is_empty() {
+        cargo.arg("--features").arg(variants.join(","));
     }
     let built = cargo
         .output()
         .map_err(|e| format!("cannot run cargo ({e}). `danger audit` builds its checker with Cargo: install Rust from https://rustup.rs and put cargo on PATH"))?;
-    audit.build_seconds += started.elapsed().as_secs_f64();
     if !built.status.success() {
         let shown: Vec<String> = String::from_utf8_lossy(&built.stderr).lines().take(12).map(str::to_string).collect();
         return Err(format!(
@@ -308,9 +304,18 @@ fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &
             shown.join("\n")
         ));
     }
+    Ok(target.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
+}
+
+/// Builds the checker and runs it.
+fn checker(source: &Source, audit: &mut Audit, claims: &[Suggestion], options: &[String], build: Build) -> Result<String, String> {
     let started = Instant::now();
-    let binary = target.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-    let output = Command::new(&binary).args(quick.then_some("--quick")).args(options).output().map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
+    let text = lowered(source, audit, claims)?;
+    let binary = compiled(source, &audit.variants, &text, build)?;
+    audit.build_seconds += started.elapsed().as_secs_f64();
+    let started = Instant::now();
+    let quick = (build == Build::Quick).then_some("--quick");
+    let output = Command::new(&binary).args(quick).args(options).output().map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
     audit.run_seconds += started.elapsed().as_secs_f64();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {

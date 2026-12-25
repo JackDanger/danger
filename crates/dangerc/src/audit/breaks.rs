@@ -99,7 +99,11 @@ fn shown(place: &Place) -> String {
 }
 
 fn source_of(s: &Stmt) -> String {
-    s.source.trim().trim_end_matches(';').trim_end().replace(" : ", ": ").replace(" @ ", "@")
+    let text = s.source.trim().trim_end_matches(';').trim_end().replace(" : ", ": ").replace(" @ ", "@");
+    match text.split_once("until | ") {
+        Some((op, until)) => format!("{op}until |{}", until.replacen(" | ", "| ", 1)),
+        None => text,
+    }
 }
 
 /// The local a statement's operation is stored in.

@@ -127,10 +127,10 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
         return found;
     }
     let all = every.len();
-    let kept: Vec<usize> = (0..all).filter(|&k| buffer[k] != OPAQUE && !every[k].expr.contains("__")).collect();
+    let kept: Vec<usize> = (0..all).filter(|&k| buffer[k] != OPAQUE && every[k].nameable).collect();
     let mut cells: Vec<Cell> = kept.iter().map(|&k| every[k].clone()).collect();
     let finished = cells.len();
-    cells.push(Cell { expr: finished_expr::<M>(original.processes), ty: "bool", member: None, element: None, what: What::Done });
+    cells.push(Cell { nameable: true, expr: finished_expr::<M>(original.processes), ty: "bool", member: None, element: None, what: What::Done });
     let stride = (original.states.len() * cells.len()).div_ceil(TABLE).max(1);
     let mut rows = Vec::new();
     for s in original.states.iter().step_by(stride) {
