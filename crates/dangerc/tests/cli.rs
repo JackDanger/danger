@@ -92,6 +92,18 @@ fn error(out: Output) -> String {
     String::from_utf8(out.stderr).unwrap()
 }
 #[test]
+fn the_symmetry_switch_works_on_either_side_of_the_separator() {
+    let p = Project::new("no-symmetry");
+    p.file("pair.dg", "shared x: u8 = 0;\nproc a[i in 0..2] { fetch x += 1; }\ninvariant two: x <= 2;\n");
+    let reduced = stdout(p.run(&["check", "pair.dg"]));
+    assert!(reduced.contains("a[0] and a[1] are interchangeable"), "{reduced}");
+    for args in [["check", "pair.dg", "--no-symmetry"].as_slice(), &["check", "pair.dg", "--", "--no-symmetry"]] {
+        let full = stdout(p.run(args));
+        assert!(full.contains("RESULT: PASS") && !full.contains("interchangeable"), "{full}");
+    }
+}
+
+#[test]
 fn every_help_page_works_without_a_project_or_toolchain() {
     let p = Project::new("help");
     for command in [
