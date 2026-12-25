@@ -2594,11 +2594,25 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         out = out
             .replace("const { assert!(MIN <= MAX); }", "")
             .replace("const {", "{");
-        out = out
-            .lines()
-            .filter(|l| !l.contains("RangedU128") && !l.contains("RangedI128"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut kept = Vec::new();
+        let mut skip_depth: usize = 0;
+        for line in out.lines() {
+            if skip_depth > 0 {
+                skip_depth += line.matches('{').count();
+                skip_depth = skip_depth.saturating_sub(line.matches('}').count());
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with("RangedU128 {") || trimmed.starts_with("RangedI128 {") {
+                skip_depth = line.matches('{').count().saturating_sub(line.matches('}').count());
+                continue;
+            }
+            if trimmed.contains("RangedU128") || trimmed.contains("RangedI128") {
+                continue;
+            }
+            kept.push(line);
+        }
+        out = kept.join("\n");
     }
     if out.contains("pub type DoNotRelyOnWhatThisIs = u128;") {
         out = out.replace(

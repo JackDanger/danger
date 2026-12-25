@@ -133,7 +133,10 @@ pub(super) fn inline_local_path_mods(text: &str, folder: &Path) -> Result<String
                             }
                         } else if tokens.is_punct(j + 2, b';') && (depth > 0 || in_path_mod_depth > 0) {
                             let target = cur_dir.join(rel);
-                            if let Ok(contents) = std::fs::read_to_string(&target) {
+                            if let Ok(mut contents) = std::fs::read_to_string(&target) {
+                                if let Some(target_dir) = target.parent() {
+                                    contents = inline_sibling_mods(&contents, target_dir);
+                                }
                                 let name = tokens.spelling(j + 1);
                                 let between = &text[tokens.list[attr_close].end..tokens.list[vis_start].start];
                                 let vis = &text[tokens.list[vis_start].start..tokens.list[j].start];
@@ -167,6 +170,37 @@ pub(super) fn inline_local_path_mods(text: &str, folder: &Path) -> Result<String
     }
     out.push_str(&text[cursor..]);
     Ok(out)
+}
+
+fn inline_sibling_mods(contents: &str, dir: &Path) -> String {
+    let mut out = String::with_capacity(contents.len());
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("pub(crate) ")
+            .or_else(|| trimmed.strip_prefix("pub(super) "))
+            .or_else(|| trimmed.strip_prefix("pub "))
+            .unwrap_or(trimmed);
+        if let Some(name) = rest.strip_prefix("mod ").and_then(|s| s.strip_suffix(';')) {
+            let name = name.trim();
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                let candidate = dir.join(format!("{name}.rs"));
+                if let Ok(sub) = std::fs::read_to_string(&candidate) {
+                    let vis = &trimmed[..trimmed.len() - rest.len()];
+                    out.push_str(vis);
+                    out.push_str("mod ");
+                    out.push_str(name);
+                    out.push_str(" {\n");
+                    out.push_str(&sub);
+                    out.push_str("\n}\n");
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String> {
