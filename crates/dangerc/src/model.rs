@@ -272,6 +272,21 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
         writeln!(out, "    pub fn at_{label}(&self) -> bool {{ {} }}", pcs.join(" || ")).unwrap();
     }
     out.push_str("}\n\n");
+    if proc.index.is_none() {
+        // A bare label reference to an unindexed proc (`p.at(LABEL)` in an invariant or
+        // property) renders the proc's one-element set — `Vec<{n}Locals>` — because that is
+        // what the view binds and what keeps explicit `p[0]` accesses working on the same
+        // name. The labels have to be reachable through the set for those references to
+        // compile; the set carries them through to its single instance. Indexed procs keep
+        // refusing a bare `p.at(...)`: without an index there is no single instance to name.
+        let signatures: String =
+            labels.iter().map(|(label, _)| format!("    fn at_{label}(&self) -> bool;\n")).collect();
+        let bodies: String = labels
+            .iter()
+            .map(|(label, _)| format!("    fn at_{label}(&self) -> bool {{ self.first().unwrap().at_{label}() }}\n"))
+            .collect();
+        writeln!(out, "pub trait {n}_Labels {{\n{signatures}}}\n\nimpl {n}_Labels for Vec<{n}Locals> {{\n{bodies}}}\n\n").unwrap();
+    }
 
     writeln!(out, "fn location_{n}(pc: u32) -> &'static str {{\n    match pc {{").unwrap();
     for (id, b) in lowerer.blocks.iter().enumerate() {

@@ -524,6 +524,18 @@ fn forall_and_labels_are_sugar_for_iterators_and_label_methods() {
 }
 
 #[test]
+fn a_bare_label_reference_reaches_the_single_instance_of_an_unindexed_proc() {
+    let source = "shared x: u64 = 0;\n\
+        proc p { label started; label wrapped; }\n\
+        invariant one_starts: p.at(started) || p.at(wrapped);";
+    let (_, model) = compiles(source);
+    assert!(
+        model.contains("impl p_Labels for Vec<pLocals>"),
+        "the bare proc name must reach its single instance through the procs Vec:\n{model}"
+    );
+}
+
+#[test]
 fn clause_symbols_become_rust_operators() {
     let tokens = lexer::lex("a ≤ b ∧ ¬c ⇒ x.old ≠ x.new").unwrap();
     let mut olds = Vec::new();

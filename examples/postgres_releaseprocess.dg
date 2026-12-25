@@ -1,0 +1,555 @@
+// PostgreSQL's LockReleaseAll — the owner-exit path — modeled in Danger and checked
+// exhaustively in both atomicity modes.
+//
+// Source: src/backend/storage/lmgr/lock.c (PostgreSQL git master, December 2026). The
+// strong-lock transfer this exit interleaves with is modeled in full in
+// examples/postgres_fastpath.dg; the normal grant/wait/queue machinery is in
+// examples/postgres_lmgr.dg. This file sits between them: one backend exits (its
+// LockReleaseAll) while another takes and then releases a strong lock, so every shape the
+// release must survive — fast-path-held entries, entries transferred to the main table
+// mid-exit, and the strong-count gate the exit's own phase order opens while the strong lock
+// is still held — is reachable in both atomicity modes.
+//
+//   LockReleaseAll              lock.c:2339  two phases. Phase one walks the LOCALLOCK table
+//                                            (2367-2499): fast-path entries (proclock/lock
+//                                            == NULL, 2442) try FastPathUnGrantRelationLock
+//                                            (2465-2470); on failure — the lock was
+//                                            transferred — the fpInfoLock is dropped and
+//                                            LockRefindAndRelease runs (2478-2489); normal
+//                                            entries only set releaseMask (2494-2496). Every
+//                                            entry then runs RemoveLocalLock (2499), which
+//                                            decrements the strong-relations count when the
+//                                            LOCALLOCK holds a unit (1536-1545). Phase two
+//                                            walks the partitions (2511-2596): per PROCLOCK
+//                                            every releaseMask bit is UnGrantLock'd
+//                                            (2577-2584) and CleanUpLock'd (2590).
+//   FastPathUnGrantRelationLock lock.c:2856  clears one mode bit of the matching-rel slot
+//                                            (2865-2875); false ⇔ the bit was not there,
+//                                            which is exactly the transferred marker.
+//   LockRefindAndRelease        lock.c:3314  re-finds the LOCK (3351-3355) and PROCLOCK
+//                                            (3358-3367) under the partition lock — PANIC
+//                                            guards (3352, 3361) if either is missing — and
+//                                            double-checks holdMask before releasing
+//                                            (3369-3378): a mismatch logs a WARNING and
+//                                            releases nothing. UnGrantLock + CleanUpLock
+//                                            then run (3383-3390).
+//   FastPathTransferRelationLocks lock.c:2892 the strong-locker's opening move: walk every
+//                                            backend's slots under its fpInfoLock (2914),
+//                                            the partition lock inside (2952), grant every
+//                                            matching mode bit into LOCK/PROCLOCK and clear
+//                                            it (2953-2972), break after the first matching
+//                                            slot (2975).
+//   BeginStrongLockAcquire      lock.c:1867  fetch-add of the count (1873) before the walk: the
+//                                            gate the fast-path grant reads inside
+//                                            fpInfoLock (lock.c:1036-1041) must be open for
+//                                            any weak grant that coexists with a strong hold.
+//   RemoveLocalLock             lock.c:1522  the flagged LOCALLOCK's unit goes with the entry
+//                                            (1536-1545); nothing else in this model's scope.
+//
+// The two-phase ordering is this model's reason to exist: phase one can strip the strong count
+// (RemoveLocalLock at 2499) while the strong LOCK row still holds its grant, and only phase two
+// ungrants it. Between the two, the fast-path grant gate (lock.c:1039-1041) reads zero and lets
+// a weak grant land that conflicts with the still-live strong hold. window_witnessed pins that
+// every such state sits exactly inside that window (the count is down, the grant is up, the
+// strong locker stands at the window_open label); settled_end states the room is clean once
+// both processes finish; and the design relies on every later strong locker re-running the
+// transfer (Begin → walk, 1873 → 2892) before it can grant, which pulls anything the window let
+// in back into the visible table — exactly what fired the shipped skip_transfer variant.
+//
+// What the port omits, and why each omission stays outside the checked core:
+//   - wait queues: no modeled acquire queues; the strong conflicts test takes the abort side
+//     when chosen (lock.c:1162-1207). The queue core is examples/postgres_lmgr.dg's.
+//   - VXID cleanup (2362-2366), the session-lock owner shuffle (2386-2412), and the
+//     allLocks/releaseMask distinctions beyond what phase two needs (releaseMask becomes
+//     holdMask in allLocks, 2558-2559): release ownership here is per-process.
+//   - the strong locker's own slot region: it only ever requests modes above ShareUpdate-
+//     ExclusiveLock, which never take the fast path (lock.c:266-268), so it stays empty.
+//   - the exiter's entries are weak modes only (1..3), so phase one always takes the fast-path
+//     branch; the EligibleForRelationFastPath PANIC guard (2447-2450) is true by construction.
+//   - the weak fall-through to the shared table (lock.c:1066-1099), as in fastpath.dg:60-63.
+//
+// Ordering note on LOCALLOCK counts: RemoveLocalLock drops the count after the ungrant in the
+// source (2467 → 2499), but nothing outside its owner can observe the LOCALLOCK between the
+// two, so the model decrements the count first and keeps refind_witness unconditioned
+// (fastpath.dg's LockRelease modeling makes the same count-first choice at 451-454,
+// citing lock.c:2223-2226).
+//
+// Sizing notes:
+//   - one exiter, one strong locker, two relations, two fast-path slots, one main-table
+//     partition (the same collapse fastpath.dg documents at its lock.c:1100-1102 note),
+//     strong hash partitions modeled at 2 of 1024.
+//
+//   danger check examples/postgres_releaseprocess.dg    unbounded exhaustive exploration
+//   danger test  examples/postgres_releaseprocess.dg    both atomicity modes + both variants
+
+// ---- modeling constants -----------------------------------------------------------------------
+
+const NONE: i64 = -1;
+const SLOTS: u64 = 2;     // FP_LOCK_SLOTS_PER_GROUP at model scale (real: 16, proc.h:103)
+const NUM_RELS: u64 = 2;  // the two relation OIDs the processes choose from
+
+// ---- indexes ----------------------------------------------------------------------------------
+
+fn gi(r: u64, m: u64) -> usize { (r * 8 + m - 1) as usize }      // per (rel, mode) counters
+fn hj(r: u64, owner: u64) -> usize { (r * 3 + owner) as usize }  // per (rel, owner) hold masks:
+                                                                 //   owner 0 = strong locker
+                                                                 //   owner 2 = the exiter
+fn li(owner: u64, r: u64, m: u64) -> usize { (owner * 16 + r * 8 + m - 1) as usize }
+                                                                 // local_counts entry per
+                                                                 // (owner, rel, mode)
+
+// lock.c:303-307, modeled at 2 partitions instead of 1024; 49157 odd: rel 0 → 0, rel 1 → 1.
+fn strong_part(rel: u64) -> u64 { (rel * 49157) % 2 }
+
+// fpLockBits' per-slot 3-bit mode field (lock.c:244-254): weak mode m lives in bit m - 1.
+fn weak_mask(m: u64) -> u64 { if m >= 1 && m <= 3 { 1u64 << (m - 1) } else { 0 } }
+
+// lock.c:68-108 LockConflicts[] verbatim (same table examples/postgres_fastpath.dg:126 copies).
+fn conflict_tab(mode: u64) -> u64 {
+    match mode {
+        1 => 1 << 8,                                       // AccessShareLock: only AEX
+        2 => (1 << 7) | (1 << 8),                          // RowShareLock: EX, AEX
+        3 => (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),    // RowExclusiveLock: S, SRE, EX, AEX
+        4 => (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),  // SUE: self, S, SRE, EX, AEX
+        5 => (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 8),  // Share: RX, SUE, SRE, EX, AEX
+        6 => (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),   // SRE: + self
+        7 => (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8), // EX
+        8 => 0b111111110 | (1 << 8),                       // AccessExclusive: everything, self
+        _ => 0,
+    }
+}
+
+// ---- the fast-path side: the exiter's slot region under its fpInfoLock ------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Slots {
+    rel: [u64; 2],         // fpRelId[slot]: 0 = empty, else the modeled OID + 1
+    bits: [u64; 2],        // fpLockBits[slot]: the slot's 3-bit mode field
+    use_count: u64,        // FastPathLocalUseCounts of this backend (lock.c:179)
+}
+
+shared fp_exit: Mutex<Slots> level 2 = Slots { rel: [0; 2], bits: [0; 2], use_count: 0 };
+
+// ---- the strong-lock counts and the strong locker's holder flag -------------------------------
+// FastPathStrongRelationLocks (lock.c:309) and LOCALLOCK.holdsStrongLockCount (lock.c:932).
+// strong_held is the invariant's witness site: the model moves it before the count unit
+// leaves, so strong_count_justified needs no mid-RemoveLocalLock exception — the real flag is
+// a private LOCALLOCK bit (lock.c:932), unobservable from outside its owner either way.
+
+shared strong_counts: [u64; 2] = [0, 0];
+shared strong_held: [i64; 1] = [NONE];
+
+// the exit window in state form: true from the strong locker's phase-one count decrement until
+// its phase-two ungrant. RemoveLocalLock (lock.c:1536-1545) strips the count in the middle of
+// LockReleaseAll while the grant lives on until 2577-2584; the window invariants exempt states
+// carrying this marker so the exemption tracks the program counter faithfully in both
+// atomicity modes (a label cannot, because fine steps land between the individual ops).
+shared window_open: bool = false;
+
+// ---- the main lock table, one partition -------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Part {
+    granted: [u64; 16],    // LOCK.granted[mode] per (rel, mode)
+    requested: [u64; 16],  // LOCK.requested[mode] per (rel, mode)
+    grant_mark: [u64; 2],  // LOCK.grantMask per rel
+    hold: [u64; 6],        // PROCLOCK.holdMask per (rel, owner), index hj()
+}
+
+shared part: Mutex<Part> level 1 = Part {
+    granted: [0; 16],
+    requested: [0; 16],
+    grant_mark: [0, 0],
+    hold: [0; 6],
+};
+
+// ---- the locallock table ----------------------------------------------------------------------
+// LOCALLOCK.nLocks per (owner, rel, mode) — plain shared storage only the owner writes, under
+// the same lock its adjacent shared change runs (lock.c:1052 / 2223).
+
+shared local_counts: [u64; 32] = [0; 32];
+
+// ---- the fast-path slot ops (pure; the caller holds the fpInfoLock region) --------------------
+
+// FastPathGrantRelationLock (lock.c:2813-2849): set the mode bit on a matching-rel slot or
+// occupy the first empty one, bumping the use count (2843); no room means no grant (2847-2848).
+fn fp_grant_slot(g: &mut Slots, rel: u64, mode: u64) -> bool {
+    let mut hit: u64 = SLOTS;
+    let mut blank: u64 = SLOTS;
+    for ss in 0..SLOTS {
+        let s = ss as usize;
+        if g.bits[s] == 0 {
+            blank = ss;
+        } else if g.rel[s] == rel + 1 {
+            hit = ss;
+        }
+    }
+    if hit < SLOTS {
+        g.bits[hit as usize] |= weak_mask(mode);
+        true
+    } else if blank < SLOTS {
+        g.rel[blank as usize] = rel + 1;
+        g.bits[blank as usize] = weak_mask(mode);
+        g.use_count += 1;
+        true
+    } else {
+        false
+    }
+}
+
+// FastPathUnGrantRelationLock (lock.c:2856-2883): clear the mode bit when the slot matches and
+// recount the use count from the resulting bits (2865-2881). false ⇔ no matching bit, which in
+// the release path is exactly the transferred marker (lock.c:2442).
+fn fp_drop_slot(g: &mut Slots, rel: u64, mode: u64) -> bool {
+    let mut result: bool = false;
+    g.use_count = 0;
+    for ss in 0..SLOTS {
+        let s = ss as usize;
+        if g.rel[s] == rel + 1 && (g.bits[s] & weak_mask(mode)) != 0 {
+            g.bits[s] &= !weak_mask(mode);
+            result = true;
+        }
+        if g.bits[s] != 0 {
+            g.use_count += 1;
+        }
+    }
+    result
+}
+
+// UnGrantLock (lock.c:1725-1769) for one mode of one PROCLOCK plus the grantMask maintenance,
+// minus the waiter scan (no modeled waiters; the queue core lives in postgres_lmgr.dg). Only
+// valid with the mode's holdMask bit set — LockRefindAndRelease double-checks exactly that
+// before releasing (lock.c:3369-3378).
+fn drop_table_bit(g: &mut Part, r: u64, m: u64, owner: u64) {
+    let ir = gi(r, m);
+    g.requested[ir] -= 1;
+    g.granted[ir] -= 1;
+    if g.granted[ir] == 0 {
+        g.grant_mark[r as usize] &= !(1u64 << m);
+    }
+    g.hold[hj(r, owner)] &= !(1u64 << m);
+}
+
+// ---- the exiter -------------------------------------------------------------------------------
+// One transaction holding up to two weak locks entirely via the fast path, then the owner exit:
+// phase one of LockReleaseAll over each LOCALLOCK entry (fast drop, or the LockRefindAndRelease
+// fallback for entries another strong locker transferred), phase two is the table-side drop.
+
+proc exiting {
+    // ---- two LockAcquireExtended attempts, the fast-path arm only (lock.c:1022-1064) --------
+    let rel_a: u64 = choose(0..NUM_RELS);
+    let mode_a: u64 = choose(1..4);   // modes 1..3: EligibleForRelationFastPath
+    let ir_a: usize = gi(rel_a, mode_a);
+    let il_a: usize = li(1, rel_a, mode_a);
+    let sp_a: usize = strong_part(rel_a) as usize;
+    let mut got_a: bool = false;
+    lock f = fp_exit {
+        // lock.c:1036-1041: the strong gate and the slot grant share the fpInfoLock region
+        let sc: u64 = load strong_counts[sp_a];
+        if sc == 0 && f.use_count < SLOTS {
+            if fp_grant_slot(f, rel_a, mode_a) {
+                fetch local_counts[il_a] += 1;   // GrantLockLocal (lock.c:1052)
+                got_a = true;
+            }
+        }
+    }
+    label pair_a_done;
+
+    // The second entry: a different pair or the same tag again. The real locallock table has
+    // one row per tag and the second acquire raises its nLocks (lock.c:975-982), so the exit
+    // scan must not visit one tag twice — the C's RemoveLocalLock drops the whole entry
+    // (lock.c:2499), and got_b stays false for the merged shape.
+    let rel_b: u64 = choose(0..NUM_RELS);
+    let mode_b: u64 = choose(1..4);
+    let il_b: usize = li(1, rel_b, mode_b);
+    let sp_b: usize = strong_part(rel_b) as usize;
+    let merged: bool = (rel_a == rel_b) && (mode_a == mode_b);
+    let mut got_b: bool = false;
+    if !merged {
+        lock f = fp_exit {
+            let sc: u64 = load strong_counts[sp_b];
+            if sc == 0 && f.use_count < SLOTS {
+                if fp_grant_slot(f, rel_b, mode_b) {
+                    fetch local_counts[il_b] += 1;
+                    got_b = true;
+                }
+            }
+        }
+    }
+    label pair_b_done;
+
+    // ---- LockReleaseAll, phase one: the LOCALLOCK scan (lock.c:2367-2499) --------------------
+    label exit_start;
+    if got_a && !forget_entry {
+        // lock.c:2459-2467: FastPathUnGrantRelationLock under this process's fpInfoLock. The
+        // LOCALLOCK dies with its count first (2499's RemoveLocalLock; see the header's
+        // ordering note) so refind_witness stays true through every step.
+        let mut dropped: bool = false;
+        lock f = fp_exit {
+            fetch local_counts[il_a] -= 1;
+            dropped = fp_drop_slot(f, rel_a, mode_a);
+        }
+        if dropped {
+            label entry_a_fast;
+        } else {
+            // lock.c:2478-2489: transferred — the fpInfoLock is back (fine mode separates the
+            // regions), then LockRefindAndRelease (lock.c:3314) under the partition lock. The
+            // holdMask double-check (3369-3378) releases only a real hold; refind_witness
+            // asserts the row is there whenever the transferred branch can be taken.
+            lock g = part {
+                if (g.hold[hj(rel_a, 2)] >> mode_a) & 1 == 1 {
+                    drop_table_bit(g, rel_a, mode_a, 2);
+                }
+            }
+            label entry_a_table;
+        }
+    } else {
+        label entry_a_skipped;
+    }
+
+    if got_b && !forget_entry {
+        let mut dropped: bool = false;
+        lock f = fp_exit {
+            fetch local_counts[il_b] -= 1;
+            dropped = fp_drop_slot(f, rel_b, mode_b);
+        }
+        if dropped {
+            label entry_b_fast;
+        } else {
+            lock g = part {
+                if (g.hold[hj(rel_b, 2)] >> mode_b) & 1 == 1 {
+                    drop_table_bit(g, rel_b, mode_b, 2);
+                }
+            }
+            label entry_b_table;
+        }
+    } else {
+        label entry_b_merged;
+    }
+    label exit_done;   // both LOCALLOCK entries are gone (the forget_entry variant says no)
+}
+
+// ---- the strong locker ------------------------------------------------------------------------
+// LockAcquireExtended's strong arm (lock.c:1072-1093) through strong-path transfer, then its
+// own owner exit through ReleaseAll's two phases. abort_soon drops the acquire at the
+// shared-table conflicts test (lock.c:1162-1207) instead of granting.
+
+proc strongest {
+    let rel: u64 = choose(0..NUM_RELS);
+    let mode: u64 = choose(5..9);      // modes 5..8: ConflictsWithRelationFastPath
+    let ir: usize = gi(rel, mode);
+    let il: usize = li(0, rel, mode);
+    let sp: usize = strong_part(rel) as usize;
+    let abort_soon: bool = choose(0..2) == 0;
+
+    // BeginStrongLockAcquire (lock.c:1873): the unit is in before any transfer runs
+    store strong_held[0] = strong_part(rel) as i64;
+    fetch strong_counts[sp] += 1;
+
+    // FastPathTransferRelationLocks (lock.c:2892-2980) over the only populated region — the
+    // exiter's. Grant every matching mode bit into LOCK/PROCLOCK for owner 2 and clear it.
+    lock f = fp_exit {
+        for ss in 0..SLOTS {
+            let s = ss as usize;
+            if f.rel[s] == rel + 1 && f.bits[s] != 0 {
+                // the partition lock inside fpInfoLock (lock.c:2952)
+                lock g = part {
+                    for m in 1..4 {
+                        if (f.bits[s] >> (m - 1)) & 1 == 1 {
+                            // SetupLockInTable + GrantLock (lock.c:2961-2970)
+                            g.requested[gi(rel, m as u64)] += 1;
+                            g.granted[gi(rel, m as u64)] += 1;
+                            g.grant_mark[rel as usize] |= 1u64 << m;
+                            g.hold[hj(rel, 2)] |= 1u64 << m;
+                            // FAST_PATH_CLEAR_LOCKMODE (lock.c:2970)
+                            f.bits[s] &= !(1u64 << (m - 1));
+                        }
+                    }
+                }
+                // lock.c:2975: the first matching slot suffices
+                break;
+            }
+        }
+    }
+    label transfer_done;
+
+    // ---- the shared-table acquisition itself (lock.c:1100-1316) ------------------------------
+    let mut granted_ok: bool = false;
+    lock g = part {
+        g.requested[ir] += 1;              // SetupLockInTable (lock.c:1113-1114)
+        // found_conflict + LockCheckConflicts (lock.c:1140-1144, 1572-1630), no waiters here
+        let own: u64 = g.hold[hj(rel, 0)];
+        let mut conflicts: u64 = 0;
+        for m in 1..9 {
+            if (conflict_tab(mode) >> m) & 1 == 1 {
+                conflicts += g.granted[gi(rel, m)];
+                if (own >> m) & 1 == 1 && g.granted[gi(rel, m)] > 0 {
+                    conflicts -= 1;
+                }
+            }
+        }
+        if conflicts > 0 && abort_soon {
+            // the error side of WaitOnLock (lock.c:1162-1207): AbortStrongLockAcquire
+            // (1892-1907) plus the Setup undo; the empty proclock leaves holdMask alone
+            fetch strong_counts[sp] -= 1;
+            store strong_held[0] = NONE;
+            g.requested[ir] -= 1;
+            label strong_aborted;
+        } else {
+            // GrantLock (lock.c:1149, 1702-1713) — the count stays up for the hold
+            g.granted[ir] += 1;
+            g.grant_mark[rel as usize] |= 1u64 << mode;
+            g.hold[hj(rel, 0)] |= 1u64 << mode;
+            fetch local_counts[il] += 1;   // GrantLockLocal (lock.c:1292)
+            granted_ok = true;
+            label strong_granted;
+        }
+    }
+
+    // ---- LockReleaseAll over this entry: phase one, then phase two ---------------------------
+    label exit_start;
+    if granted_ok {
+        // phase one (lock.c:2494-2499): releaseMask set, RemoveLocalLock — the flagged
+        // LOCALLOCK dies and its strong-count unit (lock.c:1536-1545) leaves while the LOCK
+        // row still holds the grant. The marker rises before the count, so every fine step
+        // between the decrement and the ungrant is already inside the window.
+        fetch local_counts[il] -= 1;
+        store window_open = true;
+        fetch strong_counts[sp] -= 1;       // the gate (lock.c:1039-1041) goes dark here
+        store strong_held[0] = NONE;
+        // phase two (lock.c:2550-2596): the partition walk ungrants the marked mode
+        lock g = part {
+            drop_table_bit(g, rel, mode, 0);
+        }
+        store window_open = false;
+    }
+    label phase2_done;
+}
+
+// ---- the property pack ------------------------------------------------------------------------
+
+// the slot region's mode bits as one mask for one relation
+fn slots_mask_on_rel(r: u64, rid0: u64, b0: u64, rid1: u64, b1: u64) -> u64 {
+    (if rid0 == r + 1 { b0 } else { 0 }) | (if rid1 == r + 1 { b1 } else { 0 })
+}
+
+// whether a mask of fast-path mode bits conflicts with a held-mode mask: some set bit w whose
+// conflict table has a bit set in `hold`. Weak modes never conflict with each other (every
+// conflict_tab(w), w in 1..3, has no bit in 1..3), so all fast-vs-hold comparisons only care
+// about strong holds.
+fn mask_conflicts_with_bits(bits: u64, hold: u64) -> bool {
+    let mut conflicting: u64 = 0;
+    for w in 1..4 {
+        if (bits >> (w - 1)) & 1 == 1 {
+            conflicting |= conflict_tab(w) & hold;
+        }
+    }
+    conflicting != 0
+}
+
+// LockRefindAndRelease's PANIC guards as state conditions (lock.c:3351-3367): while a LOCALLOCK
+// still counts a mode, that hold lives either in the slot (fast) or in the table (transferred)
+// — never nowhere, so the re-find can never fail.
+invariant refind_witness:
+    forall r in 0..NUM_RELS {
+        forall w in 1..4 {
+            !(local_counts[li(1, r, w)] > 0)
+                || (((fp_exit.rel[0] == r + 1) && ((fp_exit.bits[0] >> (w - 1)) & 1 == 1))
+                    || ((fp_exit.rel[1] == r + 1) && ((fp_exit.bits[1] >> (w - 1)) & 1 == 1))
+                    || ((part.hold[hj(r, 2)] >> w) & 1 == 1))
+        }
+    };
+
+// every holdMask bit is a granted mode: nothing releases a mode the table never granted — the
+// contract LockRefindAndRelease double-checks before releasing (lock.c:3369-3378) and the
+// allLocks path keeps phase two honest about (lock.c:2561).
+invariant hold_has_grant:
+    forall r in 0..NUM_RELS {
+        (part.hold[hj(r, 0)] & !part.grant_mark[r as usize]) == 0
+            && (part.hold[hj(r, 2)] & !part.grant_mark[r as usize]) == 0
+    };
+
+// every mid-run state where a fast-path bit conflicts with a main-table hold sits strictly
+// inside the strong locker's two-phase exit window (lock.c:2499 → 2577-2584): the count is
+// down but the grant is still live. Outside that window the grant gate (lock.c:1039-1041)
+// stays closed and the transfer protocol (Begin → walk, 1873 → 2892) keeps both sides visible.
+invariant window_witnessed:
+    forall r in 0..NUM_RELS {
+        !mask_conflicts_with_bits(slots_mask_on_rel(r, fp_exit.rel[0], fp_exit.bits[0], fp_exit.rel[1], fp_exit.bits[1]),
+                                  part.hold[hj(r, 0)])
+            || window_open
+    };
+
+// the strong-count bargain, window-conditioned: a strong grant in the table keeps its
+// partition's count up except inside the exit window (Finish does not decrement, 1882-1886;
+// RemoveLocalLock does, 1536-1545 — phase one beats phase two to the count), and a nonzero
+// count always has its flagged LOCALLOCK around (the model moves the flag first, see the
+// strong_held header note; the stale_count variant of fastpath.dg breaks the same bargain).
+invariant strong_covers_strong:
+    forall r in 0..NUM_RELS {
+        forall m in 5..9 {
+            !(((part.grant_mark[r as usize] >> m) & 1) == 1)
+                || (strong_counts[strong_part(r) as usize] > 0)
+                || window_open
+        }
+    }
+    && forall k in 0..2 {
+        !(strong_counts[k as usize] > 0)
+            || (strong_held[0] == k as i64)
+    };
+
+// every fast-path slot bit that conflicts with a strong lock has been transferred into the
+// table — the slot cleared and its grants visible (lock.c:2953-2972) — again except inside the
+// exit window, where the sneaked grant sits in the slots facing the not-yet-released grant.
+invariant transfer_completeness:
+    forall r in 0..NUM_RELS {
+        forall m in 5..9 {
+            !(((part.grant_mark[r as usize] >> m) & 1) == 1) || (
+                !mask_conflicts_with_bits(slots_mask_on_rel(r, fp_exit.rel[0], fp_exit.bits[0], fp_exit.rel[1], fp_exit.bits[1]), conflict_tab(m))
+                || window_open
+            )
+        }
+    };
+
+// slot bookkeeping: the use count never sits below the occupied slots and every slot's bits
+// stay inside the 3-bit weak-mode field (lock.c:170-172's never-lower, lock.c:244-254's mask).
+invariant slot_counts:
+    fp_exit.use_count <= SLOTS
+        && ((if fp_exit.bits[0] != 0 { 1 } else { 0 }) + (if fp_exit.bits[1] != 0 { 1 } else { 0 })) <= fp_exit.use_count
+        && (fp_exit.bits[0] & !0b111) == 0
+        && (fp_exit.bits[1] & !0b111) == 0;
+
+// once both processes finish: every lock row is empty, every LOCALLOCK count zero, the fast
+// region empty, and no strong-count unit left. The forget_entry variant leaves a count set
+// — the fast-path guarantee lock.c:2530-2534 admits losing with a broken locallock table:
+// "This is not ideal."
+invariant settled_end:
+    !(exiting.at(exit_done) && strongest.at(phase2_done) && !window_open) || (
+        forall k in 0..32 { local_counts[k] == 0 }
+        && (part.hold[0] == 0) && (part.hold[1] == 0) && (part.hold[2] == 0)
+        && (part.hold[3] == 0) && (part.hold[4] == 0) && (part.hold[5] == 0)
+        && (fp_exit.bits[0] == 0) && (fp_exit.bits[1] == 0)
+        && (strong_counts[0] == 0) && (strong_counts[1] == 0)
+    );
+
+// the strong counts move one unit at a time, in both atomicity modes
+transition strong_counts_calm:
+    forall k in 0..2 {
+        (old.strong_counts[k as usize] == strong_counts[k as usize])
+            || (old.strong_counts[k as usize] + 1 == strong_counts[k as usize])
+            || (strong_counts[k as usize] + 1 == old.strong_counts[k as usize])
+    };
+
+// the owner exit always finishes: the exit scan moves from its start to a completed exit, and
+// the strong locker from a granted acquire to a completed release
+property exit_release_completes:
+    exiting.at(exit_start) leads_to exiting.at(exit_done);
+property strong_exit_completes:
+    strongest.at(strong_granted) leads_to strongest.at(phase2_done);
+
+variant forget_entry;      // the exit scan misses the second LOCALLOCK entry — the fast-path
+                           // guarantee lock.c:2530-2534 admits losing with a broken locallock
+                           // table: the entry survives a complete owner exit
+
+expect [] => pass;
+expect [forget_entry] => violates settled_end;
