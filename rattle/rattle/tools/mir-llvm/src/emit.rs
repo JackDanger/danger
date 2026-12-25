@@ -343,13 +343,19 @@ impl<'p> Module<'p> {
     fn instance_name(&self, instance: InstanceId) -> String {
         let (id, arguments) = &self.instance_list[instance.0];
         let name = self.program.functions.get(id).map(|(n, _)| n.as_str()).unwrap_or("?");
+        let mut h = 0xcbf29ce484222325u64 ^ *id;
+        h = h.wrapping_mul(0x100000001b3);
+        for &a in arguments {
+            h ^= self.terms.stable_hash(a);
+            h = h.wrapping_mul(0x100000001b3);
+        }
         if arguments.is_empty() {
-            format!("@\"{name}#{}\"", instance.0)
+            format!("@\"{name}#{h:016x}\"")
         } else {
             let shown: Vec<String> = arguments.iter().take(4).map(|&a| self.terms.describe(a)).collect();
             let shown = shown.join(",").replace('"', "'");
             let shown: String = shown.chars().take(80).collect();
-            format!("@\"{name}<{shown}>#{}\"", instance.0)
+            format!("@\"{name}<{shown}>#{h:016x}\"")
         }
     }
 
@@ -871,8 +877,9 @@ impl<'p> Module<'p> {
         if let Some(name) = self.tables.get(&witness) {
             return name.clone();
         }
+        let h = self.terms.stable_hash(witness);
         let shown: String = self.terms.describe(witness).replace('"', "'").chars().take(100).collect();
-        let name = format!("@\"table.{}:{shown}\"", self.tables.len());
+        let name = format!("@\"table.{h:016x}:{shown}\"");
         self.tables.insert(witness, name.clone());
         name
     }
@@ -2841,12 +2848,25 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                     extra: dyn_extra,
                     signature: signature.type_string(),
                 };
-                let count = self.module.dispatchers.len();
+                let mut dh = 0xcbf29ce484222325u64 ^ key.trait_id;
+                dh = dh.wrapping_mul(0x100000001b3) ^ (key.method as u64);
+                dh = dh.wrapping_mul(0x100000001b3) ^ key.part.map_or(u64::MAX, |p| p as u64);
+                for arg in &key.extra {
+                    let v = match arg {
+                        DynArg::Known(c) => self.module.terms.stable_hash(*c),
+                        DynArg::Table => 0x5555555555555555,
+                        DynArg::TablePart(p) => 0xaaaaaaaaaaaaaaaa ^ (*p as u64),
+                    };
+                    dh = (dh.wrapping_mul(0x100000001b3)) ^ v;
+                }
+                for &b in key.signature.as_bytes() {
+                    dh = (dh.wrapping_mul(0x100000001b3)) ^ (b as u64);
+                }
                 let name = self
                     .module
                     .dispatchers
                     .entry(key)
-                    .or_insert_with(|| (format!("@dispatch.{count}"), BTreeSet::new()))
+                    .or_insert_with(|| (format!("@dispatch.{dh:016x}"), BTreeSet::new()))
                     .0
                     .clone();
                 self.finish_call(target, &name, result, Some(table), texts)

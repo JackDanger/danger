@@ -6,6 +6,7 @@ and globals referenced across shards link cleanly with `ld.lld -r` or `cc`.
 """
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -14,6 +15,9 @@ DEF_HEAD_RE = re.compile(r"^(define|declare)\s+")
 GLOBAL_RE = re.compile(r"^(@(?:\"[^\"]+\"|[A-Za-z0-9_.$\-]+))\s*=\s*(.*)$")
 LINKAGE_RE = re.compile(r"^(?:internal|private)\s+")
 FUNC_NAME_RE = re.compile(r"(@(?:\"[^\"]+\"|[A-Za-z0-9_.$\-]+))\s*\(")
+SYM_REF_RE = re.compile(r"@(?:\"[^\"]+\"|[A-Za-z0-9_.$\-]+)")
+META_REF_RE = re.compile(r"!([0-9]+)\b")
+META_DEF_RE = re.compile(r"^!([0-9]+)\s*=")
 
 
 def strip_private_linkage(line: str) -> str:
@@ -125,42 +129,104 @@ def split_ir(input_path: str, out_dir: str, num_shards: int) -> None:
                     header.append(line)
 
     n = max(1, min(num_shards, max(1, len(funcs))))
-    chunk = (len(funcs) + n - 1) // n
     common_header = "".join(header)
-    all_func_decls = func_decls
-    common_footer = "".join(footer)
+
+    global_decl_map: dict[str, str] = {}
+    for d in globals_decls:
+        m = GLOBAL_RE.match(d)
+        if m:
+            global_decl_map[m.group(1)] = d
+
+    func_decl_map: dict[str, str] = {}
+    for d in func_decls:
+        m = FUNC_NAME_RE.search(d)
+        if m:
+            func_decl_map[m.group(1)] = d
+
+    attr_lines: list[str] = []
+    meta_defs: dict[str, str] = {}
+    for line in footer:
+        m = META_DEF_RE.match(line)
+        if m:
+            meta_defs[m.group(1)] = line
+        else:
+            attr_lines.append(line)
+    common_attrs = "".join(attr_lines)
+
+    # Bucket functions deterministically by symbol name so edits in one crate
+    # only perturb the shards holding changed functions.
+    buckets: list[list[tuple[str, list[str]]]] = [[] for _ in range(n)]
+    for idx, fn in enumerate(funcs):
+        m = FUNC_NAME_RE.search(fn[0])
+        name = m.group(1) if m else f"__anon_{idx}"
+        h = int.from_bytes(hashlib.blake2b(name.encode("utf-8", errors="surrogateescape"), digest_size=8).digest(), "little")
+        buckets[h % n].append((name, fn))
 
     print(
         f"shard-ll: header={len(header)} globals={len(globals_defs)} "
-        f"funcs={len(funcs)} shards={n}",
+        f"funcs={len(funcs)} shards={n}+globals",
         file=sys.stderr,
     )
 
+    def write_referenced_footer(out, refs_meta: set[str]) -> None:
+        out.write(common_attrs)
+        if refs_meta:
+            # Close transitive metadata references (e.g. !0 -> !1)
+            queue = list(refs_meta)
+            seen = set(refs_meta)
+            while queue:
+                mid = queue.pop()
+                line = meta_defs.get(mid)
+                if line:
+                    for sub in META_REF_RE.findall(line):
+                        if sub not in seen:
+                            seen.add(sub)
+                            queue.append(sub)
+            for mid in sorted(seen, key=int):
+                line = meta_defs.get(mid)
+                if line:
+                    out.write(line)
+
+    # Dedicated globals shard so global definitions don't bloat shard_00.
+    globals_path = os.path.join(out_dir, "shard_globals.ll")
+    globals_body = "".join(globals_defs)
+    defined_globals = set(global_decl_map.keys())
+    g_refs = set(SYM_REF_RE.findall(globals_body)) - defined_globals
+    with open(globals_path, "w", encoding="utf-8", errors="surrogateescape") as out:
+        out.write(common_header)
+        out.write(globals_body)
+        for sym in sorted(g_refs):
+            decl = func_decl_map.get(sym)
+            if decl:
+                out.write(decl)
+        write_referenced_footer(out, set(META_REF_RE.findall(globals_body)))
+
     for s in range(n):
-        start = s * chunk
-        end = min(len(funcs), start + chunk)
-        shard_funcs = funcs[start:end]
+        bucket = buckets[s]
+        if not bucket:
+            continue
+        bucket.sort(key=lambda pair: pair[0])
+        defined_names = {name for name, _ in bucket}
+        body_parts: list[str] = []
+        for _, fn in bucket:
+            body_parts.extend(fn)
+        body = "".join(body_parts)
+        refs = set(SYM_REF_RE.findall(body)) - defined_names
+        meta_refs = set(META_REF_RE.findall(body))
+
         shard_path = os.path.join(out_dir, f"shard_{s:02d}.ll")
         with open(shard_path, "w", encoding="utf-8", errors="surrogateescape") as out:
             out.write(common_header)
-            if s == 0:
-                out.writelines(globals_defs)
-            else:
-                out.writelines(globals_decls)
-            for fn in shard_funcs:
-                out.writelines(fn)
-            # Emit declare lines only for functions not defined in this shard.
-            defined_names = set()
-            for fn in shard_funcs:
-                m = FUNC_NAME_RE.search(fn[0])
-                if m:
-                    defined_names.add(m.group(1))
-            for d in all_func_decls:
-                m = FUNC_NAME_RE.search(d)
-                if m and m.group(1) in defined_names:
-                    continue
-                out.write(d)
-            out.write(common_footer)
+            for sym in sorted(refs):
+                gdecl = global_decl_map.get(sym)
+                if gdecl:
+                    out.write(gdecl)
+            out.write(body)
+            for sym in sorted(refs):
+                fdecl = func_decl_map.get(sym)
+                if fdecl:
+                    out.write(fdecl)
+            write_referenced_footer(out, meta_refs)
 
 
 def main() -> None:

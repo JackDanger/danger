@@ -23,9 +23,15 @@ pub type Environment = Rc<Vec<Option<Concrete>>>;
 pub struct Terms<'p> {
     pub program: &'p Program,
     nodes: Vec<Node>,
+    hashes: Vec<u64>,
     handles: HashMap<Node, Concrete>,
     impl_environments: HashMap<(ItemId, Vec<Concrete>), Environment>,
     type_environments: HashMap<(ItemId, Vec<Concrete>), Environment>,
+}
+
+fn fnv_mix(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(0x100000001b3)
 }
 
 impl<'p> Terms<'p> {
@@ -33,6 +39,7 @@ impl<'p> Terms<'p> {
         Terms {
             program,
             nodes: Vec::new(),
+            hashes: Vec::new(),
             handles: HashMap::new(),
             impl_environments: HashMap::new(),
             type_environments: HashMap::new(),
@@ -43,10 +50,58 @@ impl<'p> Terms<'p> {
         if let Some(&handle) = self.handles.get(&node) {
             return handle;
         }
+        let h = self.compute_hash(&node);
         let handle = self.nodes.len() as Concrete;
         self.nodes.push(node.clone());
+        self.hashes.push(h);
         self.handles.insert(node, handle);
         handle
+    }
+
+    fn compute_hash(&self, node: &Node) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        match node {
+            Node::Scalar(ty) => {
+                h = fnv_mix(h, 1);
+                let tag: u64 = match ty {
+                    Ty::Unit => 1,
+                    Ty::Bool => 2,
+                    Ty::Usize => 3,
+                    Ty::Isize => 4,
+                    Ty::RawPointer => 5,
+                    Ty::NonNull => 6,
+                    Ty::Int(i) => 10 + (*i as u64),
+                    Ty::Float(f) => 40 + (*f as u64),
+                    Ty::MaybeNan(f) => 60 + (*f as u64),
+                    Ty::Term(t) => 100 + (*t as u64),
+                };
+                fnv_mix(h, tag)
+            }
+            Node::Array(elem, len) => fnv_mix(fnv_mix(fnv_mix(h, 2), self.hashes[*elem as usize]), *len),
+            Node::Simd(elem, len) => fnv_mix(fnv_mix(fnv_mix(h, 3), self.hashes[*elem as usize]), *len),
+            Node::MaybeUninit(inner) => fnv_mix(fnv_mix(h, 4), self.hashes[*inner as usize]),
+            Node::Const(v) => fnv_mix(fnv_mix(h, 5), *v),
+            Node::Named(id, args) => {
+                h = fnv_mix(fnv_mix(h, 6), *id);
+                h = fnv_mix(h, args.len() as u64);
+                for &a in args {
+                    h = fnv_mix(h, self.hashes[a as usize]);
+                }
+                h
+            }
+            Node::Witness(id, args) => {
+                h = fnv_mix(fnv_mix(h, 7), *id);
+                h = fnv_mix(h, args.len() as u64);
+                for &a in args {
+                    h = fnv_mix(h, self.hashes[a as usize]);
+                }
+                h
+            }
+        }
+    }
+
+    pub fn stable_hash(&self, handle: Concrete) -> u64 {
+        self.hashes[handle as usize]
     }
 
     pub fn node(&self, handle: Concrete) -> &Node {

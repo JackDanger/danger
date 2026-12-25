@@ -112,7 +112,7 @@ if [ "$hosted" = true ]; then
   shards=${SHARDS:-0}
   ll_bytes=$(wc -c < "$output.ll" | tr -d ' ')
   if [ "$shards" -eq 0 ] && [ "$ll_bytes" -gt 104857600 ]; then
-    shards=32
+    shards=64
   fi
   if [ "$shards" -gt 1 ]; then
     shard_dir="$output.shards"
@@ -122,11 +122,34 @@ if [ "$hosted" = true ]; then
     shard_opt=$opt
     [ "$shard_opt" = 3 ] && shard_opt=2
     jobs=${PARALLEL:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}
+    shard_cache=${DANGER_SHARD_CACHE:-$HOME/.cache/danger/llvm-shards}
+    mkdir -p "$shard_cache"
+    clang_ver=$("$clang" --version | head -n 1)
+    cache_salt="$clang_ver|$triple|${program_machine[*]}|-O$shard_opt"
+    hits_file="$shard_dir/hits"
+    misses_file="$shard_dir/misses"
+    : > "$hits_file"
+    : > "$misses_file"
     printf '%s\0' "$shard_dir"/ll/shard_*.ll | xargs -0 -n 1 -P "$jobs" bash -c '
       src=$1
       base=$(basename "${src%.ll}")
-      "'"$clang"'" --target="'"$triple"'" '"${program_machine[*]}"' -O"'"$shard_opt"'" -fPIC -c "$src" -o "'"$shard_dir"'/obj/$base.o"
+      out_obj="'"$shard_dir"'/obj/$base.o"
+      key=$( (printf "%s\n" "'"$cache_salt"'"; cat "$src") | sha256sum | cut -d" " -f1 )
+      cached="'"$shard_cache"'/$key.o"
+      if [ -f "$cached" ]; then
+        cp -f "$cached" "$out_obj"
+        echo 1 >> "'"$hits_file"'"
+      else
+        tmp="$cached.tmp.$$"
+        "'"$clang"'" --target="'"$triple"'" '"${program_machine[*]}"' -O"'"$shard_opt"'" -fPIC -c "$src" -o "$tmp"
+        mv -f "$tmp" "$cached"
+        cp -f "$cached" "$out_obj"
+        echo 1 >> "'"$misses_file"'"
+      fi
     ' _
+    hits=$(wc -l < "$hits_file" | tr -d ' ')
+    misses=$(wc -l < "$misses_file" | tr -d ' ')
+    echo "shard-cache: hits=$hits misses=$misses total=$((hits + misses))" >&2
     "$clang" --target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -fPIC -fno-stack-protector -c "$here/runtime/hosted.c" -o "$output.hosted.o"
     "$lld" -r "$shard_dir"/obj/shard_*.o "$output.hosted.o" -o "$output"
     rm -rf "$shard_dir"
