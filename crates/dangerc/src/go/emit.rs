@@ -236,7 +236,7 @@ pub fn generate(program: &Program, symbols: &Symbols, opts: &EmitOptions<'_>) ->
                 let len_expr = translate_expr_prefixed(len, &enums, &prefixed_consts, &prefix, &mut imports);
                 writeln!(body, "\t{} [{}]{}", s.name, len_expr, aty).unwrap();
             }
-            SharedKind::Mutex { inner } => {
+            SharedKind::Mutex { inner, .. } => {
                 let gty = go_type(&render_tokens_raw(inner));
                 writeln!(body, "\t{}_mu sync.Mutex", s.name).unwrap();
                 if lock_waits.contains(&s.name) {
@@ -772,7 +772,7 @@ impl GoProcEmitter<'_> {
                 }
             }
 
-            StmtKind::Lock { guard, lock, until, body } => {
+            StmtKind::Lock { guard, lock, until, body, .. } => {
                 self.line("{");
                 self.depth += 1;
                 self.line(&format!("g.{lock}_mu.Lock()"));

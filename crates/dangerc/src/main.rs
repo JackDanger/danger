@@ -17,6 +17,7 @@ mod lexer;
 mod model;
 mod facts;
 mod flow;
+mod fields;
 mod fold;
 mod native;
 mod reduction;

@@ -1,0 +1,77 @@
+variant publish_early;
+variant skip_lock;
+
+param CAP: usize = 2;
+param ITEMS: u64 = 3;
+
+struct Queue {
+    #[align(64)]
+    pub head: Atomic<u64>,
+    #[align(64)]
+    pub tail: AtomicU64,
+    closed: Atomic<bool>,
+    counts: [Atomic<u64>; 2],
+    sum: Mutex<(u64, u64)>,
+}
+
+struct Slot {
+    seq: Atomic<u64>,
+    value: Atomic<u64>,
+}
+
+shared q: Queue = Queue {
+    head: Atomic::new(0),
+    tail: AtomicU64::new(0),
+    closed: Atomic::new(false),
+    counts: [Atomic::new(0), Atomic::new(0)],
+    sum: Mutex::new((0, 0)),
+};
+shared slots: [Slot; CAP] = |k| Slot { seq: Atomic::new(k as u64), value: Atomic::new(0) };
+
+fn slot_of(pos: u64) -> usize { (pos % CAP as u64) as usize }
+
+fn push(value: u64) {
+    let pos = load q.tail;
+    let _ = load slots[slot_of(pos)].seq until |s| s == pos;
+    if publish_early { store slots[slot_of(pos)].seq = pos + 1; }
+    store slots[slot_of(pos)].value = value;
+    if !publish_early { store slots[slot_of(pos)].seq = pos + 1; }
+    store q.tail = pos + 1;
+}
+
+fn pop() -> u64 {
+    let pos = load q.head;
+    let _ = load slots[slot_of(pos)].seq until |s| s == pos + 1;
+    let value = load slots[slot_of(pos)].value;
+    store slots[slot_of(pos)].seq = pos + CAP as u64;
+    store q.head = pos + 1;
+    value
+}
+
+fn count(who: usize, value: u64) {
+    fetch q.counts[who] += 1;
+    if skip_lock { return; }
+    lock g = q.sum { g.0 += value; g.1 += 1; }
+}
+
+proc producer {
+    for n in 1u64..ITEMS + 1 { push(n); count(0, n); }
+    store q.closed = true;
+}
+
+proc consumer {
+    for n in 1u64..ITEMS + 1 {
+        let got = pop();
+        assert!(got == n, "expected {n} and got {got}");
+        count(1, got);
+    }
+    let _ = load q.closed until |c| c;
+    assert!(load q.counts[0] == ITEMS && load q.counts[1] == ITEMS);
+    lock g = q.sum { assert!(*g == (ITEMS * (ITEMS + 1), 2 * ITEMS), "the sum is {g:?}"); }
+}
+
+invariant order: q.head <= q.tail + 1 && forall k in 0..CAP { slots[k].seq <= ITEMS + CAP as u64 };
+
+expect [] => pass;
+expect [publish_early] => assertion;
+expect [skip_lock] => assertion;

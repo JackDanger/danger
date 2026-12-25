@@ -19,6 +19,8 @@ pub struct Symbols {
     pub atomics: BTreeMap<String, (String, bool)>,
     /// Each `Mutex` `shared` item: the type it protects and its level.
     pub mutexes: BTreeMap<String, (String, Option<u32>)>,
+    /// The `Mutex` items that are arrays of locks.
+    pub lock_arrays: BTreeSet<String>,
     pub auxes: BTreeMap<String, String>,
     pub params: BTreeMap<String, String>,
     pub consts: BTreeMap<String, String>,
@@ -88,6 +90,7 @@ fn symbols(program: &Program) -> Result<Symbols> {
         procs: BTreeMap::new(),
         atomics: BTreeMap::new(),
         mutexes: BTreeMap::new(),
+        lock_arrays: BTreeSet::new(),
         auxes: BTreeMap::new(),
         params: BTreeMap::new(),
         consts: BTreeMap::new(),
@@ -133,7 +136,10 @@ fn symbols(program: &Program) -> Result<Symbols> {
             SharedKind::AtomicArray { prim, .. } => {
                 symbols.atomics.insert(s.name.clone(), (prim.clone(), true));
             }
-            SharedKind::Mutex { inner } => {
+            SharedKind::Mutex { inner, len } => {
+                if len.is_some() {
+                    symbols.lock_arrays.insert(s.name.clone());
+                }
                 symbols.mutexes.insert(s.name.clone(), (render(inner), s.level));
             }
         }
@@ -881,11 +887,17 @@ impl Checker<'_> {
                 }
                 self.op(op, s.line)
             }
-            StmtKind::Lock { guard, lock, until, body } => {
+            StmtKind::Lock { guard, lock, index, until, body } => {
                 let Some((_, level)) = self.symbols.mutexes.get(lock) else {
                     return Err(Error::at(s.line, format!("`{lock}` is not a shared Mutex")));
                 };
-                if self.locks.iter().any(|h| h.lock == *lock) {
+                match (index, self.symbols.lock_arrays.contains(lock)) {
+                    (Some(_), false) => return Err(Error::at(s.line, format!("`{lock}` is not an array"))),
+                    (None, true) => return Err(Error::at(s.line, format!("`{lock}` is an array of locks: index it"))),
+                    (Some(index), true) => self.real(index)?,
+                    (None, false) => {}
+                }
+                if index.is_none() && self.locks.iter().any(|h| h.lock == *lock) {
                     return Err(Error::at(s.line, format!("`{lock}` is already locked here: it would deadlock")));
                 }
                 if let Some(outer) = self.locks.iter().filter_map(|h| h.level.map(|l| (l, &h.lock))).min() {

@@ -23,9 +23,17 @@ struct Block {
     boundary: bool,
     head: String,
     label: Option<String>,
-    guards: Vec<(String, String)>,
+    guards: Vec<Guard>,
     code: Vec<String>,
     term: Term,
+}
+
+/// A lock held while a block runs: the guard's name, the lock, and which element of an array.
+#[derive(Clone)]
+struct Guard {
+    name: String,
+    lock: String,
+    index: Option<String>,
 }
 
 /// A loop being lowered: where `break` and `continue` go, and how many locks were held outside it.
@@ -42,7 +50,7 @@ struct Lowerer<'a> {
     hoisted: &'a [Hoisted],
     prologues: Vec<String>,
     blocks: Vec<Block>,
-    guards: Vec<(String, String)>,
+    guards: Vec<Guard>,
     loops: Vec<Loop>,
     /// The code that forgets the value of each `match` being lowered, innermost last.
     matches: Vec<String>,
@@ -54,7 +62,7 @@ fn location_module(program: &Program) -> String {
     let mut base = String::from("0");
     for s in &program.shared {
         let count = match &s.kind {
-            SharedKind::AtomicArray { len, .. } => format!("({}) as usize", render(len)),
+            SharedKind::AtomicArray { len, .. } | SharedKind::Mutex { len: Some(len), .. } => format!("({}) as usize", render(len)),
             _ => "1".to_string(),
         };
         writeln!(out, "    pub fn {}(i: usize) -> usize {{ {base} + i }}", s.name).unwrap();
@@ -79,8 +87,9 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
     out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct Globals {\n");
     for s in &program.shared {
         match &s.kind {
-            SharedKind::Mutex { inner } => {
-                writeln!(out, "    pub {}: {},\n    pub {}__owner: Option<usize>,", s.name, render(inner), s.name).unwrap()
+            SharedKind::Mutex { inner, len } => {
+                let owner = gen::array_of("Option<usize>".into(), len);
+                writeln!(out, "    pub {0}: {1},\n    pub {0}__owner: {owner},", s.name, gen::array_of(render(inner), len)).unwrap()
             }
             SharedKind::Atomic { prim } if s.havoc => {
                 writeln!(out, "    pub {0}: {1},\n    pub {0}__written: std::collections::BTreeSet<{1}>,", s.name, prim).unwrap()
@@ -109,13 +118,14 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
     for s in &program.shared {
         let init = render(&s.init);
         let value = match &s.kind {
-            SharedKind::AtomicArray { len, .. } if s.init_by_index() => {
+            SharedKind::AtomicArray { len, .. } | SharedKind::Mutex { len: Some(len), .. } if s.init_by_index() => {
                 format!("std::array::from_fn::<_, {{ {} }}, _>(|__k| ({init})(__k))", render(len))
             }
             _ => init,
         };
         writeln!(out, "            {}: {value},", s.name).unwrap();
         match &s.kind {
+            SharedKind::Mutex { len: Some(len), .. } => writeln!(out, "            {}__owner: [None; {}],", s.name, render(len)).unwrap(),
             SharedKind::Mutex { .. } => writeln!(out, "            {}__owner: None,", s.name).unwrap(),
             SharedKind::Atomic { .. } if s.havoc => {
                 writeln!(out, "            {}__written: [{}].into_iter().collect(),", s.name, render(&s.init)).unwrap();
@@ -156,10 +166,13 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
         }
     }
 
-    out.push_str("fn __unlock(g: &mut Globals, lock: usize, __me: usize) {\n    match lock {\n");
+    // A lock's number is its position among the locks, plus their count for each element before it.
+    let locks = symbols.mutexes.len().max(1);
+    writeln!(out, "fn __unlock(g: &mut Globals, lock: usize, __me: usize) {{\n    match lock % {locks} {{").unwrap();
     for (k, name) in symbols.mutexes.keys().enumerate() {
-        let hb = if tracked { format!(" g.__hb.unlock(__me, loc::{name}(0));") } else { String::new() };
-        writeln!(out, "        {k} => {{ g.{name}__owner = None;{hb} }}").unwrap();
+        let (at, element) = if symbols.lock_arrays.contains(name) { (format!("[lock / {locks}]"), format!("lock / {locks}")) } else { (String::new(), "0".into()) };
+        let hb = if tracked { format!(" g.__hb.unlock(__me, loc::{name}({element}));") } else { String::new() };
+        writeln!(out, "        {k} => {{ g.{name}__owner{at} = None;{hb} }}").unwrap();
     }
     out.push_str("        _ => unreachable!(),\n    }\n}\n\n");
 
@@ -330,8 +343,13 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
             writeln!(out, "                {}", b.head).unwrap();
         }
         out.push_str("                {\n");
-        for (guard, lock) in &b.guards {
-            writeln!(out, "                    let {guard} = &mut __g.{lock};").unwrap();
+        for Guard { name, lock, index } in &b.guards {
+            match index {
+                None => writeln!(out, "                    let {name} = &mut __g.{lock};").unwrap(),
+                Some(at) => {
+                    writeln!(out, "                    let {name} = unsafe {{ &mut *std::ptr::addr_of_mut!(__g.{lock}[{at}]) }};").unwrap();
+                }
+            }
         }
         for line in &b.code {
             writeln!(out, "                    {line}").unwrap();
@@ -576,24 +594,30 @@ impl Lowerer<'_> {
     /// this step took the lock: folding the release into the step that took it hides the state
     /// where the lock is held, which can make a weakly fair lasso look unfair
     /// (`proofs/src/Lassos.antt`, `weak_fairness_does_not_carry_over`).
-    fn unlock(&self, lock: &str) -> String {
-        let index = self.lock_index(lock);
-        let taken_here = match index {
-            0..64 => format!("__step_acquired & (1u64 << {index}) != 0"),
-            _ => "true".to_string(),
+    fn unlock(&self, held: &Guard) -> String {
+        let index = self.lock_number(&held.lock, held.index.as_deref());
+        let taken_here = match index.parse::<usize>() {
+            Ok(0..64) => format!("__step_acquired & (1u64 << {index}) != 0"),
+            Ok(_) => "true".to_string(),
+            Err(_) => format!("({index} >= 64 || __step_acquired & (1u64 << ({index} % 64)) != 0)"),
         };
+        let forget = held.index.as_ref().map(|at| format!(" {at} = 0;")).unwrap_or_default();
         format!(
-            "if danger_rt::fine() || (danger_rt::splits_locks() && {taken_here}) {{ L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __unlock(__g, {index}, __me); }}"
+            "if danger_rt::fine() || (danger_rt::splits_locks() && {taken_here}) {{ L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __unlock(__g, {index}, __me); }}{forget}"
         )
     }
 
-    fn lock_index(&self, lock: &str) -> usize {
-        self.symbols.mutexes.keys().position(|m| m == lock).expect("sema checked the lock")
+    fn lock_number(&self, lock: &str, element: Option<&str>) -> String {
+        let position = self.symbols.mutexes.keys().position(|m| m == lock).expect("sema checked the lock");
+        match element {
+            Some(at) => format!("({position} + {} * {at})", self.symbols.mutexes.len()),
+            None => position.to_string(),
+        }
     }
 
     /// Unlocks, innermost first, every lock held beyond the first `keep`.
     fn unlock_beyond(&mut self, cur: usize, keep: usize) {
-        let held: Vec<String> = self.guards[keep..].iter().rev().map(|(_, lock)| lock.clone()).collect();
+        let held: Vec<Guard> = self.guards[keep..].iter().rev().cloned().collect();
         for lock in held {
             let code = self.unlock(&lock);
             self.blocks[cur].code.push(code);
@@ -648,22 +672,29 @@ impl Lowerer<'_> {
                     cur = self.boundary(cur, s, String::new());
                     self.blocks[cur].label = Some(name.clone());
                 }
-                StmtKind::Lock { guard, lock, until, body } => {
+                StmtKind::Lock { guard, lock, index, until, body } => {
+                    let element = index.as_ref().map(|i| render(i));
+                    let at = element.as_ref().map(|i| format!("[{i}]")).unwrap_or_default();
+                    let held = Guard { name: guard.clone(), lock: lock.clone(), index: element.clone() };
                     let condition = match until {
-                        Some(cond) => format!("if !{{ let {guard} = &__g.{lock}; {} }} {{ break 'run Status::Blocked; }} ", render(cond)),
+                        Some(cond) => format!("if !{{ let {guard} = &__g.{lock}{at}; {} }} {{ break 'run Status::Blocked; }} ", render(cond)),
                         None => String::new(),
                     };
-                    let hb = if self.tracked() { format!(" __g.__hb.lock(__me, loc::{lock}(0));") } else { String::new() };
-                    let index = self.lock_index(lock);
-                    let noted = if index < 64 { format!(" __step_acquired |= 1u64 << {index};") } else { String::new() };
+                    let hb = if self.tracked() { format!(" __g.__hb.lock(__me, loc::{lock}({}));", element.as_deref().unwrap_or("0")) } else { String::new() };
+                    let number = self.lock_number(lock, element.as_deref());
+                    let noted = match number.parse::<usize>() {
+                        Ok(0..64) => format!(" __step_acquired |= 1u64 << {number};"),
+                        Ok(_) => String::new(),
+                        Err(_) => format!(" if {number} < 64 {{ __step_acquired |= 1u64 << {number}; }}"),
+                    };
                     let head = format!(
-                        "if __g.{lock}__owner.is_some() {{ break 'run Status::BlockedOnLock; }} {condition}__g.{lock}__owner = Some(__me);{hb}{noted}"
+                        "if __g.{lock}__owner{at}.is_some() {{ break 'run Status::BlockedOnLock; }} {condition}__g.{lock}__owner{at} = Some(__me);{hb}{noted}"
                     );
-                    self.guards.push((guard.clone(), lock.clone()));
+                    self.guards.push(held.clone());
                     let acquired = self.boundary(cur, s, head);
                     let last = self.lower(body, acquired)?;
                     self.guards.pop();
-                    let unlock = self.unlock(lock);
+                    let unlock = self.unlock(&held);
                     self.blocks[last].code.push(unlock);
                     cur = last;
                 }
@@ -1016,7 +1047,14 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     out.push_str("    fn describe(s: &State) -> Vec<(String, String)> {\n        let mut d = Vec::new();\n");
     for sh in &program.shared {
         writeln!(out, "        d.push((\"{0}\".to_string(), format!(\"{{:?}}\", s.g.{0})));", sh.name).unwrap();
-        if matches!(sh.kind, SharedKind::Mutex { .. }) {
+        if matches!(sh.kind, SharedKind::Mutex { len: Some(_), .. }) {
+            writeln!(
+                out,
+                "        d.push((\"{0} held by\".to_string(), format!(\"[{{}}]\", s.g.{0}__owner.iter().map(|o| o.map_or(\"nobody\".to_string(), Self::process_name)).collect::<Vec<_>>().join(\", \"))));",
+                sh.name
+            )
+            .unwrap();
+        } else if matches!(sh.kind, SharedKind::Mutex { .. }) {
             writeln!(
                 out,
                 "        d.push((\"{0} held by\".to_string(), s.g.{0}__owner.map_or(\"nobody\".to_string(), Self::process_name)));",

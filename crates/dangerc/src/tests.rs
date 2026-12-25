@@ -1583,3 +1583,40 @@ fn a_function_that_cannot_be_inlined_is_refused_by_name_at_the_call() {
     compiles(&program("fn f(n: u64) { if n > 0 { store x = n; f(n - 1); } }", "store x = 1;"));
     rejected_with(&program("struct S; impl S { fn f(&self) { store x = 1; } }", "S.f();"), "line 2: `store` is an operation inside a method");
 }
+
+#[test]
+fn a_shared_struct_is_one_shared_item_per_field() {
+    let (native_rs, model_rs) = compiles(
+        "struct Q { #[align(64)] head: Atomic<u64>, m: Mutex<(u64, u64)> }\nshared q: Q = Q { head: Atomic::new(4), m: Mutex::new((1, 2)) };\n\
+         proc p { let v = load q.head; lock g = q.m { g.0 = v; } }\ninvariant i: q.head == 4;\ntransition t: q.head >= old.q.head;",
+    );
+    assert!(native_rs.contains("pub q_head: __Aligned_q_head<std::sync::atomic::AtomicU64>,"), "{native_rs}");
+    assert!(native_rs.contains("std::sync::Mutex::new(( 1 , 2 ))"), "the value alone:\n{}", native_rs.lines().filter(|l| l.contains("q_m")).collect::<String>());
+    assert!(model_rs.contains("q_head >= old . q_head"), "old reads the field:\n{}", model_rs.lines().filter(|l| l.contains("q_head")).collect::<String>());
+}
+
+#[test]
+fn a_shared_struct_is_used_only_through_its_atomic_fields() {
+    let program = |rest: &str| format!("struct Q {{ head: Atomic<u64> }}\nshared q: Q = Q {{ head: Atomic::new(0) }};\nshared qs: [Q; 2] = [Q {{ head: Atomic::new(0) }}; 2];\n{rest}");
+    rejected_with(&program("proc p { let v = q; }"), "line 4: shared `q` is a struct: name one of its fields (head), as `q.head`");
+    rejected_with(&program("proc p { let v = load qs.head; }"), "as `qs[i].head`");
+    rejected_with(&program("proc p { let v = load q.tail; }"), "line 4: shared `q` is a struct");
+    rejected_with(&program("proc p { let v: u64 = q.head; }"), "line 4: shared `q_head` is used outside an atomic operation");
+    rejected_with(&program("fn f(x: Q) { }\nproc p { }"), "line 4: `Q` is the type of a `shared` item");
+    rejected_with("struct Q { head: u64 }\nshared q: Q = Q { head: 0 };\nproc p { }", "line 1: `Q` is shared, so its field `head` must be an `Atomic<T>`");
+    rejected_with("struct Q { a: Atomic<u64>, b: Atomic<u64> }\nshared q: Q = Q { a: Atomic::new(0) };\nproc p { }", "line 2: the initial `Q` gives `b` no value");
+    rejected_with("struct Q { a: Atomic<u64> }\n#[align(64)] shared q: Q = Q { a: Atomic::new(0) };\nproc p { }", "write `#[align(N)]` on the fields of `Q`");
+    let error = rejected("struct Q { a: [Atomic<u64>; 2] }\nshared qs: [Q; 2] = [Q { a: [Atomic::new(0); 2] }; 2];\nproc p { }");
+    assert!(error.contains("line 2: `qs` is an array of `Q`, whose field `a` is an array too"), "{error}");
+}
+
+#[test]
+fn an_array_of_locks_remembers_the_element_it_locked() {
+    let program = |body: &str| format!("shared ms: [Mutex<u64>; 2] = [0; 2];\nshared m: Mutex<u64> = 0;\nproc p {{ let mut i: usize = 0;\n{body}\n}}");
+    let (native_rs, model_rs) = compiles(&program("lock g = ms[i] { i = 1; *g = 2; }"));
+    assert!(native_rs.contains("let __dg_at_1: usize = ( i ) as usize;") && native_rs.contains("__g.ms[__dg_at_1].lock()"), "{native_rs}");
+    assert!(model_rs.contains("0 => { g.m__owner = None; }") && model_rs.contains("1 => { g.ms__owner[lock / 2] = None; }"), "{model_rs}");
+    rejected_with(&program("lock g = ms { }"), "`ms` is an array of locks: index it");
+    rejected_with(&program("lock g = m[0] { }"), "`m` is not an array");
+    rejected_with("shared ms: [Mutex<u64>; 2] level 1 = [0; 2];\nproc p { lock a = ms[0] { lock b = ms[1] { } } }", "must have a strictly lower level");
+}

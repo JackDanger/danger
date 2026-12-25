@@ -305,7 +305,7 @@ pub fn view_struct(program: &Program, symbols: &Symbols) -> String {
         let (ty, by_ref) = match &sh.kind {
             SharedKind::Atomic { prim } => (prim.clone(), false),
             SharedKind::AtomicArray { .. } => (render(&sh.ty), true),
-            SharedKind::Mutex { inner } => (render(inner), true),
+            SharedKind::Mutex { inner, len } => (array_of(render(inner), len), true),
         };
         push_field(&mut fields, &mut inits, &sh.name, &ty, by_ref);
     }
@@ -315,6 +315,14 @@ pub fn view_struct(program: &Program, symbols: &Symbols) -> String {
     format!(
         "pub struct View<'a> {{\n{fields}}}\n\nimpl<'a> View<'a> {{\n    pub fn of(__s: &'a State) -> Self {{ View {{ {inits}}} }}\n}}\n\n"
     )
+}
+
+/// `T`, or `[T; N]` for an array of `len` elements.
+pub fn array_of(ty: String, len: &Option<Tokens>) -> String {
+    match len {
+        Some(len) => format!("[{ty}; {}]", render(len)),
+        None => ty,
+    }
 }
 
 fn push_field(fields: &mut String, inits: &mut String, name: &str, ty: &str, by_ref: bool) {

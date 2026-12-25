@@ -215,7 +215,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         let ty = match &s.kind {
             SharedKind::Atomic { prim } => atomic_type(prim),
             SharedKind::AtomicArray { prim, len } => format!("[{}; {}]", atomic_type(prim), render(len)),
-            SharedKind::Mutex { inner } => format!("std::sync::Mutex<{}>", render(inner)),
+            SharedKind::Mutex { inner, len } => gen::array_of(format!("std::sync::Mutex<{}>", render(inner)), len),
         };
         let ty = match s.align {
             Some(_) => format!("__Aligned_{}<{ty}>", s.name),
@@ -223,7 +223,8 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         };
         writeln!(out, "    pub {}: {ty},", s.name).unwrap();
         if waits.contains(&s.name) {
-            writeln!(out, "    pub {}__released: std::sync::Condvar,", s.name).unwrap();
+            let SharedKind::Mutex { len, .. } = &s.kind else { unreachable!("only a lock is waited for") };
+            writeln!(out, "    pub {}__released: {},", s.name, gen::array_of("std::sync::Condvar".into(), len)).unwrap();
         }
     }
     out.push_str("}\n\nimpl Globals {\n    fn new() -> Self {\n        Globals {\n");
@@ -237,7 +238,11 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
             SharedKind::AtomicArray { prim, len } => {
                 format!("{{ let values: [{prim}; {}] = {init}; values.map(|value| {}::new(value)) }}", render(len), atomic_type(prim))
             }
-            SharedKind::Mutex { .. } => format!("std::sync::Mutex::new({init})"),
+            SharedKind::Mutex { len: None, .. } => format!("std::sync::Mutex::new({init})"),
+            SharedKind::Mutex { inner, len: len @ Some(_) } if !s.init_by_index() => {
+                format!("{{ let values: {} = {init}; values.map(std::sync::Mutex::new) }}", gen::array_of(render(inner), len))
+            }
+            SharedKind::Mutex { .. } => format!("std::array::from_fn(|__k| std::sync::Mutex::new(({init})(__k)))"),
         };
         let value = match s.align {
             Some(_) => format!("__Aligned_{}({value})", s.name),
@@ -245,7 +250,11 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         };
         writeln!(out, "            {}: {value},", s.name).unwrap();
         if waits.contains(&s.name) {
-            writeln!(out, "            {}__released: std::sync::Condvar::new(),", s.name).unwrap();
+            let value = match &s.kind {
+                SharedKind::Mutex { len: Some(_), .. } => "std::array::from_fn(|_| std::sync::Condvar::new())",
+                _ => "std::sync::Condvar::new()",
+            };
+            writeln!(out, "            {}__released: {value},", s.name).unwrap();
         }
     }
     out.push_str("        }\n    }\n}\n\n");
@@ -565,11 +574,12 @@ impl Emitter<'_> {
     // lock that is the entire loop body. Never evaluate the bounds twice.
     // Restrict the range to integers so iterator code cannot run under the lock.
     fn locked_range(&mut self, var: &str, iter: &[Token], body: &[Stmt]) -> bool {
-        let [Stmt { kind: StmtKind::Lock { guard, lock, until: None, body }, .. }] = body else {
+        let [Stmt { kind: StmtKind::Lock { guard, lock, index: None, until: None, body }, .. }] = body else {
             return false;
         };
         let [start, dots, end] = iter else { return false };
         if !self.exclusive.contains(lock) || !dots.is("..") || start.text != "0"
+            || self.aligned.contains(lock)
             || !(end.text.parse::<u64>().is_ok() || self.symbols.params.contains_key(&end.text)) {
             return false;
         }
@@ -695,19 +705,21 @@ impl Emitter<'_> {
             }
             StmtKind::Assign { name, op } => self.line(&format!("{name} = {};", self.op(op))),
             StmtKind::OpStmt(op) => self.line(&format!("{};", self.op(op))),
-            StmtKind::Lock { guard, lock, until, body } => {
+            StmtKind::Lock { guard, lock, index, until, body } => {
                 self.fresh += 1;
                 let held = format!("__held_{}", self.fresh);
                 self.line("{");
                 self.depth += 1;
+                let at = index.as_ref().map(|i| format!("[{}]", render(i))).unwrap_or_default();
+                let root = if self.aligned.contains(lock) { format!("__g.{lock}.0{at}") } else { format!("__g.{lock}{at}") };
                 if self.waits.contains(lock) {
                     let inner = &self.symbols.mutexes[lock].0;
                     let condition = until.as_ref().map_or("true".to_string(), |c| render(c));
                     self.line(&format!(
-                        "let mut {held} = danger_rt::native::lock(&__g.{lock}, &__g.{lock}__released, |{guard}: &{inner}| {condition});"
+                        "let mut {held} = danger_rt::native::lock(&{root}, &__g.{lock}__released{at}, |{guard}: &{inner}| {condition});"
                     ));
                 } else {
-                    self.line(&format!("let mut {held} = __g.{lock}.lock().unwrap();"));
+                    self.line(&format!("let mut {held} = {root}.lock().unwrap();"));
                 }
                 self.line(&format!("let {guard} = &mut *{held};"));
                 self.stmts(body);

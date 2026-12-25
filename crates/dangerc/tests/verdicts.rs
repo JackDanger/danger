@@ -102,3 +102,27 @@ fn an_inlined_function_returns_the_value_rust_would() {
     native_agrees("function_values.dg", "wrong_exit");
     native_agrees("function_values.dg", "wrong_order");
 }
+
+#[test]
+fn the_fields_of_a_shared_struct_are_places() {
+    expectations_hold("struct_fields.dg");
+    native_agrees("struct_fields.dg", "skip_lock");
+}
+
+#[test]
+fn each_lock_of_an_array_is_held_on_its_own() {
+    expectations_hold("lock_array.dg");
+    let run = danger(&["run", fixture("lock_array.dg").to_str().unwrap()]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn a_lock_of_an_array_orders_only_the_accesses_under_that_element() {
+    expectations_hold("lock_array_weak.dg");
+    let path = fixture("lock_array_weak.dg");
+    let run = danger(&["run", path.to_str().unwrap()]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let output = danger(&["check", path.to_str().unwrap(), "--variant", "wrong_element"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success() && stdout.contains("NOT ROBUST"), "{stdout}");
+}

@@ -1031,8 +1031,12 @@ transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduc
   and each list of variants, where the fork would compile one model for every expectation.
 
 **Limits:**
-- An operation's place is a `shared` item or one element of a `shared` array, not a field behind
-  `&self`.
+- An operation's place is a `shared` item, one element of a `shared` array, or a field of either
+  when its type is a struct of `Atomic<T>`, `[Atomic<T>; N]` and `Mutex<T>` fields: `load q.head`,
+  `store slots[i].seq = v`, `lock g = accounts[i].balance { .. }`. It is not a field behind `&self`.
+- A shared struct is laid out as one item per field, named `q_head` in traces, and an array of
+  structs as one array per field. Put `#[align(N)]` on the fields. No other code may use the
+  struct, a field may not be another struct, and an array of structs may not have an array field.
 - A function that contains an operation is inlined into each process that calls it, and its local
   `v` is the process's local `FUNCTION_v` in traces and predicates. A call is refused, by name,
   when the function is recursive, generic, `#[model]` or `#[native]`, or takes or returns a

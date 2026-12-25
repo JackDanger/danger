@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use crate::ast::*;
 use crate::diag::{Error, Result};
+use crate::fields::{cell_type, cell_value, flatten};
 use crate::lexer::{pretty, render, Kind, Token};
 use crate::native::escape;
 use crate::inline::{mark_tail, Functions, TAIL};
@@ -48,6 +49,7 @@ struct Clause {
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     reject_reserved_and_v2(&tokens)?;
+    let tokens = flatten(tokens)?;
     let functions = Rc::new(Functions::of(&tokens));
     let names = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();
     let mut p = Parser { tokens, functions, names, ..Parser::default() };
@@ -351,6 +353,13 @@ fn shared_kind(ty: &[Token], line: u32) -> Result<SharedKind> {
             return Ok(SharedKind::AtomicArray { prim, len: ty[3..ty.len() - 1].to_vec() });
         }
     }
+    if ty.len() >= 5 && ty[0].is("[") && ty[1].is("Mutex") {
+        if let [element, len] = &split_top(&ty[1..ty.len() - 1], ";")[..] {
+            if let SharedKind::Mutex { inner, len: None } = shared_kind(element, line)? {
+                return Ok(SharedKind::Mutex { inner, len: Some(len.clone()) });
+            }
+        }
+    }
     if ty.len() >= 4 && ty[0].is("Mutex") && ty[1].is("<") {
         let mut inner = ty[2..].to_vec();
         match inner.last().map(|t| t.text.as_str()) {
@@ -363,12 +372,12 @@ fn shared_kind(ty: &[Token], line: u32) -> Result<SharedKind> {
             }
             _ => return Err(Error::at(line, "malformed Mutex type")),
         }
-        return Ok(SharedKind::Mutex { inner });
+        return Ok(SharedKind::Mutex { inner, len: None });
     }
     Err(Error::at(
         line,
         format!(
-            "shared state must be an atomic integer or bool, an array of them, or Mutex<T>, not `{}`: \
+            "shared state must be an atomic integer or bool, a Mutex<T>, an array of either, or a struct of these, not `{}`: \
              anything else could be accessed without an interleaving point",
             render(ty)
         ),
@@ -581,10 +590,10 @@ impl Parser {
     fn shared(&mut self, attrs: &[Token], line: u32) -> Result<Shared> {
         let name = self.ident()?;
         self.expect(":")?;
-        let ty = self.until(&["=", "level"])?;
+        let ty = cell_type(&self.until(&["=", "level"])?);
         let level = if self.eat("level") { Some(literal_u32(Some(&self.bump()), line, "`level`")?) } else { None };
         self.expect("=")?;
-        let init = self.until(&[";"])?;
+        let init = cell_value(&self.until(&[";"])?);
         self.expect(";")?;
         let kind = shared_kind(&ty, line)?;
         if level.is_some() && !matches!(kind, SharedKind::Mutex { .. }) {
@@ -1445,6 +1454,22 @@ impl Parser {
                     return Err(Error::at(line, format!("v3 names the guard: `lock g = {guard} {{ .. }}`")));
                 }
                 let lock = self.ident()?;
+                let mut before = Vec::new();
+                let index = if self.peek_is("[") {
+                    let inner = self.balanced()?;
+                    let (temps, value) = self.hoister(line).hoist(&inner[1..inner.len() - 1])?;
+                    before = temps;
+                    self.fresh += 1;
+                    let at = format!("__dg_at_{}", self.fresh);
+                    let mut cast = toks("(", line);
+                    cast.extend(value);
+                    cast.extend(toks(") as usize", line));
+                    let kind = StmtKind::Let { name: at.clone(), ty: Some(toks("usize", line)), mutable: false, aux: false, rhs: Rhs::Expr(cast) };
+                    before.push(stmt(line, "", kind));
+                    Some(toks(&at, line))
+                } else {
+                    None
+                };
                 let until = if self.eat("until") {
                     let cond = self.until(&["{"])?;
                     Some(self.hoister(line).forbid(&cond, "a `lock .. until` condition")?)
@@ -1452,7 +1477,8 @@ impl Parser {
                     None
                 };
                 let body = self.block()?;
-                self.one(StmtKind::Lock { guard, lock, until, body })
+                before.push(stmt(0, "", StmtKind::Lock { guard, lock, index, until, body }));
+                Ok(before)
             }
             "send" if next == "to" => {
                 self.bump();

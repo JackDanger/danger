@@ -234,6 +234,9 @@ pub(crate) fn compile_dg_to_go(
     let program = helpers::with_sources(&source.program, &source.file).map_err(located)?;
     let native_program = program.for_build(Only::Native);
     let (symbols, _) = sema::analyze(&native_program).map_err(located)?;
+    if let Some(s) = native_program.shared.iter().find(|s| matches!(s.kind, crate::ast::SharedKind::Mutex { len: Some(_), .. })) {
+        return Err(located(crate::diag::Error::at(s.line, "the Go back end does not yet emit an array of locks")));
+    }
     for proc in &native_program.procs {
         let mut refused = None;
         crate::ast::walk(&proc.body, &mut |s| {

@@ -128,7 +128,8 @@ pub struct RustItem {
 pub enum SharedKind {
     Atomic { prim: String },
     AtomicArray { prim: String, len: Tokens },
-    Mutex { inner: Tokens },
+    /// A lock around a value, or with `len` an array of them.
+    Mutex { inner: Tokens, len: Option<Tokens> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,7 +612,7 @@ pub enum StmtKind {
     Let { name: String, ty: Option<Tokens>, mutable: bool, aux: bool, rhs: Rhs },
     Assign { name: String, op: Op },
     OpStmt(Op),
-    Lock { guard: String, lock: String, until: Option<Tokens>, body: Vec<Stmt> },
+    Lock { guard: String, lock: String, index: Option<Tokens>, until: Option<Tokens>, body: Vec<Stmt> },
     Send { target: Tokens, message: Tokens },
     Receive { id: usize, arms: Vec<ReceiveArm>, defers: Vec<Tokens>, timeout: Option<Timeout> },
     Goto(String),
@@ -695,7 +696,7 @@ impl Stmt {
         match &self.kind {
             StmtKind::Let { rhs: Rhs::Expr(e), .. } | StmtKind::Aux(e) | StmtKind::Rust(e) => vec![e],
             StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => op.tokens(),
-            StmtKind::Lock { until, .. } => until.iter().collect(),
+            StmtKind::Lock { index, until, .. } => index.iter().chain(until).collect(),
             StmtKind::Send { target, message } => vec![target, message],
             StmtKind::Receive { arms, defers, timeout, .. } => {
                 let mut v: Vec<&Tokens> = arms.iter().flat_map(|a| std::iter::once(&a.pattern).chain(&a.guard)).collect();
@@ -715,7 +716,7 @@ impl Stmt {
         match &mut self.kind {
             StmtKind::Let { rhs: Rhs::Expr(e), .. } | StmtKind::Aux(e) | StmtKind::Rust(e) => vec![e],
             StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => op.tokens_mut(),
-            StmtKind::Lock { until, .. } => until.iter_mut().collect(),
+            StmtKind::Lock { index, until, .. } => index.iter_mut().chain(until).collect(),
             StmtKind::Send { target, message } => vec![target, message],
             StmtKind::Receive { arms, defers, timeout, .. } => {
                 let mut v: Vec<&mut Tokens> = arms.iter_mut().flat_map(|a| std::iter::once(&mut a.pattern).chain(&mut a.guard)).collect();
