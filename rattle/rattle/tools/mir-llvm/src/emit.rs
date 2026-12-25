@@ -29,6 +29,8 @@ pub(crate) const FUNCTION_ATTRIBUTES: u32 = 0;
 
 const FENCE: [&str; 4] = ["core", "sync", "atomic", "fence"];
 const FENCE_BY_SWAP: [&str; 4] = ["core", "sync", "atomic", "fence_by_swap"];
+const SPELLED_FINGERPRINT: &str = "core::any::spelling::impl-Spelled-for-T::spelled_fingerprint";
+const IDENTITY_IMPL: &str = "core::any::spelling::impl-Identity-for-T";
 const REF_SLICE: &str = "core::slice::RefSlice";
 const MUT_SLICE: &str = "core::slice::MutSlice";
 const UNSAFE_CELL: &str = "core::cell::UnsafeCell";
@@ -246,6 +248,7 @@ pub struct Module<'p> {
     globals: String,
     loop_metadata: usize,
     tables: BTreeMap<Concrete, String>,
+    identity_tables: HashMap<Concrete, Concrete>,
     dispatchers: BTreeMap<DispatchKey, (String, BTreeSet<Concrete>)>,
     part_queries: BTreeSet<(u32, bool)>,
     part_tables: BTreeSet<u32>,
@@ -280,6 +283,7 @@ impl<'p> Module<'p> {
             globals: String::new(),
             loop_metadata: 0,
             tables: BTreeMap::new(),
+            identity_tables: HashMap::new(),
             dispatchers: BTreeMap::new(),
             part_queries: BTreeSet::new(),
             part_tables: BTreeSet::new(),
@@ -746,6 +750,16 @@ impl<'p> Module<'p> {
         if id == crate::program::item_id(&FENCE_BY_SWAP) {
             return self.fence_by_swap_text(name, id, &signature);
         }
+        if !arguments.is_empty()
+            && program.functions.get(&id).is_some_and(|(n, _)| n == SPELLED_FINGERPRINT)
+        {
+            let h = self.terms.stable_hash(arguments[0]);
+            let suffix = self.definition_suffix(" ");
+            return Ok(format!(
+                "define internal i64 {name}(){suffix} {{\nentry:\n  ret i64 {}\n}}\n",
+                h as i64
+            ));
+        }
         if let Some(text) = self.in_tail_text(id, arguments, name, &signature)? {
             return Ok(text);
         }
@@ -933,7 +947,30 @@ impl<'p> Module<'p> {
         text
     }
 
+    fn identity_type(&self, witness: Concrete) -> Option<Concrete> {
+        match self.terms.node(witness) {
+            Node::Witness(id, args)
+                if !args.is_empty()
+                    && self.program.impl_names.get(id).is_some_and(|n| n == IDENTITY_IMPL) =>
+            {
+                Some(args[0])
+            }
+            _ => None,
+        }
+    }
+
     fn table_for(&mut self, witness: Concrete) -> String {
+        if let Some(ty) = self.identity_type(witness) {
+            if let Some(&canonical) = self.identity_tables.get(&ty) {
+                return self.tables[&canonical].clone();
+            }
+            let h = self.terms.stable_hash(ty);
+            let shown: String = self.terms.describe(ty).replace('"', "'").chars().take(100).collect();
+            let name = format!("@\"table.identity.{h:016x}:{shown}\"");
+            self.tables.insert(witness, name.clone());
+            self.identity_tables.insert(ty, witness);
+            return name;
+        }
         if let Some(name) = self.tables.get(&witness) {
             return name.clone();
         }
@@ -2244,7 +2281,11 @@ impl<'m, 'p> FunctionEmitter<'m, 'p> {
                 (GenericArg::Known(a), GenericArg::Known(b)) => {
                     let a = self.module.terms.lookup(&self.environment, *a)?;
                     let b = self.module.terms.lookup(&self.environment, *b)?;
-                    Ok(Value::Scalar(Ty::Bool, (a == b).to_string()))
+                    let same = match (self.module.identity_type(a), self.module.identity_type(b)) {
+                        (Some(ta), Some(tb)) => ta == tb,
+                        _ => a == b,
+                    };
+                    Ok(Value::Scalar(Ty::Bool, same.to_string()))
                 }
                 _ => {
                     let a = self.table_of_argument(a)?;
