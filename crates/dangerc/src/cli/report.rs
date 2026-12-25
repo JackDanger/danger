@@ -615,6 +615,8 @@ pub(crate) struct Report<'a> {
     pub skipped: usize,
     pub deferred: usize,
     /// The worst exit code of a case that did not match.
+    /// What the claims of a single file fail to notice.
+    audit: Option<crate::audit::report::Short>,
     exit: u8,
 }
 
@@ -646,6 +648,7 @@ impl<'a> Report<'a> {
             missing_verdicts: 0,
             skipped: 0,
             deferred: 0,
+            audit: None,
             exit: 0,
         }
     }
@@ -1009,6 +1012,15 @@ impl<'a> Report<'a> {
         }
     }
 
+    /// Whether every case ran and matched, so that what is left to ask is what the claims say.
+    pub fn matched(&self) -> bool {
+        !self.inv.list && self.total > 0 && self.failed == 0
+    }
+
+    pub fn audit(&mut self, audit: Option<crate::audit::report::Short>) {
+        self.audit = audit;
+    }
+
     pub fn finish(self) -> ExitCode {
         if self.inv.list {
             if self.inv.json {
@@ -1025,8 +1037,9 @@ impl<'a> Report<'a> {
         let passed = self.total - self.failed;
         let complete = self.missing_verdicts == 0 && self.skipped == 0 && self.deferred == 0;
         if self.inv.json {
-            println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"complete\":{complete},\"results\":[{}]}}",
-                quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.failed,self.skipped,self.deferred,self.results.join(","));
+            println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"complete\":{complete},\"audit\":{},\"results\":[{}]}}",
+                quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.failed,self.skipped,self.deferred,
+                self.audit.as_ref().map_or("null", |a| a.json.as_str()),self.results.join(","));
         } else {
             let mut summary = format!("{passed} matched, {} failed", self.failed);
             if self.skipped > 0 {
@@ -1034,6 +1047,9 @@ impl<'a> Report<'a> {
             }
             if self.deferred > 0 {
                 summary.push_str(&format!(", {} deferred", self.deferred));
+            }
+            if let Some(audit) = self.audit.as_ref().filter(|a| !a.text.is_empty()) {
+                println!("{}", audit.text);
             }
             println!("{summary}");
             if self.deferred > 0 {

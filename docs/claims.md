@@ -53,6 +53,9 @@ source, where a review sees it.
 An acceptance speaks for the default case, where it must still be needed. A run of a `variant` or a
 named `model` never calls it stale, and `--spec` does not read it.
 
+`danger audit` reads two more ids: a break that no claim notices, and a `variant` that no `expect`
+line runs. See [Auditing claims](audit.md#accepting-a-gap).
+
 ## Expecting a proof
 
 `expect [] => pass;` needs every claim settled or accepted. A model whose states never end can

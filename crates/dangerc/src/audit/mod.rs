@@ -2,7 +2,7 @@
 
 pub mod breaks;
 mod gen;
-mod report;
+pub mod report;
 #[cfg(test)]
 mod tests;
 
@@ -66,6 +66,7 @@ pub struct Remark {
     pub line: u32,
     pub reason: String,
     pub next: String,
+    pub accepted: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +83,8 @@ pub struct Audit {
     /// Why the original itself could not be audited: `broken`, `refused`, `vacuous` or `undecided`, the
     /// claim, and the reason.
     pub stopped: Option<(String, String, String)>,
+    /// Acceptances of a gap that is not there, each with its line and what is so instead.
+    pub stale: Vec<(String, u32, String)>,
     pub build_seconds: f64,
     pub run_seconds: f64,
 }
@@ -102,6 +105,8 @@ pub struct Request {
     pub variants: Vec<String>,
     pub model: Option<String>,
     pub states: Option<usize>,
+    /// For `danger test`: a quick audit or none, and no claims to add.
+    pub quick: bool,
 }
 
 /// The runtime library keeps the settings it has in every other checker, so it is built once.
@@ -173,7 +178,7 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
         audit.stopped = Some(("refused".into(), String::new(), why));
         return Ok(audit);
     }
-    let _lock = crate::home::lock(&source.crate_dir)?;
+    let _lock = crate::home::lock(&source.crate_dir.join("audit"))?;
     let mut options = Vec::new();
     if let Some(states) = request.states {
         options.extend(["--max-states".to_string(), states.to_string()]);
@@ -183,18 +188,69 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
         let output = checker(source, &mut audit, &[], &[], build)?;
         read(&output, &mut audit)?;
     }
-    if request.states.is_some() || !audit.finished() {
+    if !request.quick && (request.states.is_some() || !audit.finished()) {
         build = Build::Optimized;
         let output = checker(source, &mut audit, &[], &options, build)?;
         read(&output, &mut audit)?;
     }
-    if !audit.suggestions.is_empty() {
-        confirm(source, &mut audit, &options, build);
+    audit.accept(&source.program, request);
+    if request.quick {
+        audit.suggestions.clear();
     }
+    confirm(source, &mut audit, &options, build);
     Ok(audit)
 }
 
+/// What `danger test` says about the claims of a file whose cases all match: nothing when they
+/// notice every break, or when no case expects a pass.
+pub fn in_test(source: &Source) -> Option<report::Short> {
+    let passes = |e: &crate::ast::Expectation| e.verdict == Verdict::Pass && e.local_verdict.is_none();
+    if source.program.unwinds || !source.program.expectations.iter().any(passes) {
+        return None;
+    }
+    let request = Request { file: source.file.clone(), quick: true, ..Request::default() };
+    Some(report::short(&request, audit(source, &request)))
+}
+
 impl Audit {
+    /// Marks the gaps that the source accepts, and finds the acceptances that accept nothing. A
+    /// break of a variant or another model may be made only there, so only the case that the
+    /// file names first calls an acceptance stale.
+    fn accept(&mut self, program: &Program, request: &Request) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let default = request.variants.is_empty() && request.model.is_none();
+        for accept in program.acceptances.iter().filter(|a| a.claim.starts_with("break_")) {
+            let finding = self.findings.iter_mut().find(|f| f.made.id == accept.claim);
+            let instead = match finding {
+                Some(finding) if matches!(finding.status, Status::Unnoticed | Status::Undecided) => {
+                    finding.accepted = Some(accept.reason.clone());
+                    continue;
+                }
+                Some(finding) if finding.status == Status::Noticed => format!("`{}` notices it", finding.detail),
+                Some(finding) if finding.status == Status::Refused => "the checker refuses that program".to_string(),
+                Some(finding) if finding.status == Status::Unreached => "the model never runs that line".to_string(),
+                Some(_) => "it changes nothing a process can see".to_string(),
+                None => "no break has that name".to_string(),
+            };
+            if default && self.cut.is_none() {
+                self.stale.push((accept.claim.clone(), accept.line, instead));
+            }
+        }
+        for variant in &program.variants {
+            let covered = program.expectations.iter().any(|e| e.variants.contains(&variant.name));
+            if let Some(accept) = program.acceptances.iter().find(|a| covered && a.claim == variant.name) {
+                self.stale.push((accept.claim.clone(), accept.line, "an `expect` line runs that variant".to_string()));
+            }
+        }
+        let open = |k: &usize| self.findings[*k].accepted.is_none();
+        for suggestion in &mut self.suggestions {
+            suggestion.breaks.retain(open);
+        }
+        self.suggestions.retain(|s| !s.breaks.is_empty());
+    }
+
     /// Whether a larger bound could not decide more.
     fn finished(&self) -> bool {
         self.stopped.as_ref().is_none_or(|(how, _, _)| how != "undecided") && self.cut.is_none() && !self.findings.iter().any(|f| f.status == Status::Undecided)
@@ -416,7 +472,7 @@ fn remarks(program: &Program) -> Vec<Remark> {
     let mut all = Vec::new();
     let mut constant = |id: &str, line: u32, reason: String| {
         let next = format!("make `{id}` name state that a process writes, or remove it");
-        all.push(Remark { id: id.to_string(), line, reason, next });
+        all.push(Remark { id: id.to_string(), line, reason, next, accepted: None });
     };
     for claim in program.invariants.iter().chain(&program.transitions) {
         if still(&claim.expr) {
@@ -446,6 +502,7 @@ fn remarks(program: &Program) -> Vec<Remark> {
                 line: variant.line,
                 reason: "no `expect` line runs this variant, so nothing says what it should do".into(),
                 next: format!("run `danger check --variant {0}`, then add `expect [{0}] => VERDICT;` with the verdict it must have", variant.name),
+                accepted: program.acceptances.iter().find(|a| a.claim == variant.name).map(|a| a.reason.clone()),
             });
         }
     }

@@ -127,7 +127,9 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
     }
     let claims = declared(program, None);
     for (k, accept) in program.acceptances.iter().enumerate() {
-        if !claims.iter().any(|c| c.id == accept.claim) {
+        // `danger audit` answers for these two: a break it makes, and a variant no `expect` runs.
+        let audited = accept.claim.starts_with("break_") || program.variants.iter().any(|v| v.name == accept.claim);
+        if !audited && !claims.iter().any(|c| c.id == accept.claim) {
             let known: Vec<&str> = claims.iter().map(|c| c.id.as_str()).collect();
             return Err(Error::at(accept.line, format!("`accept {}` names no claim of this program: its claims are {}", accept.claim, known.join(", "))));
         }

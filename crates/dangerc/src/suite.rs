@@ -167,6 +167,9 @@ pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String
     let local = inv.explorer != Some(Explorer::Mir);
     let mut report = Report::start(inv, if local { "local" } else { "mir" });
     file_cases(inv, source, &mut report, None)?;
+    if local && report.matched() {
+        report.audit(crate::audit::in_test(source));
+    }
     Ok(report.finish())
 }
 

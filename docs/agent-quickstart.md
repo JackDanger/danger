@@ -25,6 +25,9 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
   `undecided` or `broken`. A `stuck` step of a failed proof is not a bug: the program may never take it.
 - Verify with `danger test models/<file>.dg --json` and require `.complete and .failed == 0`.
   (Note: the local explorer runs each `expect` in both `coarse` and `fine` atomicity modes, so 2 `expect` lines produce 4 checks.)
+- Then run `danger audit models/<file>.dg --json`. A pass means little if the claims say too little: the
+  audit breaks the program on purpose and lists each break no claim notices, with a checked line to add
+  in `next`. Repeat until `.exit_code == 0`. Never weaken a claim to make a run pass.
 - Replay any failing case with the exact argv array in `.results[].replay`.
 ```
 

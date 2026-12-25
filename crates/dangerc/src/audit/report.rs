@@ -14,7 +14,9 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
         None => {}
     }
     let open = |status: Status| audit.findings.iter().any(|f| f.status == status && f.accepted.is_none());
-    if open(Status::Unnoticed) || !audit.remarks.is_empty() {
+    if !audit.stale.is_empty() {
+        ("stale_acceptance", 4)
+    } else if open(Status::Unnoticed) || audit.remarks.iter().any(|r| r.accepted.is_none()) {
         ("weak", 2)
     } else if open(Status::Undecided) {
         ("undecided", 2)
@@ -80,6 +82,61 @@ pub fn print(request: &Request, audit: &Audit) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// What `danger test` adds to its report.
+pub struct Short {
+    pub text: String,
+    pub json: String,
+}
+
+pub fn short(request: &Request, audited: Result<Audit, String>) -> Short {
+    let next = format!("danger audit {}", request.file.display());
+    let said = |outcome: &str, text: String, counts: String| Short {
+        json: format!("{{\"outcome\":{}{counts},\"next\":{}}}", quoted(outcome), if text.is_empty() { "null".into() } else { quoted(&next) }),
+        text,
+    };
+    let audit = match audited {
+        Ok(audit) => audit,
+        Err(why) => {
+            let why = why.lines().next().unwrap_or_default().to_string();
+            return said("error", format!("claims not audited: {why}\n  next: run `{next}`"), String::new());
+        }
+    };
+    let (outcome, _) = verdict(&audit);
+    if audit.cut.is_some() {
+        return said("not_audited", format!("claims not audited: the model has more states than a quick audit explores\n  next: run `{next}`"), String::new());
+    }
+    if let Some((_, _, why)) = &audit.stopped {
+        return said("not_audited", format!("claims not audited: {why}\n  next: run `{next}`"), String::new());
+    }
+    let ids = |status: Status| -> Vec<&Finding> { audit.findings.iter().filter(|f| f.status == status && f.accepted.is_none()).collect() };
+    let (gaps, undecided) = (ids(Status::Unnoticed), ids(Status::Undecided));
+    let remarks: Vec<_> = audit.remarks.iter().filter(|r| r.accepted.is_none()).collect();
+    let mut lines = Vec::new();
+    if !gaps.is_empty() {
+        let shown: Vec<String> = gaps.iter().take(NAMED_IN_TEST).map(|f| format!("line {}: {}", f.made.line, f.made.what)).collect();
+        let more = gaps.len().saturating_sub(NAMED_IN_TEST);
+        let more = if more > 0 { format!("\n  and {more} more") } else { String::new() };
+        lines.push(format!("weak claims: {} of {} ways to break this program go unnoticed\n  {}{more}", gaps.len(), audit.findings.len(), shown.join("\n  ")));
+    }
+    lines.extend(remarks.iter().map(|r| format!("weak claims: line {}: `{}`: {}", r.line, r.id, r.reason)));
+    lines.extend(audit.stale.iter().map(|(id, line, why)| format!("line {line}: `accept {id}` accepts a gap that is not there: {why}")));
+    if lines.is_empty() && !undecided.is_empty() {
+        lines.push(format!("claims partly audited: {} of {} breaks are undecided", undecided.len(), audit.findings.len()));
+    }
+    let text = if lines.is_empty() { String::new() } else { format!("{}\n  next: run `{next}`", lines.join("\n")) };
+    let listed = |all: &[&Finding]| all.iter().map(|f| quoted(&f.made.id)).collect::<Vec<_>>().join(",");
+    let counts = format!(
+        ",\"breaks\":{},\"unnoticed\":[{}],\"undecided\":[{}],\"claims\":[{}]",
+        audit.findings.len(),
+        listed(&gaps),
+        listed(&undecided),
+        remarks.iter().map(|r| quoted(&r.id)).collect::<Vec<_>>().join(","),
+    );
+    said(outcome, text, counts)
+}
+
+/// Breaks that `danger test` names.
+const NAMED_IN_TEST: usize = 3;
 /// Steps of one run, and characters of one step, that the text report shows. JSON has them all.
 const LONGEST_RUN: usize = 8;
 const LONGEST_STEP: usize = 200;
@@ -136,11 +193,17 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
         }
         println!("  next: {}", next(request, audit, first));
     }
-    for remark in &audit.remarks {
+    for remark in audit.remarks.iter().filter(|r| r.accepted.is_none()) {
         println!("\n{file}:{}: `{}`: {}\n  next: {}", remark.line, remark.id, remark.reason, remark.next);
     }
     for f in audit.findings.iter().filter(|f| f.accepted.is_some()) {
         println!("\naccepted  {}  {file}:{}: {}\n  because {}", f.made.id, f.made.line, f.made.what, f.accepted.as_deref().unwrap_or_default());
+    }
+    for r in audit.remarks.iter().filter(|r| r.accepted.is_some()) {
+        println!("\naccepted  {}  {file}:{}: {}\n  because {}", r.id, r.line, r.reason, r.accepted.as_deref().unwrap_or_default());
+    }
+    for (id, line, instead) in &audit.stale {
+        println!("\n{file}:{line}: `accept {id}` accepts a gap that is not there: {instead}\n  next: delete the line");
     }
     let mut lines: Vec<u32> = audit.findings.iter().filter(|f| f.status == Status::Unreached).map(|f| f.made.line).collect();
     lines.dedup();
@@ -225,13 +288,13 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
     let remarks = audit
         .remarks
         .iter()
-        .map(|r| format!("{{\"id\":{},\"line\":{},\"reason\":{},\"next\":{}}}", quoted(&r.id), r.line, quoted(&r.reason), quoted(&r.next)))
+        .map(|r| format!("{{\"id\":{},\"line\":{},\"reason\":{},\"accepted\":{},\"next\":{}}}", quoted(&r.id), r.line, quoted(&r.reason), text(&r.accepted), text(&r.accepted.is_none().then(|| r.next.clone()))))
         .collect();
     let stopped = audit.stopped.as_ref().map_or("null".to_string(), |(how, claim, why)| {
         format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
     });
     format!(
-        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"orderings\":{{\"count\":{},\"reason\":{}}},\"seconds\":{:.2}}}",
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"stale_acceptances\":{},\"orderings\":{{\"count\":{},\"reason\":{}}},\"seconds\":{:.2}}}",
         quoted(&request.file.to_string_lossy()),
         list(audit.variants.iter().map(|v| quoted(v)).collect()),
         text(&audit.model),
@@ -239,6 +302,7 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         audit.cut.is_none() && audit.stopped.is_none(),
         list(findings),
         list(remarks),
+        list(audit.stale.iter().map(|(id, line, why)| format!("{{\"id\":{},\"line\":{line},\"reason\":{}}}", quoted(id), quoted(why))).collect()),
         audit.orderings,
         quoted(ORDERINGS),
         audit.build_seconds + audit.run_seconds,
