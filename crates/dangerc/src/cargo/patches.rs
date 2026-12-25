@@ -2387,7 +2387,10 @@ fn patch_blocks(package: &str, text: &str) -> String {
             .replace("serializer.serialize_key(key)", "serializer.serialize_key(&DynSerialize(key))")
             .replace("serializer.serialize_value(value)", "serializer.serialize_value(&DynSerialize(value))")
             .replace("serializer.serialize_entry(key, value)", "serializer.serialize_entry(&DynSerialize(key), &DynSerialize(value))")
-            .replace("serializer.serialize_field(key, value)", "serializer.serialize_field(key, &DynSerialize(value))");
+            .replace("serializer.serialize_field(key, value)", "serializer.serialize_field(key, &DynSerialize(value))")
+            .replace("serialize_some(value)", "serialize_some(&DynSerialize(value))")
+            .replace("serialize_newtype_struct(name, value)", "serialize_newtype_struct(name, &DynSerialize(value))")
+            .replace("            variant,\n            value,\n        )", "            variant,\n            &DynSerialize(value),\n        )");
     }
     if matches!(package, "typeid") && out.contains("mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)") {
         out = out.replace(

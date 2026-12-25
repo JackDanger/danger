@@ -307,6 +307,44 @@ impl Sharder {
         }
     }
 
+    pub fn push_defined_function(&mut self, mut text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(nl) = text.find('\n')
+            && text.starts_with("define ")
+            && text.trim_end().ends_with('}')
+        {
+            self.seen_body = true;
+            // Rewrite leading `define internal ` / `define private ` in place without copying the body.
+            if text.starts_with("define internal ") {
+                text.replace_range(7..16, "");
+            } else if text.starts_with("define private ") {
+                text.replace_range(7..15, "");
+            }
+            let first_nl = text.find('\n').unwrap_or(nl);
+            let header_line = &text[..first_nl];
+            let name = extract_func_name(header_line)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("__anon_{}", self.funcs.len()));
+            let sig = header_line.trim_end();
+            let sig = sig.strip_suffix('{').unwrap_or(sig).trim_end();
+            if let Some(rest) = sig.strip_prefix("define ") {
+                self.func_decl_map.insert(name.clone(), format!("declare {rest}\n"));
+            }
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if self.seen_funcs.insert(name.clone()) {
+                self.funcs.push((name, text));
+            } else {
+                self.dup_funcs += 1;
+            }
+        } else {
+            self.push_chunk(&text);
+        }
+    }
+
     pub fn push_chunk(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;

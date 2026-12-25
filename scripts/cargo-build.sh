@@ -165,10 +165,19 @@ hosted_rattle() {
   fi
   local out=$dir/out
   mkdir -p "$out"
+  local rattle_cache_root=${MIR_CACHE:-$fork_root/mir}/rattle-units
+  local rattle_cache_on=1
+  [ "${DANGER_CARGO_CACHE:-on}" = off ] && rattle_cache_on=
+  local rattle_bin_hash=
+  if [ -n "$rattle_cache_on" ]; then
+    mkdir -p "$rattle_cache_root"
+    rattle_bin_hash=$("${hash256_cmd[@]}" < "$rattle" | cut -c1-64)
+  fi
   std_interfaces=() std_exports=() objects=()
   for c in core std; do std_interfaces+=(--interface "$std_dir/$c.rti" --codegen-interface "$std_dir/$c.rtc"); done
   for c in "${crates[@]}"; do std_exports+=("$std_dir/$c.rtg"); objects+=("$std_dir/$c.rto"); done
-  declare -A closure
+  declare -A closure unit_rto_key
+  local hits=0 misses=0
   for i in "${!names[@]}"; do
     name=${names[$i]} root=${roots[$i]}
     interfaces=("${std_interfaces[@]}") below=()
@@ -182,28 +191,90 @@ hosted_rattle() {
     closure[$name]=$(printf '%s\n' ${below[@]+"${below[@]}"} | LC_ALL=C sort -u | tr '\n' ' ')
     exports=("${std_exports[@]}")
     for dep in ${closure[$name]}; do exports+=("$out/$dep.rtg"); done
-    common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
-    (cd -- "$dir" && "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root")
-    (cd -- "$dir" && "$rattle" bodies "${common[@]}" --output "$out/$name.rtb" --export-output "$out/$name.rtg" "$root")
-    (cd -- "$dir" && "$rattle" object "${common[@]}" --output "$out/$name.rto" "$out/$name.rtb" "${exports[@]}")
+    local cdir=
+    if [ -n "$rattle_cache_on" ]; then
+      local key
+      key=$(
+        {
+          printf 'rattle-unit-v1\n%s\n%s\n%s\n%s\n%s\n' "$rattle_bin_hash" "$std_dir" "$build_mode" "$name" "$root"
+          for dep in ${closure[$name]}; do
+            printf 'dep:%s:%s\n' "$dep" "${unit_rto_key[$dep]:-}"
+          done
+          if [ -d "$dir/units/$name" ]; then
+            (
+              cd -- "$dir/units/$name"
+              if [ -n "$(find . -type f | head -n 1)" ]; then
+                LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 "${hash256_cmd[@]}"
+              fi
+            )
+          fi
+        } | "${hash256_cmd[@]}" | cut -c1-32
+      )
+      unit_rto_key[$name]=$key
+      cdir="$rattle_cache_root/${name}-${key}"
+    fi
+    if [ -n "$cdir" ] && [ -f "$cdir/.complete" ] && [ -f "$cdir/$name.rto" ]; then
+      ln "$cdir/$name.rti" "$out/$name.rti" 2>/dev/null || cp "$cdir/$name.rti" "$out/$name.rti"
+      ln "$cdir/$name.rtc" "$out/$name.rtc" 2>/dev/null || cp "$cdir/$name.rtc" "$out/$name.rtc"
+      ln "$cdir/$name.rtg" "$out/$name.rtg" 2>/dev/null || cp "$cdir/$name.rtg" "$out/$name.rtg"
+      ln "$cdir/$name.rto" "$out/$name.rto" 2>/dev/null || cp "$cdir/$name.rto" "$out/$name.rto"
+      hits=$((hits + 1))
+    else
+      common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
+      (cd -- "$dir" && "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root")
+      (cd -- "$dir" && "$rattle" bodies "${common[@]}" --output "$out/$name.rtb" --export-output "$out/$name.rtg" "$root")
+      (cd -- "$dir" && "$rattle" object "${common[@]}" --output "$out/$name.rto" "$out/$name.rtb" "${exports[@]}")
+      misses=$((misses + 1))
+      if [ -n "$cdir" ]; then
+        local tmp
+        tmp=$(mktemp -d "$rattle_cache_root/.tmp-${name}.XXXXXX")
+        cp "$out/$name.rti" "$out/$name.rtc" "$out/$name.rtg" "$out/$name.rto" "$tmp/"
+        : > "$tmp/.complete"
+        mv -T "$tmp" "$cdir" 2>/dev/null || find "$tmp" -depth -delete
+      fi
+    fi
     objects+=("$out/$name.rto")
   done
+  echo "rattle-unit-cache: hits=$hits misses=$misses total=$((hits + misses))" >&2
   native_args=()
   while IFS= read -r word; do
     [ -z "$word" ] || native_args+=("${word//@DIR@/$dir}")
   done < "$dir/native-links.txt"
   "$rattle" imports --crate-name "$program" --output "$out/$program.imports.o" "${objects[@]}"
-  "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
-    -lpthread -ldl -lm -o "$out/$program.image"
-  undef_syms=$(ldd -r "$out/$program.image" 2>&1 | sed -n 's/^undefined symbol: \([^[:space:]]*\).*/\1/p' | LC_ALL=C sort -u || true)
-  if [ -n "$undef_syms" ]; then
-    : > "$out/$program.stubs.c"
-    while IFS= read -r sym; do
-      [ -z "$sym" ] || printf 'void %s(void) { __builtin_trap(); }\n' "$sym" >> "$out/$program.stubs.c"
-    done <<< "$undef_syms"
-    "$clang" --target=x86_64-unknown-linux-gnu -O2 -fPIC -c "$out/$program.stubs.c" -o "$out/$program.stubs.o"
-    "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" "$out/$program.stubs.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
+  local img_cached=
+  if [ -n "$rattle_cache_on" ]; then
+    local img_key
+    img_key=$(
+      {
+        printf 'rattle-image-v1\n'
+        "${hash256_cmd[@]}" < "$out/$program.imports.o"
+        printf '%s\n' "${native_args[@]}"
+        for w in "${native_args[@]}"; do
+          [ -f "$w" ] && "${hash256_cmd[@]}" < "$w"
+        done
+      } | "${hash256_cmd[@]}" | cut -c1-32
+    )
+    img_cached="$rattle_cache_root/image-${img_key}"
+  fi
+  if [ -n "$img_cached" ] && [ -f "$img_cached" ]; then
+    ln "$img_cached" "$out/$program.image" 2>/dev/null || cp "$img_cached" "$out/$program.image"
+  else
+    "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
       -lpthread -ldl -lm -o "$out/$program.image"
+    undef_syms=$(ldd -r "$out/$program.image" 2>&1 | sed -n 's/^undefined symbol: \([^[:space:]]*\).*/\1/p' | LC_ALL=C sort -u || true)
+    if [ -n "$undef_syms" ]; then
+      : > "$out/$program.stubs.c"
+      while IFS= read -r sym; do
+        [ -z "$sym" ] || printf 'void %s(void) { __builtin_trap(); }\n' "$sym" >> "$out/$program.stubs.c"
+      done <<< "$undef_syms"
+      "$clang" --target=x86_64-unknown-linux-gnu -O2 -fPIC -c "$out/$program.stubs.c" -o "$out/$program.stubs.o"
+      "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" "$out/$program.stubs.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
+        -lpthread -ldl -lm -o "$out/$program.image"
+    fi
+    if [ -n "$img_cached" ]; then
+      local itmp="$img_cached.tmp.$$"
+      cp "$out/$program.image" "$itmp" && mv -f "$itmp" "$img_cached"
+    fi
   fi
   "$rattle" link --unproved --crate-name "$program" --image "$out/$program.image" --output "$output" "${objects[@]}" 2> >(quiet)
 }

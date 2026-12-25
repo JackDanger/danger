@@ -223,6 +223,11 @@ enum DynArg {
     TablePart(u32),
 }
 
+enum ModuleChunk<'a> {
+    Text(&'a str),
+    Defined(String),
+}
+
 pub struct Module<'p> {
     pub terms: Terms<'p>,
     pub alias_attributes: bool,
@@ -580,7 +585,39 @@ impl<'p> Module<'p> {
         self.emit_module_sharded(None, &[], shard_dir, num_shards, cache)
     }
 
-    fn emit_module_chunks(&mut self, main_name: Option<&str>, ctors: &[String], mut sink: impl FnMut(&str)) -> Result<()> {
+    fn emit_module(&mut self, main_name: Option<&str>, ctors: &[String]) -> Result<String> {
+        let mut out = String::new();
+        self.emit_module_chunks_into(main_name, ctors, |chunk| match chunk {
+            ModuleChunk::Text(s) => out.push_str(s),
+            ModuleChunk::Defined(s) => out.push_str(&s),
+        })?;
+        Ok(out)
+    }
+
+    fn emit_module_sharded(
+        &mut self,
+        main_name: Option<&str>,
+        ctors: &[String],
+        shard_dir: &std::path::Path,
+        num_shards: usize,
+        cache: Option<&crate::shard::ShardCache<'_>>,
+    ) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        let mut sharder = crate::shard::Sharder::new();
+        self.emit_module_chunks_into(main_name, ctors, |chunk| match chunk {
+            ModuleChunk::Text(s) => sharder.push_chunk(s),
+            ModuleChunk::Defined(s) => sharder.push_defined_function(s),
+        })?;
+        eprintln!("mir-llvm: emit+classify {:.1}s", t0.elapsed().as_secs_f64());
+        sharder.write_to(shard_dir, num_shards, cache)
+    }
+
+    fn emit_module_chunks_into(
+        &mut self,
+        main_name: Option<&str>,
+        ctors: &[String],
+        mut sink: impl FnMut(ModuleChunk<'_>),
+    ) -> Result<()> {
         loop {
             while let Some(instance) = self.queue.pop_front() {
                 self.emit_instance(instance);
@@ -609,10 +646,10 @@ impl<'p> Module<'p> {
         writeln!(head, "target datalayout = \"{}\"", self.target.datalayout()).unwrap();
         writeln!(head, "target triple = \"{}\"", self.target.triple()).unwrap();
         head.push_str(&self.module_assembly()?);
-        sink(&head);
-        sink(&self.globals);
+        sink(ModuleChunk::Text(&head));
+        sink(ModuleChunk::Text(&self.globals));
         for text in self.statics.values() {
-            sink(text);
+            sink(ModuleChunk::Text(text));
         }
         let mut tables_out = String::new();
         for (witness, name) in &self.tables.clone() {
@@ -622,7 +659,7 @@ impl<'p> Module<'p> {
             };
             writeln!(tables_out, "{name} = internal constant {{ i64, i64 }} {{ i64 {size}, i64 {align} }}, align 8").unwrap();
         }
-        sink(&tables_out);
+        sink(ModuleChunk::Text(&tables_out));
         let reserved = self.runtime_thread_local_bytes();
         let mut entry_out = String::new();
         if let Some(main_name) = main_name {
@@ -665,48 +702,27 @@ impl<'p> Module<'p> {
             )
             .unwrap();
         }
-        sink(&entry_out);
+        sink(ModuleChunk::Text(&entry_out));
         for (part, is_size) in self.part_queries.clone() {
             let text = self.part_query_text(part, is_size);
-            sink(&text);
+            sink(ModuleChunk::Defined(text));
         }
         for part in self.part_tables.clone() {
             let text = self.part_table_text(part);
-            sink(&text);
+            sink(ModuleChunk::Defined(text));
         }
         for (key, (name, candidates)) in self.dispatchers.clone() {
             let text = self.dispatcher_text(&key, &name, &candidates)?;
-            sink(&text);
+            sink(ModuleChunk::Defined(text));
         }
-        for text in self.function_texts.values() {
-            sink(text);
+        for text in std::mem::take(&mut self.function_texts).into_values() {
+            sink(ModuleChunk::Defined(text));
         }
         for line in &self.declarations {
-            sink(line);
-            sink("\n");
+            sink(ModuleChunk::Text(line));
+            sink(ModuleChunk::Text("\n"));
         }
         Ok(())
-    }
-
-    fn emit_module(&mut self, main_name: Option<&str>, ctors: &[String]) -> Result<String> {
-        let mut out = String::new();
-        self.emit_module_chunks(main_name, ctors, |chunk| out.push_str(chunk))?;
-        Ok(out)
-    }
-
-    fn emit_module_sharded(
-        &mut self,
-        main_name: Option<&str>,
-        ctors: &[String],
-        shard_dir: &std::path::Path,
-        num_shards: usize,
-        cache: Option<&crate::shard::ShardCache<'_>>,
-    ) -> Result<()> {
-        let t0 = std::time::Instant::now();
-        let mut sharder = crate::shard::Sharder::new();
-        self.emit_module_chunks(main_name, ctors, |chunk| sharder.push_chunk(chunk))?;
-        eprintln!("mir-llvm: emit+classify {:.1}s", t0.elapsed().as_secs_f64());
-        sharder.write_to(shard_dir, num_shards, cache)
     }
 
     fn emit_instance(&mut self, instance: InstanceId) {

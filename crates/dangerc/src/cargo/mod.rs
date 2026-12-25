@@ -1256,11 +1256,11 @@ fn prepare_units(
     prep: &PrepareOptions<'_>,
 ) -> Result<(Prepared, PrepareStats), String> {
     let dir = work.join("prepared");
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    let keys_dir = dir.join(".keys");
+    let _ = std::fs::create_dir_all(&keys_dir);
     let cache_root = work.join("unit-cache");
     let cache_enabled = std::env::var_os("DANGER_UNIT_CACHE").as_deref() != Some(OsStr::new("off"));
+    let mut active_units = HashSet::new();
     let mut crates = String::new();
     let mut options: Vec<String> = Vec::new();
     let mut expanders = HashMap::new();
@@ -1272,6 +1272,7 @@ fn prepare_units(
     let mut patched = BTreeMap::new();
     let last_index = units.len().saturating_sub(1);
     for (unit_index, unit) in units.iter().enumerate() {
+        active_units.insert(unit.name.clone());
         let package: &Package = graph.package(&unit.package)?;
         let copy = dir.join("units").join(&unit.name);
         origins.insert(unit.name.clone(), package.dir.clone());
@@ -1322,10 +1323,14 @@ fn prepare_units(
         let unit_model_check = (unit_index == last_index).then_some(prep.model_check).flatten();
         let mut unit_rewrote_any = false;
         if !immutable || !cache_enabled {
+            if copy.exists() {
+                let _ = std::fs::remove_dir_all(&copy);
+            }
+            let _ = std::fs::remove_file(keys_dir.join(&unit.name));
             stage::package(&package.dir, &copy, &unit.target.root, work)?;
         }
 
-        let cache_entry = if cache_enabled {
+        let (cache_key, cache_entry) = if cache_enabled {
             let key = unit_cache_key(
                 &UnitCacheInput {
                     unit,
@@ -1339,16 +1344,26 @@ fn prepare_units(
                 },
                 &mut expander_hashes,
             )?;
-            Some(cache_root.join(format!("{}-{key}", unit.name)))
+            let entry = cache_root.join(format!("{}-{key}", unit.name));
+            (Some(key), Some(entry))
         } else {
-            None
+            (None, None)
         };
 
         if let Some((cached_expansions, rewritten)) = cache_entry.as_deref().and_then(read_unit_cache_meta) {
-            if copy.exists() {
-                let _ = std::fs::remove_dir_all(&copy);
+            let stamp = keys_dir.join(&unit.name);
+            let already_staged = immutable
+                && copy.exists()
+                && cache_key.as_deref().is_some_and(|k| std::fs::read_to_string(&stamp).ok().as_deref() == Some(k));
+            if !already_staged {
+                if copy.exists() {
+                    let _ = std::fs::remove_dir_all(&copy);
+                }
+                link_or_copy_dir(&cache_entry.as_ref().unwrap().join("unit"), &copy)?;
+                if let Some(k) = &cache_key {
+                    let _ = std::fs::write(&stamp, k);
+                }
             }
-            link_or_copy_dir(&cache_entry.as_ref().unwrap().join("unit"), &copy)?;
             expansions += cached_expansions;
             // include! and type-form rewrites need staging even when
             // no procedural macro ran.
@@ -1356,6 +1371,10 @@ fn prepare_units(
             stats.cached += 1;
         } else {
             if immutable && cache_enabled {
+                if copy.exists() {
+                    let _ = std::fs::remove_dir_all(&copy);
+                }
+                let _ = std::fs::remove_file(keys_dir.join(&unit.name));
                 stage::package(&package.dir, &copy, &unit.target.root, work)?;
             }
             let out_copy = copy.join(&root_folder).join(OUT_COPY);
@@ -1410,6 +1429,9 @@ fn prepare_units(
             if clean {
                 if let Some(entry) = &cache_entry {
                     save_unit_cache(&cache_root, entry, &copy, unit_expansions, unit_rewrote_any)?;
+                    if let Some(k) = &cache_key {
+                        let _ = std::fs::write(keys_dir.join(&unit.name), k);
+                    }
                 }
             }
         }
@@ -1460,6 +1482,16 @@ fn prepare_units(
         }
         if prep.release {
             add("--no-debug-assertions", name.clone());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir.join("units")) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if !active_units.contains(name) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                    let _ = std::fs::remove_file(keys_dir.join(name));
+                }
+            }
         }
     }
     if prep.allow_native_links {
