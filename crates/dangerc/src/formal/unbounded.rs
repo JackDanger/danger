@@ -251,11 +251,15 @@ fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, 
             Finding::pass(module, "unbounded", line, message).certified(certificate)
         }
         Err(reason) => {
+            let (short, stuck) = match reason.split_once(": inductive step CTI: ") {
+                Some((short, model)) => (short, Some(model.split_whitespace().collect::<Vec<_>>().join(" "))),
+                None => (reason.as_str(), None),
+            };
             let subject = super::claims::Subject {
                 kind: danger_rt::claims::Kind::Invariant,
                 id: inv.name.clone(),
-                reason: format!("no proof of it: {reason}"),
-                stuck: None,
+                reason: format!("no proof of it: {short}"),
+                stuck,
                 elsewhere: false,
                 next: String::new(),
             };

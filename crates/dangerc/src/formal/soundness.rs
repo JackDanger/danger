@@ -3,8 +3,9 @@
 #[path = "../../tests/support/programs.rs"]
 mod programs;
 
-use super::{Severity, control, unbounded};
+use super::{Severity, claims, control, inductive, unbounded};
 use crate::{lexer, parser};
+use danger_rt::claims::Status;
 use programs::{Outcome, Program, Rng};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -71,5 +72,27 @@ fn control_proofs_hold_in_every_run() {
     let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_CONTROL", 30);
     let accepted = sweep("control", count, 2, |program| control::proves(program, 60_000_000));
+    assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");
+}
+
+/// What a claim says it rests on has to be enough: a run may break it only by an overflow that
+/// the claim lists.
+#[test]
+fn proved_claims_hold_in_every_run_they_cover() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_CLAIMS", 20);
+    let accepted = sweep("control", count, 2, |program| {
+        let answers = claims::answers(&inductive("random", program, &[]), program, &[]);
+        let given: Option<Vec<_>> = answers
+            .iter()
+            .map(|c| match &c.status {
+                Status::Proved { given, .. } => Some(given),
+                _ => None,
+            })
+            .collect();
+        let given = given.filter(|all| all.len() == program.invariants.len() && !all.is_empty())?;
+        assert!(given.iter().all(|g| g.iter().all(|id| id == "overflow")), "{given:?}");
+        Some(given.iter().all(|g| g.is_empty()))
+    });
     assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");
 }
