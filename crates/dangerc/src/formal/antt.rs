@@ -67,10 +67,16 @@ impl Checks {
                     ));
                     return findings;
                 }
-                result => {
-                    let reason = result
-                        .err()
-                        .unwrap_or_else(|| "project proofs require AnTT. Set ANTT and ANTT_HOME".into());
+                Ok(None) => {
+                    findings.push(Finding::warn(
+                        module,
+                        "antt",
+                        None,
+                        "the project's own proofs are not checked: AnTT is not installed. Set ANTT and ANTT_HOME",
+                    ));
+                    return findings;
+                }
+                Err(reason) => {
                     findings.push(Finding::error(module, "antt", None, reason));
                     return findings;
                 }
@@ -187,17 +193,34 @@ fn identifier(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// The top of a Cargo package or a repository.
+fn boundary(dir: &Path) -> Result<bool, String> {
+    for name in ["Cargo.toml", ".git"] {
+        if dir.join(name).try_exists().map_err(|e| e.to_string())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The proofs beside the model, or those of the package or repository that holds it. Any other
+/// `proofs/src` on the way up belongs to someone else.
 fn find_project(path: &Path) -> Result<Option<PathBuf>, String> {
     let model = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let own = model.parent().map(Path::to_owned);
     for parent in model.ancestors().skip(1) {
         let dir = parent.join("proofs/src");
+        let tied = own.as_deref() == Some(parent) || boundary(parent)?;
+        if !tied {
+            continue;
+        }
         match fs::symlink_metadata(&dir) {
             Ok(md) if md.is_dir() => return Ok(Some(dir)),
             Ok(_) => return Err(format!("expected a regular AnTT source directory at {}", dir.display())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("cannot inspect {}: {e}", dir.display())),
         }
-        if parent.join("Cargo.toml").try_exists().map_err(|e| e.to_string())? {
+        if boundary(parent)? {
             break;
         }
     }
