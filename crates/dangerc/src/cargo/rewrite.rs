@@ -3011,7 +3011,7 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "impl EncodeValue for str {\n    fn header(&self) -> Result<Header> where Self: crate::Tagged { Header::new(crate::Tag::Utf8String, self.value_len()?) }\n",
         );
     }
-    if out.contains("//! Utilities for safe zero-copy parsing and serialization.")
+    if out.contains("Zerocopy makes zero-cost memory manipulation effortless.")
         && out.contains("pub unsafe trait FromBytes")
     {
         out = r##"#![no_std]
