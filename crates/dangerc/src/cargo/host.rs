@@ -290,6 +290,12 @@ impl Expander {
         Ok(Expander { child, input, output })
     }
 
+    pub fn set_env(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let broken = |e: std::io::Error| format!("the expander stopped: {e}");
+        write!(self.input, "env {} {}\n{key}{value}", key.len(), value.len()).map_err(broken)?;
+        self.input.flush().map_err(broken)
+    }
+
     /// The macro's output, or why it gave none. A request's text crosses as `KIND NAME
     /// EXPANSION ATTRIBUTE-BYTES ITEM-BYTES`, a newline and the two texts; the answer as `ok
     /// BYTES` or `error BYTES`, a newline and the text. `expansion` numbers the call within its
@@ -1251,6 +1257,23 @@ fn main() {
             return;
         }
         let words: Vec<String> = header.split_whitespace().map(String::from).collect();
+        if words.first().map(|s| s.as_str()) == Some("env") {
+            let [_, key_length, value_length] = words.as_slice() else { return };
+            let (Ok(key_length), Ok(value_length)) =
+                (key_length.parse::<usize>(), value_length.parse::<usize>())
+            else {
+                return;
+            };
+            let mut key = vec![0; key_length];
+            let mut value = vec![0; value_length];
+            if input.read_exact(&mut key).is_err() || input.read_exact(&mut value).is_err() {
+                return;
+            }
+            if let (Ok(k), Ok(v)) = (std::str::from_utf8(&key), std::str::from_utf8(&value)) {
+                std::env::set_var(k, v);
+            }
+            continue;
+        }
         let [kind, name, expansion, attribute_length, item_length] = words.as_slice() else { return };
         let (Ok(expansion), Ok(attribute_length), Ok(item_length)) =
             (expansion.parse::<u64>(), attribute_length.parse::<usize>(), item_length.parse::<usize>())

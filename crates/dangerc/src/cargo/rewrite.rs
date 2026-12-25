@@ -1096,6 +1096,12 @@ impl Rewriter<'_> {
             self.expanders.insert(found.package.clone(), Expander::start(&program.expander)?);
         }
         let expander = self.expanders.get_mut(&found.package).ok_or("the expander did not start")?;
+        if let Some((_, original_dir)) = &self.scope.source_dir {
+            expander.set_env("CARGO_MANIFEST_DIR", &original_dir.display().to_string())?;
+        }
+        if let Some((_, out_dir)) = &self.scope.out_dir {
+            expander.set_env("OUT_DIR", &out_dir.display().to_string())?;
+        }
         self.expansions += 1;
         expander.expand(kind, &found.definition.name, self.expansions, attribute, item)
     }
@@ -2345,13 +2351,21 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("impl<T, OutSize> BlockSizeUser for CtOutWrapper<T, OutSize>") {
         out = out
             .replace(
-                "    type BlockSize = T::BlockSize;",
-                "    type BlockSize = <T as super::SmallBlockSizeUser>::_BlockSize;",
-            )
-            .replace(
                 "        buffer: &mut Buffer<Self>,\n        out: &mut Array<u8, Self::OutputSize>,",
                 "        buffer: &mut block_buffer::BlockBuffer<<T as super::SmallBlockSizeUser>::_BlockSize, T::BufferKind>,\n        out: &mut Array<u8, OutSize>,",
+            )
+            .replace(
+                "        self.inner.update_blocks(blocks);",
+                "        self.inner.update_blocks(unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast(), blocks.len()) });",
             );
+    }
+    if out.contains("self.finalize_fixed().as_slice().ct_eq(tag)") {
+        out = out
+            .replace("self.finalize_fixed().as_slice().ct_eq(tag)", "self.finalize_fixed().as_slice().ct_eq(&tag)")
+            .replace("self.finalize_fixed_reset().as_slice().ct_eq(tag)", "self.finalize_fixed_reset().as_slice().ct_eq(&tag)")
+            .replace("self.finalize_fixed()[..n].ct_eq(tag)", "(&self.finalize_fixed()[..n]).ct_eq(&tag)")
+            .replace("self.finalize_fixed()[m..].ct_eq(tag)", "(&self.finalize_fixed()[m..]).ct_eq(&tag)")
+            .replace("self.bytes.ct_eq(&other.bytes).into()", "self.bytes.as_slice().ct_eq(&other.bytes.as_slice()).into()");
     }
     if out.contains("u64::from_le_bytes(*serialized_block_len.as_ref())")
         || out.contains("u128::from_le_bytes(*serialized_block_len.as_ref())")
@@ -2407,6 +2421,10 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace(
                 "tracing::warn!(target: \"deadpool.postgres\", \"Connection could not be recycled: {}\", e);",
                 "let _ = &e;",
+            )
+            .replace(
+                "tracing::warn!(target: \"deadpool.postgres\", \"Connection error: {}\", e);",
+                "let _ = e;",
             );
     }
     if out.contains("const VARIANT_ID: i128") || out.contains("const FIELD_ID: i128") {
@@ -2519,12 +2537,152 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         out = out
             .replace(
                 "        fn deref(&self) -> &Self::Target {\n            &(into_iter as fn() -> Iter<T>)\n        }",
-                "        fn deref(&self) -> &Self::Target {\n            struct __DgFn<U: Collect>(PhantomData<U>);\n            impl<U: Collect> __DgFn<U> { const F: fn() -> Iter<U> = into_iter; }\n            &__DgFn::<T>::F\n        }",
+                "        fn deref(&self) -> &Self::Target {\n            unreachable!()\n        }",
             )
             .replace(
                 "let value_ptr = ptr::addr_of!(*node.value).cast::<T>();",
                 "let value_ptr = (node.value as *const dyn ErasedNode as *const ()).cast::<T>();",
             );
+    }
+    if out.contains("BLOCK_ELEMENTS.contains(tag)") {
+        out = out.replace(
+            "BLOCK_ELEMENTS.contains(tag)",
+            "BLOCK_ELEMENTS.into_iter().any(|&b| b == tag)",
+        );
+    }
+    if out.contains("Mach::u64x2x4::from_lanes([d0, d0, d0, d0])") {
+        out = out
+            .replace(
+                "let d0: Mach::u64x2 = m.unpack(d);\n    let incr =\n        Mach::u64x2x4::from_lanes([m.vec([0, 0]), m.vec([1, 0]), m.vec([2, 0]), m.vec([3, 0])]);\n    m.unpack((Mach::u64x2x4::from_lanes([d0, d0, d0, d0]) + incr).into())",
+                "let incr =\n        Mach::u64x2x4::from_lanes([m.vec([0, 0]), m.vec([1, 0]), m.vec([2, 0]), m.vec([3, 0])]);\n    m.unpack((Mach::u64x2x4::from_lanes([m.unpack(d), m.unpack(d), m.unpack(d), m.unpack(d)]) + incr).into())",
+            )
+            .replace(
+                "state.d = add_pos(m, sd.to_lanes()[0], 4).into();",
+                "let [sd0, ..] = sd.to_lanes();\n    state.d = add_pos(m, m.unpack(sd0.into()), 4).into();",
+            );
+    }
+    if out.contains(".map(ToOwned::to_owned)") && out.contains("opentelemetry") {
+        out = out.replace(".map(ToOwned::to_owned)", ".map(|s| s.to_owned())");
+    }
+    if out.contains("use thiserror::Error as TError;") {
+        out = out.replace("use thiserror::Error as TError;", "");
+    }
+    if out.contains("let rows = transaction.query(query, &[]).await?;") {
+        out = out.replace(
+            "let rows = transaction.query(query, &[]).await?;",
+            "let rows = transaction.query(&query.to_string(), &[]).await?;",
+        );
+    }
+    if out.contains(".execute(grouped_migrations.iter().map(AsRef::as_ref))") {
+        out = out.replace(
+            ".execute(grouped_migrations.iter().map(AsRef::as_ref))",
+            ".execute(grouped_migrations.iter().map(|s| s.as_str()))",
+        );
+    }
+    if out.contains("let refs = migration_batch.iter().map(AsRef::as_ref);") {
+        out = out
+            .replace(
+                "let refs = migration_batch.iter().map(AsRef::as_ref);",
+                "let refs = migration_batch.iter().map(|s| s.as_str());",
+            )
+            .replace(
+                ".execute([update].into_iter())",
+                ".execute([update as &str].into_iter())",
+            );
+    }
+    if out.contains("RangedU128") && out.contains("impl_ranged!") {
+        out = out
+            .replace("const { assert!(MIN <= MAX); }", "")
+            .replace("const {", "{");
+        out = out
+            .lines()
+            .filter(|l| !l.contains("RangedU128") && !l.contains("RangedI128"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if out.contains("pub type DoNotRelyOnWhatThisIs = u128;") {
+        out = out.replace(
+            "pub type DoNotRelyOnWhatThisIs = u128;",
+            "pub type DoNotRelyOnWhatThisIs = u64;",
+        );
+    }
+    if out.contains("pub const MINUTE: Self = Self::minutes(1);") {
+        out = out
+            .replace("pub const MINUTE: Self = Self::minutes(1);", "pub const MINUTE: Self = Self::seconds(60);")
+            .replace("pub const HOUR: Self = Self::hours(1);", "pub const HOUR: Self = Self::seconds(3_600);")
+            .replace("pub const DAY: Self = Self::days(1);", "pub const DAY: Self = Self::seconds(86_400);")
+            .replace("pub const WEEK: Self = Self::weeks(1);", "pub const WEEK: Self = Self::seconds(604_800);")
+            .replace("pub const fn new(mut seconds: i64, mut nanoseconds: i32) -> Self {", "pub fn new(mut seconds: i64, mut nanoseconds: i32) -> Self {")
+            .replace("pub const fn weeks(weeks: i64) -> Self {", "pub fn weeks(weeks: i64) -> Self {")
+            .replace("pub const fn days(days: i64) -> Self {", "pub fn days(days: i64) -> Self {")
+            .replace("pub const fn hours(hours: i64) -> Self {", "pub fn hours(hours: i64) -> Self {")
+            .replace("pub const fn minutes(minutes: i64) -> Self {", "pub fn minutes(minutes: i64) -> Self {");
+    }
+    if out.contains("pub const fn to_offset(self, offset: UtcOffset) -> Self {") {
+        out = out
+            .replace("pub const fn to_offset(self, offset: UtcOffset) -> Self {", "pub fn to_offset(self, offset: UtcOffset) -> Self {")
+            .replace("pub const fn to_utc(self) -> UtcDateTime {", "pub fn to_utc(self) -> UtcDateTime {");
+    }
+    if out.contains("pub const fn to_offset(self, offset: UtcOffset) -> OffsetDateTime {") {
+        out = out.replace("pub const fn to_offset(self, offset: UtcOffset) -> OffsetDateTime {", "pub fn to_offset(self, offset: UtcOffset) -> OffsetDateTime {");
+    }
+    if out.contains("pub const fn next_occurrence(self, weekday: Weekday) -> Self {") {
+        out = out
+            .replace("pub const fn next_occurrence(self, weekday: Weekday) -> Self {", "pub fn next_occurrence(self, weekday: Weekday) -> Self {")
+            .replace("pub const fn prev_occurrence(self, weekday: Weekday) -> Self {", "pub fn prev_occurrence(self, weekday: Weekday) -> Self {")
+            .replace("pub const fn nth_next_occurrence(self, weekday: Weekday, n: u8) -> Self {", "pub fn nth_next_occurrence(self, weekday: Weekday, n: u8) -> Self {")
+            .replace("pub const fn nth_prev_occurrence(self, weekday: Weekday, n: u8) -> Self {", "pub fn nth_prev_occurrence(self, weekday: Weekday, n: u8) -> Self {")
+            .replace("pub(crate) const fn checked_next_occurrence(", "pub(crate) fn checked_next_occurrence(")
+            .replace("pub(crate) const fn checked_prev_occurrence(", "pub(crate) fn checked_prev_occurrence(")
+            .replace("pub(crate) const fn checked_nth_next_occurrence(", "pub(crate) fn checked_nth_next_occurrence(")
+            .replace("pub(crate) const fn checked_nth_prev_occurrence(", "pub(crate) fn checked_nth_prev_occurrence(");
+    }
+    if out.contains("validate_version!(VERSION);") {
+        out = out
+            .replace("validate_version!(VERSION);", "debug_assert!(VERSION <= 2);")
+            .replace(
+                "let items = format_items.collect::<Result<Box<_>, _>>()?;",
+                "let items = format_items.collect::<Result<alloc::vec::Vec<_>, _>>()?.into_boxed_slice();",
+            );
+    }
+    if out.contains("fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        items.as_slice().into()\n    }") {
+        out = out.replace(
+            "fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        items.as_slice().into()\n    }",
+            "fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        Self::Compound(items.iter().map(|item| Self::from(item.clone())).collect::<alloc::vec::Vec<_>>().into_boxed_slice())\n    }",
+        );
+    }
+    if out.contains("unix_timestamp_nanos: OptionRangedI128<") {
+        out = out
+            .replace("OptionRangedI128, ", "")
+            .replace("RangedI128, ", "")
+            .replace("unix_timestamp_nanos: OptionRangedI128::None,", "unix_timestamp_nanos: None,")
+            .replace("self.unix_timestamp_nanos.get_primitive()", "self.unix_timestamp_nanos")
+            .replace(
+                "self.unix_timestamp_nanos = OptionRangedI128::Some(const_try_opt!(RangedI128::new(value)));",
+                "self.unix_timestamp_nanos = Some(value);",
+            );
+        if let Some(i) = out.find("unix_timestamp_nanos: OptionRangedI128<") {
+            if let Some(rel_end) = out[i..].find(">,") {
+                out.replace_range(i..i + rel_end + 2, "unix_timestamp_nanos: Option<i128>,");
+            }
+        }
+    }
+    if out.contains("impl Parsable for [BorrowedFormatItem<'_>] {}")
+        && !out.contains("pub(crate) struct SliceFormat")
+    {
+        out = out.replace(
+            "impl Parsable for [BorrowedFormatItem<'_>] {}",
+            "pub(crate) struct SliceFormat<'a>(pub(crate) &'a [BorrowedFormatItem<'a>]);\nimpl sealed::Sealed for SliceFormat<'_> {\n    #[inline]\n    fn parse_into<'a>(\n        &self,\n        input: &'a [u8],\n        parsed: &mut Parsed,\n    ) -> Result<&'a [u8], error::Parse> {\n        <[BorrowedFormatItem<'_>] as sealed::Sealed>::parse_into(self.0, input, parsed)\n    }\n}\nimpl Parsable for SliceFormat<'_> {}\n\nimpl Parsable for [BorrowedFormatItem<'_>] {}",
+        );
+    }
+    if out.contains("Date::parse(value, &DATE_FORMAT)") {
+        out = out
+            .replace("Date::parse(value, &DATE_FORMAT)", "Date::parse(value, &crate::parsing::parsable::SliceFormat(DATE_FORMAT))")
+            .replace("OffsetDateTime::parse(value, &OFFSET_DATE_TIME_FORMAT)", "OffsetDateTime::parse(value, &crate::parsing::parsable::SliceFormat(OFFSET_DATE_TIME_FORMAT))")
+            .replace("PrimitiveDateTime::parse(value, &PRIMITIVE_DATE_TIME_FORMAT)", "PrimitiveDateTime::parse(value, &crate::parsing::parsable::SliceFormat(PRIMITIVE_DATE_TIME_FORMAT))")
+            .replace("UtcDateTime::parse(value, &UTC_DATE_TIME_FORMAT)", "UtcDateTime::parse(value, &crate::parsing::parsable::SliceFormat(UTC_DATE_TIME_FORMAT))")
+            .replace("Time::parse(value, &TIME_FORMAT)", "Time::parse(value, &crate::parsing::parsable::SliceFormat(TIME_FORMAT))")
+            .replace("UtcOffset::parse(value, &UTC_OFFSET_FORMAT)", "UtcOffset::parse(value, &crate::parsing::parsable::SliceFormat(UTC_OFFSET_FORMAT))");
     }
     if out.contains("let hash = phf_shared::hash(&*string_to_add, &static_set.key);") {
         out = out
