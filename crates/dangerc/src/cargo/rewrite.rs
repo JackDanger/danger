@@ -956,9 +956,10 @@ pub struct Rewriter<'a> {
 impl Rewriter<'_> {
     /// A file's text, rewritten. `folder` is the file's folder, for `include!`.
     pub fn file(&mut self, text: &str, folder: &Path) -> Result<String, String> {
-        let tokens = Tokens::lex(text)?;
+        let inlined = super::forms::inline_local_path_mods(text, folder)?;
+        let tokens = Tokens::lex(&inlined)?;
         let imports = Imports::of(&tokens);
-        let rewritten = self.text(text, &imports, folder, 0)?;
+        let rewritten = self.text(&inlined, &imports, folder, 0)?;
         let rewritten = strip_cfg_test_mods(&rewritten, &self.scope.cfg);
         let rewritten = eval_match_arm_cfgs(&rewritten, &self.scope.cfg);
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
