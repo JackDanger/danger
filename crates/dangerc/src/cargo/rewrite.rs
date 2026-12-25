@@ -1686,10 +1686,51 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace("    Decode, Enumerated, Sequence,", "    Decode, Sequence,")
             .replace("use der::{asn1::Uint, Enumerated};", "use der::asn1::Uint;");
     }
+    if out.contains("impl<T, I, U> Index<I> for Array<T, U>\nwhere\n    [T]: Index<I>,") {
+        out = out
+            .replace(
+                "impl<T, I, U> Index<I> for Array<T, U>\nwhere\n    [T]: Index<I>,\n    U: ArraySize,\n{\n    type Output = <[T] as Index<I>>::Output;\n\n    #[inline]\n    fn index(&self, index: I) -> &Self::Output {\n        Index::index(self.as_slice(), index)\n    }\n}\n\nimpl<T, I, U> IndexMut<I> for Array<T, U>\nwhere\n    [T]: IndexMut<I>,\n    U: ArraySize,\n{\n    #[inline]\n    fn index_mut(&mut self, index: I) -> &mut Self::Output {\n        IndexMut::index_mut(self.as_mut_slice(), index)\n    }\n}",
+                "impl<T, U: ArraySize> Index<usize> for Array<T, U> {\n    type Output = T;\n\n    #[inline]\n    fn index(&self, index: usize) -> &T {\n        &self.as_slice()[index]\n    }\n}\n\nimpl<T, U: ArraySize> IndexMut<usize> for Array<T, U> {\n    #[inline]\n    fn index_mut(&mut self, index: usize) -> &mut T {\n        &mut self.as_mut_slice()[index]\n    }\n}",
+            );
+    }
+    if out.contains("type ArrayType<T>: AssocArraySize<Size = Self>") {
+        out = out
+            .replace("\n        + Index<Range<usize>>", "")
+            .replace("\n        + IndexMut<Range<usize>>", "");
+    }
+    if out.contains("Self::cast_from_core(core::array::from_ref(r))") {
+        out = out
+            .replace(
+                "let len = slice\n            .len()\n            .checked_mul(U::USIZE)\n            .expect(\"slice len overflow\");",
+                "let len = match slice.len().checked_mul(U::USIZE) {\n            Some(n) => n,\n            None => panic!(\"slice len overflow\"),\n        };",
+            )
+            .replace(
+                "Self::cast_from_core(core::array::from_ref(r))",
+                "unsafe { &*(r as *const T as *const Self) }",
+            )
+            .replace(
+                "Self::cast_from_core_mut(core::array::from_mut(r))",
+                "unsafe { &mut *(r as *mut T as *mut Self) }",
+            );
+    }
     if out.contains("pub unsafe trait EncodeAsVarULE<T: VarULE + ?Sized>") {
         out = out.replace(
             "pub unsafe trait EncodeAsVarULE<T: VarULE + ?Sized>",
             "pub unsafe trait EncodeAsVarULE<T: ?Sized>",
+        );
+    }
+    if out.contains("ZeroSlice::<P>::from_ule_slice(self.as_ule_slice())") {
+        out = out.replace(
+            "ZeroSlice::<P>::from_ule_slice(self.as_ule_slice())",
+            "unsafe { core::mem::transmute(self) }",
+        );
+    }
+    if out.contains("Ok(unsafe { Self::from_bytes_unchecked(bytes) })")
+        && out.contains("macro_rules! impl_const_constructors")
+    {
+        out = out.replace(
+            "Ok(unsafe { Self::from_bytes_unchecked(bytes) })",
+            "Ok(unsafe { core::slice::CustomDstRef(core::slice::from_raw_parts(bytes.as_ptr().cast(), len / $size), core::marker::PhantomData) })",
         );
     }
     let decoder_box_marker = "impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {";
