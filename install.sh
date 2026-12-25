@@ -120,6 +120,20 @@ if [ -z "$archive" ]; then
   if [ "$(uname -s)" = Darwin ] && ! xcrun --find clang >/dev/null 2>&1; then
     echo "For custom programs, install the Apple command line tools with xcode-select --install"
   fi
+  if [ "$(uname -s)" = Linux ]; then
+    clang='' lld=''
+    for tool in clang-19 clang-20 clang-18; do
+      if command -v "$tool" >/dev/null 2>&1; then clang=$tool; fi
+    done
+    for tool in ld.lld ld.lld-19 ld.lld-20 ld.lld-18; do
+      if command -v "$tool" >/dev/null 2>&1; then lld=$tool; fi
+    done
+    if [ -z "$clang" ] || [ -z "$lld" ]; then
+      echo "To build Cargo packages with danger build, install clang-19 and lld. On Debian or Ubuntu run"
+      echo "  sudo apt install clang-19 lld-19 llvm-19"
+      echo "Older releases get them from https://apt.llvm.org. Checking models needs neither."
+    fi
+  fi
   if [ "${DANGER_NO_PATH:-0}" != 1 ]; then
     # Use an existing user bin directory when possible. Do not replace a
     # different installation or write to a system-wide location.

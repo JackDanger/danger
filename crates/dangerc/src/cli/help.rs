@@ -54,9 +54,16 @@ Backends  --backend NAME
   rustc       Local Rust compiler (fallback via `--backend rustc`)
   go          Local Go compiler (default for go.mod and .go; compiles .dg via -overlay)
 
-Cargo uses rustc even when a target starts in a .dg file. If Cargo.toml
-declares [package.metadata.danger.rattle], choose rattle, rattle-o3 or
-llvm to use the port's features and local dependencies.
+A bare danger build of one Cargo package uses llvm. A virtual workspace,
+-p, or a flag only Cargo knows uses Cargo and rustc. If Cargo.toml has
+[package.metadata.danger.rattle], rattle, rattle-o3 and llvm use the
+port's features and local dependencies.
+
+A panic ends the program, with no unwinding. For catch_unwind and a
+thread's join to survive one as under Cargo, add this to Cargo.toml and
+build with llvm. A standalone .rs file can say #![panic(unwind)].
+  [package.metadata.danger]
+  panic = \"unwind\"
 
 Common options
   -r, --release              Enable release settings
@@ -272,10 +279,12 @@ libraries declared in BUILD.bazel. It reads literal Rattle rules under
 MODULE.bazel without running Bazel. Use Bazel for dynamic targets or
 multi-crate proofs. Release x86-64 builds need explicit --unproved here.
 
-Ordinary Cargo projects use rustc. The Rattle backends support a subset
-of Rust. Upstream Rattle can run MIR checks on .rt and supported Rust.
+A bare danger build of a Cargo package uses llvm, and danger run and
+danger test use rustc. The Rattle and LLVM backends support a subset of
+Rust. Upstream Rattle can run MIR checks on .rt and supported Rust.
 For .dg through MIR or mixed Cargo builds, use the Danger fork.
-LLVM also needs mir-llvm, clang and lld. Proofs require a matching kit.
+LLVM also needs mir-llvm, clang-19 and lld. On Debian or Ubuntu run
+sudo apt install clang-19 lld-19 llvm-19. Proofs require a matching kit.
 
 Use danger doctor for local paths or danger doctor --probe to contact
 the configured host without sending project files. See danger help build
