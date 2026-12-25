@@ -27,6 +27,8 @@ pub mod refinement;
 mod scalar;
 pub mod session;
 pub mod translation_val;
+#[cfg(test)]
+mod soundness;
 pub mod unbounded;
 pub mod weak_mem;
 #[cfg(test)]

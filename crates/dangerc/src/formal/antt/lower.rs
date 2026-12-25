@@ -200,6 +200,7 @@ impl Generated {
                                 }
                             };
                             emit(format!("{stem} x0 x1 = {}", pair_compare("x0", "x1")));
+                            let mut has_open = false;
                             if w0.bits == 8 && !negative {
                                 if !out.pair_all_emitted {
                                     out.pair_all_emitted = true;
@@ -216,8 +217,11 @@ impl Generated {
                                     }
                                     let step = format!("step_{i}{suffix}_{step_index}");
                                     let closure = format!("closure_{i}{suffix}_{step_index}");
-                                    let ta = u0.map_or_else(|| "a".to_owned(), |u| byte_update_in(u.clone(), "a"));
-                                    let tb = u1.map_or_else(|| "b".to_owned(), |u| byte_update_in(u.clone(), "b"));
+                                    let term = |u: Option<&Update>, var: &str| u.map_or_else(|| Some(var.to_owned()), |u| byte_update(u, var));
+                                    let (Some(ta), Some(tb)) = (term(u0, "a"), term(u1, "b")) else {
+                                        has_open = true;
+                                        continue;
+                                    };
                                     emit(format!("abbrev {step} : ℕ → ℕ → Bool"));
                                     emit(format!("{step} a b = not ({stem} a b) || {stem} {ta} {tb}"));
                                     emit(format!("pub {closure} : pair_all 256 256 {step} ≡ true"));
@@ -232,7 +236,6 @@ impl Generated {
                                 // words' const sets; a cas or fetch needs a
                                 // quantified hypothesis over two words, so z3
                                 // carries that step and the report states it.
-                                let mut has_open = false;
                                 let mut step_count = 0usize;
                                 for joint in joints.iter() {
                                     let (u0, u1) = (joint.get(w0name), joint.get(w1name));
@@ -253,17 +256,17 @@ impl Generated {
                                     }
                                     step_count += 1;
                                 }
-                                if has_open {
-                                    findings.push(Finding::info(
-                                        module,
-                                        "antt",
-                                        Some(line),
-                                        format!(
-                                            "AnTT pair step unsupported for {} (`{}`/`{}`) {conjunct}initial pair and closed stores only, Z3 checks the open steps",
-                                            w0.prim, w0name, w1name
-                                        ),
-                                    ));
-                                }
+                            }
+                            if has_open {
+                                findings.push(Finding::info(
+                                    module,
+                                    "antt",
+                                    Some(line),
+                                    format!(
+                                        "AnTT pair step unsupported for {} (`{}`/`{}`) {conjunct}initial pair and closed stores only, Z3 checks the open steps",
+                                        w0.prim, w0name, w1name
+                                    ),
+                                ));
                             }
                             format!("{stem} {} {}", w0.init, w1.init)
                         } else {
@@ -300,8 +303,9 @@ impl Generated {
                                 emit(format!("{stem} x = {}", unbounded::antt_compare_group(&group)));
                             }
                             if p.word.bits == 8 {
-                                if p.word.writes.iter().any(|w| matches!(w, Update::Expr(_))) {
-                                    findings.push(Finding::info(
+                                match p.word.writes.iter().map(|w| byte_update(w, "x")).collect::<Option<Vec<_>>>() {
+                                    Some(all) => updates.extend(all),
+                                    None => findings.push(Finding::info(
                                         module,
                                         "antt",
                                         Some(line),
@@ -309,9 +313,7 @@ impl Generated {
                                             "AnTT step unsupported for {} invariant `{}` {conjunct}initial state only, Z3 checks induction",
                                             p.word.prim, inv.name
                                         ),
-                                    ));
-                                } else {
-                                    updates.extend(p.word.writes.iter().cloned().map(byte_update));
+                                    )),
                                 }
                             } else {
                                 let mut has_non_closed = false;
@@ -323,7 +325,7 @@ impl Generated {
                                         Update::Cas(old, new) => {
                                             wide_cas.insert((old, new));
                                         }
-                                        Update::Fetch(_, _) | Update::Expr(_) => {
+                                        Update::Fetch(_, _) | Update::Expr { .. } => {
                                             has_non_closed = true;
                                         }
                                     }
@@ -389,18 +391,13 @@ impl Generated {
     }
 }
 
-fn byte_update(update: Update) -> String {
-    byte_update_in(update, "x")
-}
-
-fn byte_update_in(update: Update, var: &str) -> String {
-    match update {
+/// The byte `update` leaves in place of `var`, or `None` for a stored
+/// expression, whose steps only Z3 checks.
+fn byte_update(update: &Update, var: &str) -> Option<String> {
+    Some(match *update {
         Update::Set(value) => value.to_string(),
         Update::Cas(old, new) => format!("(cond (eqb {var} {old}) {new} {var})"),
-        // A state-dependent store is out of the AnTT fragment: the refusal
-        // above marks every such invariant unsupported for AnTT, so the
-        // byte reduction never sees one.
-        Update::Expr(_) => unreachable!("the antt write pass refuses state-dependent stores before byte_update_in"),
+        Update::Expr { .. } => return None,
         Update::Fetch(op, value) => match op {
             FetchOp::Add => format!("(({var} + {value}) % 256)"),
             FetchOp::Sub => format!("(({var} + {}) % 256)", 256 - value),
@@ -408,5 +405,5 @@ fn byte_update_in(update: Update, var: &str) -> String {
             FetchOp::Or => format!("(bit_or {var} {value})"),
             FetchOp::Xor => format!("(bit_xor {var} {value})"),
         },
-    }
+    })
 }
