@@ -3,6 +3,10 @@ use crate::backend::{verdict_by_default, Backend, Build, Explore, Explorer, Targ
 use crate::{lexer, model, native, parser, sema};
 
 fn compile(source: &str) -> Result<(String, String), String> {
+    compile_with(source, |_| crate::facts::Facts::default())
+}
+
+fn compile_with(source: &str, facts: fn(&crate::ast::Program) -> crate::facts::Facts) -> Result<(String, String), String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
     let program = parser::parse(tokens).map_err(|e| e.to_string())?;
     let native_program = program.for_build(Only::Native);
@@ -11,7 +15,7 @@ fn compile(source: &str) -> Result<(String, String), String> {
     let constraints = model_program.apply_model(None).map_err(|e| e.to_string())?;
     let (symbols, infos) = sema::analyze(&model_program).map_err(|e| e.to_string())?;
     let model_rs = model::generate(&model_program, &symbols, &infos, &constraints, "test").map_err(|e| e.to_string())?;
-    Ok((native::standalone(&native_program, &native_symbols, "test"), model_rs))
+    Ok((native::standalone(&native_program, &native_symbols, &facts(&native_program), "test"), model_rs))
 }
 
 fn compiles(source: &str) -> (String, String) {
@@ -1313,6 +1317,28 @@ fn folds_apply_beside_unrelated_items_and_processes() {
         source.replace("WORKERS: usize = 3", "WORKERS: usize = 17"),
     ] {
         assert!(!compiles(&changed).0.contains(&format!("2u64 => {}u64", mix(2))));
+    }
+}
+
+#[test]
+fn only_a_proved_range_reaches_the_native_build() {
+    let source = |invariant: &str, body: &str| {
+        format!("shared at: u32 = 0; shared other: u32 = 0;
+            proc p {{ let v = load at; let w = load other; {body} }} invariant i: {invariant};")
+    };
+    let proved = |src: &str| compile_with(src, crate::facts::Facts::assumed).unwrap().0;
+    let known = |src: &str, range: &str| proved(src).matches(&format!("assert_unchecked({range})")).count();
+    assert_eq!(known(&source("at < 8 && 2 <= other", ""), "__dg_value < 8"), 1);
+    assert_eq!(known(&source("at < 8 && 2 <= other", ""), "2 <= __dg_value"), 1);
+    assert_eq!(known(&source("at < 8", "let x = fetch at &= 3;"), "__dg_value < 8"), 2);
+    assert!(!compiles(&source("at < 8", "")).0.contains("assert_unchecked"));
+    for src in [
+        source("at < 8", "store@release other = 1;"),
+        source("at < 8 || other < 8", ""),
+        source("at <= other", ""),
+        source("(at & 1) == 0", ""),
+    ] {
+        assert!(!proved(&src).contains("assert_unchecked"), "{src}");
     }
 }
 

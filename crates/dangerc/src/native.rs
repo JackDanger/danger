@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::ast::*;
+use crate::facts::Facts;
 use crate::gen;
 use crate::lexer::{render, Token};
 use crate::reduction::Trips;
@@ -18,8 +19,8 @@ const RUNTIME_PID: &str = include_str!("../../danger-rt/src/pid.rs");
 
 /// The native program as one file that needs no crate but `std`: `danger-rt`'s native runtime is
 /// spliced in as the module `danger_rt`, so rustc and the Rattle fork compile the same text.
-pub fn standalone(program: &Program, symbols: &Symbols, name: &str) -> String {
-    let mut out = generate(program, symbols, name);
+pub fn standalone(program: &Program, symbols: &Symbols, facts: &Facts, name: &str) -> String {
+    let mut out = generate(program, symbols, facts, name);
     write!(
         out,
         "\npub mod danger_rt {{\npub mod native {{\n{RUNTIME_NATIVE}}}\n\npub mod pid {{\n{RUNTIME_PID}}}\n\npub use pid::{{NoMailbox, Pid, Sender}};\n}}\n"
@@ -181,7 +182,7 @@ fn bulk_producer<'a>(proc: &'a Proc, program: &Program, fifo: &BTreeSet<String>)
     Some(Burst { target: &to.text, var, iter: render(iter), limit: &limit.text, message: render(message) })
 }
 
-pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
+pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str) -> String {
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Pid, Sender};\nmacro_rules! log { ($($t:tt)*) => { println!($($t)*) } }\n");
     out.push_str("fn __dg_choose<T: TryFrom<u128> + TryInto<u128> + Copy>(range: std::ops::Range<T>) -> T { danger_rt::native::choose_range(range) }\n\n");
@@ -320,7 +321,7 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             out.push_str("    let __inbox: &mut std::collections::VecDeque<(usize, __Message)> = Box::leak(Box::new(std::collections::VecDeque::new()));\n");
         }
         let mut emitter = Emitter {
-            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, folds: &folds, fresh: 0,
+            out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, folds: &folds, facts, fresh: 0,
         };
         if let Some(burst) = producers.get(&proc.name) {
             emitter.line(&burst.publish(range.is_some()));
@@ -403,6 +404,7 @@ struct Emitter<'a> {
     delivery: Delivery,
     channel: Option<crate::single_slot::Channel<'a>>,
     folds: &'a crate::fold::Budget,
+    facts: &'a Facts,
     fresh: usize,
 }
 
@@ -426,7 +428,19 @@ impl Emitter<'_> {
         )
     }
 
+    /// The operation, and what a proof says about the value it returns.
     fn op(&self, op: &Op) -> String {
+        let code = self.operation(op);
+        let (Op::Load { place, .. } | Op::Swap { place, .. } | Op::Fetch { place, .. }) = op else { return code };
+        match self.facts.range(self.program, &place.name, "__dg_value") {
+            Some(range) => format!(
+                "{{ let __dg_value = {code}; if !cfg!(debug_assertions) {{ unsafe {{ std::hint::assert_unchecked({range}); }} }} __dg_value }}"
+            ),
+            None => code,
+        }
+    }
+
+    fn operation(&self, op: &Op) -> String {
         match op {
             Op::Load { place, order, until: Some((name, cond)) } => self.load_until(place, *order, name, cond),
             Op::Load { place, order, until: None } => format!("{}.load({})", self.place(place), order.rust()),

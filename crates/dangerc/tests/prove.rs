@@ -10,6 +10,15 @@ const EVEN: &str = "shared seq: u8 = 0;
 proc worker[i in 0..2] { fetch seq += 2; }
 invariant even: (seq & 1) == 0;
 expect [] => pass;";
+const RING: &str = "shared at: u32 = 0;
+proc worker[i in 0..2] {
+    let slot = load at;
+    let table: [u32; 8] = [1; 8];
+    let picked: u32 = table[slot as usize];
+    fetch at &= 3;
+}
+invariant within: at < 8;
+expect [] => pass;";
 const SOLVED: &str = "cat >/dev/null; printf 'unsat\\ndone\\n'";
 const MIR_PASS: &str = "cat > host-input; echo 'RESULT: PASS, 10 states'";
 
@@ -314,4 +323,48 @@ fn cargo_proves_exactly_the_modules_it_explores() {
         2
     );
     assert!(!all.contains("helper"));
+}
+
+#[test]
+fn a_build_relies_on_a_range_only_after_its_own_proof() {
+    let p = Project::new("licensed");
+    p.write("ring.dg", RING);
+    let native = || {
+        let emitted = fs::read_dir(p.0.join("cache/danger")).unwrap();
+        let dir = emitted.map(|e| e.unwrap().path()).find(|d| d.join("ring.rs").exists()).unwrap();
+        fs::read_to_string(dir.join("ring.rs")).unwrap()
+    };
+    let run = |extra: &[&str]| p.cmd().args(["run", "ring.dg", "--release"]).args(extra).output().unwrap();
+    let out = run(&["--prove"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(native().contains("assert_unchecked(__dg_value < 8)"));
+
+    assert!(run(&[]).status.success());
+    assert!(!native().contains("assert_unchecked"));
+
+    p.script("z3", "cat >/dev/null; printf 'sat\\ndone\\n'");
+    assert!(!run(&["--prove"]).status.success());
+
+    p.script("z3", SOLVED);
+    p.write("ring.dg", &format!("param N: u32 = 9; model {{ N = 2; }} {RING}"));
+    let refused = run(&["--prove"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("different code or params"));
+}
+
+#[test]
+fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
+    if Command::new("z3").arg("--version").output().is_err() {
+        eprintln!("skipped: z3 is not on PATH");
+        return;
+    }
+    let p = Project::new("wrapping");
+    fs::remove_file(p.0.join("bin/z3")).unwrap();
+    let source = "shared x: u8 = 200; proc p { fetch x += 100; } invariant high: x >= 200;";
+    p.write("high.dg", source);
+    let out = p.cmd().args(["build", "high.dg", "--release", "--prove"]).output().unwrap();
+    assert!(!out.status.success());
+    p.write("high.dg", &source.replace("fetch x += 100", "fetch x |= 100"));
+    let out = p.cmd().args(["build", "high.dg", "--release", "--prove"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }

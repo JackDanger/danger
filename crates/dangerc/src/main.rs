@@ -14,6 +14,7 @@ mod helpers;
 mod interleave;
 mod lexer;
 mod model;
+mod facts;
 mod flow;
 mod fold;
 mod native;
@@ -215,8 +216,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         return Err("formal analysis options require `danger check` on a .dg model".into());
     }
     if invocation.prove {
-        if invocation.command != "check" || !(is_dg || is_cargo) {
-            return Err("--prove requires `danger check` on a .dg file or a Cargo package with .dg models".into());
+        let builds = matches!(invocation.command.as_str(), "build" | "run");
+        if !(invocation.command == "check" && (is_dg || is_cargo) || builds && is_dg) {
+            return Err("--prove requires `danger check` on a .dg file or a Cargo package with .dg models, or `danger build` or `danger run` on a .dg file".into());
         }
         if invocation.spec.is_some() {
             return Err("--prove does not yet support --spec".into());
@@ -225,7 +227,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             return Err("--prove proves every schedule; a recorded trace replays one. Run them separately.".into());
         }
         // A forwarded option must not select another program or bypass checking.
-        let mut flags = invocation.passthrough.iter();
+        let mut flags = invocation.passthrough.iter().filter(|_| !builds);
         while let Some(flag) = flags.next() {
             match flag.as_str() {
                 "--no-liveness" => {}
@@ -292,6 +294,7 @@ struct Source {
     key: String,
     home: Home,
     show_timings: bool,
+    facts: facts::Facts,
 }
 
 impl Source {
@@ -306,7 +309,7 @@ impl Source {
         let home = Home::find()?;
         let key = home::source_key(file);
         let crate_dir = home.work.join("danger").join(format!("{stem}-{key}"));
-        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true })
+        Ok(Source { file: file.to_owned(), display, text, stem, program, variants, crate_dir, key, home, show_timings: true, facts: facts::Facts::default() })
     }
 
     /// Run the same validation for a standalone file and a batch of package models.
@@ -316,7 +319,7 @@ impl Source {
         let program = helpers::with_sources(&self.program, &self.file).map_err(located)?;
         let native_program = program.for_build(ast::Only::Native);
         let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
-        let native_rs = native.then(|| native::standalone(&native_program, &native_symbols, &self.stem));
+        let native_rs = native.then(|| native::standalone(&native_program, &native_symbols, &self.facts, &self.stem));
         let mut model_program = program.for_build(ast::Only::Model);
         let constraints = model_program.apply_model(model).map_err(located)?;
         let (symbols, infos) = sema::analyze(&model_program).map_err(located)?;
@@ -803,7 +806,10 @@ fn drive() -> Result<ExitCode, String> {
     // Project aliases and explicit Cargo commands can exec before dispatch.
     // Only a program's own argv (after --) may contain an unrelated --prove.
     let mut args = raw.iter().skip_while(|arg| arg.as_encoded_bytes().starts_with(b"+"));
-    let checking = matches!(args.next().and_then(|arg| arg.to_str()), Some("check" | "c"));
+    let command = args.next().and_then(|arg| arg.to_str());
+    let checking = matches!(command, Some("check" | "c"));
+    let building = matches!(command, Some("build" | "b" | "run" | "r"))
+        && args.clone().take_while(|arg| *arg != "--").any(|arg| Path::new(arg).extension().is_some_and(|e| e == "dg"));
     let mut proving = false;
     let mut forwarded = false;
     for arg in args {
@@ -812,8 +818,8 @@ fn drive() -> Result<ExitCode, String> {
             if checking && forwarded {
                 return Err("place --prove before the explorer argument separator `--`".into());
             }
-            if !checking && !forwarded {
-                return Err("--prove requires `danger check` on a .dg model".into());
+            if !checking && !building && !forwarded {
+                return Err("--prove requires `danger check` on a .dg model, or `danger build` or `danger run` on a .dg file".into());
             }
             proving = !forwarded;
         }
@@ -898,6 +904,9 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     }
     if invocation.command == "check" && source.program.unwinds {
         return Err(cli::report::unwind_notice(invocation));
+    }
+    if invocation.prove && matches!(invocation.command.as_str(), "build" | "run") {
+        source.facts = facts::Facts::prove(invocation, &source)?;
     }
     source.generate(invocation.model.as_deref()).map_err(|message| {
         if source.program.unwinds {

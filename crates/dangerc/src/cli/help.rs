@@ -96,6 +96,8 @@ Rattle and LLVM
       --verdict              Require a safety verdict (--lib checks crates)
       --trust-deps           With --verdict, allow unproved dependencies
       --unproved             Explicitly skip the safety proof
+      --prove                Prove each .dg invariant by Z3 induction first.
+                             A release build may rely on what was proved.
   Local Rattle builds default to the host architecture. AArch64 needs a
   target-aware Rattle compiler and supports --unproved builds only.
   Standalone x86-64 release builds with these backends request proofs

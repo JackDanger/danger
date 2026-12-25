@@ -299,6 +299,32 @@ induction assuming each scalar step agrees. Recognition and evaluation of
 Rust expressions remain trusted compiler code, covered by differential tests.
 The model uses the original function with its own bounds.
 
+### Code licensed by a proof
+
+`danger build FILE.dg --release --prove` proves every invariant by Z3
+induction and then compiles. The build fails if the proof does. A proved
+comparison of an integer word with a constant, such as `at < 8`, becomes a
+fact about each value that a load, swap or fetch of that word returns. LLVM
+can then drop a bounds check on `table[at as usize]`. Debug builds keep the
+ordinary checks, and a build without `--prove` uses no facts.
+
+[facts.rs](crates/dangerc/src/facts.rs) decides what a proof licenses:
+
+* The proof runs for the source and the variants being built. A file whose
+  `model` block changes a param or adds a constraint is refused, and so is one
+  with model-only or native-only code, because the proof would cover another
+  program.
+* Bounded exploration never licenses code.
+* Overflow must wrap in the proof as it does in a release build. Facts come
+  only from the induction that models this.
+* A program with weak orderings supplies no facts.
+
+A wrong fact is undefined behavior in the release binary, so the trusted base
+of such a build includes Z3 and the lowering to it. An optimization that needs
+another kind of fact, such as exclusivity or a single writer, adds a query to
+`Facts` that reads the proved conjuncts. The emitter keeps the source operation
+when a query has no answer.
+
 ### Independent work claimed at runtime
 
 A release worker can claim eight keys and evaluate the same integer fold
