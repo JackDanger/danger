@@ -494,7 +494,34 @@ impl<'p> Module<'p> {
     pub fn emit_program(&mut self, main: ItemId) -> Result<String> {
         let main_instance = self.instance(main, Vec::new());
         let main_name = self.instance_name(main_instance);
-        self.emit_module(Some(&main_name))
+        let inventory_prefixes: BTreeSet<String> = self
+            .program
+            .statics
+            .values()
+            .filter_map(|(name, _)| name.strip_suffix("::__INVENTORY").map(str::to_string))
+            .collect();
+        let mut ctor_ids: Vec<(String, ItemId)> = self
+            .program
+            .functions
+            .iter()
+            .filter(|(_, (name, function))| {
+                function.parameters.is_empty()
+                    && function.generics.parameter_count == 0
+                    && name
+                        .strip_suffix("::__ctor")
+                        .is_some_and(|prefix| inventory_prefixes.contains(prefix))
+            })
+            .map(|(&id, (name, _))| (name.clone(), id))
+            .collect();
+        ctor_ids.sort();
+        let ctors: Vec<String> = ctor_ids
+            .into_iter()
+            .map(|(_, id)| {
+                let inst = self.instance(id, Vec::new());
+                self.instance_name(inst)
+            })
+            .collect();
+        self.emit_module(Some(&main_name), &ctors)
     }
 
     pub fn emit_library(&mut self, crate_name: &str) -> Result<String> {
@@ -509,10 +536,10 @@ impl<'p> Module<'p> {
         for id in roots {
             self.instance(id, Vec::new());
         }
-        self.emit_module(None)
+        self.emit_module(None, &[])
     }
 
-    fn emit_module(&mut self, main_name: Option<&str>) -> Result<String> {
+    fn emit_module(&mut self, main_name: Option<&str>, ctors: &[String]) -> Result<String> {
         loop {
             while let Some(instance) = self.queue.pop_front() {
                 self.emit_instance(instance);
@@ -554,6 +581,19 @@ impl<'p> Module<'p> {
         }
         let reserved = self.runtime_thread_local_bytes();
         if let Some(main_name) = main_name {
+            let entry_name = if ctors.is_empty() {
+                main_name
+            } else {
+                writeln!(out, "define internal void @rattle.init_and_main() #{FUNCTION_ATTRIBUTES} {{").unwrap();
+                writeln!(out, "entry:").unwrap();
+                for ctor in ctors {
+                    writeln!(out, "  call void {ctor}()").unwrap();
+                }
+                writeln!(out, "  call void {main_name}()").unwrap();
+                writeln!(out, "  ret void").unwrap();
+                writeln!(out, "}}").unwrap();
+                "@rattle.init_and_main"
+            };
             if self.unwind.is_some() {
                 writeln!(
                     out,
@@ -563,11 +603,11 @@ impl<'p> Module<'p> {
                 .unwrap();
                 self.declare("declare i32 @rattle_personality(...)");
                 self.declare("declare void @rattle_caught(ptr) nounwind");
-                out.push_str(&crate::unwind::root_text(main_name));
+                out.push_str(&crate::unwind::root_text(entry_name));
             } else {
                 writeln!(
                     out,
-                    "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {main_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
+                    "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {entry_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
                     self.thread_local_size.max(reserved)
                 )
                 .unwrap();
