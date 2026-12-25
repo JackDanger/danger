@@ -9,6 +9,7 @@ fn compile(source: &str) -> Result<(String, String), String> {
 fn compile_with(source: &str, facts: fn(&crate::ast::Program) -> crate::facts::Facts) -> Result<(String, String), String> {
     let tokens = lexer::lex(source).map_err(|e| e.to_string())?;
     let program = parser::parse(tokens).map_err(|e| e.to_string())?;
+    program.check_inlined().map_err(|e| e.to_string())?;
     let native_program = program.for_build(Only::Native);
     let (native_symbols, _) = sema::analyze(&native_program).map_err(|e| e.to_string())?;
     let mut model_program = program.for_build(Only::Model);
@@ -1544,4 +1545,41 @@ fn renaming_a_local_spares_fields_methods_and_ordinary_strings() {
     assert_eq!(rename("let s = S { v }; if a == B { v }"), "let s = S { v : w }; if a == B { w }");
     assert_eq!(rename("println!(\"{v} {{v}} {v:>3} {}\", \"{v}\"); f(\"{v}\")"), "println!(\"{w} {{v}} {w:>3} {}\", \"{v}\"); f(\"{v}\")");
     assert_eq!(rename("assert!(v > 0, \"{v:?}\"); xs.map(|v| v + 1)"), "assert!(w > 0, \"{w:?}\"); xs.map(| w | w + 1)");
+}
+
+#[test]
+fn a_function_with_operations_is_inlined_into_each_process_that_calls_it() {
+    let (native_rs, model_rs) = compiles(
+        "shared x: u64 = 0;\nfn add(by: u64) -> u64 { let old = fetch x += by; old + by }\nfn pure(v: u64) -> u64 { v }\n\
+         proc p { let old: u64 = 3; let new = add(old); let kept = pure(new); assert!(kept == old); }",
+    );
+    for rs in [&native_rs, &model_rs] {
+        assert!(!rs.contains("fn add") && rs.contains("fn pure"), "{rs}");
+        assert!(rs.contains("add_old + add_by"), "its locals are its own:\n{rs}");
+    }
+    assert!(!native_rs.contains("__dg_ret"), "one value at the end needs no slot:\n{native_rs}");
+}
+
+#[test]
+fn a_function_that_cannot_be_inlined_is_refused_by_name_at_the_call() {
+    let program = |function: &str, call: &str| format!("shared x: u64 = 0;\n{function}\nproc p {{\n{call}\n}}");
+    for (function, call, why) in [
+        ("fn f(n: u64) { if n > 0 { store x = n; f(n - 1); } }", "f(3);", "it is recursive"),
+        ("fn f(n: u64) { store x = n; g(n); } fn g(n: u64) { if n > 0 { f(n - 1); } }", "f(3);", "it is recursive"),
+        ("fn f<T>(n: T) { store x = 1; }", "f(3u64);", "it is generic"),
+        ("fn f(n: &mut u64) { *n = load x; }", "let mut n: u64 = 0; f(&mut n);", "its parameter `n` is a reference"),
+        ("fn f() -> &'static u64 { store x = 1; &3 }", "let n: u64 = *f();", "it returns a reference"),
+        ("fn f((a, b): (u64, u64)) { store x = a + b; }", "f((1, 2));", "a parameter is a pattern"),
+        ("#[model] fn f() { store x = 1; }", "f();", "it is `model`"),
+        ("fn f() { store x = 1; }", "f(1);", "it takes 0 arguments and this call passes 1"),
+        ("fn f(c: bool) -> u64 { if c { load x } else { store x = 1; } }", "let n = f(true);", "a branch of it ends without a value"),
+    ] {
+        let error = rejected(&program(function, call));
+        assert!(error.contains("line 4: `f` contains operations") && error.contains(why), "expected `{why}` in: {error}");
+    }
+    rejected_with(&program("fn f() -> bool { load x == 0 }", "let c: bool = true; let o: Option<bool> = c.then(|| f());"), "line 4: `f` sits inside a closure");
+    rejected_with(&program("fn f() -> bool { load x == 0 }", "aux { assert!(f()); }"), "line 4: `aux` code may not contain an operation");
+    rejected_with("shared x: u64 = 0;\nfn f() -> bool { load x == 0 }\nproc p { }\ninvariant i: f();", "line 4: `f` contains an operation, so a predicate cannot call it");
+    compiles(&program("fn f(n: u64) { if n > 0 { store x = n; f(n - 1); } }", "store x = 1;"));
+    rejected_with(&program("struct S; impl S { fn f(&self) { store x = 1; } }", "S.f();"), "line 2: `store` is an operation inside a method");
 }

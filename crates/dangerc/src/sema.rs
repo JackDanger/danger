@@ -388,6 +388,16 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
     if asks {
         return Some("bool".into());
     }
+    if let Some(ty) = types.get(&first.text) {
+        let unwrapped = match render(&tokens[1..]).as_str() {
+            ". ok ( ) . unwrap ( )" => type_arguments(ty, "Result").map(|a| a[0].clone()),
+            ". unwrap ( )" => type_arguments(ty, "Option").or_else(|| type_arguments(ty, "Result")).map(|a| a[0].clone()),
+            _ => None,
+        };
+        if unwrapped.is_some() {
+            return unwrapped;
+        }
+    }
     if first.is_ident() {
         let known = types.get(&first.text).or(symbols.params.get(&first.text)).or(symbols.consts.get(&first.text)).or(symbols.auxes.get(&first.text));
         if let Some(ty) = known {
@@ -558,7 +568,7 @@ fn collect_hoisted(
                 }
                 if lowered_level || *aux {
                     let Some(ty) = ty else {
-                        let what = if name.starts_with("__dg_op") { format!("`{}`", s.source) } else { format!("`let {name}`") };
+                        let what = if name.starts_with("__dg_") { format!("`{}`", s.source) } else { format!("`let {name}`") };
                         return Err(Error::at(
                             s.line,
                             format!("{what} needs a type: it lives across an interleaving point, so it is part of the model state, and the prototype cannot infer it"),

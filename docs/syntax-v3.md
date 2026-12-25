@@ -1032,7 +1032,13 @@ transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduc
 
 **Limits:**
 - An operation's place is a `shared` item or one element of a `shared` array, not a field behind
-  `&self`, and a function containing an operation is not supported.
+  `&self`.
+- A function that contains an operation is inlined into each process that calls it, and its local
+  `v` is the process's local `FUNCTION_v` in traces and predicates. A call is refused, by name,
+  when the function is recursive, generic, `#[model]` or `#[native]`, or takes or returns a
+  reference; when a method contains the operation; and from `aux` code, a predicate or a closure.
+  The local explorer checks only the calls that processes make. A Cargo package whose Rust code
+  calls such a function needs the MIR explorer.
 - An operation on the right of `&&` or `||` runs only when the left side does not decide the
   result. One inside a closure, or inside braces in an expression, is refused, because it might
   not run. The value of `store`, `swap`, `fetch` and `cas` extends as far right as it can:

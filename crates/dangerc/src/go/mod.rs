@@ -230,6 +230,7 @@ pub(crate) fn compile_dg_to_go(
     let source = Source::load(file)?;
     source.known_variants(variants)?;
     let located = |e: crate::diag::Error| crate::located(&source.display, &source.text, e);
+    source.program.check_inlined().map_err(located)?;
     let program = helpers::with_sources(&source.program, &source.file).map_err(located)?;
     let native_program = program.for_build(Only::Native);
     let (symbols, _) = sema::analyze(&native_program).map_err(located)?;

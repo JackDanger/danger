@@ -21,7 +21,7 @@ pub fn rust_items(program: &Program, mode: Only) -> String {
     out.push('\n');
     let all_tokens: Vec<&Token> = program.rust_items.iter().flat_map(|i| i.body.iter()).collect();
     for item in &program.rust_items {
-        if item.only.is_some_and(|only| only != mode) {
+        if item.inlined || item.only.is_some_and(|only| only != mode) {
             continue;
         }
         let mut attrs = item.attrs.clone();

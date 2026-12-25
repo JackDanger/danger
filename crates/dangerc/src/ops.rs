@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::lexer::{pretty, Kind, Token};
-use crate::rename::group_end;
+use crate::rename::{group_end, leaves};
 use crate::sugar::{split_top, toks};
 
 const OP_WORDS: &[&str] = &["load", "store", "swap", "fetch", "cas", "cas_weak"];
@@ -194,7 +194,7 @@ const SEPARATORS: &[&str] = &[",", ";", "=>", "..", "..=", "=", "+=", "-=", "*="
 
 /// The index past `if .. { } else { }`, `match .. { }` or another block expression that starts at
 /// `tokens[start]`, or `None` when no block follows.
-fn block_expression_end(tokens: &[Token], start: usize) -> Option<usize> {
+pub fn block_expression_end(tokens: &[Token], start: usize) -> Option<usize> {
     let mut at = start + 1;
     loop {
         while !tokens.get(at)?.is("{") {
@@ -218,6 +218,7 @@ fn starts_block_expression(tokens: &[Token], i: usize) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Piece {
     Op,
+    Call,
     Group,
     Closure,
     Block,
@@ -230,8 +231,23 @@ enum Piece {
 /// thread. An operation on the right of `&&` or `||` is hoisted into an `if` on the left side, so
 /// it runs exactly when Rust would run it; one that a block or a closure might skip is refused.
 pub struct Hoister<'a> {
-    pub fresh: &'a mut usize,
+    pub host: &'a mut dyn Host,
     pub line: u32,
+}
+
+/// What hoisting needs from the parser: fresh names, and calls to functions that contain
+/// operations.
+pub trait Host {
+    fn fresh(&mut self) -> usize;
+    /// Whether `tokens[i]` starts a call to a function that contains an operation.
+    fn call_at(&self, tokens: &[Token], i: usize) -> bool;
+    /// Inlines a call, appending its statements to `temps`, and returns the tokens of its value; or
+    /// `None` when the call must stay as it is.
+    fn call(&mut self, name: &Token, arguments: Vec<Tokens>, line: u32, temps: &mut Vec<Stmt>) -> Result<Option<Tokens>>;
+    /// Whether code being parsed is inside a function that `?` may return from.
+    fn returns_early(&self) -> bool;
+    /// Inlines `value?`, as `call` does.
+    fn question(&mut self, value: Tokens, line: u32, temps: &mut Vec<Stmt>) -> Result<Tokens>;
 }
 
 impl Hoister<'_> {
@@ -242,7 +258,8 @@ impl Hoister<'_> {
     }
 
     fn operation<'t>(&self, tokens: &'t [Token]) -> Option<&'t Token> {
-        (0..tokens.len()).find(|i| starts_op(tokens, *i)).map(|i| &tokens[i])
+        let question = || leaves(tokens).filter(|(_, t)| t.is("?") && self.host.returns_early()).map(|(_, t)| t);
+        (0..tokens.len()).find(|i| starts_op(tokens, *i) || self.host.call_at(tokens, *i)).map(|i| &tokens[i]).or_else(question)
     }
 
     fn unconditional(&self, tokens: &[Token], place: &str) -> Result<Tokens> {
@@ -256,8 +273,7 @@ impl Hoister<'_> {
     }
 
     fn temporary(&mut self, prefix: &str) -> Token {
-        *self.fresh += 1;
-        Token { kind: Kind::Ident, text: format!("{prefix}_{}", self.fresh), line: self.line }
+        Token { kind: Kind::Ident, text: format!("{prefix}_{}", self.host.fresh()), line: self.line }
     }
 
     fn bind(&self, name: &Token, ty: Option<&str>, mutable: bool, source: String, rhs: Rhs) -> Stmt {
@@ -275,6 +291,8 @@ impl Hoister<'_> {
             let t = &tokens[i];
             let (piece, end) = if starts_op(tokens, i) {
                 (Piece::Op, parse_op(tokens, i, self.line)?.1)
+            } else if self.host.call_at(tokens, i) {
+                (Piece::Call, group_end(tokens, i + 1))
             } else if opens(t) {
                 (Piece::Group, group_end(tokens, i))
             } else if !after_operand && (t.is("|") || t.is("||")) {
@@ -424,6 +442,21 @@ impl Hoister<'_> {
                     temps.push(self.bind(&name, None, false, pretty(part), Rhs::Op(op)));
                     out.push(name);
                 }
+                Piece::Call => {
+                    let arguments = split_top(&part[2..part.len() - 1], ",").into_iter().filter(|a| !a.is_empty()).collect();
+                    match self.host.call(&part[0], arguments, self.line, temps)? {
+                        Some(value) => out.extend(value),
+                        None => {
+                            out.extend(part[..2].iter().cloned());
+                            out.extend(self.expression(&part[2..part.len() - 1], temps)?);
+                            out.push(part[part.len() - 1].clone());
+                        }
+                    }
+                }
+                Piece::Token if part[0].is("?") && self.host.returns_early() => {
+                    let value = out.split_off(postfix_start(&out));
+                    out.extend(self.host.question(value, self.line, temps)?);
+                }
                 Piece::Group if part[0].is("{") => out.extend(self.unconditional(part, "braces")?),
                 Piece::Group if part.len() > 1 => {
                     out.push(part[0].clone());
@@ -492,6 +525,38 @@ impl Hoister<'_> {
             Some(t) => Err(Error::at(t.line, format!("{what} may not contain an operation: it must not interleave"))),
             None => self.expression(tokens, &mut Vec::new()),
         }
+    }
+}
+
+/// Where the operand of a postfix `?` at the end of `tokens` starts.
+fn postfix_start(tokens: &[Token]) -> usize {
+    let mut at = tokens.len();
+    loop {
+        while at > 0 && closes(&tokens[at - 1]) {
+            let mut depth = 0;
+            while at > 0 {
+                at -= 1;
+                if closes(&tokens[at]) {
+                    depth += 1;
+                } else if opens(&tokens[at]) {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if at > 0 && tokens[at - 1].is("!") {
+            at -= 1;
+        }
+        if at > 0 && tokens[at - 1].kind != Kind::Punct && !KEYWORDS_BEFORE_OPERANDS.contains(&tokens[at - 1].text.as_str()) {
+            at -= 1;
+        }
+        if at > 0 && matches!(tokens[at - 1].text.as_str(), "." | "::") {
+            at -= 1;
+            continue;
+        }
+        return at;
     }
 }
 

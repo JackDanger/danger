@@ -368,7 +368,7 @@ fn empty_value(ty: &str) -> &'static str {
 /// How a hoisted local is kept between steps: a `Result` has no default, so it is kept in an
 /// `Outcome`.
 fn saved_type(ty: &str) -> String {
-    match ty.strip_prefix("Result<") {
+    match ty.strip_prefix("Result").and_then(|rest| rest.trim_start().strip_prefix('<')) {
         Some(rest) => format!("danger_rt::Outcome<{rest}"),
         None => ty.to_string(),
     }
@@ -604,9 +604,12 @@ impl Lowerer<'_> {
     /// does not keep states apart.
     fn reset_temporaries(&self, code: &str, assigned: Option<&str>) -> String {
         let mut resets = String::new();
-        for h in self.hoisted.iter().filter(|h| h.name.starts_with("__dg_op_") && Some(h.name.as_str()) != assigned) {
+        let temporary = |name: &str| name.starts_with("__dg_op_") || name.starts_with("__dg_try_");
+        for h in self.hoisted.iter().filter(|h| temporary(&h.name) && Some(h.name.as_str()) != assigned) {
             let mentioned = code.match_indices(h.name.as_str()).any(|(at, _)| {
-                !code[at + h.name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                let after = &code[at + h.name.len()..];
+                let asks = h.name.starts_with("__dg_try_") && after.starts_with(" . is_");
+                !asks && !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
             });
             if mentioned {
                 write!(resets, "{} = {}; ", h.name, empty_value(&h.ty)).unwrap();

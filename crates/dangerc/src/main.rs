@@ -11,6 +11,7 @@ mod gen;
 mod go;
 mod home;
 mod helpers;
+mod inline;
 mod interleave;
 mod lexer;
 mod model;
@@ -317,6 +318,7 @@ impl Source {
     fn lower(&self, model: Option<&str>, native: bool) -> Result<Generated, String> {
         let located = |e: diag::Error| located(&self.display, &self.text, e);
         let started = Instant::now();
+        self.program.check_inlined().map_err(located)?;
         let program = helpers::with_sources(&self.program, &self.file).map_err(located)?;
         let native_program = program.for_build(ast::Only::Native);
         let (native_symbols, _) = sema::analyze(&native_program).map_err(located)?;
@@ -429,13 +431,6 @@ impl Source {
 
     fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
         self.known_variants(variants)?;
-        if let Some(fn_name) = self.program.requires_mir_explorer() {
-            return Err(format!(
-                "{} uses Danger operations inside ordinary Rust function `{fn_name}`, which requires the MIR explorer (--explorer mir with a Linux Rattle toolchain).\n  \
-                 The local explorer (--explorer local) checks self-contained .dg models whose shared operations live in `proc` blocks.",
-                self.display
-            ));
-        }
         let target_dir = self.home.work.join("danger-build");
         let bin = format!("{}-{}-check", self.stem, self.key);
         let started = Instant::now();

@@ -127,11 +127,8 @@ fn local_package(
         let mut source = Source::load(&path)?;
         source.show_timings = inv.verbose;
         let label = cargo::models::label(&module);
-        if let Some(function) = source.program.requires_mir_explorer() {
-            return Err(cargo::models::need_mir(
-                label,
-                &format!("Rust function `{function}` uses Danger operations"),
-            ));
+        if let Err(e) = source.program.check_inlined() {
+            return Err(cargo::models::need_mir(label, &format!("line {}: {}", e.line, e.message)));
         }
         let mut checks = Vec::new();
         for case in file_plan(inv, &source, &mut report, Some(label))? {

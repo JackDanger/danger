@@ -88,3 +88,17 @@ fn the_right_of_a_decided_short_circuit_never_runs() {
 fn a_short_circuit_guards_a_racing_load() {
     expectations_hold("short_circuit_race.dg");
 }
+
+#[test]
+fn a_function_with_operations_runs_in_the_steps_of_its_caller() {
+    expectations_hold("functions.dg");
+    let run = danger(&["run", fixture("functions.dg").to_str().unwrap()]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn an_inlined_function_returns_the_value_rust_would() {
+    expectations_hold("function_values.dg");
+    native_agrees("function_values.dg", "wrong_exit");
+    native_agrees("function_values.dg", "wrong_order");
+}

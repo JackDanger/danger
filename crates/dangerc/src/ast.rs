@@ -13,6 +13,8 @@ pub enum Only {
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     pub rust_items: Vec<RustItem>,
+    /// Calls the local explorer and the native build cannot follow; the MIR explorer still can.
+    pub not_inlined: Vec<Error>,
     pub shared: Vec<Shared>,
     pub auxes: Vec<AuxGlobal>,
     pub params: Vec<Param>,
@@ -73,10 +75,15 @@ impl Program {
         Ok(config.constraints)
     }
 
+    /// Refuses a program that calls a function with operations in it that could not be inlined.
+    pub fn check_inlined(&self) -> Result<()> {
+        self.not_inlined.first().map_or(Ok(()), |e| Err(e.clone()))
+    }
+
     /// Returns the name of an ordinary Rust `fn` in this `.dg` file that uses Danger
     /// operations (`load`/`store`/`fetch`/`cas`/`lock` on a `shared` item, or an `aux { ... }`
-    /// block). Those functions are lowered by the Rattle fork's MIR pipeline and cannot be
-    /// checked by the standalone local explorer.
+    /// block). The Rattle fork's MIR pipeline lowers and checks the function itself, for every
+    /// caller; the local explorer checks only the calls that a process makes.
     pub fn requires_mir_explorer(&self) -> Option<String> {
         let shared_names: std::collections::HashSet<&str> =
             self.shared.iter().map(|s| s.name.as_str()).collect();
@@ -113,6 +120,8 @@ pub struct RustItem {
     pub only: Option<Only>,
     pub keyword: String,
     pub name: Option<String>,
+    /// Whether each call is inlined into its process, so the generated Rust omits the function.
+    pub inlined: bool,
 }
 
 #[derive(Debug, Clone)]
