@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use crate::ast::{Only, Program, Property, StmtKind, Temporal, Tokens, Verdict};
+use crate::ast::{Expectation, Only, Program, Property, StmtKind, Temporal, Tokens, Verdict};
 use crate::lexer::render;
 use crate::sema::{self, free_identifiers};
 use crate::{helpers, lexer, located, parser, write_if_changed, Source, CHECKER_PROFILE};
@@ -159,17 +159,31 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     }
 }
 
-/// The program that the file expects to pass: the variants and model of its first such line.
-fn passing(program: &Program) -> (Vec<String>, Option<String>) {
-    let pass = |e: &&crate::ast::Expectation| e.verdict == Verdict::Pass && e.local_verdict.is_none();
-    let plain = program.expectations.iter().filter(pass).find(|e| e.variants.is_empty() && e.model.is_none());
-    plain.or_else(|| program.expectations.iter().find(pass)).map_or((Vec::new(), None), |e| (e.variants.clone(), e.model.clone()))
+/// The model block that a file writes for audits, when its default one is too large for them.
+const MODEL: &str = "audit";
+
+/// The first case that the file expects the local checker to pass. A plain one comes first.
+fn passes(program: &Program) -> Option<&Expectation> {
+    let pass = |e: &&Expectation| matches!(e.expected(true), Verdict::Pass | Verdict::Proved { .. });
+    let plain = |e: &&Expectation| e.variants.is_empty() && e.model.is_none();
+    program.expectations.iter().filter(pass).find(plain).or_else(|| program.expectations.iter().find(pass))
+}
+
+/// The variants and the model that an audit uses unless the command line names some.
+fn case(source: &Source) -> Result<(Vec<String>, Option<String>), String> {
+    let program = &source.program;
+    let own = program.models.iter().any(|m| m.name.as_deref() == Some(MODEL)).then(|| MODEL.to_string());
+    match passes(program) {
+        Some(e) => Ok((e.variants.clone(), own.or(e.model.clone()))),
+        None if program.expectations.is_empty() => Ok((Vec::new(), own)),
+        None => Err(format!("{} expects no case to pass, so an audit has nothing to hold a broken program against. Name a case that passes with --variant or --model", source.display)),
+    }
 }
 
 pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     let (mut variants, mut model) = (request.variants.clone(), request.model.clone());
     if variants.is_empty() && model.is_none() {
-        (variants, model) = passing(&source.program);
+        (variants, model) = case(source)?;
     }
     source.validate_case(&variants, model.as_deref(), None)?;
     let mut audit = Audit { variants, model, remarks: remarks(&source.program), ..Audit::default() };
@@ -204,8 +218,7 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
 /// What `danger test` says about the claims of a file whose cases all match: nothing when they
 /// notice every break, or when no case expects a pass.
 pub fn in_test(source: &Source) -> Option<report::Short> {
-    let passes = |e: &crate::ast::Expectation| e.verdict == Verdict::Pass && e.local_verdict.is_none();
-    if source.program.unwinds || !source.program.expectations.iter().any(passes) {
+    if source.program.unwinds || passes(&source.program).is_none() {
         return None;
     }
     let request = Request { file: source.file.clone(), quick: true, ..Request::default() };

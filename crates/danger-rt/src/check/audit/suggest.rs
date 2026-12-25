@@ -416,7 +416,7 @@ impl Table {
         };
         let value = |c: usize, v: i64| {
             let ty = self.cells[c].ty;
-            let param = self.params.iter().find(|(_, t, p)| *p == v && *t == ty && v > 1);
+            let param = self.params.iter().find(|(_, t, p)| *p == v && *t == ty && v > 2);
             match param {
                 Some((name, _, _)) => (*name).to_string(),
                 None if v == i64::MAX => format!("{ty}::MAX"),

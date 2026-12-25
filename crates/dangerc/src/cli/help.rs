@@ -57,7 +57,8 @@ it and the break does not.
   -v, --verbose      Show build and run times
 
 Without --variant and --model it audits the first case that the file
-expects to pass. To keep a gap on purpose, write in the source:
+expects to pass, with the values of `model audit { .. }` if the file
+has that block. To keep a gap on purpose, write in the source:
   accept break_worker_drop_flag: \"the flag is only a hint\";
 
 Exit codes: 0 every break is noticed or accepted, 1 the model itself

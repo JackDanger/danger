@@ -25,6 +25,14 @@ was shown: the program keeps it, and the break does not.
 finds a gap. The notice does not change its exit code. The quick audit covers models of up to 2,000
 states. It does not run for the models of a Cargo package or with `--explorer mir`.
 
+Breaks multiply the states to search. When the default `model` block is too large for an audit, give
+the file a smaller one named `audit`. Audits use it, and nothing else does:
+
+```rust
+model { ROUNDS = 3; WORKERS = 3; }
+model audit { ROUNDS = 1; WORKERS = 2; }
+```
+
 ## The breaks
 
 Each break stands for a mistake that real concurrent code contains.
@@ -60,8 +68,8 @@ A break changes something only if the broken program does at least one of these:
 
 - A process reaches a position with a value in a local that something reads, or a combination of
   such values, that it never had there.
-- Two processes are at labels they were never at together. Two processes of one set count only at
-  the same label.
+- Two processes are at a label of the same name at once, and never were before. Name the label of a
+  region that excludes others the same in every process.
 - The run ends with shared or `aux` state it never ended with.
 - A process can stay unfinished, or away from a label, forever, where every fair run used to bring
   it there.

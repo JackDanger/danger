@@ -7,8 +7,8 @@
 //! original never reaches. Every claim already holds in the original's states.
 //!
 //! A break that no claim notices is a gap only if something in the program can tell: a process
-//! that reaches a position with values it never had there, two processes at labels they were never at
-//! together, a different end, or progress that is lost.
+//! that reaches a position with values it never had there, two processes at one label that never
+//! were, a different end, or progress that is lost.
 
 use std::cell::{Cell as Slot, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -248,30 +248,27 @@ fn set_of(name: &str) -> &str {
     name.split('[').next().unwrap_or_default()
 }
 
-/// The labels that two processes are at together. Two processes of one set count only at the same
-/// label, which is how a model marks a region that excludes others: any other pair of labels is
-/// at once or not by the accident of where the source puts them.
-fn together<M: Audited>(s: &M::State, sets: &[String]) -> Vec<Together> {
-    let at: Vec<Vec<u8>> = (0..sets.len())
-        .map(|pid| {
-            let bits = M::labels(s, pid);
-            (0..64).filter(|k| bits & (1 << k) != 0).collect()
-        })
-        .collect();
+/// The labels of one name that two processes are at together, which is how a model marks a region
+/// that excludes others. Any other pair of labels is at once or not by the accident of where the
+/// source puts them.
+fn together<M: Audited>(s: &M::State, names: &[Vec<&'static str>]) -> Vec<Together> {
+    let at = |pid: usize| {
+        let bits = M::labels(s, pid);
+        (0..64u8).filter(move |k| bits & (1 << k) != 0)
+    };
     let mut all = Vec::new();
-    for a in 0..sets.len() {
-        for b in a + 1..sets.len() {
-            for &x in &at[a] {
-                let others = at[b].iter().filter(|&&y| sets[a] != sets[b] || x == y);
-                all.extend(others.map(|&y| [(a as u8, x), (b as u8, y)]));
+    for a in 0..names.len() {
+        for x in at(a) {
+            for b in a + 1..names.len() {
+                all.extend(at(b).filter(|&y| names[a][x as usize] == names[b][y as usize]).map(|y| [(a as u8, x), (b as u8, y)]));
             }
         }
     }
     all
 }
 
-fn sets<M: Audited>(processes: usize) -> Vec<String> {
-    (0..processes).map(|pid| set_of(&M::process_name(pid)).to_string()).collect()
+fn label_names<M: Audited>(processes: usize) -> Vec<Vec<&'static str>> {
+    (0..processes).map(M::label_names).collect()
 }
 
 fn memory_hash<M: Audited>(s: &M::State) -> u64 {
@@ -402,11 +399,11 @@ impl<S: Clone + Eq + Hash> Original<S> {
         if let Some(race) = race {
             return Err(Failure::Refused(race));
         }
-        let sets = sets::<M>(processes);
+        let names = label_names::<M>(processes);
         for state in &all.states {
             all.seen.views.extend((0..processes).filter_map(|pid| view_hash::<M>(state, pid)));
             if all.seen.labels.insert(labels_hash::<M>(state, processes)) {
-                all.seen.together.extend(together::<M>(state, &sets));
+                all.seen.together.extend(together::<M>(state, &names));
             }
             all.seen.memories.insert(memory_hash::<M>(state));
         }
@@ -471,7 +468,7 @@ type Told = (String, Vec<String>);
 
 /// What the original's states, and the new states of one broken program, may take in memory. The
 /// bound is a number of states found from the size of one, so it is the same on every machine.
-const ORIGINAL_BYTES: usize = 1 << 30;
+const ORIGINAL_BYTES: usize = 3 << 29;
 const FRESH_BYTES: usize = 1 << 27;
 /// States of a quick audit, whose checker is built without optimization.
 const QUICK_STATES: usize = 2_000;
@@ -509,7 +506,7 @@ struct Difference {
 enum Shows {
     /// A process has values it never had at that position.
     View(usize),
-    /// Two processes are at labels they were never at together.
+    /// Two processes are at one label that never were.
     Labels(Together),
     /// The program ends as it never ended.
     End,
@@ -805,7 +802,7 @@ impl<'a, M: Audited> Search<'a, M> {
         if self.original.seen.labels.contains(&labels_hash::<M>(s, processes)) {
             return None;
         }
-        let new = together::<M>(s, &sets::<M>(processes)).into_iter().find(|t| !self.original.seen.together.contains(t));
+        let new = together::<M>(s, &label_names::<M>(processes)).into_iter().find(|t| !self.original.seen.together.contains(t));
         new.map(Shows::Labels)
     }
 
@@ -908,7 +905,7 @@ impl<'a, M: Audited> Search<'a, M> {
         if seen || low > high {
             return None;
         }
-        let param = |v: i64| M::params().into_iter().find(|(_, t, p)| *p == v && *t == ty && v > 1).map(|(name, _, _)| name.to_string());
+        let param = |v: i64| M::params().into_iter().find(|(_, t, p)| *p == v && *t == ty && v > 2).map(|(name, _, _)| name.to_string());
         let shown = |v: i64| param(v).unwrap_or_else(|| v.to_string());
         let holds = if ty == "bool" {
             if value == 0 { local.to_string() } else { format!("!{local}") }
@@ -1053,7 +1050,7 @@ struct Options {
 
 impl Options {
     fn from_args() -> Self {
-        let mut options = Options { states: 300_000, fresh: 100_000, wide: false, quick: false, only: None, suggest: true };
+        let mut options = Options { states: 400_000, fresh: 100_000, wide: false, quick: false, only: None, suggest: true };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             let mut number = || args.next().and_then(|v| v.parse().ok()).unwrap_or(1);

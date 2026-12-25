@@ -56,11 +56,11 @@ fn place(suggestion: &Suggestion) -> String {
 fn next(request: &Request, audit: &Audit, k: usize) -> String {
     let finding = &audit.findings[k];
     if finding.status == Status::Undecided && (audit.cut.as_deref() == Some("memory") || request.states.is_some()) {
-        return "shrink the values in the `model` block, so that a search can finish".into();
+        return "add a `model audit { .. }` block with smaller values, which audits then use".into();
     }
     if finding.status == Status::Undecided {
-        let bound = audit.states.max(300_000).saturating_mul(4);
-        return format!("shrink the values in the `model` block, or run `{} --max-states {bound}`", command(request, audit, "audit"));
+        let bound = audit.states.max(400_000).saturating_mul(4);
+        return format!("add a `model audit {{ .. }}` block with smaller values, which audits then use, or run `{} --max-states {bound}`", command(request, audit, "audit"));
     }
     match audit.suggestions.iter().find(|s| s.breaks.contains(&k)) {
         Some(suggestion) => format!("add `{}`{}, which holds here and fails with this break", suggestion.line, place(suggestion)),
@@ -69,7 +69,7 @@ fn next(request: &Request, audit: &Audit, k: usize) -> String {
 }
 
 fn count(audit: &Audit, status: Status) -> usize {
-    audit.findings.iter().filter(|f| f.status == status).count()
+    audit.findings.iter().filter(|f| f.status == status && f.accepted.is_none()).count()
 }
 
 pub fn print(request: &Request, audit: &Audit) -> ExitCode {
@@ -212,13 +212,15 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
         println!("\nThe model never runs these lines, so no claim is tested on them: {}", lines.join(", "));
     }
     if audit.stopped.is_none() {
+        let accepted = audit.findings.iter().filter(|f| f.accepted.is_some()).count();
         println!(
-            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} undecided, {} refused by the checker, {} change nothing a process can see, {} never run",
+            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} undecided, {}{} refused by the checker, {} change nothing a process can see, {} never run",
             audit.findings.len(),
             audit.states,
             count(audit, Status::Noticed),
             count(audit, Status::Unnoticed),
             count(audit, Status::Undecided),
+            if accepted > 0 { format!("{accepted} accepted, ") } else { String::new() },
             count(audit, Status::Refused),
             count(audit, Status::Same) + count(audit, Status::Unobserved),
             count(audit, Status::Unreached),
