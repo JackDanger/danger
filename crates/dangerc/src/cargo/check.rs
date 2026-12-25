@@ -40,8 +40,7 @@ pub(crate) fn check(
             );
         }
         let mut output = prepare_check(request, manifest, None, !request.json)?.run(&[], None, None)?;
-        let sources = crate::relaxed::sources(&manifest.parent().unwrap_or(Path::new(".")).join("src"));
-        crate::relaxed::judge_sources(&mut output, request, &sources);
+        crate::relaxed::judge_sources(&mut output, request, &package_sources(manifest));
         return Ok(crate::cli::report::check(request, "mir", output));
     }
 
@@ -100,6 +99,7 @@ pub(crate) fn check(
         )?;
         let source = load(name, path)?;
         crate::relaxed::judge(&mut output, &selected, &source, &Case::selected(&selected));
+        crate::relaxed::note_package(&mut output, &selected, &package_sources(manifest));
         return Ok(crate::cli::report::checked_model(&selected, "mir", output, analysis.as_ref()));
     }
 
@@ -115,6 +115,7 @@ pub(crate) fn check(
         return Ok(report.defaults(&modules, analysis.as_ref(), |name, path| {
             let mut output = prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)?;
             crate::relaxed::judge(&mut output, request, &load(name, path)?, &Case::selected(request));
+            crate::relaxed::note_package(&mut output, request, &package_sources(manifest));
             Ok(output)
         }));
     }
@@ -365,4 +366,8 @@ for word in "$@"; do printf '%s\n' "$word" >> "$dir/options.txt"; done
         )?;
         Ok(output.into())
     }
+}
+
+fn package_sources(manifest: &Path) -> Vec<std::path::PathBuf> {
+    crate::relaxed::sources(&manifest.parent().unwrap_or(Path::new(".")).join("src"))
 }

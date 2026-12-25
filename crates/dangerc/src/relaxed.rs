@@ -107,7 +107,7 @@ pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Sourc
         "a Rust function in it uses relaxed orderings".to_string()
     } else {
         let names: Vec<String> = places.iter().map(|p| format!("`{p}`")).collect();
-        format!("{} has accesses weaker than acquire and release", names.join(", "))
+        format!("it uses accesses weaker than acquire and release on {}", names.join(", "))
     };
     if let Some(reason) = cargo::models::reason(&source.program) {
         return refuse(output, &format!("{what}, and the local checker cannot rule out a race on them because {reason}"));
@@ -140,15 +140,32 @@ pub(crate) fn judge_sources(output: &mut ExploreOutput, inv: &Invocation, source
     if !passed(inv, output) {
         return;
     }
-    let weak = sources.iter().find(|path| {
+    if let Some(path) = weak_source(sources) {
+        refuse(output, &format!("{} uses relaxed orderings", path.display()));
+    }
+}
+
+/// A model in a package can call the package's Rust. Whether it reaches a relaxed access there is
+/// not known, so its pass says what it leaves open.
+pub(crate) fn note_package(output: &mut ExploreOutput, inv: &Invocation, sources: &[PathBuf]) {
+    if !passed(inv, output) {
+        return;
+    }
+    if let Some(path) = weak_source(sources) {
+        output.stdout.push_str(&format!(
+            "  {} uses relaxed orderings, which the MIR explorer runs as acquire or release. If the model calls that code, this pass does not cover them.\n",
+            path.display()
+        ));
+    }
+}
+
+fn weak_source(sources: &[PathBuf]) -> Option<&PathBuf> {
+    sources.iter().find(|path| {
         std::fs::read_to_string(path).is_ok_and(|text| match crate::lexer::lex(&text) {
             Ok(tokens) => in_rust(&tokens),
             Err(_) => text.contains("Relaxed"),
         })
-    });
-    if let Some(path) = weak {
-        refuse(output, &format!("{} uses relaxed orderings", path.display()));
-    }
+    })
 }
 
 /// The package's own Rust and Rattle sources.
