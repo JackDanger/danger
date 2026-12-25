@@ -69,6 +69,7 @@ fn scalar_proofs_hold_in_every_run() {
 
 #[test]
 fn control_proofs_hold_in_every_run() {
+    let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_CONTROL", 30);
     let accepted = sweep("control", count, 2, |program| control::proves(program, Duration::from_secs(4)));
     assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");

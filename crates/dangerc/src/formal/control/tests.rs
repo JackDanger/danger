@@ -1,7 +1,8 @@
 use super::super::{live_z3, Arithmetic, Certificate, MemoryOrder, ParamScope, Severity};
-use super::{prove, Report};
+use super::{alone, prove, Report};
 use crate::ast::{Only, Program, Verdict};
 use crate::{lexer, parser};
+use std::time::Duration;
 
 const TICKET: &str = "param N: usize = 8;
 model { N = 2; }
@@ -31,9 +32,12 @@ fn model(source: &str) -> Program {
     program
 }
 
+const BUDGET: Duration = Duration::from_secs(200);
+
 fn attempt(source: &str, variants: &[&str]) -> Result<Report, String> {
     let variants: Vec<String> = variants.iter().map(|v| (*v).to_owned()).collect();
-    prove("test", &model(source), &variants, super::BUDGET)
+    let _alone = alone();
+    prove("test", &model(source), &variants, BUDGET)
 }
 
 fn proof(source: &str) -> Certificate {
@@ -110,7 +114,8 @@ fn a_shipped_variant_that_breaks_an_invariant_is_never_proved() {
                 continue;
             }
             tried += 1;
-            if let Ok(report) = prove("test", &program, &expected.variants, super::BUDGET) {
+            let _alone = alone();
+            if let Ok(report) = prove("test", &program, &expected.variants, BUDGET) {
                 let broken = report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).unwrap();
                 assert_eq!(broken.severity, Severity::Error, "{name} {:?}", expected.variants);
             }

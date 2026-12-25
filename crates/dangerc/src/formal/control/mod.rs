@@ -25,8 +25,8 @@ use crate::ast::{Program, SharedKind};
 use crate::lexer::{Kind as Lexeme, Token};
 
 const BUDGET: Duration = Duration::from_secs(50);
-/// What proving that a claim outlives an overflow may add.
-const UPGRADE: Duration = Duration::from_secs(10);
+/// The share of the budget for proving that a claim outlives an overflow.
+const UPGRADE: u32 = 5;
 const LITERALS: usize = 8;
 
 /// The findings of `--prove`, given what the scalar engine found, and whether they come from here.
@@ -235,7 +235,7 @@ fn prove(module: &str, program: &Program, selected: &[String], budget: Duration)
         };
         let done = tried.missed == 0 || tried.real;
         if tried.missed == 0 && tried.overflows {
-            if let Ok(wrapping) = run(pinned, *level, Overflow::Wraps, deadline.min(Instant::now() + UPGRADE)) {
+            if let Ok(wrapping) = run(pinned, *level, Overflow::Wraps, deadline.min(Instant::now() + budget / UPGRADE)) {
                 if wrapping.missed == 0 {
                     return Ok(Report { findings: wrapping.findings, proved: true });
                 }
@@ -252,6 +252,13 @@ fn prove(module: &str, program: &Program, selected: &[String], budget: Duration)
         Some((missed, findings)) => Ok(Report { findings, proved: missed == 0 }),
         None => Err(refusals.join("; ")),
     }
+}
+
+/// Lets one test at a time use the solver, whose limits are in wall-clock time.
+#[cfg(test)]
+pub(super) fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static SOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SOLVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether this engine alone proves the invariants of `program` within `budget`, and whether the
