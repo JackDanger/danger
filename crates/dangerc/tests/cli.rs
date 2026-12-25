@@ -2761,3 +2761,53 @@ fn a_new_rust_user_can_follow_the_suggested_commands_through_an_expected_failure
         "fn existing() {}"
     );
 }
+
+/// The scripted host always passes, so what comes back is the front end's own judgment.
+#[cfg(unix)]
+#[test]
+fn a_mir_pass_does_not_stand_on_relaxed_accesses_that_race() {
+    let p = Project::new("relaxed-mir");
+    p.file("response", "RESULT: PASS, 99 states, 245 transitions\n");
+    let model = |flag: &str, data: &str| format!(
+        "shared data: u64 = 0; shared flag: bool = false;\n\
+         proc w {{ store{data} data = 42; store{flag} flag = true; }}\n\
+         proc r {{ load@acquire flag until |v| v; let d = load{data} data; assert!(d == 42); }}\n\
+         expect [] => pass;"
+    );
+    let run = |name: &str, args: &[&str]| {
+        let output = p.cmd()
+            .env("DANGER_BUILD_HOST", "cat > /dev/null; cat response")
+            .args(["check", name, "--explorer", "mir"]).args(args).output().unwrap();
+        (output.status.code(), String::from_utf8(output.stdout).unwrap())
+    };
+    p.file("relaxed.dg", &model("@relaxed", "@relaxed"));
+    let (code, text) = run("relaxed.dg", &[]);
+    assert_eq!(code, Some(3), "{text}");
+    assert!(text.contains("RESULT: REFUSED, 99 states") && text.contains("`data`, `flag`") && !text.contains("RESULT: PASS"), "{text}");
+    let (_, json) = run("relaxed.dg", &["--json"]);
+    assert!(json.contains(r#""outcome":"refused","verdict":null,"states":99"#), "{json}");
+    p.file("mixed.dg", &model("@release", "@relaxed"));
+    assert_eq!(run("mixed.dg", &[]).0, Some(3));
+    p.file("release.dg", &model("@release", ""));
+    let (code, text) = run("release.dg", &[]);
+    assert!(code == Some(0) && text.contains("RESULT: PASS"), "{text}");
+    p.file("robust.dg", "shared data: u64 = 0; proc w { store@relaxed data = 42; let d = load@relaxed data; assert!(d == 42); }");
+    let (code, text) = run("robust.dg", &[]);
+    assert!(code == Some(0) && text.contains("finds the program robust"), "{text}");
+    for (name, body, wanted) in [
+        ("loose.rs", "x.store(1, Relaxed)", 3),
+        ("spin.rs", "x.swap(1, Ordering::Acquire)", 3),
+        ("exchange.rs", "x.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)", 0),
+        ("ordered.rs", "x.store(1, Ordering::Release)", 0),
+    ] {
+        p.file(name, &format!("fn main() {{ let _ = {body}; }}"));
+        let (code, text) = run(name, &[]);
+        assert_eq!(code, Some(wanted), "{name}: {text}");
+    }
+
+    p.file("response", "INVARIANT VIOLATED: `safe`\nRESULT: FAIL, 9 states\n");
+    let output = p.cmd().env("DANGER_BUILD_HOST", "cat > /dev/null; cat response; exit 1")
+        .args(["check", "relaxed.dg", "--explorer", "mir", "--json"]).output().unwrap();
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(json.contains(r#""outcome":"fail","verdict":"violates safe""#), "{json}");
+}

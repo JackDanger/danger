@@ -1,0 +1,170 @@
+//! Rattle's machine has no relaxed mode: it runs a `relaxed` access as acquire or release, and each
+//! half of a read-modify-write as both. The MIR explorer therefore finds real failures in a program
+//! that uses them, but its pass may rest on an order the hardware does not keep.
+//!
+//! A pass stands only when the local checker shows the program robust: then every behavior is
+//! sequentially consistent and the orderings make no difference. A race that involves a release or
+//! acquire access instead is not enough, because the behaviors it opens can hold relaxed races
+//! that no sequentially consistent run shows.
+
+use crate::ast::{walk, Op, Ordering, Program, Tokens};
+use crate::backend::ExploreOutput;
+use crate::cli::report::{Case, Outcome};
+use crate::{cargo, suite, Invocation, Source};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+fn both(order: Ordering) -> bool {
+    order.acquires() && order.releases()
+}
+
+/// Whether MIR gives the operation an order it was not written with.
+fn strengthened(op: &Op) -> bool {
+    match op {
+        Op::Load { order, .. } | Op::Store { order, .. } => *order == Ordering::Relaxed,
+        Op::Swap { order, .. } | Op::Fetch { order, .. } => !both(*order),
+        Op::Cas { success, failure, .. } => !both(*success) || *failure == Ordering::Relaxed,
+        Op::Fence | Op::Choose(_) => false,
+    }
+}
+
+/// The shared items some operation in a process accesses in a way MIR strengthens.
+pub(crate) fn places(program: &Program) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for proc in &program.procs {
+        walk(&proc.body, &mut |s| {
+            if let Some(op) = s.op().filter(|op| strengthened(op)) {
+                found.extend(op.place().map(|place| place.name.clone()));
+            }
+        });
+    }
+    found
+}
+
+const UPDATES: &[&str] = &["fetch", "swap", "cas", "cas_weak"];
+
+/// Rust's orderings are values, so this reads names: `Relaxed` anywhere, and a lone `Acquire` or
+/// `Release` in the arguments of a read-modify-write.
+fn in_rust(tokens: &Tokens) -> bool {
+    let word = |i: usize| tokens.get(i).map_or("", |t| t.text.as_str());
+    (0..tokens.len()).any(|i| {
+        if word(i) == "Relaxed" || (word(i) == "@" && word(i + 1) == "relaxed") {
+            return true;
+        }
+        if UPDATES.contains(&word(i)) && word(i + 1) == "@" && matches!(word(i + 2), "acquire" | "release") {
+            return true;
+        }
+        let exchange = word(i).starts_with("compare_exchange") || word(i) == "fetch_update";
+        if word(i + 1) != "(" || !(exchange || word(i) == "swap" || word(i).starts_with("fetch_")) {
+            return false;
+        }
+        let mut depth = 0;
+        for j in i + 1..tokens.len() {
+            match word(j) {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                "Acquire" | "Release" => return !exchange || word(j + 1) == ",",
+                "AcqRel" | "SeqCst" => return false,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        false
+    })
+}
+
+fn refuse(output: &mut ExploreOutput, why: &str) {
+    let start = output.stdout.rfind("\nRESULT: ").map_or(0, |i| i + 1);
+    output.stdout.replace_range(start..start + "RESULT: PASS".len(), "RESULT: REFUSED");
+    if !output.stdout.ends_with('\n') {
+        output.stdout.push('\n');
+    }
+    output.stdout.push_str(&format!(
+        "  No failure was found, but {why}.\n  \
+           The MIR explorer runs `relaxed` as acquire or release, so the order this pass relied on may not exist on the hardware.\n  \
+           Write acquire on loads, release on stores and acqrel on updates to get a verdict.\n"
+    ));
+    output.exit_code = 3;
+}
+
+fn passed(inv: &Invocation, output: &ExploreOutput) -> bool {
+    !inv.scripted_replay() && Outcome::read(output).status == "pass"
+}
+
+/// Keeps a model's pass only if the local checker shows its weak accesses make no difference.
+pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Source, case: &Case) {
+    if case.spec.is_some() || !passed(inv, output) {
+        return;
+    }
+    let places = places(&source.program);
+    let rust = source.program.rust_items.iter().any(|item| !item.inlined && in_rust(&item.body));
+    if places.is_empty() && !rust {
+        return;
+    }
+    let what = if places.is_empty() {
+        "a Rust function in it uses relaxed orderings".to_string()
+    } else {
+        let names: Vec<String> = places.iter().map(|p| format!("`{p}`")).collect();
+        format!("{} has accesses weaker than acquire and release", names.join(", "))
+    };
+    if let Some(reason) = cargo::models::reason(&source.program) {
+        return refuse(output, &format!("{what}, and the local checker cannot rule out a race on them because {reason}"));
+    }
+    match (rust, robust(inv, source, case)) {
+        (false, Ok(true)) => output.stdout.push_str(
+            "  The local checker finds the program robust, so running `relaxed` as acquire or release changes no behavior.\n",
+        ),
+        (false, Err(message)) => refuse(output, &format!("{what}, and the local checker could not rule out a race: {message}")),
+        _ => refuse(output, &what),
+    }
+}
+
+fn robust(inv: &Invocation, source: &Source, case: &Case) -> Result<bool, String> {
+    let _lock = crate::home::lock(&source.crate_dir)?;
+    source.generate(case.model.as_deref())?;
+    let binary = source.build_checker(&case.variants)?;
+    let mut local = inv.clone();
+    local.passthrough = vec!["--no-liveness".into()];
+    let output = suite::local_check(&binary, source, &local, case.mode == "fine", None, false)?;
+    match Outcome::read(&output).status {
+        "pass" => Ok(true),
+        "refused" | "fail" => Ok(false),
+        other => Err(format!("its run ended {other}")),
+    }
+}
+
+/// The same for a program whose sources are Rust or Rattle, where only the names can be read.
+pub(crate) fn judge_sources(output: &mut ExploreOutput, inv: &Invocation, sources: &[PathBuf]) {
+    if !passed(inv, output) {
+        return;
+    }
+    let weak = sources.iter().find(|path| {
+        std::fs::read_to_string(path).is_ok_and(|text| match crate::lexer::lex(&text) {
+            Ok(tokens) => in_rust(&tokens),
+            Err(_) => text.contains("Relaxed"),
+        })
+    });
+    if let Some(path) = weak {
+        refuse(output, &format!("{} uses relaxed orderings", path.display()));
+    }
+}
+
+/// The package's own Rust and Rattle sources.
+pub(crate) fn sources(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs" || e == "rt") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}

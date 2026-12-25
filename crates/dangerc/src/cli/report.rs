@@ -123,6 +123,17 @@ fn list(values: &[String]) -> String {
 }
 
 impl Case {
+    /// The one case a `check` names on its command line.
+    pub(crate) fn selected(inv: &Invocation) -> Self {
+        Case {
+            mode: if inv.fine { "fine" } else { "coarse" },
+            variants: inv.variants.clone(),
+            model: inv.model.clone(),
+            spec: inv.spec.clone(),
+            expected: Verdict::Pass,
+        }
+    }
+
     fn describe(&self) -> String {
         let mut parts: Vec<String> = self.variants.iter().map(|v| format!("+{v}")).collect();
         if let Some(m) = &self.model {

@@ -1,7 +1,7 @@
 //! Build a test plan with one exact expected verdict per case and explorer.
 use crate::backend::Explore;
 use crate::cli::report::{Case, Report};
-use crate::{cargo, Explorer, Invocation, Source, Verdict};
+use crate::{cargo, relaxed, Explorer, Invocation, Source, Verdict};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -107,7 +107,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
             continue;
         }
         let program = cargo::prepare_check(inv, &manifest, Some(&module), false)?;
-        report.batch(Some(label), &cases, || program.run_cases(&cases))?;
+        report.batch(Some(label), &cases, || judged(program.run_cases(&cases)?, inv, &source, &cases))?;
     }
     Ok(report.finish())
 }
@@ -219,7 +219,7 @@ fn file_cases(
             passthrough: &inv.passthrough,
             stream: false,
         };
-        return report.batch(module, &cases, || program.run_cases(&cases));
+        return report.batch(module, &cases, || judged(program.run_cases(&cases)?, inv, source, &cases));
     }
     let mut weak = false;
     let mut previous: Option<&Case> = None;
@@ -253,6 +253,18 @@ fn file_cases(
     }
     weak_note(weak, inv);
     Ok(())
+}
+
+fn judged(
+    mut results: crate::backend::CheckResults,
+    inv: &Invocation,
+    source: &Source,
+    cases: &[Case],
+) -> Result<crate::backend::CheckResults, String> {
+    for ((output, _), case) in results.iter_mut().zip(cases) {
+        relaxed::judge(output, inv, source, case);
+    }
+    Ok(results)
 }
 
 fn weak_note(weak: bool, inv: &Invocation) {

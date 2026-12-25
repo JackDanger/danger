@@ -22,6 +22,7 @@ mod fields;
 mod fold;
 mod native;
 mod reduction;
+mod relaxed;
 mod rename;
 mod repeat_payload;
 mod single_slot;
@@ -747,6 +748,12 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         }
         .run()?;
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
+        let sources = match &direct.project_root {
+            Some(root) => relaxed::sources(&root.join("src")),
+            None => vec![direct.source.clone()],
+        };
+        let mut output = output;
+        relaxed::judge_sources(&mut output, invocation, &sources);
         return Ok(cli::report::check(invocation, "mir", output));
     }
     let backend = match invocation.backend {
@@ -956,6 +963,8 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         }
         .run()?;
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
+        let mut output = output;
+        relaxed::judge(&mut output, invocation, &source, &cli::report::Case::selected(invocation));
         return Ok(cli::report::checked_model(invocation, "mir", output, analysis));
     }
     if invocation.command == "check" && source.program.unwinds {

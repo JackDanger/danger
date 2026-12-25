@@ -4,6 +4,7 @@ use super::{
     host, model_modules, models, prepare, scripts, units, Backend, Graph, Request, Target,
     END_OF_TEXT, LIBRARY_SCRIPT,
 };
+use crate::cli::report::Case;
 use crate::{backend, Explorer, Invocation};
 use std::{path::Path, time::Instant};
 
@@ -38,7 +39,9 @@ pub(crate) fn check(
                     .into(),
             );
         }
-        let output = prepare_check(request, manifest, None, !request.json)?.run(&[], None, None)?;
+        let mut output = prepare_check(request, manifest, None, !request.json)?.run(&[], None, None)?;
+        let sources = crate::relaxed::sources(&manifest.parent().unwrap_or(Path::new(".")).join("src"));
+        crate::relaxed::judge_sources(&mut output, request, &sources);
         return Ok(crate::cli::report::check(request, "mir", output));
     }
 
@@ -90,11 +93,13 @@ pub(crate) fn check(
                 request.spec.as_deref(),
             )?;
         }
-        let output = prepare_check(&selected, manifest, Some(name), !request.json)?.run(
+        let mut output = prepare_check(&selected, manifest, Some(name), !request.json)?.run(
             &request.variants,
             request.model.as_deref(),
             request.spec.as_deref(),
         )?;
+        let source = load(name, path)?;
+        crate::relaxed::judge(&mut output, &selected, &source, &Case::selected(&selected));
         return Ok(crate::cli::report::checked_model(&selected, "mir", output, analysis.as_ref()));
     }
 
@@ -107,8 +112,10 @@ pub(crate) fn check(
     let report = crate::cli::report::Report::start(request, engine);
     report.begin_defaults(modules.len());
     if !local {
-        return Ok(report.defaults(&modules, analysis.as_ref(), |name, _| {
-            prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)
+        return Ok(report.defaults(&modules, analysis.as_ref(), |name, path| {
+            let mut output = prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)?;
+            crate::relaxed::judge(&mut output, request, &load(name, path)?, &Case::selected(request));
+            Ok(output)
         }));
     }
 

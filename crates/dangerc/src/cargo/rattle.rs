@@ -143,7 +143,7 @@ pub(crate) fn explore(inv: &Invocation, direct: &DirectSource) -> Result<ExitCod
     let started = Instant::now();
     let (prepared, _scratch) = prepare(inv, direct.project_root.as_deref(), &direct.source)?;
     let host = backend::BuildHost::choose()?;
-    let output = check::from_prepared(inv, host, prepared, true, !inv.json)?.run(
+    let mut output = check::from_prepared(inv, host, prepared, true, !inv.json)?.run(
         &inv.variants,
         None,
         None,
@@ -153,6 +153,9 @@ pub(crate) fn explore(inv: &Invocation, direct: &DirectSource) -> Result<ExitCod
             "danger: MIR explorer {:.2} s",
             started.elapsed().as_secs_f64()
         );
+    }
+    if let Some(root) = &direct.project_root {
+        crate::relaxed::judge_sources(&mut output, inv, &crate::relaxed::sources(&root.join("src")));
     }
     Ok(cli::report::check(inv, "mir", output))
 }
