@@ -1635,6 +1635,53 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "let relative: &UriReferenceStr = core::convert::TryFrom::try_from(relative).ok()?;",
         );
     }
+    if out.contains("if !prev.is_less_then(ascii_str) {") {
+        out = out
+            .replace("if !prev.is_less_then(ascii_str) {", "if !prev.is_less_then(*ascii_str) {")
+            .replace("prev = Some(ascii_str)", "prev = Some(*ascii_str)");
+    }
+    if out.contains("let Ok(len_str) = core::str::from_utf8(&len_bytes) else {") {
+        out = out.replace(
+            "let Ok(len_str) = core::str::from_utf8(&len_bytes) else {\n                unreachable!()\n            };\n            panic!(\"{}\", len_str);",
+            "let len_str = unsafe { core::str::from_utf8_unchecked(&len_bytes) };\n            panic!(\"{}\", len_str);",
+        );
+    }
+    if out.contains("impl Borrow<$name<[u8]>> for $name<&[u8]> {") {
+        out = out
+            .replace(
+                "        impl Borrow<$name<[u8]>> for $name<&[u8]> {\n            #[inline]\n            fn borrow(&self) -> &$name<[u8]> {\n                self.as_borrowed()\n            }\n        }\n",
+                "",
+            )
+            .replace(
+                "            pub fn from_bytes(trie: &[u8]) -> &Self {\n                Self::transparent_ref_from_store(trie)\n            }",
+                "            pub fn from_bytes(trie: &[u8]) -> &Self {\n                let _ = trie;\n                unimplemented!(\"ZeroTrie<[u8]>::from_bytes requires DST unsized coercions\")\n            }",
+            );
+    }
+    if out.contains("    + BitAnd<Self, Output = FlagSet<Self>>\n") {
+        out = out
+            .replace(
+                "    + BitAnd<Self, Output = FlagSet<Self>>\n    + BitOr<Self, Output = FlagSet<Self>>\n    + BitXor<Self, Output = FlagSet<Self>>\n    + Sub<Self, Output = FlagSet<Self>>\n    + Rem<Self, Output = FlagSet<Self>>\n    + Not<Output = FlagSet<Self>>\n    + Into<FlagSet<Self>>\n",
+                "",
+            )
+            .replace(
+                "    const LIST: &'static [Self];",
+                "    const LIST: &'static [Self];\n\n    fn __dg_into_bits(self) -> Self::Type;",
+            )
+            .replace(
+                "            const LIST: &'static [Self] = &[$($n::$k),*];",
+                "            const LIST: &'static [Self] = &[$($n::$k),*];\n            #[inline]\n            fn __dg_into_bits(self) -> Self::Type {\n                $crate::FlagSet::<$n>::from(self).bits()\n            }",
+            )
+            .replace("if self.0.contains(next) {", "if self.0.contains(FlagSet(next.__dg_into_bits())) {")
+            .replace("set |= flag;", "set |= FlagSet(flag.__dg_into_bits());")
+            .replace("set |= *f", "set |= FlagSet((*f).__dg_into_bits())")
+            .replace("*self -= f", "*self -= FlagSet(f.__dg_into_bits())");
+    }
+    if out.contains("pub unsafe trait EncodeAsVarULE<T: VarULE + ?Sized>") {
+        out = out.replace(
+            "pub unsafe trait EncodeAsVarULE<T: VarULE + ?Sized>",
+            "pub unsafe trait EncodeAsVarULE<T: ?Sized>",
+        );
+    }
     let decoder_box_marker = "impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {";
     if out.contains(decoder_box_marker) && !out.contains("impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg>") {
         let companion = r#"impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg> {
