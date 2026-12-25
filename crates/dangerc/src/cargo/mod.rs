@@ -12,6 +12,7 @@ pub(crate) mod json;
 mod metadata;
 pub(crate) use metadata::target_directory;
 mod native;
+mod patches;
 mod port;
 pub(crate) mod rattle;
 mod rattle_graph;
@@ -1267,6 +1268,7 @@ fn prepare_units(
     let mut direct_units = HashSet::new();
     let mut expansions = 0;
     let mut stats = PrepareStats::default();
+    let mut patched = BTreeMap::new();
     let last_index = units.len().saturating_sub(1);
     for (unit_index, unit) in units.iter().enumerate() {
         let package: &Package = graph.package(&unit.package)?;
@@ -1291,9 +1293,15 @@ fn prepare_units(
             }
         }
 
+        let immutable = is_immutable_package(&package.id);
+        let coverage = patches::coverage(package, immutable);
+        if let Some(coverage) = coverage {
+            patched.insert(format!("{} {}", package.name, package.version), coverage);
+        }
         let mut scope = Scope {
             cfg: cfg_of(graph, output, &unit.package, prep.release)?,
             out_dir: None,
+            patched: coverage.map(|_| package.name.clone()),
             ..Scope::default()
         };
         for (extern_name, dep_package) in &unit.dep_packages {
@@ -1311,7 +1319,6 @@ fn prepare_units(
         scope.macro_use = macro_use_crates(&root_text);
 
         let unit_model_check = (unit_index == last_index).then_some(prep.model_check).flatten();
-        let immutable = is_immutable_package(&package.id);
         let mut unit_rewrote_any = false;
         if !immutable || !cache_enabled {
             stage::package(&package.dir, &copy, &unit.target.root, work)?;
@@ -1475,6 +1482,9 @@ fn prepare_units(
     std::fs::write(dir.join("crates.tsv"), crates).map_err(|e| format!("cannot write crates.tsv: {e}"))?;
     std::fs::write(dir.join("options.txt"), options.join("\n") + "\n").map_err(|e| format!("cannot write options.txt: {e}"))?;
     let program = units.last().map(|unit| unit.name.clone()).ok_or("the package has no crate to build")?;
+    if let Some(notice) = patches::notice(&patched) {
+        eprintln!("{notice}");
+    }
     Ok((Prepared { dir, origins, program, expansions, transformed: true, direct_units }, stats))
 }
 

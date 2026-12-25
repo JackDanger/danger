@@ -331,3 +331,16 @@ How long until an existing Rust program runs with Danger depends on the program:
 
 Every estimate is a judgment, not a measurement. The corpus delta after each step is the
 measurement. After steps 1 and 4, replace the "expected" ratio with the measured one.
+
+## Source patches
+
+Some published crates use Rust the front end does not read yet. `danger build` compiles a patched
+copy of those, from `crates/dangerc/src/cargo/patches.rs`:
+- **A patch names its packages** and runs on nothing else. A program's own code is never edited by
+  text, whatever its strings contain.
+- **`PATCHED` lists the versions** whose source each package's patches match. A build prints the
+  patched packages, and says so when it meets a version that is not listed.
+- **To add one,** gate the replacement with `matches!(package, ..)` and add the version to
+  `PATCHED`. Prefer teaching the front end the form: a patch helps one crate, the front end all.
+- **To check a change to the patches,** stage one project with the old and the new `danger`
+  (`DANGER_UNIT_CACHE=off`, `build -v`), and compare the two `prepared/units` folders.

@@ -68,7 +68,7 @@ pub struct Target {
     pub is_proc_macro: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Package {
     pub id: String,
     pub name: String,
