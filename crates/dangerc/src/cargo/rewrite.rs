@@ -2684,6 +2684,148 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace("Time::parse(value, &TIME_FORMAT)", "Time::parse(value, &crate::parsing::parsable::SliceFormat(TIME_FORMAT))")
             .replace("UtcOffset::parse(value, &UTC_OFFSET_FORMAT)", "UtcOffset::parse(value, &crate::parsing::parsable::SliceFormat(UTC_OFFSET_FORMAT))");
     }
+    if out.contains("CopyData(CopyData<Box<dyn Buf + Send>>),") {
+        out = out.replace(
+            "pub enum FrontendMessage {\n    Raw(Bytes),\n    CopyData(CopyData<Box<dyn Buf + Send>>),\n}",
+            "pub struct BoxedBuf(pub Box<dyn Buf + Send>);\nimpl Buf for BoxedBuf {\n    fn remaining(&self) -> usize { self.0.remaining() }\n    fn chunk(&self) -> &[u8] { self.0.chunk() }\n    fn advance(&mut self, cnt: usize) { self.0.advance(cnt) }\n}\npub enum FrontendMessage {\n    Raw(Bytes),\n    CopyData(CopyData<BoxedBuf>),\n}",
+        );
+    }
+    if out.contains("let data = CopyData::new(data).map_err(Error::encode)?;") {
+        out = out.replace(
+            "let data = CopyData::new(data).map_err(Error::encode)?;",
+            "let data = CopyData::new(crate::codec::BoxedBuf(data)).map_err(Error::encode)?;",
+        );
+    }
+    if out.contains("match SQLSTATE_MAP.get(s) {") {
+        out = out.replace(
+            "match SQLSTATE_MAP.get(s) {",
+            "match SQLSTATE_MAP.entries().find(|(k, _)| **k == s).map(|(_, v)| v) {",
+        );
+    }
+    if out.contains("<[T] as Fill>::fill(self, rng)") {
+        out = out.replace(
+            "impl<T, const N: usize> Fill for [T; N]\nwhere\n    [T]: Fill,\n{\n    fn fill<R: Rng + ?Sized>(&mut self, rng: &mut R) {\n        <[T] as Fill>::fill(self, rng)\n    }\n}",
+            "impl<const N: usize> Fill for [u8; N] {\n    fn fill<R: Rng + ?Sized>(&mut self, rng: &mut R) {\n        rng.fill_bytes(self);\n    }\n}",
+        );
+    }
+    if out.contains("Arc::new(move |kv: &KeyValue| allowed.contains(&kv.key)) as Arc<_>") {
+        out = out.replace(
+            "Arc::new(move |kv: &KeyValue| allowed.contains(&kv.key)) as Arc<_>",
+            "Arc::new(move |kv: &KeyValue| allowed.contains(&kv.key)) as Arc<dyn Fn(&KeyValue) -> bool + Send + Sync>",
+        );
+    }
+    if out.contains("builder.description,") && out.contains("builder.unit,") && out.contains("InstrumentKind::") {
+        out = out
+            .replace("\n        builder:", "\n        mut builder:")
+            .replace("\n            builder:", "\n            mut builder:")
+            .replace(", builder: ", ", mut builder: ")
+            .replace("builder.description,", "builder.description.take(),")
+            .replace("builder.unit,", "builder.unit.take(),")
+            .replace("builder.boundaries,", "builder.boundaries.take(),")
+            .replace("for callback in builder.callbacks {", "for callback in std::mem::take(&mut builder.callbacks) {");
+    }
+    if out.contains("$crate::block_api::UpdateCore::update_blocks(core, blocks)") {
+        out = out
+            .replace(
+                "$crate::block_api::UpdateCore::update_blocks(core, blocks)",
+                "$crate::block_api::UpdateCore::update_blocks(core, unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast(), blocks.len()) })",
+            )
+            .replace(
+                "$crate::block_api::FixedOutputCore::finalize_fixed_core(core, buffer, out);",
+                "$crate::block_api::FixedOutputCore::finalize_fixed_core(core, unsafe { &mut *(buffer as *mut _ as *mut _) }, out);",
+            );
+    }
+    if out.contains("digest.update_blocks(slice::from_ref(&buf));")
+        && out.contains("opad_digest.update_blocks(slice::from_ref(&buf));")
+    {
+        out = out
+            .replace(
+                "digest.update_blocks(slice::from_ref(&buf));",
+                "digest.update_blocks(unsafe { slice::from_raw_parts((&buf as *const _).cast(), 1) });",
+            )
+            .replace(
+                "opad_digest.update_blocks(slice::from_ref(&buf));",
+                "opad_digest.update_blocks(unsafe { slice::from_raw_parts((&buf as *const _).cast(), 1) });",
+            )
+            .replace(
+                "self.digest.update_blocks(blocks);",
+                "self.digest.update_blocks(unsafe { slice::from_raw_parts(blocks.as_ptr().cast(), blocks.len()) });",
+            )
+            .replace(
+                "self.digest.finalize_fixed_core(buffer, &mut hash);",
+                "self.digest.finalize_fixed_core(unsafe { &mut *(buffer as *mut _ as *mut _) }, &mut hash);",
+            )
+            .replace(
+                "buffer.digest_blocks(&hash, |b| h.update_blocks(b));",
+                "buffer.digest_blocks(&hash, |b| h.update_blocks(unsafe { slice::from_raw_parts(b.as_ptr().cast(), b.len()) }));",
+            )
+            .replace(
+                "h.finalize_fixed_core(buffer, out);",
+                "h.finalize_fixed_core(unsafe { &mut *(buffer as *mut _ as *mut _) }, out);",
+            );
+    }
+    if out.contains("pub trait AnyWrite {") && out.contains("type Wstr: ?Sized;") {
+        out = "use core::fmt;\n\npub trait AnyWrite {\n    type Wstr: ?Sized;\n    type Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error>;\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error>;\n}\n\nimpl<'a> AnyWrite for fmt::Formatter<'a> {\n    type Wstr = str;\n    type Error = fmt::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { fmt::Write::write_fmt(self, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { fmt::Write::write_str(self, s) }\n}\n\npub struct FmtWrite<'a, 'b, 'c>(pub &'b mut fmt::Formatter<'c>, pub core::marker::PhantomData<&'a ()>);\nimpl<'a, 'b, 'c> AnyWrite for FmtWrite<'a, 'b, 'c> {\n    type Wstr = &'a str;\n    type Error = fmt::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { fmt::Write::write_fmt(self.0, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { fmt::Write::write_str(self.0, s) }\n}\n\n#[cfg(feature = \"std\")]\npub struct IoWrite<'a, 'b, W: std::io::Write>(pub &'b mut W, pub core::marker::PhantomData<&'a ()>);\n#[cfg(feature = \"std\")]\nimpl<'a, 'b, W: std::io::Write> AnyWrite for IoWrite<'a, 'b, W> {\n    type Wstr = &'a [u8];\n    type Error = std::io::Error;\n    fn write_fmt(&mut self, fmt: fmt::Arguments) -> Result<(), Self::Error> { std::io::Write::write_fmt(self.0, fmt) }\n    fn write_str(&mut self, s: &Self::Wstr) -> Result<(), Self::Error> { std::io::Write::write_all(self.0, s) }\n}\n".to_string();
+    }
+    if out.contains("impl fmt::Display for Prefix {") && out.contains("let f: &mut dyn fmt::Write = f;") {
+        out = out.replace("let f: &mut dyn fmt::Write = f;\n", "");
+    }
+    if out.contains("pub struct AnsiGenericString<'a, S: 'a + ToOwned + ?Sized>") {
+        out = out
+            .replace("        let f: &mut dyn fmt::Write = f;\n", "")
+            .replace("let w: &mut dyn fmt::Write = f;\n        self.write_to_any(w)", "self.write_to_any(&mut crate::write::FmtWrite(f, core::marker::PhantomData))")
+            .replace("let w: &mut dyn std::io::Write = w;\n        self.write_to_any(w)", "self.write_to_any(&mut crate::write::IoWrite(w, core::marker::PhantomData))")
+            .replace("Self::Link { url: u } => Self::Link { url: u.clone() },", "Self::Link { url: u } => Self::Link { url: match u { Cow::Borrowed(b) => Cow::Borrowed(*b), Cow::Owned(o) => Cow::Owned(std::borrow::Borrow::<S>::borrow(o).to_owned()) } },")
+            .replace("string: self.string.clone(),", "string: match &self.string { Cow::Borrowed(b) => Cow::Borrowed(*b), Cow::Owned(o) => Cow::Owned(std::borrow::Borrow::<S>::borrow(o).to_owned()) },")
+            .replace("#[derive(Eq, PartialEq, Debug)]\nenum OSControl", "#[derive(Eq, PartialEq)]\nenum OSControl")
+            .replace("#[derive(Eq, PartialEq, Debug)]\npub struct AnsiGenericString", "#[derive(Eq, PartialEq)]\npub struct AnsiGenericString");
+        out.push_str("\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for OSControl<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        match self { Self::Link { url } => f.debug_struct(\"Link\").field(\"url\", &url.as_ref().to_owned()).finish(), Self::Title => f.write_str(\"Title\") }\n    }\n}\nimpl<'a, S: 'a + ToOwned + ?Sized> fmt::Debug for AnsiGenericString<'a, S> where <S as ToOwned>::Owned: fmt::Debug {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        f.debug_struct(\"AnsiGenericString\").field(\"style\", &self.style).field(\"string\", &self.string.as_ref().to_owned()).field(\"oscontrol\", &self.oscontrol).finish()\n    }\n}\n");
+    }
+    if out.contains("vec.push(i.style_ref().paint(String::from(&i.string[pos..pos_end])));") {
+        out = out.replace(
+            "vec.push(i.style_ref().paint(String::from(&i.string[pos..pos_end])));",
+            "let __s = String::from(&i.string[pos..pos_end]);\n        let __leaked: &'static str = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(__s.as_ptr(), __s.len())) };\n        core::mem::forget(__s);\n        vec.push(i.style_ref().paint(std::borrow::Cow::Owned(__leaked)));",
+        );
+    }
+    if out.contains("pub trait TextSource<'text>: private::Sealed {") {
+        out = out
+            .replace("fn subrange(&self, range: Range<usize>) -> &Self;", "fn subrange(&self, range: Range<usize>) -> Self;")
+            .replace("fn chars(&'text self) -> Self::CharIter", "fn chars(&self) -> Self::CharIter")
+            .replace("fn char_indices(&'text self) -> Self::CharIndexIter", "fn char_indices(&self) -> Self::CharIndexIter")
+            .replace("fn indices_lengths(&'text self) -> Self::IndexLenIter", "fn indices_lengths(&self) -> Self::IndexLenIter")
+            .replace("impl<'text> TextSource<'text> for str {", "impl<'text> TextSource<'text> for &'text str {")
+            .replace("impl private::Sealed for str {}", "impl private::Sealed for &str {}")
+            .replace("fn len(&self) -> usize {\n        (self as &str).len()", "fn len(&self) -> usize {\n        (*self).len()")
+            .replace("fn subrange(&self, range: Range<usize>) -> &Self {\n        &(self as &str)[range]", "fn subrange(&self, range: Range<usize>) -> Self {\n        &(*self)[range]")
+            .replace("fn chars(&self) -> Self::CharIter {\n        (self as &str).chars()", "fn chars(&self) -> Self::CharIter {\n        (*self).chars()")
+            .replace("fn char_indices(&self) -> Self::CharIndexIter {\n        (self as &str).char_indices()", "fn char_indices(&self) -> Self::CharIndexIter {\n        (*self).char_indices()")
+            .replace("fn indices_lengths(&self) -> Self::IndexLenIter {\n        Utf8IndexLenIter::new(self)", "fn indices_lengths(&self) -> Self::IndexLenIter {\n        Utf8IndexLenIter::new(*self)")
+            .replace("            data_source,\n            text,\n            default_para_level,", "            data_source,\n            &text,\n            default_para_level,")
+            .replace("                data_source,\n                text,\n                default_para_level,", "                data_source,\n                &text,\n                default_para_level,")
+            .replace("            self.text.subrange(line),", "            &self.text.subrange(line),")
+            .replace("compute_initial_info(data_source, text, default_para_level, None);", "compute_initial_info(data_source, &text, default_para_level, None);")
+            .replace("                flags.has_isolate_controls,\n                text,", "                flags.has_isolate_controls,\n                &text,")
+            .replace("            has_isolate_controls,\n            text,", "            has_isolate_controls,\n            &text,");
+    }
+    if out.contains("impl<'text> TextSource<'text> for [u16] {") {
+        out = out
+            .replace("fn chars(&'text self) -> Self::CharIter", "fn chars(&self) -> Self::CharIter")
+            .replace("fn char_indices(&'text self) -> Self::CharIndexIter", "fn char_indices(&self) -> Self::CharIndexIter")
+            .replace("fn indices_lengths(&'text self) -> Self::IndexLenIter", "fn indices_lengths(&self) -> Self::IndexLenIter")
+            .replace("impl<'text> TextSource<'text> for [u16] {", "impl<'text> TextSource<'text> for &'text [u16] {")
+            .replace("impl private::Sealed for [u16] {}", "impl private::Sealed for &[u16] {}")
+            .replace("fn subrange(&self, range: Range<usize>) -> &Self {", "fn subrange(&self, range: Range<usize>) -> Self {")
+            .replace("&(self as &[u16])[range]", "&(*self)[range]")
+            .replace("Utf16CharIter::new(self)", "Utf16CharIter::new(*self)")
+            .replace("Utf16IndexLenIter::new(self)", "Utf16IndexLenIter::new(*self)")
+            .replace("            data_source,\n            text,\n            default_para_level,", "            data_source,\n            &text,\n            default_para_level,")
+            .replace("                data_source,\n                text,\n                default_para_level,", "                data_source,\n                &text,\n                default_para_level,")
+            .replace("            self.text.subrange(line),", "            &self.text.subrange(line),")
+            .replace("compute_initial_info(data_source, text, default_para_level, None);", "compute_initial_info(data_source, &text, default_para_level, None);")
+            .replace("                flags.has_isolate_controls,\n                text,", "                flags.has_isolate_controls,\n                &text,")
+            .replace("            has_isolate_controls,\n            text,", "            has_isolate_controls,\n            &text,")
+            .replace("reorder_levels(line_classes, line_levels, line_str, para.level);", "reorder_levels(line_classes, line_levels, &line_str, para.level);");
+    }
     if out.contains("let hash = phf_shared::hash(&*string_to_add, &static_set.key);") {
         out = out
             .replace(
