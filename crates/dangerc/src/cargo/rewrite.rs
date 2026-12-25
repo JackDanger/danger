@@ -2235,6 +2235,118 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace("RiReferenceStr::<S>::new(buf).is_ok()", "true")
             .replace("RiRelativeStr::<S>::new(buf).is_ok()", "true");
     }
+    if out.contains("pub trait DynamicDataMarker: 'static {") {
+        out = out.replace(
+            "pub trait DynamicDataMarker: 'static {",
+            "pub trait DynamicDataMarker {",
+        );
+    }
+    if out.contains("pub fn dynamic_cast<M2>(self) -> Result<DataPayload<M2>, DataError>\n    where\n        M2: DynamicDataMarker,") {
+        out = out
+            .replace(
+                "    pub fn dynamic_cast<M2>(self) -> Result<DataPayload<M2>, DataError>\n    where\n        M2: DynamicDataMarker,",
+                "    pub fn dynamic_cast<M2>(self) -> Result<DataPayload<M2>, DataError>\n    where\n        M: 'static,\n        M2: DynamicDataMarker + 'static,",
+            )
+            .replace(
+                "    pub fn dynamic_cast_mut<M2>(&mut self) -> Result<&mut DataPayload<M2>, DataError>\n    where\n        M2: DynamicDataMarker,",
+                "    pub fn dynamic_cast_mut<M2>(&mut self) -> Result<&mut DataPayload<M2>, DataError>\n    where\n        M: 'static,\n        M2: DynamicDataMarker + 'static,",
+            )
+            .replace(
+                "    pub fn dynamic_cast<M2>(self) -> Result<DataResponse<M2>, DataError>\n    where\n        M2: DynamicDataMarker,",
+                "    pub fn dynamic_cast<M2>(self) -> Result<DataResponse<M2>, DataError>\n    where\n        M: 'static,\n        M2: DynamicDataMarker + 'static,",
+            );
+    }
+    if out.contains(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionList") {
+        out = out
+            .lines()
+            .map(|line| {
+                if line.starts_with(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionListAndStringList`]") {
+                    "#[derive(Debug)] pub struct CodePointInversionListAndStringListULE;"
+                } else if line.starts_with(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionList`]") {
+                    "#[derive(Debug)] pub struct CodePointInversionListULE;"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if out.contains("self.str_list.binary_search(s).is_ok()") {
+        out = out.replace(
+            "self.str_list.binary_search(s).is_ok()",
+            "self.str_list.binary_search_by(|x| (*x).cmp(s)).is_ok()",
+        );
+    }
+    if out.contains("pub trait TypedCodePointTrie<'trie, T: TrieValue>: Seal {") {
+        out = out.replace(
+            "pub trait TypedCodePointTrie<'trie, T: TrieValue>: Seal {",
+            "pub trait TypedCodePointTrie<'trie, T: TrieValue + 'static>: Seal {",
+        );
+    }
+    if out.contains("data: provider.load(Default::default())?.payload.cast(),")
+        && out.contains("CodePointMapData")
+    {
+        out = out.replace(
+            "data: provider.load(Default::default())?.payload.cast(),",
+            "data: unsafe { let p = provider.load(Default::default())?.payload; let out = core::mem::transmute_copy(&p); core::mem::forget(p); out },",
+        );
+    }
+    if out.contains("pub extensions: VarZeroVec<'data, ZeroSlice<Script>>,") {
+        out = out
+            .replace(
+                "pub extensions: VarZeroVec<'data, ZeroSlice<Script>>,",
+                "pub extensions: VarZeroVec<'data, &'static [u8]>,",
+            )
+            .replace(
+                "ZeroFrom < 'zf , VarZeroVec < 'zf_inner , ZeroSlice < Script > > >> :: zero_from",
+                "ZeroFrom < 'zf , VarZeroVec < 'zf_inner , &'static [u8] > >> :: zero_from",
+            )
+            .replace(
+                "VarZeroVec < 'zf , ZeroSlice < Script > > as zerofrom ::",
+                "VarZeroVec < 'zf , &'static [u8] > as zerofrom ::",
+            )
+            .replace(
+                "Self::InversionList(ref t) => ZeroFrom::zero_from(t),",
+                "Self::InversionList(ref t) => <CodePointInversionList<'_> as ZeroFrom<_>>::zero_from(t),",
+            )
+            .replace(
+                "Self::CPInversionListStrList(ref t) => ZeroFrom::zero_from(t),",
+                "Self::CPInversionListStrList(ref t) => <CodePointInversionListAndStringList<'_> as ZeroFrom<_>>::zero_from(t),",
+            );
+    }
+    if out.contains("self.map.get(usize::try_from(prop).ok()?)") {
+        out = out.replace(
+            "self.map.get(usize::try_from(prop).ok()?)",
+            "self.map.get(usize::try_from(prop).ok()?).copied()",
+        );
+    }
+    if out.contains("ZeroSlice::binary_search(self.values, x).is_ok()") {
+        out = out
+            .replace(
+                "ZeroSlice::binary_search(self.values, x).is_ok()",
+                "self.values.as_zerovec().binary_search(x).is_ok()",
+            )
+            .replace(
+                "let scx_first_sc = scx_val.and_then(|scx| scx.get(0));",
+                "let scx_first_sc = scx_val.and_then(|b| unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }.first().copied().map(Script::from_unaligned));",
+            )
+            .replace(
+                "            let scx_slice = ext_subarray\n                .and_then(|zslice| zslice.as_ule_slice().get(1..))\n                .unwrap_or_default();\n            ZeroSlice::from_ule_slice(scx_slice)",
+                "            let scx_slice = ext_subarray\n                .and_then(|b| unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }.get(1..))\n                .unwrap_or_default();\n            core::slice::CustomDstRef(scx_slice, core::marker::PhantomData)",
+            )
+            .replace(
+                "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            scx_val.unwrap_or_default()",
+                "            let scx_val = self.data.extensions.get(ext_idx as usize);\n            match scx_val {\n                Some(b) => core::slice::CustomDstRef(unsafe { <<Script as zerovec::ule::AsULE>::ULE as zerovec::ule::ULE>::slice_from_bytes_unchecked(*b) }, core::marker::PhantomData),\n                None => core::slice::CustomDstRef(&[], core::marker::PhantomData),\n            }",
+            )
+            .replace(
+                "ZeroSlice::from_ule_slice(script_ule_slice)",
+                "core::slice::CustomDstRef(script_ule_slice, core::marker::PhantomData)",
+            )
+            .replace(
+                "ZeroSlice::from_ule_slice(&[])",
+                "core::slice::CustomDstRef(&[], core::marker::PhantomData)",
+            );
+    }
     if out.contains("pub struct ErasedMarker<DataStruct: for<'a> Yokeable<'a>>(PhantomData<DataStruct>);") {
         out = out.replace(
             "pub struct ErasedMarker<DataStruct: for<'a> Yokeable<'a>>(PhantomData<DataStruct>);",
