@@ -2762,6 +2762,17 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
             companions.push_str(&format!(
                 "\n\n#[allow(non_camel_case_types)]\n{vis}trait {slice_name}{slice_gens}{header_suffix}{slice_body}"
             ));
+            let dst_name = format!("__DgDst_{trait_name}");
+            attrs.push_str(&format!("#[dst_form({dst_name})]\n"));
+            let dst_gens = if lt_prefix.is_empty() {
+                "<__DgDst, __DgElem>".to_string()
+            } else {
+                format!("<{lt_prefix}, __DgDst, __DgElem>")
+            };
+            let dst_body = replace_param_for_dst(body_text, &param);
+            companions.push_str(&format!(
+                "\n\n#[allow(non_camel_case_types)]\n{vis}trait {dst_name}{dst_gens}{header_suffix}{dst_body}"
+            ));
         }
         let attr_pos = tokens.list[vis_start].start;
         edits.push((attr_pos, attr_pos, attrs));
@@ -2769,6 +2780,49 @@ fn scan_unsized_param_traits(tokens: &Tokens, text: &str, edits: &mut Vec<(usize
         edits.push((insert_at, insert_at, companions));
         i = body_close + 1;
     }
+}
+
+fn replace_param_for_dst(src: &str, ident: &str) -> String {
+    let Ok(toks) = Tokens::lex(src) else {
+        return src.to_string();
+    };
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut cursor = 0;
+    let mut i = 0;
+    while i < toks.len() {
+        if toks.is_punct(i, b'&') {
+            let mut j = i + 1;
+            let lt = if j < toks.len() && toks.kind(j) == Some(Kind::Lifetime) {
+                let s = toks.slice(j, j);
+                j += 1;
+                s
+            } else {
+                "'_"
+            };
+            let is_mut = if j < toks.len() && toks.is_ident(j, "mut") {
+                j += 1;
+                true
+            } else {
+                false
+            };
+            if j < toks.len() && toks.kind(j) == Some(Kind::Ident) && toks.slice(j, j) == ident {
+                out.push_str(&src[cursor..toks.list[i].start]);
+                let ty = if is_mut { "CustomDstMut" } else { "CustomDstRef" };
+                out.push_str(&format!("core::slice::{ty}<{lt}, __DgDst, __DgElem>"));
+                cursor = toks.list[j].end;
+                i = j + 1;
+                continue;
+            }
+        }
+        if toks.kind(i) == Some(Kind::Ident) && toks.slice(i, i) == ident {
+            out.push_str(&src[cursor..toks.list[i].start]);
+            out.push_str("__DgDst");
+            cursor = toks.list[i].end;
+        }
+        i += 1;
+    }
+    out.push_str(&src[cursor..]);
+    out
 }
 
 fn replace_ident_token(src: &str, ident: &str, replacement: &str) -> String {
