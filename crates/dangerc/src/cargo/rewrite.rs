@@ -2985,12 +2985,6 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace("statement : & 'life1 T", "statement : T")
             .replace("T : ? Sized + ToStatement", "T : ToStatement");
     }
-    if out.contains("let rows = transaction.query(query, &[]).await?;") {
-        out = out.replace(
-            "let rows = transaction.query(query, &[]).await?;",
-            "let rows = transaction.query(query, &[]).await?;",
-        );
-    }
     if out.contains(".execute(grouped_migrations.iter().map(AsRef::as_ref))") {
         out = out.replace(
             ".execute(grouped_migrations.iter().map(AsRef::as_ref))",

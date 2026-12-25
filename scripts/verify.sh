@@ -33,7 +33,7 @@ check_example() {
             "$root/danger" test "$example" "$@" --explorer mir --fine
         return
     fi
-    "$root/danger" test "$example" -- --allow-slow-storage "$@" \
+    "$root/danger" test "$example" "$@" -- --allow-slow-storage \
         2> >(grep -v '^danger: ' >&2)
 }
 
