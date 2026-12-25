@@ -154,7 +154,7 @@ hosted_rattle() {
     [ -z "$word" ] || native_args+=("${word//@DIR@/$dir}")
   done < "$dir/native-links.txt"
   "$rattle" imports --crate-name "$program" --output "$out/$program.imports.o" "${objects[@]}"
-  "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld "$out/$program.imports.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
+  "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
     -lpthread -ldl -lm -o "$out/$program.image"
   "$rattle" link --unproved --crate-name "$program" --image "$out/$program.image" --output "$output" "${objects[@]}" 2> >(quiet)
 }
