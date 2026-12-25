@@ -363,7 +363,7 @@ __attribute__((noreturn)) void exit(int status);
 
 enum {
     HOSTED_SELF_SLOT = 0, HOSTED_SIGPIPE = 13, PTHREAD_DETACHED = 1, HOSTED_GUARD_BYTES = 64 << 10,
-    HOSTED_STACK_BYTES = 8 << 20, HOSTED_LEAST_STACK_BYTES = 1 << 16,
+    HOSTED_STACK_BYTES = 16 << 20, HOSTED_LEAST_STACK_BYTES = 1 << 16,
 };
 
 static __thread u64 *thread_block __attribute__((tls_model("initial-exec")));
