@@ -1865,6 +1865,12 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "wait::timeout(futures_util::future::poll_fn(|cx| futures_util::io::AsyncRead::poll_read(self.body_mut(), cx, buf)), timeout)",
         );
     }
+    if out.contains("pub struct ErasedMarker<DataStruct: for<'a> Yokeable<'a>>(PhantomData<DataStruct>);") {
+        out = out.replace(
+            "pub struct ErasedMarker<DataStruct: for<'a> Yokeable<'a>>(PhantomData<DataStruct>);",
+            "pub struct ErasedMarker<DataStruct>(PhantomData<DataStruct>);",
+        );
+    }
     if out.contains("pub fn backing_cart(&self) -> &C {")
         && !out.contains("pub fn __dg_with_cart(")
     {

@@ -1096,16 +1096,31 @@ fn render_wrapper(text: &str, wrapper: &Wrapper) -> String {
         })
         .collect();
 
+    let dst_alias = format!("__DgDst_{}", wrapper.name);
+    let dst_args: Vec<String> = wrapper
+        .fields
+        .iter()
+        .map(|f| {
+            if f.is_mut {
+                format!("core::slice::CustomDstMut<{}, __DgDst, __DgE>", f.lifetime)
+            } else {
+                format!("core::slice::CustomDstRef<{}, __DgDst, __DgE>", f.lifetime)
+            }
+        })
+        .collect();
+
     let vis = &wrapper.visibility;
     let name = &wrapper.name;
     let t = &wrapper.type_param;
     format!(
-        "#[str_form({str_alias})]\n#[slice_form({slice_alias})]\n#[sized_form({sized_alias})]\n{rewritten_item}\n\
+        "#[str_form({str_alias})]\n#[slice_form({slice_alias})]\n#[dst_form({dst_alias})]\n#[sized_form({sized_alias})]\n{rewritten_item}\n\
          #[allow(non_camel_case_types)]\n{vis}type {str_alias}<{lt_list}>{where_tail} = {name}<{}>;\n\
          #[allow(non_camel_case_types)]\n{vis}type {slice_alias}<{lt_list}, __DgE{elem_bounds}>{where_tail} = {name}<{}>;\n\
+         #[allow(non_camel_case_types)]\n{vis}type {dst_alias}<{lt_list}, __DgDst{elem_bounds}, __DgE{elem_bounds}>{where_tail} = {name}<{}>;\n\
          #[allow(non_camel_case_types)]\n{vis}type {sized_alias}<{lt_list}, {t}{elem_bounds}>{where_tail} = {name}<{}>;",
         str_args.join(", "),
         slice_args.join(", "),
+        dst_args.join(", "),
         sized_args.join(", "),
     )
 }
