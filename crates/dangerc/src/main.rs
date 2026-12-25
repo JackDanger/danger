@@ -19,6 +19,7 @@ mod flow;
 mod fold;
 mod native;
 mod reduction;
+mod rename;
 mod repeat_payload;
 mod single_slot;
 mod ops;

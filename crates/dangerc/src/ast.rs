@@ -1,5 +1,6 @@
 use crate::diag::{Error, Result};
 use crate::lexer::Token;
+use crate::rename::{leaves, Leaves};
 
 pub type Tokens = Vec<Token>;
 
@@ -526,6 +527,30 @@ impl Op {
         }
     }
 
+    pub fn tokens(&self) -> Vec<&Tokens> {
+        let mut v: Vec<&Tokens> = self.place().and_then(|p| p.index.as_ref()).into_iter().collect();
+        match self {
+            Op::Load { until, .. } => v.extend(until.iter().map(|(_, cond)| cond)),
+            Op::Store { value, .. } | Op::Swap { value, .. } | Op::Fetch { value, .. } => v.push(value),
+            Op::Cas { old, new, .. } => v.extend([old, new]),
+            Op::Fence => {}
+            Op::Choose(range) => v.push(range),
+        }
+        v
+    }
+
+    pub fn tokens_mut(&mut self) -> Vec<&mut Tokens> {
+        match self {
+            Op::Load { place, until, .. } => place.index.iter_mut().chain(until.iter_mut().map(|(_, cond)| cond)).collect(),
+            Op::Store { place, value, .. } | Op::Swap { place, value, .. } | Op::Fetch { place, value, .. } => {
+                place.index.iter_mut().chain([value]).collect()
+            }
+            Op::Cas { place, old, new, .. } => place.index.iter_mut().chain([old, new]).collect(),
+            Op::Fence => Vec::new(),
+            Op::Choose(range) => vec![range],
+        }
+    }
+
     /// The orderings the operation is written with, for the robustness test.
     pub fn orderings(&self) -> Vec<Ordering> {
         match self {
@@ -588,7 +613,7 @@ pub enum StmtKind {
     While { cond: Tokens, body: Vec<Stmt> },
     Loop { body: Vec<Stmt> },
     For { var: String, iter: Tokens, body: Vec<Stmt> },
-    Match { scrutinee: Tokens, arms: Vec<(Tokens, Vec<Stmt>)> },
+    Match { id: usize, scrutinee: Tokens, arms: Vec<(Tokens, Vec<Stmt>)> },
     Block(Vec<Stmt>),
     Break,
     Continue,
@@ -656,6 +681,62 @@ impl Stmt {
         }
     }
 
+    /// The Rust code of this statement itself, without its children's.
+    pub fn tokens(&self) -> Vec<&Tokens> {
+        match &self.kind {
+            StmtKind::Let { rhs: Rhs::Expr(e), .. } | StmtKind::Aux(e) | StmtKind::Rust(e) => vec![e],
+            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => op.tokens(),
+            StmtKind::Lock { until, .. } => until.iter().collect(),
+            StmtKind::Send { target, message } => vec![target, message],
+            StmtKind::Receive { arms, defers, timeout, .. } => {
+                let mut v: Vec<&Tokens> = arms.iter().flat_map(|a| std::iter::once(&a.pattern).chain(&a.guard)).collect();
+                v.extend(defers);
+                v.extend(timeout.iter().filter_map(|t| t.duration.as_ref()));
+                v
+            }
+            StmtKind::Start { member, .. } => member.iter().collect(),
+            StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => vec![cond],
+            StmtKind::For { iter, .. } => vec![iter],
+            StmtKind::Match { scrutinee, arms, .. } => std::iter::once(scrutinee).chain(arms.iter().map(|(p, _)| p)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn tokens_mut(&mut self) -> Vec<&mut Tokens> {
+        match &mut self.kind {
+            StmtKind::Let { rhs: Rhs::Expr(e), .. } | StmtKind::Aux(e) | StmtKind::Rust(e) => vec![e],
+            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => op.tokens_mut(),
+            StmtKind::Lock { until, .. } => until.iter_mut().collect(),
+            StmtKind::Send { target, message } => vec![target, message],
+            StmtKind::Receive { arms, defers, timeout, .. } => {
+                let mut v: Vec<&mut Tokens> = arms.iter_mut().flat_map(|a| std::iter::once(&mut a.pattern).chain(&mut a.guard)).collect();
+                v.extend(defers);
+                v.extend(timeout.iter_mut().filter_map(|t| t.duration.as_mut()));
+                v
+            }
+            StmtKind::Start { member, .. } => member.iter_mut().collect(),
+            StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => vec![cond],
+            StmtKind::For { iter, .. } => vec![iter],
+            StmtKind::Match { scrutinee, arms, .. } => std::iter::once(scrutinee).chain(arms.iter_mut().map(|(p, _)| p)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn op_mut(&mut self) -> Option<&mut Op> {
+        match &mut self.kind {
+            StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => Some(op),
+            _ => None,
+        }
+    }
+
+    /// How this statement's own Rust code leaves it, when the model cannot follow.
+    pub fn leaves(&self) -> Option<(Leaves, &Token)> {
+        match &self.kind {
+            StmtKind::Rust(e) | StmtKind::Let { rhs: Rhs::Expr(e), aux: false, .. } => leaves(e),
+            _ => None,
+        }
+    }
+
     pub fn op(&self) -> Option<&Op> {
         match &self.kind {
             StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => Some(op),
@@ -682,6 +763,11 @@ impl Stmt {
         match &self.kind {
             StmtKind::Break | StmtKind::Continue => loop_depth == 0,
             StmtKind::Return => true,
+            StmtKind::Rust(_) | StmtKind::Let { .. } => match self.leaves() {
+                Some((Leaves::Process, _)) => true,
+                Some((Leaves::Loop, _)) => loop_depth == 0,
+                None => false,
+            },
             _ => {
                 let depth = if self.is_loop() { loop_depth + 1 } else { loop_depth };
                 self.children().iter().any(|b| b.iter().any(|s| s.escapes(depth)))

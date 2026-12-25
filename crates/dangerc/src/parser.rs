@@ -2,7 +2,8 @@ use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::lexer::{pretty, render, Kind, Token};
 use crate::native::escape;
-use crate::ops::{is_just_last_temp, Hoister};
+use crate::ops::{is_just_last_temp, starts_op, Hoister};
+use crate::rename::{leaves, unshadow};
 use crate::sugar::{clause_expr, monitor_gotos, quantify, split_top, toks};
 
 const RUST_ITEMS: &[&str] = &["use", "const", "static", "type", "struct", "enum", "fn", "impl", "trait", "mod"];
@@ -177,6 +178,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     for proc in &mut program.procs {
         walk_mut(&mut proc.body, &mut |s| announce_to(s, &monitors))?;
     }
+    program.procs.iter_mut().for_each(unshadow);
     for proc in &program.procs {
         if !proc.hot_states.is_empty() {
             program.properties.push(hot_property(proc));
@@ -1484,7 +1486,14 @@ impl Parser {
                 } else {
                     None
                 };
-                temps.push(stmt(0, "", StmtKind::If { cond, then, otherwise }));
+                let lowered = then.iter().chain(otherwise.iter().flatten()).any(Stmt::needs_lowering);
+                let kind = if cond.first().is_some_and(|t| t.is("let")) && lowered {
+                    let (pattern, scrutinee) = let_condition(&cond, line)?;
+                    self.matched(scrutinee, vec![(pattern, then), (toks("_", line), otherwise.unwrap_or_default())])
+                } else {
+                    StmtKind::If { cond, then, otherwise }
+                };
+                temps.push(stmt(0, "", kind));
                 Ok(temps)
             }
             "while" => {
@@ -1497,7 +1506,15 @@ impl Parser {
                 let mut checks_then_body = pending;
                 checks_then_body.append(&mut body);
                 let mut out = before;
-                if temps.is_empty() {
+                let binds = cond.first().is_some_and(|t| t.is("let"));
+                if binds && (!temps.is_empty() || checks_then_body.iter().any(Stmt::needs_lowering)) {
+                    let (pattern, scrutinee) = let_condition(&cond, line)?;
+                    let leave = vec![stmt(line, "", StmtKind::Break)];
+                    let kind = self.matched(scrutinee, vec![(pattern, checks_then_body), (toks("_", line), leave)]);
+                    let mut looped = temps;
+                    looped.push(stmt(line, "", kind));
+                    out.push(stmt(0, "", StmtKind::Loop { body: looped }));
+                } else if temps.is_empty() {
                     out.push(stmt(0, "", StmtKind::While { cond, body: checks_then_body }));
                 } else {
                     let mut negated = toks("!(", line);
@@ -1543,21 +1560,22 @@ impl Parser {
                 let mut arms = Vec::new();
                 while !self.eat("}") {
                     let pattern = self.until(&["=>"])?;
+                    if let Some(t) = pattern.iter().enumerate().find_map(|(i, t)| starts_op(&pattern, i).then_some(t)) {
+                        return Err(Error::at(t.line, "a `match` guard may not contain an operation: bind its result with `let` before the `match`"));
+                    }
                     self.expect("=>")?;
                     let body = if self.peek_is("{") {
                         self.block()?
                     } else {
                         let arm_line = self.line();
                         let expr = self.until(&[",", "}"])?;
-                        let mut expr = self.hoister(arm_line).forbid(&expr, "a `match` arm without braces")?;
-                        let source = render(&expr);
-                        expr.push(Token { kind: Kind::Punct, text: ";".into(), line: arm_line });
-                        vec![stmt(arm_line, source, StmtKind::Rust(expr))]
+                        self.arm_expression(expr, arm_line)?
                     };
                     self.eat(",");
                     arms.push((pattern, body));
                 }
-                temps.push(stmt(0, "", StmtKind::Match { scrutinee, arms }));
+                let kind = self.matched(scrutinee, arms);
+                temps.push(stmt(0, "", kind));
                 Ok(temps)
             }
             "break" | "continue" | "return" if next == ";" => {
@@ -1571,6 +1589,40 @@ impl Parser {
             }
             _ => self.expression_stmt(line),
         }
+    }
+
+    fn matched(&mut self, scrutinee: Tokens, arms: Vec<(Tokens, Vec<Stmt>)>) -> StmtKind {
+        self.fresh += 1;
+        StmtKind::Match { id: self.fresh, scrutinee, arms }
+    }
+
+    /// A `match` arm without braces: `P => store x = 1,` means `P => { store x = 1; }`.
+    fn arm_expression(&mut self, mut expr: Tokens, line: u32) -> Result<Vec<Stmt>> {
+        let plain = !(0..expr.len()).any(|i| starts_op(&expr, i)) && leaves(&expr).is_none();
+        if plain {
+            let mut expr = self.hoister(line).forbid(&expr, "a `match` arm without braces")?;
+            let source = render(&expr);
+            expr.push(Token { kind: Kind::Punct, text: ";".into(), line });
+            return Ok(vec![stmt(line, source, StmtKind::Rust(expr))]);
+        }
+        expr.push(Token { kind: Kind::Punct, text: ";".into(), line });
+        self.nested(expr, |p| {
+            let mut stmts = Vec::new();
+            while !p.done() {
+                if !p.eat(";") {
+                    stmts.extend(p.stmt()?);
+                }
+            }
+            Ok(stmts)
+        })
+    }
+
+    /// Parses `tokens` in place of this parser's own, sharing its fresh names.
+    fn nested<T>(&mut self, tokens: Tokens, parse: impl FnOnce(&mut Parser) -> Result<T>) -> Result<T> {
+        let outer = (std::mem::replace(&mut self.tokens, tokens), std::mem::replace(&mut self.at, 0));
+        let result = parse(self);
+        (self.tokens, self.at) = outer;
+        result
     }
 
     fn let_stmt(&mut self, line: u32) -> Result<Vec<Stmt>> {
@@ -1659,6 +1711,18 @@ impl Parser {
         body.extend(chain.unwrap());
         self.one(StmtKind::Block(body))
     }
+}
+
+/// The pattern and the value of an `if let` or `while let` condition.
+fn let_condition(cond: &[Token], line: u32) -> Result<(Tokens, Tokens)> {
+    if split_top(cond, "&&").len() > 1 {
+        return Err(Error::at(line, "a `let` condition joined by `&&` may not guard an interleaving point: nest an `if` inside the `if let`"));
+    }
+    let eq = split_top(cond, "=");
+    let [head, value] = &eq[..] else {
+        return Err(Error::at(line, "expected `let PATTERN = VALUE`"));
+    };
+    Ok((head[1..].to_vec(), value.clone()))
 }
 
 struct MachineState {

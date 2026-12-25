@@ -51,3 +51,28 @@ fn constraints_bound_the_search_and_spurious_failures_owe_no_fairness() {
 fn a_lock_taken_and_released_in_one_step_can_starve_a_weakly_fair_process() {
     expectations_hold("lock_lasso.dg");
 }
+
+/// A fixture whose assertions hold in every schedule: the native program must pass as written and
+/// must fail on the variant that breaks it, as the model does.
+fn native_agrees(name: &str, broken: &str) {
+    let path = fixture(name);
+    let path = path.to_str().unwrap();
+    let passes = danger(&["run", path]);
+    assert!(passes.status.success(), "{name} fails natively:\n{}", String::from_utf8_lossy(&passes.stderr));
+    let fails = danger(&["run", path, "--variant", broken]);
+    let stderr = String::from_utf8_lossy(&fails.stderr);
+    assert!(!fails.status.success() && stderr.contains("panicked"), "{name} +{broken} should panic natively:\n{stderr}");
+}
+
+#[test]
+fn match_arms_interleave_as_the_native_program_does() {
+    expectations_hold("match_arms.dg");
+    let run = danger(&["run", fixture("match_arms.dg").to_str().unwrap()]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn an_inner_local_does_not_overwrite_the_outer_one_it_shadows() {
+    expectations_hold("shadowed.dg");
+    native_agrees("shadowed.dg", "expect_inner");
+}

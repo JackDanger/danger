@@ -650,7 +650,7 @@ what closing the gap takes.
 | `cfg!(feature = "..")` | `variant NAME;` | Rattle's `.rt` files have no `cfg` but `test`, so that no condition can remove a contract. A variant is a value, so one compiled model serves every expectation. |
 | `assert e;` | `assert!(e)` | Redundant with the macro. |
 | `P ~> Q` | `P leads_to Q` | No `~` token in the proved lexer. |
-| `let x: T` required across interleaving points; no interleaving in `match`; no `break` in `lock` | Removed. The prototype allows `break` in `lock` and keeps the other two where it cannot infer a type or lower a `match`. | Limits of lowering to Rust text. The fork explores MIR. |
+| `let x: T` required across interleaving points; no interleaving in `match`; no `break` in `lock` | Removed. The prototype keeps the first where it cannot infer a type. | Limits of lowering to Rust text. The fork explores MIR. |
 | `let` mutable by default | `let mut` | Rattle's rule, and Rust's. |
 | `with { }` reserved for anchoring | Dropped | Anchoring by operation needs no syntax. |
 | No contracts on Danger constructs | Clauses on procs and handlers, machine laws, loop clauses, `#[total]`, `level`, `#[inductive]` | Rattle's benefits. |
@@ -1035,9 +1035,16 @@ transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduc
   `&self`, and a function containing an operation is not supported.
 - An operation may not follow `&&`, `||`, `|`, `?` or a closure in its expression, or appear in
   braces inside one, because it might not run.
-- `match` and `if let` may not contain an interleaving point, and pattern bindings are immutable.
+- A `match`, `if let` or `while let` whose arm contains an interleaving point, or leaves its loop,
+  copies the matched value into the model state. The value needs a type the prototype can infer
+  (bind it with `let v: T = ..;` otherwise), a guard may not contain an operation, and the pattern
+  may not use `mut` or `ref`. A `let` condition joined by `&&` may not guard an interleaving point.
+- `break`, `continue`, `return` and `?` inside an expression, as in
+  `let v = match o { Some(v) => v, None => continue };`, are refused: write them as statements.
+- A name bound by a destructuring `let` may not be read after a later interleaving point.
 - A local that lives across an interleaving point needs a type when its initializer does not
-  show one: an integer literal, `None`, a `match`, or a method call.
+  show one: an integer literal, `None`, a `match`, or most method calls. A local that shadows an
+  outer one appears in traces as `NAME__2`, and a predicate that reads `NAME` reads the outer one.
 - A `for` loop containing an interleaving point ranges over `lo..hi` and binds one name.
 - `fair` names proc sets and members; labels, `choose` branches and mailbox actions are not
   actions yet.

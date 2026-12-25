@@ -898,7 +898,7 @@ impl GoProcEmitter<'_> {
                 self.line("}");
             }
 
-            StmtKind::Match { scrutinee, arms } => {
+            StmtKind::Match { scrutinee, arms, .. } => {
                 let sc_e = translate_expr_prefixed(scrutinee, self.enums, self.prefixed_consts, self.prefix, self.imports);
                 self.line(&format!("switch {sc_e} {{"));
                 for (pat, body) in arms {

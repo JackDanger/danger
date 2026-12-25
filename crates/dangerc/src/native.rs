@@ -846,7 +846,7 @@ impl Emitter<'_> {
                     self.counted(s, &format!("for {var} in {}", render(iter)), body);
                 }
             }
-            StmtKind::Match { scrutinee, arms } => {
+            StmtKind::Match { scrutinee, arms, .. } => {
                 self.line(&format!("match {} {{", render(scrutinee)));
                 self.depth += 1;
                 for (pattern, body) in arms {

@@ -4,6 +4,7 @@ use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::gen;
 use crate::lexer::{render, Token};
+use crate::rename::{arm_parts, binders};
 use crate::sema::{free_identifiers, Hoisted, ProcInfo, Symbols};
 
 const DONE: &str = "u32::MAX";
@@ -32,6 +33,7 @@ struct Loop {
     exit: usize,
     again: usize,
     locks_outside: usize,
+    matches_outside: usize,
 }
 
 struct Lowerer<'a> {
@@ -42,6 +44,8 @@ struct Lowerer<'a> {
     blocks: Vec<Block>,
     guards: Vec<(String, String)>,
     loops: Vec<Loop>,
+    /// The code that forgets the value of each `match` being lowered, innermost last.
+    matches: Vec<String>,
 }
 
 /// Each atomic location and each lock gets a number, for the happens-before tracker.
@@ -56,7 +60,7 @@ fn location_module(program: &Program) -> String {
         writeln!(out, "    pub fn {}(i: usize) -> usize {{ {base} + i }}", s.name).unwrap();
         base = format!("{}(0) + {count}", s.name);
     }
-    writeln!(out, "    pub fn total() -> usize {{ {base} }}\n}}\n").unwrap();
+    writeln!(out, "    pub fn __total() -> usize {{ {base} }}\n}}\n").unwrap();
     out
 }
 
@@ -140,7 +144,7 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
             .collect();
         writeln!(
             out,
-            "            __hb: danger_rt::hb::Hb::new(pid::total(), {{ let mut t = vec![false; loc::total()]; {} t }}),",
+            "            __hb: danger_rt::hb::Hb::new(pid::total(), {{ let mut t = vec![false; loc::__total()]; {} t }}),",
             weak.join(" ")
         )
         .unwrap();
@@ -234,7 +238,7 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
 
 fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Result<String> {
     let mut lowerer =
-        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new() };
+        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new() };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
     let end = lowerer.lower(&proc.body, entry)?;
     lowerer.blocks[end].term = Term::Done;
@@ -351,6 +355,14 @@ fn process(program: &Program, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -
     out.push_str("    __status\n}\n\n");
     let _ = program;
     Ok(out.replace("__dg_choose (", "__o.choose_range ("))
+}
+
+fn empty_value(ty: &str) -> &'static str {
+    if saved_type(ty) == ty {
+        "Default::default()"
+    } else {
+        "Err(Default::default())"
+    }
 }
 
 /// How a hoisted local is kept between steps: a `Result` has no default, so it is kept in an
@@ -597,8 +609,7 @@ impl Lowerer<'_> {
                 !code[at + h.name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
             });
             if mentioned {
-                let empty = if saved_type(&h.ty) == h.ty { "Default::default()" } else { "Err(Default::default())" };
-                write!(resets, "{} = {empty}; ", h.name).unwrap();
+                write!(resets, "{} = {}; ", h.name, empty_value(&h.ty)).unwrap();
             }
         }
         resets
@@ -654,9 +665,6 @@ impl Lowerer<'_> {
                     cur = last;
                 }
                 StmtKind::If { cond, then, otherwise } => {
-                    if cond.first().is_some_and(|t| t.is("let")) {
-                        return Err(Error::at(s.line, "`if let` may not contain an interleaving point (prototype limit)"));
-                    }
                     let (t, e, join) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.blocks[cur].term = Term::Branch(render(cond), t, e);
                     let resets = self.reset_temporaries(&render(cond), None);
@@ -672,7 +680,7 @@ impl Lowerer<'_> {
                     let (head, inside, exit) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
                     self.blocks[head].term = Term::Branch(render(cond), inside, exit);
-                    self.loops.push(Loop { exit, again: head, locks_outside: self.guards.len() });
+                    self.loops.push(Loop { exit, again: head, locks_outside: self.guards.len(), matches_outside: self.matches.len() });
                     let end = self.lower(body, inside)?;
                     self.loops.pop();
                     self.goto(end, head);
@@ -681,7 +689,7 @@ impl Lowerer<'_> {
                 StmtKind::Loop { body } => {
                     let (head, exit) = (self.plain(s.line), self.plain(s.line));
                     self.goto(cur, head);
-                    self.loops.push(Loop { exit, again: head, locks_outside: self.guards.len() });
+                    self.loops.push(Loop { exit, again: head, locks_outside: self.guards.len(), matches_outside: self.matches.len() });
                     let end = self.lower(body, head)?;
                     self.loops.pop();
                     self.goto(end, head);
@@ -701,7 +709,7 @@ impl Lowerer<'_> {
                     self.blocks[head].term = Term::Branch(format!("{var} < __end_{var}"), inside, exit);
                     self.blocks[step].code.push(format!("{var} += 1;"));
                     self.blocks[step].term = Term::Goto(head);
-                    self.loops.push(Loop { exit, again: step, locks_outside: self.guards.len() });
+                    self.loops.push(Loop { exit, again: step, locks_outside: self.guards.len(), matches_outside: self.matches.len() });
                     let end = self.lower(body, inside)?;
                     self.loops.pop();
                     self.goto(end, step);
@@ -768,16 +776,63 @@ impl Lowerer<'_> {
                     );
                     self.blocks[cur].code.push(dispatch);
                 }
+                StmtKind::Match { id, scrutinee, arms } => {
+                    let (matched, arm) = (format!("__dg_match_{id}"), format!("__dg_arm_{id}"));
+                    let ty = &self.hoisted.iter().find(|h| h.name == matched).expect("sema hoisted the matched value").ty;
+                    let forget = format!("{matched} = {};", empty_value(ty));
+                    let value = render(scrutinee);
+                    let heads: String = arms.iter().enumerate().map(|(k, (head, _))| format!("{} => {k}, ", render(head))).collect();
+                    let resets = self.reset_temporaries(&value, None);
+                    self.blocks[cur].code.push(format!("{matched} = ({value}).clone(); {resets}"));
+                    self.blocks[cur].code.push(format!("{arm} = match {matched}.clone() {{ {heads} }};"));
+                    let join = self.plain(s.line);
+                    let mut test = cur;
+                    for (k, (head, body)) in arms.iter().enumerate() {
+                        let (pattern, _) = arm_parts(head);
+                        let binds = !binders(&pattern).is_empty();
+                        if binds {
+                            self.prologues.push(format!("let ({}) = {matched}.clone() else {{ unreachable!() }};", render(&pattern)));
+                            self.matches.push(forget.clone());
+                        }
+                        let entry = self.plain(body.first().map_or(s.line, |b| b.line));
+                        self.blocks[entry].code.push(format!("{arm} = 0;"));
+                        if !binds {
+                            self.blocks[entry].code.push(forget.clone());
+                        }
+                        let end = self.lower(body, entry)?;
+                        if binds {
+                            self.prologues.pop();
+                            self.matches.pop();
+                            self.blocks[end].code.push(forget.clone());
+                        }
+                        self.goto(end, join);
+                        if k + 1 == arms.len() {
+                            self.goto(test, entry);
+                        } else {
+                            let next = self.plain(s.line);
+                            self.blocks[test].term = Term::Branch(format!("{arm} == {k}"), entry, next);
+                            test = next;
+                        }
+                    }
+                    if arms.is_empty() {
+                        self.goto(cur, join);
+                    }
+                    cur = join;
+                }
                 StmtKind::Block(body) => cur = self.lower(body, cur)?,
                 StmtKind::Break | StmtKind::Continue => {
                     let target = self.loops.last().expect("sema checks loop nesting");
                     let (to, keep) = (if matches!(s.kind, StmtKind::Break) { target.exit } else { target.again }, target.locks_outside);
+                    let forget = self.matches[target.matches_outside..].join(" ");
                     self.unlock_beyond(cur, keep);
+                    self.blocks[cur].code.push(forget);
                     self.goto(cur, to);
                     cur = self.plain(s.line);
                 }
                 StmtKind::Return => {
+                    let forget = self.matches.join(" ");
                     self.unlock_beyond(cur, 0);
+                    self.blocks[cur].code.push(forget);
                     if matches!(self.blocks[cur].term, Term::Open) {
                         self.blocks[cur].term = Term::Done;
                     }
@@ -865,7 +920,7 @@ impl Lowerer<'_> {
             StmtKind::While { cond, body } => format!("while {} {}", render(cond), self.structured_block(body, true)),
             StmtKind::Loop { body } => format!("loop {}", self.structured_block(body, true)),
             StmtKind::For { var, iter, body } => format!("for {var} in {} {}", render(iter), self.structured_block(body, true)),
-            StmtKind::Match { scrutinee, arms } => {
+            StmtKind::Match { scrutinee, arms, .. } => {
                 let arms: Vec<String> = arms
                     .iter()
                     .map(|(pattern, body)| format!("{} => {}", render(pattern), self.structured_block(body, false)))

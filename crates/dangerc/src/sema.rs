@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::lexer::{render, Kind, Token};
+use crate::rename::{arm_parts, binders, leaves, let_pattern, Leaves};
 use crate::sugar::split_top;
 
 /// What a `send to` can name: a process set, whether it is indexed, and what its mailbox takes.
@@ -334,6 +335,14 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
         return infer(&range[0], symbols, types).filter(|t| t != "i32").or_else(|| infer(&range[1], symbols, types));
     }
     let first = tokens.first()?;
+    if first.is("(") && matching_close(tokens, 0) == Some(tokens.len() - 1) {
+        let parts: Vec<Tokens> = split_top(&tokens[1..tokens.len() - 1], ",").into_iter().filter(|p| !p.is_empty()).collect();
+        if let [one] = &parts[..] {
+            return infer(one, symbols, types);
+        }
+        let parts: Option<Vec<String>> = parts.iter().map(|p| infer(p, symbols, types)).collect();
+        return parts.map(|p| format!("({})", p.join(", ")));
+    }
     if tokens.len() == 1 {
         if first.is("true") || first.is("false") {
             return Some("bool".into());
@@ -372,6 +381,13 @@ pub fn infer(tokens: &[Token], symbols: &Symbols, types: &BTreeMap<String, Strin
         }
     }
     let arithmetic = |t: Option<&Token>| t.is_none_or(|t| matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^"));
+    let asks = top_level.len() >= 3
+        && top_level[top_level.len() - 2].is(".")
+        && matches!(top_level[top_level.len() - 1].text.as_str(), "is_ok" | "is_err" | "is_some" | "is_none" | "is_empty")
+        && top_level.iter().all(|t| t.is_ident() || t.is(".") || t.is("::"));
+    if asks {
+        return Some("bool".into());
+    }
     if first.is_ident() {
         let known = types.get(&first.text).or(symbols.params.get(&first.text)).or(symbols.consts.get(&first.text)).or(symbols.auxes.get(&first.text));
         if let Some(ty) = known {
@@ -404,6 +420,81 @@ fn matching_close(tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
+/// The arguments of the generic type `ty` when it is a `name<..>`.
+fn type_arguments(ty: &str, name: &str) -> Option<Vec<String>> {
+    let inner = ty.replace(' ', "").strip_prefix(name)?.strip_prefix('<')?.strip_suffix('>')?.to_string();
+    let mut parts = vec![String::new()];
+    let mut depth = 0;
+    for c in inner.chars() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        if c == ',' && depth == 0 {
+            parts.push(String::new());
+        } else {
+            parts.last_mut().unwrap().push(c);
+        }
+    }
+    Some(parts)
+}
+
+/// Notes the type of the name that `Some(x)`, `Ok(x)`, `Err(x)` or a plain `x` binds, from the
+/// type it matches.
+fn type_pattern(pattern: &[Token], ty: &str, types: &mut BTreeMap<String, String>) {
+    for name in binders(pattern) {
+        types.remove(&name);
+    }
+    let plain = |t: &Token| t.is_ident() && !t.is("_") && t.text.starts_with(|c: char| c.is_lowercase());
+    match pattern {
+        [name] if plain(name) => drop(types.insert(name.text.clone(), ty.to_string())),
+        [head, open, name, _] if open.is("(") && plain(name) => {
+            let (generic, at) = match head.text.as_str() {
+                "Some" => ("Option", 0),
+                "Ok" => ("Result", 0),
+                "Err" => ("Result", 1),
+                _ => return,
+            };
+            if let Some(ty) = type_arguments(ty, generic).and_then(|a| a.get(at).cloned()) {
+                types.insert(name.text.clone(), ty);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The model keeps locals by name, so a name that a destructuring `let` binds reaches no step
+/// after the one that binds it.
+fn check_destructured(stmts: &[Stmt]) -> Result<()> {
+    for (i, s) in stmts.iter().enumerate() {
+        let StmtKind::Rust(tokens) = &s.kind else { continue };
+        let Some(pattern) = let_pattern(tokens) else { continue };
+        let names = binders(pattern);
+        let mut interleaved = false;
+        for later in &stmts[i + 1..] {
+            let mut read: Tokens = Vec::new();
+            let same_step = matches!(later.kind, StmtKind::If { .. } | StmtKind::Match { .. } | StmtKind::For { .. });
+            if interleaved || (later.needs_lowering() && !same_step) {
+                read.extend(later.tokens().into_iter().flatten().cloned());
+            }
+            interleaved |= later.needs_lowering();
+            if interleaved {
+                for child in later.children() {
+                    walk(child, &mut |inner| read.extend(inner.tokens().into_iter().flatten().cloned()));
+                }
+            }
+            if let Some(t) = free_identifiers(&read).into_iter().find(|t| names.contains(&t.text)) {
+                return Err(Error::at(
+                    s.line,
+                    format!("`{0}` is bound by a pattern and read at line {1}, after an interleaving point: bind it with its own `let {0}: T = ..;`", t.text, t.line),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_hoisted(
     stmts: &[Stmt],
     info: &mut ProcInfo,
@@ -411,8 +502,40 @@ fn collect_hoisted(
     types: &mut BTreeMap<String, String>,
     lowered_level: bool,
 ) -> Result<()> {
+    if lowered_level {
+        check_destructured(stmts)?;
+    }
     for s in stmts {
+        if let (true, Some((leaves, t))) = (lowered_level, s.leaves()) {
+            let instead = match leaves {
+                Leaves::Process if t.is("?") => "a process returns nothing, so `match` on the value".to_string(),
+                _ => format!("write `{0}` as its own statement, `{0};`, in an arm of an `if` or a `match`", t.text),
+            };
+            return Err(Error::at(t.line, format!("`{}` inside an expression would leave the statement around it: {instead}", t.text)));
+        }
         match &s.kind {
+            StmtKind::Match { id, scrutinee, arms } if lowered_level && s.needs_lowering() => {
+                let Some(ty) = infer(scrutinee, symbols, types) else {
+                    return Err(Error::at(
+                        s.line,
+                        "this matches a value across an interleaving point, so the value is part of the model state, and the prototype cannot infer its type: \
+                         bind it first, `let v: T = ..;`, and match on `v`",
+                    ));
+                };
+                for (head, _) in arms {
+                    let (pattern, _) = arm_parts(head);
+                    if let Some(t) = pattern.iter().find(|t| t.is("mut") || t.is("ref")) {
+                        return Err(Error::at(
+                            t.line,
+                            format!("`{}` in a pattern whose arm contains an interleaving point (prototype limit): bind the name, then copy it with `let`", t.text),
+                        ));
+                    }
+                    type_pattern(&pattern, &ty, types);
+                    info.real_locals.extend(binders(&pattern));
+                }
+                hoist(info, &format!("__dg_match_{id}"), ty, false, s.line)?;
+                hoist(info, &format!("__dg_arm_{id}"), "usize".into(), false, s.line)?;
+            }
             StmtKind::Let { name, ty, aux, rhs, .. } => {
                 if RESERVED.contains(&name.as_str()) {
                     return Err(Error::at(s.line, format!("`{name}` is a reserved name")));
@@ -587,6 +710,9 @@ impl Checker<'_> {
     }
 
     fn aux(&self, tokens: &[Token]) -> Result<()> {
+        if let Some((_, t)) = leaves(tokens) {
+            return Err(Error::at(t.line, format!("aux code may not `{}` out of its block: erasing it would change the program", t.text)));
+        }
         for (i, t) in tokens.iter().enumerate() {
             let assigned = tokens.get(i + 1).is_some_and(|n| ASSIGNMENT_OPS.contains(&n.text.as_str()));
             let free = i == 0 || !matches!(tokens[i - 1].text.as_str(), "." | "::" | "let" | "mut");
@@ -807,6 +933,9 @@ impl Checker<'_> {
                 member.as_ref().map_or(Ok(()), |m| self.real(m))
             }
             StmtKind::If { cond, then, otherwise } => {
+                if s.needs_lowering() && cond.first().is_some_and(|t| t.is("let")) {
+                    return Err(Error::at(s.line, "`if let` may not contain an interleaving point here (prototype limit): use `match`"));
+                }
                 self.real(cond)?;
                 self.stmts(then)?;
                 if let Some(o) = otherwise {
@@ -823,16 +952,12 @@ impl Checker<'_> {
                 self.real(iter)?;
                 self.looped(body)
             }
-            StmtKind::Match { scrutinee, arms } => {
+            StmtKind::Match { scrutinee, arms, .. } => {
                 self.real(scrutinee)?;
-                if s.needs_lowering() {
-                    return Err(Error::at(
-                        s.line,
-                        "a `match` may not contain an interleaving point or leave its enclosing loop (prototype limit): \
-                         compute a value in the match, then branch with `if`",
-                    ));
-                }
-                for (_, body) in arms {
+                for (head, body) in arms {
+                    if let (_, Some(guard)) = arm_parts(head) {
+                        self.real(&guard)?;
+                    }
                     self.stmts(body)?;
                 }
                 Ok(())

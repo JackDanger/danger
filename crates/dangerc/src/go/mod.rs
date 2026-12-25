@@ -233,6 +233,17 @@ pub(crate) fn compile_dg_to_go(
     let program = helpers::with_sources(&source.program, &source.file).map_err(located)?;
     let native_program = program.for_build(Only::Native);
     let (symbols, _) = sema::analyze(&native_program).map_err(located)?;
+    for proc in &native_program.procs {
+        let mut refused = None;
+        crate::ast::walk(&proc.body, &mut |s| {
+            if matches!(s.kind, crate::ast::StmtKind::Match { .. }) && s.needs_lowering() {
+                refused.get_or_insert(s.line);
+            }
+        });
+        if let Some(line) = refused {
+            return Err(located(crate::diag::Error::at(line, "the Go back end does not yet emit a `match` or `if let` whose arm interleaves or leaves its loop")));
+        }
+    }
     let opts = emit::EmitOptions {
         package,
         stem: &source.stem,

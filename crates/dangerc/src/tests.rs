@@ -1485,3 +1485,48 @@ fn detects_dg_modules_requiring_mir_explorer() {
     let standalone_prog = parser::parse(lexer::lex(standalone).unwrap()).unwrap();
     assert_eq!(standalone_prog.requires_mir_explorer(), None);
 }
+
+#[test]
+fn a_match_arm_may_interleave_and_leave_its_loop_in_both_builds() {
+    let (native_rs, model_rs) = compiles(
+        "shared x: u64 = 0;\nproc p { loop { match cas x: 0 => 1 { Ok(v) => { store x = v; break; } Err(e) if e > 3 => continue, Err(_) => return, } } }",
+    );
+    assert!(native_rs.contains("match __dg_op_1 {") && native_rs.contains("Err ( e ) if e > 3 =>"), "{native_rs}");
+    assert!(model_rs.contains("let (Ok ( v )) = __dg_match_3.clone() else { unreachable!() };"), "{model_rs}");
+    assert!(model_rs.contains("__dg_match_3 = Err(Default::default());"), "the matched value is forgotten:\n{model_rs}");
+}
+
+#[test]
+fn what_a_match_arm_cannot_do_is_named_at_its_line() {
+    let program = |body: &str| format!("shared x: u64 = 0;\nproc p {{\n{body}\n}}");
+    rejected_with(&program("let o: Option<u64> = None; match o { Some(v) if load x == v => {} _ => {} }"), "line 3: a `match` guard may not contain an operation");
+    rejected_with(&program("let o: Option<u64> = None; match o { Some(mut v) => { store x = v; } _ => {} }"), "line 3: `mut` in a pattern");
+    rejected_with(&program("match strange() { 1 => { store x = 1; } _ => {} }"), "line 3: this matches a value across an interleaving point");
+    rejected_with(&program("let o: Option<u64> = None; if let Some(v) = o && v > 1 { store x = v; }"), "nest an `if` inside the `if let`");
+}
+
+#[test]
+fn control_flow_the_model_cannot_follow_is_refused() {
+    let program = |body: &str| format!("shared x: u64 = 0;\nproc p {{ let o: Option<u64> = None; loop {{ fetch x += 1;\n{body}\n}} }}");
+    rejected_with(&program("let v: u64 = match o { Some(v) => v, None => continue };"), "line 3: `continue` inside an expression");
+    rejected_with(&program("let Some(v) = o else { return; };"), "line 3: `return` inside an expression");
+    rejected_with(&program("let v: u64 = o?;"), "line 3: `?` inside an expression");
+    rejected_with(&program("if true { let v: u64 = match o { Some(v) => v, None => break }; }"), "line 3: `break` inside an expression");
+    rejected_with(&program("aux { if true { break; } }"), "line 3: aux code may not `break` out of its block");
+    compiles(&program("let v: u64 = (|| -> Option<u64> { Some(o? + 1) })().unwrap_or(0); let w: u64 = loop { if v == 0 { break 1; } };"));
+}
+
+#[test]
+fn a_destructured_name_does_not_cross_an_interleaving_point() {
+    rejected_with("shared x: u64 = 0;\nproc p { let v: u64 = 1; let (v, w) = (2u64, 3u64); store x = v; }", "`v` is bound by a pattern and read at line 2, after an interleaving point");
+    compiles("shared x: u64 = 0;\nproc p { let (v, w) = (2u64, 3u64); let sum: u64 = v + w; store x = sum; }");
+}
+
+#[test]
+fn renaming_a_local_spares_fields_methods_and_ordinary_strings() {
+    let rename = |text: &str| lexer::pretty(&crate::rename::rename(&lexer::lex(text).unwrap(), "v", "w"));
+    assert_eq!(rename("v + a.v + a.v() + v::f() + S { v: v, u }"), "w + a.v + a.v() + v::f() + S { v : w, u }");
+    assert_eq!(rename("let s = S { v }; if a == B { v }"), "let s = S { v : w }; if a == B { w }");
+    assert_eq!(rename("println!(\"{v} {{v}} {v:>3} {}\", \"{v}\"); f(\"{v}\")"), "println!(\"{w} {{v}} {w:>3} {}\", \"{v}\"); f(\"{v}\")");
+    assert_eq!(rename("assert!(v > 0, \"{v:?}\"); xs.map(|v| v + 1)"), "assert!(w > 0, \"{w:?}\"); xs.map(| w | w + 1)");
+}
