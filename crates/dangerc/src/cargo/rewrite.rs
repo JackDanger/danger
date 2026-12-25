@@ -2366,6 +2366,49 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
                 "u128::from_le_bytes(serialized_block_len.into())",
             );
     }
+    if out.contains("impl<P, Item> Sink<Item> for Pin<P>")
+        && !out.contains("impl<S, Item> Sink<Item> for Pin<&mut S>")
+    {
+        out.push_str(
+            "\nimpl<S, Item> Sink<Item> for Pin<&mut S>\nwhere\n    S: Sink<Item>,\n{\n    type Error = S::Error;\n    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {\n        self.get_mut().as_mut().poll_ready(cx)\n    }\n    fn start_send(mut self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error> {\n        self.get_mut().as_mut().start_send(item)\n    }\n    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {\n        self.get_mut().as_mut().poll_flush(cx)\n    }\n    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {\n        self.get_mut().as_mut().poll_close(cx)\n    }\n}\n",
+        );
+    }
+    if out.contains("impl<P> Stream for Pin<P>")
+        && !out.contains("impl<S> Stream for Pin<&mut S>")
+    {
+        out.push_str(
+            "\nimpl<S> Stream for Pin<&mut S>\nwhere\n    S: Stream,\n{\n    type Item = S::Item;\n    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {\n        self.get_mut().as_mut().poll_next(cx)\n    }\n    fn size_hint(&self) -> (usize, Option<usize>) {\n        self.as_ref().size_hint()\n    }\n}\n",
+        );
+    }
+    if out.contains("this.sink.send(this.buf.split().freeze()).await?;") {
+        out = out.replace(
+            "this.sink.send(this.buf.split().freeze()).await?;",
+            "SinkExt::send(&mut this.sink, this.buf.split().freeze()).await?;",
+        );
+    }
+    if out.contains("while let Some(row) = stream.try_next().await? {") {
+        out = out.replace(
+            "stream.try_next().await?",
+            "TryStreamExt::try_next(&mut stream).await?",
+        );
+    }
+    if out.contains("if connection.poll_unpin(cx)?.is_ready() {\n                    return Poll::Ready(Some(Err(Error::closed())));\n                }") {
+        out = out.replace(
+            "if connection.poll_unpin(cx)?.is_ready() {\n                    return Poll::Ready(Some(Err(Error::closed())));\n                }",
+            "match connection.poll_unpin(cx) {\n                    Poll::Ready(Ok(())) => return Poll::Ready(Some(Err(Error::closed()))),\n                    Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),\n                    Poll::Pending => {},\n                }",
+        );
+    }
+    if out.contains("tracing::warn!(target: \"deadpool.postgres\", \"Connection could not be recycled: Connection closed\");") {
+        out = out
+            .replace(
+                "tracing::warn!(target: \"deadpool.postgres\", \"Connection could not be recycled: Connection closed\");",
+                "let _ = ();",
+            )
+            .replace(
+                "tracing::warn!(target: \"deadpool.postgres\", \"Connection could not be recycled: {}\", e);",
+                "let _ = &e;",
+            );
+    }
     if out.contains("const VARIANT_ID: i128") || out.contains("const FIELD_ID: i128") {
         out = out
             .replace("const VARIANT_ID: i128", "const VARIANT_ID: i64")
