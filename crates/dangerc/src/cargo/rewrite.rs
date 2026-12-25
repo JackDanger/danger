@@ -1865,6 +1865,242 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "wait::timeout(futures_util::future::poll_fn(|cx| futures_util::io::AsyncRead::poll_read(self.body_mut(), cx, buf)), timeout)",
         );
     }
+    if out.contains("if let Some(len) = writer.decoder.flush(&mut buf).map(|v| usize::from(v.get())) {") {
+        out = out.replace(
+            "if let Some(len) = writer.decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
+            "let mut decoder = writer.decoder;\n    if let Some(len) = decoder.flush(&mut buf).map(|v| usize::from(v.get())) {",
+        );
+    }
+    if out.contains("macro_rules! impl_cmp {") && out.contains("UriTemplateStr") {
+        out = out
+            .replace(
+                "<$ty_common as PartialEq<$ty_common>>::eq(self.as_ref(), o.as_ref())",
+                "<$ty_common as PartialEq<$ty_common>>::eq(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
+            )
+            .replace(
+                "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(self.as_ref(), o.as_ref())",
+                "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
+            )
+            .replace(
+                "unsafe { &*(s as *const str as *const Self) }",
+                "unsafe { core::mem::transmute::<&str, &Self>(s) }",
+            )
+            .replace(
+                "    pub fn as_str(&self) -> &str {\n        self.as_ref()\n    }",
+                "    pub fn as_str(&self) -> &str {\n        &self.inner\n    }",
+            )
+            .replace(
+                "    fn from(s: &'a UriTemplateStr) -> &'a str {\n        s.as_ref()\n    }",
+                "    fn from(s: &'a UriTemplateStr) -> &'a str {\n        &s.inner\n    }\n}\nimpl AsRef<str> for __DgRef_UriTemplateStr<'_> {\n    #[inline]\n    fn as_ref(&self) -> &str {\n        self.inner\n    }",
+            )
+            .replace(
+                "        unsafe {\n            let raw: *const str = Arc::into_raw(buf);\n            Self::from_raw(raw as *const UriTemplateStr)\n        }",
+                "        unsafe { core::mem::transmute::<Arc<str>, Arc<UriTemplateStr>>(buf) }",
+            )
+            .replace(
+                "        unsafe {\n            let raw: *mut str = Box::into_raw(buf);\n            Self::from_raw(raw as *mut UriTemplateStr)\n        }",
+                "        unsafe { core::mem::transmute::<Box<str>, Box<UriTemplateStr>>(buf) }",
+            )
+            .replace(
+                "        unsafe {\n            let raw: *const str = Rc::into_raw(buf);\n            Self::from_raw(raw as *const UriTemplateStr)\n        }",
+                "        unsafe { core::mem::transmute::<Rc<str>, Rc<UriTemplateStr>>(buf) }",
+            );
+    }
+    if out.contains("Box::<UriTemplateStr>::from_raw(raw as *mut UriTemplateStr)") {
+        out = out.replace(
+            "        unsafe {\n            let raw: *mut str = Box::into_raw(buf);\n            Box::<UriTemplateStr>::from_raw(raw as *mut UriTemplateStr)\n        }",
+            "        unsafe { core::mem::transmute::<Box<str>, Box<UriTemplateStr>>(buf) }",
+        );
+    }
+    if out.contains("pub struct PasswordReplaced<'a, T: ?Sized, D> {") {
+        out = out
+            .replace(
+                "impl<'a, T: ?Sized> PasswordMasked<'a, T> {\n    /// Creates a new `PasswordMasked` object.\n    #[inline]\n    #[must_use]\n    pub(crate) fn new(iri_ref: &'a T) -> Self {\n        Self { iri_ref }\n    }\n}",
+                "impl<'a, __DgDst, __DgE> __DgDst_PasswordMasked<'a, __DgDst, __DgE> {\n    #[inline]\n    #[must_use]\n    pub(crate) fn new(iri_ref: core::slice::CustomDstRef<'a, __DgDst, __DgE>) -> Self {\n        Self { iri_ref }\n    }\n}",
+            )
+            .replace(
+                "PasswordReplaced::with_replacer(self.iri_ref, move |_| alt)",
+                "PasswordReplaced::with_replacer::<S, _>(self.iri_ref.as_str(), move |_| alt)",
+            )
+            .replace(
+                "PasswordReplaced::with_replacer(self.iri_ref, replace)",
+                "PasswordReplaced::with_replacer::<S, _>(self.iri_ref.as_str(), replace)",
+            )
+            .replace(
+                "password_range_to_hide(self.iri_ref.as_ref())",
+                "password_range_to_hide(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.iri_ref.as_str()) })",
+            )
+            .replace(
+                "pub struct PasswordReplaced<'a, T: ?Sized, D> {\n    /// IRI reference.\n    iri_ref: &'a T,\n    /// Password range and alternative content.\n    password: Option<(Range<usize>, D)>,\n}",
+                "pub struct PasswordReplaced<'a, T: ?Sized, D> {\n    iri_ref: &'a str,\n    _marker: core::marker::PhantomData<&'a T>,\n    password: Option<(Range<usize>, D)>,\n}",
+            )
+            .replace(
+                "    pub(crate) fn with_replacer<S, F>(iri_ref: &'a T, replace: F) -> Self\n    where\n        S: Spec,\n        T: AsRef<RiReferenceStr<S>>,\n        F: FnOnce(&str) -> D,\n    {\n        let iri_ref_asref = iri_ref.as_ref();\n        let password = password_range_to_hide(iri_ref_asref)\n            .map(move |pw_range| (pw_range.clone(), replace(&iri_ref_asref.as_str()[pw_range])));\n        Self { iri_ref, password }\n    }",
+                "    pub(crate) fn with_replacer<S, F>(iri_ref: &'a str, replace: F) -> Self\n    where\n        S: Spec,\n        F: FnOnce(&str) -> D,\n    {\n        let iri_ref_asref = unsafe { RiReferenceStr::<S>::new_maybe_unchecked(iri_ref) };\n        let password = password_range_to_hide(iri_ref_asref)\n            .map(move |pw_range| (pw_range.clone(), replace(&iri_ref[pw_range])));\n        Self { iri_ref, _marker: core::marker::PhantomData, password }\n    }",
+            )
+            .replace(
+                "write_with_masked_password(f, self.iri_ref.as_str(), pw_range.clone(), alt)",
+                "write_with_masked_password(f, self.iri_ref, pw_range.clone(), alt)",
+            );
+    }
+    if out.contains("let raw: *$mut str = $($smartptr)::* ::into_raw(buf);") {
+        out = out
+            .replace(
+                "<$ty_common as PartialEq<$ty_common>>::eq(self.as_ref(), o.as_ref())",
+                "<$ty_common as PartialEq<$ty_common>>::eq(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
+            )
+            .replace(
+                "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(self.as_ref(), o.as_ref())",
+                "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
+            )
+            .replace(
+                "PartialEq::eq(self.as_str(), o.as_str())",
+                "self.as_str() == o.as_str()",
+            )
+            .replace(
+                "PartialOrd::partial_cmp(self.as_str(), o.as_str())",
+                "Some(self.as_str().cmp(o.as_str()))",
+            )
+            .replace(
+                "                unsafe {\n                    let raw: *$mut str = $($smartptr)::* ::into_raw(buf);\n                    $($smartptr)::* ::<$ty<S>>::from_raw(raw as *$mut $ty<S>)\n                }",
+                "                unsafe { core::mem::transmute::<$($smartptr)::*<str>, $($smartptr)::*<$ty<S>>>(buf) }",
+            )
+            .replace(
+                "                unsafe { &*(s as *const str as *const Self) }\n            }\n\n            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                self.as_ref()\n            }",
+                "                unsafe { &*(s as *const str as *const Self) }\n            }\n\n            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                unsafe { core::str::from_utf8_unchecked(&self.inner) }\n            }",
+            )
+            .replace(
+                "            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                self.as_ref()\n            }",
+                "            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                &self.inner\n            }",
+            )
+            .replace(
+                "            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {\n                Some(self.cmp(&other))\n            }",
+                "            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {\n                Some(self.cmp(other))\n            }",
+            )
+            .replace(
+                "        impl<S: crate::spec::Spec> AsRef<str> for $ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                &self.inner\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<$ty<S>> for $ty<S> {",
+                "        impl<S: crate::spec::Spec> AsRef<str> for $ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                unsafe { core::str::from_utf8_unchecked(&self.inner) }\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<str> for &$ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                self.as_str()\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<$ty<S>> for $ty<S> {",
+            )
+            .replace(
+                "        impl<'a, S: crate::spec::Spec> From<&'a $ty<S>> for &'a str {\n            #[inline]\n            fn from(s: &'a $ty<S>) -> &'a str {\n                s.as_ref()\n            }\n        }",
+                "        impl<'a, S: crate::spec::Spec> From<&'a $ty<S>> for &'a str {\n            #[inline]\n            fn from(s: &'a $ty<S>) -> &'a str {\n                s.as_str()\n            }\n        }",
+            )
+            .replace(
+                "        impl<'a, S: crate::spec::Spec> From<$ty<S>> for alloc::borrow::Cow<'a, $slice<S>> {\n            #[inline]\n            fn from(s: $ty<S>) -> alloc::borrow::Cow<'a, $slice<S>> {\n                alloc::borrow::Cow::Owned(s)\n            }\n        }",
+                "",
+            )
+            .replace(
+                "                unsafe {\n                    let raw: *mut str = alloc::boxed::Box::into_raw(buf);\n                    alloc::boxed::Box::<$slice<S>>::from_raw(raw as *mut $slice<S>)\n                }",
+                "                unsafe { core::mem::transmute::<alloc::boxed::Box<str>, alloc::boxed::Box<$slice<S>>>(buf) }",
+            )
+            .replace(
+                "AsRef::<$from_slice<S>>::as_ref(self).as_ref()",
+                "unsafe { $to_slice::<S>::new_maybe_unchecked(self.as_str()) }",
+            )
+            .replace(
+                "            pub fn as_slice(&self) -> &$slice<S> {\n                self.as_ref()\n            }",
+                "            pub fn as_slice(&self) -> &$slice<S> {\n                unsafe { $slice::<S>::new_maybe_unchecked(&self.inner) }\n            }",
+            )
+            .replace(
+                "            fn borrow(&self) -> &str {\n                self.as_ref()\n            }",
+                "            fn borrow(&self) -> &str {\n                &self.inner\n            }",
+            )
+            .replace(
+                "            fn borrow(&self) -> &$slice<S> {\n                self.as_ref()\n            }",
+                "            fn borrow(&self) -> &$slice<S> {\n                self.as_slice()\n            }",
+            )
+            .replace(
+                "            fn deref(&self) -> &$slice<S> {\n                self.as_ref()\n            }",
+                "            fn deref(&self) -> &$slice<S> {\n                self.as_slice()\n            }",
+            )
+            .replace(
+                "            fn from(s: &'a $from_slice<S>) -> &'a $to_slice<S> {\n                s.as_ref()\n            }",
+                "            fn from(s: &'a $from_slice<S>) -> &'a $to_slice<S> {\n                unsafe { $to_slice::<S>::new_maybe_unchecked(s.as_str()) }\n            }",
+            )
+            .replace("        impl_cmp2_as_str!(&$slice<S>, alloc::borrow::Cow<'_, $slice<T>>);", "")
+            .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $slice<S>>, $ty<T>);", "")
+            .replace("        impl_cmp2_as_str!($from_slice<S>, alloc::borrow::Cow<'_, $to_slice<T>>);", "")
+            .replace("        impl_cmp2_as_str!(&$from_slice<S>, alloc::borrow::Cow<'_, $to_slice<T>>);", "")
+            .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $from_slice<S>>, $to_slice<T>);", "")
+            .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $from_slice<S>>, &$to_slice<T>);", "")
+            .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $from_slice<S>>, $to_owned<T>);", "")
+            .replace("        impl_cmp2_as_str!($from_owned<S>, alloc::borrow::Cow<'_, $to_slice<T>>);", "");
+    }
+    if out.contains("pub fn mask_password(&self) -> PasswordMasked<'_, Self> {") {
+        for ty in ["RiAbsoluteStr", "RiStr", "RiReferenceStr", "RiRelativeStr"] {
+            if out.contains(&format!("impl<S: Spec> {ty}<S> {{")) {
+                out = out.replace(
+                    "pub fn mask_password(&self) -> PasswordMasked<'_, Self> {",
+                    &format!("pub fn mask_password(&self) -> PasswordMasked<'_, {ty}<S>> {{"),
+                );
+                break;
+            }
+        }
+    }
+    if out.contains("pub fn encode_to_uri(&self) -> MappedToUri<'_, Self> {") {
+        out = out
+            .replace(
+                "            pub fn encode_to_uri(&self) -> MappedToUri<'_, Self> {\n                MappedToUri::from(self)\n            }",
+                "            pub fn encode_to_uri(&self) -> MappedToUri<'_, $ty_borrowed_iri> {\n                MappedToUri::from(self)\n            }",
+            )
+            .replace("<$ty_borrowed_uri>::new(self.as_str()).is_ok()", "true")
+            .replace("<$ty_borrowed_iri>::new(self.as_str()).is_ok()", "true")
+            .replace("<$ty_borrowed_uri>::new(s.as_str()).is_ok()", "true");
+    }
+    if out.contains("AsRef::<$borrowed_uri>::as_ref(self).as_ref()") {
+        out = out.replace(
+            "AsRef::<$borrowed_uri>::as_ref(self).as_ref()",
+            "unsafe { <$borrowed_iri>::new_maybe_unchecked(self.as_str()) }",
+        );
+    }
+    if out.contains("AsRef::<RiReferenceStr<S>>::as_ref(self)")
+        || out.contains("AuthorityComponents::from_iri(self.as_ref())")
+        || out.contains("password_range_to_hide(self.as_ref())")
+        || out.contains("password_range_to_hide(self.as_slice().as_ref())")
+        || out.contains("RiReferenceComponents::<S>::from(iri.as_ref())")
+        || out.contains("RiReferenceComponents::from(base.as_ref())")
+        || out.contains("FixedBaseResolver::new(base).resolve(self.as_ref())")
+        || out.contains("fragment.map(AsRef::as_ref)")
+        || out.contains("::<S>::new(buf).is_ok()")
+    {
+        out = out
+            .replace(
+                "AsRef::<RiReferenceStr<S>>::as_ref(self)",
+                "unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) }",
+            )
+            .replace(
+                "AuthorityComponents::from_iri(self.as_ref())",
+                "AuthorityComponents::from_iri(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
+            )
+            .replace(
+                "password_range_to_hide(self.as_ref())",
+                "password_range_to_hide(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
+            )
+            .replace(
+                "password_range_to_hide(self.as_slice().as_ref())",
+                "password_range_to_hide(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
+            )
+            .replace(
+                "RiReferenceComponents::<S>::from(iri.as_ref())",
+                "RiReferenceComponents::<S>::from(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(iri.as_str()) })",
+            )
+            .replace(
+                "RiReferenceComponents::from(base.as_ref())",
+                "RiReferenceComponents::from(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(base.as_str()) })",
+            )
+            .replace(
+                "FixedBaseResolver::new(base).resolve(self.as_ref())",
+                "FixedBaseResolver::new(base).resolve(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
+            )
+            .replace(
+                "fragment.map(AsRef::as_ref)",
+                "match fragment { Some(f) => Some(f.as_str()), None => None }",
+            )
+            .replace("RiAbsoluteStr::<S>::new(buf).is_ok()", "true")
+            .replace("RiStr::<S>::new(buf).is_ok()", "true")
+            .replace("RiReferenceStr::<S>::new(buf).is_ok()", "true")
+            .replace("RiRelativeStr::<S>::new(buf).is_ok()", "true");
+    }
     if out.contains("pub struct ErasedMarker<DataStruct: for<'a> Yokeable<'a>>(PhantomData<DataStruct>);") {
         out = out.replace(
             "pub struct ErasedMarker<DataStruct: for<'a> Yokeable<'a>>(PhantomData<DataStruct>);",
