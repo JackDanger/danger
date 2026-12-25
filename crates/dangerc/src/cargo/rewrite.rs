@@ -2734,6 +2734,17 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("ToOwned::to_owned,") && out.contains("cron") {
         out = out.replace("ToOwned::to_owned,", "|s: &str| s.to_owned(),");
     }
+    if out.contains("union Links<K, V> {\n    value: ValueLinks<K, V>,\n    free: FreeLink<K, V>,\n}") {
+        out = out
+            .replace(
+                "union Links<K, V> {\n    value: ValueLinks<K, V>,\n    free: FreeLink<K, V>,\n}",
+                "struct Links<K, V> {\n    value: ValueLinks<K, V>,\n    free: FreeLink<K, V>,\n}",
+            )
+            .replace(
+                "                links: Links {\n                    value: ValueLinks {\n                        next: NonNull::dangling(),\n                        prev: NonNull::dangling(),\n                    },\n                },",
+                "                links: Links {\n                    value: ValueLinks {\n                        next: NonNull::dangling(),\n                        prev: NonNull::dangling(),\n                    },\n                    free: FreeLink { next: None },\n                },",
+            );
+    }
     if out.contains("let hash = hash_key(&self.map.hash_builder, k);")
         && out.contains("self.from_key_hashed_nocheck(hash, k)")
     {
