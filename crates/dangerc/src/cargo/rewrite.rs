@@ -1210,7 +1210,16 @@ impl Rewriter<'_> {
                     Ok(output) => self.text(&output, imports, folder, depth + 1)?,
                     Err(message) => compile_error(&message),
                 };
-                Ok(Step::Replace { first, last: close, text: wrap(text) })
+                let expanded = wrap(text);
+                let last = if is_statement(tokens, first, open, close)
+                    && expanded.trim_end().ends_with('}')
+                    && tokens.is_punct(close + 1, b';')
+                {
+                    close + 1
+                } else {
+                    close
+                };
+                Ok(Step::Replace { first, last, text: expanded })
             }
             Ok(None) => Ok(Step::Continue(if is_built_in && name == "stringify" { close + 1 } else { open + 1 })),
             Err(message) => Ok(Step::Replace { first, last: close, text: compile_error(&message) }),
@@ -1345,16 +1354,22 @@ impl Rewriter<'_> {
                 (Some(_), None) => missing(),
                 (None, _) => {
                     if let Some(ref rel) = literal {
-                        if Path::new(rel)
-                            .components()
-                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                        let rel_path = Path::new(rel);
+                        if rel_path.is_absolute()
+                            || rel_path
+                                .components()
+                                .any(|c| matches!(c, std::path::Component::ParentDir))
                         {
-                            let file = match &scope.source_dir {
-                                Some((staged, original)) => folder
-                                    .strip_prefix(staged)
-                                    .map(|sub| original.join(sub).join(rel))
-                                    .unwrap_or_else(|_| folder.join(rel)),
-                                None => folder.join(rel),
+                            let file = if rel_path.is_absolute() {
+                                rel_path.to_path_buf()
+                            } else {
+                                match &scope.source_dir {
+                                    Some((staged, original)) => folder
+                                        .strip_prefix(staged)
+                                        .map(|sub| original.join(sub).join(rel))
+                                        .unwrap_or_else(|_| folder.join(rel)),
+                                    None => folder.join(rel),
+                                }
                             };
                             if file.is_file() {
                                 if name == "include_str" {
