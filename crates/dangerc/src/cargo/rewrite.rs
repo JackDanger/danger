@@ -2858,6 +2858,12 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("#[repr(C)] // https://github.com/rust-lang/miri/issues/3780") {
         out = out.replace("#[repr(C)] // https://github.com/rust-lang/miri/issues/3780", "");
     }
+    if out.contains("#[repr(C)]\npub(super) union InOut<T>") {
+        out = out.replace(
+            "#[repr(C)]\npub(super) union InOut<T>",
+            "pub(super) union InOut<T>",
+        );
+    }
     if out.contains("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}") {
         out = out
             .replace("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}", "impl<T: ToSocketAddrs> ToSocketAddrs for &T {}")
