@@ -1573,7 +1573,7 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("TIMEZONES.get(s).cloned().ok_or(ParseError(()))") {
         out = out.replace(
             "TIMEZONES.get(s).cloned().ok_or(ParseError(()))",
-            "TIMEZONES.get(&s).cloned().ok_or(ParseError(()))",
+            "TIMEZONES.get::<&str>(&s).cloned().ok_or(ParseError(()))",
         );
     }
     if out.contains("impl_reflexive!(\n    str,\n    char,") {
@@ -1675,6 +1675,16 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             .replace("set |= flag;", "set |= FlagSet(flag.__dg_into_bits());")
             .replace("set |= *f", "set |= FlagSet((*f).__dg_into_bits())")
             .replace("*self -= f", "*self -= FlagSet(f.__dg_into_bits())");
+    }
+    if out.contains("type Slice: ?Sized + Slice;") {
+        out = out.replace("type Slice: ?Sized + Slice;", "type Slice: ?Sized;");
+    }
+    if out.contains("use der::") && out.contains("Enumerated") {
+        out = out
+            .replace("use der::{Choice, Enumerated, Sequence};", "use der::{Choice, Sequence};")
+            .replace("use der::{Decode, Enumerated, Error, ErrorKind, Sequence, Tag, ValueOrd};", "use der::{Decode, Error, ErrorKind, Sequence, Tag, ValueOrd};")
+            .replace("    Decode, Enumerated, Sequence,", "    Decode, Sequence,")
+            .replace("use der::{asn1::Uint, Enumerated};", "use der::asn1::Uint;");
     }
     if out.contains("pub unsafe trait EncodeAsVarULE<T: VarULE + ?Sized>") {
         out = out.replace(
