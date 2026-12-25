@@ -4,6 +4,7 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::gen;
 use crate::lexer::{render, Token};
+use crate::reduction::Trips;
 use crate::sema::Symbols;
 
 fn atomic_type(prim: &str) -> String {
@@ -575,6 +576,62 @@ impl Emitter<'_> {
         true
     }
 
+    /// A loop whose release build may perform all its counter updates at once.
+    fn counted(&mut self, stmt: &Stmt, head: &str, body: &[Stmt]) {
+        let reductions = crate::reduction::find(self.program, self.proc, stmt);
+        if reductions.is_empty() {
+            return self.block(head, body);
+        }
+        for (k, r) in reductions.iter().enumerate() {
+            let otherwise = if k == 0 { "" } else { "} else " };
+            self.line(&format!("{otherwise}if !cfg!(debug_assertions){} {{", r.enabled));
+            self.depth += 1;
+            let after = match &r.trips {
+                Trips::While { var, ty, limit } => {
+                    self.line(&format!("let __dg_from = {var}; let __dg_to: {ty} = {};", render(limit)));
+                    Some(format!("{var} = __dg_to;"))
+                }
+                Trips::Range { from, to } => {
+                    self.line(&format!("let __dg_from = {}; let __dg_to = {};", render(from), render(to)));
+                    None
+                }
+            };
+            self.line("if __dg_from < __dg_to {");
+            self.depth += 1;
+            self.line("let __dg_trips = (__dg_to as u64).wrapping_sub(__dg_from as u64);");
+            for u in &r.updates {
+                let mut steps = u.steps.iter();
+                let first = steps.next().map(|s| render(s)).unwrap_or_default();
+                self.line(&format!("let __dg_step: {} = {first};", u.prim));
+                for step in steps {
+                    let next = render(step);
+                    self.line(&format!("let __dg_step: {} = {};", u.prim, match u.kind {
+                        FetchOp::And => format!("__dg_step & ({next})"),
+                        FetchOp::Or => format!("__dg_step | ({next})"),
+                        _ => format!("__dg_step.wrapping_add({next})"),
+                    }));
+                }
+                let value = if u.kind.checked().is_some() {
+                    format!("(__dg_trips as {}).wrapping_mul(__dg_step)", u.prim)
+                } else {
+                    "__dg_step".to_owned()
+                };
+                self.line(&format!("{}.{}({value}, {});", self.place(u.place), u.kind.method(), u.order.rust()));
+            }
+            if let Some(after) = after {
+                self.line(&after);
+            }
+            self.depth -= 1;
+            self.line("}");
+            self.depth -= 1;
+        }
+        self.line("} else {");
+        self.depth += 1;
+        self.block(head, body);
+        self.depth -= 1;
+        self.line("}");
+    }
+
     fn stmts(&mut self, mut stmts: &[Stmt]) {
         while let Some((s, tail)) = stmts.split_first() {
             stmts = tail;
@@ -733,22 +790,7 @@ impl Emitter<'_> {
                 }
             }
             StmtKind::While { cond, body } => {
-                let head = format!("while {}", render(cond));
-                if let Some(r) = crate::reduction::find(self.program, self.proc, cond, body) {
-                    self.line(&format!("if !cfg!(debug_assertions) && {} {{", r.enabled));
-                    self.depth += 1;
-                    self.line(&format!("if {} != 0 {{ {}.fetch_add({}, std::sync::atomic::Ordering::SeqCst); }}",
-                        r.limit, self.place(r.place), r.limit));
-                    self.line(&format!("{} = {};", r.counter, r.limit));
-                    self.depth -= 1;
-                    self.line("} else {");
-                    self.depth += 1;
-                    self.block(&head, body);
-                    self.depth -= 1;
-                    self.line("}");
-                } else {
-                    self.block(&head, body);
-                }
+                self.counted(s, &format!("while {}", render(cond)), body);
             }
             StmtKind::Loop { body } => {
                 if polling_loop(body) {
@@ -790,7 +832,7 @@ impl Emitter<'_> {
             }
             StmtKind::For { var, iter, body } => {
                 if !self.single_slot(s, var, iter, body) && !self.locked_range(var, iter, body) {
-                    self.block(&format!("for {var} in {}", render(iter)), body);
+                    self.counted(s, &format!("for {var} in {}", render(iter)), body);
                 }
             }
             StmtKind::Match { scrutinee, arms } => {

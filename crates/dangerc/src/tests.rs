@@ -730,15 +730,108 @@ fn pause_only_after_all_poll_exits_fail() {
     assert!(!probe(&format!("{both} store a = true;")).contains("spin_loop()"));
 }
 
+/// Build the native program with rustc and return what it logs, sorted.
+fn native_output(name: &str, source: &str, variants: &[&str], release: bool) -> Vec<String> {
+    let dir = tempfile_dir(&format!("{name}-{release}-{}", variants.join("-")));
+    let path = dir.join("program.rs");
+    std::fs::write(&path, compiles(source).0).unwrap();
+    let output = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let variants: Vec<String> = variants.iter().map(|v| (*v).to_owned()).collect();
+    Build { source: &path, project_root: None, crate_name: "program", variants: &variants,
+        backend: Backend::Rustc, target: Target::host(), release, target_cpu: None, verdict: false, output: &output }
+        .run().unwrap();
+    let result = std::process::Command::new(output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let mut lines: Vec<_> = String::from_utf8_lossy(&result.stdout).lines().map(str::to_owned).collect();
+    lines.sort();
+    lines
+}
+
+const BATCH: &str = "let __dg_trips";
+
 #[test]
-fn reduce_only_a_complete_run_of_unused_increments() {
+fn reduce_only_runs_of_unused_updates_that_no_process_awaits() {
     let source = include_str!("../../../bench/agent/counter/counter.dg");
     let (native, model) = compiles(source);
-    assert!(native.contains("!cfg!(debug_assertions) && !racy"));
-    assert!(native.contains("if ROUNDS != 0 { __g.count.fetch_add(ROUNDS,"));
-    assert!(!model.contains("fetch_add(ROUNDS,"));
-    for other in ["fetch count += 2;", "fetch count += 1; store count = 3;", "let old = fetch count += 1;"] {
-        assert!(!compiles(&source.replace("fetch count += 1;", other)).0.contains("fetch_add(ROUNDS,"));
+    assert_eq!(native.matches("if !cfg!(debug_assertions)").count(), 1);
+    assert!(native.contains("if !cfg!(debug_assertions) && !racy {"));
+    assert!(!model.contains(BATCH));
+    let plain = "fetch count += 1;";
+    for other in [
+        "fetch count += 2;", "fetch@relaxed count += 1;", "let _old = fetch count += 1;",
+        "fetch count += ROUNDS;", "fetch count += i as u64 + 1;", "fetch count -= 1;", "fetch count |= 1;",
+        "fetch count += 1; fetch count += 5;",
+    ] {
+        assert!(compiles(&source.replace(plain, other)).0.contains(BATCH), "{other}");
+    }
+    for other in [
+        "fetch count += 1; store count = 3;", "fetch count += n;", "fetch count ^= 1;",
+        "let old = fetch count += 1; log!(\"{old}\");", "fetch count += 1; fetch count -= 1;",
+        "fetch count += 1; fetch@relaxed count += 1;", "fetch count += 1; log!(\"step\");",
+        "fetch count += 1; if n == 3 { break; }",
+    ] {
+        assert!(!compiles(&source.replace(plain, other)).0.contains(BATCH), "{other}");
+    }
+    for (from, to) in [
+        ("n < ROUNDS", "n <= ROUNDS"), ("n += 1;", "n += 2;"), ("n: u64", "n: i64"),
+        ("let observed: u64 = load count;", "let observed: u64 = load count until |v| v == 3;"),
+        ("let observed: u64 = load count;", "loop { let observed: u64 = load count; if observed == 3 { break; } }"),
+    ] {
+        let changed = source.replace(from, to).replace("log!(\"worker {i} observed {observed}\");", "");
+        let changed = if to.contains("i64") { changed.replace("ROUNDS: u64", "ROUNDS: i64").replace("== 2 * ROUNDS", ">= 0") } else { changed };
+        assert!(!compiles(&changed).0.contains(BATCH), "{to}");
+    }
+}
+
+#[test]
+fn several_counters_reduce_only_when_no_order_between_them_shows() {
+    let source = |body: &str, rest: &str| {
+        format!("shared a: u64 = 0; shared b: u64 = 0; shared data: u64 = 0;
+            proc p[i in 0..2] {{ for k in 0..9u64 {{ {body} }} }} {rest}")
+    };
+    let both = "fetch a += 1; fetch b += 1;";
+    assert!(compiles(&source(both, "")).0.contains(BATCH));
+    assert!(compiles(&source(both, "proc q { let x = load a; log!(\"{x}\"); }")).0.contains(BATCH));
+    assert!(!compiles(&source(both, "proc q { let x = load b; let y = load a; log!(\"{x}{y}\"); }")).0.contains(BATCH));
+    assert!(!compiles(&source(both, "proc q { let x = load b; } proc r { let y = load a; }")).0.contains(BATCH));
+    let weak = "proc q { store@relaxed data = 1; let x = load a; }";
+    assert!(!compiles(&source(both, weak)).0.contains(BATCH));
+    assert!(!compiles(&source("fetch a += 1; fetch@acqrel b += 1;", weak)).0.contains(BATCH));
+    assert!(compiles(&source("fetch a += 1; fetch@relaxed b += 1;", weak)).0.contains(BATCH));
+}
+
+#[test]
+fn reduced_loops_leave_the_same_state_as_the_source_loops() {
+    let source = "param N: u64 = 1000; model { N = 2; }
+        variant twice;
+        shared narrow: u8 = 0; shared wide: u64 = 5; shared down: i32 = 7; shared bits: u32 = 0;
+        shared cells: [u16; 3] = [0; 3]; shared start: bool = false;
+        proc add[i in 1..4] {
+            let mut n: u64 = 990;
+            while n < N { if twice { fetch wide += 2 * i as u64; } else { let _old = fetch wide += i as u64; } n += 1; }
+            aux { assert!(n >= 1); }
+            for j in 2..N { fetch@relaxed down -= 3; }
+            for k in 5..5u64 { fetch bits |= 8; }
+            for l in 0..i { fetch bits |= 1; fetch bits |= 2; }
+            for m in 0..4u32 { fetch cells[i - 1] += 7; }
+            for o in 0..85i64 { fetch narrow += 1; }
+            log!(\"n {n}\");
+            if i == 1 { store start = true; }
+        }
+        proc last { load start until |v| v; }";
+    let probe = "proc add[i in 1..4]";
+    let checked = source.replace(probe, "shared done: u64 = 0; proc add[i in 1..4]")
+        .replace("if i == 1 { store start = true; }", "let before = fetch done += 1; if before == 2 { store start = true; }")
+        .replace("load start until |v| v; }", "load start until |v| v;
+            let a = load narrow; let b = load wide; let c = load down; let d = load bits;
+            let e = load cells[0]; let f = load cells[1]; let g = load cells[2];
+            log!(\"{a} {b} {c} {d} {e} {f} {g}\"); }");
+    assert!(compiles(&checked).0.matches(BATCH).count() >= 6);
+    for (variants, wide) in [(vec![], 5 + 10 * 6), (vec!["twice"], 5 + 10 * 12)] {
+        let fast = native_output("reduced", &checked, &variants, true);
+        assert_eq!(fast, native_output("reduced", &checked, &variants, false));
+        assert_eq!(fast[0], format!("255 {wide} {} 3 28 28 28", 7 - 3 * 3 * 998));
+        assert_eq!(fast[1..], ["n 1000", "n 1000", "n 1000"]);
     }
 }
 

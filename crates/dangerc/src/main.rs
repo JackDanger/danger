@@ -14,6 +14,7 @@ mod helpers;
 mod interleave;
 mod lexer;
 mod model;
+mod flow;
 mod fold;
 mod native;
 mod reduction;

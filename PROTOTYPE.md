@@ -248,20 +248,34 @@ completed transfers. It makes no assumption about how long a thread waits.
 
 ### Unobserved increments
 
-For a single worker declaration with a finite leading loop of discarded
-sequentially consistent unit increments, the release build can schedule
-each worker's loop as one contiguous run. It emits one wrapping atomic add
-for a nonempty run, retains the final induction variable and leaves later
-loads separate. Only plain observations and logs may follow. The selected
-variant must perform the increments. Debug builds and the model retain
-each step, including intermediate overflow checks in debug builds.
+A finite `for` or `while` loop whose body only updates counters and ignores
+the results can run without interruption, because the source allows that
+schedule. A release build replaces it with one atomic operation per counter.
+The operation keeps its written ordering. `+=` and `-=` scale the step by the
+number of iterations with wrapping arithmetic, and `&=` and `|=` apply once.
+The step can be any integer expression over literals, params and typed locals
+that the loop leaves unchanged. An empty loop touches no counter. The loop can
+be anywhere in a process, and other processes can be of any kind.
 
-This is a refinement of possible native schedules. A worker can see fewer
-intermediate counts. [Stuttering.antt](proofs/src/Stuttering.antt) proves
-`expand_batch` under the zero and successor laws for wrapping addition.
-Expanding each batch in place gives the same count at each following load.
-The proof concerns contiguous increments and makes no commutativity claim
-about moving an increment past another worker's load.
+[flow.rs](crates/dangerc/src/flow.rs) computes which shared words are observed
+under each selection of variants. A word is observed when some operation uses
+its value. It is awaited when such an operation repeats or waits, since a
+process may then be looking for a particular count. The source loop remains in
+these cases:
+
+* a counter is awaited;
+* two counters are updated and more than one is observed, because one becomes
+  complete before the other starts;
+* two counters are updated, the program has weak orderings and an unobserved
+  counter is not `relaxed`, because moving its synchronization could show;
+* a result is used, the body does anything else, or the operation is `^=`.
+
+Debug builds and the model retain each step, including overflow checks.
+
+[Stuttering.antt](proofs/src/Stuttering.antt) proves `expand_batch` for one
+counter under the zero and successor laws for wrapping addition, and
+`split_loop`, that two counters reach the same pair when one finishes first.
+The conditions on observation are compiler code covered by tests.
 
 ### Closed scalar folds
 
