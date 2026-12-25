@@ -5,6 +5,7 @@
 //! the claims ([`infer`]). A construct without an exact meaning is refused by line.
 
 mod eval;
+mod facts;
 mod infer;
 mod saved;
 mod solver;
@@ -21,7 +22,7 @@ use std::time::Instant;
 use danger_rt::claims;
 
 use self::eval::Kind;
-use self::infer::{Goal, Level, Overflow};
+use self::infer::{Goal, Overflow, Plan, Source};
 use self::saved::stuck::Stuck;
 use self::saved::{command, Book, ByClaim, Fact, Seeds};
 use self::solver::{Halt, Meter, GUARD, SPENT};
@@ -30,13 +31,14 @@ use self::term::Terms;
 use super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
 use super::claims::Subject;
 use crate::ast::{Program, SharedKind};
-use crate::lexer::{Kind as Lexeme, Token};
+use crate::lexer::Token;
 
 /// In the units of [`Meter`], for every attempt together.
 const BUDGET: u64 = 1_000_000_000;
-/// The share of the budget for proving that a claim outlives an overflow.
-const UPGRADE: u64 = 5;
-const LITERALS: usize = 8;
+/// What the first attempt may spend, which settles a small model fast.
+const GUESSING: u64 = 6_000_000;
+/// What a search may spend to show that a proof also outlives an overflow.
+const UPGRADE: u64 = 4_000_000;
 
 /// The findings of `--prove`, given what the scalar engine found, and whether they come from here.
 pub(super) fn settle(
@@ -175,7 +177,11 @@ struct Tried {
     broken: bool,
     /// More facts cannot prove every claim.
     over: bool,
+    /// The claims that a real run breaks, which stay broken whatever else an attempt proves.
+    refuted: BTreeMap<usize, infer::Failure>,
     overflows: bool,
+    /// What the proof used beyond the given facts.
+    helpers: Vec<facts::Fact>,
     findings: Vec<Finding>,
     facts: Option<ByClaim>,
     /// Each fact that the last attempt started from.
@@ -208,16 +214,6 @@ fn sources(program: &Program) -> Vec<Token> {
         crate::ast::walk(&p.body, &mut |s| out.extend(crate::lexer::lex(&s.source).unwrap_or_default()));
     }
     out
-}
-
-fn literals(tokens: &[Token]) -> BTreeSet<u64> {
-    let all: BTreeSet<u64> = tokens
-        .iter()
-        .filter(|t| t.kind == Lexeme::Literal)
-        .filter_map(|t| syntax::number(&t.text).and_then(|(n, _)| u64::try_from(n).ok()))
-        .chain([0, 1])
-        .collect();
-    all.into_iter().take(LITERALS).collect()
 }
 
 struct Pins {
@@ -273,14 +269,14 @@ fn stated(program: &Program) -> Vec<Goal<'_>> {
 struct Attempts<'t, 'j> {
     job: &'t Job<'j>,
     goals: Vec<Goal<'j>>,
-    numbers: BTreeSet<u64>,
     offsets: Vec<String>,
     guard: Instant,
     left: u64,
+    refuted: BTreeMap<usize, infer::Failure>,
 }
 
 impl Attempts<'_, '_> {
-    fn once(&self, pinned: &[String], level: Level, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
+    fn once(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
         let Job { program, selected, .. } = *self.job;
         let mut terms = Terms::default();
         let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets }, &mut terms)?;
@@ -293,8 +289,8 @@ impl Attempts<'_, '_> {
                 goals.len() - 1
             }));
         }
-        let (mut outcome, mut terms) = infer::run(&system, terms, &goals, &self.numbers, overflow, level, meter)?;
-        for (g, failure) in outcome.failures.iter_mut().filter(|(g, f)| self.job.reduce && f.real && **g < self.goals.len()) {
+        let (mut outcome, mut terms) = infer::run(&system, terms, &goals, overflow, plan, &self.refuted, meter)?;
+        for (g, failure) in outcome.failures.iter_mut().filter(|(g, f)| self.job.reduce && f.real && **g < self.goals.len() && !self.refuted.contains_key(g)) {
             if let Some(run) = infer::contradicted(&system, &mut terms, &goals[*g]) {
                 failure.example = Some(run.text());
                 failure.values = run.values;
@@ -315,7 +311,7 @@ impl Attempts<'_, '_> {
             fates.push((fact.clone(), fate));
         }
         let given = fates.iter().filter(|(_, f)| matches!(f, Fate::Proved)).count();
-        let known = if level.given { format!("{given} saved helper facts proved again") } else { format!("{} helper facts found{}", outcome.helpers + given, if self.job.reduce { "" } else { ", which `danger prove` can cut to a few and save" }) };
+        let known = if matches!(&plan.source, Source::Given(facts) if facts.is_empty()) { format!("{given} saved helper facts proved again") } else { format!("{} helper facts found{}", outcome.helpers.len() + given, if self.job.reduce { "" } else { ", which `danger prove` can cut to a few and save" }) };
         let facts = outcome.facts.take().and_then(|all| {
             let named = all.into_iter().map(|(g, facts)| {
                 let facts: Option<Vec<Fact>> = facts.iter().map(|f| Fact::parse(f).ok()).collect();
@@ -326,9 +322,11 @@ impl Attempts<'_, '_> {
         Ok(Tried {
             missed: outcome.failures.len(),
             broken: outcome.failures.values().any(|f| f.real),
-            over: outcome.failures.values().any(|f| f.real || (f.example.is_some() && f.stuck.is_none())),
+            over: outcome.failures.values().all(|f| f.real || (f.example.is_some() && f.stuck.is_none())),
+            refuted: outcome.failures.iter().filter(|(_, f)| f.real).map(|(g, f)| (*g, f.clone())).collect(),
             overflows: outcome.open.iter().any(|(_, kind)| *kind == Kind::Overflow),
             findings: report(self.job, &self.goals, &system, &outcome, overflow, &known),
+            helpers: std::mem::take(&mut outcome.helpers),
             facts,
             fates,
         })
@@ -336,17 +334,27 @@ impl Attempts<'_, '_> {
 
     /// One attempt, and a second one that covers wrapping arithmetic if the first leaves an
     /// overflow open.
-    fn attempt(&mut self, pinned: &[String], level: Level, seeds: Option<&Seeds>, share: u64) -> Result<Tried, Halt> {
+    fn attempt(&mut self, pinned: &[String], plan: &Plan, seeds: Option<&Seeds>, share: u64) -> Result<Tried, Halt> {
         let meter = Meter::new(share, self.guard);
-        let tried = self.once(pinned, level, Overflow::Excluded, seeds, &meter);
+        let tried = self.once(pinned, plan, Overflow::Excluded, seeds, &meter);
         self.left -= meter.spent();
         let tried = tried?;
+        self.refuted.clone_from(&tried.refuted);
         if tried.missed == 0 && tried.overflows {
-            let meter = Meter::new(self.left.min(self.job.budget / UPGRADE), self.guard);
-            match self.once(pinned, Level { explain: false, ..level }, Overflow::Wraps, seeds, &meter) {
-                Ok(wrapping) if wrapping.missed == 0 => return Ok(wrapping),
-                Err(Halt::Clock) => return Err(Halt::Clock),
-                _ => {}
+            let found = Source::Given(tried.helpers.clone());
+            let mut sources = vec![(found, meter.spent())];
+            if matches!(plan.source, Source::Search) {
+                sources.push((Source::Search, UPGRADE));
+            }
+            for (source, share) in sources {
+                let meter = Meter::new(self.left.min(share), self.guard);
+                let wrapping = self.once(pinned, &Plan { source, explain: false, ..*plan }, Overflow::Wraps, seeds, &meter);
+                self.left -= meter.spent();
+                match wrapping {
+                    Ok(wrapping) if wrapping.missed == 0 => return Ok(wrapping),
+                    Err(Halt::Clock) => return Err(Halt::Clock),
+                    _ => {}
+                }
             }
         }
         Ok(tried)
@@ -373,11 +381,11 @@ impl Attempts<'_, '_> {
         } else {
             vec![Vec::new(), pins.to_vec()]
         };
-        let level = Level { given: true, reduce, explain: true, terse: true, pairs: false, arrays: false, private: false };
+        let plan = Plan { source: Source::Given(Vec::new()), reduce, explain: true };
         let mut best: Option<(Tried, Vec<String>)> = None;
         for held in contexts {
             let share = self.left / 4;
-            let tried = match self.attempt(&held, level, Some(seeds), share) {
+            let tried = match self.attempt(&held, &plan, Some(seeds), share) {
                 Ok(tried) => tried,
                 Err(Halt::Clock) => return Err(Halt::Clock),
                 Err(_) => continue,
@@ -417,7 +425,7 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
         .filter(|w| ["+", "-", "+=", "-="].iter().any(|op| w[0].is(op)) && program.params.iter().any(|p| w[1].is(&p.name)))
         .map(|w| w[1].text.clone())
         .collect();
-    let mut all = Attempts { job, goals: stated(program), numbers: literals(&tokens), offsets, guard, left: job.budget };
+    let mut all = Attempts { job, goals: stated(program), offsets, guard, left: job.budget, refuted: BTreeMap::new() };
     let mut saved = Vec::new();
     let mut fallback = None;
     let split = job.seeds.filter(|_| job.search != Effort::None).and_then(|s| all.adapted(s));
@@ -443,24 +451,26 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
     }
     let seeds = split.as_ref().or(job.seeds);
     let no_pins: &[String] = &[];
-    let level = |pairs, arrays, private| Level { given: false, reduce: job.reduce, explain: true, pairs, arrays, private, terse: false };
-    let terse = Level { terse: true, ..level(false, false, false) };
-    let mut attempts = vec![(no_pins, terse), (no_pins, level(false, false, false)), (no_pins, level(true, false, false))];
-    if pins.is_empty() {
-        attempts.extend([(no_pins, level(false, true, false)), (no_pins, level(true, true, true))]);
-    } else {
-        let pins = pins.as_slice();
-        attempts.insert(if needed { 1 } else { attempts.len() }, (pins, terse));
-        attempts.extend([(pins, level(false, false, false)), (pins, level(true, false, false)), (pins, level(true, true, true))]);
+    let plan = |source| Plan { source, reduce: job.reduce, explain: true };
+    let mut attempts = vec![(no_pins, plan(Source::Plain))];
+    if needed {
+        attempts.push((&pins, plan(Source::Plain)));
     }
-    if job.search == Effort::Quick {
-        attempts.truncate(1 + usize::from(needed));
+    if job.search == Effort::Full {
+        attempts.push((no_pins, plan(Source::Search)));
+        if !pins.is_empty() {
+            attempts.push((&pins, plan(Source::Search)));
+        }
     }
     let mut best: Option<(Tried, &[String])> = None;
     let mut refusals: Vec<String> = Vec::new();
-    for (n, (pinned, level)) in attempts.iter().enumerate() {
-        let share = if n + 1 == attempts.len() { all.left } else { all.left / 3 };
-        let tried = match all.attempt(pinned, *level, seeds, share) {
+    for (n, (pinned, plan)) in attempts.iter().enumerate() {
+        let share = match plan.source {
+            Source::Plain => all.left.min(GUESSING),
+            _ if n + 1 == attempts.len() => all.left,
+            _ => all.left / 2,
+        };
+        let tried = match all.attempt(pinned, plan, seeds, share) {
             Ok(tried) => tried,
             Err(Halt::Clock) => return Err(Halt::Clock),
             Err(halt) => {

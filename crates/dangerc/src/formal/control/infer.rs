@@ -1,14 +1,21 @@
 //! Finds an inductive strengthening of the claims and certifies it.
 //!
-//! Every helper fact is a guess: simulation discards most wrong ones, and the solver then
-//! discards each that a step from a state satisfying the rest can break. Only a round in which
-//! every remaining fact is `unsat` to break, from exactly those facts, ends the search.
+//! Every helper fact is a guess, from [`plain`], from [`directed`] or given. Small real runs refute
+//! most wrong ones, and the solver then discards each that a step from a state satisfying the rest
+//! can break. Only a round in which every remaining fact is `unsat` to break, from exactly those
+//! facts, ends the search.
+
+mod directed;
+mod plain;
+mod relevance;
+mod walk;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
-use super::eval::{Eval, Kind, Reading, Site, State, Ty, Val};
+use super::eval::{Eval, Kind, Reading, Site, State};
+use super::facts::{cell_choices, choices, view, Atom, Cells, Fact, Reader, Row, View};
 use super::saved::reduce::{self, Kept};
 use super::saved::run::{self, Run};
 use super::saved::stuck::{self, Stuck};
@@ -16,418 +23,39 @@ use super::saved::written::Names;
 use super::solver::{Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
 use super::syntax::Result as Parsed;
-use super::term::{Scalar, Sort, Env, Terms, Value, T};
+use super::term::{Env, Known, Memo, Scalar, Sort, Terms, Value, T};
 use crate::ast::Tokens;
 
 const WORKERS: usize = 4;
-const SIMULATED: usize = 1500;
 /// The work of building one term, in the solver's units.
 const BUILT: u64 = 10;
-const MOST: usize = 60_000;
+/// The array cells at which a quantified fact is read in a real run.
+const CELLS: u64 = 4;
+/// How far the walks go that a cheap first attempt and a search take.
+const FEW: usize = 24_000;
+const MANY: usize = 60_000;
+/// The cells that one fact may quantify over.
+const QUANTIFIED: usize = 1;
 /// The shared leaves worth relating to each other one by one.
 const PAIRED: usize = 24;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Who {
-    Slot(usize),
-    Any(usize),
+fn words(row: &Row) -> Option<T> {
+    if let Cells::Words { words, .. } = row.cells { Some(words) } else { None }
 }
 
-#[derive(Clone, Debug)]
-pub enum Ref {
-    Global(String),
-    Local(usize, String),
-    Fixed(T),
-    At(String, Box<Ref>),
-}
-
-#[derive(Clone, Debug)]
-pub enum Atom {
-    Never,
-    Is(Ref, bool),
-    Compare(&'static str, Ref, Ref),
-    /// The distance from the second to the first, against a bound.
-    Gap(&'static str, Ref, Ref, T),
-    /// The first against the second plus a bound.
-    Reach(&'static str, Ref, Ref, T),
-    Total(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct Guess {
-    pub who: Vec<Who>,
-    pub at: Vec<Option<u64>>,
-    pub atom: Atom,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Shape {
-    Bool,
-    Int(u32, bool),
-}
-
-pub type Leaves = BTreeMap<String, (T, Shape)>;
-
-pub struct View {
-    pub globals: Leaves,
-    pub arrays: BTreeMap<String, (T, Shape)>,
-    pub slots: Vec<(T, T, Leaves)>,
-}
-
-fn flatten(name: &str, v: &Val, out: &mut Leaves, arrays: &mut Leaves) {
-    match v {
-        Val::Bool(t) => {
-            out.insert(name.to_owned(), (*t, Shape::Bool));
-        }
-        Val::Int { .. } | Val::Struct(..) | Val::Array(_) | Val::Tuple(_) | Val::Option { .. } | Val::Result { .. } => {
-            deeper(name, v, out, arrays);
-        }
-        Val::Words { elem, words, .. } => {
-            let shape = match elem {
-                Ty::Int(w, signed) => Shape::Int(*w, *signed),
-                _ => Shape::Bool,
-            };
-            arrays.insert(name.to_owned(), (*words, shape));
-        }
-        _ => {}
-    }
-}
-
-fn deeper(name: &str, v: &Val, out: &mut Leaves, arrays: &mut Leaves) {
-    match v {
-        Val::Struct(_, fields) => fields.iter().for_each(|(f, v)| flatten(&format!("{name}.{f}"), v, out, arrays)),
-        Val::Array(parts) => parts.iter().enumerate().for_each(|(k, v)| flatten(&format!("{name}[{k}]"), v, out, arrays)),
-        Val::Tuple(parts) => parts.iter().enumerate().for_each(|(k, v)| flatten(&format!("{name}.{k}"), v, out, arrays)),
-        Val::Option { some, inner } => {
-            out.insert(format!("{name}.is_some()"), (*some, Shape::Bool));
-            flatten(&format!("{name}.unwrap()"), inner, out, arrays);
-        }
-        Val::Result { ok, good, bad } => {
-            out.insert(format!("{name}.is_ok()"), (*ok, Shape::Bool));
-            flatten(&format!("{name}.unwrap()"), good, out, arrays);
-            flatten(&format!("{name}.unwrap_err()"), bad, out, arrays);
-        }
-        Val::Int { signed, t } => {
-            out.insert(name.to_owned(), (*t, Shape::Int(0, *signed)));
-        }
-        _ => {}
-    }
-}
-
-pub fn view(terms: &Terms, state: &State) -> View {
-    let sized = |leaves: &mut Leaves| {
-        for (t, shape) in leaves.values_mut() {
-            if let Shape::Int(w, _) = shape {
-                *w = terms.width(*t);
-            }
-        }
+fn all_instances(terms: &mut Terms, system: &System<'_>, view: &View, fact: &Fact, at: &[T]) -> Option<Vec<T>> {
+    let mut out = Vec::new();
+    let each: Vec<T> = match fact.cells.first().map(|a| view.arrays.get(a).map(|row| &row.cells)) {
+        Some(None) => return None,
+        Some(Some(Cells::Parts(parts))) => (0..parts.len() as u64).map(|k| terms.bv(64, k)).collect(),
+        _ => at.to_vec(),
     };
-    let (mut globals, mut arrays) = (Leaves::new(), Leaves::new());
-    for (name, v) in &state.globals {
-        flatten(name, v, &mut globals, &mut arrays);
-    }
-    sized(&mut globals);
-    let slots = state
-        .slots
-        .iter()
-        .map(|s| {
-            let mut locals = Leaves::new();
-            for (name, v) in &s.locals {
-                flatten(name, v, &mut locals, &mut Leaves::new());
-            }
-            sized(&mut locals);
-            (s.exists, s.pc, locals)
-        })
-        .collect();
-    View { globals, arrays, slots }
-}
-
-fn instances(system: &System<'_>, who: &[Who]) -> Vec<Vec<usize>> {
-    let mut out = vec![Vec::new()];
-    for w in who {
-        let options: Vec<usize> = match w {
-            Who::Slot(k) => vec![*k],
-            Who::Any(set) => (0..system.state.slots.len()).filter(|k| system.state.slots[*k].set == *set).collect(),
-        };
-        out = out
-            .into_iter()
-            .flat_map(|picked: Vec<usize>| {
-                options
-                    .iter()
-                    .filter(|k| !picked.contains(k))
-                    .map(|k| picked.iter().copied().chain([*k]).collect())
-                    .collect::<Vec<Vec<usize>>>()
-            })
-            .collect();
-    }
-    out
-}
-
-pub fn read(terms: &mut Terms, view: &View, picked: &[usize], r: &Ref) -> Option<T> {
-    match r {
-        Ref::Global(name) => view.globals.get(name).map(|l| l.0),
-        Ref::Local(role, name) => view.slots[picked[*role]].2.get(name).map(|l| l.0),
-        Ref::Fixed(t) => Some(*t),
-        Ref::At(array, index) => {
-            let index = read(terms, view, picked, index)?;
-            let words = view.arrays.get(array)?.0;
-            Some(terms.select(words, index))
+    for picked in choices(system, &fact.who) {
+        for cells in cell_choices(fact.cells.len(), &each) {
+            out.push(Reader { system, view, picked: &picked, cells: &cells }.fact(terms, fact)?);
         }
     }
-}
-
-fn compare(terms: &mut Terms, op: &str, a: T, b: T) -> T {
-    match op {
-        "==" => terms.eq(a, b),
-        "!=" => {
-            let same = terms.eq(a, b);
-            terms.not(same)
-        }
-        "<" => terms.cmp("bvult", a, b),
-        "<=" => terms.cmp("bvule", a, b),
-        ">" => terms.cmp("bvult", b, a),
-        _ => terms.cmp("bvule", b, a),
-    }
-}
-
-fn stated(terms: &mut Terms, system: &System<'_>, view: &View, guess: &Guess, picked: &[usize]) -> Option<T> {
-    let atom = match &guess.atom {
-        Atom::Never => terms.bool(false),
-        Atom::Is(r, wanted) => {
-            let t = read(terms, view, picked, r)?;
-            if *wanted { t } else { terms.not(t) }
-        }
-        Atom::Compare(op, a, b) => {
-            let (a, b) = (read(terms, view, picked, a)?, read(terms, view, picked, b)?);
-            compare(terms, op, a, b)
-        }
-        Atom::Gap(op, a, b, bound) => {
-            let (a, b) = (read(terms, view, picked, a)?, read(terms, view, picked, b)?);
-            let gap = terms.bin("bvsub", a, b);
-            compare(terms, op, gap, *bound)
-        }
-        Atom::Reach(op, a, b, bound) => {
-            let (a, b) = (read(terms, view, picked, a)?, read(terms, view, picked, b)?);
-            let end = terms.bin("bvadd", b, *bound);
-            compare(terms, op, a, end)
-        }
-        Atom::Total(name) => {
-            let now = view.globals.get(name)?.0;
-            let Val::Int { t: mut sum, .. } = system.init.globals[name] else { return None };
-            for slot in &view.slots {
-                if let Some((added, _)) = slot.2.get(&super::steps::tally(name)) {
-                    sum = terms.bin("bvadd", sum, *added);
-                }
-            }
-            terms.eq(now, sum)
-        }
-    };
-    let mut unless = vec![atom];
-    for (at, slot) in guess.at.iter().zip(picked) {
-        let (exists, pc, _) = view.slots[*slot];
-        unless.push(terms.not(exists));
-        if let Some(at) = at {
-            let at = terms.bv(16, *at);
-            let here = terms.eq(pc, at);
-            unless.push(terms.not(here));
-        }
-    }
-    Some(terms.or(&unless))
-}
-
-fn all_instances(terms: &mut Terms, system: &System<'_>, view: &View, guess: &Guess) -> Option<Vec<T>> {
-    instances(system, &guess.who).iter().map(|picked| stated(terms, system, view, guess, picked)).collect()
-}
-
-const ORDER: [&str; 6] = ["==", "!=", "<=", ">=", "<", ">"];
-
-struct Pool {
-    out: Vec<Guess>,
-}
-
-impl Pool {
-    fn put(&mut self, who: &[Who], at: &[Option<u64>], atom: Atom) {
-        if self.out.len() < MOST {
-            self.out.push(Guess { who: who.to_vec(), at: at.to_vec(), atom });
-        }
-    }
-}
-
-fn guesses(terms: &mut Terms, system: &System<'_>, literals: &BTreeSet<u64>, level: Level) -> Vec<Guess> {
-    let view = view(terms, &system.state);
-    let mut pool = Pool { out: Vec::new() };
-    for name in &system.tallied {
-        pool.put(&[], &[], Atom::Total(name.clone()));
-    }
-    let params: Vec<(T, Shape)> = system.params.iter().map(|(_, t, _)| (*t, Shape::Int(terms.width(*t), false))).collect();
-    let spans: Vec<T> = params
-        .iter()
-        .map(|(t, _)| *t)
-        .chain(system.pinned.iter().copied())
-        .filter(|t| system.offsets.contains(t))
-        .filter(|t| terms.width(*t) == 64 && !matches!(terms.as_bv(*t), Some(0)))
-        .collect();
-    let mut fixed: BTreeMap<Shape, Vec<T>> = BTreeMap::new();
-    let mut shapes: BTreeSet<Shape> = view.globals.values().chain(view.slots.iter().flat_map(|s| s.2.values())).map(|l| l.1).collect();
-    shapes.extend(view.arrays.values().map(|a| a.1));
-    for shape in &shapes {
-        let Shape::Int(w, _) = shape else { continue };
-        let entry = fixed.entry(*shape).or_default();
-        for n in literals {
-            if *w == 64 || *n < (1 << w) {
-                entry.push(terms.bv(*w, *n));
-            }
-        }
-        entry.extend(params.iter().filter(|(t, _)| terms.width(*t) == *w).map(|(t, _)| *t));
-    }
-    let known: BTreeMap<T, u64> = fixed.values().flatten().filter_map(|t| Some((*t, terms.as_bv(*t)?))).collect();
-    let literal = |t: T| known.get(&t).copied();
-    let atoms = |refs: &[(Ref, Shape)], beside: &[(Ref, Shape)]| -> Vec<Atom> {
-        let mut out = Vec::new();
-        for (a, shape) in refs {
-            if *shape == Shape::Bool {
-                out.extend([Atom::Is(a.clone(), true), Atom::Is(a.clone(), false)]);
-                continue;
-            }
-            for c in fixed.get(shape).into_iter().flatten() {
-                let ops = match literal(*c) {
-                    Some(n) if level.terse && n > 1 => &ORDER[..0],
-                    _ if level.terse => &ORDER[..2],
-                    Some(0) => &ORDER[..2],
-                    Some(_) => &ORDER[..4],
-                    None => &ORDER[..],
-                };
-                out.extend(ops.iter().map(|op| Atom::Compare(op, a.clone(), Ref::Fixed(*c))));
-            }
-        }
-        let every: Vec<&(Ref, Shape)> = refs.iter().chain(beside).collect();
-        for (k, (a, shape)) in every.iter().enumerate().take(refs.len()) {
-            for (b, other) in &every[k + 1..] {
-                if shape != other || *shape == Shape::Bool {
-                    continue;
-                }
-                let elements = [a, b].iter().filter(|r| matches!(r, Ref::At(..))).count();
-                let ops = [&ORDER[..], &ORDER[..4], &ORDER[..1]][elements];
-                out.extend(ops.iter().map(|op| Atom::Compare(op, a.clone(), b.clone())));
-                if elements > 0 {
-                    continue;
-                }
-                let private = |r: &Ref| matches!(r, Ref::Local(..));
-                if matches!(shape, Shape::Int(64, false)) && !(private(a) && private(b)) {
-                    for p in &spans {
-                        for (x, y) in [(a, b), (b, a)] {
-                            if !level.terse {
-                                out.extend(["<=", "<"].map(|op| Atom::Gap(op, x.clone(), y.clone(), *p)));
-                            }
-                            out.extend(["<=", "<"].map(|op| Atom::Reach(op, x.clone(), y.clone(), *p)));
-                        }
-                    }
-                }
-            }
-        }
-        out
-    };
-    let globals: Vec<(Ref, Shape)> = view.globals.iter().map(|(n, l)| (Ref::Global(n.clone()), l.1)).collect();
-    let globals: Vec<(Ref, Shape)> = if globals.len() > PAIRED {
-        globals.into_iter().filter(|(r, _)| !matches!(r, Ref::Global(n) if n.contains('['))).collect()
-    } else {
-        globals
-    };
-    let everywhere = atoms(&globals, &[]);
-    for atom in &everywhere {
-        pool.put(&[], &[], atom.clone());
-    }
-    let whos: Vec<(Who, usize)> = {
-        let mut seen = BTreeSet::new();
-        system
-            .state
-            .slots
-            .iter()
-            .enumerate()
-            .map(|(k, s)| (if system.world.procs[s.set].symbolic { Who::Any(s.set) } else { Who::Slot(k) }, k))
-            .filter(|(who, _)| seen.insert(who.clone()))
-            .collect()
-    };
-    let places = |slot: usize| -> Vec<u64> {
-        let set = system.state.slots[slot].set;
-        let boundary = system.locations[set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
-        boundary.chain([system.world.procs[set].done]).collect()
-    };
-    let locals = |slot: usize, role: usize| -> Vec<(Ref, Shape)> {
-        let linked = &system.linked[system.state.slots[slot].set];
-        let wanted = |n: &str| level.private || n.starts_with("__") || linked.contains(n.split(['.', '[']).next().unwrap_or(n));
-        view.slots[slot].2.iter().filter(|(n, _)| wanted(n)).map(|(n, l)| (Ref::Local(role, n.clone()), l.1)).collect()
-    };
-    for (who, slot) in &whos {
-        let mut mine = locals(*slot, 0);
-        let words: Vec<Ref> = mine.iter().filter(|(_, s)| matches!(s, Shape::Int(64, false))).map(|(r, _)| r.clone()).collect();
-        for (array, (_, shape)) in view.arrays.iter().filter(|_| level.arrays) {
-            for index in &words {
-                mine.push((Ref::At(array.clone(), Box::new(index.clone())), *shape));
-            }
-        }
-        let own = atoms(&mine, &globals);
-        for atom in &own {
-            pool.put(std::slice::from_ref(who), &[None], atom.clone());
-        }
-        for at in places(*slot) {
-            pool.put(std::slice::from_ref(who), &[Some(at)], Atom::Never);
-            for atom in own.iter().chain(&everywhere) {
-                pool.put(std::slice::from_ref(who), &[Some(at)], atom.clone());
-            }
-        }
-    }
-    for (a, (who, slot)) in whos.iter().enumerate() {
-        for (other, beside) in &whos[a..] {
-            if slot == beside && matches!(who, Who::Slot(_)) {
-                continue;
-            }
-            let both = [who.clone(), other.clone()];
-            let (mine, theirs) = (locals(*slot, 0), locals(*beside, 1));
-            let tallies = |r: &Ref| matches!(r, Ref::Local(_, n) if n.starts_with("__"));
-            let mut joint: Vec<Atom> = vec![Atom::Never];
-            if level.pairs {
-                for (x, shape) in mine.iter().filter(|(r, _)| !tallies(r)) {
-                    for (y, other) in theirs.iter().filter(|(r, _)| !tallies(r)) {
-                        if shape == other && *shape != Shape::Bool {
-                            joint.extend(ORDER.iter().map(|op| Atom::Compare(op, x.clone(), y.clone())));
-                        }
-                    }
-                }
-                for (x, shape) in mine.iter().chain(&theirs).filter(|(r, _)| !tallies(r)) {
-                    if *shape == Shape::Bool {
-                        joint.extend([Atom::Is(x.clone(), true), Atom::Is(x.clone(), false)]);
-                    }
-                    for c in fixed.get(shape).into_iter().flatten().take(6) {
-                        joint.extend(["==", "!="].map(|op| Atom::Compare(op, x.clone(), Ref::Fixed(*c))));
-                    }
-                }
-                for (g, shape) in &globals {
-                    match shape {
-                        Shape::Bool => joint.extend([Atom::Is(g.clone(), true), Atom::Is(g.clone(), false)]),
-                        Shape::Int(..) => {
-                            for c in fixed.get(shape).into_iter().flatten().take(6) {
-                                joint.push(Atom::Compare("==", g.clone(), Ref::Fixed(*c)));
-                            }
-                            for (x, other) in mine.iter().chain(&theirs) {
-                                if other == shape && matches!(who, Who::Any(_)) {
-                                    joint.push(Atom::Compare("==", g.clone(), x.clone()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            for p in places(*slot) {
-                for q in places(*beside) {
-                    for atom in &joint {
-                        pool.put(&both, &[Some(p), Some(q)], atom.clone());
-                    }
-                }
-            }
-        }
-    }
-    pool.out
+    Some(out)
 }
 
 #[derive(Clone, Copy)]
@@ -450,7 +78,7 @@ pub struct Failure {
     pub real: bool,
     pub reason: String,
     pub example: Option<String>,
-    /// The values of the params in `example`, for a run that the simulation took.
+    /// The values of the params in `example`, for a run that a walk took.
     pub values: Vec<(String, u64)>,
     /// The step that the proof cannot rule out.
     pub stuck: Option<Stuck>,
@@ -458,7 +86,7 @@ pub struct Failure {
 
 pub struct Outcome {
     pub failures: BTreeMap<usize, Failure>,
-    pub helpers: usize,
+    pub helpers: Vec<Fact>,
     /// Places the proof does not show to be free of an overflow or panic.
     pub open: BTreeSet<(u32, Kind)>,
     /// A few facts that prove each claim on their own, by the claim's place among the goals.
@@ -474,6 +102,8 @@ pub struct Case {
     pub known: Vec<Option<T>>,
     /// The overflows inside the claims themselves that the case assumes away.
     pub spilled: Vec<Site>,
+    /// The array cells at which quantified facts are assumed. The last are arbitrary.
+    pub at: Vec<T>,
 }
 
 /// What a claim says of `state`, and where evaluating it overflows.
@@ -519,25 +149,28 @@ pub struct Search<'s, 'a> {
     pub meter: &'s Meter,
     names: Names,
     pub solvers: Mutex<Vec<Solver>>,
+    /// States of small real runs.
+    reached: Vec<Env>,
 }
 
-/// How many facts to guess.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Level {
-    /// Guess nothing: check the goals against each other in one pass.
-    pub given: bool,
+/// Where an attempt gets its helper facts. The solver proves them in any case.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// Every plain fact that small runs do not refute.
+    Plain,
+    /// From the states in which a step breaks a claim, one after the other.
+    Search,
+    /// These.
+    Given(Vec<Fact>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub source: Source,
     /// Look for the few facts that suffice.
     pub reduce: bool,
     /// Say at which step a goal fails. Without it, an attempt ends at the first claim that fails.
     pub explain: bool,
-    /// Only equalities with small constants and orders between variables.
-    pub terse: bool,
-    /// Relate two processes at a pair of positions, beyond excluding the pair.
-    pub pairs: bool,
-    /// Read shared arrays at the words a process holds.
-    pub arrays: bool,
-    /// Include locals that no statement uses together with shared or aux state.
-    pub private: bool,
 }
 
 /// What an attempt does with integer overflow.
@@ -551,32 +184,40 @@ pub fn run(
     system: &System<'_>,
     terms: Terms,
     goals: &[Goal<'_>],
-    literals: &BTreeSet<u64>,
     overflow: Overflow,
-    level: Level,
+    plan: &Plan,
+    refuted: &BTreeMap<usize, Failure>,
     meter: &Meter,
 ) -> Result<(Outcome, Terms), Halt> {
     let names = Names::new(system);
-    let mut search = Search { system, terms, goals, meter, names, solvers: Mutex::new(Vec::new()) };
-    let outcome = search.go(literals, overflow, level)?;
+    let mut search = Search { system, terms, goals, meter, names, solvers: Mutex::new(Vec::new()), reached: Vec::new() };
+    let outcome = search.go(overflow, plan, refuted.clone())?;
     Ok((outcome, search.terms))
 }
 
 /// One instance of a guess, by the positions at which it speaks.
-struct Fact {
+struct Check {
     guess: usize,
     also: Option<(usize, u64)>,
     holds: T,
 }
 
 impl Search<'_, '_> {
-    fn go(&mut self, literals: &BTreeSet<u64>, overflow: Overflow, level: Level) -> Result<Outcome, Halt> {
+    fn go(&mut self, overflow: Overflow, plan: &Plan, mut failures: BTreeMap<usize, Failure>) -> Result<Outcome, Halt> {
         let system = self.system;
-        let mut pool = if level.given { Vec::new() } else { guesses(&mut self.terms, system, literals, level) };
-        let mut failures = BTreeMap::new();
-        if !level.given {
-            self.simulate(&mut pool, &mut failures)?;
-        }
+        let pool = match &plan.source {
+            Source::Plain => {
+                let mut pool = plain::guesses(&self.terms, system);
+                self.walk(FEW, &mut failures)?;
+                self.unrefuted(&mut pool)?;
+                pool
+            }
+            Source::Given(facts) => facts.clone(),
+            Source::Search => {
+                self.walk(MANY, &mut failures)?;
+                if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures)? } else { Vec::new() }
+            }
+        };
         let cases = self.cases(&pool, overflow)?;
         let start = self.start(&pool, overflow)?;
         let mut alive: Vec<bool> = vec![true; pool.len()];
@@ -586,7 +227,7 @@ impl Search<'_, '_> {
         loop {
             self.settle(&start, &cases, &mut alive, &proving)?;
             let names = std::mem::take(&mut self.names);
-            let broken = self.broken(&start, &cases, &alive, &proving, Some((&names, level.explain)));
+            let broken = self.broken(&start, &cases, &alive, &proving, Some((&names, plan.explain)));
             self.names = names;
             let broken = broken?;
             if broken.is_empty() {
@@ -596,15 +237,14 @@ impl Search<'_, '_> {
                 proving[g] = false;
                 failures.insert(g, Failure { round, ..failure });
             }
-            if !level.explain && failures.keys().any(|g| !self.goals[*g].helper) {
-                return Ok(Outcome { failures, helpers: 0, open: BTreeSet::new(), facts: None });
+            if !plan.explain && failures.keys().any(|g| !self.goals[*g].helper) {
+                return Ok(Outcome { failures, helpers: Vec::new(), open: BTreeSet::new(), facts: None });
             }
             round += 1;
         }
         let open = self.open(&start, &cases, &alive, &proving)?;
-        let helpers = alive.iter().filter(|a| **a).count();
         let complete = failures.keys().all(|g| self.goals[*g].helper);
-        let facts = if level.reduce && complete {
+        let facts = if plan.reduce && complete {
             let names = std::mem::take(&mut self.names);
             let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open };
             let facts = reduce::facts(self, &names, &kept);
@@ -616,7 +256,17 @@ impl Search<'_, '_> {
         } else {
             None
         };
+        let helpers = pool.into_iter().zip(alive).filter(|(_, alive)| *alive).map(|(fact, _)| fact).collect();
         Ok(Outcome { failures, helpers, open, facts })
+    }
+
+    fn directed(&mut self, overflow: Overflow, failures: &BTreeMap<usize, Failure>) -> Result<Vec<Fact>, Halt> {
+        let (start, steps) = (self.start(&[], overflow)?, self.cases(&[], overflow)?);
+        let proving = (0..self.goals.len()).map(|g| !failures.contains_key(&g)).collect();
+        self.terms.short = true;
+        let found = directed::Directed::new(self, start, steps, proving).and_then(directed::Directed::facts);
+        self.terms.short = false;
+        found
     }
 
     /// An empty set of instances would make every claim hold.
@@ -629,7 +279,12 @@ impl Search<'_, '_> {
         if verdict == Verdict::Unsat { Err(Halt::Failed("no parameters satisfy the model's constraints".into())) } else { Ok(()) }
     }
 
-    fn cases(&mut self, pool: &[Guess], overflow: Overflow) -> Result<Vec<Case>, Halt> {
+    /// Cells about which nothing is known: a fact proved at them holds at every cell.
+    fn cells(&mut self) -> Vec<T> {
+        (0..QUANTIFIED).map(|k| self.terms.fresh(&format!("cell{k}"), Sort::Scalar(Scalar::Bv(64)))).collect()
+    }
+
+    fn cases(&mut self, pool: &[Fact], overflow: Overflow) -> Result<Vec<Case>, Halt> {
         let system = self.system;
         let mut out = Vec::new();
         for step in &system.transitions {
@@ -652,13 +307,15 @@ impl Search<'_, '_> {
             let mut roots: Vec<T> = claims.iter().flatten().copied().collect();
             roots.extend(&given);
             for v in view(&self.terms, &step.next).arrays.values() {
-                roots.push(v.0);
+                roots.extend(words(v));
             }
             let mut at: Vec<T> = self.terms.indexes(&roots).into_iter().filter(|t| self.terms.width(*t) == 64).collect();
             at.extend(system.state.slots.iter().map(|s| s.index));
             at.sort_unstable();
             at.dedup();
             at.truncate(40);
+            let fresh = self.cells();
+            at.extend(&fresh);
             let mut known = Vec::new();
             for goal in self.goals {
                 known.push(if goal.step {
@@ -675,11 +332,12 @@ impl Search<'_, '_> {
             let terms = &mut self.terms;
             out.push(Case {
                 given,
-                before: pool.iter().map(|g| all_instances(terms, system, &before, g)).collect(),
-                after: pool.iter().map(|g| all_instances(terms, system, &after, g)).collect(),
+                before: pool.iter().map(|g| all_instances(terms, system, &before, g, &at)).collect(),
+                after: pool.iter().map(|g| all_instances(terms, system, &after, g, &fresh)).collect(),
                 claims,
                 known,
                 spilled,
+                at,
             });
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
@@ -711,7 +369,7 @@ impl Search<'_, '_> {
         self.terms.and(&all)
     }
 
-    fn start(&mut self, pool: &[Guess], overflow: Overflow) -> Result<Case, Halt> {
+    fn start(&mut self, pool: &[Fact], overflow: Overflow) -> Result<Case, Halt> {
         let system = self.system;
         let mut given = system.shape.clone();
         given.extend(&system.starts);
@@ -728,14 +386,16 @@ impl Search<'_, '_> {
             });
         }
         let after = view(&self.terms, &system.init);
+        let fresh = self.cells();
         let terms = &mut self.terms;
         Ok(Case {
             given,
             before: vec![None; pool.len()],
-            after: pool.iter().map(|g| all_instances(terms, system, &after, g)).collect(),
+            after: pool.iter().map(|g| all_instances(terms, system, &after, g, &fresh)).collect(),
             claims,
             known: vec![None; self.goals.len()],
             spilled,
+            at: fresh,
         })
     }
 
@@ -1003,166 +663,52 @@ impl Search<'_, '_> {
     }
 
     /// Runs small instances and discards every guess that a reached state contradicts.
-    fn simulate(&mut self, pool: &mut Vec<Guess>, failures: &mut BTreeMap<usize, Failure>) -> Result<(), Halt> {
+    fn unrefuted(&mut self, pool: &mut Vec<Fact>) -> Result<(), Halt> {
         let system = self.system;
         let now = view(&self.terms, &system.state);
-        let mut facts: HashMap<Option<(usize, u64)>, Vec<Fact>> = HashMap::new();
+        let mut facts: HashMap<Option<(usize, u64)>, Vec<Check>> = HashMap::new();
         let mut kept = 0;
+        let cells: Vec<T> = (0..CELLS).map(|k| self.terms.bv(64, k)).collect();
         pool.retain(|g| {
-            let bare = Guess { who: g.who.clone(), at: vec![None; g.at.len()], atom: g.atom.clone() };
-            let picks = instances(system, &g.who);
-            let Some(all) = picks.iter().map(|p| stated(&mut self.terms, system, &now, &bare, p)).collect::<Option<Vec<T>>>() else {
-                return false;
-            };
+            let (places, rest): (Vec<Atom>, Vec<Atom>) = g.any.iter().cloned().partition(|a| matches!(a, Atom::Here(_, _, false)));
+            let bare = Fact { any: rest, ..g.clone() };
+            let Some(all) = all_instances(&mut self.terms, system, &now, &bare, &cells) else { return false };
             if all.iter().all(|t| self.terms.as_bool(*t) == Some(true)) {
                 return false;
             }
-            for (picked, holds) in picks.iter().zip(all) {
-                let mut at = picked.iter().zip(&g.at).filter_map(|(slot, at)| Some((*slot, (*at)?)));
+            let picks = choices(system, &g.who);
+            let each = all.len() / picks.len().max(1);
+            for (n, holds) in all.into_iter().enumerate() {
+                let mut at = places.iter().filter_map(|a| if let Atom::Here(role, at, _) = a { Some((picks[n / each][*role], *at)) } else { None });
                 let first = at.next();
-                facts.entry(first).or_default().push(Fact { guess: kept, also: at.next(), holds });
+                facts.entry(first).or_default().push(Check { guess: kept, also: at.next(), holds });
             }
             kept += 1;
             true
         });
-        let real = system.world.weak.is_empty();
-        let reason = if real { "a run reaches a state that violates it" } else { "it fails if a read weaker than `seqcst` returns any value" };
-        let mut claims = Vec::new();
-        for goal in self.goals {
-            claims.push(if goal.step {
-                None
-            } else {
-                let c = self.stated_by(&system.state, None, goal)?;
-                let mut either: Vec<T> = if goal.helper { Vec::new() } else { c.overflows.iter().map(|s| s.when).collect() };
-                either.push(c.holds);
-                Some(self.terms.or(&either))
-            });
-        }
-        let leaves = |v: &View, state: &State| -> Vec<Option<T>> {
-            let mut out: Vec<Option<T>> = Vec::new();
-            out.extend(now.globals.keys().map(|k| v.globals.get(k).map(|l| l.0)));
-            out.extend(now.arrays.keys().map(|k| v.arrays.get(k).map(|l| l.0)));
-            for (k, slot) in now.slots.iter().enumerate() {
-                out.push(Some(state.slots[k].pc));
-                out.extend(slot.2.keys().map(|n| v.slots[k].2.get(n).map(|l| l.0)));
-            }
-            out
-        };
-        let vars = leaves(&now, &system.state);
-        let first = leaves(&view(&self.terms, &system.init), &system.init);
-        let steps: Vec<(&Transition, Vec<Option<T>>)> = system
-            .transitions
-            .iter()
-            .chain(&system.mirrored)
-            .map(|s| (s, leaves(&view(&self.terms, &s.next), &s.next)))
-            .collect();
         let mut keep = vec![true; kept];
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let mut roll = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
+        let mut memo = Memo::new(self.terms.len());
+        let mut pick = |sort: Sort| match sort {
+            Sort::Array(_) => Value::Words(BTreeMap::new(), 0),
+            Sort::Scalar(_) => Value::Word(0),
         };
-        let mut spent = 0;
-        for round in 0..8u64 {
-            let mut fixed = Env::default();
-            for (n, (_, t, given)) in system.params.iter().enumerate() {
-                let v = match (round, given) {
-                    (0, Some(v)) => *v,
-                    _ => (round + n as u64) % 4 + 1,
-                };
-                fixed.insert(*t, Value::Word(v));
-            }
-            let mut pick = |sort: Sort| match sort {
-                Sort::Scalar(Scalar::Bool) => Value::Word(roll() & 1),
-                Sort::Scalar(_) => Value::Word(roll() % 4),
-                Sort::Array(_) => Value::Words(BTreeMap::new(), roll() % 2),
+        for env in &self.reached {
+            memo.clear();
+            env.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
+            let places: Vec<u64> = system.state.slots.iter().map(|s| Known::get(env, s.pc).map_or(0, Value::word)).collect();
+            let mut apply = |checks: Option<&Vec<Check>>| {
+                for fact in checks.into_iter().flatten() {
+                    let here = fact.also.is_none_or(|(slot, at)| places[slot] == at);
+                    if keep[fact.guess] && here && self.terms.value(fact.holds, &mut memo, &mut pick).word() == 0 {
+                        keep[fact.guess] = false;
+                    }
+                }
             };
-            let terms = &self.terms;
-            let mut counts: BTreeMap<usize, u64> = BTreeMap::new();
-            for slot in &system.state.slots {
-                let shape = &system.world.procs[slot.set];
-                if shape.symbolic {
-                    let (lo, hi) = (terms.value(shape.lo, &mut fixed, &mut pick).word(), terms.value(shape.hi, &mut fixed, &mut pick).word());
-                    let k = counts.entry(slot.set).or_default();
-                    fixed.insert(slot.index, Value::Word(lo.wrapping_add(*k)));
-                    fixed.insert(slot.exists, Value::Word(u64::from(lo.wrapping_add(*k) < hi)));
-                    *k += 1;
-                }
+            apply(facts.get(&None));
+            for (slot, at) in places.iter().enumerate() {
+                apply(facts.get(&Some((slot, *at))));
             }
-            let mut memo = fixed.clone();
-            memo.extend(system.state.slots.iter().map(|s| (s.pc, Value::Word(0))));
-            if system.shape.iter().any(|t| terms.value(*t, &mut memo, &mut pick).word() == 0) {
-                continue;
-            }
-            let start: Vec<Option<Value>> =
-                first.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut pick))).collect();
-            let mut seen: HashSet<String> = HashSet::new();
-            let mut queue = VecDeque::from([start]);
-            let mut taken = 0;
-            while !queue.is_empty() {
-                let at = if taken % 3 == 0 { queue.len() - 1 } else { roll_index(taken, queue.len()) };
-                let Some(state) = queue.remove(at) else { break };
-                if !seen.insert(format!("{state:?}")) {
-                    continue;
-                }
-                taken += 1;
-                spent += 1;
-                if taken > SIMULATED / 4 || spent > SIMULATED {
-                    break;
-                }
-                let mut env = fixed.clone();
-                for (var, v) in vars.iter().zip(&state) {
-                    if let (Some(var), Some(v)) = (var, v) {
-                        env.insert(*var, v.clone());
-                    }
-                }
-                let places: Vec<u64> = system.state.slots.iter().map(|s| env.get(&s.pc).map_or(0, Value::word)).collect();
-                let mut apply = |facts: Option<&Vec<Fact>>| {
-                    for fact in facts.into_iter().flatten() {
-                        let here = fact.also.is_none_or(|(slot, at)| places[slot] == at);
-                        if keep[fact.guess] && here && terms.value(fact.holds, &mut env, &mut pick).word() == 0 {
-                            keep[fact.guess] = false;
-                        }
-                    }
-                };
-                apply(facts.get(&None));
-                for (slot, at) in places.iter().enumerate() {
-                    apply(facts.get(&Some((slot, *at))));
-                }
-                for (g, t) in claims.iter().enumerate() {
-                    if let (Some(t), false) = (t, failures.contains_key(&g)) {
-                        if terms.value(*t, &mut env, &mut pick).word() == 0 {
-                            let example = self.reached(&env);
-                            let values = system.params.iter().map(|(name, t, _)| (name.clone(), fixed.get(t).map_or(0, Value::word))).collect();
-                            failures.insert(g, Failure { round: 0, real, reason: reason.into(), example: Some(example), stuck: None, values });
-                        }
-                    }
-                }
-                let mut work = env.len();
-                for (step, after) in &steps {
-                    for _ in 0..3 {
-                        let mut here = env.clone();
-                        let mut drew = false;
-                        let mut choose = |s: Sort| {
-                            drew = true;
-                            pick(s)
-                        };
-                        let runs = step.when.iter().all(|t| terms.value(*t, &mut here, &mut choose).word() == 1)
-                            && !step.sites.iter().any(|s| s.kind != Kind::Ghost && terms.value(s.when, &mut here, &mut choose).word() == 1);
-                        if runs {
-                            let next = after.iter().map(|t| t.map(|t| terms.value(t, &mut here, &mut choose))).collect();
-                            queue.push_back(next);
-                        }
-                        work += here.len();
-                        if !drew {
-                            break;
-                        }
-                    }
-                }
-                self.meter.charge(work as u64)?;
-            }
+            self.meter.charge(memo.work())?;
         }
         let mut k = 0;
         pool.retain(|_| {
@@ -1177,8 +723,4 @@ impl Search<'_, '_> {
         let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| self.terms.value(t, &mut known, &mut |_| Value::Word(0)).word());
         format!("    the state\n        {}", lines.join("\n        "))
     }
-}
-
-fn roll_index(n: usize, len: usize) -> usize {
-    n.wrapping_mul(2_654_435_761) % len
 }

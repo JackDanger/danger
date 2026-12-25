@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use super::super::eval::{Kind, Val};
-use super::super::infer::{view, View};
+use super::super::facts::{view, View};
 use super::super::steps::{System, Transition};
 use super::super::term::{Env, Scalar, Sort, Terms, Value, T};
 use super::stuck;
@@ -46,10 +46,11 @@ struct Node {
 fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Option<T>> {
     let mut out: Vec<Option<T>> = Vec::new();
     out.extend(like.globals.keys().map(|k| v.globals.get(k).map(|l| l.0)));
-    out.extend(like.arrays.keys().map(|k| v.arrays.get(k).map(|l| l.0)));
+    let whole = v.whole();
+    out.extend(like.whole().keys().map(|k| whole.get(k).map(|l| l.0)));
     for (k, slot) in like.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
-        out.extend(slot.2.keys().map(|n| v.slots[k].2.get(n).map(|l| l.0)));
+        out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
     }
     out
 }

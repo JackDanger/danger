@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use super::super::infer::{view, Shape, View};
+use super::super::facts::{view, Shape, View};
 use super::super::solver::{number, Halt, Meter, Solver, Verdict};
 use super::super::steps::{System, Transition};
 use super::super::term::{Terms, BOOL, T};
@@ -99,7 +99,7 @@ impl Reader<'_, '_> {
             }
             Name::Local(slot, name) => {
                 let who = self.process(terms, *slot);
-                when.extend(guards(name, |n| local(&who, n), |n| now.slots[*slot].2.contains_key(n)));
+                when.extend(guards(name, |n| local(&who, n), |n| now.slots[*slot].locals.contains_key(n)));
                 local(&who, name)
             }
             Name::Index(slot) => self.names.role(self.roles.get(slot).copied().unwrap_or(0)).to_owned(),
@@ -173,7 +173,7 @@ fn scalars(system: &System<'_>, now: &View) -> Vec<Leaf> {
         if system.world.procs[system.state.slots[k].set].symbolic {
             out.push(Leaf { name: Name::Index(k), t: index, shape: Shape::Int(64, false) });
         }
-        for (name, (t, shape)) in slot.2.iter().filter(|(_, l)| l.0 != index) {
+        for (name, (t, shape)) in slot.locals.iter().filter(|(_, l)| l.0 != index) {
             out.push(Leaf { name: Name::Local(k, name.clone()), t: *t, shape: *shape });
         }
     }
@@ -184,7 +184,7 @@ fn scalars(system: &System<'_>, now: &View) -> Vec<Leaf> {
 fn meaningful(leaf: &Leaf, values: &BTreeMap<T, u64>, now: &View) -> bool {
     let (name, leaves) = match &leaf.name {
         Name::Global(name) => (name, &now.globals),
-        Name::Local(slot, name) => (name, &now.slots[*slot].2),
+        Name::Local(slot, name) => (name, &now.slots[*slot].locals),
         _ => return true,
     };
     let is = |n: String| leaves.get(&n).map(|l| values.get(&l.0).copied().unwrap_or(1) == 1);
@@ -367,18 +367,19 @@ pub fn explain(
 ) -> Result<Option<Stuck>, Halt> {
     let state_now = if step.is_some() { &system.state } else { &system.init };
     let now = view(terms, state_now);
+    let arrays = now.whole();
     let next = step.map(|s| view(terms, &s.next));
     let mut leaves = scalars(system, &now);
     let mut roots = given.to_vec();
     roots.push(claim);
     let known: BTreeSet<T> = {
         let state = state_now.slots.iter().flat_map(|s| [s.pc, s.exists, s.index]);
-        leaves.iter().map(|l| l.t).chain(state).chain(now.arrays.values().map(|a| a.0)).collect()
+        leaves.iter().map(|l| l.t).chain(state).chain(arrays.values().map(|a| a.0)).collect()
     };
     let inputs: Vec<T> = terms.constants(&roots).into_iter().filter(|t| !known.contains(t)).collect();
     let scalar = |t: &T| matches!(terms.sort(*t), super::super::term::Sort::Scalar(_));
     let inputs: Vec<T> = inputs.into_iter().filter(scalar).collect();
-    let indexes: Vec<T> = if now.arrays.is_empty() { Vec::new() } else { terms.indexes(&roots).into_iter().filter(|t| terms.width(*t) == 64).collect() };
+    let indexes: Vec<T> = if arrays.is_empty() { Vec::new() } else { terms.indexes(&roots).into_iter().filter(|t| terms.width(*t) == 64).collect() };
 
     z3.reset()?;
     let mut declared = HashSet::new();
@@ -404,11 +405,11 @@ pub fn explain(
         values.insert(*t, v);
     }
     let mut elements = Vec::new();
-    for (array, (words, shape)) in &now.arrays {
+    for (array, (words, shape)) in &arrays {
         let ats: BTreeSet<u64> = indexes.iter().map(|t| values[t]).collect();
         for at in ats {
             let index = terms.bv(64, at);
-            elements.push(Leaf { name: Name::Element(array.clone(), at), t: terms.select(*words, index), shape: *shape });
+            elements.push(Leaf { name: Name::Element((*array).to_owned(), at), t: terms.select(*words, index), shape: *shape });
         }
     }
     if !elements.is_empty() {
@@ -428,7 +429,7 @@ pub fn explain(
             .collect();
         leaves.extend(elements);
         for (array, index, shape, v) in held {
-            let t = terms.select(now.arrays[&array].0, index.t);
+            let t = terms.select(arrays[array.as_str()].0, index.t);
             values.insert(t, v);
             leaves.push(Leaf { name: Name::Held(array, Box::new(index)), t, shape });
         }
@@ -545,8 +546,8 @@ fn changed(now: &View, next: &View) -> Vec<(Leaf, T)> {
         }
     }
     for (k, (slot, new)) in now.slots.iter().zip(&next.slots).enumerate() {
-        for (name, (t, shape)) in &slot.2 {
-            if let Some((new, _)) = new.2.get(name).filter(|n| n.0 != *t) {
+        for (name, (t, shape)) in &slot.locals {
+            if let Some((new, _)) = new.locals.get(name).filter(|n| n.0 != *t) {
                 out.push((Leaf { name: Name::Local(k, name.clone()), t: *t, shape: *shape }, *new));
             }
         }

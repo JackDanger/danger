@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::super::eval::Kind;
-use super::super::infer::{Case, Guess, Search};
+use super::super::facts::Fact;
+use super::super::infer::{Case, Search};
 use super::super::solver::{Halt, Solver, Verdict};
 use super::super::term::T;
 use super::clause::merged;
@@ -12,7 +13,7 @@ use super::written::{self, Names};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Item {
-    Guess(usize),
+    Fact(usize),
     Goal(usize),
 }
 
@@ -29,7 +30,7 @@ struct Need<'k> {
 pub struct Kept<'k> {
     pub start: &'k Case,
     pub cases: &'k [Case],
-    pub pool: &'k [Guess],
+    pub pool: &'k [Fact],
     pub alive: &'k [bool],
     pub proving: &'k [bool],
     pub open: &'k BTreeSet<(u32, Kind)>,
@@ -45,8 +46,8 @@ impl Kept<'_> {
 pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Result<BTreeMap<usize, Vec<String>>, Halt> {
     let claims: Vec<usize> = (0..search.goals.len()).filter(|g| !search.goals[*g].helper).collect();
     let mut text: BTreeMap<Item, String> = BTreeMap::new();
-    for (k, guess) in kept.pool.iter().enumerate().filter(|(k, _)| kept.alive[*k]) {
-        text.extend(written::guess(&mut search.terms, search.system, names, guess).map(|t| (Item::Guess(k), t)));
+    for (k, fact) in kept.pool.iter().enumerate().filter(|(k, _)| kept.alive[*k]) {
+        text.extend(written::fact(&search.terms, search.system, names, fact).map(|t| (Item::Fact(k), t)));
     }
     for (g, goal) in search.goals.iter().enumerate().filter(|(g, goal)| kept.proving[*g] && goal.helper) {
         text.insert(Item::Goal(g), goal.name.to_owned());
@@ -160,7 +161,7 @@ fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from:
         for case in kept.all() {
             for item in &fresh {
                 let mut shown: Vec<T> = match item {
-                    Item::Guess(k) => case.after[*k].clone().unwrap_or_default(),
+                    Item::Fact(k) => case.after[*k].clone().unwrap_or_default(),
                     Item::Goal(g) => case.claims[*g].into_iter().collect(),
                 };
                 shown.retain(|t| search.terms.as_bool(*t) != Some(true));
@@ -179,7 +180,7 @@ fn assumed(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>) -> V
     let mut out: Vec<(Item, T)> = Vec::new();
     for item in from {
         match item {
-            Item::Guess(k) => {
+            Item::Fact(k) => {
                 out.extend(case.before[*k].iter().flatten().map(|t| (*item, *t)));
                 if matches!(need.owner, Some(Item::Goal(_))) {
                     out.extend(case.after[*k].iter().flatten().map(|t| (*item, *t)));

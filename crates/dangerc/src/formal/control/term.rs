@@ -33,6 +33,8 @@ pub struct Terms {
     nodes: Vec<(Node, Sort)>,
     known: HashMap<(Node, Sort), T>,
     names: Vec<(T, String)>,
+    /// Whether scripts have [`SHORT`] words in place of long ones. No proof may come of those.
+    pub short: bool,
 }
 
 pub const BOOL: Sort = Sort::Scalar(Scalar::Bool);
@@ -46,21 +48,54 @@ pub fn signed(width: u32, value: u64) -> i64 {
     ((value << shift) as i64) >> shift
 }
 
-fn scalar_text(sort: Scalar) -> String {
-    match sort {
-        Scalar::Bool => "Bool".into(),
-        Scalar::Bv(w) => format!("(_ BitVec {w})"),
-    }
+/// The width of long words in a script that only guides a search.
+pub const SHORT: u32 = 8;
+
+fn shorter(width: u32) -> u32 {
+    if width > 16 { SHORT } else { width }
 }
 
-fn sort_text(sort: Sort) -> String {
-    match sort {
-        Sort::Scalar(s) => scalar_text(s),
-        Sort::Array(s) => format!("(Array (_ BitVec 64) {})", scalar_text(s)),
+/// The short word that plays the part of a long one: its low bits, but the bounds stay bounds.
+fn shortened(width: u32, value: u64) -> u64 {
+    let half = 1 << (SHORT - 1);
+    match shorter(width) {
+        w if w == width => value,
+        _ if value == 1 << (width - 1) => half,
+        _ if value == (1 << (width - 1)) - 1 => half - 1,
+        _ => value & mask(SHORT),
     }
 }
 
 impl Terms {
+    fn sort_text(&self, sort: Sort) -> String {
+        let width = |w: u32| if self.short { shorter(w) } else { w };
+        let scalar = |s: Scalar| match s {
+            Scalar::Bool => "Bool".to_owned(),
+            Scalar::Bv(w) => format!("(_ BitVec {})", width(w)),
+        };
+        match sort {
+            Sort::Scalar(s) => scalar(s),
+            Sort::Array(s) => format!("(Array (_ BitVec {}) {})", width(64), scalar(s)),
+        }
+    }
+
+    /// An operation as a script writes it. None for a resize that changes nothing there.
+    fn op_text(&self, op: &str, args: &[T], sort: Sort) -> Option<String> {
+        let (true, Sort::Scalar(Scalar::Bv(to)), true) = (self.short, sort, op.starts_with("(_ ")) else { return Some(op.to_owned()) };
+        let (from, to) = (shorter(self.width(args[0])), shorter(to));
+        match from.cmp(&to) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(format!("(_ extract {} 0)", to - 1)),
+            std::cmp::Ordering::Less if op.starts_with("(_ sign") => Some(format!("(_ sign_extend {})", to - from)),
+            std::cmp::Ordering::Less => Some(format!("(_ zero_extend {})", to - from)),
+        }
+    }
+
+    /// The word of `width` bits that a script's value stands for.
+    pub fn lengthened(&self, width: u32, is_signed: bool, value: u64) -> u64 {
+        if self.short && is_signed && shorter(width) < width { signed(SHORT, value) as u64 & mask(width) } else { value }
+    }
+
     fn add(&mut self, node: Node, sort: Sort) -> T {
         let key = (node, sort);
         if let Some(&t) = self.known.get(&key) {
@@ -302,6 +337,51 @@ impl Terms {
         self.add(Node::App("store".into(), vec![array, index, value]), sort)
     }
 
+    /// The operation at `t` and what it applies to.
+    pub fn applied(&self, t: T) -> Option<(&str, &[T])> {
+        if let Node::App(op, args) = &self.nodes[t as usize].0 { Some((op, args)) } else { None }
+    }
+
+    pub fn is_word(&self, t: T) -> bool {
+        matches!(self.sort(t), Sort::Scalar(Scalar::Bv(_)))
+    }
+
+    pub fn is_array(&self, t: T) -> bool {
+        matches!(self.sort(t), Sort::Array(_))
+    }
+
+    /// The constants that `t` depends on.
+    pub fn free(&self, t: T) -> Vec<T> {
+        let (mut seen, mut out, mut stack) = (HashSet::new(), Vec::new(), vec![t]);
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            match &self.nodes[t as usize].0 {
+                Node::Var(_) => out.push(t),
+                Node::App(_, args) => stack.extend(args),
+                Node::Constant(v) => stack.push(*v),
+                Node::Lambda(_, body) => stack.push(*body),
+                _ => {}
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// What the program takes remainders by.
+    pub fn divisors(&self) -> Vec<T> {
+        let mut out: Vec<T> = Vec::new();
+        for (node, _) in &self.nodes {
+            if let Node::App(op, args) = node {
+                if op == "bvurem" && !out.contains(&args[1]) {
+                    out.push(args[1]);
+                }
+            }
+        }
+        out
+    }
+
     /// Every index that some `select` below `roots` reads.
     pub fn indexes(&self, roots: &[T]) -> Vec<T> {
         let mut seen = HashSet::new();
@@ -361,13 +441,13 @@ impl Terms {
 
     pub fn inline(&self, t: T) -> String {
         match &self.nodes[t as usize].0 {
-            Node::App(op, args) => {
-                let args: Vec<String> = args.iter().map(|&a| self.inline(a)).collect();
-                format!("({op} {})", args.join(" "))
+            Node::App(op, raw) => {
+                let args: Vec<String> = raw.iter().map(|&a| self.inline(a)).collect();
+                self.op_text(op, raw, self.sort(t)).map_or_else(|| args[0].clone(), |op| format!("({op} {})", args.join(" ")))
             }
-            Node::Constant(v) => format!("((as const {}) {})", sort_text(self.sort(t)), self.inline(*v)),
+            Node::Constant(v) => format!("((as const {}) {})", self.sort_text(self.sort(t)), self.inline(*v)),
             Node::Lambda(bound, body) => {
-                format!("(lambda (({} {})) {})", self.inline(*bound), sort_text(self.sort(*bound)), self.inline(*body))
+                format!("(lambda (({} {})) {})", self.inline(*bound), self.sort_text(self.sort(*bound)), self.inline(*body))
             }
             _ => self.text(t),
         }
@@ -377,6 +457,7 @@ impl Terms {
     pub fn text(&self, t: T) -> String {
         match &self.nodes[t as usize].0 {
             Node::Bool(b) => b.to_string(),
+            Node::Bv(w, v) if self.short => format!("(_ bv{} {})", shortened(*w, *v), shorter(*w)),
             Node::Bv(w, v) => format!("(_ bv{v} {w})"),
             Node::Var(name) => name.clone(),
             _ => format!("t{t}"),
@@ -413,13 +494,14 @@ impl Terms {
                 continue;
             }
             match node {
-                Node::Var(name) => writeln!(out, "(declare-const {name} {})", sort_text(*sort)).unwrap(),
+                Node::Var(name) => writeln!(out, "(declare-const {name} {})", self.sort_text(*sort)).unwrap(),
                 Node::App(op, args) => {
-                    let args: Vec<String> = args.iter().map(|&a| self.text(a)).collect();
-                    writeln!(out, "(define-fun t{t} () {} ({op} {}))", sort_text(*sort), args.join(" ")).unwrap();
+                    let texts: Vec<String> = args.iter().map(|&a| self.text(a)).collect();
+                    let value = self.op_text(op, args, *sort).map_or_else(|| texts[0].clone(), |op| format!("({op} {})", texts.join(" ")));
+                    writeln!(out, "(define-fun t{t} () {} {value})", self.sort_text(*sort)).unwrap();
                 }
                 Node::Constant(_) | Node::Lambda(..) => {
-                    writeln!(out, "(define-fun t{t} () {} {})", sort_text(*sort), self.inline(t)).unwrap();
+                    writeln!(out, "(define-fun t{t} () {} {})", self.sort_text(*sort), self.inline(t)).unwrap();
                 }
                 Node::Bool(_) | Node::Bv(..) => {}
             }
@@ -502,6 +584,67 @@ impl std::hash::Hasher for ByNumber {
 
 pub type Env = HashMap<T, Value, std::hash::BuildHasherDefault<ByNumber>>;
 
+/// What an evaluation knows of each term.
+pub trait Known {
+    fn get(&self, t: T) -> Option<&Value>;
+    fn put(&mut self, t: T, v: Value);
+}
+
+impl Known for Env {
+    fn get(&self, t: T) -> Option<&Value> {
+        HashMap::get(self, &t)
+    }
+
+    fn put(&mut self, t: T, v: Value) {
+        self.insert(t, v);
+    }
+}
+
+/// Values by term number, for many evaluations in a row.
+pub struct Memo {
+    values: Vec<Option<Value>>,
+    set: Vec<T>,
+    done: u64,
+}
+
+impl Memo {
+    pub fn new(terms: usize) -> Self {
+        Memo { values: vec![None; terms], set: Vec::new(), done: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        self.back(0);
+    }
+
+    pub fn mark(&self) -> usize {
+        self.set.len()
+    }
+
+    /// Forgets what came after `mark`.
+    pub fn back(&mut self, mark: usize) {
+        for t in self.set.drain(mark..) {
+            self.values[t as usize] = None;
+        }
+    }
+
+    /// The values found since the last call.
+    pub fn work(&mut self) -> u64 {
+        std::mem::take(&mut self.done)
+    }
+}
+
+impl Known for Memo {
+    fn get(&self, t: T) -> Option<&Value> {
+        self.values[t as usize].as_ref()
+    }
+
+    fn put(&mut self, t: T, v: Value) {
+        self.done += 1;
+        self.values[t as usize] = Some(v);
+        self.set.push(t);
+    }
+}
+
 const SAMPLED_INDEXES: u64 = 64;
 
 impl Terms {
@@ -510,8 +653,8 @@ impl Terms {
     }
 
     /// The value of `t` where `known` gives each constant. `pick` chooses a constant it lacks.
-    pub fn value(&self, t: T, known: &mut Env, pick: &mut dyn FnMut(Sort) -> Value) -> Value {
-        if let Some(v) = known.get(&t) {
+    pub fn value<K: Known>(&self, t: T, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> Value {
+        if let Some(v) = known.get(t) {
             return v.clone();
         }
         let (node, sort) = &self.nodes[t as usize];
@@ -524,7 +667,7 @@ impl Terms {
                 let mut free = HashSet::new();
                 self.variables(*body, &mut free);
                 let base: Env =
-                    free.iter().filter_map(|v| known.get(v).map(|value| (*v, value.clone()))).collect();
+                    free.iter().filter_map(|v| known.get(*v).map(|value| (*v, value.clone()))).collect();
                 let words = (0..SAMPLED_INDEXES).map(|k| {
                     let mut here = base.clone();
                     here.insert(*bound, Value::Word(k));
@@ -534,16 +677,16 @@ impl Terms {
             }
             Node::App(op, args) => self.apply(op, args, *sort, known, pick),
         };
-        known.insert(t, v.clone());
+        known.put(t, v.clone());
         v
     }
 
-    fn apply(
+    fn apply<K: Known>(
         &self,
         op: &str,
         args: &[T],
         sort: Sort,
-        known: &mut Env,
+        known: &mut K,
         pick: &mut dyn FnMut(Sort) -> Value,
     ) -> Value {
         match op {

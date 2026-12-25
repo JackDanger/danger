@@ -1,0 +1,431 @@
+//! Helper facts: what the search guesses and the solver certifies.
+//!
+//! A fact is a clause over every choice of distinct processes and array cells.
+
+use std::collections::BTreeMap;
+
+use super::eval::{State, Ty, Val};
+use super::steps::{tally, System};
+use super::term::{signed, Terms, T};
+
+/// The processes one name in a fact stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Who {
+    Slot(usize),
+    /// Any member of the set, other than those that the fact's other names stand for.
+    Any(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Word {
+    /// A scalar, or a part of a compound value by its path.
+    Global(String),
+    Local(usize, String),
+    /// The array cell that a quantified name stands for.
+    Cell(usize),
+    /// An element of the array whose path has `[]` where the index goes.
+    At(String, Box<Word>),
+    Number(u64),
+    Param(String),
+    Op(Arith, Box<Word>, Box<Word>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Arith {
+    Plus,
+    Rem,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Order {
+    Eq,
+    Ne,
+    Le,
+    Ge,
+    Lt,
+    Gt,
+}
+
+pub const ORDERS: [Order; 6] = [Order::Eq, Order::Ne, Order::Le, Order::Ge, Order::Lt, Order::Gt];
+
+impl Order {
+    pub fn negated(self) -> Self {
+        match self {
+            Order::Eq => Order::Ne,
+            Order::Ne => Order::Eq,
+            Order::Le => Order::Gt,
+            Order::Ge => Order::Lt,
+            Order::Lt => Order::Ge,
+            Order::Gt => Order::Le,
+        }
+    }
+
+    pub fn holds(self, a: u64, b: u64, shape: Shape) -> bool {
+        let order = match shape {
+            Shape::Int(w, true) => signed(w, a).cmp(&signed(w, b)),
+            _ => a.cmp(&b),
+        };
+        match self {
+            Order::Eq => order.is_eq(),
+            Order::Ne => order.is_ne(),
+            Order::Le => order.is_le(),
+            Order::Ge => order.is_ge(),
+            Order::Lt => order.is_lt(),
+            Order::Gt => order.is_gt(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Atom {
+    /// The process is at the location, or is not.
+    Here(usize, u64, bool),
+    Is(Word, bool),
+    Compare(Order, Word, Word),
+    /// The word is its first value plus what each process added.
+    Total(String),
+}
+
+impl Word {
+    fn renumber(&mut self, role: &[usize]) {
+        match self {
+            Word::Local(k, _) => *k = role[*k],
+            Word::At(_, index) => index.renumber(role),
+            Word::Op(_, a, b) => {
+                a.renumber(role);
+                b.renumber(role);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Atom {
+    fn renumber(&mut self, role: &[usize]) {
+        match self {
+            Atom::Here(k, ..) => *k = role[*k],
+            Atom::Is(w, _) => w.renumber(role),
+            Atom::Compare(_, a, b) => {
+                a.renumber(role);
+                b.renumber(role);
+            }
+            Atom::Total(_) => {}
+        }
+    }
+}
+
+/// At least one atom holds, for every choice of processes and cells.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fact {
+    pub who: Vec<Who>,
+    /// The array that each quantified cell belongs to.
+    pub cells: Vec<String>,
+    pub any: Vec<Atom>,
+}
+
+impl Fact {
+    /// The one form of a fact: single processes in order, then the quantified ones as given.
+    pub fn new(who: Vec<Who>, cells: Vec<String>, mut any: Vec<Atom>) -> Self {
+        let mut order: Vec<usize> = (0..who.len()).collect();
+        order.sort_by_key(|k| who[*k]);
+        if order.iter().enumerate().any(|(new, old)| new != *old) {
+            let mut role = vec![0; who.len()];
+            for (new, old) in order.iter().enumerate() {
+                role[*old] = new;
+            }
+            any.iter_mut().for_each(|a| a.renumber(&role));
+        }
+        let who = order.into_iter().map(|k| who[k]).collect();
+        any.sort();
+        any.dedup();
+        Fact { who, cells, any }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Shape {
+    Bool,
+    /// The width, and whether it is signed.
+    Int(u32, bool),
+}
+
+pub type Leaves = BTreeMap<String, (T, Shape)>;
+
+#[derive(Clone, Debug)]
+pub enum Cells {
+    Words { words: T, len: T },
+    Parts(Vec<T>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub cells: Cells,
+    pub shape: Shape,
+}
+
+pub struct SlotView {
+    pub exists: T,
+    pub pc: T,
+    pub locals: Leaves,
+}
+
+/// The scalars of a state by path, and its arrays.
+pub struct View {
+    pub globals: Leaves,
+    pub arrays: BTreeMap<String, Row>,
+    pub slots: Vec<SlotView>,
+}
+
+impl View {
+    /// The arrays that one term holds whole, by the name of the array itself.
+    pub fn whole(&self) -> BTreeMap<&str, (T, Shape)> {
+        let words = |row: &Row| if let Cells::Words { words, .. } = row.cells { Some((words, row.shape)) } else { None };
+        self.arrays.iter().filter_map(|(path, row)| Some((path.strip_suffix("[]")?, words(row)?))).collect()
+    }
+}
+
+type Found<'l> = (&'l mut Leaves, &'l mut Vec<(String, Row)>);
+
+fn flatten(name: &str, v: &Val, (out, arrays): Found<'_>) {
+    match v {
+        Val::Bool(t) => {
+            out.insert(name.to_owned(), (*t, Shape::Bool));
+        }
+        Val::Int { signed, t } => {
+            out.insert(name.to_owned(), (*t, Shape::Int(0, *signed)));
+        }
+        Val::Words { elem, words, len } => {
+            let shape = match elem {
+                Ty::Int(w, signed) => Shape::Int(*w, *signed),
+                _ => Shape::Bool,
+            };
+            arrays.push((format!("{name}[]"), Row { cells: Cells::Words { words: *words, len: *len }, shape }));
+        }
+        Val::Struct(_, fields) => {
+            for (f, v) in fields {
+                flatten(&format!("{name}.{f}"), v, (out, arrays));
+            }
+        }
+        Val::Array(parts) => {
+            for (k, v) in parts.iter().enumerate() {
+                flatten(&format!("{name}[{k}]"), v, (out, arrays));
+            }
+        }
+        Val::Tuple(parts) => {
+            for (k, v) in parts.iter().enumerate() {
+                flatten(&format!("{name}.{k}"), v, (out, arrays));
+            }
+        }
+        Val::Option { some, inner } => {
+            out.insert(format!("{name}.is_some()"), (*some, Shape::Bool));
+            flatten(&format!("{name}.unwrap()"), inner, (out, arrays));
+        }
+        Val::Result { ok, good, bad } => {
+            out.insert(format!("{name}.is_ok()"), (*ok, Shape::Bool));
+            flatten(&format!("{name}.unwrap()"), good, (out, arrays));
+            flatten(&format!("{name}.unwrap_err()"), bad, (out, arrays));
+        }
+        _ => {}
+    }
+}
+
+pub fn view(terms: &Terms, state: &State) -> View {
+    let sized = |terms: &Terms, leaves: &mut Leaves| {
+        for (t, shape) in leaves.values_mut() {
+            if let Shape::Int(w, _) = shape {
+                *w = terms.width(*t);
+            }
+        }
+    };
+    let (mut globals, mut found) = (Leaves::new(), Vec::new());
+    for (name, v) in &state.globals {
+        flatten(name, v, (&mut globals, &mut found));
+    }
+    sized(terms, &mut globals);
+    let mut arrays: BTreeMap<String, Row> = found.into_iter().collect();
+    let mut parts: BTreeMap<String, Vec<(usize, T, Shape)>> = BTreeMap::new();
+    for (path, (t, shape)) in &globals {
+        let Some((base, rest)) = path.split_once('[') else { continue };
+        let Some((at, rest)) = rest.split_once(']') else { continue };
+        if let Ok(at) = at.parse() {
+            parts.entry(format!("{base}[]{rest}")).or_default().push((at, *t, *shape));
+        }
+    }
+    for (path, mut row) in parts {
+        row.sort_by_key(|p| p.0);
+        let whole = row.iter().enumerate().all(|(k, p)| p.0 == k && p.2 == row[0].2);
+        if whole {
+            arrays.insert(path, Row { cells: Cells::Parts(row.iter().map(|p| p.1).collect()), shape: row[0].2 });
+        }
+    }
+    let slots = state
+        .slots
+        .iter()
+        .map(|s| {
+            let mut locals = Leaves::new();
+            for (name, v) in &s.locals {
+                flatten(name, v, (&mut locals, &mut Vec::new()));
+            }
+            sized(terms, &mut locals);
+            SlotView { exists: s.exists, pc: s.pc, locals }
+        })
+        .collect();
+    View { globals, arrays, slots }
+}
+
+/// Where a fact is read: the processes and the cells its names stand for.
+pub struct Reader<'r> {
+    pub system: &'r System<'r>,
+    pub view: &'r View,
+    pub picked: &'r [usize],
+    pub cells: &'r [T],
+}
+
+impl Reader<'_> {
+    fn word(&self, terms: &mut Terms, w: &Word, wanted: Option<Shape>) -> Option<(T, Shape)> {
+        Some(match w {
+            Word::Global(name) => *self.view.globals.get(name)?,
+            Word::Local(role, name) => *self.view.slots[*self.picked.get(*role)?].locals.get(name)?,
+            Word::Cell(k) => (*self.cells.get(*k)?, Shape::Int(64, false)),
+            Word::At(array, index) => {
+                let index = self.word(terms, index, Some(Shape::Int(64, false)))?.0;
+                let row = self.view.arrays.get(array)?;
+                let t = match &row.cells {
+                    Cells::Words { words, .. } => terms.select(*words, index),
+                    Cells::Parts(parts) => {
+                        let mut out = *parts.last()?;
+                        for (k, part) in parts.iter().enumerate().rev().skip(1) {
+                            let k = terms.bv(64, k as u64);
+                            let here = terms.eq(index, k);
+                            out = terms.ite(here, *part, out);
+                        }
+                        out
+                    }
+                };
+                (t, row.shape)
+            }
+            Word::Number(n) => {
+                let Shape::Int(w, signed) = wanted? else { return None };
+                if w < 64 && *n >> w != 0 {
+                    return None;
+                }
+                (terms.bv(w, *n), Shape::Int(w, signed))
+            }
+            Word::Param(name) => match self.system.world.constants.get(name)? {
+                Val::Int { t, signed } => (*t, Shape::Int(terms.width(*t), *signed)),
+                _ => return None,
+            },
+            Word::Op(op, a, b) => {
+                let (a, b, shape) = self.pair(terms, a, b, wanted)?;
+                let op = match op {
+                    Arith::Plus => "bvadd",
+                    Arith::Rem => "bvurem",
+                };
+                (terms.bin(op, a, b), shape)
+            }
+        })
+    }
+
+    fn pair(&self, terms: &mut Terms, a: &Word, b: &Word, wanted: Option<Shape>) -> Option<(T, T, Shape)> {
+        let first = self.word(terms, a, None);
+        let second = self.word(terms, b, first.map(|f| f.1).or(wanted))?;
+        let first = match first {
+            Some(first) => first,
+            None => self.word(terms, a, Some(second.1))?,
+        };
+        (first.1 == second.1).then_some((first.0, second.0, first.1))
+    }
+
+    pub fn atom(&self, terms: &mut Terms, atom: &Atom) -> Option<T> {
+        Some(match atom {
+            Atom::Here(role, at, here) => {
+                let at = terms.bv(16, *at);
+                let same = terms.eq(self.view.slots[*self.picked.get(*role)?].pc, at);
+                if *here { same } else { terms.not(same) }
+            }
+            Atom::Is(w, wanted) => {
+                let (t, shape) = self.word(terms, w, None)?;
+                if shape != Shape::Bool {
+                    return None;
+                }
+                if *wanted { t } else { terms.not(t) }
+            }
+            Atom::Compare(op, a, b) => {
+                let (a, b, shape) = self.pair(terms, a, b, None)?;
+                let (lt, le) = if matches!(shape, Shape::Int(_, true)) { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
+                match op {
+                    Order::Eq => terms.eq(a, b),
+                    Order::Ne => {
+                        let same = terms.eq(a, b);
+                        terms.not(same)
+                    }
+                    Order::Lt => terms.cmp(lt, a, b),
+                    Order::Le => terms.cmp(le, a, b),
+                    Order::Gt => terms.cmp(lt, b, a),
+                    Order::Ge => terms.cmp(le, b, a),
+                }
+            }
+            Atom::Total(name) => {
+                let now = self.view.globals.get(name)?.0;
+                let Val::Int { t: mut sum, .. } = self.system.init.globals.get(name)?.clone() else { return None };
+                for slot in &self.view.slots {
+                    if let Some((added, _)) = slot.locals.get(&tally(name)) {
+                        sum = terms.bin("bvadd", sum, *added);
+                    }
+                }
+                terms.eq(now, sum)
+            }
+        })
+    }
+
+    /// What a fact says here: nothing when a process or cell it names does not exist.
+    pub fn fact(&self, terms: &mut Terms, fact: &Fact) -> Option<T> {
+        let mut any = Vec::with_capacity(fact.any.len() + fact.who.len());
+        for atom in &fact.any {
+            any.push(self.atom(terms, atom)?);
+        }
+        for slot in self.picked {
+            any.push(terms.not(self.view.slots[*slot].exists));
+        }
+        for (cell, array) in self.cells.iter().zip(&fact.cells) {
+            let len = match &self.view.arrays.get(array)?.cells {
+                Cells::Words { len, .. } => *len,
+                Cells::Parts(parts) => terms.bv(64, parts.len() as u64),
+            };
+            let inside = terms.cmp("bvult", *cell, len);
+            any.push(terms.not(inside));
+        }
+        Some(terms.or(&any))
+    }
+}
+
+/// Every choice of distinct slots for `who`.
+pub fn choices(system: &System<'_>, who: &[Who]) -> Vec<Vec<usize>> {
+    let mut out = vec![Vec::new()];
+    for w in who {
+        let options: Vec<usize> = match w {
+            Who::Slot(k) => vec![*k],
+            Who::Any(set) => (0..system.state.slots.len()).filter(|k| system.state.slots[*k].set == *set).collect(),
+        };
+        out = out
+            .into_iter()
+            .flat_map(|picked: Vec<usize>| {
+                options
+                    .iter()
+                    .filter(|k| !picked.contains(k))
+                    .map(|k| picked.iter().copied().chain([*k]).collect())
+                    .collect::<Vec<Vec<usize>>>()
+            })
+            .collect();
+    }
+    out
+}
+
+/// Every choice of `count` cells among `at`.
+pub fn cell_choices(count: usize, at: &[T]) -> Vec<Vec<T>> {
+    let mut out = vec![Vec::new()];
+    for _ in 0..count {
+        out = out.iter().flat_map(|c: &Vec<T>| at.iter().map(|t| c.iter().copied().chain([*t]).collect::<Vec<T>>())).collect();
+    }
+    out
+}

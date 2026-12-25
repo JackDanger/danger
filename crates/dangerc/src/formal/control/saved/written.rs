@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use super::super::infer::{view, Atom, Guess, Ref, Shape, View, Who};
+use super::super::facts::{choices, view, Arith, Atom, Fact, Order, Shape, View, Who, Word};
 use super::super::steps::System;
-use super::super::term::{signed, Terms, T};
+use super::super::term::{signed, Terms};
 
-/// Names for the processes that a fact quantifies over.
+/// Names for the processes and the array cell that a fact quantifies over.
 #[derive(Default)]
 pub struct Names {
     roles: Vec<String>,
@@ -136,107 +136,123 @@ pub fn under(when: &[String], body: Option<&str>) -> String {
 }
 
 struct Writer<'w, 'a> {
-    terms: &'w mut Terms,
+    terms: &'w Terms,
     system: &'w System<'a>,
     names: &'w Names,
     view: View,
+    fact: &'w Fact,
     picked: Vec<usize>,
     when: Vec<String>,
 }
 
 impl Writer<'_, '_> {
-    fn constant(&self, t: T, shape: Shape) -> Option<String> {
-        if let Some((name, _, _)) = self.system.params.iter().find(|(_, p, _)| *p == t) {
-            return Some(name.clone());
+    /// The shape of a word that has one of its own.
+    fn shape(&self, w: &Word) -> Option<Shape> {
+        match w {
+            Word::Global(name) => self.view.globals.get(name).map(|l| l.1),
+            Word::Local(role, name) => self.view.slots[self.picked[*role]].locals.get(name).map(|l| l.1),
+            Word::Cell(_) => Some(Shape::Int(64, false)),
+            Word::At(array, _) => self.view.arrays.get(array).map(|row| row.shape),
+            Word::Number(_) => None,
+            Word::Param(name) => {
+                let (_, t, _) = self.system.params.iter().find(|p| p.0 == *name)?;
+                Some(Shape::Int(self.terms.width(*t), false))
+            }
+            Word::Op(_, a, b) => self.shape(a).or_else(|| self.shape(b)),
         }
-        self.terms.as_bv(t).map(|v| number(shape, v))
     }
 
-    /// The text of `r` and the shape of its value.
-    fn name(&mut self, r: &Ref) -> Option<(String, Shape)> {
+    /// The text of `w`, whose neighbour in the fact has the shape `beside`.
+    fn word(&mut self, w: &Word, beside: Option<Shape>) -> Option<String> {
         let system = self.system;
-        match r {
-            Ref::Global(name) => {
-                let shape = self.view.globals.get(name)?.1;
+        Some(match w {
+            Word::Global(name) => {
                 self.when.extend(guards(name, str::to_owned, |n| self.view.globals.contains_key(n)));
-                Some((global(name), shape))
+                global(name)
             }
-            Ref::Local(role, name) => {
+            Word::Local(role, name) => {
                 let slot = self.picked[*role];
-                let locals = &self.view.slots[slot].2;
+                let locals = &self.view.slots[slot].locals;
                 let (t, shape) = *locals.get(name)?;
                 if t == system.state.slots[slot].index {
-                    let shape_of = &system.world.procs[system.state.slots[slot].set];
-                    let text = if shape_of.symbolic { self.names.role(*role).to_owned() } else { self.constant(t, shape)? };
-                    return Some((text, shape));
+                    let symbolic = system.world.procs[system.state.slots[slot].set].symbolic;
+                    return if symbolic { Some(self.names.role(*role).to_owned()) } else { self.terms.as_bv(t).map(|v| number(shape, v)) };
                 }
                 let who = self.names.process(self.terms, system, slot, *role);
                 self.when.extend(guards(name, |n| local(&who, n), |n| locals.contains_key(n)));
-                Some((local(&who, name), shape))
+                local(&who, name)
             }
-            Ref::Fixed(t) => {
-                let shape = Shape::Int(self.terms.width(*t), false);
-                Some((self.constant(*t, shape)?, shape))
+            Word::Cell(k) => self.names.role(self.picked.len() + k).to_owned(),
+            Word::At(array, index) => {
+                let at = self.word(index, Some(Shape::Int(64, false)))?;
+                let (base, rest) = array.split_once("[]")?;
+                if !matches!(**index, Word::Cell(k) if self.fact.cells.get(k) == Some(array)) {
+                    self.when.push(format!("{at} < {base}.len()"));
+                }
+                format!("{base}[{at}]{rest}")
             }
-            Ref::At(array, index) => {
-                let (index, _) = self.name(index)?;
-                let shape = self.view.arrays.get(array)?.1;
-                self.when.push(format!("{index} < {array}.len()"));
-                Some((format!("{array}[{index}]"), shape))
+            Word::Number(n) => number(beside?, *n),
+            Word::Param(name) => name.clone(),
+            Word::Op(op, a, b) => {
+                let (x, y) = self.pair(a, b, beside)?;
+                let x = if matches!(**a, Word::Op(Arith::Rem, ..)) { format!("({x})") } else { x };
+                match op {
+                    Arith::Plus => format!("{x}.wrapping_add({y})"),
+                    Arith::Rem => format!("{x} % {}", if matches!(**b, Word::Op(..)) { format!("({y})") } else { y }),
+                }
             }
-        }
+        })
     }
 
-    /// The operand of an unsigned comparison, which is how the engine orders every word.
-    fn operand(&mut self, r: &Ref, orders: bool) -> Option<String> {
-        let (text, shape) = self.name(r)?;
-        Some(match shape {
-            Shape::Int(w, true) if orders => format!("({text} as u{w})"),
-            _ => text,
-        })
+    fn pair(&mut self, a: &Word, b: &Word, beside: Option<Shape>) -> Option<(String, String)> {
+        let shape = self.shape(a).or_else(|| self.shape(b)).or(beside);
+        Some((self.word(a, shape)?, self.word(b, shape)?))
     }
 }
 
-/// The source text of `guess`, or nothing if no expression says it.
-pub fn guess(terms: &mut Terms, system: &System<'_>, names: &Names, guess: &Guess) -> Option<String> {
-    let mut picked: Vec<usize> = Vec::new();
-    for who in &guess.who {
-        picked.push(match who {
-            Who::Slot(k) => *k,
-            Who::Any(set) => (0..system.state.slots.len()).find(|k| system.state.slots[*k].set == *set && !picked.contains(k))?,
-        });
+fn order(op: Order) -> &'static str {
+    match op {
+        Order::Eq => "==",
+        Order::Ne => "!=",
+        Order::Le => "<=",
+        Order::Ge => ">=",
+        Order::Lt => "<",
+        Order::Gt => ">",
     }
-    let sets: Vec<Option<usize>> = guess.who.iter().map(|w| if let Who::Any(set) = w { Some(*set) } else { None }).collect();
-    let state = view(terms, &system.state);
-    let mut w = Writer { terms, system, names, view: state, picked: picked.clone(), when: Vec::new() };
-    for (role, at) in guess.at.iter().enumerate() {
-        if let Some(at) = at {
-            let slot = picked[role];
-            let who = names.process(w.terms, system, slot, role);
-            w.when.push(standing(system, system.state.slots[slot].set, &who, *at));
+}
+
+/// The source text of `fact`, or nothing if no expression says it.
+pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Option<String> {
+    let picked = choices(system, &fact.who).into_iter().next()?;
+    let sets: Vec<Option<usize>> = fact.who.iter().map(|w| if let Who::Any(set) = w { Some(*set) } else { None }).collect();
+    let mut w = Writer { terms, system, names, view: view(terms, &system.state), fact, picked, when: Vec::new() };
+    let mut any = Vec::new();
+    for atom in &fact.any {
+        match atom {
+            Atom::Here(role, at, here) => {
+                let slot = w.picked[*role];
+                let place = standing(system, system.state.slots[slot].set, &names.process(terms, system, slot, *role), *at);
+                if *here { any.push(place) } else { w.when.push(place) }
+            }
+            Atom::Is(word, wanted) => {
+                let text = w.word(word, None)?;
+                any.push(if *wanted { text } else { format!("!{text}") });
+            }
+            Atom::Compare(op, a, b) => {
+                let (x, y) = w.pair(a, b, None)?;
+                any.push(format!("{x} {} {y}", order(*op)));
+            }
+            Atom::Total(name) => any.push(format!("{name} == total({name})")),
         }
     }
-    let body = match &guess.atom {
-        Atom::Never => None,
-        Atom::Is(r, wanted) => {
-            let (text, _) = w.name(r)?;
-            Some(if *wanted { text } else { format!("!{text}") })
-        }
-        Atom::Compare(op, a, b) => {
-            let orders = !matches!(*op, "==" | "!=");
-            let (x, y) = (w.operand(a, orders)?, w.operand(b, orders)?);
-            Some(format!("{x} {op} {y}"))
-        }
-        Atom::Gap(op, a, b, bound) => {
-            let (x, y, p) = (w.operand(a, true)?, w.operand(b, true)?, w.operand(&Ref::Fixed(*bound), true)?);
-            Some(format!("{x}.wrapping_sub({y}) {op} {p}"))
-        }
-        Atom::Reach(op, a, b, bound) => {
-            let (x, y, p) = (w.operand(a, true)?, w.operand(b, true)?, w.operand(&Ref::Fixed(*bound), true)?);
-            Some(format!("{x} {op} {y}.wrapping_add({p})"))
-        }
-        Atom::Total(name) => Some(format!("{name} == total({name})")),
-    };
-    let when = std::mem::take(&mut w.when);
-    Some(quantified(system, names, &sets, under(&when, body.as_deref())))
+    let mut when = std::mem::take(&mut w.when);
+    let mut met = BTreeSet::new();
+    when.retain(|c| met.insert(c.clone()));
+    let body = (!any.is_empty()).then(|| any.join(" || "));
+    let mut out = quantified(system, names, &sets, under(&when, body.as_deref()));
+    for (k, array) in fact.cells.iter().enumerate().rev() {
+        let base = array.split_once("[]")?.0;
+        out = format!("forall {} in 0..{base}.len() {{ {out} }}", names.role(fact.who.len() + k));
+    }
+    Some(out)
 }

@@ -176,10 +176,19 @@ Read the scope in the message before relying on a proof.
   A proof that survives this holds under the weaker orderings. A claim that
   reads such a word directly is refused.
 
-The engine guesses helper facts, discards those that a small run breaks and
-keeps the largest set that Z3 proves inductive. When a claim is left over,
-the report shows the step that breaks it and the least that must be true
-before that step. The step may start from an unreachable state. Rule it out
+A run that breaks a claim at other values of the params than the model's
+breaks the claim, and the other claims are still tried. If the program is not
+meant for those values, say so in the model: `constraint CAP >= 2;`.
+
+The engine first guesses plain helper facts, discards those that a small run
+breaks and keeps the largest set that Z3 proves inductive. If a claim is left
+over, it searches from the failure: it takes the state before the step that
+breaks the claim, tries the simplest fact that excludes that state and holds
+in every small run, and proves that fact the same way. Facts range over
+processes and array cells. Z3 proves the final set again at full word width.
+
+When a claim is still left over, the report shows the step that breaks it and
+the least that must be true before that step. The step may start from an unreachable state. Rule it out
 with a [fact](#saved-facts). `transition` obligations are proved
 over each step.
 
@@ -189,8 +198,7 @@ set of unknown size, and an existential claim over a range whose bounds are
 not literals. A refusal proves nothing.
 
 The search has a limit of work, which Z3 counts alike on every machine, so
-the same source gets the same verdict on a slow or busy one. Lock-free
-queues usually spend it all. A report of `undecided: time ran out on this
+the same source gets the same verdict on a slow or busy one. A report of `undecided: time ran out on this
 machine` comes from the 15-minute guard against a hung solver and says
 nothing about the claim.
 

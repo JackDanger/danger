@@ -97,6 +97,8 @@ pub struct Solver {
     /// Z3's running count of work.
     counted: u64,
     written: u64,
+    /// The command that settled the last query.
+    answered: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +127,7 @@ impl Solver {
                 }
             }
         });
-        Ok(Solver { child, input, lines, guard, counted: 0, written: 0 })
+        Ok(Solver { child, input, lines, guard, counted: 0, written: 0, answered: "" })
     }
 
     /// Whether the `z3` on PATH answers as this protocol needs.
@@ -177,6 +179,20 @@ impl Solver {
         count.ok_or_else(|| Halt::Failed(format!("unexpected z3 answer: {line}")))
     }
 
+    /// The numbers `n` of the assertions named `h{n}` that the last answer, `unsat`, rests on. None
+    /// if it came from a tactic that does not say.
+    pub fn core(&mut self) -> Result<Option<Vec<usize>>, Halt> {
+        if self.answered != LADDER[0].0 {
+            return Ok(None);
+        }
+        self.send("(get-unsat-core)\n")?;
+        self.flush()?;
+        let line = self.line()?;
+        let names = line.strip_prefix('(').and_then(|l| l.strip_suffix(')'));
+        let names = names.ok_or_else(|| Halt::Failed(format!("unexpected z3 answer: {line}")))?;
+        Ok(names.split_whitespace().map(|n| n.strip_prefix('h').and_then(|n| n.parse().ok())).collect())
+    }
+
     pub fn check(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
         meter.charge(std::mem::take(&mut self.written))?;
         for (command, most) in LADDER {
@@ -193,6 +209,7 @@ impl Solver {
             self.counted = self.count()?;
             meter.charge(self.counted.saturating_sub(before))?;
             if verdict != Verdict::Unknown {
+                self.answered = command;
                 return Ok(verdict);
             }
         }

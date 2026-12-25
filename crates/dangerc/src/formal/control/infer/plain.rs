@@ -1,0 +1,137 @@
+//! The plainest facts about a program, guessed all at once: equalities with zero, one and the
+//! params, orders between variables, and pairs of positions that exclude each other.
+
+use std::collections::BTreeSet;
+
+use super::super::facts::{view, Arith, Atom, Fact, Order, Shape, View, Who, Word, ORDERS};
+use super::super::steps::System;
+use super::super::term::Terms;
+use super::PAIRED;
+
+const MOST: usize = 60_000;
+
+type Words = Vec<(Word, Shape)>;
+
+struct Guesses<'g> {
+    system: &'g System<'g>,
+    view: View,
+    params: Words,
+    /// The params that the program adds to positions.
+    spans: Vec<Word>,
+    out: Vec<Fact>,
+}
+
+impl Guesses<'_> {
+    fn put(&mut self, who: &[Who], at: &[u64], atom: Option<&Atom>) {
+        if self.out.len() < MOST {
+            let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
+            self.out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(atom.cloned()).collect()));
+        }
+    }
+
+    /// What may hold of each of `words`, and between it and the others or those `beside`.
+    fn atoms(&self, words: &Words, beside: &Words) -> Vec<Atom> {
+        let mut out = Vec::new();
+        for (a, shape) in words {
+            match shape {
+                Shape::Bool => out.extend([true, false].map(|wanted| Atom::Is(a.clone(), wanted))),
+                Shape::Int(width, _) => {
+                    let params = self.params.iter().filter(|(_, s)| matches!(s, Shape::Int(w, _) if w == width));
+                    for c in [Word::Number(0), Word::Number(1)].iter().chain(params.map(|p| &p.0)) {
+                        out.extend([Order::Eq, Order::Ne].map(|op| Atom::Compare(op, a.clone(), c.clone())));
+                    }
+                }
+            }
+        }
+        let every: Vec<&(Word, Shape)> = words.iter().chain(beside).collect();
+        for (k, (a, shape)) in every.iter().enumerate().take(words.len()) {
+            for (b, _) in every[k + 1..].iter().filter(|(_, other)| shape == other && *shape != Shape::Bool) {
+                out.extend(ORDERS.map(|op| Atom::Compare(op, a.clone(), b.clone())));
+                let private = [a, b].iter().all(|w| matches!(w, Word::Local(..)));
+                if private || *shape != Shape::Int(64, false) {
+                    continue;
+                }
+                for span in &self.spans {
+                    for (x, y) in [(a, b), (b, a)] {
+                        let end = Word::Op(Arith::Plus, Box::new(y.clone()), Box::new(span.clone()));
+                        out.extend([Order::Le, Order::Lt].map(|op| Atom::Compare(op, x.clone(), end.clone())));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn places(&self, slot: usize) -> Vec<u64> {
+        let set = self.system.state.slots[slot].set;
+        let boundary = self.system.locations[set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
+        boundary.chain([self.system.world.procs[set].done]).collect()
+    }
+
+    /// The locals that some statement uses together with shared or aux state.
+    fn locals(&self, slot: usize) -> Words {
+        let linked = &self.system.linked[self.system.state.slots[slot].set];
+        let wanted = |n: &str| n.starts_with("__") || linked.contains(n.split(['.', '[']).next().unwrap_or(n));
+        let all = self.view.slots[slot].locals.iter().filter(|(n, _)| wanted(n));
+        all.map(|(n, l)| (Word::Local(0, n.clone()), l.1)).collect()
+    }
+}
+
+pub fn guesses(terms: &Terms, system: &System<'_>) -> Vec<Fact> {
+    let view = view(terms, &system.state);
+    let params = system.params.iter().map(|(name, t, _)| (Word::Param(name.clone()), Shape::Int(terms.width(*t), false))).collect();
+    let mut all = Guesses { system, view, params, spans: spans(terms, system), out: Vec::new() };
+    for name in &system.tallied {
+        all.put(&[], &[], Some(&Atom::Total(name.clone())));
+    }
+    let mut globals: Words = all.view.globals.iter().map(|(n, l)| (Word::Global(n.clone()), l.1)).collect();
+    if globals.len() > PAIRED {
+        globals.retain(|(w, _)| !matches!(w, Word::Global(n) if n.contains('[')));
+    }
+    let everywhere = all.atoms(&globals, &Vec::new());
+    for atom in &everywhere {
+        all.put(&[], &[], Some(atom));
+    }
+    let mut seen = BTreeSet::new();
+    let mut whos: Vec<(Who, usize)> = Vec::new();
+    for (k, slot) in system.state.slots.iter().enumerate() {
+        let who = if system.world.procs[slot.set].symbolic { Who::Any(slot.set) } else { Who::Slot(k) };
+        if seen.insert(who) {
+            whos.push((who, k));
+        }
+    }
+    for (who, slot) in &whos {
+        let own = all.atoms(&all.locals(*slot), &globals);
+        for atom in &own {
+            all.put(&[*who], &[], Some(atom));
+        }
+        for at in all.places(*slot) {
+            all.put(&[*who], &[at], None);
+            for atom in own.iter().chain(&everywhere) {
+                all.put(&[*who], &[at], Some(atom));
+            }
+        }
+    }
+    for (k, (who, slot)) in whos.iter().enumerate() {
+        for (other, beside) in &whos[k..] {
+            if who == other && matches!(who, Who::Slot(_)) {
+                continue;
+            }
+            for p in all.places(*slot) {
+                for q in all.places(*beside) {
+                    all.put(&[*who, *other], &[p, q], None);
+                }
+            }
+        }
+    }
+    all.out
+}
+
+/// The params, or the values they are held at, that the program adds to or subtracts from words of
+/// 64 bits.
+pub fn spans(terms: &Terms, system: &System<'_>) -> Vec<Word> {
+    let offset = |t| system.offsets.contains(t) && terms.width(*t) == 64;
+    let free = system.params.iter().filter(|(_, t, _)| offset(t)).map(|(name, ..)| Word::Param(name.clone()));
+    let held = system.pinned.iter().filter(|t| offset(t)).filter_map(|t| terms.as_bv(*t)).filter(|n| *n > 0);
+    free.chain(held.map(Word::Number)).collect()
+}

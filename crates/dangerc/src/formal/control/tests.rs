@@ -92,6 +92,56 @@ fn a_bound_that_only_more_processes_break_is_not_proved() {
 }
 
 #[test]
+fn a_constraint_on_a_param_is_part_of_the_proof() {
+    if !live_z3() {
+        return;
+    }
+    let source = |more: &str| {
+        format!(
+            "param N: usize = 9; model {{ N = 2; {more} }} shared n: u32 = 0;
+            proc p[i in 0..N] {{ let seen = fetch n += 1; label held; }}
+            invariant apart: forall a in 0..N {{ forall b in 0..N {{ !(p[a].at(held) && p[b].at(held)) || a == b || p[a].seen < 2 }} }};"
+        )
+    };
+    let kept = proof(&source("constraint N < 3;"));
+    assert_eq!((kept.params, kept.assumptions.len()), (vec![("N".to_owned(), ParamScope::Every)], 1));
+    assert!(!proves(&source("constraint N < 5;"), &[]));
+}
+
+#[test]
+fn a_claim_that_a_run_breaks_leaves_the_others_to_be_proved() {
+    if !live_z3() {
+        return;
+    }
+    let report = attempt(
+        "param N: usize = 9; model { N = 2; } shared a: u32 = 0; shared b: u32 = 0;
+        proc p[i in 0..N] { loop { store a = 1; store b = 1; } }
+        proc q { loop { let seen = load b; if seen == 1 { let after = load a; label both; } } }
+        invariant wrong: b == 0;
+        invariant right: !q.at(both) || q.after == 1;",
+        &[],
+    )
+    .unwrap();
+    assert!(!report.proved && report.broken);
+    let proved: Vec<String> = report.findings.iter().filter_map(|f| Some(f.certificate.as_ref()?.invariant.clone())).collect();
+    assert_eq!(proved, ["right"]);
+}
+
+#[test]
+fn a_queue_with_a_free_number_of_producers_is_proved() {
+    if !live_z3() {
+        return;
+    }
+    let queue = include_str!("../../../../../examples/mpmc_queue.dg");
+    let kept = proof(queue);
+    let scope = |name: &str| kept.params.iter().find(|p| p.0 == name).map(|p| p.1.clone());
+    assert_eq!(scope("PRODUCERS"), Some(ParamScope::Every));
+    assert_eq!(scope("PER_PRODUCER"), Some(ParamScope::Every));
+    assert_ne!(scope("CAP"), Some(ParamScope::Every));
+    assert!(!proves(&queue.replace("constraint CAP >= 2;", ""), &[]), "one slot cannot tell a free one from a full one");
+}
+
+#[test]
 fn a_shipped_variant_that_breaks_an_invariant_is_never_proved() {
     if !live_z3() {
         return;
