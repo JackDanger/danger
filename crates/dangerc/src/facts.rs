@@ -11,6 +11,7 @@ use crate::flow;
 use crate::formal::{Analysis, Arithmetic, Certificate, MemoryOrder, ParamScope};
 use crate::lexer::{render, Kind, Token};
 use crate::{sugar, Invocation, Source};
+use danger_rt::claims;
 
 #[derive(Default)]
 pub struct Facts {
@@ -34,7 +35,7 @@ impl Facts {
         };
         let analysis = Analysis::check(&check, [(source.stem.as_str(), source)])?
             .ok_or("--prove: the prover returned no result")?;
-        let wraps = |c: &&Certificate| c.arithmetic == Arithmetic::UntilOverflow;
+        let wraps = |c: &&Certificate| c.kind == claims::Kind::Invariant && c.arithmetic == Arithmetic::UntilOverflow;
         if let Some(c) = analysis.report.all_findings().filter_map(|f| f.certificate.as_ref()).find(wraps) {
             return Err(format!(
                 "--prove: the proof of `{}` ends at the first integer overflow, and this build wraps there and goes on. Rule the overflow out, or state a claim that survives it",
@@ -45,7 +46,7 @@ impl Facts {
             .report
             .all_findings()
             .filter_map(|f| f.certificate.as_ref())
-            .filter(|c| covers(c, program, &invocation.variants))
+            .filter(|c| c.kind == claims::Kind::Invariant && covers(c, program, &invocation.variants))
             .map(|c| c.invariant.as_str())
             .collect();
         analysis.ensure_current()?;
@@ -121,6 +122,7 @@ fn covers(proof: &Certificate, native: &Program, variants: &[String]) -> bool {
         && proof.order == MemoryOrder::SequentiallyConsistent
         && proof.arithmetic == Arithmetic::Wraps
         && proof.outlives_panics
+        && proof.given.is_empty()
 }
 
 #[cfg(test)]
@@ -161,6 +163,7 @@ mod tests {
         let source = "param N: u8 = 4; shared x: u8 = 0; proc p { store x = N; } invariant i: x <= 4;";
         let native = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
         let whole = Certificate {
+            kind: claims::Kind::Invariant,
             invariant: "i".into(),
             engine: Engine::Control,
             variants: Vec::new(),
@@ -169,6 +172,7 @@ mod tests {
             order: MemoryOrder::SequentiallyConsistent,
             arithmetic: Arithmetic::Wraps,
             outlives_panics: true,
+            given: Vec::new(),
         };
         assert!(covers(&whole, &native, &[]));
         assert!(!covers(&whole, &native, &["bug".into()]));
@@ -181,6 +185,7 @@ mod tests {
             Certificate { arithmetic: Arithmetic::UntilOverflow, ..whole.clone() },
             Certificate { arithmetic: Arithmetic::Unbounded, ..whole.clone() },
             Certificate { outlives_panics: false, ..whole.clone() },
+            Certificate { given: vec!["j".into()], ..whole.clone() },
         ] {
             assert!(!covers(&less, &native, &[]), "{less:?}");
         }

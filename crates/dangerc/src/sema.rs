@@ -58,6 +58,7 @@ pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     check_params(program, &symbols)?;
     check_expectations(program)?;
     check_predicates(program)?;
+    crate::claims::distinct(program)?;
     check_fairness(program, &symbols)?;
     check_mailboxes(program, &symbols)?;
     for proc in &program.procs {

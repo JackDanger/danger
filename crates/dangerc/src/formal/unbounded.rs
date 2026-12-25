@@ -251,7 +251,14 @@ fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, 
             Finding::pass(module, "unbounded", line, message).certified(certificate)
         }
         Err(reason) => {
-            Finding::error(module, "unbounded", line, format!("invariant `{}` not proved: {reason}", inv.name))
+            let subject = super::claims::Subject {
+                kind: danger_rt::claims::Kind::Invariant,
+                id: inv.name.clone(),
+                reason: "it is not inductive over the updates of the words it reads".into(),
+                stuck: Some(reason.clone()),
+                next: String::new(),
+            };
+            Finding::error(module, "unbounded", line, format!("invariant `{}` not proved: {reason}", inv.name)).about(subject)
         }
     }
 }

@@ -2,6 +2,7 @@ mod ast;
 mod backend;
 mod cargo;
 mod checker_cache;
+mod claims;
 mod cli;
 mod daemon;
 mod diag;

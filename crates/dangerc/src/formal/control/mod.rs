@@ -16,12 +16,15 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use danger_rt::claims;
+
 use self::eval::Kind;
 use self::infer::{Goal, Level, Overflow};
 use self::solver::{Halt, Meter, GUARD, SPENT};
 use self::steps::Setup;
 use self::term::Terms;
 use super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
+use super::claims::Subject;
 use crate::ast::{Program, SharedKind};
 use crate::lexer::{Kind as Lexeme, Token};
 
@@ -327,7 +330,7 @@ fn scope(program: &Program, system: &steps::System<'_>, outcome: &infer::Outcome
 }
 
 fn certificate(
-    invariant: &str,
+    goal: &Goal<'_>,
     program: &Program,
     variants: &[String],
     system: &steps::System<'_>,
@@ -344,7 +347,8 @@ fn certificate(
     };
     let ordered = system.world.weak.is_empty();
     Certificate {
-        invariant: invariant.to_owned(),
+        kind: if goal.step { claims::Kind::Transition } else { claims::Kind::Invariant },
+        invariant: goal.name.to_owned(),
         engine: Engine::Control,
         variants: variants.to_vec(),
         params: program.params.iter().map(|p| (p.name.clone(), scope(p))).collect(),
@@ -352,6 +356,7 @@ fn certificate(
         order: if ordered { MemoryOrder::SequentiallyConsistent } else { MemoryOrder::Weaker },
         arithmetic: if overflow == Overflow::Wraps || !open(Kind::Overflow) { Arithmetic::Wraps } else { Arithmetic::UntilOverflow },
         outlives_panics: !open(Kind::Panic),
+        given: Vec::new(),
     }
 }
 
@@ -378,8 +383,8 @@ fn report(
         out.push(match outcome.failures.get(&g) {
             None => {
                 let finding = Finding::pass(module, analysis, line, format!("{noun} `{}`: {scope} (z3)", goal.name));
-                if analysis == "unbounded" {
-                    finding.certified(certificate(goal.name, program, selected, system, outcome, overflow))
+                if analysis != "lemma" {
+                    finding.certified(certificate(goal, program, selected, system, outcome, overflow))
                 } else {
                     finding
                 }
@@ -387,7 +392,18 @@ fn report(
             Some(f) => {
                 let advice = if f.real || goal.step { "" } else { "\n    If no run reaches this state, state the fact that rules it out as a `lemma`." };
                 let example = f.example.as_ref().map_or_else(String::new, |e| format!("\n{e}"));
-                Finding::error(module, analysis, line, format!("{noun} `{}` is not proved: {}{example}{advice}", goal.name, f.reason))
+                let finding = Finding::error(module, analysis, line, format!("{noun} `{}` is not proved: {}{example}{advice}", goal.name, f.reason));
+                if analysis == "lemma" {
+                    finding
+                } else {
+                    finding.about(Subject {
+                        kind: if goal.step { claims::Kind::Transition } else { claims::Kind::Invariant },
+                        id: goal.name.to_owned(),
+                        reason: f.reason.clone(),
+                        stuck: f.example.clone(),
+                        next: String::new(),
+                    })
+                }
             }
         });
     }

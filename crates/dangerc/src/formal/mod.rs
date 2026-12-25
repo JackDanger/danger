@@ -15,6 +15,7 @@
 pub mod abstract_interp;
 pub mod antt;
 pub mod bind;
+pub(crate) mod claims;
 mod control;
 pub mod contracts;
 pub mod csl;
@@ -37,6 +38,8 @@ pub mod weak_mem;
 mod tests;
 
 use std::path::{Path, PathBuf};
+
+use danger_rt::claims::Kind;
 
 use crate::ast::Program;
 
@@ -131,6 +134,8 @@ pub enum ParamScope {
 /// What a proved invariant holds of. A consumer compares every field with the program it builds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Certificate {
+    pub kind: Kind,
+    /// The id of the claim it proves.
     pub invariant: String,
     pub engine: Engine,
     pub variants: Vec<String>,
@@ -141,6 +146,8 @@ pub struct Certificate {
     pub arithmetic: Arithmetic,
     /// Whether the proof also covers runs in which a process panics.
     pub outlives_panics: bool,
+    /// Other claims that the proof takes for granted, by id.
+    pub given: Vec<String>,
 }
 
 impl Certificate {
@@ -148,6 +155,7 @@ impl Certificate {
     fn at_model_values(invariant: &str, engine: Engine, arithmetic: Arithmetic, program: &Program, variants: &[String]) -> Self {
         let params = program.params.iter().map(|p| (p.name.clone(), ParamScope::Only(crate::lexer::render(&p.value))));
         Certificate {
+            kind: Kind::Invariant,
             invariant: invariant.to_owned(),
             engine,
             variants: variants.to_vec(),
@@ -156,6 +164,7 @@ impl Certificate {
             order: memory_order(program),
             arithmetic,
             outlives_panics: true,
+            given: Vec::new(),
         }
     }
 }
@@ -174,13 +183,15 @@ pub struct Finding {
     pub severity: Severity,
     pub line: Option<u32>,
     pub message: String,
-    /// What an inductive proof of an invariant covers.
+    /// What an inductive proof of a claim covers.
     pub certificate: Option<Certificate>,
+    /// The claim that an unsuccessful proof was of.
+    pub subject: Option<claims::Subject>,
 }
 
 impl Finding {
     pub fn pass(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Pass, line, message: message.into(), certificate: None }
+        Self { module: module.to_owned(), analysis, severity: Severity::Pass, line, message: message.into(), certificate: None, subject: None }
     }
 
     fn certified(mut self, certificate: Certificate) -> Self {
@@ -188,16 +199,21 @@ impl Finding {
         self
     }
 
+    pub fn about(mut self, subject: claims::Subject) -> Self {
+        self.subject = Some(subject);
+        self
+    }
+
     pub fn info(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Info, line, message: message.into(), certificate: None }
+        Self { module: module.to_owned(), analysis, severity: Severity::Info, line, message: message.into(), certificate: None, subject: None }
     }
 
     pub fn warn(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Warning, line, message: message.into(), certificate: None }
+        Self { module: module.to_owned(), analysis, severity: Severity::Warning, line, message: message.into(), certificate: None, subject: None }
     }
 
     pub fn error(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
-        Self { module: module.to_owned(), analysis, severity: Severity::Error, line, message: message.into(), certificate: None }
+        Self { module: module.to_owned(), analysis, severity: Severity::Error, line, message: message.into(), certificate: None, subject: None }
     }
 }
 
@@ -218,6 +234,8 @@ pub struct ModuleReport {
     pub path: PathBuf,
     pub findings: Vec<Finding>,
     pub orderings: Vec<OrderingSuggestion>,
+    /// The prover's answers, by claim. Empty unless a proof was asked for.
+    pub claims: Vec<danger_rt::claims::Claim>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,15 +340,21 @@ impl VerifyReport {
             }
         }
         orderings.push(']');
+        let claims: Vec<String> = self
+            .modules
+            .iter()
+            .flat_map(|m| m.claims.iter().map(|c| format!("{{\"module\":\"{}\",{}}}", esc(&m.name), crate::claims::json(c))))
+            .collect();
 
         format!(
-            "{{\"version\":1,\"command\":\"check\",\"memory_model\":\"{}\",\"modules\":{},\"errors\":{},\"warnings\":{},\"findings\":{},\"orderings\":{}}}",
+            "{{\"version\":1,\"command\":\"check\",\"memory_model\":\"{}\",\"modules\":{},\"errors\":{},\"warnings\":{},\"findings\":{},\"orderings\":{},\"claims\":[{}]}}",
             self.model.slug(),
             self.modules.len(),
             self.error_count(),
             self.warning_count(),
             findings,
-            orderings
+            orderings,
+            claims.join(",")
         )
     }
 }
@@ -397,6 +421,7 @@ impl Analysis {
                                     name: (*name).into(),
                                     path: source.file.clone(),
                                     orderings: Vec::new(),
+                                    claims: Vec::new(),
                                     findings: vec![Finding::info(
                                         name,
                                         "scope",
@@ -421,6 +446,7 @@ impl Analysis {
                             name: (*name).into(),
                             path: source.file.clone(),
                             orderings: Vec::new(),
+                            claims: Vec::new(),
                             findings: vec![Finding::info(
                                 name,
                                 "scope",
@@ -500,6 +526,7 @@ fn analyze_program_with_options_sync(
     proof: Option<&std::sync::Mutex<antt::Checks>>,
     progress: Option<(bool, &'static str, &Vec<String>)>,
 ) -> ModuleReport {
+    let prove = proof.is_some();
     let mut findings = Vec::new();
     let (wm_findings, orderings) = weak_mem::analyze(name, program, model, synthesize);
     findings.extend(wm_findings);
@@ -563,6 +590,7 @@ fn analyze_program_with_options_sync(
     ModuleReport {
         name: name.to_owned(),
         path: path.to_owned(),
+        claims: if prove { claims::answers(&findings, program, &selected) } else { Vec::new() },
         findings,
         orderings,
     }
