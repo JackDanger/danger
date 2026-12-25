@@ -648,14 +648,28 @@ fn collect_dir_files(root: &Path, dir: &Path, skip_copy_excluded: bool, found: &
     Ok(())
 }
 
-fn hash_dir_tree(hasher: &mut UnitHasher, root: &Path, skip_copy_excluded: bool) -> Result<(), String> {
+fn is_binary_build_artifact(rel: &str) -> bool {
+    matches!(
+        Path::new(rel).extension().and_then(|e| e.to_str()),
+        Some("o" | "a" | "so" | "dylib" | "dll" | "lib" | "rlib" | "rmeta" | "d")
+    )
+}
+
+fn hash_dir_tree(hasher: &mut UnitHasher, root: &Path, skip_copy_excluded: bool, fast_binary_stamps: bool) -> Result<(), String> {
     let mut files = Vec::new();
     collect_dir_files(root, root, skip_copy_excluded, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     hasher.update_raw(&(files.len() as u64).to_le_bytes());
     for (rel, path) in files {
         hasher.update_str(&rel);
-        hash_file(hasher, &path)?;
+        if fast_binary_stamps && is_binary_build_artifact(&rel) {
+            let stamp = crate::daemon::FileStamp::of(&path)
+                .map(crate::daemon::FileStamp::encode)
+                .unwrap_or_else(|| "-".into());
+            hasher.update_str(&stamp);
+        } else {
+            hash_file(hasher, &path)?;
+        }
     }
     Ok(())
 }
@@ -1206,7 +1220,7 @@ fn unit_cache_key(
     match out_dir {
         Some(dir) if dir.is_dir() => {
             hasher.update_str("out_dir");
-            hash_dir_tree(&mut hasher, dir, true)?;
+            hash_dir_tree(&mut hasher, dir, true, true)?;
         }
         Some(_) => hasher.update_str("out_dir_missing"),
         None => hasher.update_str("no_out_dir"),
@@ -1215,7 +1229,7 @@ fn unit_cache_key(
     match input.staged_dir {
         Some(staged_dir) => {
             hasher.update_str("staged");
-            hash_dir_tree(&mut hasher, staged_dir, false)?;
+            hash_dir_tree(&mut hasher, staged_dir, true, false)?;
         }
         None => {
             hasher.update_str("immutable");
@@ -1265,6 +1279,7 @@ fn prepare_units(
     let mut options: Vec<String> = Vec::new();
     let mut expanders = HashMap::new();
     let mut expander_hashes = HashMap::new();
+    let mut reach_cache: HashMap<String, Vec<(usize, String)>> = HashMap::new();
     let mut origins = HashMap::new();
     let mut direct_units = HashSet::new();
     let mut expansions = 0;
@@ -1307,7 +1322,11 @@ fn prepare_units(
             ..Scope::default()
         };
         for (extern_name, dep_package) in &unit.dep_packages {
-            scope.reach.insert(extern_name.clone(), macro_reach(graph, dep_package));
+            let reached = reach_cache
+                .entry(dep_package.clone())
+                .or_insert_with(|| macro_reach(graph, dep_package))
+                .clone();
+            scope.reach.insert(extern_name.clone(), reached);
         }
         for reached in scope.reach.values() {
             for (_, macro_package) in reached {
@@ -1322,7 +1341,7 @@ fn prepare_units(
 
         let unit_model_check = (unit_index == last_index).then_some(prep.model_check).flatten();
         let mut unit_rewrote_any = false;
-        if !immutable || !cache_enabled {
+        if !cache_enabled {
             if copy.exists() {
                 let _ = std::fs::remove_dir_all(&copy);
             }
@@ -1340,7 +1359,7 @@ fn prepare_units(
                     macros,
                     out_dir: output.and_then(|o| o.out_dir.as_deref()),
                     model_check: unit_model_check,
-                    staged_dir: (!immutable).then_some(copy.as_path()),
+                    staged_dir: (!immutable).then_some(package.dir.as_path()),
                 },
                 &mut expander_hashes,
             )?;
@@ -1352,8 +1371,7 @@ fn prepare_units(
 
         if let Some((cached_expansions, rewritten)) = cache_entry.as_deref().and_then(read_unit_cache_meta) {
             let stamp = keys_dir.join(&unit.name);
-            let already_staged = immutable
-                && copy.exists()
+            let already_staged = copy.exists()
                 && cache_key.as_deref().is_some_and(|k| std::fs::read_to_string(&stamp).ok().as_deref() == Some(k));
             if !already_staged {
                 if copy.exists() {
@@ -1370,7 +1388,7 @@ fn prepare_units(
             unit_rewrote_any = rewritten;
             stats.cached += 1;
         } else {
-            if immutable && cache_enabled {
+            if cache_enabled {
                 if copy.exists() {
                     let _ = std::fs::remove_dir_all(&copy);
                 }

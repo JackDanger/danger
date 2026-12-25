@@ -178,39 +178,97 @@ hosted_rattle() {
   for c in "${crates[@]}"; do std_exports+=("$std_dir/$c.rtg"); objects+=("$std_dir/$c.rto"); done
   declare -A closure unit_rto_key
   local hits=0 misses=0
+  if [ -n "$rattle_cache_on" ] && command -v python3 > /dev/null 2>&1; then
+    while IFS=$'\t' read -r _n _k _cl; do
+      unit_rto_key[$_n]=$_k
+      closure[$_n]=$_cl
+    done < <(python3 - "$dir" "$rattle_bin_hash" "$std_dir" "$build_mode" <<'PY'
+import hashlib, os, sys
+root_dir, rhash, std_dir, mode = sys.argv[1:5]
+rows = []
+with open(os.path.join(root_dir, "crates.tsv"), "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if not line: continue
+        name, root_rel, deps = line.split("\t")
+        rows.append((name, root_rel, [] if deps == "-" else deps.split(",")))
+closures = {}
+keys = {}
+for name, root_rel, deps in rows:
+    cl = set()
+    for d in deps:
+        cl.add(d)
+        cl.update(closures.get(d, ()))
+    cl_sorted = sorted(cl)
+    closures[name] = cl_sorted
+    h = hashlib.sha256()
+    h.update(f"rattle-unit-v2\n{rhash}\n{std_dir}\n{mode}\n{name}\n{root_rel}\n".encode())
+    for d in cl_sorted:
+        h.update(f"dep:{d}:{keys.get(d, '')}\n".encode())
+    udir = os.path.join(root_dir, "units", name)
+    if os.path.isdir(udir):
+        files = []
+        for dp, dn, fn in os.walk(udir):
+            dn.sort()
+            for fname in fn:
+                full = os.path.join(dp, fname)
+                rel = os.path.relpath(full, udir).replace(os.sep, "/")
+                files.append((rel, full))
+        files.sort()
+        for rel, full in files:
+            fh = hashlib.sha256()
+            with open(full, "rb") as fp:
+                while True:
+                    chunk = fp.read(65536)
+                    if not chunk: break
+                    fh.update(chunk)
+            h.update(f"{fh.hexdigest()}  ./{rel}\n".encode())
+    keys[name] = h.hexdigest()[:32]
+    print(f"{name}\t{keys[name]}\t{' '.join(cl_sorted)}")
+PY
+    )
+  fi
   for i in "${!names[@]}"; do
     name=${names[$i]} root=${roots[$i]}
-    interfaces=("${std_interfaces[@]}") below=()
+    interfaces=("${std_interfaces[@]}")
     if [ "${below_of[$i]}" != - ]; then
       IFS=, read -r -a deps <<< "${below_of[$i]}"
       for dep in "${deps[@]}"; do
         interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc")
-        below+=("$dep") ; [ -z "${closure[$dep]:-}" ] || below+=(${closure[$dep]})
       done
     fi
-    closure[$name]=$(printf '%s\n' ${below[@]+"${below[@]}"} | LC_ALL=C sort -u | tr '\n' ' ')
+    if [ -z "${closure[$name]+x}" ]; then
+      below=()
+      if [ "${below_of[$i]}" != - ]; then
+        IFS=, read -r -a deps <<< "${below_of[$i]}"
+        for dep in "${deps[@]}"; do
+          below+=("$dep") ; [ -z "${closure[$dep]:-}" ] || below+=(${closure[$dep]})
+        done
+      fi
+      closure[$name]=$(printf '%s\n' ${below[@]+"${below[@]}"} | LC_ALL=C sort -u | tr '\n' ' ')
+    fi
     exports=("${std_exports[@]}")
     for dep in ${closure[$name]}; do exports+=("$out/$dep.rtg"); done
     local cdir=
     if [ -n "$rattle_cache_on" ]; then
-      local key
-      key=$(
-        {
-          printf 'rattle-unit-v1\n%s\n%s\n%s\n%s\n%s\n' "$rattle_bin_hash" "$std_dir" "$build_mode" "$name" "$root"
-          for dep in ${closure[$name]}; do
-            printf 'dep:%s:%s\n' "$dep" "${unit_rto_key[$dep]:-}"
-          done
-          if [ -d "$dir/units/$name" ]; then
-            (
-              cd -- "$dir/units/$name"
-              if [ -n "$(find . -type f | head -n 1)" ]; then
-                LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 "${hash256_cmd[@]}"
-              fi
-            )
-          fi
-        } | "${hash256_cmd[@]}" | cut -c1-32
-      )
-      unit_rto_key[$name]=$key
+      local key=${unit_rto_key[$name]:-}
+      if [ -z "$key" ]; then
+        key=$(
+          {
+            printf 'rattle-unit-v2\n%s\n%s\n%s\n%s\n%s\n' "$rattle_bin_hash" "$std_dir" "$build_mode" "$name" "${root#"$dir"/}"
+            for dep in ${closure[$name]}; do
+              printf 'dep:%s:%s\n' "$dep" "${unit_rto_key[$dep]:-}"
+            done
+            if [ -d "$dir/units/$name" ]; then
+              (
+                cd -- "$dir/units/$name"
+                LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r "${hash256_cmd[@]}"
+              )
+            fi
+          } | "${hash256_cmd[@]}" | cut -c1-32
+        )
+        unit_rto_key[$name]=$key
+      fi
       cdir="$rattle_cache_root/${name}-${key}"
     fi
     if [ -n "$cdir" ] && [ -f "$cdir/.complete" ] && [ -f "$cdir/$name.rto" ]; then
@@ -446,12 +504,86 @@ save_cached_unit() (
 )
 
 mirs=()
+if [ -n "$cargo_cache" ] && command -v python3 > /dev/null 2>&1; then
+  while IFS=$'\t' read -r _idx _key; do
+    unit_keys[$_idx]=$_key
+  done < <(python3 - "$dir" "$rattle_hash" "$library_hash" "$cache_mode" "$build_mode" "$crate_list" "${target_flags[*]-}" <<'PY'
+import hashlib, os, sys
+root_dir, rhash, lhash, cmode, bmode, clist, tflags = sys.argv[1:8]
+raw_opts = []
+with open(os.path.join(root_dir, "options.txt"), "r", encoding="utf-8") as f:
+    for line in f:
+        w = line.rstrip("\n")
+        if w: raw_opts.append(w)
+global_opts = []
+unit_opts = {}
+idx = 0
+n = len(raw_opts)
+while idx < n:
+    flag = raw_opts[idx]
+    if flag in ("--edition", "--feature", "--cfg", "--extern", "--env") and idx + 1 < n:
+        val = raw_opts[idx + 1]
+        if "/" in val:
+            u = val.split("/", 1)[0]
+            unit_opts.setdefault(u, []).append((flag, val))
+        idx += 2
+    elif flag == "--no-debug-assertions" and idx + 1 < n:
+        val = raw_opts[idx + 1]
+        unit_opts.setdefault(val, []).append((flag, val))
+        idx += 2
+    else:
+        global_opts.append(flag)
+        idx += 1
+keys = {}
+with open(os.path.join(root_dir, "crates.tsv"), "r", encoding="utf-8") as f:
+    for i, line in enumerate(f):
+        line = line.rstrip("\n")
+        if not line: continue
+        uname, uroot, udeps = line.split("\t")
+        h = hashlib.sha256()
+        h.update(f"cargo-unit-cache-v1\ncompiler:{rhash}\nlibrary:{lhash}\nmode:{cmode}:{bmode}:{clist}\ntarget:{tflags}\nunit:{uname}:{uroot}\n---options---\n".encode())
+        for g in global_opts:
+            h.update(f"{g}\n".encode())
+        for flag, val in unit_opts.get(uname, ()):
+            h.update(f"{flag}\n{val}\n".encode())
+        h.update(b"---deps---\n")
+        if udeps != "-":
+            for dep in udeps.split(","):
+                h.update(f"dep:{dep}:{keys.get(dep, '')}\n".encode())
+        h.update(b"---files---\n")
+        udir = os.path.join(root_dir, "units", uname)
+        if os.path.isdir(udir):
+            files = []
+            for dp, dn, fn in os.walk(udir):
+                dn.sort()
+                for fname in fn:
+                    full = os.path.join(dp, fname)
+                    rel = os.path.relpath(full, udir).replace(os.sep, "/")
+                    files.append((rel, full))
+            files.sort()
+            for rel, full in files:
+                fh = hashlib.sha256()
+                with open(full, "rb") as fp:
+                    while True:
+                        chunk = fp.read(65536)
+                        if not chunk: break
+                        fh.update(chunk)
+                h.update(f"{fh.hexdigest()}  ./{rel}\n".encode())
+        key = h.hexdigest()[:32]
+        keys[uname] = key
+        print(f"{i}\t{key}")
+PY
+  )
+fi
 for i in "${!names[@]}"; do
   name=${names[$i]} root=${roots[$i]#"$dir"/}
   cache_dir=
   if [ -n "$cargo_cache" ]; then
-    key=$(unit_cache_key "$i" "$name" "$root" "${below[$i]}")
-    unit_keys[$i]=$key
+    key=${unit_keys[$i]:-}
+    if [ -z "$key" ]; then
+      key=$(unit_cache_key "$i" "$name" "$root" "${below[$i]}")
+      unit_keys[$i]=$key
+    fi
     cache_dir="$unit_cache_root/${name}-${key}"
     if cache_hit_unit "$cache_dir" "$name"; then
       restore_cached_file "$cache_dir/$name.rti" "$out/$name.rti"

@@ -451,6 +451,17 @@ impl Graph {
     /// flag instead of failing on stale lockfiles when Cargo would update them.
     pub fn load(manifest: &Path, work: &Path, selection: &Selection, platform: TargetPlatform) -> Result<Graph, String> {
         let manifest = manifest.canonicalize().map_err(|e| format!("cannot find {}: {e}", manifest.display()))?;
+        let cache_dir = work.join("metadata-cache");
+        let cache_id = metadata_cache_id(&manifest, selection, platform);
+        let json_path = cache_dir.join(format!("{cache_id}.json"));
+        let stamp_path = cache_dir.join(format!("{cache_id}.stamp"));
+        if let Some(cached_text) = read_cached_metadata(&json_path, &stamp_path) {
+            if let Ok(metadata) = Json::parse(&cached_text) {
+                if let Ok(graph) = Graph::read(&metadata, manifest.clone(), platform) {
+                    return Ok(graph);
+                }
+            }
+        }
         let mut command = Command::new("cargo");
         command
             .args(["metadata", "--format-version", "1", "--filter-platform", platform.triple, "--manifest-path"])
@@ -461,7 +472,9 @@ impl Graph {
             .args(selection.arguments());
         let text = run(&mut command, "cargo metadata")?;
         let metadata = Json::parse(&text).map_err(|e| format!("cannot read cargo metadata's output: {e}"))?;
-        Graph::read(&metadata, manifest, platform)
+        let graph = Graph::read(&metadata, manifest.clone(), platform)?;
+        write_cached_metadata(&cache_dir, &json_path, &stamp_path, &manifest, &metadata, &text);
+        Ok(graph)
     }
 
     fn read(metadata: &Json, manifest: PathBuf, platform: TargetPlatform) -> Result<Graph, String> {
@@ -623,6 +636,99 @@ fn read_package(package: &Json) -> Result<Package, String> {
         license: text_of(package.get("license")),
         rust_version: text_of(package.get("rust_version")),
     })
+}
+
+fn metadata_cache_id(manifest: &Path, selection: &Selection, platform: TargetPlatform) -> String {
+    let mut key = format!("meta-v1\n{}\n{}\n", manifest.display(), platform.triple);
+    for arg in selection.arguments() {
+        key.push_str(&arg);
+        key.push('\n');
+    }
+    crate::cli::toolchain::sha256_bytes(key.as_bytes())[..24].to_string()
+}
+
+fn metadata_watched_files(manifest: &Path, metadata: Option<&Json>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    files.push(manifest.to_path_buf());
+    if let Some(dir) = manifest.parent() {
+        for anc in dir.ancestors() {
+            for rel in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", ".cargo/config"] {
+                files.push(anc.join(rel));
+            }
+        }
+    }
+    files.extend(cargo_config_files());
+    if let Some(meta) = metadata {
+        let ws_root = Path::new(meta.get("workspace_root").text());
+        if !ws_root.as_os_str().is_empty() {
+            files.push(ws_root.join("Cargo.toml"));
+            files.push(ws_root.join("Cargo.lock"));
+        }
+        let members: std::collections::HashSet<&str> = meta
+            .get("workspace_members")
+            .array()
+            .iter()
+            .filter_map(|v| v.str())
+            .collect();
+        for pkg in meta.get("packages").array() {
+            if pkg.get("id").str().is_some_and(|id| members.contains(id)) {
+                let mp = pkg.get("manifest_path").text();
+                if !mp.is_empty() {
+                    files.push(PathBuf::from(mp));
+                }
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn read_cached_metadata(json_path: &Path, stamp_path: &Path) -> Option<String> {
+    let stamp_text = std::fs::read_to_string(stamp_path).ok()?;
+    let mut lines = stamp_text.lines();
+    if lines.next() != Some("meta-stamp-v1") {
+        return None;
+    }
+    for line in lines {
+        let (expected, path) = line.split_once('\t')?;
+        let actual = crate::daemon::FileStamp::of(Path::new(path))
+            .map(crate::daemon::FileStamp::encode)
+            .unwrap_or_else(|| "-".into());
+        if actual != expected {
+            return None;
+        }
+    }
+    std::fs::read_to_string(json_path).ok()
+}
+
+fn write_cached_metadata(
+    cache_dir: &Path,
+    json_path: &Path,
+    stamp_path: &Path,
+    manifest: &Path,
+    metadata: &Json,
+    text: &str,
+) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let mut stamp = String::from("meta-stamp-v1\n");
+    for path in metadata_watched_files(manifest, Some(metadata)) {
+        let encoded = crate::daemon::FileStamp::of(&path)
+            .map(crate::daemon::FileStamp::encode)
+            .unwrap_or_else(|| "-".into());
+        stamp.push_str(&format!("{encoded}\t{}\n", path.display()));
+    }
+    let pid = std::process::id();
+    let jtmp = json_path.with_extension(format!("json.tmp.{pid}"));
+    let stmp = stamp_path.with_extension(format!("stamp.tmp.{pid}"));
+    if std::fs::write(&jtmp, text).is_ok()
+        && std::fs::rename(&jtmp, json_path).is_ok()
+        && std::fs::write(&stmp, stamp).is_ok()
+    {
+        let _ = std::fs::rename(&stmp, stamp_path);
+    }
 }
 
 #[cfg(test)]

@@ -51,13 +51,53 @@ impl Program {
     /// Each crate's MIR, as `rattle mir` writes it, with the `.references` file beside it if any.
     pub fn load(paths: &[String]) -> Result<Program, String> {
         let mut program = Program::empty();
-        for path in paths {
-            let beside = format!("{path}.references");
-            if std::path::Path::new(&beside).exists() {
-                program.add_references(&beside)?;
+        if paths.len() <= 4 {
+            for path in paths {
+                let beside = format!("{path}.references");
+                if std::path::Path::new(&beside).exists() {
+                    program.add_references(&beside)?;
+                }
+                let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+                program.add_unit(decode::unit(&bytes).map_err(|e| format!("{path}: {e}"))?);
             }
-            let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-            program.add_unit(decode::unit(&bytes).map_err(|e| format!("{path}: {e}"))?);
+            return Ok(program);
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(paths.len());
+        let chunk_size = paths.len().div_ceil(workers);
+        let decoded: Vec<Result<Vec<(Unit, Option<Unit>)>, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in paths.chunks(chunk_size) {
+                handles.push(scope.spawn(move || -> Result<Vec<(Unit, Option<Unit>)>, String> {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for path in chunk {
+                        let beside = format!("{path}.references");
+                        let refs = if std::path::Path::new(&beside).exists() {
+                            let rbytes = std::fs::read(&beside).map_err(|e| format!("{beside}: {e}"))?;
+                            Some(decode::unit(&rbytes).map_err(|e| format!("{beside}: {e}"))?)
+                        } else {
+                            None
+                        };
+                        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+                        let unit = decode::unit(&bytes).map_err(|e| format!("{path}: {e}"))?;
+                        out.push((unit, refs));
+                    }
+                    Ok(out)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for batch in decoded {
+            for (unit, refs) in batch? {
+                if let Some(ref_unit) = refs {
+                    for (id, kinds, header) in ref_unit.functions {
+                        program.references.insert(id, (kinds, header));
+                    }
+                }
+                program.add_unit(unit);
+            }
         }
         Ok(program)
     }
