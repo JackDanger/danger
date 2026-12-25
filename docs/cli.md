@@ -77,6 +77,7 @@ danger check counter.dg --variant racy
 - `--quick` skips slow expectations. The local checker defers [experimental unwind cases](unwinding.md). A skipped or deferred case has no verdict. With the in-tree Rattle compiler, use `danger test examples/unwind_linear.dg --explorer mir` to run them. Add `--fine` for the second scheduling mode.
 - Both explorers run without a state count limit by default. Use `--max-states N` to give each search a budget of N distinct states. Revisits cost no slots. Discovering another state after the budget runs out gives `INCOMPLETE`. Older MIR toolchains may impose their own default. A large search can exhaust memory, and an infinite search may never finish.
 - `--no-liveness` omits liveness checks. Only use it when that narrower question is intentional.
+- `--no-symmetry` makes the local checker explore every relabeling of [interchangeable processes](explorer.md#interchangeable-processes). The verdict is the same.
 
 For large local searches, Danger keeps recent states in RAM and writes
 older discovery records to a private temporary file. To use a specific
@@ -167,7 +168,9 @@ subprocess.run(case["replay"], check=False)
 
 `test` exits zero when all executed cases match, including an expected counterexample. `complete` means every planned expectation got a verdict and none were skipped or deferred. Check both `complete` and `failed`. A valid result can still disagree with its expectation.
 
-Local `check` exits 0 on a pass, 1 on a violation, 2 on an incomplete search and 3 on a refusal. Command or setup errors can also return 2. The MIR explorer can return 1 for either a failure or an incomplete search. Use `outcome` to distinguish `pass`, `fail`, `incomplete`, `refused`, `replayed` and `error`. A null verdict establishes nothing.
+A local `pass` with a nonzero `cut_states` holds only inside the model's `constraint`s: that many states broke one, were checked, and were not searched past. `outcome: "vacuous"` has a null verdict. Nothing failed, but the model has no process or a `leads_to` listed in `vacuous` never triggered. A vacuous case does not satisfy `expect [] => pass`.
+
+Local `check` exits 0 on a pass, 1 on a violation, 2 on an incomplete or vacuous search and 3 on a refusal. A MIR pass that rests on `relaxed` accesses is also a refusal with exit 3; see [relaxed accesses](explorer.md#relaxed-accesses). Command or setup errors can also return 2. The MIR explorer can return 1 for either a failure or an incomplete search. Use `outcome` to distinguish `pass`, `fail`, `vacuous`, `incomplete`, `refused`, `replayed` and `error`. A null verdict establishes nothing.
 
 Use `danger check counter.dg --explorer mir --json -- --replay 0` to run a script of picks.
 For a package with multiple models, select the model with `--module NAME`. The picks can

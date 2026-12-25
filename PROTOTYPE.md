@@ -9,7 +9,7 @@ and what the checker reports.
 ```
 ./danger test  examples/paxos.dg [--quick] [--list] [--json]    # every `expect` in the file
 ./danger check examples/paxos.dg [--variant NAME]... [--model NAME] [--spec NAME] [--fine]
-               [--max-states N] [--no-liveness] [--json]
+               [--max-states N] [--no-liveness] [--no-symmetry] [--json]
 ./danger run   examples/paxos.dg [--variant NAME]... [--backend NAME] [--target aarch64]
 ./danger build examples/paxos.dg [--variant NAME]... [--backend NAME] [--target aarch64] [--output PATH]
 ./danger emit  examples/paxos.dg            # writes the generated Rust and prints the directory
@@ -173,19 +173,22 @@ The local checker explores reachable states in breadth-first order. It compares 
 on a hash match and can [page older records to disk](docs/explorer.md#local-state-storage).
 Replaying the recorded choices gives a shortest path to a safety violation. A `model`
 block's `constraint`s bound the search. A state that breaks a constraint is checked and
-left unexpanded. A run reports one of:
+left unexpanded, and a pass counts those states. A run reports one of:
 
 * **Safety violations:**
   * `INVARIANT VIOLATED`;
   * `TRANSITION VIOLATED`;
   * `REFINEMENT VIOLATED`;
   * `ASSERTION FAILED`. This includes any panic in the step (overflow, indexing, `unwrap`), an
-    unhandled message, a failed contract or law, and a failed monitor assertion.
+    unhandled message, a failed contract or law, and a failed monitor assertion. A panic
+    inside a predicate names the predicate.
 * **`DEADLOCK`:** no process can move, and either some non-daemon process is unfinished or some
   process waits on a lock.
 * **`LEAK`:** no process can move, it is not a deadlock, and a linear message is still queued.
 * **`NOT ROBUST`:** the run is refused because a race involves a non-`seqcst` access. Both
   accesses and the trace to the second are printed.
+* **`VACUOUS`:** nothing failed, but the model has no process or a `leads_to` never triggered,
+  so the run tested nothing there.
 * **`LIVENESS VIOLATED`:** shown either as a lasso (a prefix, then a cycle that repeats forever),
   or as a state where the system may stop because no process with fairness can move. `eventually
   always P` fails on a fair cycle that leaves `P`.

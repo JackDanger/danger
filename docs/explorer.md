@@ -109,6 +109,41 @@ forward as the prototype folds sends and unlocks. Its steps instead end at the o
 another thread can see, which is the reduction of CHESS and of dynamic partial-order reduction's
 visible operations.
 
+## Local verdicts
+
+- **A pass inside bounds.** A state that breaks a `constraint` is checked and not searched past.
+  When that happens, the checker prints how many states it happened to, and the pass claims only
+  the states inside the constraints. Widen the constraint to search further.
+- **`VACUOUS`.** Nothing failed, but the model has no process, or a `leads_to` never saw its
+  trigger. A family written with `for p in ..` counts as triggered if any member was. Fix the
+  trigger, or bound the model so that it can happen.
+- **A predicate that panics.** An index out of range or an overflow in an `invariant`,
+  `transition`, `constraint`, refinement or liveness property is a failure. It names the
+  predicate and prints the trace to the state it was asked about. `--trace` does not catch these.
+- **`NOT ROBUST` with a hint.** If every weak access is acquire, release or acqrel, the refusal
+  suggests `--explorer mir`, which runs those orderings.
+
+## Interchangeable processes
+
+The local checker keeps one state for all those that differ only in which process of an indexed
+set did what. It prints the sets it treats this way. `--no-symmetry` turns this off.
+
+`proc p[i in 0..N]` qualifies when no process can learn its own index:
+
+- `i` is used only as `ARR[i]`, or in the message of `log!`, `assert!` and `panic!`.
+- `ARR` is a shared array or an indexed `aux`, and no other process mentions it.
+- `me` is unused, and the model has no messages, monitors, dormant processes, arrays of
+  locks or weak orderings.
+- No `constraint` mentions the processes or their arrays.
+- Swapping two of the processes leaves the initial state unchanged. The checker tests this.
+
+Invariants, transitions and refinements may name single processes, as in `!(inside[0] &&
+inside[1])`. The checker asks those about every relabeling of each state. Counterexamples are
+real runs: the checker relabels the trace, replays it and confirms the failure.
+
+A run that checks liveness is not reduced, because fairness is a promise to each process and a
+merged state no longer says which one moved. Add `--no-liveness` to use the reduction for safety.
+
 ## Local state storage
 
 The local checker appends one record per first discovery. Its position is
@@ -600,6 +635,24 @@ FOREVER`.
   waiting snapshot 3 MB.
 - Spurious futex wakes and weak compare-exchange failures are not explored, and a use of a freed
   heap object is not a fault; every verdict says so.
+
+## Relaxed accesses
+
+Rattle's machine has no relaxed mode. It runs `relaxed` as acquire or release, and does the same
+for the weaker half of `fetch@acquire` or `cas@release`. A failure it finds is real, but hardware
+may allow failures it cannot see. `danger` therefore changes a `PASS` over such accesses to
+`REFUSED`, with exit 3, unless the local checker shows the model robust. A robust model behaves
+the same under every ordering.
+
+The rule covers the whole model, even if only its release and acquire accesses race. Those races
+can reach states that no sequentially consistent run has, and the relaxed accesses can race there.
+
+For Rust and Rattle programs there is no local check to consult, so a `PASS` is refused when the
+program's own sources use a weaker ordering. Dependencies are not scanned. A model inside a
+package keeps its `PASS`, with a note if the package's Rust uses a weaker ordering that the model
+might call.
+
+To get a verdict, write acquire on loads, release on stores and acqrel on updates.
 
 ## Explorer speedups and readable counterexamples
 
