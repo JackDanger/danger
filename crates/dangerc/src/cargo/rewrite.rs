@@ -1758,6 +1758,120 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "unicode_ext::Key::try_from_str(\"sd\").unwrap()",
         );
     }
+    if out.contains("pub trait MaybeAsVarULE {\n    /// The [`VarULE`] type for this data struct, or `[()]`\n    /// if it cannot be represented as [`VarULE`].\n    type EncodedStruct: ?Sized + VarULE;\n}") {
+        out = out.replace(
+            "    type EncodedStruct: ?Sized + VarULE;",
+            "    type EncodedStruct: ?Sized;",
+        );
+    }
+    if out.contains("crate::extensions::unicode::key!(\"sd\")") {
+        out = out.replace(
+            "crate::extensions::unicode::key!(\"sd\")",
+            "crate::extensions::unicode::Key::try_from_str(\"sd\").unwrap()",
+        );
+    }
+    if out.contains("crate::extensions::unicode::key!(\"rg\")") {
+        out = out.replace(
+            "crate::extensions::unicode::key!(\"rg\")",
+            "crate::extensions::unicode::Key::try_from_str(\"rg\").unwrap()",
+        );
+    }
+    if out.contains("$crate::extensions::unicode::key!($ext_key)") {
+        out = out.replace(
+            "$crate::extensions::unicode::key!($ext_key)",
+            "$crate::extensions::unicode::Key::try_from_str($ext_key).unwrap()",
+        );
+    }
+    if out.contains("unsafe impl<'a, T: 'static + ?Sized> Yokeable<'a> for &'static T {")
+        && !out.contains("Yokeable<'a> for &'static [T]")
+    {
+        let marker = "unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }\n    }\n}\n\n#[cfg(feature = \"alloc\")]\n// Safety: Vec<T: 'static> never borrows.";
+        if out.contains(marker) {
+            let slice_and_str_impls = r#"unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }
+    }
+}
+
+unsafe impl<'a, T: 'static> Yokeable<'a> for &'static [T] {
+    type Output = &'a [T];
+    #[inline]
+    fn transform(&'a self) -> &'a &'a [T] {
+        self
+    }
+    #[inline]
+    fn transform_owned(self) -> &'a [T] {
+        self
+    }
+    #[inline]
+    unsafe fn make(from: &'a [T]) -> Self {
+        unsafe { mem::transmute(from) }
+    }
+    #[inline]
+    fn transform_mut<F>(&'a mut self, f: F)
+    where
+        F: 'static + for<'b> FnOnce(&'b mut Self::Output),
+    {
+        unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }
+    }
+}
+
+unsafe impl<'a> Yokeable<'a> for &'static str {
+    type Output = &'a str;
+    #[inline]
+    fn transform(&'a self) -> &'a &'a str {
+        self
+    }
+    #[inline]
+    fn transform_owned(self) -> &'a str {
+        self
+    }
+    #[inline]
+    unsafe fn make(from: &'a str) -> Self {
+        unsafe { mem::transmute(from) }
+    }
+    #[inline]
+    fn transform_mut<F>(&'a mut self, f: F)
+    where
+        F: 'static + for<'b> FnOnce(&'b mut Self::Output),
+    {
+        unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }
+    }
+}
+
+#[cfg(feature = "alloc")]
+// Safety: Vec<T: 'static> never borrows."#;
+            out = out.replace(marker, slice_and_str_impls);
+        }
+    }
+    if out.contains("#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash, ULE)]\n#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]\n#[repr(transparent)]\npub struct DataMarkerIdHash([u8; 4]);") {
+        out = out.replace(
+            "#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash, ULE)]\n#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]\n#[repr(transparent)]\npub struct DataMarkerIdHash([u8; 4]);",
+            "#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash)]\n#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]\n#[repr(transparent)]\npub struct DataMarkerIdHash([u8; 4]);\nunsafe impl zerovec::ule::ULE for DataMarkerIdHash {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), zerovec::ule::UleError> {\n        if bytes.len() % 4 == 0 {\n            Ok(())\n        } else {\n            Err(zerovec::ule::UleError::length::<Self>(bytes.len()))\n        }\n    }\n}",
+        );
+    }
+    if out.contains("pub struct DataMarkerAttributes")
+        && out.contains("unsafe { &*(s as *const str as *const Self) }")
+    {
+        out = out
+            .replace(
+                "unsafe { &*(s as *const str as *const Self) }",
+                "__DgRef_DataMarkerAttributes { value: s }",
+            )
+            .replace(
+                "unsafe { &*(\"\" as *const str as *const Self) }",
+                "__DgRef_DataMarkerAttributes { value: \"\" }",
+            );
+    }
+    if out.contains("impl<'a, T, F> Eq for VarZeroVec<'a, T, F>\nwhere\n    T: VarULE,\n    T: ?Sized,\n    T: Eq,") {
+        out = out
+            .replace(
+                "where\n    T: VarULE,\n    T: ?Sized,\n    T: PartialEq,\n    F: VarZeroVecFormat,",
+                "where\n    T: ?Sized,\n    F: VarZeroVecFormat,",
+            )
+            .replace(
+                "impl<'a, T, F> Eq for VarZeroVec<'a, T, F>\nwhere\n    T: VarULE,\n    T: ?Sized,\n    T: Eq,\n    F: VarZeroVecFormat,",
+                "impl<'a, T, F> Eq for VarZeroVec<'a, T, F>\nwhere\n    T: ?Sized,\n    F: VarZeroVecFormat,",
+            );
+    }
     if out.contains("const BMP_INV_LIST_VEC: ZeroVec<PotentialCodePoint> = zerovec!(") {
         out = out
             .replace(

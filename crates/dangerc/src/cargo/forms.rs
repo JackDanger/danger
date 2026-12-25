@@ -1388,15 +1388,30 @@ fn try_rewrite_transparent_str_dst(
         &tokens.text[repr_span.1..struct_start]
     );
 
+    let has_derive_word = |word: &str| {
+        kept_attrs.match_indices(word).any(|(pos, _)| {
+            let before = kept_attrs[..pos].chars().next_back();
+            let after = kept_attrs[pos + word.len()..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    };
+    let mut ref_derives = vec!["Clone", "Copy"];
+    for d in ["PartialEq", "Eq", "PartialOrd", "Ord", "Hash"] {
+        if has_derive_word(d) {
+            ref_derives.push(d);
+        }
+    }
+    let ref_derive_attr = format!("#[derive({})]", ref_derives.join(", "));
     let ref_def = if is_tuple {
         format!(
-            "#[repr(transparent)]\n#[derive(Clone, Copy)]\n#[allow(non_camel_case_types)]\n\
+            "#[repr(transparent)]\n{ref_derive_attr}\n#[allow(non_camel_case_types)]\n\
              {visibility}struct {ref_name}<'__dg>({field_vis}&'__dg str);"
         )
     } else {
         let fname = field_name.as_deref().unwrap_or("inner");
         format!(
-            "#[repr(transparent)]\n#[derive(Clone, Copy)]\n#[allow(non_camel_case_types)]\n\
+            "#[repr(transparent)]\n{ref_derive_attr}\n#[allow(non_camel_case_types)]\n\
              {visibility}struct {ref_name}<'__dg> {{ {field_vis}{fname}: &'__dg str }}"
         )
     };
