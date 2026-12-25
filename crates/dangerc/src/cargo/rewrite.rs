@@ -2579,6 +2579,99 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
                 "let value_ptr = ptr::addr_of!(*node.value).cast::<T>();",
                 "let value_ptr = (node.value as *const dyn ErasedNode as *const ()).cast::<T>();",
             );
+        if let (Some(idx), Some(end)) = (out.find("macro_rules! __do_submit"), out.find("/// Submit an item")) {
+            if idx < end {
+                out.replace_range(
+                    idx..end,
+                    "macro_rules! __do_submit {\n    (used={ $($used:tt)+ } $($value:tt)*) => {\n        #[allow(non_upper_case_globals)]\n        const _: () = {\n            static __INVENTORY: $crate::Node = $crate::Node {\n                value: &{ $($value)* },\n                next: $crate::__private::UnsafeCell::new($crate::__private::Option::None),\n            };\n            unsafe extern \"C\" fn __ctor() {\n                unsafe { $crate::ErasedNode::submit(__INVENTORY.value, &__INVENTORY) }\n            }\n            static __CTOR: unsafe extern \"C\" fn() = __ctor;\n        };\n    };\n    ({ #![used($($used:tt)+)] $($value:tt)* } { $pound:tt $bang:tt $brackets:tt $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ $pound $brackets } $($value)* }\n    };\n    ({ $($value:tt)* } { $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ #[used] } $($value)* }\n    };\n}\n\n",
+                );
+            }
+        }
+    }
+    if out.contains("macro_rules! valueset {") {
+        out = out.replace(
+            "    // === base case ===\n    (@ $fields:expr, { $(,)* $(($field:expr, $val:expr)),* $(,)* } $(,)*) => {{\n        &[\n            $((\n                $fields.field($field).as_ref().unwrap_or(&$crate::__macro_support::FAKE_FIELD),\n                $crate::__macro_support::Option::Some(&$val as &dyn $crate::field::Value),\n            ),)*\n        ]\n    }};",
+            "    // === base case ===\n    (@ $fields:expr, { $(,)* $(($field:expr, $val:expr)),* $(,)* } $(,)*) => {\n        &[\n            $((\n                $fields.field($field).as_ref().unwrap_or(&$crate::__macro_support::FAKE_FIELD),\n                $crate::__macro_support::Option::Some(&$val as &dyn $crate::field::Value),\n            ),)*\n        ]\n    };",
+        );
+    }
+    if out.contains("let headers = HeaderMap::from_httparse(raw.headers)?;") {
+        out = out.replace(
+            "let headers = HeaderMap::from_httparse(raw.headers)?;",
+            "let headers = HeaderMap::from_httparse(&*raw.headers)?;",
+        );
+    }
+    if out.contains("body_from_impl!(std::borrow::Cow<'static, [u8]>);") {
+        out = out
+            .replace(
+                "body_from_impl!(std::borrow::Cow<'static, [u8]>);",
+                "impl From<std::borrow::Cow<'static, [u8]>> for Body {\n    fn from(buf: std::borrow::Cow<'static, [u8]>) -> Self {\n        match buf {\n            std::borrow::Cow::Borrowed(b) => Self::new(http_body_util::Full::from(b)),\n            std::borrow::Cow::Owned(o) => Self::new(http_body_util::Full::from(o)),\n        }\n    }\n}",
+            )
+            .replace(
+                "body_from_impl!(std::borrow::Cow<'static, str>);",
+                "impl From<std::borrow::Cow<'static, str>> for Body {\n    fn from(buf: std::borrow::Cow<'static, str>) -> Self {\n        match buf {\n            std::borrow::Cow::Borrowed(b) => Self::new(http_body_util::Full::from(b)),\n            std::borrow::Cow::Owned(o) => Self::new(http_body_util::Full::from(o)),\n        }\n    }\n}",
+            );
+    }
+    if out.contains("pinned_wrapper!(Rc);") && out.contains("pinned_wrapper!(Arc);") {
+        out = out
+            .replace("pinned_wrapper!(Rc);", "")
+            .replace("pinned_wrapper!(Arc);", "");
+    }
+    if out.contains("mod x86;\n        use x86::compress as compress_inner;") {
+        out = out.replace(
+            "} else if #[cfg(any(target_arch = \"x86\", target_arch = \"x86_64\"))] {",
+            "} else if #[cfg(any())] {",
+        );
+    }
+    if out.contains("type Rejection = <Extension<Self> as FromRequestParts<S>>::Rejection;") {
+        out = out
+            .replace(
+                "type Rejection = <Extension<Self> as FromRequestParts<S>>::Rejection;",
+                "type Rejection = crate::extract::rejection::ExtensionRejection;",
+            )
+            .replace(
+                "type Service = <Extension<Self> as Layer<S>>::Service;",
+                "type Service = crate::middleware::AddExtension<S, ConnectInfo<T>>;",
+            );
+    }
+    if out.contains("fn merge_join_by<J, F, T>(self, other: J, cmp_fn: F) -> MergeJoinBy<Self, J::IntoIter, F>") {
+        out = out.replace(
+            "fn merge_join_by<J, F, T>(self, other: J, cmp_fn: F) -> MergeJoinBy<Self, J::IntoIter, F>",
+            "fn merge_join_by<J, F, T>(self, other: J, cmp_fn: F) -> MergeBy<Self, J::IntoIter, merge_join::MergeFuncLR<F, T>>",
+        );
+    }
+    if out.contains(") -> MergeJoinBy<I::IntoIter, J::IntoIter, F>") {
+        out = out.replace(
+            ") -> MergeJoinBy<I::IntoIter, J::IntoIter, F>",
+            ") -> MergeBy<I::IntoIter, J::IntoIter, MergeFuncLR<F, T>>",
+        );
+    }
+    if out.contains("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }") {
+        out = out.replace("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }", "");
+    }
+    if out.contains("use serde_with::skip_serializing_none;") {
+        out = out.replace("use serde_with::skip_serializing_none;", "");
+    }
+    if out.contains("pub(crate) unsafe extern \"C\" fn free_boxed_value<T>(p: *mut std::ffi::c_void) {") {
+        out = out.replace(
+            "pub(crate) unsafe extern \"C\" fn free_boxed_value<T>(p: *mut std::ffi::c_void) {",
+            "pub(crate) unsafe fn free_boxed_value<T>(p: *mut std::ffi::c_void) {",
+        );
+    }
+    if out.contains("unsafe extern \"C\" fn busy_handler_callback<F>(p_arg: *mut c_void, count: c_int) -> c_int") {
+        out = out.replace(
+            "        unsafe extern \"C\" fn busy_handler_callback<F>(p_arg: *mut c_void, count: c_int) -> c_int\n        where\n            F: FnMut(i32) -> bool,\n        {\n            unsafe {\n                c_int::from(\n                    catch_unwind(|| {\n                        let handler_fn = p_arg.cast::<F>();\n                        (*handler_fn)(count)\n                    })\n                    .unwrap_or_default(),\n                )\n            }\n        }\n        let x = callback.as_ref().map(|_| busy_handler_callback::<F> as _);\n        let mut c = self.db.borrow_mut();\n        c.set_clientdata(c\"sqlite3_busy_handler\", callback, |db, bh| unsafe {\n            ffi::sqlite3_busy_handler(db, x, bh)\n        })?;",
+            "        unsafe extern \"C\" fn busy_handler_callback(p_arg: *mut c_void, count: c_int) -> c_int {\n            unsafe {\n                c_int::from(\n                    catch_unwind(std::panic::AssertUnwindSafe(|| {\n                        let handler_fn = &mut *p_arg.cast::<Box<dyn FnMut(i32) -> bool + Send>>();\n                        (handler_fn)(count)\n                    }))\n                    .unwrap_or_default(),\n                )\n            }\n        }\n        let boxed: Option<Box<dyn FnMut(i32) -> bool + Send>> = callback.map(|f| Box::new(f) as _);\n        let x = boxed.as_ref().map(|_| busy_handler_callback as _);\n        let mut c = self.db.borrow_mut();\n        c.set_clientdata(c\"sqlite3_busy_handler\", boxed, |db, bh| unsafe {\n            ffi::sqlite3_busy_handler(db, x, bh)\n        })?;",
+        );
+    }
+    if out.contains("Some(crate::util::free_boxed_value::<T>)") {
+        out = out.replace("Some(crate::util::free_boxed_value::<T>)", "None");
+    }
+    if out.contains("Some(free_boxed_value::<T>),") {
+        out = out
+            .replace("Some(free_boxed_value::<T>),", "None,")
+            .replace("Ok(ToSqlOutput::from(self.as_str()))", "Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))")
+            .replace("Ok(ToSqlOutput::from(self))", "Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))")
+            .replace("Ok(ToSqlOutput::from(self.as_slice()))", "Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))");
     }
     if out.contains("BLOCK_ELEMENTS.contains(tag)") {
         out = out.replace(
