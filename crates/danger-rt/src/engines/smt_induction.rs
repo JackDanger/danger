@@ -19,6 +19,12 @@ pub fn z3_available() -> bool {
     })
 }
 
+/// What Z3 may spend on one query, in units that it counts alike on every machine, so a slow or
+/// busy one reaches the same verdict.
+const WORK: &str = "rlimit=20000000";
+/// Ends a solver that hangs. No verdict may depend on it, so it is far beyond [`WORK`].
+const GUARD: &str = "-T:600";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmtResult {
     Proved,
@@ -116,7 +122,7 @@ fn run_batch(obligations: usize, script: &str) -> Option<Vec<SmtResult>> {
         return None;
     }
     let Ok(mut child) = Command::new("z3")
-        .args(["-in", "-smt2", "-T:5"])
+        .args(["-in", "-smt2", WORK, GUARD])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -245,7 +251,7 @@ pub fn run_z3(smt: &str) -> SmtResult {
         return SmtResult::Unavailable;
     };
     let Ok(mut child) = Command::new("z3")
-        .args(["-in", "-smt2", "-model", "-T:5"])
+        .args(["-in", "-smt2", "-model", WORK, GUARD])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -446,5 +452,15 @@ mod tests {
         assert_eq!(run_z3("(assert false)\n(check-sat)\n(get-model)"), SmtResult::Proved);
         assert!(matches!(run_z3("(assert true)\n(check-sat)\n(get-model)"), SmtResult::Counterexample(_)));
         assert_eq!(run_z3("(assert false)\n(assert undeclared)\n(check-sat)"), SmtResult::Unavailable);
+    }
+
+    #[test]
+    fn a_query_beyond_the_limit_of_work_is_not_a_verdict() {
+        if !z3_available() {
+            return;
+        }
+        let prime = "(set-logic QF_BV)\n(declare-const a (_ BitVec 32))\n(declare-const b (_ BitVec 32))\n\
+            (assert (= (bvmul ((_ zero_extend 32) a) ((_ zero_extend 32) b)) #x3fffffffffffffc7))\n(check-sat)\n";
+        assert_eq!(run_z3(prime), SmtResult::Unavailable);
     }
 }
