@@ -1360,6 +1360,11 @@ fn prepare_units(
             };
 
             scope.source_dir = Some((copy.clone(), package.dir.clone()));
+            if let Some(output) = output {
+                for (k, v) in &output.env {
+                    scope.env.insert(k.clone(), v.clone());
+                }
+            }
             let mut rewriter = Rewriter { scope: &scope, macros, expanders: &mut expanders, expansions: 0 };
             let mut files = Vec::new();
             source_files(&copy, true, &mut files)?;

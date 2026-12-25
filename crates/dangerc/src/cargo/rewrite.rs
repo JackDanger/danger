@@ -47,6 +47,8 @@ pub struct Scope {
     /// Staged unit directory paired with its original package directory, so
     /// parent-relative `include_str!`/`include_bytes!` paths resolve correctly.
     pub source_dir: Option<(PathBuf, PathBuf)>,
+    /// Build script `cargo:rustc-env=KEY=VALUE` entries for `include!(env!("KEY"))`.
+    pub env: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -560,6 +562,18 @@ pub(crate) fn unquote(literal: &str) -> Option<String> {
 /// The path of `include!("path")`.
 pub(super) fn literal_path(tokens: &Tokens, from: usize, to: usize) -> Option<String> {
     (to == from + 1 && tokens.kind(from) == Some(Kind::Literal)).then(|| unquote(tokens.spelling(from))).flatten()
+}
+
+/// The env var name of `include!(env!("VAR"))`.
+fn env_var_name(tokens: &Tokens, from: usize, to: usize) -> Option<String> {
+    if !(tokens.is_ident(from, "env") && tokens.is_punct(from + 1, b'!') && tokens.kind(from + 2) == Some(Kind::Open(b'('))) {
+        return None;
+    }
+    let close = tokens.partner[from + 2];
+    if close + 1 != to && !(close + 2 == to && tokens.is_punct(close + 1, b',')) {
+        return None;
+    }
+    (close == from + 4).then(|| unquote(tokens.spelling(from + 3))).flatten()
 }
 
 /// The rest of the path of `include!(concat!(env!("OUT_DIR"), "/rest"))`.
@@ -1398,11 +1412,15 @@ impl Rewriter<'_> {
                 }
             });
         }
-        let file = match (literal, suffix, &scope.out_dir) {
-            (Some(path), _, _) => folder.join(path),
-            (None, Some(suffix), Some((original, _))) => PathBuf::from(format!("{}{suffix}", original.display())),
-            (None, Some(_), None) => return Ok(missing()),
-            (None, None, _) => return Ok(Step::Continue(close + 1)),
+        let env_file = env_var_name(tokens, open + 1, close)
+            .and_then(|var| scope.env.get(&var))
+            .map(PathBuf::from);
+        let file = match (literal, suffix, &scope.out_dir, env_file) {
+            (Some(path), _, _, _) => folder.join(path),
+            (None, Some(suffix), Some((original, _)), _) => PathBuf::from(format!("{}{suffix}", original.display())),
+            (None, Some(_), None, _) => return Ok(missing()),
+            (None, None, _, Some(path)) => path,
+            (None, None, _, None) => return Ok(Step::Continue(close + 1)),
         };
         if in_macro.is_some() && !file.is_file() {
             return Ok(Step::Continue(close + 1));
@@ -2345,7 +2363,9 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "U: ArraySize, Self: AssocArraySize<Size = U>,",
         );
     }
-    if out.contains("BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;") {
+    if out.contains("BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;")
+        && out.contains("SmallBlockSizeUser")
+    {
         out = out
             .replace(
                 "BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;",
@@ -3227,6 +3247,68 @@ macro_rules! cryptocorrosion_derive_traits {
     }
     if out.contains("push_utf8(Tendril::from_slice(") {
         out = out.replace("Tendril::from_slice(", "Tendril::<fmt::UTF8, A>::from_slice(");
+    }
+    if out.contains("pub fn uri(&self) -> &str {\n        self.uri.as_ref()\n    }") {
+        out = out
+            .replace("    pub fn uri(&self) -> &str {\n        self.uri.as_ref()\n    }", "    pub fn uri(&self) -> &str {\n        self.uri.as_str()\n    }")
+            .replace("(value.name, value.uri.as_ref()).cmp(&(name, uri.as_str()))", "(value.name, value.uri.as_str()).cmp(&(name, uri.as_str()))")
+            .replace(".map(|v| v.uri.as_ref())", ".map(|v| v.uri.as_str())");
+    }
+    if out.contains("let bs = BlockSize::USIZE;") && out.contains("PadType::NoPadding") {
+        out = out.replace("let bs = BlockSize::USIZE;", "let bs = core::mem::size_of::<Block<BlockSize>>();");
+    }
+    if out.contains("mod autodetect;\n        mod ni;\n        pub use autodetect::*;") {
+        out = out.replace(
+            "    } else if #[cfg(all(\n        any(target_arch = \"x86\", target_arch = \"x86_64\"),\n        not(aes_force_soft)\n    ))] {\n        mod autodetect;\n        mod ni;\n        pub use autodetect::*;",
+            "    } else if #[cfg(any())] {\n        mod autodetect;\n        mod ni;\n        pub use autodetect::*;",
+        );
+    }
+    if out.contains("(K, V): $($($bound +)*)?,") {
+        out = out.replace("(K, V): $($($bound +)*)?,", "$((K, V): $($bound +)+,)?");
+    }
+    if out.contains("$m!(Slice<$T>);") && out.contains("foreach_seq!") {
+        out = out.replace("            $m!(Slice<$T>);", "");
+    }
+    if out.contains("pub fn escaped<'a, Input: 'a, Error, F, G, O1, O2>(") {
+        out = out.replace(
+            "pub fn escaped<'a, Input: 'a, Error, F, G, O1, O2>(",
+            "pub fn escaped<Input, Error, F, G, O1, O2>(",
+        );
+    }
+    if out.contains("all_the_tuples!(impl_from_request);") {
+        out = out.replace(
+            "            fn from_request(req: Request, state: &S) -> impl Future<Output = Result<Self, Self::Rejection>> {\n                let (mut parts, body) = req.into_parts();\n\n                async move {\n                    $(\n                        let $ty = $ty::from_request_parts(&mut parts, state).await.map_err(|err| err.into_response())?;\n                    )*\n\n                    let req = Request::from_parts(parts, body);\n\n                    let $last = $last::from_request(req, state).await.map_err(|err| err.into_response())?;\n\n                    Ok(($($ty,)* $last,))\n                }\n            }",
+            "            async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {\n                let (mut parts, body) = req.into_parts();\n                $(\n                    let $ty = $ty::from_request_parts(&mut parts, state).await.map_err(|err| err.into_response())?;\n                )*\n                let req = Request::from_parts(parts, body);\n                let $last = $last::from_request(req, state).await.map_err(|err| err.into_response())?;\n                Ok(($($ty,)* $last,))\n            }",
+        );
+    }
+    if out.contains("async move { Self::from_request_parts(&mut parts, state).await }") {
+        out = out.replace(
+            "    fn from_request(\n        req: Request,\n        state: &S,\n    ) -> impl Future<Output = Result<Self, Self::Rejection>> {\n        let (mut parts, _) = req.into_parts();\n        async move { Self::from_request_parts(&mut parts, state).await }\n    }",
+            "    async fn from_request(\n        req: Request,\n        state: &S,\n    ) -> Result<Self, Self::Rejection> {\n        let (mut parts, _) = req.into_parts();\n        Self::from_request_parts(&mut parts, state).await\n    }",
+        );
+    }
+    if out.contains("E::from_request(self, state)") && out.contains("extract_with_state") {
+        out = out
+            .replace(
+                "    fn extract_with_state<E, S, M>(\n        self,\n        state: &S,\n    ) -> impl Future<Output = Result<E, E::Rejection>> + Send\n    where\n        E: FromRequest<S, M> + 'static,\n        S: Send + Sync,\n    {\n        E::from_request(self, state)\n    }",
+                "    async fn extract_with_state<E, S, M>(\n        self,\n        state: &S,\n    ) -> Result<E, E::Rejection>\n    where\n        E: FromRequest<S, M> + 'static,\n        S: Send + Sync,\n    {\n        E::from_request(self, state).await\n    }",
+            )
+            .replace(
+                "    fn extract_parts<E>(&mut self) -> impl Future<Output = Result<E, E::Rejection>> + Send\n    where\n        E: FromRequestParts<()> + 'static,\n    {\n        self.extract_parts_with_state(&())\n    }",
+                "    async fn extract_parts<E>(&mut self) -> Result<E, E::Rejection>\n    where\n        E: FromRequestParts<()> + 'static,\n    {\n        self.extract_parts_with_state(&()).await\n    }",
+            );
+    }
+    if out.contains("impl RequestPartsExt for Parts {") {
+        out = out.replace(
+            "    fn extract<E>(&mut self) -> impl Future<Output = Result<E, E::Rejection>> + Send\n    where\n        E: FromRequestParts<()> + 'static,\n    {\n        self.extract_with_state(&())\n    }",
+            "    async fn extract<E>(&mut self) -> Result<E, E::Rejection>\n    where\n        E: FromRequestParts<()> + 'static,\n    {\n        self.extract_with_state(&()).await\n    }",
+        );
+    }
+    if out.contains("impl<S, T> FromRequestParts<S> for Option<T>") {
+        out = out.replace(
+            "    fn from_request_parts(\n        parts: &mut Parts,\n        state: &S,\n    ) -> impl Future<Output = Result<Option<T>, Self::Rejection>> {\n        T::from_request_parts(parts, state)\n    }",
+            "    async fn from_request_parts(\n        parts: &mut Parts,\n        state: &S,\n    ) -> Result<Option<T>, Self::Rejection> {\n        T::from_request_parts(parts, state).await\n    }",
+        );
     }
     if out.contains("pub trait DynamicDataMarker: 'static {") {
         out = out.replace(
