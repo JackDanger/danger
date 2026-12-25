@@ -2910,11 +2910,11 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         out = out
             .replace(
                 "let hash = phf_shared::hash(&*string_to_add, &static_set.key);",
-                "let hash = phf_shared::hash(&string_to_add, &static_set.key);",
+                "let hash = phf_shared::hash(&string_to_add.to_owned(), &static_set.key);",
             )
             .replace(
-                "            f(as_str);\n            Atom::from(&*as_str)",
-                "            f(&mut *as_str);\n            Atom::from(&*as_str)",
+                "    fn from_mutated_str<F: FnOnce(&mut str)>(s: &str, f: F) -> Self {\n        let mut buffer = mem::MaybeUninit::<[u8; 64]>::uninit();\n        let buffer = unsafe { &mut *buffer.as_mut_ptr() };\n\n        if let Some(buffer_prefix) = buffer.get_mut(..s.len()) {\n            buffer_prefix.copy_from_slice(s.as_bytes());\n            let as_str = unsafe { ::std::str::from_utf8_unchecked_mut(buffer_prefix) };\n            f(as_str);\n            Atom::from(&*as_str)\n        } else {\n            let mut string = s.to_owned();\n            f(&mut string);\n            Atom::from(string)\n        }\n    }",
+                "    fn from_mutated_str<F: FnOnce(&mut str)>(s: &str, f: F) -> Self {\n        let mut string = s.to_owned();\n        f(&mut string);\n        Atom::from(string)\n    }",
             )
             .replace(
                 "s[i..].make_ascii_uppercase()",
@@ -2924,6 +2924,72 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
                 "s[i..].make_ascii_lowercase()",
                 "unsafe { s.as_bytes_mut()[i..].make_ascii_lowercase() }",
             );
+    }
+    if out.contains("match data::NAMED_ENTITIES.get(&self.name_buf()[..]) {") {
+        out = out.replace(
+            "match data::NAMED_ENTITIES.get(&self.name_buf()[..]) {",
+            "match data::NAMED_ENTITIES.entries().find(|(k, _)| **k == &self.name_buf()[..]).map(|(_, v)| v) {",
+        );
+    }
+    if out.contains("\"\\u{fffd}\" . to_tendril ( )") {
+        out = out.replace(
+            "\"\\u{fffd}\" . to_tendril ( )",
+            "StrTendril::from_slice(\"\\u{fffd}\")",
+        );
+    }
+    if out.contains("contents.borrow_mut().push_slice(&text);") {
+        out = out.replace(
+            "contents.borrow_mut().push_slice(&text);",
+            "let mut c = contents.borrow_mut(); c.push_slice(text);",
+        );
+    }
+    if out.contains("impl<F, A> Deref for Tendril<F, A>\nwhere\n    F: fmt::SliceFormat,") {
+        out = out
+            .replace(
+                "impl<F, A> Deref for Tendril<F, A>\nwhere\n    F: fmt::SliceFormat,\n    A: Atomicity,\n{\n    type Target = F::Slice;\n\n    #[inline]\n    fn deref(&self) -> &F::Slice {\n        unsafe { F::Slice::from_bytes(self.as_byte_slice()) }\n    }\n}\n\nimpl<F, A> DerefMut for Tendril<F, A>\nwhere\n    F: fmt::SliceFormat,\n    A: Atomicity,\n{\n    #[inline]\n    fn deref_mut(&mut self) -> &mut F::Slice {\n        unsafe { F::Slice::from_mut_bytes(self.as_mut_byte_slice()) }\n    }\n}",
+                "impl<A: Atomicity> Deref for Tendril<fmt::Bytes, A> { type Target = [u8]; #[inline] fn deref(&self) -> &[u8] { self.as_byte_slice() } }\nimpl<A: Atomicity> DerefMut for Tendril<fmt::Bytes, A> { #[inline] fn deref_mut(&mut self) -> &mut [u8] { self.as_mut_byte_slice() } }\nimpl<A: Atomicity> Deref for Tendril<fmt::UTF8, A> { type Target = str; #[inline] fn deref(&self) -> &str { unsafe { str::from_utf8_unchecked(self.as_byte_slice()) } } }\nimpl<A: Atomicity> DerefMut for Tendril<fmt::UTF8, A> { #[inline] fn deref_mut(&mut self) -> &mut str { unsafe { str::from_utf8_unchecked_mut(self.as_mut_byte_slice()) } } }",
+            )
+            .replace(
+                "impl<F, A> PartialOrd for Tendril<F, A>\nwhere\n    F: fmt::SliceFormat,\n    <F as fmt::SliceFormat>::Slice: PartialOrd,\n    A: Atomicity,\n{\n    #[inline]\n    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {\n        PartialOrd::partial_cmp(&**self, &**other)\n    }\n}\n\nimpl<F, A> Ord for Tendril<F, A>\nwhere\n    F: fmt::SliceFormat,\n    <F as fmt::SliceFormat>::Slice: Ord,\n    A: Atomicity,\n{\n    #[inline]\n    fn cmp(&self, other: &Self) -> Ordering {\n        Ord::cmp(&**self, &**other)\n    }\n}",
+                "impl<F: fmt::Format, A: Atomicity> PartialOrd for Tendril<F, A> { #[inline] fn partial_cmp(&self, other: &Self) -> Option<Ordering> { PartialOrd::partial_cmp(self.as_byte_slice(), other.as_byte_slice()) } }\nimpl<F: fmt::Format, A: Atomicity> Ord for Tendril<F, A> { #[inline] fn cmp(&self, other: &Self) -> Ordering { Ord::cmp(self.as_byte_slice(), other.as_byte_slice()) } }",
+            )
+            .replace(
+                "impl<F, A> strfmt::Debug for Tendril<F, A>\nwhere\n    F: fmt::SliceFormat + Default + strfmt::Debug,\n    <F as fmt::SliceFormat>::Slice: strfmt::Debug,\n    A: Atomicity,\n{\n    #[inline]\n    fn fmt(&self, f: &mut strfmt::Formatter) -> strfmt::Result {\n        let kind = match self.ptr.get().get() {\n            p if p <= MAX_INLINE_TAG => \"inline\",\n            p if p & 1 == 1 => \"shared\",\n            _ => \"owned\",\n        };\n\n        write!(f, \"Tendril<{:?}>({}: \", <F as Default>::default(), kind)?;\n        <<F as fmt::SliceFormat>::Slice as strfmt::Debug>::fmt(&**self, f)?;\n        write!(f, \")\")\n    }\n}",
+                "impl<F: fmt::Format + Default + strfmt::Debug, A: Atomicity> strfmt::Debug for Tendril<F, A> { #[inline] fn fmt(&self, f: &mut strfmt::Formatter) -> strfmt::Result { let kind = match self.ptr.get().get() { p if p <= MAX_INLINE_TAG => \"inline\", p if p & 1 == 1 => \"shared\", _ => \"owned\" }; write!(f, \"Tendril<{:?}>({}: {:?})\", <F as Default>::default(), kind, self.as_byte_slice()) } }",
+            )
+            .replace(
+                "impl<F, A> Tendril<F, A>\nwhere\n    F: fmt::SliceFormat,\n    A: Atomicity,\n{\n    /// Build a `Tendril` by copying a slice.\n    #[inline]\n    pub fn from_slice(x: &F::Slice) -> Tendril<F, A> {\n        unsafe { Tendril::from_byte_slice_without_validating(x.as_bytes()) }\n    }\n\n    /// Push a slice onto the end of the `Tendril`.\n    #[inline]\n    pub fn push_slice(&mut self, x: &F::Slice) {\n        unsafe { self.push_bytes_without_validating(x.as_bytes()) }\n    }\n}",
+                "impl<A: Atomicity> Tendril<fmt::Bytes, A> { #[inline] pub fn from_slice(x: &[u8]) -> Tendril<fmt::Bytes, A> { unsafe { Tendril::from_byte_slice_without_validating(x) } } #[inline] pub fn push_slice(&mut self, x: &[u8]) { unsafe { self.push_bytes_without_validating(x) } } }\nimpl<A: Atomicity> Tendril<fmt::UTF8, A> { #[inline] pub fn from_slice(x: &str) -> Tendril<fmt::UTF8, A> { unsafe { Tendril::from_byte_slice_without_validating(x.as_bytes()) } } #[inline] pub fn push_slice(&mut self, x: &str) { unsafe { self.push_bytes_without_validating(x.as_bytes()) } } }",
+            )
+            .replace(
+                "impl<'a, F, A> From<&'a F::Slice> for Tendril<F, A>\nwhere\n    F: fmt::SliceFormat,\n    A: Atomicity,\n{\n    #[inline]\n    fn from(input: &F::Slice) -> Tendril<F, A> {\n        Tendril::from_slice(input)\n    }\n}",
+                "impl<'a, A: Atomicity> From<&'a [u8]> for Tendril<fmt::Bytes, A> { #[inline] fn from(input: &[u8]) -> Tendril<fmt::Bytes, A> { Tendril::<fmt::Bytes, A>::from_slice(input) } }\nimpl<'a, A: Atomicity> From<&'a str> for Tendril<fmt::UTF8, A> { #[inline] fn from(input: &str) -> Tendril<fmt::UTF8, A> { Tendril::<fmt::UTF8, A>::from_slice(input) } }",
+            )
+            .replace(
+                "impl<F, A> AsRef<F::Slice> for Tendril<F, A>\nwhere\n    F: fmt::SliceFormat,\n    A: Atomicity,\n{\n    #[inline]\n    fn as_ref(&self) -> &F::Slice {\n        &**self\n    }\n}",
+                "impl<A: Atomicity> AsRef<[u8]> for Tendril<fmt::Bytes, A> { #[inline] fn as_ref(&self) -> &[u8] { &**self } }\nimpl<A: Atomicity> AsRef<str> for Tendril<fmt::UTF8, A> { #[inline] fn as_ref(&self) -> &str { &**self } }",
+            )
+            .replace(
+                "                    copy_lifetime(\n                        self,\n                        unsafe_slice(buf.data(), offset as usize, self.len32() as usize),\n                    )",
+                "                    let __s = unsafe_slice(buf.data(), offset as usize, self.len32() as usize);\n                    std::slice::from_raw_parts(__s.as_ptr(), __s.len())",
+            )
+            .replace(
+                "copy_lifetime_mut(self, unsafe_slice_mut(buf.data_mut(), offset as usize, len))",
+                "{ let __s = unsafe_slice_mut(buf.data_mut(), offset as usize, len); std::slice::from_raw_parts_mut(__s.as_mut_ptr(), __s.len()) }",
+            )
+            .replace("Tendril::from_slice(&*input)", "Tendril::<fmt::UTF8, A>::from_slice(&*input)")
+            .replace("Ok(Tendril::from_slice(s))", "Ok(Tendril::<fmt::UTF8, A>::from_slice(s))")
+            .replace("        Tendril::from_slice(self)", "        unsafe { Tendril::from_byte_slice_without_validating(self.as_bytes()) }");
+    }
+    if out.contains("pub struct Utf8LossyDecoder<Sink, A = NonAtomic>") {
+        out = out
+            .replace("let mut tendril = Tendril::<F, A>::new();", "let mut tendril = Tendril::<fmt::Bytes, A>::new();")
+            .replace("self.process(tendril);", "self.process(unsafe { std::mem::transmute(tendril) });")
+            .replace("Tendril::from_slice(s)", "Tendril::<fmt::UTF8, A>::from_slice(s)")
+            .replace("Tendril::from_slice(utf8::REPLACEMENT_CHARACTER)", "Tendril::<fmt::UTF8, A>::from_slice(utf8::REPLACEMENT_CHARACTER)");
+    }
+    if out.contains("push_utf8(Tendril::from_slice(") {
+        out = out.replace("Tendril::from_slice(", "Tendril::<fmt::UTF8, A>::from_slice(");
     }
     if out.contains("pub trait DynamicDataMarker: 'static {") {
         out = out.replace(
