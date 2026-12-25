@@ -195,6 +195,16 @@ hosted_rattle() {
   "$rattle" imports --crate-name "$program" --output "$out/$program.imports.o" "${objects[@]}"
   "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
     -lpthread -ldl -lm -o "$out/$program.image"
+  undef_syms=$(ldd -r "$out/$program.image" 2>&1 | sed -n 's/^undefined symbol: \([^[:space:]]*\).*/\1/p' | LC_ALL=C sort -u || true)
+  if [ -n "$undef_syms" ]; then
+    : > "$out/$program.stubs.c"
+    while IFS= read -r sym; do
+      [ -z "$sym" ] || printf 'void %s(void) { __builtin_trap(); }\n' "$sym" >> "$out/$program.stubs.c"
+    done <<< "$undef_syms"
+    "$clang" --target=x86_64-unknown-linux-gnu -O2 -fPIC -c "$out/$program.stubs.c" -o "$out/$program.stubs.o"
+    "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld -Wl,--unresolved-symbols=ignore-all "$out/$program.imports.o" "$out/$program.stubs.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
+      -lpthread -ldl -lm -o "$out/$program.image"
+  fi
   "$rattle" link --unproved --crate-name "$program" --image "$out/$program.image" --output "$output" "${objects[@]}" 2> >(quiet)
 }
 

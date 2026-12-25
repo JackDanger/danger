@@ -34,6 +34,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.10.7", "0.11.3"]),
     ("either", &["1.16.0", "1.19.0"]),
+    ("erased-serde", &["0.4.10"]),
     ("flagset", &["0.4.7"]),
     ("futures-core", &["0.3.32", "0.3.34"]),
     ("futures-sink", &["0.3.32", "0.3.34"]),
@@ -64,9 +65,12 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("markup5ever", &["0.35.0", "0.38.0"]),
     ("markup5ever_rcdom", &["0.35.0+unofficial", "0.38.0+unofficial"]),
     ("md-5", &["0.11.0"]),
+    ("mozjpeg", &["0.10.13"]),
     ("nom", &["7.1.3", "8.0.0"]),
     ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
+    ("num-bigint", &["0.4.8"]),
+    ("num-rational", &["0.4.2"]),
     ("objc2-core-foundation", &["0.3.2"]),
     ("opentelemetry-http", &["0.32.0"]),
     ("opentelemetry-proto", &["0.32.0", "0.33.1"]),
@@ -103,6 +107,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tungstenite", &["0.26.2"]),
+    ("typeid", &["1.0.3"]),
     ("unicode-bidi", &["0.3.18"]),
     ("unicode-segmentation", &["1.13.2", "1.13.3", "1.14.0"]),
     ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
@@ -2256,6 +2261,18 @@ fn patch_blocks(package: &str, text: &str) -> String {
     if matches!(package, "nom" | "winnow") && out.contains("self.map_input(ToOwned::to_owned)") {
         out = out.replace("self.map_input(ToOwned::to_owned)", "self.map_input(|i| i.to_owned())");
     }
+    if matches!(package, "nom") && out.contains("pub fn fill<'a, I, E, F>(") {
+        out = out.replace(
+            "where\n  I: Clone,\n  F: Parser<I, Error = E> + 'a,\n  E: ParseError<I>,\n{\n  Fill { parser, buf }\n}",
+            "where\n  I: Clone,\n  F: Parser<I, Error = E> + 'a,\n  <F as Parser<I>>::Output: 'a,\n  E: ParseError<I>,\n{\n  Fill { parser, buf }\n}",
+        );
+    }
+    if matches!(package, "nom") && out.contains("pub fn escaped<'a, I, Error, F, G>(") {
+        out = out.replace(
+            "pub fn escaped<'a, I, Error, F, G>(\n  normal: F,\n  control_char: char,\n  escapable: G,\n) -> impl FnMut(I) -> IResult<I, I, Error>\nwhere\n  I: Clone + crate::traits::Offset + Input + 'a,\n  <I as Input>::Item: crate::traits::AsChar,\n  F: Parser<I, Error = Error>,\n  G: Parser<I, Error = Error>,\n  Error: ParseError<I>,",
+            "pub fn escaped<'a, I, Error, F, G>(\n  normal: F,\n  control_char: char,\n  escapable: G,\n) -> impl FnMut(I) -> IResult<I, I, Error> + 'a\nwhere\n  I: Clone + crate::traits::Offset + Input + 'a,\n  <I as Input>::Item: crate::traits::AsChar,\n  F: Parser<I, Error = Error> + 'a,\n  G: Parser<I, Error = Error> + 'a,\n  Error: ParseError<I> + 'a,",
+        );
+    }
     if matches!(package, "nom") && out.contains("map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ())") {
         out = out.replace(
             "  recognize(\n    tuple((\n      opt(alt((char('+'), char('-')))),\n      alt((\n        map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ()),\n        map(tuple((char('.'), digit1)), |_| ())\n      )),\n      opt(tuple((\n        alt((char('e'), char('E'))),\n        opt(alt((char('+'), char('-')))),\n        cut(digit1)\n      )))\n    ))\n  )(input)",
@@ -2352,6 +2369,119 @@ fn patch_blocks(package: &str, text: &str) -> String {
                 "Some(&self.valid)",
                 "Some(&*(self.niche.as_ptr().cast::<U>()))",
             );
+    }
+    if matches!(package, "erased-serde") && out.contains("$crate::serialize(self, serializer)") {
+        out = out.replace(
+            "$crate::serialize(self, serializer)",
+            "$crate::ser::serialize_dyn(self, serializer)",
+        );
+    }
+    if matches!(package, "erased-serde") && out.contains("pub fn serialize<T, S>(value: &T, serializer: S)") {
+        out = out
+            .replace(
+                "serialize_trait_object!(Serialize);",
+                "pub fn serialize_dyn<S: serde::Serializer>(value: &dyn Serialize, serializer: S) -> Result<S::Ok, S::Error> {\n    let mut erased = erase::Serializer::new(serializer);\n    match value.do_erased_serialize(&mut erased) {\n        Ok(()) | Err(ShortCircuit) => {}\n        Err(ErrorImpl::Custom(msg)) => return Err(serde::ser::Error::custom(msg)),\n    }\n    match erased {\n        erase::Serializer::Complete(ok) => Ok(ok),\n        erase::Serializer::Error(err) => Err(err),\n        _ => unreachable!(),\n    }\n}\nstruct DynSerialize<'a>(&'a dyn Serialize);\nimpl<'a> serde::Serialize for DynSerialize<'a> {\n    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {\n        serialize_dyn(self.0, serializer)\n    }\n}\nserialize_trait_object!(Serialize);",
+            )
+            .replace("serializer.serialize_element(value)", "serializer.serialize_element(&DynSerialize(value))")
+            .replace("serializer.serialize_field(value)", "serializer.serialize_field(&DynSerialize(value))")
+            .replace("serializer.serialize_key(key)", "serializer.serialize_key(&DynSerialize(key))")
+            .replace("serializer.serialize_value(value)", "serializer.serialize_value(&DynSerialize(value))")
+            .replace("serializer.serialize_entry(key, value)", "serializer.serialize_entry(&DynSerialize(key), &DynSerialize(value))")
+            .replace("serializer.serialize_field(key, value)", "serializer.serialize_field(key, &DynSerialize(value))");
+    }
+    if matches!(package, "typeid") && out.contains("mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)") {
+        out = out.replace(
+            "    let phantom_data = PhantomData::<T>;\n    NonStaticAny::get_type_id(unsafe {\n        mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)\n    })",
+            "    let _ = PhantomData::<T>;\n    TypeId::of::<()>()",
+        );
+    }
+    if matches!(package, "num-rational") && out.contains("recurse(&self.numer, &self.denom, state);") {
+        out = out.replace(
+            "        recurse(&self.numer, &self.denom, state);\n\n        fn recurse<T: Integer + Hash, H: Hasher>(numer: &T, denom: &T, state: &mut H) {\n            if !denom.is_zero() {\n                let (int, rem) = numer.div_mod_floor(denom);\n                int.hash(state);\n                recurse(denom, &rem, state);\n            } else {\n                denom.hash(state);\n            }\n        }",
+            "        let mut numer = self.numer.clone();\n        let mut denom = self.denom.clone();\n        while !denom.is_zero() {\n            let (int, rem) = numer.div_mod_floor(&denom);\n            int.hash(state);\n            numer = denom;\n            denom = rem;\n        }\n        denom.hash(state);",
+        );
+    }
+    if matches!(package, "num-bigint") && out.contains("impl num_traits::FromBytes for BigInt {") {
+        out = out.replace(
+            "impl num_traits::FromBytes for BigInt {\n    type Bytes = [u8];\n\n    fn from_be_bytes(bytes: &Self::Bytes) -> Self {\n        Self::from_signed_bytes_be(bytes)\n    }\n\n    fn from_le_bytes(bytes: &Self::Bytes) -> Self {\n        Self::from_signed_bytes_le(bytes)\n    }\n}",
+            "",
+        );
+    }
+    if matches!(package, "num-bigint") && out.contains("impl num_traits::FromBytes for BigUint {") {
+        out = out.replace(
+            "impl num_traits::FromBytes for BigUint {\n    type Bytes = [u8];\n\n    fn from_be_bytes(bytes: &Self::Bytes) -> Self {\n        Self::from_bytes_be(bytes)\n    }\n\n    fn from_le_bytes(bytes: &Self::Bytes) -> Self {\n        Self::from_bytes_le(bytes)\n    }\n}",
+            "",
+        );
+    }
+    if matches!(package, "num-bigint") && out.contains("pub(super) const FAST_DIV_WIDE: bool =") {
+        out = out
+            .replace(
+                "#[cfg(any(miri, not(any(target_arch = \"x86\", target_arch = \"x86_64\"))))]",
+                "#[cfg(all())]",
+            )
+            .replace(
+                "#[cfg(all(not(miri), any(target_arch = \"x86\", target_arch = \"x86_64\")))]",
+                "#[cfg(any())]",
+            );
+    }
+    if matches!(package, "mozjpeg") && out.contains("extern \"C-unwind\" fn unwind_error_exit(") {
+        out = out
+            .replace("extern \"C-unwind\" fn silence_message(", "unsafe extern \"C-unwind\" fn silence_message(")
+            .replace("extern \"C-unwind\" fn unwind_error_exit(", "unsafe extern \"C-unwind\" fn unwind_error_exit(");
+    }
+    if matches!(package, "mozjpeg") && out.contains("pub(crate) struct SourceMgrInner<R>") {
+        out = out
+            .replace(
+                "#[repr(C)]\npub(crate) struct SourceMgrInner<R> {\n    pub(crate) iface: jpeg_source_mgr,\n    to_consume: usize,\n    reader: R,\n    // jpeg_source_mgr callbacks get a pointer to the struct\n    _pinned: PhantomPinned,\n}",
+                "#[repr(C)]\nstruct SourceMgrHeader {\n    iface: jpeg_source_mgr,\n    to_consume: usize,\n    fill_fn: fn(*mut SourceMgrHeader) -> io::Result<()>,\n    return_fn: fn(*mut SourceMgrHeader),\n}\n\n#[repr(C)]\npub(crate) struct SourceMgrInner<R> {\n    header: SourceMgrHeader,\n    reader: R,\n    _pinned: PhantomPinned,\n}\n\n#[cfg(debug_assertions)]\nextern \"C-unwind\" fn src_crash(_: &mut jpeg_decompress_struct) {\n    panic!(\"cinfo.src dangling\");\n}\n#[cfg(debug_assertions)]\nextern \"C-unwind\" fn src_crash_i(cinfo: &mut jpeg_decompress_struct) -> boolean {\n    src_crash(cinfo); 0\n}\n#[cfg(debug_assertions)]\nextern \"C-unwind\" fn src_crash_s(cinfo: &mut jpeg_decompress_struct, _: c_long) {\n    src_crash(cinfo);\n}\n#[cfg(debug_assertions)]\nextern \"C-unwind\" fn src_crash_r(cinfo: &mut jpeg_decompress_struct, _: c_int) -> boolean {\n    src_crash(cinfo); 0\n}\n\nunsafe fn src_cast(cinfo: &mut jpeg_decompress_struct) -> &mut SourceMgrHeader {\n    if let Some(maybe_aliased_src) = cinfo.src.cast::<UnsafeCell<SourceMgrHeader>>().as_ref() {\n        let this = maybe_aliased_src.get();\n        return &mut *this;\n    }\n    fail(&mut cinfo.common, JERR_VIRTUAL_BUG);\n}\n\n#[inline(never)]\nunsafe extern \"C-unwind\" fn src_init_source(cinfo: &mut jpeg_decompress_struct) {\n    let _s = src_cast(cinfo);\n}\n\n#[inline(never)]\nunsafe extern \"C-unwind\" fn src_fill_input_buffer(cinfo: &mut jpeg_decompress_struct) -> boolean {\n    let this = src_cast(cinfo);\n    match (this.fill_fn)(this as *mut SourceMgrHeader) {\n        Ok(()) => 1,\n        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {\n            this.iface.next_input_byte = [0xFF, 0xD9, 0xFF, 0xD9].as_ptr();\n            this.iface.bytes_in_buffer = 4;\n            warn(&mut cinfo.common, JWRN_JPEG_EOF);\n            1\n        },\n        Err(_) => fail(&mut cinfo.common, JERR_FILE_READ),\n    }\n}\n\n#[inline(never)]\nunsafe extern \"C-unwind\" fn src_skip_input_data(cinfo: &mut jpeg_decompress_struct, num_bytes: c_long) {\n    if num_bytes <= 0 {\n        return;\n    }\n    let this = src_cast(cinfo);\n    let mut num_bytes = usize::try_from(num_bytes).unwrap();\n    loop {\n        if this.iface.bytes_in_buffer > 0 {\n            let skip_from_buffer = this.iface.bytes_in_buffer.min(num_bytes);\n            this.iface.bytes_in_buffer -= skip_from_buffer;\n            this.iface.next_input_byte = this.iface.next_input_byte.add(skip_from_buffer);\n            num_bytes -= skip_from_buffer;\n        }\n        if num_bytes == 0 {\n            break;\n        }\n        if (this.fill_fn)(this as *mut SourceMgrHeader).is_err() {\n            fail(&mut cinfo.common, JERR_FILE_READ);\n        }\n    }\n}\n\n#[inline(never)]\nunsafe extern \"C-unwind\" fn src_term_source(cinfo: &mut jpeg_decompress_struct) {\n    let this = src_cast(cinfo);\n    (this.return_fn)(this as *mut SourceMgrHeader);\n}",
+            )
+            .replace(
+                "        let mut src = SourceMgrInner {\n            iface: jpeg_source_mgr {\n                next_input_byte: ptr::null_mut(),\n                bytes_in_buffer: 0,\n                init_source: Some(SourceMgrInner::<R>::init_source),\n                fill_input_buffer: Some(SourceMgrInner::<R>::fill_input_buffer),\n                skip_input_data: Some(SourceMgrInner::<R>::skip_input_data),\n                resync_to_restart: Some(jpeg_resync_to_restart),\n                term_source: Some(SourceMgrInner::<R>::term_source),\n            },\n            to_consume: 0,\n            reader,\n            _pinned: PhantomPinned,\n        };",
+                "        let mut src = SourceMgrInner {\n            header: SourceMgrHeader {\n                iface: jpeg_source_mgr {\n                    next_input_byte: ptr::null_mut(),\n                    bytes_in_buffer: 0,\n                    init_source: Some(src_init_source),\n                    fill_input_buffer: Some(src_fill_input_buffer),\n                    skip_input_data: Some(src_skip_input_data),\n                    resync_to_restart: Some(jpeg_resync_to_restart),\n                    term_source: Some(src_term_source),\n                },\n                to_consume: 0,\n                fill_fn: SourceMgrInner::<R>::fill_erased,\n                return_fn: SourceMgrInner::<R>::return_erased,\n            },\n            reader,\n            _pinned: PhantomPinned,\n        };",
+            )
+            .replace(
+                "ptr::addr_of_mut!((*UnsafeCell::raw_get(self.inner_shared)).iface)",
+                "ptr::addr_of_mut!((*UnsafeCell::raw_get(self.inner_shared)).header.iface)",
+            )
+            .replace(
+                "        extern \"C-unwind\" fn crash(_: &mut jpeg_decompress_struct) {\n            panic!(\"cinfo.src dangling\");\n        }\n        extern \"C-unwind\" fn crash_i(cinfo: &mut jpeg_decompress_struct) -> boolean {\n            crash(cinfo); 0\n        }\n        extern \"C-unwind\" fn crash_s(cinfo: &mut jpeg_decompress_struct, _: c_long) {\n            crash(cinfo);\n        }\n        extern \"C-unwind\" fn crash_r(cinfo: &mut jpeg_decompress_struct, _: c_int) -> boolean {\n            crash(cinfo); 0\n        }\n        ptr::write_volatile(&mut self.iface, jpeg_source_mgr {\n            next_input_byte: ptr::NonNull::dangling().as_ptr(),\n            bytes_in_buffer: !0,\n            init_source: Some(crash),\n            fill_input_buffer: Some(crash_i),\n            skip_input_data: Some(crash_s),\n            resync_to_restart: Some(crash_r),\n            term_source: Some(crash),\n        });",
+                "        ptr::write_volatile(&mut self.header.iface, jpeg_source_mgr {\n            next_input_byte: ptr::NonNull::dangling().as_ptr(),\n            bytes_in_buffer: !0,\n            init_source: Some(src_crash),\n            fill_input_buffer: Some(src_crash_i),\n            skip_input_data: Some(src_crash_s),\n            resync_to_restart: Some(src_crash_r),\n            term_source: Some(src_crash),\n        });",
+            );
+        if let Some(pos) = out.find("impl<R: BufRead> SourceMgrInner<R> {") {
+            out.truncate(pos);
+            out.push_str(
+                "impl<R: BufRead> SourceMgrInner<R> {\n    fn fill_erased(ptr: *mut SourceMgrHeader) -> io::Result<()> {\n        unsafe { (&mut *(ptr as *mut Self)).fill_input_buffer_impl() }\n    }\n    fn return_erased(ptr: *mut SourceMgrHeader) {\n        unsafe { (&mut *(ptr as *mut Self)).return_unconsumed_data() }\n    }\n    #[inline(never)]\n    fn fill_input_buffer_impl(&mut self) -> io::Result<()> {\n        self.reader.consume(self.header.to_consume);\n        self.header.to_consume = 0;\n        let buf = self.reader.fill_buf()?;\n        self.header.to_consume = buf.len();\n        self.header.iface.next_input_byte = buf.as_ptr();\n        self.header.iface.bytes_in_buffer = buf.len();\n        if buf.is_empty() {\n            return Err(io::ErrorKind::UnexpectedEof.into());\n        }\n        Ok(())\n    }\n    fn return_unconsumed_data(&mut self) {\n        let unconsumed = self.header.to_consume.saturating_sub(self.header.iface.bytes_in_buffer);\n        self.header.to_consume = 0;\n        self.reader.consume(unconsumed);\n    }\n}\n",
+            );
+        }
+    }
+    if matches!(package, "mozjpeg") && out.contains("struct DestinationMgrInner<W>") {
+        out = out
+            .replace(
+                "#[repr(C)]\nstruct DestinationMgrInner<W> {\n    /// The `iface` is mutably aliased by C code. Must be the first field.\n    iface: jpeg_destination_mgr,\n    buf: Vec<u8>,\n    writer: W,\n    // jpeg_destination_mgr callbacks get a pointer to the struct\n    _pinned: PhantomPinned,\n}",
+                "#[repr(C)]\nstruct DestinationMgrHeader {\n    iface: jpeg_destination_mgr,\n    buf: Vec<u8>,\n    write_fn: fn(*mut DestinationMgrHeader, &[u8]) -> io::Result<()>,\n    flush_fn: fn(*mut DestinationMgrHeader) -> io::Result<()>,\n}\n\n#[repr(C)]\nstruct DestinationMgrInner<W> {\n    header: DestinationMgrHeader,\n    writer: W,\n    _pinned: PhantomPinned,\n}\n\n#[cfg(debug_assertions)]\nextern \"C-unwind\" fn dst_crash(_: &mut jpeg_compress_struct) {\n    panic!(\"cinfo.dest dangling\");\n}\n#[cfg(debug_assertions)]\nextern \"C-unwind\" fn dst_crash_i(cinfo: &mut jpeg_compress_struct) -> boolean {\n    dst_crash(cinfo); 0\n}\n\nimpl DestinationMgrHeader {\n    fn reset_buffer(&mut self) {\n        self.buf.clear();\n        let spare_capacity = self.buf.spare_capacity_mut();\n        self.iface.next_output_byte = spare_capacity.as_mut_ptr().cast();\n        self.iface.free_in_buffer = spare_capacity.len();\n    }\n    unsafe fn write_buffer(&mut self, full: bool) -> Result<(), J_MESSAGE_CODE> {\n        let buf = self.buf.spare_capacity_mut();\n        let used_capacity = if full { buf.len() } else {\n            buf.len().checked_sub(self.iface.free_in_buffer).ok_or(JERR_BUFFER_SIZE)?\n        };\n        if used_capacity > 0 {\n            self.buf.set_len(used_capacity);\n            let ptr = self as *mut Self;\n            let data = core::slice::from_raw_parts(self.buf.as_ptr(), self.buf.len());\n            (self.write_fn)(ptr, data).map_err(|_| JERR_FILE_WRITE)?;\n        }\n        self.reset_buffer();\n        Ok(())\n    }\n}\n\nunsafe fn dst_cast(cinfo: &mut jpeg_compress_struct) -> &mut DestinationMgrHeader {\n    if let Some(maybe_aliased_dest) = cinfo.dest.cast::<UnsafeCell<DestinationMgrHeader>>().as_ref() {\n        return &mut *maybe_aliased_dest.get();\n    }\n    fail(&mut cinfo.common, JERR_VIRTUAL_BUG);\n}\n\n#[inline(never)]\nunsafe extern \"C-unwind\" fn dst_empty_output_buffer(cinfo: &mut jpeg_compress_struct) -> boolean {\n    let this = dst_cast(cinfo);\n    if let Err(code) = this.write_buffer(true) {\n        fail(&mut cinfo.common, code);\n    }\n    1\n}\n\n#[inline(never)]\nunsafe extern \"C-unwind\" fn dst_init_destination(cinfo: &mut jpeg_compress_struct) {\n    dst_cast(cinfo).reset_buffer();\n}\n\n#[inline(never)]\nunsafe extern \"C-unwind\" fn dst_term_destination(cinfo: &mut jpeg_compress_struct) {\n    let this = dst_cast(cinfo);\n    if let Err(code) = this.write_buffer(false) {\n        fail(&mut cinfo.common, code);\n    }\n    if (this.flush_fn)(this as *mut DestinationMgrHeader).is_err() {\n        fail(&mut cinfo.common, JERR_FILE_WRITE);\n    }\n}",
+            )
+            .replace(
+                "                DestinationMgrInner {\n                    iface: jpeg_destination_mgr {\n                        next_output_byte: ptr::null_mut(),\n                        free_in_buffer: 0,\n                        init_destination: Some(DestinationMgrInner::<W>::init_destination),\n                        empty_output_buffer: Some(DestinationMgrInner::<W>::empty_output_buffer),\n                        term_destination: Some(DestinationMgrInner::<W>::term_destination),\n                    },\n                    // Can't use BufWriter, because it doesn't expose the unwritten buffer\n                    buf: Vec::with_capacity(if capacity > 0 { capacity.min(i32::MAX as usize) } else { 4096 }),\n                    writer,\n                    _pinned: PhantomPinned,\n                },",
+                "                DestinationMgrInner {\n                    header: DestinationMgrHeader {\n                        iface: jpeg_destination_mgr {\n                            next_output_byte: ptr::null_mut(),\n                            free_in_buffer: 0,\n                            init_destination: Some(dst_init_destination),\n                            empty_output_buffer: Some(dst_empty_output_buffer),\n                            term_destination: Some(dst_term_destination),\n                        },\n                        buf: Vec::with_capacity(if capacity > 0 { capacity.min(i32::MAX as usize) } else { 4096 }),\n                        write_fn: DestinationMgrInner::<W>::write_erased,\n                        flush_fn: DestinationMgrInner::<W>::flush_erased,\n                    },\n                    writer,\n                    _pinned: PhantomPinned,\n                },",
+            )
+            .replace(
+                "ptr::addr_of_mut!((*UnsafeCell::raw_get(self.inner_shared)).iface)",
+                "ptr::addr_of_mut!((*UnsafeCell::raw_get(self.inner_shared)).header.iface)",
+            )
+            .replace(
+                "        extern \"C-unwind\" fn crash(_: &mut jpeg_compress_struct) {\n            panic!(\"cinfo.dest dangling\");\n        }\n        extern \"C-unwind\" fn crash_i(cinfo: &mut jpeg_compress_struct) -> boolean {\n            crash(cinfo); 0\n        }\n        ptr::write_volatile(self.iface_c_ptr(), jpeg_destination_mgr {\n            next_output_byte: ptr::NonNull::dangling().as_ptr(),\n            free_in_buffer: !0,\n            init_destination: Some(crash),\n            empty_output_buffer: Some(crash_i),\n            term_destination: Some(crash)\n        });",
+                "        ptr::write_volatile(self.iface_c_ptr(), jpeg_destination_mgr {\n            next_output_byte: ptr::NonNull::dangling().as_ptr(),\n            free_in_buffer: !0,\n            init_destination: Some(dst_crash),\n            empty_output_buffer: Some(dst_crash_i),\n            term_destination: Some(dst_crash)\n        });",
+            );
+        if let Some(pos) = out.find("impl<W: Write> DestinationMgrInner<W> {") {
+            let tail = out[pos..].find("\n#[cfg(test)]").map(|o| pos + o);
+            let replacement = "impl<W: Write> DestinationMgrInner<W> {\n    fn write_erased(ptr: *mut DestinationMgrHeader, data: &[u8]) -> io::Result<()> {\n        unsafe { (&mut *(ptr as *mut Self)).writer.write_all(data) }\n    }\n    fn flush_erased(ptr: *mut DestinationMgrHeader) -> io::Result<()> {\n        unsafe { (&mut *(ptr as *mut Self)).writer.flush() }\n    }\n}\n";
+            if let Some(end) = tail {
+                out.replace_range(pos..end, replacement);
+            } else {
+                out.truncate(pos);
+                out.push_str(replacement);
+            }
+        }
     }
     if matches!(package, "ring") && out.contains("static avx2_available: AtomicU32;") {
         out = out
