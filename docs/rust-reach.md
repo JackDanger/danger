@@ -98,7 +98,7 @@ The dialect reads all of these. The differential programs are `inline_asm.rs`, `
 | `repr(C)` on an enum with fields | MIR's `c_payloads` form: a tag, and then every variant at one offset, as C's union of them | Both | Unchanged |
 | `asm!`, `global_asm!` | LLVM inline or module assembly with rustc's x86-64 constraints and options. A `const` must be an integer literal, and `sym` is refused | LLVM. On Rattle's back ends, reaching an `asm!` aborts, so a path that checks for the feature first still runs | Nothing after an `asm!`: MIR sees an abort there. The assembly is trusted, as LLVM is |
 | `union` | MIR's `overlaid` form: each field a variant at offset 0, no tag or niche, and any bytes are a value. A field read reinterprets bytes, in `unsafe` | Both | A field read is proved by hand |
-| `repr(packed)`, `packed(n)` | MIR's `pack`: field alignment capped before placement. A field read or write goes through MIR's `Unaligned` projection | Both | Unchanged for code that doesn't name a packed field |
+| `repr(packed)`, `packed(n)` | MIR's `pack`: field alignment capped before placement. A reference to an unaligned field is refused, and a field read or write goes through MIR's `Unaligned` projection | Both | Unchanged for code that doesn't name a packed field |
 
 `asm!` is written down to the type system. The expander turns each call into a call of
 `core::inline_asm::block`, whose type argument spells out the template, options and operands.

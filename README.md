@@ -51,11 +51,11 @@ Older Debian and Ubuntu releases get clang 19 from [apt.llvm.org](https://apt.ll
 
 ## Native performance
 
-On these eight programs Danger's build is **1.4×–4× faster than `rustc`** where the threads still coordinate at run time, and **20×–58× faster** where the compiler removes the coordination or the work itself. The last column says which is which.
+Danger's build is **1.4×–4× faster than `rustc`** on the five programs that still do their work at run time, and **20×–58× faster** on the three where the compiler removes it. The last column says which is which.
 
 Median **milliseconds per run** on an Intel Core i9-14900K and an AMD EPYC 7282. Lower is faster. The Rust builds used rustc 1.100.1.
 
-| Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc | What Danger's build does |
+| Workload | Intel Danger | Rattle | rustc | AMD Danger | Rattle | rustc | What the measured build did |
 |---|---:|---:|---:|---:|---:|---:|---|
 | [Shared counter](bench/agent/counter/counter.dg) | _0.79_ | 57.20 | 45.77 | _1.16_ | 42.89 | 42.12 | **Removes the work:** each worker adds once |
 | [Peterson’s lock](examples/peterson.dg) | _34.04_ | 39.38 | 50.98 | _19.69_ | 27.81 | 34.73 | Same work, better polling |
@@ -68,7 +68,7 @@ Median **milliseconds per run** on an Intel Core i9-14900K and an AMD EPYC 7282.
 
 The first seven workloads ran on two cores sharing an L3 cache. The last used eight physical cores across four L3 caches. [See the inputs and timings](bench/README.md#december-21-2026).
 
-Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. The rewrites that remove work match specific shapes: a counter that adds 2, or a second counter beside the first, keeps its loop today. These are unproved builds, and the results cover the measured programs and machines.
+Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), [compute a fixed checksum at compile time](PROTOTYPE.md#closed-scalar-folds), and [store a readiness flag and a bounded payload in one atomic word](PROTOTYPE.md#a-single-reusable-slot). In the eight-worker case, workers claim blocks at runtime. The rewrites that remove work match specific shapes: a counter that adds 2, or a second counter beside the first, keeps its loop today. Since these runs the compiler has learned to publish the handoff once and to send only the stream's first message, so a new measurement of those two would also count removed work. These are unproved builds, and the results cover the measured programs and machines.
 
 ### What changed in a real application
 
