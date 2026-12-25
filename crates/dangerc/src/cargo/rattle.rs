@@ -285,7 +285,7 @@ pub(crate) fn build(
         output: None,
         selection: Default::default(),
     };
-    let remote = on_build_host(host, &prepared, &request)?;
+    let remote = on_build_host(host, &prepared, &request, super::panic::Panics::Abort)?;
     if inv.on_host {
         return remote.execute(&inv.passthrough);
     }

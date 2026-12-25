@@ -160,7 +160,14 @@ impl Build<'_> {
         if self.backend == Backend::Rustc && self.source.extension().is_some_and(|e| e == "rt") {
             return Err("rustc cannot compile Rattle (.rt) programs; use --backend rattle, --backend rattle-o3, or --backend llvm".to_string());
         }
+        if self.backend != Backend::Rustc && self.unwinds() {
+            crate::cargo::panic::refuse(self.backend, self.verdict, false, "#![panic(unwind)]")?;
+        }
         Ok(())
+    }
+
+    fn unwinds(&self) -> bool {
+        std::fs::read_to_string(self.source).is_ok_and(|text| crate::cargo::panic::has_attribute(&text))
     }
 
     pub fn execute(&self, edition: &str, args: &[String]) -> Result<std::process::ExitCode, String> {
@@ -400,9 +407,10 @@ impl Build<'_> {
             format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
         } else {
             format!(
-                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{panic}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
                 backend = self.backend.name(),
                 target = self.target.name(),
+                panic = if self.unwinds() && !library { " --panic-unwind" } else { "" },
             )
         };
         Ok(RemoteBuild {

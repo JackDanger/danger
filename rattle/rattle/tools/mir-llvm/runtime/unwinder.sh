@@ -18,6 +18,10 @@ done
 [ -n "$target" ] && [ -n "$output" ] || { echo "$usage" >&2; exit 2; }
 here=$(dirname "$(realpath "$0")")
 clang=${CLANG:-clang-19}
+archiver=${LLVM_AR:-}
+for candidate in llvm-ar-19 llvm-ar ar; do
+  if [ -z "$archiver" ] && command -v "$candidate" > /dev/null; then archiver=$candidate; fi
+done
 case $target in
   x86_64) triple=x86_64-unknown-linux-gnu cpu=${CPU:-x86-64-v3} headers=() machine=() ;;
   aarch64)
@@ -41,7 +45,7 @@ for unit in libunwind.cpp UnwindLevel1.c UnwindLevel1-gcc-ext.c UnwindRegistersS
   case $unit in *.cpp) language=(-nostdinc++ -std=c++17) ;; esac
   "$clang" "${libunwind_flags[@]}" "${language[@]}" -c "$source/src/$unit" -o "$output/${unit%.*}.o"
 done
-llvm-ar-19 rcs "$output/libunwind.a" "$output"/libunwind.o "$output"/UnwindLevel1.o "$output"/UnwindLevel1-gcc-ext.o \
+"$archiver" rcs "$output/libunwind.a" "$output"/libunwind.o "$output"/UnwindLevel1.o "$output"/UnwindLevel1-gcc-ext.o \
   "$output"/UnwindRegistersSave.o "$output"/UnwindRegistersRestore.o
 "$clang" "${flags[@]}" -I"$source/include" -c "$here/unwind.c" -o "$output/unwind.o"
 echo "$stamp" > "$output/stamp"

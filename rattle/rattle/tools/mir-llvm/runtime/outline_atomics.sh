@@ -19,6 +19,10 @@ done
 [ -n "$output" ] || { echo "$usage" >&2; exit 2; }
 here=$(dirname "$(realpath "$0")")
 clang=${CLANG:-clang-19}
+archiver=${LLVM_AR:-}
+for candidate in llvm-ar-19 llvm-ar ar; do
+  if [ -z "$archiver" ] && command -v "$candidate" > /dev/null; then archiver=$candidate; fi
+done
 source=$here/compiler-rt
 flags=(--target=aarch64-unknown-linux-gnu -march=armv8-a -O2 -ffreestanding -fno-pic -I"$source")
 stamp=$( { echo "${flags[*]}"; cat "$0" "$source/aarch64/lse.S" "$source/assembly.h"; } | sha256sum | cut -c1-16)
@@ -39,5 +43,5 @@ for operation in cas swp ldadd ldclr ldeor ldset; do
     done
   done
 done
-llvm-ar-19 rcs "$output/liboutline_atomics.a" "${objects[@]}"
+"$archiver" rcs "$output/liboutline_atomics.a" "${objects[@]}"
 echo "$stamp" > "$output/stamp"

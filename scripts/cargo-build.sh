@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: cargo-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--check] DIR OUTPUT
+usage="usage: cargo-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--panic-unwind | --panic-unwind-all] [--check] DIR OUTPUT
 
 Builds a Cargo package that \`danger build\` prepared, with the Rattle fork, on the build host.
 DIR holds:
@@ -9,11 +9,13 @@ DIR holds:
                DIR, and its dependencies' names, comma-separated, or -. The last is the program.
   options.txt  the fork's options for every crate, one word a line; @DIR@ stands for DIR
   units/       the crates' sources, their procedural macros expanded
+With --panic-unwind, for a program built by the LLVM back end, a panic unwinds through the crates
+whose root says #![panic(unwind)], and with --panic-unwind-all through every crate, as Cargo's do.
 With --release, the crates and the standard library are built without debug assertions. With
 --check, each crate is compiled through its bodies, nothing is linked, and OUTPUT says compiled.
   RATTLE, RATTLE_SOURCES, RATTLE_LIBRARY, MIR_LLVM and MIR_CACHE as in rattle-build.sh"
 
-backend= target=x86_64 release= target_cpu= check= positional=()
+backend= target=x86_64 release= target_cpu= check= unwinds= unwinds_all= positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
@@ -21,11 +23,17 @@ while [ $# -gt 0 ]; do
     --release) release=1; shift ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
     --check) check=1; shift ;;
+    --panic-unwind) unwinds=1; shift ;;
+    --panic-unwind-all) unwinds=1 unwinds_all=1; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) positional+=("$1"); shift ;;
   esac
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
+if [ -n "$unwinds" ] && { [ "$backend" != llvm ] || [ -n "$check" ]; }; then
+  echo "--panic-unwind is for programs that the LLVM back end builds" >&2
+  exit 2
+fi
 dir=$(cd -- "${positional[0]}" && pwd -P) output=${positional[1]}
 build_mode=debug
 [ -n "$release" ] && build_mode=release
@@ -68,13 +76,27 @@ if [ -d "$sources/library" ]; then
   fi
 fi
 if [ "$backend" = llvm ] && [ -z "$check" ]; then
-  command -v "$clang" > /dev/null || { echo "the llvm back end needs $clang and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
+  lld=${LLD:-}
+  for cand in ld.lld ld.lld-19 ld.lld-20 ld.lld-18; do
+    if [ -z "$lld" ] && command -v "$cand" > /dev/null 2>&1; then lld=$cand; fi
+  done
+  if ! command -v "$clang" > /dev/null || [ -z "$lld" ]; then
+    echo "the llvm back end needs clang-19 and ld.lld on PATH. On Debian or Ubuntu run: sudo apt install clang-19 lld-19 llvm-19 (an older release gets them from https://apt.llvm.org). Or set CLANG and LLD." >&2
+    exit 1
+  fi
   [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Run scripts/build-toolchain.sh or set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
-panic_options=()
+panic_options=() unwind_options=()
+if [ -n "$unwinds" ]; then
+  panic_options=(--panic unwind) unwind_options=(--unwind)
+  if [ -s "$dir/native-links.txt" ]; then
+    echo "a program that links native libraries cannot unwind yet. Remove its panic setting, or use --backend rustc." >&2
+    exit 1
+  fi
+fi
 source "$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh"
 
-options=(${target_flags[@]+"${target_flags[@]}"})
+options=(${target_flags[@]+"${target_flags[@]}"} ${panic_options[@]+"${panic_options[@]}"})
 raw_options=()
 while IFS= read -r word; do
   [ -z "$word" ] || { raw_options+=("$word"); options+=("${word//@DIR@/$dir}"); }
@@ -85,6 +107,23 @@ while IFS=$'\t' read -r name root deps; do
 done < "$dir/crates.tsv"
 [ ${#names[@]} -gt 0 ] || { echo "$dir/crates.tsv lists no crate" >&2; exit 2; }
 program=${names[${#names[@]}-1]}
+mark_unwind_root() {
+  local root=$1 first=
+  if LC_ALL=C grep -q '^#!\[panic(unwind)\]' "$root"; then return 0; fi
+  IFS= read -r first < "$root" || true
+  {
+    printf '#![panic(unwind)] '
+    case $first in
+      '#!['*) cat "$root" ;;
+      '#!'*) echo; tail -n +2 "$root" ;;
+      *) cat "$root" ;;
+    esac
+  } > "$root.unwind"
+  mv -f "$root.unwind" "$root"
+}
+if [ -n "$unwinds_all" ]; then
+  for root in "${roots[@]}"; do mark_unwind_root "$root"; done
+fi
 quiet() { grep -v '^note: this build checks no proof' >&2 || true; }
 
 hosted_rattle() {
@@ -396,5 +435,5 @@ entry=
 if [[ ${DANGER_LLVM_CACHE:-on} != off && $program =~ ^[A-Za-z0-9_]+$ ]]; then
   entry=${DANGER_BUILD_DIR:-$HOME/.cache/danger/build}/llvm/$program-$build_mode-$target
 fi
-MIR_LLVM_CACHE_FILE=$entry MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$program" --target "$target" \
+MIR_LLVM_CACHE_FILE=$entry MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" ${unwind_options[@]+"${unwind_options[@]}"} --crate "$program" --target "$target" \
   --output "$output" "${library_mir[@]}" "${mirs[@]}"

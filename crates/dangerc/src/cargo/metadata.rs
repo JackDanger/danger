@@ -108,6 +108,9 @@ pub struct Graph {
     pub nodes: HashMap<String, Node>,
     pub root: String,
     pub manifest: PathBuf,
+    pub workspace_root: PathBuf,
+    /// The root package's `[package.metadata.danger] panic`.
+    pub(super) panic: Option<super::panic::Setting>,
 }
 
 /// What `cargo` is asked to resolve.
@@ -485,10 +488,12 @@ impl Graph {
             }
             nodes.insert(id, Node { features: node.get("features").strings(), deps });
         }
-        let mut graph = Graph { packages, nodes, root, manifest, platform };
+        let workspace_root = PathBuf::from(metadata.get("workspace_root").text());
+        let mut graph = Graph { packages, nodes, root, manifest, workspace_root, panic: None, platform };
         if let Some(root) = metadata.get("packages").array().iter()
             .find(|p| p.get("id").str() == Some(&graph.root))
         {
+            graph.panic = super::panic::setting(root)?;
             super::port::apply(&mut graph, root)?;
         }
         Ok(graph)

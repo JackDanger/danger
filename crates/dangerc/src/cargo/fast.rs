@@ -348,6 +348,7 @@ fn build_plan(
         );
     }
     let (units_initial, _) = units(&graph, request)?;
+    super::panic::resolve(&graph, &units_initial, request)?;
     let started = Instant::now();
     let bin_name = if request.lib {
         None

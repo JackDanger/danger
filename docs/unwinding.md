@@ -1,8 +1,41 @@
 # Unwinding
 
-The MIR interpreter and the LLVM back end support experimental unwinding
-for crates that ask for it. Other crates abort on panic without running
-destructors ([syntax-v3.md](syntax-v3.md), S8).
+The MIR interpreter and the LLVM back end support unwinding for programs
+that ask for it. Other programs abort on panic without running destructors
+([syntax-v3.md](syntax-v3.md), S8).
+
+## Ask for unwinding
+
+Add this to the `Cargo.toml` of the package you build. Cargo ignores it, so
+the package still builds with `cargo build`.
+
+```toml
+[package.metadata.danger]
+panic = "unwind"
+```
+
+`danger build` then compiles every crate of the program to unwind.
+`catch_unwind` returns `Err`, `join` returns a panicked thread's `Err`, a
+`Mutex` is poisoned, and destructors run on the way, as in a Cargo build.
+A panic that nothing catches exits with status 101.
+
+A standalone `.rs`, `.rt` or `.dg` file says `#![panic(unwind)]` on its
+first lines. rustc refuses that attribute. In a Cargo package it covers
+only the crate that says it, and a panic that reaches another crate's
+frame aborts.
+
+- **Only the LLVM back end unwinds.** `rattle`, `rattle-o3`, `danger fast`
+  and `--verdict` refuse a program with the setting.
+- **A program that links native libraries** cannot unwind yet.
+- **The payload of `panic!("text")` is a `String`,** where Rust's is a
+  `&'static str` when the text has no arguments. Code that tries both
+  types works. Code that tries only `&str` gets `None`.
+- **Without the setting,** Danger warns when the workspace's own code calls
+  `catch_unwind` or looks at the result of a thread's `join`. It does not
+  report dependencies, so check for it if you use a server framework that
+  catches panics in handlers. `panic = "abort"` in the table above, or in
+  Cargo's profile, turns the warning off.
+- **It needs an archiver.** `llvm-ar-19`, `llvm-ar` or `ar`.
 
 ## Try the two models
 
@@ -81,6 +114,9 @@ the `.dg` program asks.
   `specs/Formats/InterfaceContents.antt`), and a crate refuses a dependency built with the other
   setting: "a dependency was built with the other `--panic` setting". The driver's cache key
   (`options_of`) includes it.
+- **How `danger build` sets it.** The manifest setting passes `--panic unwind` for the program and its
+  library, and writes the attribute into every crate's staged root. The attribute alone passes
+  the same option and leaves the other crates as barriers.
 - **Rattle's back ends refuse `--panic unwind`.** The steps that write Rattle code (`build`,
   `object`, `link`) refuse the option. The interpreter accepts it when the MIR and
   its facts were built in the same mode. This follows principle 1 of syntax-v3: a back end that cannot run a program with

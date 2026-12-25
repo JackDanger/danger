@@ -66,6 +66,7 @@ pub struct Request {
 
 mod check;
 pub(crate) mod checkers;
+pub(crate) mod panic;
 pub(crate) mod models;
 pub(crate) use check::{check, prepare_check};
 
@@ -1510,8 +1511,8 @@ fn archive(prepared: &Prepared) -> Result<String, String> {
 }
 
 /// Send a topologically sorted crate graph to the chosen build host.
-fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request) -> Result<backend::RemoteBuild, String> {
-    let mut flags = format!(" --backend {} --target {}", request.backend.name(), request.target.name());
+fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request, panics: panic::Panics) -> Result<backend::RemoteBuild, String> {
+    let mut flags = format!(" --backend {} --target {}{}", request.backend.name(), request.target.name(), panics.flag());
     if request.release {
         flags.push_str(" --release");
     }
@@ -1731,6 +1732,7 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     if verbose { eprintln!("danger: cargo metadata {:.2} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len()); }
     let (units_initial, _) = units(&graph, request)?;
+    let panics = panic::resolve(&graph, &units_initial, request)?;
     let started = Instant::now();
     let bin_name = if request.lib { None } else { units_initial.last().map(|unit| unit.target.name.clone()) };
     let report = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
@@ -1761,7 +1763,7 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
         );
     }
     let started = Instant::now();
-    let remote = on_build_host(host, &prepared, request)?;
+    let remote = on_build_host(host, &prepared, request, panics)?;
     if let Some(args) = run_on_host {
         drop(_lock);
         return remote.execute(args).map(Product::Ran);
@@ -1909,6 +1911,8 @@ mod unrelated;"#;
             nodes,
             root: pkg_id.to_string(),
             manifest: pkg_dir.join("Cargo.toml"),
+            workspace_root: pkg_dir.to_path_buf(),
+            panic: None,
         };
         let units = vec![super::Unit {
             name: crate_name.to_string(),

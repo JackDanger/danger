@@ -86,7 +86,14 @@ if [ -z "$clang" ]; then
 fi
 [ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
 if [[ $backend == llvm && -z $check ]]; then
-  command -v "$clang" > /dev/null || { echo "the llvm back end needs $clang and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
+  lld=${LLD:-}
+  for cand in ld.lld ld.lld-19 ld.lld-20 ld.lld-18; do
+    if [ -z "$lld" ] && command -v "$cand" > /dev/null 2>&1; then lld=$cand; fi
+  done
+  if ! command -v "$clang" > /dev/null || [ -z "$lld" ]; then
+    echo "the llvm back end needs clang-19 and ld.lld on PATH. On Debian or Ubuntu run: sudo apt install clang-19 lld-19 llvm-19 (an older release gets them from https://apt.llvm.org). Or set CLANG and LLD." >&2
+    exit 1
+  fi
   [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Run scripts/build-toolchain.sh or set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
 panic_options=()
@@ -94,8 +101,10 @@ if [ -n "$unwinds" ]; then
   panic_options=(--panic unwind)
   emit_options+=(--unwind)
   unwind_source=$output.unwind.${source_file##*.}
-  { echo '#![panic(unwind)]'; cat "$source_file"; } > "$unwind_source"
-  source_file=$unwind_source
+  if ! grep -q '^#!\[panic(unwind)\]' "$source_file"; then
+    { printf '#![panic(unwind)] '; cat "$source_file"; } > "$unwind_source"
+    source_file=$unwind_source
+  fi
 fi
 helper=$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh
 if [[ -f $helper ]]; then
