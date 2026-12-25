@@ -15,6 +15,8 @@ Ask your agent `"rewrite the concurrent parts of this in github.com/JackDanger/d
 
 In a Cargo package, `danger build` and `danger build --release` compile with the optimized Danger-native LLVM [backend](docs/backends.md) by default. It reads a large subset of Rust. If a crate hits a current compiler limit, Danger prints the exact `danger build --backend rustc` command to fall back to `rustc`. An optimized LLVM build takes longer than Cargo's, so use `danger fast` while you edit.
 
+Dependencies come from crates.io as usual. Some published crates use Rust that Danger does not read yet, so it compiles a [patched copy](docs/rust-reach.md#source-patches) of those. The build names each patched package and its version, and says when a version is one the patches were not checked against. Your own code is never patched, and `--backend rustc` compiles every crate as published.
+
 A panic ends the program unless you ask for unwinding. If your code relies on `catch_unwind`, or on a thread's `join` returning `Err`, Danger warns you and names the setting. Plain Cargo accepts it too:
 
 ```toml
