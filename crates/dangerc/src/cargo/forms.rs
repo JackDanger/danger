@@ -1401,10 +1401,17 @@ fn try_rewrite_transparent_str_dst(
         )
     };
 
+    let form_attr = |holder: &str, target: &str| -> String {
+        if alloc_cfg.is_empty() {
+            format!("#[form_in({holder}, {target})]\n")
+        } else {
+            format!("#[cfg_attr(feature = \"alloc\", form_in({holder}, {target}))]\n")
+        }
+    };
     let mut extra_attrs = String::new();
     let mut extra_defs = String::new();
     if has_box {
-        extra_attrs.push_str(&format!("{alloc_cfg}#[form_in(Box, {box_name})]\n"));
+        extra_attrs.push_str(&form_attr("Box", &box_name));
         extra_defs.push_str(&format!(
             "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
              {visibility}struct {box_name}(Box<str>);\n\
@@ -1418,7 +1425,7 @@ fn try_rewrite_transparent_str_dst(
         ));
     }
     if has_arc {
-        extra_attrs.push_str(&format!("{alloc_cfg}#[form_in(Arc, {arc_name})]\n"));
+        extra_attrs.push_str(&form_attr("Arc", &arc_name));
         extra_defs.push_str(&format!(
             "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
              {visibility}struct {arc_name}(Arc<str>);\n\
@@ -1432,7 +1439,7 @@ fn try_rewrite_transparent_str_dst(
         ));
     }
     if has_rc {
-        extra_attrs.push_str(&format!("{alloc_cfg}#[form_in(Rc, {rc_name})]\n"));
+        extra_attrs.push_str(&form_attr("Rc", &rc_name));
         extra_defs.push_str(&format!(
             "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
              {visibility}struct {rc_name}(Rc<str>);\n\
@@ -1466,7 +1473,7 @@ fn try_rewrite_transparent_str_dst(
             }
         }
         if let Some(owned) = owned_ty {
-            extra_attrs.push_str(&format!("{alloc_cfg}#[form_in(Cow, {cow_name})]\n"));
+            extra_attrs.push_str(&form_attr("Cow", &cow_name));
             extra_defs.push_str(&format!(
                 "\n{alloc_cfg}#[allow(non_camel_case_types)]\n\
                  {visibility}type {cow_name}<'__dg> = Cow<{ref_name}<'__dg>, {owned}>;"

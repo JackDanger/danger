@@ -1733,6 +1733,42 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "Ok(unsafe { core::slice::CustomDstRef(core::slice::from_raw_parts(bytes.as_ptr().cast(), len / $size), core::marker::PhantomData) })",
         );
     }
+    if out.contains("macro_rules! tuple_varule")
+        && out.contains("ZeroFrom <'a, $name<$($T,)+ Format>>")
+    {
+        if let (Some(idx), Some(end)) = (
+            out.find("        impl<'a, $($T,)+ $($T_alt,)+ Format> ZeroFrom"),
+            out.find("        #[cfg(feature = \"serde\")]\n        impl<$($T: serde::Serialize"),
+        ) {
+            out.replace_range(idx..end, "");
+        }
+    }
+    if out.contains("self.eq(Self::from_str(other))")
+        && out.contains("PotentialUtf8::from_str(self).eq(other)")
+    {
+        out = out
+            .replace("self.eq(Self::from_str(other))", "self.as_bytes().eq(other.as_bytes())")
+            .replace("self.partial_cmp(Self::from_str(other))", "self.as_bytes().partial_cmp(other.as_bytes())")
+            .replace("PotentialUtf8::from_str(self).eq(other)", "self.as_bytes().eq(other.as_bytes())")
+            .replace("PotentialUtf8::from_str(self).partial_cmp(other)", "self.as_bytes().partial_cmp(other.as_bytes())");
+    }
+    if out.contains("unicode_ext::key!(\"sd\")") {
+        out = out.replace(
+            "unicode_ext::key!(\"sd\")",
+            "unicode_ext::Key::try_from_str(\"sd\").unwrap()",
+        );
+    }
+    if out.contains("const BMP_INV_LIST_VEC: ZeroVec<PotentialCodePoint> = zerovec!(") {
+        out = out
+            .replace(
+                "const BMP_INV_LIST_VEC: ZeroVec<PotentialCodePoint> = zerovec!(PotentialCodePoint; PotentialCodePoint::to_unaligned; [PotentialCodePoint::from_u24(0x0), PotentialCodePoint::from_u24(BMP_MAX + 1)]);",
+                "const BMP_INV_LIST_VEC: ZeroVec<PotentialCodePoint> = ZeroVec::new_borrowed(&[PotentialCodePoint::from_u24(0x0).to_unaligned(), PotentialCodePoint::from_u24(BMP_MAX + 1).to_unaligned()]);",
+            )
+            .replace(
+                "const ALL_VEC: ZeroVec<PotentialCodePoint> = zerovec!(PotentialCodePoint; PotentialCodePoint::to_unaligned; [PotentialCodePoint::from_u24(0x0), PotentialCodePoint::from_u24((char::MAX as u32) + 1)]);",
+                "const ALL_VEC: ZeroVec<PotentialCodePoint> = ZeroVec::new_borrowed(&[PotentialCodePoint::from_u24(0x0).to_unaligned(), PotentialCodePoint::from_u24((char::MAX as u32) + 1).to_unaligned()]);",
+            );
+    }
     let decoder_box_marker = "impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {";
     if out.contains(decoder_box_marker) && !out.contains("impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg>") {
         let companion = r#"impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg> {
