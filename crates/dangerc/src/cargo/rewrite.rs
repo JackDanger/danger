@@ -2579,13 +2579,12 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
                 "let value_ptr = ptr::addr_of!(*node.value).cast::<T>();",
                 "let value_ptr = (node.value as *const dyn ErasedNode as *const ()).cast::<T>();",
             );
-        if let (Some(idx), Some(end)) = (out.find("macro_rules! __do_submit"), out.find("/// Submit an item")) {
-            if idx < end {
-                out.replace_range(
-                    idx..end,
-                    "macro_rules! __do_submit {\n    (used={ $($used:tt)+ } $($value:tt)*) => {\n        #[allow(non_upper_case_globals)]\n        const _: () = {\n            static __INVENTORY: $crate::Node = $crate::Node {\n                value: &{ $($value)* },\n                next: $crate::__private::UnsafeCell::new($crate::__private::Option::None),\n            };\n            unsafe extern \"C\" fn __ctor() {\n                unsafe { $crate::ErasedNode::submit(__INVENTORY.value, &__INVENTORY) }\n            }\n            static __CTOR: unsafe extern \"C\" fn() = __ctor;\n        };\n    };\n    ({ #![used($($used:tt)+)] $($value:tt)* } { $pound:tt $bang:tt $brackets:tt $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ $pound $brackets } $($value)* }\n    };\n    ({ $($value:tt)* } { $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ #[used] } $($value)* }\n    };\n}\n\n",
-                );
-            }
+        if let Some(idx) = out.find("macro_rules! __do_submit") {
+            let end = out[idx..].find("\n}\n").map(|n| idx + n + 3).unwrap_or(out.len());
+            out.replace_range(
+                idx..end,
+                "macro_rules! __do_submit {\n    (used={ $($used:tt)+ } $($value:tt)*) => {\n        #[allow(non_upper_case_globals)]\n        const _: () = {\n            static __INVENTORY: $crate::Node = $crate::Node {\n                value: &{ $($value)* },\n                next: $crate::__private::UnsafeCell::new($crate::__private::Option::None),\n            };\n            unsafe extern \"C\" fn __ctor() {\n                unsafe { $crate::ErasedNode::submit(__INVENTORY.value, &__INVENTORY) }\n            }\n            static __CTOR: unsafe extern \"C\" fn() = __ctor;\n        };\n    };\n    ({ #![used($($used:tt)+)] $($value:tt)* } { $pound:tt $bang:tt $brackets:tt $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ $pound $brackets } $($value)* }\n    };\n    ({ $($value:tt)* } { $($dup:tt)* }) => {\n        $crate::__do_submit! { used={ #[used] } $($value)* }\n    };\n}\n",
+            );
         }
     }
     if out.contains("macro_rules! valueset {") {
