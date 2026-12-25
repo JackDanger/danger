@@ -2859,10 +2859,15 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         out = out.replace("#[repr(C)] // https://github.com/rust-lang/miri/issues/3780", "");
     }
     if out.contains("#[repr(C)]\npub(super) union InOut<T>") {
-        out = out.replace(
-            "#[repr(C)]\npub(super) union InOut<T>",
-            "pub(super) union InOut<T>",
-        );
+        out = out
+            .replace(
+                "#[repr(C)]\npub(super) union InOut<T>\nwhere\n    T: Copy,\n{\n    pub(super) input: T,\n    pub(super) out: Out,\n}",
+                "#[repr(C)]\npub(super) struct InOut<T>\nwhere\n    T: Copy,\n{\n    pub(super) input: T,\n}",
+            )
+            .replace(
+                "&data.out.tag",
+                "&(*(core::ptr::addr_of!(data).cast::<Out>())).tag",
+            );
     }
     if out.contains("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}") {
         out = out
