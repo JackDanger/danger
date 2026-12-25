@@ -1,5 +1,5 @@
 use super::super::{live_z3, Arithmetic, Certificate, MemoryOrder, ParamScope, Severity};
-use super::{alone, prove, Report, BUDGET};
+use super::{alone, prove, Job, Report, BUDGET};
 use crate::ast::{Only, Program, Verdict};
 use crate::{lexer, parser};
 
@@ -34,7 +34,7 @@ fn model(source: &str) -> Program {
 fn attempt(source: &str, variants: &[&str]) -> Result<Report, String> {
     let variants: Vec<String> = variants.iter().map(|v| (*v).to_owned()).collect();
     let _alone = alone();
-    prove("test", &model(source), &variants, BUDGET).map_err(|halt| halt.to_string())
+    prove(&Job::new("test", &model(source), &variants, BUDGET)).map_err(|halt| halt.to_string())
 }
 
 fn proof(source: &str) -> Certificate {
@@ -112,7 +112,7 @@ fn a_shipped_variant_that_breaks_an_invariant_is_never_proved() {
             }
             tried += 1;
             let _alone = alone();
-            if let Ok(report) = prove("test", &program, &expected.variants, BUDGET) {
+            if let Ok(report) = prove(&Job::new("test", &program, &expected.variants, BUDGET)) {
                 let broken = report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).unwrap();
                 assert_eq!(broken.severity, Severity::Error, "{name} {:?}", expected.variants);
             }

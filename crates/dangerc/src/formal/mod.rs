@@ -16,7 +16,7 @@ pub mod abstract_interp;
 pub mod antt;
 pub mod bind;
 pub(crate) mod claims;
-mod control;
+pub(crate) mod control;
 pub mod contracts;
 pub mod csl;
 pub mod distributed;
@@ -570,7 +570,7 @@ fn analyze_program_with_options_sync(
     let mut inductive = unbounded::analyze_with_smt(name, &induction, lowered.as_ref(), &selected);
     let mut by_control = false;
     if let Some(lowered) = &lowered {
-        (inductive, by_control) = control::settle(name, &induction, &selected, inductive, lowered.is_ok());
+        (inductive, by_control) = control::settle(name, path, &induction, &selected, inductive, lowered.is_ok());
     }
     findings.extend(inductive);
     if proof.is_some() {
@@ -628,7 +628,7 @@ pub(crate) fn live_z3() -> bool {
 pub(crate) fn inductive(name: &str, program: &Program, selected: &[String]) -> Vec<Finding> {
     let lowered = unbounded::lower_program_with_variants(program, selected);
     let scalar = unbounded::analyze_with_smt(name, program, Some(&lowered), selected);
-    control::settle(name, program, selected, scalar, lowered.is_ok()).0
+    control::settle(name, Path::new(""), program, selected, scalar, lowered.is_ok()).0
 }
 
 #[cfg(test)]

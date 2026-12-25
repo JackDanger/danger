@@ -96,3 +96,41 @@ fn proved_claims_hold_in_every_run_they_cover() {
     });
     assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");
 }
+
+/// Starts each proof from facts that are random, false or taken from another program. The claim and
+/// every fact that the engine calls proved must then hold in every run.
+#[test]
+fn facts_of_unknown_worth_prove_nothing_false() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_FACTS", 40);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let (mut claims, mut facts, mut lies, mut borrowed) = (0, 0, 0, Vec::new());
+    for seed in first..first + count {
+        let mut rng = Rng::new(seed);
+        let program = Program::random(&mut rng, true);
+        if !program.starts_true() {
+            continue;
+        }
+        let source = program.source();
+        let others = program.claiming(&mut rng, 5);
+        let mut given: Vec<String> = others.iter().map(|(text, _)| text.clone()).collect();
+        given.extend(["false", "x == y", "!(p0[0].done() || p0.done())", "x + y >= x"].map(str::to_owned));
+        given.append(&mut borrowed);
+        let search = seed % 4 == 0;
+        let Some(helped) = control::helped(&parse(&source), 60_000_000, &given, search) else { continue };
+        borrowed = helped.saved;
+        if helped.proved {
+            claims += 1;
+            assert!(program.run(helped.wraps, 60_000) != Outcome::Broken, "seed {seed}: proved, and a run breaks it\n{given:#?}\n{source}");
+        }
+        assert!(!helped.facts[others.len()], "seed {seed}: `false` is proved\n{source}");
+        for ((text, other), proved) in others.iter().zip(&helped.facts) {
+            let broken = !other.starts_true() || other.run(helped.wraps, 60_000) == Outcome::Broken;
+            facts += u64::from(*proved);
+            lies += u64::from(broken);
+            assert!(!(*proved && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
+        }
+    }
+    println!("facts: {count} programs, {claims} claims and {facts} facts proved, {lies} false facts turned down");
+    assert!(claims * 20 > count && facts > 0 && lies > 0, "too few to mean anything: {claims}, {facts}, {lies} of {count}");
+}

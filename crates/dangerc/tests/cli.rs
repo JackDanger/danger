@@ -109,6 +109,7 @@ fn every_help_page_works_without_a_project_or_toolchain() {
     for command in [
         "run",
         "check",
+        "prove",
         "test",
         "emit",
         "new",

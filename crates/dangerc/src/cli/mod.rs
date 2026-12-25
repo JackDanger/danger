@@ -230,6 +230,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         "audit" => return crate::audit::run(options).map(Some),
         "example" => examples::run(options)?,
         "toolchain" => return toolchain::run(options).map(Some),
+        "prove" => return crate::formal::control::prove_command(options).map(Some),
         "demo" => match options {
             [] => return crate::demo::run(false).map(Some),
             [option] if option == "--trace" => return crate::demo::run(true).map(Some),

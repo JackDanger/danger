@@ -97,6 +97,10 @@ and a nonzero exit unless you pass `--allow-slow-storage`. Raise
 `DANGER_STATE_MEMORY_MB` to keep more of the visited set in memory before
 resorting to that flag.
 
+### Prove a model
+
+`danger prove FILE.dg` proves every invariant, lemma and transition by induction and saves the facts it needs in `FILE.proof`. `--try 'FACT'` tests a suggestion, `--check` fails unless the saved proof is current, `--fresh` starts over and `--json` prints one object. It exits 0 when every claim is proved, 1 when a real run breaks one, 2 when a claim or fact is not proved, 3 on a refusal and 4 on invalid input. See [saved facts](formal-induction.md#saved-facts).
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.

@@ -356,6 +356,38 @@ pub enum Outcome {
     Unfinished,
 }
 
+impl Claim {
+    fn random(rng: &mut Rng, init: [u8; 2], copies: bool) -> Self {
+        let mut atom = || {
+            let word = rng.below(2);
+            if copies && rng.chance(60) {
+                return (word, rng.pick(&["==", "<=", ">="]), init[word]);
+            }
+            (word, rng.pick(&["<=", "<=", ">=", "==", "!=", "<"]), rng.pick(&[0, 1, 2, 3, 4, 100]))
+        };
+        let (a, b) = (atom(), atom());
+        match rng.below(10) {
+            0..=3 => Claim::Compare(a.0, a.1, a.2),
+            4 => Claim::Either(a, (a.0, b.1, b.2)),
+            5 => Claim::Both(rng.chance(50), a, (1 - a.0, b.1, b.2)),
+            6 | 7 => Claim::Words(rng.pick(&["<=", ">=", "==", "!="])),
+            _ => Claim::View(rng.pick(&["half", "low"]), a.0, a.1, a.2),
+        }
+    }
+
+    fn text(&self) -> String {
+        let atom = |(w, op, n): &(usize, &str, u8)| format!("{} {op} {n}", WORDS[*w]);
+        match self {
+            Claim::Compare(w, op, n) => atom(&(*w, op, *n)),
+            Claim::Either(a, b) => format!("{} || {}", atom(a), atom(b)),
+            Claim::Both(false, a, b) => format!("{} && {}", atom(a), atom(b)),
+            Claim::Both(true, a, b) => format!("!({} && {})", atom(a), atom(b)),
+            Claim::Words(op) => format!("x {op} y"),
+            Claim::View(f, w, op, n) => format!("{f}({}) {op} {n}", WORDS[*w]),
+        }
+    }
+}
+
 impl Program {
     pub fn random(rng: &mut Rng, assigns: bool) -> Self {
         let init = [rng.pick(&[0, 1, 2]), rng.pick(&[0, 1, 3])];
@@ -372,21 +404,7 @@ impl Program {
             procs.push((1 + maker.rng.below(2) as u8, body));
         }
         let slots = maker.slots;
-        let mut atom = || {
-            let word = rng.below(2);
-            if copies && rng.chance(60) {
-                return (word, rng.pick(&["==", "<=", ">="]), init[word]);
-            }
-            (word, rng.pick(&["<=", "<=", ">=", "==", "!=", "<"]), rng.pick(&[0, 1, 2, 3, 4, 100]))
-        };
-        let (a, b) = (atom(), atom());
-        let claim = match rng.below(10) {
-            0..=3 => Claim::Compare(a.0, a.1, a.2),
-            4 => Claim::Either(a, (a.0, b.1, b.2)),
-            5 => Claim::Both(rng.chance(50), a, (1 - a.0, b.1, b.2)),
-            6 | 7 => Claim::Words(rng.pick(&["<=", ">=", "==", "!="])),
-            _ => Claim::View(rng.pick(&["half", "low"]), a.0, a.1, a.2),
-        };
+        let claim = Claim::random(rng, init, copies);
         Program { init, procs, slots, claim }
     }
 
@@ -399,6 +417,16 @@ impl Program {
             Claim::Words(op) => holds(words[0], op, words[1]),
             Claim::View(f, w, op, n) => call(f, words[*w], true).is_some_and(|v| holds(v, op, *n)),
         }
+    }
+
+    /// The same program with other claims, each with its text.
+    #[allow(dead_code)]
+    pub fn claiming(&self, rng: &mut Rng, count: usize) -> Vec<(String, Program)> {
+        let one = |_| {
+            let claim = Claim::random(rng, self.init, false);
+            (claim.text(), Program { claim, ..self.clone() })
+        };
+        (0..count).map(one).collect()
     }
 
     /// Whether the claim is true at the start, without which no proof exists.
@@ -574,16 +602,7 @@ impl Program {
             self.stmts(body, 1, &mut out);
             out.push_str("}\n");
         }
-        let atom = |(w, op, n): &(usize, &str, u8)| format!("{} {op} {n}", WORDS[*w]);
-        let claim = match &self.claim {
-            Claim::Compare(w, op, n) => atom(&(*w, op, *n)),
-            Claim::Either(a, b) => format!("{} || {}", atom(a), atom(b)),
-            Claim::Both(false, a, b) => format!("{} && {}", atom(a), atom(b)),
-            Claim::Both(true, a, b) => format!("!({} && {})", atom(a), atom(b)),
-            Claim::Words(op) => format!("x {op} y"),
-            Claim::View(f, w, op, n) => format!("{f}({}) {op} {n}", WORDS[*w]),
-        };
-        writeln!(out, "invariant claim: {claim};").unwrap();
+        writeln!(out, "invariant claim: {};", self.claim.text()).unwrap();
         out
     }
 }

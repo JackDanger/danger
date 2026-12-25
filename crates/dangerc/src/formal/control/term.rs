@@ -1,6 +1,6 @@
 //! Hash-consed quantifier-free bit-vector and array terms with constant folding.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 pub type T = u32;
@@ -323,7 +323,43 @@ impl Terms {
         out
     }
 
-    fn inline(&self, t: T) -> String {
+    /// Every term below `roots`, and those that a lambda binds.
+    fn below(&self, roots: &[T]) -> (HashSet<T>, HashSet<T>) {
+        let (mut seen, mut bound) = (HashSet::new(), HashSet::new());
+        let mut stack = roots.to_vec();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            match &self.nodes[t as usize].0 {
+                Node::App(_, args) => stack.extend(args),
+                Node::Constant(v) => stack.push(*v),
+                Node::Lambda(b, body) => {
+                    bound.insert(*b);
+                    stack.push(*body);
+                }
+                _ => {}
+            }
+        }
+        (seen, bound)
+    }
+
+    /// The unconstrained constants below `roots`.
+    pub fn constants(&self, roots: &[T]) -> Vec<T> {
+        let (seen, bound) = self.below(roots);
+        let mut out: Vec<T> = seen.into_iter().filter(|t| matches!(self.nodes[*t as usize].0, Node::Var(_)) && !bound.contains(t)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The numbers below `roots`, each with its width.
+    pub fn numbers(&self, roots: &[T]) -> BTreeSet<(u32, u64)> {
+        let (seen, _) = self.below(roots);
+        let number = |t: T| if let Node::Bv(w, v) = self.nodes[t as usize].0 { Some((w, v)) } else { None };
+        seen.into_iter().filter_map(number).collect()
+    }
+
+    pub fn inline(&self, t: T) -> String {
         match &self.nodes[t as usize].0 {
             Node::App(op, args) => {
                 let args: Vec<String> = args.iter().map(|&a| self.inline(a)).collect();

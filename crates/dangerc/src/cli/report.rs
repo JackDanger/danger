@@ -526,6 +526,10 @@ pub(crate) fn start_analysis(
     let telling = !inv.prove && analysis.report.all_findings().any(|f| f.severity != crate::formal::Severity::Info);
     if !inv.json && (telling || inv.verbose || inv.optimize || failure.is_some()) {
         print!("{}", analysis.report.to_text(inv.optimize || inv.verbose));
+    } else if !inv.json {
+        for finding in analysis.report.all_findings().filter(|f| f.analysis == "saved-proof") {
+            println!("warning: {}", finding.message);
+        }
     }
     let failure = failure?;
     if inv.json {

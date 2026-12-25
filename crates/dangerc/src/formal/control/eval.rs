@@ -74,7 +74,20 @@ pub struct ProcShape {
     pub lo: T,
     pub hi: T,
     pub labels: BTreeMap<String, Vec<u64>>,
+    /// Every position where another process may run, with the name a fact gives it.
+    pub places: Vec<Place>,
+    /// The bounds of the index as the source writes them. None for a single process.
+    pub domain: Option<String>,
     pub done: u64,
+}
+
+pub struct Place {
+    pub at: u64,
+    /// The label, if only this position has it.
+    pub label: Option<String>,
+    pub statement: String,
+    /// Which of the positions with the same statement, from 1, where there are several.
+    pub nth: Option<usize>,
 }
 
 #[derive(Default)]
@@ -87,6 +100,8 @@ pub struct World {
     pub procs: Vec<ProcShape>,
     /// Shared items some access reaches with an ordering weaker than `seqcst`, or `#[model(havoc)]`.
     pub weak: Vec<String>,
+    /// The first value of each shared word whose changes every process counts.
+    pub tallied: BTreeMap<String, T>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -982,6 +997,7 @@ impl<'w> Eval<'w> {
             ExprKind::Int(n, None) => Ok(Val::Lit(*n)),
             ExprKind::Int(n, Some(ty)) => self.coerce(Val::Lit(*n), &parse_ty(ty), line),
             ExprKind::Bool(b) => Ok(Val::Bool(self.terms.bool(*b))),
+            ExprKind::Text(_) => refuse(line, "a string here"),
             ExprKind::Name(name) => match name.as_str() {
                 "None" => Ok(Val::Option { some: self.terms.bool(false), inner: Box::new(Val::Never) }),
                 "u8::MAX" | "u16::MAX" | "u32::MAX" | "u64::MAX" | "usize::MAX" => {
@@ -1187,8 +1203,10 @@ impl<'w> Eval<'w> {
                 Ok(Val::Unit)
             }
             "assert" | "debug_assert" => {
-                let v = self.tokens(&parts[0], line)?;
-                let holds = self.truth(v, line)?;
+                let around = self.positive.replace(true);
+                let v = self.tokens(&parts[0], line);
+                self.positive = around;
+                let holds = self.truth(v?, line)?;
                 self.require(holds, line);
                 Ok(Val::Unit)
             }
@@ -1427,7 +1445,16 @@ impl<'w> Eval<'w> {
             _ => {}
         }
         let world = self.world;
-        let Some(f) = world.functions.get(name) else { return refuse(line, format!("the call `{name}(..)`")) };
+        let Some(f) = world.functions.get(name) else {
+            return match (name, args.iter().map(|a| &*a.kind).collect::<Vec<_>>().as_slice()) {
+                ("locked", [ExprKind::Name(lock)]) => match self.state.globals.get(&super::steps::held(lock)) {
+                    Some(held) => Ok(held.clone()),
+                    None => refuse(line, format!("`locked({lock})`, which is not a mutex")),
+                },
+                ("total", [ExprKind::Name(word)]) => self.total(word, line),
+                _ => refuse(line, format!("the call `{name}(..)`")),
+            };
+        };
         if self.in_function >= 16 || f.params.len() != args.len() {
             return refuse(line, format!("the call `{name}(..)`"));
         }
@@ -1475,6 +1502,9 @@ impl<'w> Eval<'w> {
                 [one] if !self.world.procs[set].symbolic => self.located(*one, name, line),
                 _ => refuse(line, format!("`.{name}()` on the whole set `{}`", self.world.procs[set].name)),
             };
+        }
+        if let "at" | "added" = name {
+            return self.stands(&on, name, args, line);
         }
         match (on, name, args) {
             (Val::Opaque(what), ..) => refuse(line, what),
@@ -1531,6 +1561,66 @@ impl<'w> Eval<'w> {
             }
             _ => refuse(line, format!("the method `{name}`")),
         }
+    }
+
+    /// The first value of `word` and everything that the processes added to it.
+    fn total(&mut self, word: &str, line: u32) -> Result<Val> {
+        let Some(first) = self.world.tallied.get(word) else {
+            return refuse(line, format!("`total({word})`, which needs a word that only `fetch +=` and `fetch -=` of a fixed set of processes change"));
+        };
+        let (mut sum, ledger) = (*first, super::steps::tally(word));
+        let mut of_sign = false;
+        for slot in &self.state.slots {
+            if let Some(Val::Int { signed, t }) = slot.locals.get(&ledger) {
+                of_sign = *signed;
+                sum = self.terms.bin("bvadd", sum, *t);
+            }
+        }
+        Ok(Val::Int { signed: of_sign, t: sum })
+    }
+
+    /// `p.at("STATEMENT")`, `p.at("STATEMENT", NTH)` and `p.added(WORD)`, which only facts use.
+    fn stands(&mut self, on: &Val, name: &str, args: &[Expr], line: u32) -> Result<Val> {
+        let k = match on {
+            Val::Proc(k) => *k,
+            Val::Procs(set) => {
+                let mut mine = (0..self.state.slots.len()).filter(|k| self.state.slots[*k].set == *set);
+                match (mine.next(), mine.next()) {
+                    (Some(one), None) if !self.world.procs[*set].symbolic => one,
+                    _ => return refuse(line, format!("`.{name}(..)` on the whole set `{}`", self.world.procs[*set].name)),
+                }
+            }
+            _ => return refuse(line, format!("`.{name}(..)` on something other than a process")),
+        };
+        let slot = &self.state.slots[k];
+        let shape = &self.world.procs[slot.set];
+        let (statement, nth) = match (name, args.iter().map(|a| &*a.kind).collect::<Vec<_>>().as_slice()) {
+            ("added", [ExprKind::Name(word)]) => {
+                return match slot.locals.get(&super::steps::tally(word)) {
+                    Some(v) => Ok(v.clone()),
+                    None => refuse(line, format!("`.added({word})`, which needs a word that only `fetch +=` and `fetch -=` of a fixed set of processes change")),
+                };
+            }
+            ("at", [ExprKind::Text(text)]) => (text, None),
+            ("at", [ExprKind::Text(text), ExprKind::Int(n, _)]) => (text, usize::try_from(*n).ok()),
+            _ => return refuse(line, format!("`.{name}(..)` with these arguments")),
+        };
+        let wanted = crate::lexer::lex(statement).map_or_else(|_| statement.clone(), |t| crate::lexer::pretty(&t));
+        let same = shape.places.iter().filter(|p| p.statement == wanted);
+        let at: Vec<u64> = same.filter(|p| nth.is_none() || p.nth == nth || (p.nth.is_none() && nth == Some(1))).map(|p| p.at).collect();
+        if at.is_empty() {
+            let known: Vec<String> = shape.places.iter().map(|p| format!("`{}`", p.statement)).collect();
+            return refuse(line, format!("the position \"{statement}\", which `{}` does not have. It stops at {}", shape.name, known.join(", ")));
+        }
+        let pc = slot.pc;
+        let parts: Vec<T> = at
+            .into_iter()
+            .map(|n| {
+                let n = self.terms.bv(16, n);
+                self.terms.eq(pc, n)
+            })
+            .collect();
+        Ok(Val::Bool(self.terms.or(&parts)))
     }
 
     pub fn located(&mut self, k: usize, name: &str, line: u32) -> Result<Val> {

@@ -1,0 +1,264 @@
+//! Finds a few helper facts, among all that a search kept, that prove the claims on their own.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use super::super::eval::Kind;
+use super::super::infer::{Case, Guess, Search};
+use super::super::solver::{Halt, Solver, Verdict};
+use super::super::term::T;
+use super::clause::merged;
+use super::stuck::shrink;
+use super::written::{self, Names};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Item {
+    Guess(usize),
+    Goal(usize),
+}
+
+/// One step of the proof, and the items that it rests on.
+struct Need<'k> {
+    /// What the step shows, or nothing for the absence of an overflow or panic.
+    owner: Option<Item>,
+    case: &'k Case,
+    base: Vec<T>,
+    shown: Vec<T>,
+    used: BTreeSet<Item>,
+}
+
+pub struct Kept<'k> {
+    pub start: &'k Case,
+    pub cases: &'k [Case],
+    pub pool: &'k [Guess],
+    pub alive: &'k [bool],
+    pub proving: &'k [bool],
+    pub open: &'k BTreeSet<(u32, Kind)>,
+}
+
+impl Kept<'_> {
+    fn all(&self) -> impl Iterator<Item = &Case> {
+        [self.start].into_iter().chain(self.cases)
+    }
+}
+
+/// The facts that each claim needs, by the claim's place among the goals.
+pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Result<BTreeMap<usize, Vec<String>>, Halt> {
+    let claims: Vec<usize> = (0..search.goals.len()).filter(|g| !search.goals[*g].helper).collect();
+    let mut text: BTreeMap<Item, String> = BTreeMap::new();
+    for (k, guess) in kept.pool.iter().enumerate().filter(|(k, _)| kept.alive[*k]) {
+        text.extend(written::guess(&mut search.terms, search.system, names, guess).map(|t| (Item::Guess(k), t)));
+    }
+    for (g, goal) in search.goals.iter().enumerate().filter(|(g, goal)| kept.proving[*g] && goal.helper) {
+        text.insert(Item::Goal(g), goal.name.to_owned());
+    }
+    let wanted: BTreeSet<Item> = claims.iter().map(|g| Item::Goal(*g)).collect();
+    let every: BTreeSet<Item> = text.keys().copied().chain(wanted.iter().copied()).collect();
+    let mut z3 = search.solver()?;
+    let mut needs = grown(search, &mut z3, kept, &every, &wanted, &text)?;
+    let whole = |needs: &[Need<'_>]| {
+        let places = needs.iter().filter(|n| n.owner.is_none()).flat_map(|n| &n.used);
+        reached(needs, wanted.iter().chain(places).copied().collect())
+    };
+    let mut few = whole(&needs);
+    let mut order: Vec<Item> = few.iter().copied().filter(|i| text.contains_key(i)).collect();
+    order.sort_by_key(|i| (std::cmp::Reverse(text[i].len()), *i));
+    for item in order {
+        if !few.contains(&item) {
+            continue;
+        }
+        if let Some(changed) = without(search, &mut z3, &needs, &few, item, &text)? {
+            for (n, used) in changed {
+                needs[n].used = used;
+            }
+            few = whole(&needs);
+            needs.retain(|n| n.owner.is_none_or(|o| few.contains(&o)));
+        }
+    }
+    search.solvers.lock().unwrap().push(z3);
+    let mut out: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for g in claims {
+        let mine = reached(&needs, BTreeSet::from([Item::Goal(g)]));
+        out.insert(g, mine.iter().filter_map(|i| text.get(i).cloned()).collect());
+    }
+    let named: BTreeSet<&String> = out.values().flatten().collect();
+    let loose: Vec<String> = few.iter().filter_map(|i| text.get(i)).filter(|t| !named.contains(t)).cloned().collect();
+    if let Some(first) = out.values_mut().next() {
+        first.extend(loose);
+    }
+    Ok(out.into_iter().map(|(g, facts)| (g, merged(facts))).collect())
+}
+
+/// What each step rests on once `item` is gone, and with it every fact that cannot stand without
+/// it. Nothing if a claim falls too.
+fn without(
+    search: &Search<'_, '_>,
+    z3: &mut Solver,
+    needs: &[Need<'_>],
+    few: &BTreeSet<Item>,
+    item: Item,
+    text: &BTreeMap<Item, String>,
+) -> Result<Option<BTreeMap<usize, BTreeSet<Item>>>, Halt> {
+    let mut gone = BTreeSet::from([item]);
+    let mut left = few.clone();
+    left.remove(&item);
+    let mut changed: BTreeMap<usize, BTreeSet<Item>> = BTreeMap::new();
+    loop {
+        let shaken = needs.iter().enumerate().find(|(n, need)| {
+            need.owner.is_none_or(|o| !gone.contains(&o)) && !changed.get(n).unwrap_or(&need.used).is_disjoint(&gone)
+        });
+        let Some((n, need)) = shaken else { return Ok(Some(changed)) };
+        match (support(search, z3, need, &left, &Cost { needed: &left, text })?, need.owner) {
+            (Some(used), _) => drop(changed.insert(n, used)),
+            (None, Some(fact)) if text.contains_key(&fact) => {
+                gone.insert(fact);
+                left.remove(&fact);
+            }
+            (None, _) => return Ok(None),
+        }
+    }
+}
+
+/// `items` and everything that their steps rest on.
+fn reached(needs: &[Need<'_>], mut items: BTreeSet<Item>) -> BTreeSet<Item> {
+    let mut left: Vec<Item> = items.iter().copied().collect();
+    while let Some(item) = left.pop() {
+        for used in needs.iter().filter(|n| n.owner == Some(item)).flat_map(|n| &n.used) {
+            if items.insert(*used) {
+                left.push(*used);
+            }
+        }
+    }
+    items
+}
+
+/// The steps that prove `wanted`, every item they rest on, and the absence of each overflow and
+/// panic that all of `from` rules out.
+fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from: &BTreeSet<Item>, wanted: &BTreeSet<Item>, text: &BTreeMap<Item, String>) -> Result<Vec<Need<'k>>, Halt> {
+    let system = search.system;
+    let mut needed = wanted.clone();
+    let mut needs = Vec::new();
+    let mut add = |needed: &mut BTreeSet<Item>, mut need: Need<'k>| -> Result<(), Halt> {
+        let used = support(search, z3, &need, from, &Cost { needed, text })?;
+        need.used = used.ok_or_else(|| Halt::Failed("z3 did not repeat a step of the proof".into()))?;
+        needed.extend(need.used.iter().copied());
+        needs.push(need);
+        Ok(())
+    };
+    let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
+    for (case, (when, sites)) in kept.all().zip([(system.starts.as_slice(), &[][..])].into_iter().chain(steps)) {
+        for site in sites.iter().chain(&case.spilled).filter(|s| !kept.open.contains(&(s.line, s.kind))) {
+            let base = when.iter().chain(&system.shape).copied().collect();
+            add(&mut needed, Need { owner: None, case, base, shown: vec![site.when], used: BTreeSet::new() })?;
+        }
+    }
+    let mut done: BTreeSet<Item> = BTreeSet::new();
+    loop {
+        let fresh: Vec<Item> = needed.difference(&done).copied().collect();
+        if fresh.is_empty() {
+            return Ok(needs);
+        }
+        for case in kept.all() {
+            for item in &fresh {
+                let mut shown: Vec<T> = match item {
+                    Item::Guess(k) => case.after[*k].clone().unwrap_or_default(),
+                    Item::Goal(g) => case.claims[*g].into_iter().collect(),
+                };
+                shown.retain(|t| search.terms.as_bool(*t) != Some(true));
+                if !shown.is_empty() {
+                    add(&mut needed, Need { owner: Some(*item), case, base: case.given.clone(), shown, used: BTreeSet::new() })?;
+                }
+            }
+        }
+        done.extend(fresh);
+    }
+}
+
+/// What a step may assume of `from`: that it held before, and for a claim that the facts hold after.
+fn assumed(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>) -> Vec<(Item, T)> {
+    let case = need.case;
+    let mut out: Vec<(Item, T)> = Vec::new();
+    for item in from {
+        match item {
+            Item::Guess(k) => {
+                out.extend(case.before[*k].iter().flatten().map(|t| (*item, *t)));
+                if matches!(need.owner, Some(Item::Goal(_))) {
+                    out.extend(case.after[*k].iter().flatten().map(|t| (*item, *t)));
+                }
+            }
+            Item::Goal(g) => out.extend(case.known[*g].map(|t| (*item, t))),
+        }
+    }
+    out.retain(|(_, t)| search.terms.as_bool(*t) != Some(true));
+    out
+}
+
+/// A few items of `among` that prove `need`, or nothing if all of them do not.
+///
+/// Each state that still breaks the goal asks for one more item that rules it out. An item that
+/// other steps need already comes first, then the one that is shortest to read.
+fn support(search: &Search<'_, '_>, z3: &mut Solver, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<BTreeSet<Item>>, Halt> {
+    let terms = &search.terms;
+    let from = assumed(search, need, among);
+    let hold = need.owner.is_some();
+    let mut declared = HashSet::new();
+    let mut text = String::new();
+    for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {
+        terms.declare(*t, &mut declared, &mut text);
+    }
+    for t in &need.base {
+        text.push_str(&format!("(assert {})\n", terms.text(*t)));
+    }
+    let parts: Vec<String> = need.shown.iter().map(|t| if hold { format!("(not {})", terms.text(*t)) } else { terms.text(*t) }).collect();
+    text.push_str(&format!("(assert (or false {}))\n", parts.join(" ")));
+    z3.reset()?;
+    z3.send(&text)?;
+    let assert = |some: &BTreeSet<Item>| -> String {
+        from.iter().filter(|(i, _)| some.contains(i)).map(|(_, t)| format!("(assert {})\n", terms.text(*t))).collect()
+    };
+    let mut used: BTreeSet<Item> = BTreeSet::new();
+    loop {
+        z3.send(&format!("(push)\n{}", assert(&used)))?;
+        let verdict = z3.check(search.meter)?;
+        let next = match verdict {
+            Verdict::Unsat => None,
+            Verdict::Sat => {
+                let left: Vec<&(Item, T)> = from.iter().filter(|(i, _)| !used.contains(i)).collect();
+                let values = z3.values(&left.iter().map(|(_, t)| terms.text(*t)).collect::<Vec<_>>())?;
+                let broken = left.iter().zip(&values).filter(|(_, v)| *v == "false").map(|((i, _), _)| *i);
+                Some(broken.min_by_key(|i| cost.of(*i)))
+            }
+            Verdict::Unknown => Some(from.iter().map(|(i, _)| *i).filter(|i| !used.contains(i)).min_by_key(|i| cost.of(*i))),
+        };
+        z3.send("(pop)\n")?;
+        match next {
+            None => break,
+            Some(Some(item)) => drop(used.insert(item)),
+            Some(None) => return Ok(None),
+        }
+    }
+    if used.len() < 2 {
+        return Ok(Some(used));
+    }
+    let mut order: Vec<Item> = used.into_iter().collect();
+    order.sort_by_key(|i| std::cmp::Reverse(cost.of(*i)));
+    let kept = shrink(order, |some| {
+        let some = some.iter().map(|i| **i).collect();
+        z3.send(&format!("(push)\n{}", assert(&some)))?;
+        let verdict = z3.check(search.meter)?;
+        z3.send("(pop)\n")?;
+        Ok(verdict == Verdict::Unsat)
+    })?;
+    Ok(kept.map(|k| k.into_iter().collect()))
+}
+
+/// What an item costs a proof that has `needed` already.
+struct Cost<'c> {
+    needed: &'c BTreeSet<Item>,
+    text: &'c BTreeMap<Item, String>,
+}
+
+impl Cost<'_> {
+    fn of(&self, item: Item) -> (bool, usize, Item) {
+        (!self.needed.contains(&item), self.text.get(&item).map_or(0, String::len), item)
+    }
+}

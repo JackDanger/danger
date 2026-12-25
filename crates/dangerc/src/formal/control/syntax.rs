@@ -35,6 +35,8 @@ pub enum Pattern {
 pub enum ExprKind {
     Int(i128, Option<String>),
     Bool(bool),
+    /// A string literal, which only names a statement: `p.at("store x = 1")`.
+    Text(String),
     Name(String),
     Unary(char, Expr),
     Binary(String, Expr, Expr),
@@ -103,6 +105,17 @@ pub fn statements(tokens: &[Token], line: u32) -> Result<Block> {
     let b = p.items()?;
     p.finish()?;
     Ok(b)
+}
+
+/// What the string literal `text` spells.
+pub fn quoted(text: &str) -> Option<String> {
+    let inside = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inside.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next()? } else { c });
+    }
+    Some(out)
 }
 
 pub fn number(text: &str) -> Option<(i128, Option<String>)> {
@@ -352,6 +365,9 @@ impl<'a> Parser<'a> {
         let Some(t) = self.tokens.get(self.at) else { return refuse(line, "an expression ends early") };
         if t.kind == Kind::Literal {
             self.at += 1;
+            if let Some(text) = quoted(&t.text) {
+                return Ok(self.make(line, ExprKind::Text(text)));
+            }
             return match number(&t.text) {
                 Some((v, suffix)) => Ok(self.make(line, ExprKind::Int(v, suffix))),
                 None => refuse(line, format!("the literal `{}`", t.text)),

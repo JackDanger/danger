@@ -178,9 +178,9 @@ Read the scope in the message before relying on a proof.
 
 The engine guesses helper facts, discards those that a small run breaks and
 keeps the largest set that Z3 proves inductive. When a claim is left over,
-the report shows a step that breaks it, with each process's position. That
-step may start from an unreachable state. State the missing fact as a
-`lemma`, which must itself be proved. `transition` obligations are proved
+the report shows the step that breaks it and the least that must be true
+before that step. The step may start from an unreachable state. Rule it out
+with a [fact](#saved-facts). `transition` obligations are proved
 over each step.
 
 It refuses these by line: mailboxes, `if let`, arrays of locks, dormant
@@ -194,6 +194,64 @@ queues usually spend it all. A report of `undecided: time ran out on this
 machine` comes from the 15-minute guard against a hung solver and says
 nothing about the claim.
 
+## Saved facts
+
+`danger prove lock.dg` cuts the helper facts to a few that still prove every
+claim and saves them in `lock.proof`. Commit the file. `danger check --prove`
+then proves those facts again in one pass and searches only if they fall
+short.
+
+```text
+proof exclusion {
+    fact next >= serving;
+    fact forall a in 0..N { !worker[a].at(critical) || worker[a].mine == serving };
+}
+```
+
+The file is only a hint. Each fact is proved from the program like a claim,
+or dropped. A wrong, stale or hostile file can cost time or leave a claim
+unproved. It never proves a false one. `check` never writes the file.
+
+A fact is one predicate in the syntax of a `lemma`, without `let`, `if` or
+calls that choose. It can also say:
+
+| Form | Meaning |
+|---|---|
+| `w[a].at("store x = 1")` | `w[a]` is about to run that statement. Add `, 2` for the second of several alike |
+| `locked(pool)` | Some process holds the lock |
+| `w[a].added(x)` | How much `w[a]` has added to `x`, where the engine counts it |
+| `total(x)` | The sum of `added(x)` over all processes |
+
+`proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
+says that the proof keeps `CAP` at the model's value.
+
+After an edit run `danger prove lock.dg` again. It starts from every fact that
+still holds and prints which ones it added and removed. In CI run
+`danger prove lock.dg --check`, which fails unless the saved facts alone prove
+every claim and none of them is stale.
+
+### Suggest a fact
+
+When a proof is stuck, take the fact that the report offers or a stronger
+one and try it.
+
+```sh
+danger prove lock.dg --try 'forall a in 0..N { !worker[a].at(critical) || worker[a].mine == serving }'
+```
+
+| Answer | Meaning |
+|---|---|
+| `completes` | It holds and the proof is saved |
+| `insufficient` | It holds. The next stuck step follows. Pass this fact again beside the next one |
+| `holds` | It holds and the proof does not need it |
+| `false` | A real run contradicts it |
+| `not_inductive` | It may be true. The step that escapes it follows |
+| `depends` | It holds only while the unproved claims do |
+| `refused` | It says nothing about this program |
+
+A fact that a reader should see belongs in the source as a `lemma`. A `lemma`
+is explored by the checker too, so it cannot use the forms in the table above.
+
 ## What a proof may license
 
 With `--prove --release` a proved bound can become a range that LLVM
@@ -206,11 +264,12 @@ unconstrained or equal to the built value.
 ## Holding the engines to real runs
 
 `formal::soundness` proves random programs and runs every interleaving of
-each accepted one. `tests/soundness.rs` compares those runs with the
+each accepted one, also when the proof starts from false facts.
+`tests/soundness.rs` compares those runs with the
 checker. Both need Z3. After changing an engine, search further.
 
 ```sh
-DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_PROGRAMS=100000 DANGER_SOUNDNESS_CONTROL=1000 \
+DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_PROGRAMS=100000 DANGER_SOUNDNESS_CONTROL=1000 DANGER_SOUNDNESS_FACTS=1000 \
   cargo test --release -p dangerc soundness -- --nocapture
 ```
 

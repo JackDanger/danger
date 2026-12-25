@@ -17,6 +17,7 @@ Work on a project
   fast       Compile incrementally with the fast Rattle dev backend
   run, r     Build and run a program, passing arguments after --
   check, c   Type-check Rust or model-check Go and .dg concurrency
+  prove      Prove a .dg model for runs of every length and save the facts it needs
   test, t    Run Rust/Go tests or compare model results with expect lines
   audit      Break a .dg model on purpose and show what its claims miss
   emit       Write the Rust or Go (--go) generated from a .dg model
@@ -62,6 +63,28 @@ expects to pass. To keep a gap on purpose, write in the source:
 Exit codes: 0 every break is noticed or accepted, 1 the model itself
 breaks a claim, 2 a gap or an undecided break is left, 3 the checker
 refuses the model, 4 the input is not valid. See docs/audit.md.";
+
+const PROVE: &str = "Prove a .dg model by induction and save the helper facts the proof needs.
+
+Usage: danger prove FILE.dg [OPTIONS]
+
+  --try 'FACT'     Try a fact (repeatable). It is proved or reported, never assumed.
+  --variant NAME   Prove this variant (repeatable). Each selection has its own facts.
+  --model NAME     Use a named parameter set
+  --check          Write nothing, and fail unless the saved facts alone prove every claim
+  --fresh          Ignore the saved facts and search again
+  --json           Print one JSON object
+
+The facts go to FILE.proof beside the model. Commit it. danger check --prove
+proves them again from the program, so a wrong fact never proves a false claim.
+
+  danger prove lock.dg
+  danger prove lock.dg --try 'next >= serving'
+  danger prove lock.dg --check                    In CI
+
+Exits 0 if every claim is proved, 1 if a real run breaks one, 2 if a claim
+or fact is not proved, 3 if the prover refuses the program and 4 if the
+input is not valid.";
 
 const BUILD: &str = "Compile a project or a single file.
 
@@ -384,6 +407,7 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "fast" => "Compile incrementally using the fast Rattle development backend.\n\nUsage: danger fast [PATH] [OPTIONS]\n\nEquivalent to `danger build --backend rattle [PATH] [OPTIONS]`.\nSupports the same options as `danger build`, including --watch, --lib, and --bin.\nUse `danger build` for the aggressively optimized Danger-native LLVM backend.",
         "run" => RUN,
         "check" => CHECK,
+        "prove" => PROVE,
         "test" => TEST,
         "audit" => AUDIT,
         "backends" => BACKENDS,

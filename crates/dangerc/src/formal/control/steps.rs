@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::eval::{parse_ty, Eval, Function, ProcShape, Slot, State, Ty, Val, World};
+use super::eval::{parse_ty, Eval, Function, Place as Position, ProcShape, Slot, State, Ty, Val, World};
 use super::syntax::{refuse, Refusal, Result};
 use super::term::{Scalar, Sort, Terms, T};
 use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, Rhs, SharedKind, Stmt, StmtKind, Tokens};
@@ -311,6 +311,8 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
             symbolic: count.is_none_or(|n| n > EXPLICIT),
             lo,
             hi,
+            places: positions(&b.at, &labels),
+            domain: proc.index.as_ref().map(|(_, lo, hi)| format!("{}..{}", crate::lexer::pretty(lo), crate::lexer::pretty(hi))),
             labels,
             done: b.at.len() as u64,
         });
@@ -355,6 +357,11 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         .collect();
 
     let (init, start_sites) = initial(program, &world, terms, &types, &tallied, &mut shape)?;
+    for name in &tallied {
+        if let Val::Int { t, .. } = init.globals[name] {
+            world.tallied.insert(name.clone(), t);
+        }
+    }
     let state = arbitrary(program, &world, terms, &types, &tallied, &init)?;
     for slot in &state.slots {
         let boundary = locations[slot.set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
@@ -383,6 +390,29 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         starts.extend([terms.eq(a.index, b.index), terms.eq(a.exists, b.exists)]);
     }
     Ok(System { world, locations, state, shape, init, starts, start_sites, transitions, mirrored, params, pinned, offsets, tallied, linked: linked(program), assumed })
+}
+
+fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<Position> {
+    let names: Vec<(u64, String, Option<String>)> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.boundary)
+        .map(|(k, l)| {
+            let text = if matches!(l.head, Head::Lock { .. }) { l.text.split(" {").next().unwrap_or(&l.text) } else { &l.text };
+            let label = l.label.clone().filter(|name| labels[name].len() == 1);
+            (k as u64, text.trim_end_matches([';', ' ']).to_owned(), label)
+        })
+        .collect();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    names
+        .iter()
+        .map(|(at, statement, label)| {
+            let nth = seen.entry(statement).or_default();
+            *nth += 1;
+            let several = names.iter().filter(|(_, s, _)| s == statement).count() > 1;
+            Position { at: *at, label: label.clone(), statement: statement.clone(), nth: several.then_some(*nth) }
+        })
+        .collect()
 }
 
 fn linked(program: &Program) -> Vec<BTreeSet<String>> {
