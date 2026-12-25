@@ -1421,12 +1421,35 @@ fn rewrite_chacha20_compile_error(text: &str) -> String {
     )
 }
 
-/// `option-ext` (Rust 2015) uses bare `use OptionExt;` in `src/impl.rs`.
+/// `option-ext` and `tendril` (Rust 2015) use bare crate-root `use` paths in submodules.
 fn rewrite_option_ext_use(text: &str) -> String {
-    if text.contains("fn rewrite_option_ext_use") || !text.starts_with("use OptionExt;\n") {
+    if text.contains("fn rewrite_option_ext_use") {
         return text.to_string();
     }
-    text.replacen("use OptionExt;\n", "use crate::OptionExt;\n", 1)
+    let mut out = text.to_string();
+    if out.starts_with("use OptionExt;\n") {
+        out = out.replacen("use OptionExt;\n", "use crate::OptionExt;\n", 1);
+    }
+    if out.contains("use tendril::")
+        || out.contains("use buf32::")
+        || out.contains("use OFLOW;")
+        || (out.contains("use fmt;") && out.contains("Tendril"))
+    {
+        for (from, to) in [
+            ("\nuse fmt;\n", "\nuse crate::fmt;\n"),
+            ("\nuse fmt::", "\nuse crate::fmt::"),
+            ("\nuse tendril::", "\nuse crate::tendril::"),
+            ("\nuse utf8;\n", "\nuse crate::utf8;\n"),
+            ("\nuse OFLOW;\n", "\nuse crate::OFLOW;\n"),
+            ("\nuse buf32::", "\nuse crate::buf32::"),
+            ("\nuse util::", "\nuse crate::util::"),
+        ] {
+            if out.contains(from) {
+                out = out.replace(from, to);
+            }
+        }
+    }
+    out
 }
 
 /// Small targeted rewrites for `stringprep` (`String::as_str().nfkc()` disambiguation)
@@ -1492,6 +1515,59 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
         out = out.replace(
             "let old_pixel = $image[($x, $y)];",
             "let old_pixel = *$image.get_pixel($x, $y);",
+        );
+    }
+    if out.contains("pub enum TinyVecDrain<'p, A: Array> {") {
+        out = out
+            .replace(
+                "pub enum TinyVecDrain<'p, A: Array> {",
+                "pub enum TinyVecDrain<'p, A: Array> where A::Item: 'p {",
+            )
+            .replace(
+                "impl<'p, A: Array> Iterator for TinyVecDrain<'p, A> {",
+                "impl<'p, A: Array> Iterator for TinyVecDrain<'p, A> where A::Item: 'p {",
+            )
+            .replace(
+                "impl<'p, A: Array> DoubleEndedIterator for TinyVecDrain<'p, A> {",
+                "impl<'p, A: Array> DoubleEndedIterator for TinyVecDrain<'p, A> where A::Item: 'p {",
+            );
+    }
+    if out.contains("self.as_mut_slice().cmovnz(value, condition);") {
+        out = out
+            .replace(
+                "impl<T, const N: usize> Cmov for [T; N]\nwhere\n    [T]: Cmov,\n{\n    #[inline]\n    fn cmovnz(&mut self, value: &Self, condition: Condition) {\n        self.as_mut_slice().cmovnz(value, condition);\n    }\n}",
+                "impl<T: Cmov, const N: usize> Cmov for [T; N] {\n    #[inline]\n    fn cmovnz(&mut self, value: &Self, condition: Condition) {\n        let mut i = 0;\n        while i < N {\n            self[i].cmovnz(&value[i], condition);\n            i += 1;\n        }\n    }\n}",
+            )
+            .replace(
+                "impl<T, const N: usize> CmovEq for [T; N]\nwhere\n    [T]: CmovEq,\n{\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        self.as_slice().cmovne(rhs, input, output);\n    }\n}",
+                "impl<T: CmovEq, const N: usize> CmovEq for [T; N] {\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        let mut i = 0;\n        while i < N {\n            self[i].cmovne(&rhs[i], input, output);\n            i += 1;\n        }\n    }\n}",
+            );
+    }
+    if out.contains("const {\n        assert!(size_of::<T>() == size_of::<U>(), \"T/U size differs\");") {
+        out = out
+            .replace(
+                "const {\n        assert!(size_of::<T>() == size_of::<U>(), \"T/U size differs\");\n        assert!(align_of::<T>() == align_of::<U>(), \"T/U alignment differs\");\n    }",
+                "assert!(size_of::<T>() == size_of::<U>(), \"T/U size differs\");\n    assert!(align_of::<T>() == align_of::<U>(), \"T/U alignment differs\");",
+            )
+            .replace("(const { size_of::<T>() * 8 })", "(size_of::<T>() * 8)")
+            .replace("const { debug_assert!(N != 0) };", "debug_assert!(N != 0);");
+    }
+    if out.contains("self.as_slice().ct_eq(other.as_slice())") {
+        out = out.replace(
+            "self.as_slice().ct_eq(other.as_slice())",
+            "self.as_slice().ct_eq(&other.as_slice())",
+        );
+    }
+    if out.contains("use thread_local::ThreadLocal;") && out.contains("use std::thread_local;") {
+        out = out.replace(
+            "use thread_local::ThreadLocal;",
+            "use ::thread_local::ThreadLocal;",
+        );
+    }
+    if out.contains("F: fmt::SliceFormat<Slice = [u8]>,") {
+        out = out.replace(
+            "impl<F, A> Tendril<F, A>\nwhere\n    A: Atomicity,\n    F: fmt::SliceFormat<Slice = [u8]>,",
+            "impl<A> Tendril<fmt::Bytes, A>\nwhere\n    A: Atomicity,",
         );
     }
     let decoder_box_marker = "impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {";
