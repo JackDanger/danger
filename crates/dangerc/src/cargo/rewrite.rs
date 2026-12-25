@@ -2855,6 +2855,12 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "    let call_fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, Infallible>> + Send + '_>> = Box::pin(make_service.call(IncomingStream {\n        io: &io,\n        remote_addr,\n    }));\n    let tower_service = call_fut.await",
         );
     }
+    if out.contains("#[repr(C)] // https://github.com/rust-lang/miri/issues/3780\npub(super) enum Stage<T: Future>") {
+        out = out.replace(
+            "#[repr(C)] // https://github.com/rust-lang/miri/issues/3780\npub(super) enum Stage<T: Future>",
+            "pub(super) enum Stage<T: Future>",
+        );
+    }
     if out.contains("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}") {
         out = out
             .replace("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}", "impl<T: ToSocketAddrs> ToSocketAddrs for &T {}")
