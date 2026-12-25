@@ -203,3 +203,27 @@ fn a_refusal_names_the_mir_explorer_only_where_it_can_decide() {
     let (_, text) = checked("robust.dg", &["--variant", "weak_flag"]);
     assert!(text.contains("NOT ROBUST") && !text.contains("--explorer mir"), "{text}");
 }
+
+fn number(text: &str, before: &str) -> usize {
+    let rest = text.split_once(before).unwrap_or_else(|| panic!("no `{before}` in\n{text}")).1;
+    rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn interchangeable_processes_are_explored_once_with_the_same_verdicts() {
+    expectations_hold("symmetric.dg");
+    for (args, code, count) in [(&[][..], 0, "explored "), (&["--variant", "overlap"][..], 1, "Counterexample, ")] {
+        let (reduced_code, reduced) = checked("symmetric.dg", args);
+        let (full_code, full) = checked("symmetric.dg", &[args, &["--", "--no-symmetry"]].concat());
+        assert_eq!((reduced_code, full_code), (Some(code), Some(code)), "{reduced}\n{full}");
+        assert!(reduced.contains("worker[0] to worker[3] are interchangeable") && !full.contains("interchangeable"), "{reduced}\n{full}");
+        let (small, large) = (number(&reduced, count), number(&full, count));
+        if code == 0 {
+            assert!(small * 10 < large, "{small} of {large}");
+        } else {
+            assert_eq!(small, large);
+            let last = reduced.lines().rfind(|l| l.contains("inside: [")).unwrap();
+            assert!(last.ends_with("true, false, true]"), "{reduced}");
+        }
+    }
+}

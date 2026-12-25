@@ -1684,3 +1684,46 @@ fn only_accesses_that_mir_strengthens_need_the_local_checker() {
     assert_eq!(places("fetch@acquire x += 1; let r = cas@release y: 0 => 1;"), "x y");
     assert_eq!(places("let r = cas@acqrel y: 0 => 1;"), "");
 }
+
+#[test]
+fn processes_that_can_learn_their_index_are_not_interchangeable() {
+    let relabels = |body: &str, rest: &str| {
+        let text = format!(
+            "param N: usize = 3; shared x: u64 = 0; shared f: [u64; N] = [0; N]; shared m: Mutex<u64> = 0;\n\
+             aux w: [u64; N] = [0; N]; proc p[i in 0..N] {{ {body} }} {rest}"
+        );
+        let mut program = crate::parser::parse(crate::lexer::lex(&text).unwrap()).unwrap().for_build(crate::ast::Only::Model);
+        let constraints = program.apply_model(None).unwrap();
+        let (symbols, infos) = crate::sema::analyze(&program).unwrap();
+        crate::model::generate(&program, &symbols, &infos, &constraints, "t").unwrap().contains("fn interchangeable")
+    };
+    for body in [
+        "fetch x += 1;",
+        "store f[i] = 1; aux { w[i] += 1; }",
+        "lock g = m { *g += 1; aux { w[i as usize] = *g; } }",
+        "let v = load x; assert!(v < 9, \"worker {i}\"); log!(\"{i}\", i);",
+    ] {
+        assert!(relabels(body, ""), "{body}");
+        assert!(relabels(body, "invariant a: f[0] <= f[2] && !p[1].done();"), "{body}");
+    }
+    for body in [
+        "store x = i as u64;",
+        "store f[i] = i as u64;",
+        "store f[i] = 1; let v = load f[0]; store x = v;",
+        "store f[N - 1 - i] = 1;",
+        "if i == 0 { fetch x += 1; }",
+        "aux { w[i] = w.iter().sum::<u64>() + 1; }",
+        "aux { let k = i; w[k] += 1; }",
+        "aux { let s = format!(\"{i}\"); w[i] = s.len() as u64; }",
+        "store x = me.index() as u64;",
+        "store@relaxed x = 1;",
+    ] {
+        assert!(!relabels(body, ""), "{body}");
+    }
+    assert!(!relabels("store f[i] = 1;", "proc q { let v = load f[1]; store x = v; }"));
+    assert!(!relabels("store f[i] = 1;", "model { constraint f[1] == 0; }"));
+    assert!(!relabels("lock g = locks[i] { *g += 1; }", "shared locks: [Mutex<u64>; N] = [0; N];"));
+    assert!(relabels("bump();", "fn bump() { fetch x += 1; }"));
+    assert!(!relabels("put(i as u64);", "fn put(v: u64) { store x = v; }"));
+    assert!(relabels("store f[i] = 1;", "model { constraint x == 0; }"));
+}

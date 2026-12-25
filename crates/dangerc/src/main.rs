@@ -31,6 +31,7 @@ mod parser;
 mod sema;
 mod sugar;
 mod suite;
+mod symmetry;
 #[cfg(test)]
 mod tests;
 
@@ -235,7 +236,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         let mut flags = invocation.passthrough.iter().filter(|_| !builds);
         while let Some(flag) = flags.next() {
             match flag.as_str() {
-                "--no-liveness" => {}
+                "--no-liveness" | "--no-symmetry" => {}
                 "--allow-slow-storage" => {}
                 "--max-states" | "--preemptions" if flags.next().is_some_and(|n| n.parse::<usize>().is_ok()) => {}
                 _ => return Err(format!("unsupported explorer argument `{flag}` with --prove")),

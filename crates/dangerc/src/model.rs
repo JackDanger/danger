@@ -200,9 +200,8 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
         out.push_str(&spec_code(spec)?);
     }
 
-    for (proc, info) in program.procs.iter().zip(infos) {
-        out.push_str(&process(program, proc, info, symbols)?);
-    }
+    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(program, proc, info, symbols)).collect::<Result<Vec<_>>>()?;
+    out.extend(steps.iter().map(String::as_str));
 
     out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct State {\n    pub g: Globals,\n");
     for proc in &program.procs {
@@ -216,7 +215,8 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
     out.push_str("});\n\n");
 
     out.push_str(&gen::view_struct(program, symbols));
-    out.push_str(&model_impl(program, symbols, infos, constraints));
+    let symmetry = crate::symmetry::code(program, symbols, infos, constraints, &steps);
+    out.push_str(&model_impl(program, symbols, infos, constraints, &symmetry));
     out.push_str("fn __is_initial(s: &State) -> bool {\n    static INITIAL: std::sync::OnceLock<State> = std::sync::OnceLock::new();\n    s == INITIAL.get_or_init(<TheModel as danger_rt::Model>::init)\n}\n\n");
     for r in &program.refinements {
         let view = gen::state_view(program, symbols, "__s");
@@ -988,7 +988,7 @@ fn top_level_range(iter: &[Token]) -> Option<usize> {
 }
 
 
-fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens]) -> String {
+fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], symmetry: &str) -> String {
     let mut out = String::from("pub struct TheModel;\n\nimpl danger_rt::Model for TheModel {\n    type State = State;\n\n");
     out.push_str("    fn snapshots() -> Option<Box<dyn danger_rt::check::packed::Codec<State>>> {\n        Some(Box::new(__Snapshots::default()))\n    }\n\n");
     out.push_str("    fn init() -> State {\n        State {\n            g: Globals::new(),\n");
@@ -1122,6 +1122,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     out.push_str(&persistence_code(&program.properties, &view, "State"));
     out.push_str("        all\n    }\n\n    fn leaked(s: &State) -> Option<String> {\n");
     out.push_str("        for (p, mailbox) in s.net.boxes.iter().enumerate() {\n            if let Some((_, m)) = mailbox.iter().find(|(_, m)| m.is_linear()) {\n                return Some(format!(\"{} holds the linear message {:?}, and no process can move to receive it\", Self::process_name(p), m));\n            }\n        }\n        None\n    }\n\n");
+    out.push_str(symmetry);
     if symbols.weak_orderings() {
         let decides = crate::relaxed::places(program).is_empty();
         writeln!(out, "    fn weak_orderings() -> bool {{ true }}\n\n    fn mir_decides() -> bool {{ {decides} }}\n").unwrap();

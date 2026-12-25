@@ -7,12 +7,14 @@ use std::rc::Rc;
 
 mod graph;
 mod history;
+mod symmetry;
 use graph::{Flags, GoalCuts, Graph};
 #[doc(hidden)]
 pub mod packed;
 #[cfg(test)]
 mod tests;
 use history::History;
+use symmetry::Symmetry;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -194,6 +196,23 @@ pub trait Model {
     fn leaked(_s: &Self::State) -> Option<String> {
         None
     }
+    /// Sets of processes that run the same code and cannot learn which one they are, so that
+    /// `permute` maps every step to a step.
+    fn interchangeable(_s: &Self::State) -> Vec<std::ops::Range<usize>> {
+        Vec::new()
+    }
+    /// The state in which process `p` has become process `to[p]`.
+    fn permute(s: &Self::State, _to: &[usize]) -> Self::State {
+        s.clone()
+    }
+    /// A hash of all that belongs to one process of an interchangeable set.
+    fn process_key(_s: &Self::State, pid: usize) -> u64 {
+        pid as u64
+    }
+    /// Whether an invariant, transition or refinement can tell interchangeable processes apart.
+    fn tells_apart(_predicate: &str) -> bool {
+        true
+    }
     /// Whether the MIR explorer runs every weak access with the order it was written with, so it
     /// can judge a program this checker refuses.
     fn mir_decides() -> bool {
@@ -208,6 +227,8 @@ pub trait Model {
 pub struct Options {
     pub max_states: usize,
     pub check_liveness: bool,
+    /// `--no-symmetry`: explore every relabeling of interchangeable processes.
+    pub symmetry: bool,
     /// `--trace PATH`: replay one observed schedule instead of exploring.
     pub trace: Option<PathBuf>,
     /// `--allow-slow-storage`: keep exploring once older states are gone from memory.
@@ -226,6 +247,7 @@ impl Default for Options {
         Self {
             max_states: usize::MAX,
             check_liveness: true,
+            symmetry: true,
             trace: None,
             allow_slow_storage: false,
             slow_storage_records: SPILL_MINUTE_RECORDS,
@@ -250,7 +272,7 @@ pub fn splits_locks() -> bool {
 }
 
 const CHECKER_OPTIONS: &str =
-    "the checker takes --max-states N, --no-liveness, --fine, --trace PATH and --allow-slow-storage";
+    "the checker takes --max-states N, --no-liveness, --no-symmetry, --fine, --trace PATH and --allow-slow-storage";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -271,6 +293,7 @@ impl Options {
                         .unwrap_or_else(|| refuse_option(format!("--max-states needs a positive integer, got `{value}`")))
                 }
                 "--no-liveness" => options.check_liveness = false,
+                "--no-symmetry" => options.symmetry = false,
                 "--allow-slow-storage" => options.allow_slow_storage = true,
                 "--fine" => FINE.store(true, std::sync::atomic::Ordering::Relaxed),
                 "--trace" => {
@@ -327,6 +350,11 @@ impl Hasher for StateHash {
         let mixed = (self.0 ^ (self.0 >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         mixed ^ (mixed >> 32)
     }
+}
+
+/// The hasher behind `Model::process_key`.
+pub fn key_hasher() -> impl Hasher {
+    StateHash(1)
 }
 
 #[inline]
@@ -607,7 +635,19 @@ struct Explorer<M: Model> {
     outside: HashSet<usize>,
     /// The first race on a weak access: its description, the state, and the process that stepped.
     race: Option<(String, usize, usize)>,
+    symmetry: Symmetry,
 }
+
+/// A last step to show after the path to a state: the process, the state it reached, and which of
+/// the process's choices it took.
+type LastStep = (usize, usize, usize);
+
+/// A run from the initial state as each step's process and choice, and the name in it of each
+/// process of the kept state it ends in.
+type RealRun = (Vec<(usize, usize)>, Vec<usize>);
+
+/// Whether a relabeled trace shows the failure, given its last two states.
+type Shows<'a, S> = &'a dyn Fn(&S, &S) -> bool;
 
 impl<M: Model> Explorer<M> {
     fn new(name: &str, options: &Options, history: History) -> Self {
@@ -644,6 +684,7 @@ impl<M: Model> Explorer<M> {
             liveness,
             outside: HashSet::new(),
             race: None,
+            symmetry: if options.symmetry && !checks_liveness { Symmetry::of::<M>() } else { Symmetry::none() },
         }
     }
 
@@ -664,9 +705,14 @@ impl<M: Model> Explorer<M> {
         Ok(())
     }
 
-    fn unanswered(&self, why: &Unanswered, at: usize, extra: Option<(usize, usize)>) -> io::Result<Verdict> {
+    fn unanswered(&self, why: &Unanswered, at: usize, last: Option<LastStep>) -> io::Result<Verdict> {
         why.print();
-        self.print_trace(at, extra)?;
+        self.print_shown(at, last, &|a, b| {
+            let on_state = self.invariants.iter().filter(|i| i.name == why.name && why.kind == "invariant")
+                .any(|i| ask("", "", || (i.holds)(b)).is_err());
+            on_state || !["invariant", "transition", "refinement"].contains(&why.kind)
+                || self.refinements.iter().filter(|r| r.name() == why.name).any(|r| ask("", "", || r.check_step(a, b)).is_err())
+        })?;
         Ok(Verdict::Fail)
     }
 
@@ -706,6 +752,49 @@ impl<M: Model> Explorer<M> {
         Ok(())
     }
 
+    fn canonical(&self, state: M::State) -> (M::State, Vec<usize>) {
+        if self.symmetry.is_none() { (state, Vec::new()) } else { self.symmetry.canonical::<M>(state) }
+    }
+
+    /// The first invariant that is false in the state or in one that relabels it.
+    fn broken_invariant(&self, state: &M::State) -> Result<Option<&Invariant<M::State>>, Unanswered> {
+        if self.symmetry.is_none() {
+            return first_broken("invariant", &self.invariants, state);
+        }
+        for invariant in &self.invariants {
+            let holds = |s: &M::State| ask("invariant", &invariant.name, || (invariant.holds)(s));
+            if !M::tells_apart(&invariant.name) {
+                if !holds(state)? {
+                    return Ok(Some(invariant));
+                }
+                continue;
+            }
+            let answer = self.symmetry.relabelings::<M, _>(&[state], |to| {
+                let answer = if symmetry::is_identity(to) { holds(state) } else { holds(&M::permute(state, to)) };
+                (!matches!(answer, Ok(true))).then_some(answer)
+            });
+            match answer {
+                Some(Err(why)) => return Err(why),
+                Some(Ok(_)) => return Ok(Some(invariant)),
+                None => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// What a refinement or `transition` says about a step, in each way to relabel it.
+    fn refined(&self, refinement: &dyn Refinement<M::State>, from: &M::State, to_state: &M::State) -> Result<Result<(), String>, Unanswered> {
+        let check = |a: &M::State, b: &M::State| ask(refinement.noun(), refinement.name(), || refinement.check_step(a, b));
+        if self.symmetry.is_none() || !M::tells_apart(refinement.name()) {
+            return check(from, to_state);
+        }
+        let answer = self.symmetry.relabelings::<M, _>(&[from, to_state], |to| {
+            let answer = check(&M::permute(from, to), &M::permute(to_state, to));
+            (!matches!(answer, Ok(Ok(())))).then_some(answer)
+        });
+        answer.unwrap_or(Ok(Ok(())))
+    }
+
     fn state(&self, id: usize) -> io::Result<Rc<M::State>> {
         let first = self.cached_end - self.recent.len();
         if (first..self.cached_end).contains(&id) {
@@ -736,6 +825,7 @@ impl<M: Model> Explorer<M> {
             } else {
                 state = replay_choice::<M>(&state, pid as usize, choice);
             }
+            state = self.canonical(state).0;
         }
         if fingerprint(&state) != self.history.record(id)?.hash { replay_diverged() }
         Ok(Rc::new(state))
@@ -761,6 +851,13 @@ impl<M: Model> Explorer<M> {
             if !strong.is_empty() {
                 println!("Assuming strong fairness for {}", strong.join(", "));
             }
+        }
+        for group in &self.symmetry.groups {
+            println!(
+                "{} to {} are interchangeable: states that differ only in which is which count once (--no-symmetry explores them all)",
+                M::process_name(group.start),
+                M::process_name(group.end - 1)
+            );
         }
         let init = M::init();
         let (init_fp, init_fp2) = fingerprint_pair(&init);
@@ -839,7 +936,8 @@ impl<M: Model> Explorer<M> {
                         Err(StepError::Panic { message, choices }) => {
                             let overflow = is_overflow(&message);
                             let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
-                            println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(state, pid));
+                            let who = self.shown_name(current, None, pid, &|_, _| true)?;
+                            println!("\n{kind} in {who} at {}:\n  {message}", M::location(state, pid));
                             if overflow {
                                 println!("  An integer went out of its type's range. A `danger build --release` binary would wrap it silently.");
                             } else {
@@ -849,12 +947,14 @@ impl<M: Model> Explorer<M> {
                                 println!("  (nondeterministic choices in the failing step: {choices:?})");
                             }
                             self.print_trace(current, None)?;
-                            println!("  then {} panics in its next step, from {}", M::process_name(pid), M::location(state, pid));
+                            println!("  then {who} panics in its next step, from {}", M::location(state, pid));
                             return Ok(Verdict::Fail);
                         }
                     };
                     enabled |= 1 << pid;
                     transitions += 1;
+                    let raw = (!self.symmetry.is_none() && !self.refinements.is_empty()).then(|| next.clone());
+                    let next = self.canonical(next).0;
                     let (fp, fp2) = fingerprint_pair(&next);
                     let known = self.history.find(fp, fp2, |id| {
                         if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next, &self.history)) {
@@ -874,7 +974,7 @@ impl<M: Model> Explorer<M> {
                             if let Err(why) = self.record_properties(&next) {
                                 return self.unanswered(&why, id, None);
                             }
-                            let broken = match first_broken("invariant", &self.invariants, &next) {
+                            let broken = match self.broken_invariant(&next) {
                                 Ok(broken) => broken,
                                 Err(why) => return self.unanswered(&why, id, None),
                             };
@@ -882,7 +982,7 @@ impl<M: Model> Explorer<M> {
                                 println!("\nINVARIANT VIOLATED: `{}`", broken.name);
                                 println!("  It holds in every state before the last one of this trace, and is false in that one.");
                                 println!("explored {} states and {transitions} transitions before the violation", self.history.len());
-                                self.print_trace(id, None)?;
+                                self.print_shown(id, None, &|_, s| !matches!(ask("", "", || (broken.holds)(s)), Ok(true)))?;
                                 println!("  `{}` is false here.", broken.name);
                                 return Ok(Verdict::Fail);
                             }
@@ -897,19 +997,21 @@ impl<M: Model> Explorer<M> {
                         }
                     };
                     for refinement in &self.refinements {
-                        let checked = match ask(refinement.noun(), refinement.name(), || refinement.check_step(state, &next)) {
+                        let checked = match self.refined(&**refinement, state, raw.as_ref().unwrap_or(&next)) {
                             Ok(checked) => checked,
-                            Err(why) => return self.unanswered(&why, current, Some((pid, target))),
+                            Err(why) => return self.unanswered(&why, current, Some((pid, target, choice))),
                         };
                         if let Err(why) = checked {
+                            let rejects = |a: &M::State, b: &M::State| !matches!(ask("", "", || refinement.check_step(a, b)), Ok(Ok(())));
+                            let last = Some((pid, target, choice));
                             println!(
                                 "\n{} VIOLATED: `{}`: {why}\n  (in the step {} takes from {})",
                                 refinement.kind(),
                                 refinement.name(),
-                                M::process_name(pid),
+                                self.shown_name(current, last, pid, &rejects)?,
                                 M::location(state, pid)
                             );
-                            self.print_trace(current, Some((pid, target)))?;
+                            self.print_shown(current, last, &rejects)?;
                             println!("  The last step is the one `{}` rejects.", refinement.name());
                             return Ok(Verdict::Fail);
                         }
@@ -957,7 +1059,7 @@ impl<M: Model> Explorer<M> {
                 if !waiting_on_lock.is_empty() || !unfinished.is_empty() {
                     println!("\nDEADLOCK: no process can take a step");
                     for pid in waiting_on_lock.iter().chain(unfinished.iter().filter(|p| !waiting_on_lock.contains(p))) {
-                        println!("  {} is stuck at {}", M::process_name(*pid), M::location(state, *pid));
+                        println!("  {} is stuck at {}", self.shown_name(current, None, *pid, &|_, _| true)?, M::location(state, *pid));
                     }
                     println!("  Each one waits on a lock, a `receive` or a `load .. until` that no process left can satisfy.");
                     println!("  A process that should be allowed to wait forever, such as a server, is declared `daemon`.");
@@ -1065,29 +1167,110 @@ impl<M: Model> Explorer<M> {
         Ok(steps)
     }
 
-    fn print_trace(&self, at: usize, extra: Option<(usize, usize)>) -> io::Result<()> {
-        let mut steps = self.path_from_root(at)?;
-        steps.extend(extra);
-        self.print_behavior(&steps, None)
+    fn print_trace(&self, at: usize, last: Option<LastStep>) -> io::Result<()> {
+        self.print_shown(at, last, &|_, _| true)
+    }
+
+    fn print_shown(&self, at: usize, last: Option<LastStep>, shows: Shows<M::State>) -> io::Result<()> {
+        if self.symmetry.is_none() {
+            let mut steps = self.path_from_root(at)?;
+            steps.extend(last.map(|(pid, target, _)| (pid, target)));
+            return self.print_behavior(&steps, None);
+        }
+        let (moves, _) = self.relabeled(at, last, shows)?;
+        let mut moves = moves.into_iter();
+        let count = moves.len();
+        self.print_steps(count, None, |state, _| {
+            let (pid, choice) = moves.next().unwrap_or_else(|| replay_diverged());
+            Ok((pid, replay_choice::<M>(state, pid, choice)))
+        })
+    }
+
+    /// The name, in the trace `print_shown` prints, of a process of the last explored state.
+    fn shown_name(&self, at: usize, last: Option<LastStep>, pid: usize, shows: Shows<M::State>) -> io::Result<String> {
+        if self.symmetry.is_none() {
+            return Ok(M::process_name(pid));
+        }
+        let (moves, labels) = self.relabeled(at, last, shows)?;
+        let who = if last.is_some() { moves.last().map_or(pid, |&(pid, _)| pid) } else { labels[pid] };
+        Ok(M::process_name(who))
+    }
+
+    /// The path to a state as one real run: each step's process and choice, relabeled so that its
+    /// last two states show the failure, and what each process of the kept state is called in it.
+    /// Kept states are representatives, so a process changes its place in them from step to step.
+    fn relabeled(&self, at: usize, last: Option<LastStep>, shows: Shows<M::State>) -> io::Result<RealRun> {
+        let mut path = Vec::new();
+        let mut id = at;
+        while id != 0 {
+            let record = self.history.record(id)?;
+            path.push((record.pid as usize, record.choice));
+            id = record.parent;
+        }
+        path.reverse();
+        path.extend(last.map(|(pid, _, choice)| (pid, choice)));
+
+        let mut labels: Vec<usize> = (0..self.processes).collect();
+        let mut kept = M::init();
+        let mut real = M::init();
+        let mut before = real.clone();
+        let mut moves = Vec::new();
+        for (pid, choice) in path {
+            moves.push((labels[pid], choice));
+            before = real.clone();
+            real = replay_choice::<M>(&real, labels[pid], choice);
+            let (next, to) = self.canonical(replay_choice::<M>(&kept, pid, choice));
+            let mut moved = labels.clone();
+            for (old, &new) in to.iter().enumerate() {
+                moved[new] = labels[old];
+            }
+            labels = moved;
+            kept = next;
+            if M::permute(&kept, &labels) != real {
+                replay_diverged();
+            }
+        }
+        let chosen = self.symmetry.relabelings::<M, _>(&[&before, &real], |to| {
+            shows(&M::permute(&before, to), &M::permute(&real, to)).then(|| to.to_vec())
+        });
+        let Some(to) = chosen else { replay_diverged() };
+        for (pid, _) in &mut moves {
+            *pid = to[*pid];
+        }
+        for label in &mut labels {
+            *label = to[*label];
+        }
+        Ok((moves, labels))
     }
 
     fn print_behavior(&self, steps: &[(usize, usize)], loop_from: Option<usize>) -> io::Result<()> {
         let mut from = 0;
+        self.print_steps(steps.len(), loop_from, |state, number| {
+            let (pid, target) = steps[number];
+            let next = self.step_to(state, from, pid, target)?;
+            from = target;
+            Ok((pid, next))
+        })
+    }
+
+    fn print_steps(
+        &self, count: usize, loop_from: Option<usize>,
+        mut take: impl FnMut(&M::State, usize) -> io::Result<(usize, M::State)>,
+    ) -> io::Result<()> {
         let mut state = M::init();
         let mut previous = M::describe(&state);
-        let plural = if steps.len() == 1 { "" } else { "s" };
-        println!("\nCounterexample, {} step{plural}. Each step names the process that moved, the statement it", steps.len());
+        let plural = if count == 1 { "" } else { "s" };
+        println!("\nCounterexample, {count} step{plural}. Each step names the process that moved, the statement it");
         println!("moved from and the one it stopped at, then every variable it changed (old -> new).");
         println!("Initial state:");
         for (key, value) in &previous {
             println!("    {key} = {value}");
         }
-        for (number, &(pid, target)) in steps.iter().enumerate() {
+        for number in 0..count {
             if loop_from == Some(number) {
-                println!("  ---- from here the behavior repeats forever: steps {} to {} form a cycle ----", number + 1, steps.len());
+                println!("  ---- from here the behavior repeats forever: steps {} to {} form a cycle ----", number + 1, count);
             }
-            let next = self.step_to(&state, from, pid, target)?;
-            from = target;
+            let (pid, next) = take(&state, number)?;
             println!(
                 "  {:>3}. {:<14} {}\n         {:<14} -> {}",
                 number + 1,

@@ -341,3 +341,69 @@ fn in_memory_searches_stay_unbounded_without_the_allow_flag() {
     let verdict = Explorer::<Line<12>>::new("line", &options, history).run(&options).unwrap();
     assert!(matches!(verdict, Verdict::Pass), "{verdict:?}");
 }
+
+// Three workers count to two in their own slot. `FLAWED` starts them in different states, which
+// no relabeling may touch.
+struct Slots<const FLAWED: bool>;
+impl<const FLAWED: bool> Model for Slots<FLAWED> {
+    type State = [u8; 3];
+    fn init() -> [u8; 3] { [0, 0, u8::from(FLAWED)] }
+    fn processes(_: &[u8; 3]) -> usize { 3 }
+    fn process_name(pid: usize) -> String { format!("w[{pid}]") }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_done(s: &[u8; 3], pid: usize) -> bool { s[pid] == 2 }
+    fn step(s: &mut [u8; 3], pid: usize, _: &mut Oracle) -> Status {
+        if s[pid] == 2 { return Status::Done; }
+        s[pid] += 1;
+        Status::Ran
+    }
+    fn location(_: &[u8; 3], _: usize) -> String { "count".into() }
+    fn describe(s: &[u8; 3]) -> Vec<(String, String)> { vec![("slots".into(), format!("{s:?}"))] }
+    fn invariants() -> Vec<Invariant<[u8; 3]>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<[u8; 3]>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<[u8; 3]>>> { Vec::new() }
+    fn interchangeable(_: &[u8; 3]) -> Vec<std::ops::Range<usize>> { std::iter::once(0..3).collect() }
+    fn permute(s: &[u8; 3], to: &[usize]) -> [u8; 3] {
+        let mut n = [0; 3];
+        for (pid, &slot) in to.iter().enumerate() { n[slot] = s[pid]; }
+        n
+    }
+    fn process_key(s: &[u8; 3], pid: usize) -> u64 { s[pid].into() }
+}
+
+fn slots(limit: usize, bad: Option<[u8; 3]>) -> Verdict {
+    let options = Options { max_states: limit, ..Default::default() };
+    let mut ex = Explorer::<Slots<false>>::new("slots", &options, History::with_settings(16, std::path::PathBuf::new(), 0));
+    // Rebuild every state from the log, where each step must be made canonical again.
+    ex.keep = 1;
+    ex.invariants.extend(bad.map(|bad| Invariant { name: "bad".into(), holds: Box::new(move |s: &[u8; 3]| *s != bad) }));
+    ex.run(&options).unwrap()
+}
+
+#[test]
+fn relabeled_states_count_once_and_every_relabeling_is_judged() {
+    assert!(matches!(slots(10, None), Verdict::Pass));
+    assert!(matches!(slots(9, None), Verdict::Incomplete));
+    for a in 0..3 {
+        for b in 0..3 {
+            for c in 0..3 {
+                assert!(matches!(slots(10, Some([a, b, c])), Verdict::Fail), "{a}{b}{c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn relabelings_are_distinct_and_unlike_starts_are_left_alone() {
+    let symmetry = Symmetry::of::<Slots<false>>();
+    for (state, orbit) in [([1, 1, 1], 1), ([0, 1, 1], 3), ([0, 1, 2], 6)] {
+        let mut seen = HashSet::new();
+        symmetry.relabelings::<Slots<false>, ()>(&[&state], |to| {
+            assert!(seen.insert(Slots::<false>::permute(&state, to)), "{to:?}");
+            None
+        });
+        assert_eq!(seen.len(), orbit);
+    }
+    assert!(Symmetry::of::<Slots<true>>().is_none());
+}
