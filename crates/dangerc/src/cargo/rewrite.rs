@@ -2692,6 +2692,18 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
             "    ($($param:expr),+ $(,)?) => {\n        &[$(&$param as &dyn $crate::ToSql),+] as &[&dyn $crate::ToSql]\n    };",
         );
     }
+    if out.contains("impl Params for &[&dyn ToSql] {") {
+        out = out.replace(
+            "impl Params for &[&dyn ToSql] {\n    #[inline]\n    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<()> {\n        stmt.bind_parameters(self)\n    }\n}",
+            "impl Params for &[&dyn ToSql] {\n    #[inline]\n    fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<()> {\n        stmt.ensure_parameter_count(self.len())?;\n        for (i, p) in self.iter().enumerate() {\n            stmt.bind_parameter(*p, i + 1)?;\n        }\n        Ok(())\n    }\n}",
+        );
+    }
+    if out.contains("fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {") {
+        out = out.replace(
+            "fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {",
+            "pub(crate) fn bind_parameter(&self, param: &dyn ToSql, ndx: usize) -> Result<()> {",
+        );
+    }
     if out.contains("impl<S: ?Sized + Stream + Unpin> Stream for Box<S> {")
         && !out.contains("dyn Stream<Item = __DgItem> + Send + Sync")
     {
