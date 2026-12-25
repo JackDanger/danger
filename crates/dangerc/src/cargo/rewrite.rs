@@ -2718,11 +2718,18 @@ fn rewrite_stringprep_and_powerfmt(text: &str) -> String {
     if out.contains("ToOwned::to_owned,") && out.contains("cron") {
         out = out.replace("ToOwned::to_owned,", "|s: &str| s.to_owned(),");
     }
-    if out.contains("std::lang::rust::collections::LooseEquivalent::<K>::hash(&k, &mut state);") {
-        out = out.replace(
-            "    Q: std::lang::rust::collections::LooseEquivalent<K>,\n{\n        let mut state = self.map.hash_builder.build_hasher();\n        std::lang::rust::collections::LooseEquivalent::<K>::hash(&k, &mut state);",
-            "    Q: std::lang::rust::collections::LooseEquivalent<K> + Hash,\n{\n        let mut state = self.map.hash_builder.build_hasher();\n        Hash::hash(&k, &mut state);",
-        );
+    if out.contains("let hash = hash_key(&self.map.hash_builder, k);")
+        && out.contains("self.from_key_hashed_nocheck(hash, k)")
+    {
+        out = out
+            .replace(
+                "    pub fn from_key<Q>(self, k: &Q) -> Option<(&'a K, &'a V)>\n    where\n        K: Borrow<Q>,\n        Q: Hash + Eq + ?Sized,\n    {\n        let hash = hash_key(&self.map.hash_builder, k);\n        self.from_key_hashed_nocheck(hash, k)\n    }",
+                "    pub fn from_key<Q>(self, k: Q) -> Option<(&'a K, &'a V)>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<K> + Hash,\n    {\n        let mut state = self.map.hash_builder.build_hasher();\n        Hash::hash(&k, &mut state);\n        let hash = state.finish();\n        self.from_hash(hash, move |o| std::lang::rust::collections::LooseEquivalent::equivalent(&k, o))\n    }",
+            )
+            .replace(
+                "    pub fn from_key<Q>(self, k: &Q) -> RawEntryMut<'a, K, V, S>\n    where\n        K: Borrow<Q>,\n        Q: Hash + Eq + ?Sized,\n    {\n        let hash = hash_key(&self.map.hash_builder, k);\n        self.from_key_hashed_nocheck(hash, k)\n    }",
+                "    pub fn from_key<Q>(self, k: Q) -> RawEntryMut<'a, K, V, S>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<K> + Hash,\n    {\n        let mut state = self.map.hash_builder.build_hasher();\n        Hash::hash(&k, &mut state);\n        let hash = state.finish();\n        self.from_hash(hash, move |o| std::lang::rust::collections::LooseEquivalent::equivalent(&k, o))\n    }",
+            );
     }
     if out.contains("fn partition_result<A, B, T, E>(self) -> (A, B)") {
         out = out.replace(
