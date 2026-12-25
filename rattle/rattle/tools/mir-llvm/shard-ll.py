@@ -156,15 +156,21 @@ def split_ir(input_path: str, out_dir: str, num_shards: int) -> None:
     # Bucket functions deterministically by symbol name so edits in one crate
     # only perturb the shards holding changed functions.
     buckets: list[list[tuple[str, list[str]]]] = [[] for _ in range(n)]
+    seen_funcs: set[str] = set()
+    dup_funcs = 0
     for idx, fn in enumerate(funcs):
         m = FUNC_NAME_RE.search(fn[0])
         name = m.group(1) if m else f"__anon_{idx}"
+        if name in seen_funcs:
+            dup_funcs += 1
+            continue
+        seen_funcs.add(name)
         h = int.from_bytes(hashlib.blake2b(name.encode("utf-8", errors="surrogateescape"), digest_size=8).digest(), "little")
         buckets[h % n].append((name, fn))
 
     print(
         f"shard-ll: header={len(header)} globals={len(globals_defs)} "
-        f"funcs={len(funcs)} shards={n}+globals",
+        f"funcs={len(funcs)} dup={dup_funcs} shards={n}+globals",
         file=sys.stderr,
     )
 

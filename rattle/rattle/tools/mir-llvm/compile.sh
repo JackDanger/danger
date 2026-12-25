@@ -131,6 +131,7 @@ if [ "$hosted" = true ]; then
     : > "$hits_file"
     : > "$misses_file"
     printf '%s\0' "$shard_dir"/ll/shard_*.ll | xargs -0 -n 1 -P "$jobs" bash -c '
+      set -euo pipefail
       src=$1
       base=$(basename "${src%.ll}")
       out_obj="'"$shard_dir"'/obj/$base.o"
