@@ -76,3 +76,15 @@ fn an_inner_local_does_not_overwrite_the_outer_one_it_shadows() {
     expectations_hold("shadowed.dg");
     native_agrees("shadowed.dg", "expect_inner");
 }
+
+#[test]
+fn the_right_of_a_decided_short_circuit_never_runs() {
+    expectations_hold("short_circuit.dg");
+    native_agrees("short_circuit.dg", "eager_and");
+    native_agrees("short_circuit.dg", "eager_or");
+}
+
+#[test]
+fn a_short_circuit_guards_a_racing_load() {
+    expectations_hold("short_circuit_race.dg");
+}

@@ -1033,8 +1033,10 @@ transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduc
 **Limits:**
 - An operation's place is a `shared` item or one element of a `shared` array, not a field behind
   `&self`, and a function containing an operation is not supported.
-- An operation may not follow `&&`, `||`, `|`, `?` or a closure in its expression, or appear in
-  braces inside one, because it might not run.
+- An operation on the right of `&&` or `||` runs only when the left side does not decide the
+  result. One inside a closure, or inside braces in an expression, is refused, because it might
+  not run. The value of `store`, `swap`, `fetch` and `cas` extends as far right as it can:
+  `fetch x += 1 == 0` adds `1 == 0`, so write `(fetch x += 1) == 0`.
 - A `match`, `if let` or `while let` whose arm contains an interleaving point, or leaves its loop,
   copies the matched value into the model state. The value needs a type the prototype can infer
   (bind it with `let v: T = ..;` otherwise), a guard may not contain an operation, and the pattern

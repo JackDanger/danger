@@ -732,8 +732,8 @@ impl Stmt {
     /// How this statement's own Rust code leaves it, when the model cannot follow.
     pub fn leaves(&self) -> Option<(Leaves, &Token)> {
         match &self.kind {
-            StmtKind::Rust(e) | StmtKind::Let { rhs: Rhs::Expr(e), aux: false, .. } => leaves(e),
-            _ => None,
+            StmtKind::Aux(_) | StmtKind::Let { aux: true, .. } => None,
+            _ => self.tokens().into_iter().find_map(|e| leaves(e)),
         }
     }
 
@@ -763,12 +763,10 @@ impl Stmt {
         match &self.kind {
             StmtKind::Break | StmtKind::Continue => loop_depth == 0,
             StmtKind::Return => true,
-            StmtKind::Rust(_) | StmtKind::Let { .. } => match self.leaves() {
-                Some((Leaves::Process, _)) => true,
-                Some((Leaves::Loop, _)) => loop_depth == 0,
-                None => false,
-            },
             _ => {
+                if self.leaves().is_some_and(|(how, _)| how == Leaves::Process || loop_depth == 0) {
+                    return true;
+                }
                 let depth = if self.is_loop() { loop_depth + 1 } else { loop_depth };
                 self.children().iter().any(|b| b.iter().any(|s| s.escapes(depth)))
             }

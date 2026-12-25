@@ -264,8 +264,23 @@ fn operations_are_expressions_on_any_place() {
 }
 
 #[test]
-fn an_operation_after_a_short_circuit_is_rejected() {
-    rejected_with("shared x: u64 = 0;\nproc p { let b = true; if b && load x == 0 { } }", "follows `&&`, `||`, `|`, `?` or a closure, so it might not run");
+fn an_operation_after_a_short_circuit_runs_only_when_the_left_allows_it() {
+    let program = |body: &str| format!("shared x: u64 = 0;\nproc p {{ let b = true;\n{body}\n}}");
+    let (native_rs, _) = compiles(&program("if b && load x == 0 { }"));
+    let guard = native_rs.find("if __dg_sc_1 {").expect("the left side guards the load");
+    assert!(native_rs[guard..].contains("__g.x.load(") && !native_rs[..guard].contains("let __dg_op"), "{native_rs}");
+    let (native_rs, _) = compiles(&program("let c = b || load x == 0;"));
+    assert!(native_rs.contains("if ! __dg_sc_1 {"), "{native_rs}");
+    let (native_rs, _) = compiles(&program("let c = matches!(load x, 1 | 2) && b;"));
+    assert!(!native_rs.contains("__dg_sc"), "an operation on the left needs no guard:\n{native_rs}");
+}
+
+#[test]
+fn an_operation_a_closure_or_a_block_might_skip_is_refused_at_its_line() {
+    let program = |body: &str| format!("shared x: u64 = 0;\nproc p {{ let b = true;\n{body}\n}}");
+    rejected_with(&program("let v: Option<u64> = b.then(|| load x);"), "line 3: `load` sits inside a closure");
+    rejected_with(&program("let v: u64 = if b { load x } else { 0 };"), "line 3: `load` sits inside braces");
+    rejected_with(&program("let v: u64 = if b { 1 } else if load x == 1 { 2 } else { 3 };"), "line 3: `load` sits inside braces");
 }
 
 #[test]

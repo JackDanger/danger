@@ -1639,6 +1639,23 @@ impl Parser {
         let expr = self.until(&[";"])?;
         self.expect(";")?;
         let (mut temps, expr) = self.hoister(line).hoist(&expr)?;
+        if name == "_" {
+            if is_just_last_temp(&temps, &expr) {
+                let Some(Stmt { kind: StmtKind::Let { rhs: Rhs::Op(op), .. }, .. }) = temps.pop() else { unreachable!() };
+                temps.push(stmt(0, "", StmtKind::OpStmt(op)));
+            } else {
+                let mut code = toks("let _", line);
+                if let Some(ty) = ty {
+                    code.extend(toks(":", line));
+                    code.extend(ty);
+                }
+                code.extend(toks("=", line));
+                code.extend(expr);
+                code.extend(toks(";", line));
+                temps.push(stmt(0, "", StmtKind::Rust(code)));
+            }
+            return Ok(temps);
+        }
         if is_just_last_temp(&temps, &expr) {
             let Some(Stmt { kind: StmtKind::Let { rhs, .. }, .. }) = temps.pop() else { unreachable!() };
             temps.push(stmt(0, "", StmtKind::Let { name, ty, mutable, aux: false, rhs }));
