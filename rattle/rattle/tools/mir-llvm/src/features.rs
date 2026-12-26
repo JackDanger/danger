@@ -170,9 +170,9 @@ const AARCH64_NAMES: &[&str] = &[
 
 fn implied(target: Target, feature: &str) -> &'static [&'static str] {
     match (target, feature) {
-        (Target::X86_64, "avx512f") => &["avx2", "fma", "f16c"],
+        (Target::X86_64, "avx512f") => &["avx2", "fma", "f16c", "evex512"],
         (Target::X86_64, "avx512cd" | "avx512dq" | "avx512bw" | "avx512vl" | "avx512ifma" | "avx512vbmi" | "avx512vnni") => &["avx512f"],
-        (Target::X86_64, "avx512vbmi2" | "avx512bitalg" | "avx512vpopcntdq" | "avx512bf16") => &["avx512bw"],
+        (Target::X86_64, "avx512vbmi2" | "avx512bitalg" | "avx512vpopcntdq" | "avx512bf16" | "avx512fp16") => &["avx512bw"],
         (Target::X86_64, "avx2" | "fma" | "f16c" | "avxvnni") => &["avx"],
         (Target::X86_64, "vaes") => &["aes", "avx"],
         (Target::X86_64, "vpclmulqdq") => &["pclmul", "avx"],
@@ -216,7 +216,7 @@ fn cpu_features(target: Target, cpu: Option<&str>) -> &'static [&'static str] {
     ];
     const V4: &[&str] = &[
         "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "cx16", "sahf", "avx", "avx2", "bmi", "bmi2", "f16c",
-        "fma", "lzcnt", "movbe", "xsave", "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl",
+        "fma", "lzcnt", "movbe", "xsave", "evex512", "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl",
     ];
     const ARMV8: &[&str] = &["neon", "fp-armv8"];
     const SERVER_ARM: &[&str] = &["neon", "fp-armv8", "aes", "sha2", "crc", "lse", "rcpc", "dotprod", "rdm"];
