@@ -18,7 +18,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("axum", &["0.8.9"]),
     ("axum-core", &["0.5.6"]),
     ("block-buffer", &["0.10.4"]),
-    ("block-padding", &["0.3.3"]),
     ("bstr", &["1.12.1", "1.13.1"]),
     ("bytemuck", &["1.25.2"]),
     ("cbc", &["0.1.2"]),
@@ -63,7 +62,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("launchdarkly-server-sdk-evaluation", &["2.1.3", "2.2.1", "2.2.2"]),
     ("libm", &["0.2.16"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
-    ("markup5ever", &["0.35.0", "0.38.0"]),
     ("markup5ever_rcdom", &["0.35.0+unofficial", "0.38.0+unofficial"]),
     ("md-5", &["0.11.0"]),
     ("mozjpeg", &["0.10.13"]),
@@ -1048,11 +1046,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "    fn from_request_parts(\n        parts: &mut Parts,\n        state: &S,\n    ) -> impl Future<Output = Result<Option<T>, Self::Rejection>> {\n        T::from_request_parts(parts, state)\n    }",
                     "    async fn from_request_parts(\n        parts: &mut Parts,\n        state: &S,\n    ) -> Result<Option<T>, Self::Rejection> {\n        T::from_request_parts(parts, state).await\n    }",
                 );
-            }
-        }
-        "block-padding" => {
-            if out.contains("let bs = BlockSize::USIZE;") && out.contains("PadType::NoPadding") {
-                out = out.replace("let bs = BlockSize::USIZE;", "let bs = core::mem::size_of::<Block<BlockSize>>();");
             }
         }
         "bytemuck" => {
@@ -2148,14 +2141,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out.replace(
                     "fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {",
                     "fn lm_get_range(&self, range: Range<usize>) -> Option<&[(K, V)]> {",
-                );
-            }
-        }
-        "markup5ever" => {
-            if out.contains("if !eq(&buf.as_bytes()[consumed_from_last], &pattern_byte) {") {
-                out = out.replace(
-                    "if !eq(&buf.as_bytes()[consumed_from_last], &pattern_byte) {",
-                    "let bytes: &[u8] = buf.as_bytes();\n            if !eq(&bytes[consumed_from_last], &pattern_byte) {",
                 );
             }
         }
