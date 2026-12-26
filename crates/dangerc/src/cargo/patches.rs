@@ -4349,7 +4349,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         replacements: &[
             (
                 "let mut indices: Vec<_> = slice\n                    .par_iter_mut()",
-                "let mut indices: Vec<_> = (*slice)\n                    .par_iter_mut()",
+                "let mut indices: Vec<_> = IterMut { slice }",
             ),
             (
                 "        let slice_ptr: *mut [T] = mem::take::<&'data mut [T]>(&mut self.slice);\n        unsafe { ptr::drop_in_place::<[T]>(slice_ptr) };",
