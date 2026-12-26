@@ -58,7 +58,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("inventory", &["0.3.25"]),
     ("iri-string", &["0.7.10"]),
     ("itertools", &["0.14.0", "0.15.0"]),
-    ("kstring", &["2.0.2", "2.0.5"]),
     ("libm", &["0.2.16"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
     ("mozjpeg", &["0.10.13"]),
@@ -163,7 +162,7 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = if matches!(package, "tokio" | "tokio-util") { rewrite_nonstatic_try_transmute(&text) } else { text };
     let text = if matches!(package, "iced-x86") { rewrite_iced_decoder(&text) } else { text };
     let text = if matches!(package, "clap_builder") { rewrite_clap_flatten(&text) } else { text };
-    let text = if matches!(package, "clap_builder" | "der" | "kstring" | "winnow") { rewrite_clap_partial_eq(&text) } else { text };
+    let text = if matches!(package, "clap_builder" | "winnow") { rewrite_clap_partial_eq(&text) } else { text };
     let text = if matches!(package, "bstr" | "winnow") { rewrite_winnow_bits_trace(&text) } else { text };
     let text = if matches!(package, "hcl-edit" | "indexmap") { rewrite_hcl_edit(&text) } else { text };
     let text = patch_table(package, text);
@@ -281,23 +280,17 @@ fn rewrite_clap_flatten(text: &str) -> String {
 }
 
 fn rewrite_clap_partial_eq(text: &str) -> String {
-    if !text.contains("Self::from_static_ref(")
-            && !text.contains("(**self).as_ref()")
-            && !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
+    if !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
             && !text.contains("pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q)")
             && !text.contains("BitError: ParserError<Bits<Input>>,")
             && !text.contains("pub fn pattern<Input, Output, Count, Error: ParserError<Bits<Input>>>(")
             && !text.contains("any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),")
             && !text.contains("any.verify(move |t: &<Input as Stream>::Token| set.contains_token(t.clone())),")
-            && !text.contains("version_needed,")
     {
         return text.to_string();
     }
     let replacements = [
-        ("Self::from_static_ref(name.as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(name))"),
-        ("Self::from_static_ref((*name).as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(*name))"),
-        ("        (**self).as_ref()\n", "        std::ffi::OsStr::new(self.as_str())\n"),
         (
             "    pub(crate) fn get<K: ?Sized>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
             "    pub(crate) fn get<K>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
@@ -305,10 +298,6 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         (
             "self.cmd.get_keymap().get(long_arg)",
             "self.cmd.get_keymap().get(&long_arg)",
-        ),
-        (
-            "        assert_eq!(\n            version_needed,\n            Vec::<&str>::new(),",
-            "        assert!(\n            version_needed.is_empty(),",
         ),
         (
             "    pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q) -> bool\n    where\n        K: Borrow<Q>,\n        Q: Eq,\n    {\n        for existing in &self.keys {\n            if existing.borrow() == key {",
