@@ -1,5 +1,12 @@
 # Working on Danger
 
+- **Read [FEATURE_REQUESTS.md](FEATURE_REQUESTS.md) before you start, and add to it when you finish**
+  (per Jack, 2026-12-26). This applies to every agent.
+  - Its invariants bind every change: very fast to use, a fast build under 100 ms, a
+    hyper-optimized release build that is itself reasonably fast, a strict superset of Rust and
+    Rattle, and every architecture eventually.
+  - When a feature works but could be more powerful, faster or easier to use, record how, in the
+    same push. Delete an entry in the commit that ships it.
 - **Unsure whether part of the language works? Prove it, don't argue it** (per Jack, 2026-12-19).
   - Write a proof in a proof language and run it.
   - Proofs live in `proofs/` (see its README); cite them from the design documents.

@@ -1,0 +1,90 @@
+# Feature requests
+
+Where Danger works but could be better. Read this before you start on a feature, and add to it
+when you finish one.
+
+## Invariants
+
+Per Jack, 2026-12-26. Every change keeps these or moves toward them. A request that breaks one is
+turned down, however useful it is.
+
+1. **Danger is very fast to use.** Nobody, person or agent, waits on it without a reason.
+2. **The fast build takes under 100 ms** from an edit to a program that runs.
+3. **The release build is of release quality and hyper-optimized**, and is itself reasonably fast
+   to make. Its programs are never slower than what `rustc -O` makes of the same source.
+4. **Danger is a strict superset of Rust and of Rattle.** Every program that either accepts, Danger
+   accepts, with the same meaning.
+5. **Danger works on every architecture, eventually.** Nothing new may assume x86-64 without a way
+   for another target to supply its own.
+
+Where one does not hold yet, the gap is a request below.
+
+## How to use this file
+
+- **Before a feature:** read the requests in its area. Take one on if it fits the work.
+- **After a feature:** ask what would make it more powerful, faster or easier to use. If you will
+  not do that now, add it here in the same push. "Done" and "could not be better" are different.
+- **An entry** goes under its area as `- **What to have.** What happens today, with evidence: a
+  command, file or measurement. What done looks like.` Keep it under six lines. Say `not measured`
+  or `not reproduced` where that is so.
+- **Search first.** Extend an entry that covers yours.
+- **When it ships, delete the entry** in the same commit. Git keeps the history.
+- **A wrong result is a bug, not a request.** Fix a false proof, a miscompiled program or a missed
+  failure now, or tell Jack.
+
+## Requests
+
+### Fast build
+
+- **Under 100 ms for real projects.** The README's 20 ms rebuild is for a small program. Measure an
+  edit in a large Cargo project, such as gzippy, and in a package with `.dg` modules. Done when a
+  benchmark in CI holds both under 100 ms.
+- **A first check in under a second.** The first check of a changed small `.dg` model takes about 3
+  CPU-seconds, nearly all of it `rustc` building the checker. Interpret small models, or build the
+  checker with the fast back end.
+
+### Release build
+
+- **Use every proved fact.** `build --prove --release` gives LLVM proved number ranges only
+  (`crates/dangerc/src/facts.rs`). "Only one writer", "this lock is held" and "this index is in
+  range" could remove atomics, locks and bounds checks. Done when a program runs measurably faster
+  for each kind of fact.
+- **Check the optimizer on every back end.** `flow.rs` and `reduction.rs` are tested through rustc.
+  Their output through the LLVM and Rattle back ends is not tested.
+
+### Superset of Rust and Rattle
+
+- **Every crate builds unchanged.** `crates/dangerc/src/cargo/patches.rs` edits the source of
+  listed third-party crates so that they build. Each patch marks a Rust feature Danger lacks. Done
+  when that table is empty.
+- **Unwinding on every back end.** `panic = "unwind"` works with LLVM only. The others refuse it.
+- **`panic!("text")` carries a `&str`.** With the LLVM back end its payload is a `String`, so a
+  `downcast_ref::<&str>()` that works under cargo finds nothing.
+
+### Every architecture
+
+- **Run on real ARM hardware.** AArch64 output has run only under `qemu`, which orders memory as
+  x86-64 does, so no test has seen ARM's weaker ordering (`docs/power.md`).
+- **More targets.** Only x86-64 and AArch64 are supported. Name what a new target must supply, then
+  add RISC-V as the test of that list.
+
+### Checker
+
+- **Judge programs that use `relaxed`.** Both explorers refuse correct code that hands over
+  `relaxed` data through a release and acquire pair. Done when the MIR explorer runs `relaxed` as
+  the memory model defines it.
+- **Try weaker orderings in `danger audit`.** It breaks everything except memory orderings, and only
+  says that it skipped them.
+- **Audit large models.** 52 of 62 breaks in `postgres_lmgr` and 50 of 62 in `postgres_group` stay
+  undecided within the memory bound.
+- **Show Danger's own errors for whole projects.** A type error in a project check can still point
+  at generated Rust (`crates/dangerc/src/cargo/checkers.rs`).
+
+### Prover
+
+- **Prove `mpmc_queue` for every size, and that it delivers.** Its saved proof covers the order of
+  its positions, for a capacity of 2, up to the first integer overflow. It says nothing yet about
+  each value arriving once.
+- **Prove `gzippy_ring` and `postgres_fastpath`.** Neither has a proof.
+- **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
+  for them.
