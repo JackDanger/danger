@@ -4491,7 +4491,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}",
-                "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}\n        impl<'eq> ::core::cmp::PartialEq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(&**self, $crate::dyn_eq::DynEq::as_any(&**other))\n            }\n        }\n        impl<'eq> ::core::cmp::Eq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {}",
+                "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}\n        impl<'eq> ::core::cmp::PartialEq for &'eq (dyn $trait $($auto)* + 'eq) {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(*self, $crate::dyn_eq::DynEq::as_any(*other))\n            }\n        }\n        impl<'eq> ::core::cmp::PartialEq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(&**self, $crate::dyn_eq::DynEq::as_any(&**other))\n            }\n        }\n        impl<'eq> ::core::cmp::Eq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {}",
             ),
             (
                 "dyn_hash::hash_trait_object!(ExoticFact);",
@@ -4505,11 +4505,26 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "tract-linalg",
-        markers: &["pub struct ScratchSpaceImpl<TI: LADatum> {"],
-        replacements: &[(
+        markers: &[
             "pub struct ScratchSpaceImpl<TI: LADatum> {",
-            "pub struct ScratchSpaceImpl<TI> {",
-        )],
+            "pub enum FusedKerSpec<TI: Copy> {",
+            "inventory::iter::<",
+        ],
+        replacements: &[
+            (
+                "pub struct ScratchSpaceImpl<TI: LADatum> {",
+                "pub struct ScratchSpaceImpl<TI> {",
+            ),
+            (
+                "pub enum FusedKerSpec<TI: Copy> {",
+                "pub enum FusedKerSpec<TI> {",
+            ),
+            ("inventory::iter::<Routine>()", "inventory::iter::<Routine>.into_iter()"),
+            ("inventory::iter::<Settled>()", "inventory::iter::<Settled>.into_iter()"),
+            ("inventory::iter::<MmmExtractor>()", "inventory::iter::<MmmExtractor>.into_iter()"),
+            ("inventory::iter::<MmmRoutine>()", "inventory::iter::<MmmRoutine>.into_iter()"),
+            ("inventory::iter::<MmmTier>()", "inventory::iter::<MmmTier>.into_iter()"),
+        ],
     },
     CrateRewrite {
         package: "tract-core",
