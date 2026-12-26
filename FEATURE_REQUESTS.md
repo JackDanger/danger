@@ -76,7 +76,15 @@ Where one does not hold yet, the gap is a request below.
 - **Try weaker orderings in `danger audit`.** It breaks everything except memory orderings, and only
   says that it skipped them.
 - **Audit large models.** 52 of 62 breaks in `postgres_lmgr` and 50 of 62 in `postgres_group` stay
-  undecided within the memory bound.
+  undecided within the memory bound. `postgres_releaseprocess` leaves 3 unless it gets
+  `--max-states 1600000`. Done when plain `danger audit` decides every example.
+- **Audit projects and unwinding models.** `danger audit` takes one `.dg` file. It refuses models that
+  unwind, and does not break Rust code that only the MIR explorer checks.
+- **Always suggest a claim.** `danger audit` checks one line to add for most gaps. For some it finds
+  none and only says where the values differ. Done when every unnoticed or unread break of the
+  examples, with its claims removed, gets a line that closes it.
+- **Audit in `danger test` without `rustc`.** A new small model pays about 0.5 CPU-seconds for it,
+  nearly all of it the build of the broken programs. The interpreter asked for above would serve both.
 - **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
   and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
   run per bug there.
