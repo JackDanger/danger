@@ -228,69 +228,140 @@ for name, root_rel, deps in rows:
 PY
     )
   fi
+  local max_jobs=${DANGER_JOBS:-}
+  if [ -z "$max_jobs" ]; then
+    max_jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  fi
+  declare -A wave_of
+  local max_wave=0
   for i in "${!names[@]}"; do
-    name=${names[$i]} root=${roots[$i]}
-    interfaces=("${std_interfaces[@]}")
+    name=${names[$i]}
+    local w=0
     if [ "${below_of[$i]}" != - ]; then
       IFS=, read -r -a deps <<< "${below_of[$i]}"
       for dep in "${deps[@]}"; do
-        interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc")
+        local dw=${wave_of[$dep]:-0}
+        [ $((dw + 1)) -gt "$w" ] && w=$((dw + 1))
       done
     fi
-    if [ -z "${closure[$name]+x}" ]; then
-      below=()
-      if [ "${below_of[$i]}" != - ]; then
-        IFS=, read -r -a deps <<< "${below_of[$i]}"
-        for dep in "${deps[@]}"; do
-          below+=("$dep") ; [ -z "${closure[$dep]:-}" ] || below+=(${closure[$dep]})
-        done
+    wave_of[$name]=$w
+    [ "$w" -gt "$max_wave" ] && max_wave=$w
+  done
+  for ((wave = 0; wave <= max_wave; wave++)); do
+    local wave_misses=()
+    for i in "${!names[@]}"; do
+      name=${names[$i]}
+      [ "${wave_of[$name]}" -eq "$wave" ] || continue
+      root=${roots[$i]}
+      if [ -z "${closure[$name]+x}" ]; then
+        below=()
+        if [ "${below_of[$i]}" != - ]; then
+          IFS=, read -r -a deps <<< "${below_of[$i]}"
+          for dep in "${deps[@]}"; do
+            below+=("$dep") ; [ -z "${closure[$dep]:-}" ] || below+=(${closure[$dep]})
+          done
+        fi
+        closure[$name]=$(printf '%s\n' ${below[@]+"${below[@]}"} | LC_ALL=C sort -u | tr '\n' ' ')
       fi
-      closure[$name]=$(printf '%s\n' ${below[@]+"${below[@]}"} | LC_ALL=C sort -u | tr '\n' ' ')
-    fi
-    exports=("${std_exports[@]}")
-    for dep in ${closure[$name]}; do exports+=("$out/$dep.rtg"); done
-    local cdir=
-    if [ -n "$rattle_cache_on" ]; then
-      local key=${unit_rto_key[$name]:-}
-      if [ -z "$key" ]; then
-        key=$(
-          {
-            printf 'rattle-unit-v2\n%s\n%s\n%s\n%s\n%s\n' "$rattle_bin_hash" "$std_dir" "$build_mode" "$name" "${root#"$dir"/}"
-            for dep in ${closure[$name]}; do
-              printf 'dep:%s:%s\n' "$dep" "${unit_rto_key[$dep]:-}"
+      local cdir=
+      if [ -n "$rattle_cache_on" ]; then
+        local key=${unit_rto_key[$name]:-}
+        if [ -z "$key" ]; then
+          key=$(
+            {
+              printf 'rattle-unit-v2\n%s\n%s\n%s\n%s\n%s\n' "$rattle_bin_hash" "$std_dir" "$build_mode" "$name" "${root#"$dir"/}"
+              for dep in ${closure[$name]}; do
+                printf 'dep:%s:%s\n' "$dep" "${unit_rto_key[$dep]:-}"
+              done
+              if [ -d "$dir/units/$name" ]; then
+                (
+                  cd -- "$dir/units/$name"
+                  LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r "${hash256_cmd[@]}"
+                )
+              fi
+            } | "${hash256_cmd[@]}" | cut -c1-32
+          )
+          unit_rto_key[$name]=$key
+        fi
+        cdir="$rattle_cache_root/${name}-${key}"
+      fi
+      if [ -n "$cdir" ] && [ -f "$cdir/.complete" ] && [ -f "$cdir/$name.rto" ]; then
+        ln "$cdir/$name.rti" "$out/$name.rti" 2>/dev/null || cp "$cdir/$name.rti" "$out/$name.rti"
+        ln "$cdir/$name.rtc" "$out/$name.rtc" 2>/dev/null || cp "$cdir/$name.rtc" "$out/$name.rtc"
+        ln "$cdir/$name.rtg" "$out/$name.rtg" 2>/dev/null || cp "$cdir/$name.rtg" "$out/$name.rtg"
+        ln "$cdir/$name.rto" "$out/$name.rto" 2>/dev/null || cp "$cdir/$name.rto" "$out/$name.rto"
+        hits=$((hits + 1))
+      else
+        wave_misses+=("$i")
+        misses=$((misses + 1))
+      fi
+    done
+    if [ "${#wave_misses[@]}" -eq 1 ] || [ "$max_jobs" -le 1 ]; then
+      for i in ${wave_misses[@]+"${wave_misses[@]}"}; do
+        name=${names[$i]} root=${roots[$i]}
+        interfaces=("${std_interfaces[@]}")
+        if [ "${below_of[$i]}" != - ]; then
+          IFS=, read -r -a deps <<< "${below_of[$i]}"
+          for dep in "${deps[@]}"; do
+            interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc")
+          done
+        fi
+        exports=("${std_exports[@]}")
+        for dep in ${closure[$name]}; do exports+=("$out/$dep.rtg"); done
+        common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
+        (cd -- "$dir" && "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root")
+        (cd -- "$dir" && "$rattle" bodies "${common[@]}" --output "$out/$name.rtb" --export-output "$out/$name.rtg" "$root")
+        (cd -- "$dir" && "$rattle" object "${common[@]}" --output "$out/$name.rto" "$out/$name.rtb" "${exports[@]}")
+        if [ -n "$rattle_cache_on" ]; then
+          local cdir="$rattle_cache_root/${name}-${unit_rto_key[$name]}"
+          local tmp
+          tmp=$(mktemp -d "$rattle_cache_root/.tmp-${name}.XXXXXX")
+          cp "$out/$name.rti" "$out/$name.rtc" "$out/$name.rtg" "$out/$name.rto" "$tmp/"
+          : > "$tmp/.complete"
+          mv -T "$tmp" "$cdir" 2>/dev/null || find "$tmp" -depth -delete
+        fi
+      done
+    elif [ "${#wave_misses[@]}" -gt 1 ]; then
+      local pids=() active=0 fail=0
+      for i in "${wave_misses[@]}"; do
+        (
+          name=${names[$i]} root=${roots[$i]}
+          interfaces=("${std_interfaces[@]}")
+          if [ "${below_of[$i]}" != - ]; then
+            IFS=, read -r -a deps <<< "${below_of[$i]}"
+            for dep in "${deps[@]}"; do
+              interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc")
             done
-            if [ -d "$dir/units/$name" ]; then
-              (
-                cd -- "$dir/units/$name"
-                LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r "${hash256_cmd[@]}"
-              )
-            fi
-          } | "${hash256_cmd[@]}" | cut -c1-32
-        )
-        unit_rto_key[$name]=$key
-      fi
-      cdir="$rattle_cache_root/${name}-${key}"
+          fi
+          exports=("${std_exports[@]}")
+          for dep in ${closure[$name]}; do exports+=("$out/$dep.rtg"); done
+          common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
+          (cd -- "$dir" && "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root")
+          (cd -- "$dir" && "$rattle" bodies "${common[@]}" --output "$out/$name.rtb" --export-output "$out/$name.rtg" "$root")
+          (cd -- "$dir" && "$rattle" object "${common[@]}" --output "$out/$name.rto" "$out/$name.rtb" "${exports[@]}")
+          if [ -n "$rattle_cache_on" ]; then
+            cdir="$rattle_cache_root/${name}-${unit_rto_key[$name]}"
+            tmp=$(mktemp -d "$rattle_cache_root/.tmp-${name}.XXXXXX")
+            cp "$out/$name.rti" "$out/$name.rtc" "$out/$name.rtg" "$out/$name.rto" "$tmp/"
+            : > "$tmp/.complete"
+            mv -T "$tmp" "$cdir" 2>/dev/null || find "$tmp" -depth -delete
+          fi
+        ) &
+        pids+=($!)
+        active=$((active + 1))
+        if [ "$active" -ge "$max_jobs" ]; then
+          if ! wait "${pids[0]}"; then fail=1; fi
+          pids=("${pids[@]:1}")
+          active=$((active - 1))
+        fi
+      done
+      for pid in ${pids[@]+"${pids[@]}"}; do
+        if ! wait "$pid"; then fail=1; fi
+      done
+      [ "$fail" -eq 0 ] || exit 1
     fi
-    if [ -n "$cdir" ] && [ -f "$cdir/.complete" ] && [ -f "$cdir/$name.rto" ]; then
-      ln "$cdir/$name.rti" "$out/$name.rti" 2>/dev/null || cp "$cdir/$name.rti" "$out/$name.rti"
-      ln "$cdir/$name.rtc" "$out/$name.rtc" 2>/dev/null || cp "$cdir/$name.rtc" "$out/$name.rtc"
-      ln "$cdir/$name.rtg" "$out/$name.rtg" 2>/dev/null || cp "$cdir/$name.rtg" "$out/$name.rtg"
-      ln "$cdir/$name.rto" "$out/$name.rto" 2>/dev/null || cp "$cdir/$name.rto" "$out/$name.rto"
-      hits=$((hits + 1))
-    else
-      common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
-      (cd -- "$dir" && "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root")
-      (cd -- "$dir" && "$rattle" bodies "${common[@]}" --output "$out/$name.rtb" --export-output "$out/$name.rtg" "$root")
-      (cd -- "$dir" && "$rattle" object "${common[@]}" --output "$out/$name.rto" "$out/$name.rtb" "${exports[@]}")
-      misses=$((misses + 1))
-      if [ -n "$cdir" ]; then
-        local tmp
-        tmp=$(mktemp -d "$rattle_cache_root/.tmp-${name}.XXXXXX")
-        cp "$out/$name.rti" "$out/$name.rtc" "$out/$name.rtg" "$out/$name.rto" "$tmp/"
-        : > "$tmp/.complete"
-        mv -T "$tmp" "$cdir" 2>/dev/null || find "$tmp" -depth -delete
-      fi
-    fi
+  done
+  for name in "${names[@]}"; do
     objects+=("$out/$name.rto")
   done
   echo "rattle-unit-cache: hits=$hits misses=$misses total=$((hits + misses))" >&2
@@ -575,53 +646,123 @@ with open(os.path.join(root_dir, "crates.tsv"), "r", encoding="utf-8") as f:
 PY
   )
 fi
+max_jobs=${DANGER_JOBS:-}
+if [ -z "$max_jobs" ]; then
+  max_jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+fi
+declare -A mir_wave_of
+mir_max_wave=0
 for i in "${!names[@]}"; do
-  name=${names[$i]} root=${roots[$i]#"$dir"/}
-  cache_dir=
-  if [ -n "$cargo_cache" ]; then
-    key=${unit_keys[$i]:-}
-    if [ -z "$key" ]; then
-      key=$(unit_cache_key "$i" "$name" "$root" "${below[$i]}")
-      unit_keys[$i]=$key
-    fi
-    cache_dir="$unit_cache_root/${name}-${key}"
-    if cache_hit_unit "$cache_dir" "$name"; then
-      restore_cached_file "$cache_dir/$name.rti" "$out/$name.rti"
-      restore_cached_file "$cache_dir/$name.rtc" "$out/$name.rtc"
-      if [ -n "$check" ]; then
-        restore_cached_file "$cache_dir/$name.bodies" "$out/$name.bodies"
-        restore_cached_file "$cache_dir/$name.rtg" "$out/$name.rtg"
-      else
-        restore_cached_file "$cache_dir/$name.rtm" "$out/$name.rtm"
-        for extra in "$cache_dir/$name.rtm."*; do
-          [ -f "$extra" ] || continue
-          restore_cached_file "$extra" "$out/$(basename -- "$extra")"
-        done
-        mirs+=("$out/$name.rtm")
-      fi
-      if [ "${DANGER_CARGO_CACHE:-}" = verbose ]; then
-        echo "danger: cached crate $name" >&2
-      fi
-      continue
-    fi
-  fi
-  interfaces=("${library_interfaces[@]}")
+  name=${names[$i]}
+  w=0
   if [ "${below[$i]}" != - ]; then
     IFS=, read -r -a deps <<< "${below[$i]}"
-    for dep in "${deps[@]}"; do interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
+    for dep in "${deps[@]}"; do
+      dw=${mir_wave_of[$dep]:-0}
+      [ $((dw + 1)) -gt "$w" ] && w=$((dw + 1))
+    done
   fi
-  common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
-  compile_unit interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root"
-  if [ -n "$check" ]; then
-    compile_unit bodies "${common[@]}" --output "$out/$name.bodies" --export-output "$out/$name.rtg" "$root"
-  else
-    compile_unit mir "${common[@]}" --output "$out/$name.rtm" "$root"
-    mirs+=("$out/$name.rtm")
-  fi
-  if [ -n "$cache_dir" ]; then
-    save_cached_unit "$cache_dir" "$name" 2>/dev/null || :
+  mir_wave_of[$name]=$w
+  [ "$w" -gt "$mir_max_wave" ] && mir_max_wave=$w
+done
+for ((wave = 0; wave <= mir_max_wave; wave++)); do
+  wave_misses=()
+  for i in "${!names[@]}"; do
+    name=${names[$i]}
+    [ "${mir_wave_of[$name]}" -eq "$wave" ] || continue
+    root=${roots[$i]#"$dir"/}
+    cache_dir=
+    if [ -n "$cargo_cache" ]; then
+      key=${unit_keys[$i]:-}
+      if [ -z "$key" ]; then
+        key=$(unit_cache_key "$i" "$name" "$root" "${below[$i]}")
+        unit_keys[$i]=$key
+      fi
+      cache_dir="$unit_cache_root/${name}-${key}"
+      if cache_hit_unit "$cache_dir" "$name"; then
+        restore_cached_file "$cache_dir/$name.rti" "$out/$name.rti"
+        restore_cached_file "$cache_dir/$name.rtc" "$out/$name.rtc"
+        if [ -n "$check" ]; then
+          restore_cached_file "$cache_dir/$name.bodies" "$out/$name.bodies"
+          restore_cached_file "$cache_dir/$name.rtg" "$out/$name.rtg"
+        else
+          restore_cached_file "$cache_dir/$name.rtm" "$out/$name.rtm"
+          for extra in "$cache_dir/$name.rtm."*; do
+            [ -f "$extra" ] || continue
+            restore_cached_file "$extra" "$out/$(basename -- "$extra")"
+          done
+        fi
+        if [ "${DANGER_CARGO_CACHE:-}" = verbose ]; then
+          echo "danger: cached crate $name" >&2
+        fi
+        continue
+      fi
+    fi
+    wave_misses+=("$i")
+  done
+  if [ "${#wave_misses[@]}" -eq 1 ] || [ "$max_jobs" -le 1 ]; then
+    for i in ${wave_misses[@]+"${wave_misses[@]}"}; do
+      name=${names[$i]} root=${roots[$i]#"$dir"/}
+      cache_dir=
+      [ -n "$cargo_cache" ] && cache_dir="$unit_cache_root/${name}-${unit_keys[$i]}"
+      interfaces=("${library_interfaces[@]}")
+      if [ "${below[$i]}" != - ]; then
+        IFS=, read -r -a deps <<< "${below[$i]}"
+        for dep in "${deps[@]}"; do interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
+      fi
+      common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
+      compile_unit interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root"
+      if [ -n "$check" ]; then
+        compile_unit bodies "${common[@]}" --output "$out/$name.bodies" --export-output "$out/$name.rtg" "$root"
+      else
+        compile_unit mir "${common[@]}" --output "$out/$name.rtm" "$root"
+      fi
+      if [ -n "$cache_dir" ]; then
+        save_cached_unit "$cache_dir" "$name" 2>/dev/null || :
+      fi
+    done
+  elif [ "${#wave_misses[@]}" -gt 1 ]; then
+    pids=() active=0 fail=0
+    for i in "${wave_misses[@]}"; do
+      (
+        name=${names[$i]} root=${roots[$i]#"$dir"/}
+        cache_dir=
+        [ -n "$cargo_cache" ] && cache_dir="$unit_cache_root/${name}-${unit_keys[$i]}"
+        interfaces=("${library_interfaces[@]}")
+        if [ "${below[$i]}" != - ]; then
+          IFS=, read -r -a deps <<< "${below[$i]}"
+          for dep in "${deps[@]}"; do interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
+        fi
+        common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
+        compile_unit interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root"
+        if [ -n "$check" ]; then
+          compile_unit bodies "${common[@]}" --output "$out/$name.bodies" --export-output "$out/$name.rtg" "$root"
+        else
+          compile_unit mir "${common[@]}" --output "$out/$name.rtm" "$root"
+        fi
+        if [ -n "$cache_dir" ]; then
+          save_cached_unit "$cache_dir" "$name" 2>/dev/null || :
+        fi
+      ) &
+      pids+=($!)
+      active=$((active + 1))
+      if [ "$active" -ge "$max_jobs" ]; then
+        if ! wait "${pids[0]}"; then fail=1; fi
+        pids=("${pids[@]:1}")
+        active=$((active - 1))
+      fi
+    done
+    for pid in ${pids[@]+"${pids[@]}"}; do
+      if ! wait "$pid"; then fail=1; fi
+    done
+    [ "$fail" -eq 0 ] || exit 1
   fi
 done
+if [ -z "$check" ]; then
+  for name in "${names[@]}"; do
+    mirs+=("$out/$name.rtm")
+  done
+fi
 if [ -n "$check" ]; then
   echo compiled > "$output"
   exit 0
