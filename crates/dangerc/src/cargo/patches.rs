@@ -31,7 +31,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("hcl-rs", &["0.19.10", "0.19.8", "0.19.9", "0.20.0", "0.20.1", "0.20.2"]),
     ("hmac", &["0.13.0"]),
-    ("htmd", &["0.5.0", "0.5.5"]),
     ("html5ever", &["0.35.0", "0.38.0"]),
     ("hybrid-array", &["0.4.10", "0.4.15"]),
     ("iced-x86", &["1.20.0", "1.21.0"]),
@@ -864,16 +863,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "h.finalize_fixed_core(buffer, out);",
                         "h.finalize_fixed_core(unsafe { &mut *(buffer as *mut _ as *mut _) }, out);",
                     );
-            }
-        }
-        "htmd" => {
-            if out.contains("impl AnchorElementHandler {\n    thread_local! {") {
-                out = out
-                    .replace(
-                        "impl AnchorElementHandler {\n    thread_local! {\n        static LINKS: RefCell<Vec<String>> = const { RefCell::new(vec![]) };\n    }\n}",
-                        "thread_local! { static __DG_ANCHOR_LINKS: RefCell<Vec<String>> = const { RefCell::new(vec![]) }; }",
-                    )
-                    .replace("AnchorElementHandler::LINKS", "__DG_ANCHOR_LINKS");
             }
         }
         "html5ever" => {
