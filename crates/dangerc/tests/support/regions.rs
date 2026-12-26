@@ -37,6 +37,8 @@ struct Cond(Name, &'static str, u8);
 #[derive(Clone, Debug)]
 enum Stmt {
     Set(usize, Expr),
+    /// Any number below the second.
+    Choose(usize, u8),
     Aux(Expr),
     AuxAssert(Cond),
     Assert(Cond),
@@ -72,6 +74,7 @@ enum Code {
     Unlock(usize),
     Put(usize, u8),
     Set(usize, Expr),
+    Choose(usize, u8),
     Aux(Expr),
     Assert(Cond),
     Unless(Cond, usize),
@@ -161,7 +164,8 @@ impl Maker<'_> {
         let inner = Around { depth: around.depth.saturating_sub(1), ..around };
         let deep = around.depth > 0;
         match self.rng.below(100) {
-            0..=14 => Stmt::Set(self.rng.below(2), self.expr()),
+            0..=4 => Stmt::Choose(self.rng.below(2), 2 + self.rng.below(2) as u8),
+            5..=14 => Stmt::Set(self.rng.below(2), self.expr()),
             15..=32 => Stmt::Aux(if self.rng.chance(20) { Expr::Is(self.seen(false)) } else { self.expr() }),
             33..=37 => {
                 let seen = self.seen(false);
@@ -209,6 +213,7 @@ fn compile(stmts: &[Stmt], code: &mut Vec<Code>, outside: &mut Outside) {
     for s in stmts {
         match s {
             Stmt::Set(k, e) => code.push(Code::Set(*k, *e)),
+            Stmt::Choose(k, n) => code.push(Code::Choose(*k, *n)),
             Stmt::Aux(e) => code.push(Code::Aux(*e)),
             Stmt::AuxAssert(c) | Stmt::Assert(c) => code.push(Code::Assert(*c)),
             Stmt::Store(w, e) => code.push(Code::Store(*w, *e)),
@@ -367,10 +372,12 @@ impl Program {
                     continue;
                 }
                 moved = true;
-                if !next.go_on(me, code, after) {
-                    out.panic = true;
-                } else if seen.insert(next.clone()) {
-                    left.push_back(next);
+                let mut ends = Vec::new();
+                out.panic |= !next.go_on(me, code, after, &mut ends);
+                for end in ends {
+                    if seen.insert(end.clone()) {
+                        left.push_back(end);
+                    }
                 }
             }
             out.deadlock |= !moved && (0..2).any(|me| state.at[me] < codes[me].len());
@@ -386,6 +393,7 @@ impl Program {
         for s in stmts {
             match s {
                 Stmt::Set(k, e) => writeln!(out, "{gap}{} = {};", local(*k), expr(*e)).unwrap(),
+                Stmt::Choose(k, n) => writeln!(out, "{gap}{} = choose(0..{n});", local(*k)).unwrap(),
                 Stmt::Aux(e) => writeln!(out, "{gap}aux {{ g = {}; }}", expr(*e)).unwrap(),
                 Stmt::AuxAssert(c) => writeln!(out, "{gap}aux {{ assert!({}); }}", cond(*c)).unwrap(),
                 Stmt::Assert(c) => writeln!(out, "{gap}assert!({});", cond(*c)).unwrap(),
@@ -476,8 +484,9 @@ impl State {
         true
     }
 
-    /// Runs up to the next step. Returns whether no assertion failed.
-    fn go_on(&mut self, me: usize, code: &[Code], after: bool) -> bool {
+    /// Runs up to the next step, once for each value of each choice, and adds where that `ends`.
+    /// Returns whether no assertion failed.
+    fn go_on(mut self, me: usize, code: &[Code], after: bool, ends: &mut Vec<State>) -> bool {
         while let Some(next) = code.get(self.at[me]) {
             if next.begins() && (after || !matches!(next, Code::After | Code::Unlock(_))) {
                 break;
@@ -487,6 +496,15 @@ impl State {
                 Code::Put(l, n) => self.data[l] = n,
                 Code::Unlock(l) => self.held[l] = false,
                 Code::Set(k, e) => self.own[me][k] = self.value(me, e),
+                Code::Choose(k, n) => {
+                    let mut fine = true;
+                    for value in 0..n {
+                        let mut one = self.clone();
+                        one.own[me][k] = value;
+                        fine &= one.go_on(me, code, after, ends);
+                    }
+                    return fine;
+                }
                 Code::Aux(e) => self.ghost = self.value(me, e),
                 Code::Assert(c) if !self.holds(me, c) => return false,
                 Code::Unless(c, to) if !self.holds(me, c) => self.at[me] = to,
@@ -494,6 +512,7 @@ impl State {
                 _ => {}
             }
         }
+        ends.push(self);
         true
     }
 }

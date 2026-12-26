@@ -1345,3 +1345,13 @@ fn a_choice_has_the_type_that_its_let_declares() {
         assert!(proves(&source(body), &[]), "{body}");
     }
 }
+
+#[test]
+fn a_choice_has_the_type_of_what_takes_it() {
+    let program = |body: &str, claim: &str| format!("shared x: u8 = 0;\nproc p {{ let mut a: u8 = 0; {body} store x = a; }}\ninvariant claim: {claim};");
+    for body in ["a = choose(0..3);", "if x == 0 { a = choose(1..3); }", "let b: u8 = choose(0..3); a = b;", "a = choose(0..3); if a == 1 { a = 2; }"] {
+        let body = body.replace("x == 0", "a == 0");
+        assert!(proves(&program(&body, "x < 3"), &[]), "{body}");
+        assert!(!proves(&program(&body, "x < 2"), &[]), "{body}");
+    }
+}
