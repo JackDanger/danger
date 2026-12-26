@@ -4360,8 +4360,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "impl<'r, I, OP, CA> ParallelIterator for UnzipB<'r, I, OP, CA>\nwhere\n    I: ParallelIterator,\n    OP: UnzipOp<I::Item>,\n    CA: UnindexedConsumer<OP::Left>,\n    CA::Result: 'r,",
             ),
             (
-                "fn cool<'a, T>(fuse: &'a Fuse<'_>) -> impl Fn(&T) -> bool + 'a",
-                "fn cool<'a, 'b: 'a, T>(fuse: &'a Fuse<'b>) -> impl Fn(&T) -> bool + 'a",
+                "        fn cool<'a, T>(fuse: &'a Fuse<'_>) -> impl Fn(&T) -> bool + 'a {\n            move |_| !fuse.panicked()\n        }\n\n        self.base = {\n            let fuse = &self.fuse;\n            let iter = iter.into_iter().take_while(cool(fuse));\n            self.base.consume_iter(iter)\n        };",
+                "        self.base = {\n            let fuse = &self.fuse;\n            let iter = iter.into_iter().take_while(|_| !fuse.panicked());\n            self.base.consume_iter(iter)\n        };",
             ),
             (
                 "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
