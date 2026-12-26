@@ -125,6 +125,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
     ("zerotrie", &["0.2.3", "0.2.4", "0.2.5"]),
     ("zerovec", &["0.11.5", "0.11.6", "0.11.8", "0.11.9"]),
+    ("zmij", &["1.0.21", "1.0.23"]),
 ];
 
 /// How a package's source is patched.
@@ -4015,6 +4016,17 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "impl<T: TryFrom<u64> + Clone + Send + Sync + 'static> TypedValueParser for RangedU64ValueParser<T>",
                 "impl<T: TryFrom<u64> + Clone + Send + Sync + std::any::Any> TypedValueParser for RangedU64ValueParser<T>",
             ),
+        ],
+    },
+    CrateRewrite {
+        package: "zmij",
+        markers: &["asm!(\"/*{0}"],
+        replacements: &[
+            ("asm!(\"/*{0}{1}*/\", inout(reg) hi, inout(reg) lo);", "{}"),
+            ("asm!(\"/*{0}*/\", inout(reg) c);", "{}"),
+            ("asm!(\"/*{0}*/\", inout(reg) hundred_million);", "{}"),
+            ("asm!(\"/*{:v}*/\", inout(vreg) ddee_bbcc_hhii_ffgg);", "{}"),
+            ("asm!(\"/*{0}*/\", inout(reg) digit);", "{}"),
         ],
     },
     CrateRewrite {
