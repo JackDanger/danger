@@ -98,6 +98,8 @@ pub struct Dep {
 pub struct Node {
     pub features: Vec<String>,
     pub deps: Vec<Dep>,
+    /// The features that only the package's Rattle port enables, which Cargo never reports.
+    pub ported: Vec<String>,
 }
 
 pub struct Graph {
@@ -500,7 +502,7 @@ impl Graph {
                     deps.push(Dep { extern_name: dep.get("name").text().to_string(), package: dep.get("pkg").text().to_string(), is_normal });
                 }
             }
-            nodes.insert(id, Node { features: node.get("features").strings(), deps });
+            nodes.insert(id, Node { features: node.get("features").strings(), deps, ported: Vec::new() });
         }
         let workspace_root = PathBuf::from(metadata.get("workspace_root").text());
         let mut graph = Graph { packages, nodes, root, manifest, workspace_root, panic: None, platform };
@@ -523,6 +525,7 @@ impl Graph {
 
     /// Narrows per-package features and normal dependencies to what `cargo check` actually
     /// compiled for the selected package, pruning workspace-wide feature unification leaks.
+    /// The features and crates of a Rattle port stay, as Cargo never sees them.
     pub fn narrow_to_artifacts(&mut self, artifacts: &HashMap<String, Vec<String>>) {
         if artifacts.is_empty() {
             return;
@@ -530,9 +533,9 @@ impl Graph {
         let root = self.root.clone();
         for (id, node) in &mut self.nodes {
             if let Some(features) = artifacts.get(id) {
-                node.features = features.clone();
+                node.features = features.iter().chain(&node.ported).cloned().collect();
                 node.deps.retain(|dep| {
-                    !dep.is_normal || dep.package == root || artifacts.contains_key(&dep.package)
+                    !dep.is_normal || dep.package == root || super::port::is_port(&dep.package) || artifacts.contains_key(&dep.package)
                 });
             }
         }

@@ -5,6 +5,7 @@ use super::json::Json;
 use super::metadata::{Graph, Package, Target};
 use std::path::{Component, Path};
 
+const PREFIX: &str = "danger-port:";
 const TABLE: &str = "package.metadata.danger.rattle";
 
 fn source(root: &Package, original: &Package, name: &str, path: &str) -> Result<Package, String> {
@@ -42,7 +43,7 @@ fn source(root: &Package, original: &Package, name: &str, path: &str) -> Result<
     // Keep a different ID. Neither the original crate's native link flags
     // nor its transitive dependencies belong to this implementation.
     Ok(Package {
-        id: format!("danger-port:{name}"),
+        id: format!("{PREFIX}{name}"),
         dir: entry.parent().unwrap().to_path_buf(),
         lib: Some(Target {
             name: name.into(),
@@ -56,6 +57,11 @@ fn source(root: &Package, original: &Package, name: &str, path: &str) -> Result<
         has_build_script: false,
         ..original.clone()
     })
+}
+
+/// Whether a package is a crate that a port puts in place of a dependency.
+pub(super) fn is_port(id: &str) -> bool {
+    id.starts_with(PREFIX)
 }
 
 pub(super) fn apply(graph: &mut Graph, manifest: &Json) -> Result<(), String> {
@@ -91,6 +97,7 @@ pub(super) fn apply(graph: &mut Graph, manifest: &Json) -> Result<(), String> {
             }
             if !node.features.iter().any(|v| v == name) {
                 node.features.push(name.to_string());
+                node.ported.push(name.to_string());
                 enabled.push(name);
             }
         }
@@ -193,7 +200,7 @@ unused = false
         }
         fs::write(dir.join("app/port/lib.dg"), "pub fn value() -> u8 { 3 }").unwrap();
         fs::write(dir.join("backend/build.rs"), "fn main() {}").unwrap();
-        let graph = Graph::load(
+        let mut graph = Graph::load(
             &dir.join("app/Cargo.toml"),
             &dir,
             &Selection::default(),
@@ -201,8 +208,11 @@ unused = false
         )
         .unwrap();
         assert_eq!(graph.node(&graph.root).features, ["portable"]);
+        let built = graph.packages.keys().filter(|id| !is_port(id)).map(|id| (id.clone(), Vec::new())).collect();
+        graph.narrow_to_artifacts(&built);
+        assert_eq!(graph.node(&graph.root).features, ["portable"], "Cargo does not report a port's features");
         let deps = graph.normal_deps(&graph.root);
-        assert_eq!(deps.len(), 2);
+        assert_eq!(deps.len(), 2, "Cargo does not report a port's crates");
         let find = |name| &deps.iter().find(|d| d.extern_name == name).unwrap().package;
         let local = graph.package(find("backend")).unwrap();
         assert!(local.lib.as_ref().unwrap().root.ends_with("port/lib.dg"));
