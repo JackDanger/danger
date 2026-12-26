@@ -822,7 +822,27 @@ pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String
         let hint = if runner.starts_with("qemu-") { ". Install qemu-user or set DANGER_RUNNER." } else { "" };
         format!("cannot run {runner}: {e}{hint}")
     })?;
+    #[cfg(unix)]
+    if let Some(why) = std::os::unix::process::ExitStatusExt::signal(&status).and_then(|signal| silent_end(signal, backend, target)) {
+        eprintln!("danger: {why}");
+    }
     Ok(std::process::ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+/// Why a program that Rattle compiled ended by `signal`, where the program itself says nothing. On
+/// x86-64 a panic ends in another signal than an empty stack. On AArch64 both are the same trap.
+#[cfg(unix)]
+fn silent_end(signal: i32, backend: Backend, target: Target) -> Option<&'static str> {
+    const SIGTRAP: i32 = 5;
+    if signal != SIGTRAP || backend == Backend::Rustc {
+        return None;
+    }
+    Some(match target {
+        Target::X86_64 => "the program ran out of stack. Look for recursion that does not end, or raise the limit with `ulimit -s`",
+        Target::Aarch64 => {
+            "if the program printed no panic, it ran out of stack. Look for recursion that does not end, or raise the limit with `ulimit -s`"
+        }
+    })
 }
 
 impl From<std::process::Output> for ExploreOutput {
@@ -842,6 +862,16 @@ mod tests {
 
     /// `cargo test` runs with `DANGER_BUILD_HOST` unset, so this holds the
     /// documented local behaviour; remote setups keep x86-64 defaults.
+    #[cfg(unix)]
+    #[test]
+    fn a_trap_is_explained_as_an_empty_stack() {
+        let (trap, illegal) = (5, 4);
+        assert!(silent_end(trap, Backend::Rattle, Target::X86_64).unwrap().starts_with("the program ran out of stack"));
+        assert!(silent_end(trap, Backend::Rattle, Target::Aarch64).unwrap().starts_with("if the program printed no panic"));
+        assert!(silent_end(illegal, Backend::Rattle, Target::X86_64).is_none());
+        assert!(silent_end(trap, Backend::Rustc, Target::X86_64).is_none());
+    }
+
     #[test]
     fn local_builds_default_to_the_host_target() {
         if BuildHost::is_local() {
