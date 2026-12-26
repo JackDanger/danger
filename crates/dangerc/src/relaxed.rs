@@ -111,7 +111,7 @@ pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Sourc
     let mode = if inv.fine || inv.passthrough.iter().any(|a| a == "--fine") { "fine" } else { case.mode };
     let own = source.file.canonicalize().ok();
     let others: Vec<PathBuf> = package.map(|p| files(&p.join("src"), &["rs", "rt", "dg"])).unwrap_or_default().into_iter().filter(|p| p.canonicalize().ok() != own).collect();
-    if let Some(withheld) = crate::unseen::withheld(output, &source.program, &source.text, mode, &others) {
+    if let Some(withheld) = crate::unseen::withheld(output, &source.program, &source.text, case.spec.is_some(), mode, &others) {
         return withhold(output, &withheld);
     }
     if case.spec.is_some() {
@@ -213,18 +213,23 @@ mod tests {
     use crate::ast::Verdict;
 
     #[test]
-    fn an_old_toolchain_passes_no_refinement_of_state_behind_a_release() {
+    fn an_old_toolchain_passes_neither_a_spec_nor_state_behind_a_release() {
         let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/mixed_cargo/src/work_queue.dg");
         let source = Source::load(&file).unwrap();
-        for (said, status) in [("", "refused"), ("- claims see what a process does between its operations\n", "pass")] {
-            for spec in [None, Some("WorkAccounting".to_owned())] {
-                let case = Case { mode: "coarse", variants: Vec::new(), model: None, spec, expected: Verdict::Pass };
+        let sees = "- claims see what a process does between its operations\n";
+        let tries = "- every value that a `choose` allows is tried\n";
+        for (said, fine, model, spec) in [
+            (String::new(), false, "refused", "refused"),
+            (String::new(), true, "pass", "refused"),
+            (sees.to_owned(), false, "pass", "refused"),
+            (format!("{sees}{tries}"), false, "pass", "pass"),
+            (format!("{sees}{tries}"), true, "pass", "pass"),
+        ] {
+            for (name, status) in [(None, model), (Some("WorkAccounting".to_owned()), spec)] {
+                let case = Case { mode: "coarse", variants: Vec::new(), model: None, spec: name, expected: Verdict::Pass };
                 let mut output = ExploreOutput { exit_code: 0, stdout: format!("{said}RESULT: PASS, 4 states\n"), stderr: String::new(), report: None };
-                judge(&mut output, &Invocation::default(), &source, &case, None);
-                assert_eq!(Outcome::read(&output).status, status, "{:?}: {}", case.spec, output.stdout);
-                let mut output = ExploreOutput { exit_code: 0, stdout: format!("{said}RESULT: PASS, 4 states\n"), stderr: String::new(), report: None };
-                judge(&mut output, &Invocation { fine: true, ..Invocation::default() }, &source, &case, None);
-                assert_eq!(Outcome::read(&output).status, "pass", "in fine steps, {:?}: {}", case.spec, output.stdout);
+                judge(&mut output, &Invocation { fine, ..Invocation::default() }, &source, &case, None);
+                assert_eq!(Outcome::read(&output).status, status, "{:?}, fine: {fine}: {}", case.spec, output.stdout);
             }
         }
     }

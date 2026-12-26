@@ -643,8 +643,11 @@ FOREVER`.
 A failure that the MIR explorer reports is a real run. `danger` changes its `PASS` to `REFUSED`, with
 exit 3, where it does not see every state that a claim speaks of:
 
-- **A mailbox whose messages can arrive in more than one way.** The explorer delivers each message once,
-  in the order of all sends. It does not run what `unordered`, `lossy` and `duplicating` allow, the
+- **A `choose`, or a `spec` checked by itself.** The toolchain picks the same value in every run, unless its
+  report says ``every value that a `choose` allows is tried``.
+- **A mailbox whose messages can arrive in more than one way.** The toolchain delivers each message once,
+  in the order of all sends, unless its report says `messages arrive in every way that their mailboxes
+  allow`. It does not run what `unordered`, `lossy` and `duplicating` allow, the
   orders in which several senders' messages can arrive, or an `else` arm while a message waits. It keeps
   a pass only for plain mailboxes with one sender each and no `else`.
 - **A claim that reads a process's local.** The explorer records a local together with the process's
@@ -656,8 +659,8 @@ exit 3, where it does not see every state that a claim speaks of:
   in the model, in another file of its package or in a dependency that the model calls. Everything around
   it runs in one step, up to the next operation of the model itself.
 
-A toolchain whose report says `claims see what a process does between its operations` has only the first of
-these gaps. It follows a local that one `let` at the top of the process declares and plain
+A toolchain whose report says `claims see what a process does between its operations` has none of the gaps
+about locals, `aux` code and locks. It follows a local that one `let` at the top of the process declares and plain
 assignments change. A claim on a local that changes in another way, such as through `&mut`, is refused.
 
 Other toolchains also look between an operation and the `aux` code behind it with `--fine`, where no run

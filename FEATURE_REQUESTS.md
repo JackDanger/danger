@@ -90,6 +90,9 @@ Where one does not hold yet, the gap is a request below.
 - **Read `shared` state in a macro of `aux` code with the MIR explorer.** `aux { assert!(x == 1); }` on a
   `shared x` stops it with "nothing named `x` is in scope", but the local checker accepts it. Done when
   the test `mir_agrees` has no program without an answer for that reason.
+- **Read claims about messages in the MIR explorer.** `sent(..)`, `received(..)`, `waiting(..)` and
+  `forall M in sent` stop the lowering with "expected another token", so `examples/two_phase_commit.dg`
+  and `examples/termination.dg` get no verdict from `--explorer mir`. Done when both do.
 - **Check a companion model on the default path.** With a toolchain configured, `danger test` in
   `examples/cargo_companion` fails with "nothing named `handoff` is in scope", as no Rust file imports
   the model. It passes with `--explorer local`. Done when a model that the crate does not reach goes to

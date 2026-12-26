@@ -17,6 +17,16 @@ use crate::moments;
 /// What the explorer prints if it shows claims all that a process does between two operations.
 const SEES: &str = "- claims see what a process does between its operations";
 
+/// What the explorer prints if it runs every loss, repeat, order and `else` that a mailbox allows.
+const DELIVERS: &str = "- messages arrive in every way that their mailboxes allow";
+
+/// What the explorer prints if it tries every value of a `choose`.
+const CHOOSES: &str = "- every value that a `choose` allows is tried";
+
+fn says(output: &ExploreOutput, line: &str) -> bool {
+    output.stdout.lines().any(|l| l.trim() == line)
+}
+
 /// Why a pass is withheld, how the explorer comes to miss it, and what to do instead.
 pub(crate) struct Withheld {
     pub why: String,
@@ -26,11 +36,23 @@ pub(crate) struct Withheld {
 
 /// What a pass of `program` in `mode` does not cover, if anything. `package` holds the sources that
 /// `text`, the program's own, may call into.
-pub(crate) fn withheld(output: &ExploreOutput, program: &Program, text: &str, mode: &str, package: &[PathBuf]) -> Option<Withheld> {
+pub(crate) fn withheld(output: &ExploreOutput, program: &Program, text: &str, is_spec: bool, mode: &str, package: &[PathBuf]) -> Option<Withheld> {
     let roots = roots(text);
     let alone = roots.is_empty() && crate::cargo::models::reason(program).is_none();
     let instead = |otherwise: String| if alone { "check again with --explorer local".to_owned() } else { otherwise };
-    let sees = output.stdout.lines().any(|l| l.trim() == SEES);
+    let picks = if is_spec && !program.specs.is_empty() {
+        Some("a `spec` picks one of the actions that are enabled".to_owned())
+    } else {
+        lex(text).ok().filter(|t| chooses(t)).map(|_| "the model has a `choose`".to_owned())
+    };
+    if let Some(what) = picks.or_else(|| source_with(&roots, package, chooses).map(|file| format!("{file} has a `choose`"))).filter(|_| !says(output, CHOOSES)) {
+        return Some(Withheld {
+            why: format!("{what}, and the installed explorer always picks the same one"),
+            how: "The local checker tries every value.",
+            next: instead("put the choice in a model of its own, and check that with --explorer local".to_owned()),
+        });
+    }
+    let sees = says(output, SEES);
     if let Some((process, local)) = moments::locals_in_claims(program).into_iter().find(|(p, l)| !sees || !is_followed(program, text, p, l)) {
         return Some(Withheld {
             why: format!("a claim reads `{local}` of `{process}`, and this explorer does not see every value it takes"),
@@ -42,9 +64,9 @@ pub(crate) fn withheld(output: &ExploreOutput, program: &Program, text: &str, mo
             next: instead(format!("keep `{local}` in `aux` state, and let the claim read that")),
         });
     }
-    if let Some(what) = kind_network(program) {
+    if let Some(what) = kind_network(program).filter(|_| !says(output, DELIVERS)) {
         return Some(Withheld {
-            why: format!("{what}, and this explorer delivers every message once, in the order of the sends"),
+            why: format!("{what}, and the installed explorer delivers every message once, in the order of the sends"),
             how: "The local checker runs every order that the senders allow, every loss and repeat, and each `else`.",
             next: instead("put the processes that send in a model of their own, and check that with --explorer local".to_owned()),
         });
@@ -184,6 +206,18 @@ fn source_with(roots: &[String], package: &[PathBuf], holds: fn(&[Token]) -> boo
     Some(file.display().to_string())
 }
 
+/// Whether the text has Danger's `choose`, as a call, a block or an import. A method, and a
+/// function that the file defines, are others of that name.
+fn chooses(tokens: &[Token]) -> bool {
+    let before = |k: usize, back: usize| k.checked_sub(back).map_or("", |at| tokens[at].text.as_str());
+    let named = |k: usize| tokens[k].is("choose") && !["fn", "."].contains(&before(k, 1));
+    let dangers = |k: usize| before(k, 1) == "::" && before(k, 2) == "danger";
+    let defined = tokens.windows(2).any(|w| w[0].is("fn") && w[1].is("choose"));
+    let imports = tokens.windows(3).any(|w| w[0].is("danger") && w[1].is("::") && (w[2].is("{") || w[2].is("*")));
+    let runs = |k: usize| before(k, 1) != "::" && tokens.get(k + 1).is_some_and(|n| n.is("(") || n.is("{"));
+    (0..tokens.len()).any(|k| named(k) && (dangers(k) || imports || !defined && runs(k)))
+}
+
 /// A lock that a call out of the file may take. What a dependency does is not known.
 fn lock_outside(roots: &[String], package: &[PathBuf]) -> Option<String> {
     let other = roots.iter().find(|r| *r != "crate" && *r != "super").map(|r| format!("a lock in `{r}`, if it has one,"));
@@ -202,7 +236,7 @@ mod tests {
     fn asked(source: &str, mode: &str, said: &str) -> Option<String> {
         let program = crate::parser::parse(lex(source).unwrap()).unwrap();
         let output = ExploreOutput { exit_code: 0, stdout: said.to_owned(), stderr: String::new(), report: None };
-        withheld(&output, &program, source, mode, &[]).map(|w| format!("{}; {}", w.why, w.next))
+        withheld(&output, &program, source, false, mode, &[]).map(|w| format!("{}; {}", w.why, w.next))
     }
 
     const LOCKED: &str = "shared m: Mutex<u8> = 0;\naux flag: bool = false;\n";
@@ -276,6 +310,30 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_needs_a_toolchain_that_tries_every_value() {
+        let program = |body: &str| format!("shared x: u8 = 0;\nproc p {{ {body} }}\ninvariant c: x != 2;\n");
+        for body in ["let k: u8 = choose(0..3); store x = k;", "choose { one => { store x = 1; } two => { store x = 2; } }"] {
+            for mode in ["coarse", "fine"] {
+                let told = asked(&program(body), mode, SEES).unwrap_or_else(|| panic!("{body}"));
+                assert!(told.contains("the model has a `choose`") && told.contains("--explorer local"), "{told}");
+                assert_eq!(asked(&program(body), mode, &format!("{SEES}\n{CHOOSES}")), None, "{body}");
+            }
+        }
+        let own = format!("fn choose(n: u8) -> u8 {{ n }}\n{}", program("let k: u8 = choose(1); store x = k;"));
+        assert_eq!(asked(&own, "fine", ""), None);
+        for (rust, chose) in [
+            ("fn f() -> u8 { std::danger::choose(0..3) }", true),
+            ("use std::danger::choose as any; fn f() -> u8 { any(0..3) }", true),
+            ("use std::danger::{choose, spawn};", true),
+            ("fn choose() {} fn f() -> u8 { std::danger::choose(0..3) }", true),
+            ("fn f(s: &S) { s.choose(3); other::choose(3); }", false),
+            ("fn choose(n: u8) {} fn f() { choose(3) }", false),
+        ] {
+            assert_eq!(chooses(&lex(rust).unwrap()), chose, "{rust}");
+        }
+    }
+
+    #[test]
     fn a_network_that_may_reorder_lose_or_repeat_is_never_passed() {
         let program = |kinds: &str, receiver: &str, more: &str| {
             format!("#[derive(Clone, Copy)]\nenum Msg {{ A, B }}\nproc r mailbox<Msg>{kinds} {{ {receiver} }}\nproc s {{ send to r: Msg::A; send to r: Msg::B; }}\n{more}\n")
@@ -295,6 +353,7 @@ mod tests {
                 let told = asked(&source, mode, said).unwrap_or_else(|| panic!("{source}"));
                 assert!(told.contains(why) && told.contains("--explorer local"), "{told}");
             }
+            assert_eq!(asked(&source, "coarse", &format!("{SEES}\n{DELIVERS}\n")), None, "{source}");
         }
         for more in ["", "proc t mailbox<Msg> { send to t: Msg::A; receive { _ => {} } }"] {
             assert_eq!(asked(&program("", takes, more), "coarse", ""), None, "{more}");
