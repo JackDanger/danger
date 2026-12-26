@@ -64,7 +64,8 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
    atomic access, a fence, a futex wait or wake, or a spawn. `--fine` also ends a step at every
    plain access after the first spawn. A call into `std::danger` (a mailbox's send or receive, a
    `lock` block, a gate) is one visible operation: the step ends where the call starts, and the next
-   runs the whole call, the locks and futexes inside it folded in, unless it blocks.
+   runs the whole call, the locks and futexes inside it folded in, unless it blocks. `aux` code behind an
+   unlock starts a step too, since another process may take the lock first.
 4. **Predicates as MIR functions:** the interim form above.
 
 **Bounding the runtime.** A native program's state space includes its runtime: every atomic in the
