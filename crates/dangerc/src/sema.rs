@@ -54,6 +54,15 @@ pub struct ProcInfo {
 pub const RESERVED: &[&str] = &["me", "pc", "State", "Globals", "Status", "View"];
 
 pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
+    analyzed(program).map_err(|mut e| {
+        if e.message.contains("interleaving point") && crate::moments::placed(program) {
+            e.message.push_str(". A `send` is one if a claim, `aux` code or a panic can tell the moment before it from the next step");
+        }
+        e
+    })
+}
+
+fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     let mut symbols = symbols(program)?;
     check_params(program, &symbols)?;
     check_expectations(program)?;
@@ -964,7 +973,7 @@ impl Checker<'_> {
                 self.locks.pop();
                 result
             }
-            StmtKind::Send { target, message } => {
+            StmtKind::Send { target, message, .. } => {
                 if let Some(first) = target.first() {
                     if let Some(sym) = self.symbols.procs.get(&first.text) {
                         if sym.message.is_none() {
@@ -979,7 +988,7 @@ impl Checker<'_> {
             StmtKind::Goto(_) => unreachable!("the parser resolves goto"),
             StmtKind::Aux(tokens) => self.aux(tokens),
             StmtKind::Rust(e) => self.real(e),
-            StmtKind::Label(_) => Ok(()),
+            StmtKind::Label(_) | StmtKind::Pause => Ok(()),
             StmtKind::Start { proc, member } => {
                 let Some(sym) = self.symbols.procs.get(proc) else {
                     return Err(Error::at(s.line, format!("`start {proc}`: no proc or machine of that name")));

@@ -19,6 +19,7 @@ mod interleave;
 mod lexer;
 mod messages;
 mod model;
+mod moments;
 mod facts;
 mod flow;
 mod fields;

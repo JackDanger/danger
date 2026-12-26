@@ -132,6 +132,10 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
         if let Some(why) = problem {
             println!("\nTRACE VIOLATED: `trace_{reported}`: the observed transition is impossible in the model");
             println!("  {total} transition{plural} observed, {reported} in. Step {reported}: {why}");
+            let sending = |pid: usize| [": send to ", ": after `send to "].iter().any(|s| M::location(&state, pid).contains(s));
+            if (0..processes).any(sending) {
+                println!("  A claim of this model speaks of messages, so each `send` is a step of its own. A trace from before that claim lacks those steps: record it again.");
+            }
             let stand_in = ran.first().map(|first| M::describe(&first.state));
             print_around(&before, stand_in.as_deref());
             return (

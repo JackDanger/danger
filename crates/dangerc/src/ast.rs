@@ -51,6 +51,9 @@ impl Program {
         let mut program = self.clone();
         program.rust_items.retain(|i| i.only.is_none_or(|only| only == build));
         program.procs.retain(|p| p.only.is_none_or(|only| only == build));
+        if build == Only::Model {
+            crate::moments::place(&mut program);
+        }
         program
     }
 
@@ -626,11 +629,14 @@ pub enum StmtKind {
     Assign { name: String, op: Op },
     OpStmt(Op),
     Lock { guard: String, lock: String, index: Option<Tokens>, until: Option<Tokens>, body: Vec<Stmt> },
-    Send { target: Tokens, message: Tokens },
+    /// `apart` says that it starts a step, instead of joining the one before it.
+    Send { target: Tokens, message: Tokens, apart: bool },
     Receive { id: usize, arms: Vec<ReceiveArm>, defers: Vec<Tokens>, timeout: Option<Timeout> },
     Goto(String),
     Aux(Tokens),
     Label(String),
+    /// A step boundary that the compiler places, so that claims are judged there.
+    Pause,
     Start { proc: String, member: Option<Tokens> },
     If { cond: Tokens, then: Vec<Stmt>, otherwise: Option<Vec<Stmt>> },
     While { cond: Tokens, body: Vec<Stmt> },
@@ -710,7 +716,7 @@ impl Stmt {
             StmtKind::Let { rhs: Rhs::Expr(e), .. } | StmtKind::Aux(e) | StmtKind::Rust(e) => vec![e],
             StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => op.tokens(),
             StmtKind::Lock { index, until, .. } => index.iter().chain(until).collect(),
-            StmtKind::Send { target, message } => vec![target, message],
+            StmtKind::Send { target, message, .. } => vec![target, message],
             StmtKind::Receive { arms, defers, timeout, .. } => {
                 let mut v: Vec<&Tokens> = arms.iter().flat_map(|a| std::iter::once(&a.pattern).chain(&a.guard)).collect();
                 v.extend(defers);
@@ -730,7 +736,7 @@ impl Stmt {
             StmtKind::Let { rhs: Rhs::Expr(e), .. } | StmtKind::Aux(e) | StmtKind::Rust(e) => vec![e],
             StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => op.tokens_mut(),
             StmtKind::Lock { index, until, .. } => index.iter_mut().chain(until).collect(),
-            StmtKind::Send { target, message } => vec![target, message],
+            StmtKind::Send { target, message, .. } => vec![target, message],
             StmtKind::Receive { arms, defers, timeout, .. } => {
                 let mut v: Vec<&mut Tokens> = arms.iter_mut().flat_map(|a| std::iter::once(&mut a.pattern).chain(&mut a.guard)).collect();
                 v.extend(defers);
@@ -773,7 +779,7 @@ impl Stmt {
 
     pub fn is_interleaving_point(&self) -> bool {
         match &self.kind {
-            StmtKind::Lock { .. } | StmtKind::Label(_) | StmtKind::Receive { .. } => true,
+            StmtKind::Lock { .. } | StmtKind::Label(_) | StmtKind::Pause | StmtKind::Receive { .. } => true,
             _ => self.op().is_some_and(Op::is_interleaving_point),
         }
     }

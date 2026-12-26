@@ -783,7 +783,7 @@ impl Lowerer<'_, '_> {
                     self.current.retain(|(word, _)| guards.get(word).is_none_or(|g| g.iter().any(|l| held.contains(l))));
                 }
                 StmtKind::Aux(tokens) => self.aux_block(tokens).map_err(|e| format!("line {}: {e}", stmt.line))?,
-                StmtKind::Label(_) | StmtKind::Break | StmtKind::Continue | StmtKind::Return => {}
+                StmtKind::Label(_) | StmtKind::Pause | StmtKind::Break | StmtKind::Continue | StmtKind::Return => {}
                 _ => return Err(unsupported()),
             }
         }

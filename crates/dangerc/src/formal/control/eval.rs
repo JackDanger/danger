@@ -2540,7 +2540,7 @@ impl<'w> Eval<'w> {
                 }
                 self.block(&b, None).map(|_| ())
             }
-            StmtKind::Send { target, message } => self.send(target, message, line),
+            StmtKind::Send { target, message, .. } => self.send(target, message, line),
             StmtKind::Start { .. } => refuse(line, "`start`"),
             _ => refuse(line, format!("the statement `{}`", s.source)),
         }

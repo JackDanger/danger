@@ -545,10 +545,18 @@ impl Program {
     }
 
     /// Runs `me` until its next interleaving point, once for each fate of the messages it sends.
-    fn finish(&self, me: usize, code: &[Code<'_>], from: State, out: &mut Vec<State>, cut: &mut bool) {
+    /// A run also stops before each message it sends. The checker joins the two where it finds that
+    /// nobody can tell, so its verdicts test that reasoning.
+    fn finish(&self, me: usize, code: &[Code<'_>], from: State, resumes: bool, out: &mut Vec<State>, cut: &mut bool) {
         let (_, own) = self.members()[me];
-        let mut open = vec![from];
-        while let Some(mut s) = open.pop() {
+        let sending = |s: &State| matches!(code.get(s.procs[me].0), Some(Code::Do(Stmt::Send(..) | Stmt::Reply(..))));
+        let resumes = resumes && sending(&from);
+        let mut open = vec![(from, resumes)];
+        while let Some((mut s, resumed)) = open.pop() {
+            if !resumed && sending(&s) {
+                out.push(s);
+                continue;
+            }
             let (pc, locals) = s.procs[me];
             match code.get(pc) {
                 None | Some(Code::Point | Code::Receive(..)) => {
@@ -580,7 +588,7 @@ impl Program {
                                 if s.boxes[to].len() > WAITING {
                                     *cut = true;
                                 } else {
-                                    open.push(s);
+                                    open.push((s, false));
                                 }
                             }
                             continue;
@@ -589,7 +597,7 @@ impl Program {
                     }
                 }
             }
-            open.push(s);
+            open.push((s, false));
         }
     }
 
@@ -608,8 +616,7 @@ impl Program {
         }
     }
 
-    /// Visits every state, with its distance from the first, until `visit` says to stop. The steps
-    /// are those that the checker takes. Returns whether some process panicked, or nothing if a
+    /// Visits every state, with its distance from the first, until `visit` says to stop. Returns whether some process panicked, or nothing if a
     /// limit left states out.
     fn explore(&self, limit: usize, visit: &mut dyn FnMut(&State, usize) -> bool) -> Option<bool> {
         let codes = self.codes();
@@ -623,10 +630,11 @@ impl Program {
             let mut next = Vec::new();
             for (me, code) in codes.iter().enumerate() {
                 match code.get(state.procs[me].0) {
+                    Some(Code::Do(_)) => self.finish(me, code, state.clone(), true, &mut next, &mut cut),
                     Some(Code::Point) => {
                         let mut s = state.clone();
                         s.procs[me].0 += 1;
-                        self.finish(me, code, s, &mut next, &mut cut);
+                        self.finish(me, code, s, false, &mut next, &mut cut);
                     }
                     Some(Code::Receive(arms, defer, timeout, first)) => {
                         for k in self.eligible(&state, me, *defer) {
@@ -649,12 +657,12 @@ impl Program {
                                 s.procs[me].1[SENDER] = from as u8 + 1;
                             }
                             s.procs[me].0 = first + arm;
-                            self.finish(me, code, s, &mut next, &mut cut);
+                            self.finish(me, code, s, false, &mut next, &mut cut);
                         }
                         if *timeout {
                             let mut s = state.clone();
                             s.procs[me].0 = first + arms.len();
-                            self.finish(me, code, s, &mut next, &mut cut);
+                            self.finish(me, code, s, false, &mut next, &mut cut);
                         }
                     }
                     _ => {}

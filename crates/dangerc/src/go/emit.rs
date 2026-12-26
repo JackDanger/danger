@@ -730,7 +730,7 @@ impl GoProcEmitter<'_> {
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
             // Erase all verification-only constructs!
-            StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) => {}
+            StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => {}
 
             StmtKind::Let { name, ty, rhs, .. } => {
                 let gty = ty.as_ref().map(|t| go_type(&render_tokens_raw(t)));
@@ -791,7 +791,7 @@ impl GoProcEmitter<'_> {
                 self.line("}");
             }
 
-            StmtKind::Send { target, message } => {
+            StmtKind::Send { target, message, .. } => {
                 let target_idx = self.target_pid_expr(target);
                 let msg = translate_expr_prefixed(message, self.enums, self.prefixed_consts, self.prefix, self.imports);
                 self.line(&format!(
@@ -1152,13 +1152,13 @@ fn collect_referenced_idents(body: &[Stmt]) -> BTreeSet<String> {
         }
     }
     walk(body, &mut |s| match &s.kind {
-        StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) => {}
+        StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => {}
         StmtKind::Let { rhs: Rhs::Expr(e), .. } => visit_tokens(e, &mut refs),
         StmtKind::Let { rhs: Rhs::Op(op), .. } | StmtKind::Assign { op, .. } | StmtKind::OpStmt(op) => {
             visit_op(op, &mut refs);
         }
         StmtKind::Lock { until: Some(c), .. } => visit_tokens(c, &mut refs),
-        StmtKind::Send { target, message } => {
+        StmtKind::Send { target, message, .. } => {
             visit_tokens(target, &mut refs);
             visit_tokens(message, &mut refs);
         }

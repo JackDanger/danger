@@ -126,6 +126,7 @@ impl<'a> Builder<'a> {
                     cur = self.step(cur, s, Head::Op(op, Some(name.clone())));
                 }
                 StmtKind::OpStmt(op) => cur = self.step(cur, s, Head::Op(op, None)),
+                StmtKind::Pause => cur = self.step(cur, s, Head::None),
                 StmtKind::Label(name) => {
                     cur = self.step(cur, s, Head::None);
                     self.at[cur].label = Some(name.clone());

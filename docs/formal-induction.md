@@ -267,6 +267,9 @@ The engine follows sends and receives in mailboxes of every kind, and in machine
 message it keeps which were ever sent, which were ever received, and how many copies of each wait.
 A `lossy` mailbox gets no copy of a send or one, and a `duplicating` one gets one or two.
 
+The proof takes the same steps as the explorer: a `send` is a step of its own where anyone can
+tell ([when claims are judged](syntax.md#when-claims-are-judged)).
+
 The proof forgets the order in which messages wait, so a receive may take any of them. This covers
 every run of an ordered mailbox, and also runs that it does not have. A claim that depends on the
 order stays undecided, and its stuck step says so.

@@ -17,9 +17,9 @@ at the end.
    Inside a `proc`, `machine`, `spec` or `monitor` they are reserved. In the Rattle fork, these
    productions extend Rattle's proved grammar and are proved with it; they are not a text pre-pass.
 2. **Interleaving is visible.** A statement that can let another process run is one of: `load`
-   (including `load .. until`), `store`, a read-modify-write, `lock`, `receive`, and `label`.
-   Nothing else interleaves. The compiler places step boundaries; nobody writes them.
-3. **Anchoring is positional.** Local code, `ghost` code, `send`, `announce` and the end of a
+   (including `load .. until`), `store`, a read-modify-write, `lock`, `receive`, `send`, `start` and
+   `label`. Nothing else interleaves. The compiler places step boundaries; nobody writes them.
+3. **Anchoring is positional.** Local code, `ghost` code, `announce` and the end of a
    `lock` belong to the step of the nearest interleaving statement before them, so the step's
    shared effect is a single operation. Where an observation happens is fixed by its place in the
    source, and an edit elsewhere in the program cannot move it.
@@ -79,7 +79,7 @@ one build, for helpers that differ in whole. Bug variants are Cargo-style featur
 | `let ok: bool = cas S, old, new;`, `fetch_add`, `fetch_sub`, `fetch_or`, `fetch_and`, `swap` | yes | |
 | `lock M [until COND] { .. }` | acquire | `M` names the data inside. With `until`, it waits until the lock is free and `COND` holds, which is a condition variable. Natively every unlock wakes the waiters. The body may not `break`, `continue` or `return`. |
 | `receive { ARMS }` | yes | A selective receive ([below](#selective-receive)) |
-| `send EXPR to TARGET;` | no | `TARGET` is `node[k]` (a member of a process set), `coordinator` (the only process of an unindexed set), or any `Pid` expression |
+| `send to TARGET: EXPR;` | yes, unless [nobody can tell](#when-claims-are-judged) | `TARGET` is `node[k]` (a member of a process set), `coordinator` (the only process of an unindexed set), or any `Pid` expression |
 | `let x: T = choose LO..HI;` | no | Every value is explored |
 | `choose { NAME => { .. } NAME => { .. } .. }` | no | Every branch is explored. The choice commits, so a branch that then blocks stays blocked. |
 | `announce EXPR;` | no | Feeds every `monitor` that observes `EXPR`'s type |
@@ -228,6 +228,27 @@ invariant one: waiting(Msg::Vote { yes: true, .. } to coordinator) <= 1;
 
 The explorer keeps the messages that `sent` and `received` ask about in each state, which can add
 states. A `waiting` adds none.
+
+### When claims are judged
+
+A claim is judged at the start and after each step. A step runs from one interleaving statement up
+to the next, so these moments are the ones another process could act in:
+
+- **Shared words, locks, receives and labels:** each `load`, `store`, read-modify-write, `lock`,
+  `receive` and `label` starts a step. A claim is judged just before it, and once more when the code
+  after it has run.
+- **Locals and `aux` code** belong to the step before them. After `store x = 1; k = 1;` no claim is
+  judged while `x` is 1 and `k` still old. No other process can see that moment. Write `label NAME;`
+  between the two for a claim to be judged there.
+- **Sends** start a step like a `store`, and so does `start`. The checker joins one to the step before
+  it only where nobody can tell: no claim, lemma or property of the file speaks of messages, and the
+  code from there to the next step touches nothing but locals that no claim and no other process's
+  `aux` code reads. A message that arrives early only adds to what the others can do, because a
+  receive may take any sender's message or time out.
+- **Stopping after a send:** where a claim speaks of messages and the code after a `send` could panic or
+  overflow, that code is a step too, so a message counts as sent even if its sender stops right after.
+- **The end of a `lock`** belongs to the step before it, together with the code after it. A region with
+  no interleaving statement inside is one step.
 
 ## Specs and refinement
 

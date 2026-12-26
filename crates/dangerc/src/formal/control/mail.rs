@@ -1274,7 +1274,7 @@ fn member(tokens: &[Token]) -> bool {
 fn sends(program: &Program, proc: usize, to: usize, path: Option<&str>) -> bool {
     let mut found = false;
     crate::ast::walk(&program.procs[proc].body, &mut |s| {
-        let crate::ast::StmtKind::Send { target, message } = &s.kind else { return };
+        let crate::ast::StmtKind::Send { target, message, .. } = &s.kind else { return };
         let named = target.first().and_then(|t| program.procs.iter().position(|p| p.name == t.text && if p.index.is_some() { member(target) } else { target.len() == 1 }));
         let enumerated = message.len() > 2 && message[1].is("::");
         let this = path.is_none_or(|path| !enumerated || format!("{}::{}", message[0].text, message[2].text) == path);

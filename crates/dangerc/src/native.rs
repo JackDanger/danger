@@ -164,7 +164,7 @@ fn bulk_producer<'a>(proc: &'a Proc, program: &Program, fifo: &BTreeSet<String>)
         !program.params.iter().any(|p| limit.is(&p.name) && render(&p.ty) == "u64") {
         return None;
     }
-    let [Stmt { kind: StmtKind::Send { target, message }, .. }] = body.as_slice() else { return None };
+    let [Stmt { kind: StmtKind::Send { target, message, .. }, .. }] = body.as_slice() else { return None };
     let [to] = target.as_slice() else { return None };
     if !fifo.contains(&to.text) || !program.procs.iter().any(|p| to.is(&p.name) && p.index.is_none()) {
         return None;
@@ -690,7 +690,7 @@ impl Emitter<'_> {
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
-            StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) => {}
+            StmtKind::Let { aux: true, .. } | StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => {}
             StmtKind::Let { name, ty, mutable, rhs, .. } => {
                 let ty = ty.as_ref().map(|t| format!(": {}", render(t))).unwrap_or_default();
                 let value = match rhs {
@@ -726,7 +726,7 @@ impl Emitter<'_> {
                 self.depth -= 1;
                 self.line("}");
             }
-            StmtKind::Send { target, message } => {
+            StmtKind::Send { target, message, .. } => {
                 let address = gen::target(target, &self.symbols.procs);
                 let value = render(message);
                 match self.delivery {

@@ -152,9 +152,15 @@ Where one does not hold yet, the gap is a request below.
 - **Stop proving sooner.** `check gzippy_ring.dg --prove` took 165 s on a busy machine and proved
   nothing beyond the 3,514 states that the search had covered. Done when it takes a few seconds.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
-  for them, because a proof joins an unlock or a send to the step before it. No claim can read a
-  lock's owner, so that joining may never matter. A claim can read a mailbox, so a send has to be a
-  step of its own. Done when the proof counts.
+  for them, because a proof joins an unlock to the step before it, and also a `send` where
+  `crates/dangerc/src/moments.rs` finds that nobody can tell. Done when the proof counts.
+- **Explore a file no further for its lemmas.** A lemma about messages makes each `send` a step for
+  the prover and for the explorer, which never judges a lemma. `check examples/termination.dg` took
+  114,707 states and 2 s without that, and 635,298 states and 12 s with it. Done when the explorer
+  takes the steps that its own claims need and both still agree on transitions.
+- **Notice that a loop runs at least once.** `moments.rs` follows a `while` as if its condition could
+  fail at once, so `examples/paxos.dg` gets steps it does not need: 6,855,668 states, not 4,725,817.
+  Done when the count is back.
 - **Prove Paxos.** `examples/paxos.dg` with 23 lemmas about its messages spends the work limit at
   three acceptors and two proposers. Every question the prover got to was settled. The steps of the
   acceptor alone took more than half the limit. Done when agreement is proved for every number of

@@ -353,7 +353,7 @@ fn check_one(program: &Program, asked: &Asked) -> Result<()> {
     Ok(())
 }
 
-fn claims(program: &Program) -> Vec<&Tokens> {
+pub fn claims(program: &Program) -> Vec<&Tokens> {
     let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.lemmas).map(|p| &p.expr).collect();
     for p in &program.properties {
         match &p.formula {

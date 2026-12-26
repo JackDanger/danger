@@ -47,7 +47,7 @@ fn tested<'a>(program: &'a Program, body: &[Stmt], names: &mut Vec<&'a str>) {
 fn selected<'a>(program: &Program, body: &'a [Stmt], chosen: &flow::Selection, out: &mut Vec<&'a Stmt>) -> Option<()> {
     for s in body {
         match &s.kind {
-            StmtKind::Aux(_) | StmtKind::Let { aux: true, .. } | StmtKind::Label(_) => {}
+            StmtKind::Aux(_) | StmtKind::Let { aux: true, .. } | StmtKind::Label(_) | StmtKind::Pause => {}
             StmtKind::Block(inner) => selected(program, inner, chosen, out)?,
             StmtKind::If { cond, then, otherwise } => {
                 let (name, value) = flow::variant_test(program, cond)?;

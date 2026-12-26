@@ -768,6 +768,7 @@ impl Lowerer<'_> {
                     let resets = self.reset_temporaries(&self.op_expr(op), None);
                     self.blocks[cur].code.push(resets);
                 }
+                StmtKind::Pause => cur = self.boundary(cur, s, String::new()),
                 StmtKind::Label(name) => {
                     cur = self.boundary(cur, s, String::new());
                     self.blocks[cur].label = Some(name.clone());
@@ -1065,11 +1066,12 @@ impl Lowerer<'_> {
             }
             StmtKind::Assign { name, op } => format!("{name} = {};", self.op_expr(op)),
             StmtKind::OpStmt(op) => format!("let _ = {};", self.op_expr(op)),
-            StmtKind::Send { target, message } => format!(
-                "{{ let (__to, __message) = __addressed({}, {}); {}if danger_rt::fine() {{ L.__pending.push(danger_rt::Pending::Send(__to, __message)); }} else {{ __deliver(__net, __to, __me, __message, __o); }} }}",
+            StmtKind::Send { target, message, apart } => format!(
+                "{{ let (__to, __message) = __addressed({}, {}); {}{}{{ __deliver(__net, __to, __me, __message, __o); }} }}",
                 gen::target(target, &self.symbols.procs),
                 render(message),
-                if self.remembers.0 { "if __remembers_sent(&__message) { __net.note_sent(__to, __me, &__message); } " } else { "" }
+                if self.remembers.0 { "if __remembers_sent(&__message) { __net.note_sent(__to, __me, &__message); } " } else { "" },
+                if *apart { "" } else { "if danger_rt::fine() { L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else " }
             ),
             StmtKind::Start { proc, member } => format!(
                 "{{ let __pid = {}; assert!(!__g.__started[__pid], \"{} was started twice\"); __g.__started[__pid] = true; }}",
@@ -1098,7 +1100,7 @@ impl Lowerer<'_> {
             StmtKind::Break => "break;".into(),
             StmtKind::Continue => "continue;".into(),
             StmtKind::Rust(tokens) => render(tokens),
-            StmtKind::Return | StmtKind::Lock { .. } | StmtKind::Label(_) | StmtKind::Receive { .. } => {
+            StmtKind::Return | StmtKind::Lock { .. } | StmtKind::Label(_) | StmtKind::Pause | StmtKind::Receive { .. } => {
                 unreachable!("interleaving points and returns are always lowered")
             }
             StmtKind::Goto(_) => unreachable!("the parser resolves goto"),

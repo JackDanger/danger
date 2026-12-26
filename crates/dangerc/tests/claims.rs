@@ -322,3 +322,154 @@ fn the_other_explorers_prose_settles_no_more_than_it_says() {
     let killed = answer("RESULT: PASS, 6 states", 137, &[]);
     assert_eq!((killed.code, killed.claim("small").as_str()), (2, "undecided unchecked"), "{}", killed.text);
 }
+
+/// Each program is in a state for one moment that its claim excludes: before a `send` that follows
+/// other work, or after one that the process does not survive.
+const MOMENTS: &[(&str, &str)] = &[
+    ("a store, then a send", "shared x: u64 = 0;
+proc w { store x = 1; send to s: M::A; }
+proc s mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: x == 0 || sent(M::A);"),
+    ("two sends", "proc w { send to s: M::A; send to s: M::B; }
+proc s mailbox<M> { receive { M::A => { } M::B => { } } receive { M::A => { } M::B => { } } }
+invariant c: !sent(M::A) || sent(M::B);"),
+    ("two sends, by what waits", "proc w { send to s: M::A; send to s: M::B; }
+proc s mailbox<M> { receive { M::B => { } defer M::A; } receive { M::A => { } M::B => { } } }
+invariant c: waiting(M::A) <= waiting(M::B);"),
+    ("a receive, then a send in its arm", "proc w { send to s: M::A; }
+proc s mailbox<M> { receive { M::A => { send to t: M::B; } M::B => { } } }
+proc t mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: !received(M::A) || sent(M::B);"),
+    ("sends in a loop", "proc w { for k in 0usize..2 { send to s[k]: M::A; } }
+proc s[i in 0..2] mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: !sent(M::A to s[0]) || sent(M::A to s[1]);"),
+    ("a send under a lock", "shared x: Mutex<u64> = 0;
+proc w { lock g = x { *g = 1; send to s: M::A; } }
+proc s mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: *x == 0 || sent(M::A);"),
+    ("a send in one branch", "shared x: u64 = 0;
+proc w { store x = 1; if true { send to s: M::A; } }
+proc s mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: x == 0 || sent(M::A);"),
+    ("a send in a function", "shared x: u64 = 0;
+fn tell() { send to s: M::A; }
+proc w { store x = 1; tell(); }
+proc s mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: x == 0 || sent(M::A);"),
+    ("`aux` code between two sends", "aux flag: bool = false;
+proc w { send to s: M::A; aux { flag = true; } send to s: M::B; aux { flag = false; } }
+proc s daemon mailbox<M> { loop { receive { M::A => { } M::B => { } } } }
+invariant c: !flag;"),
+    ("a local between two sends", "proc w { let mut k: u8 = 0; send to s: M::A; k = 1; send to s: M::B; k = 2; label mid; }
+proc s daemon mailbox<M> { loop { receive { M::A => { } M::B => { } } } }
+invariant c: w[0].k != 1;"),
+    ("a guard's data between two sends", "shared x: Mutex<u64> = 0;
+proc w { lock g = x { *g = 1; send to s: M::A; *g = 0; } }
+proc s daemon mailbox<M> { loop { receive { M::A => { } M::B => { } } } }
+invariant c: *x == 0;"),
+    ("a send in a machine", "proc w { send to s: M::A; }
+machine s mailbox<M> { start state Idle { on M::A => { send to t: M::B; } on M::B => { } } }
+proc t mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: !received(M::A) || sent(M::B);"),
+    ("a send, then a failing assertion", "proc w { send to s: M::A; assert!(false); }
+proc s mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: !sent(M::A);"),
+    ("a send in a loop that then divides by zero", "proc w {
+    let mut n: u64 = 1;
+    let mut told: bool = false;
+    while n < 3 { if n == 2 && !told { send to s: M::A; told = true; } n = n * 2 / (2 - n); }
+}
+proc s mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: !sent(M::A);"),
+    ("a send in a branch, then a panic", "shared x: u64 = 0;
+proc w { let seen: u64 = load x; if seen == 0 { send to s: M::A; } panic!(\"stop\"); }
+proc s mailbox<M> { receive { M::A => { } M::B => { } } }
+invariant c: !sent(M::A);"),
+];
+
+#[test]
+fn a_claim_about_messages_is_judged_before_and_after_each_send() {
+    let project = Project::new("moments");
+    for (what, body) in MOMENTS {
+        let source = format!("enum M {{ A, B }}\n{body}\n");
+        for args in [&["check", "--json"][..], &["check", "--fine", "--json"]] {
+            let run = project.run(&source, args);
+            assert!(run.claim("c").starts_with("broken"), "{what}, {args:?}: {}", run.text);
+        }
+        if live_z3() {
+            let run = project.run(&source, &["prove", "--fresh"]);
+            assert!(run.code != 0 && !run.text.contains("invariant `c`: proved"), "{what}: {}", run.text);
+        }
+    }
+}
+
+#[test]
+fn a_receiver_that_acts_between_two_sends_is_found() {
+    let project = Project::new("between");
+    let source = "enum M { A, B }
+aux flag: bool = false;
+proc w { send to s: M::A; aux { flag = true; } send to s: M::B; aux { flag = false; } }
+proc s daemon mailbox<M> { loop { receive { M::A => { aux { assert!(!flag, \"seen early\"); } } M::B => { } } } }
+invariant c: true;
+";
+    for args in [&["check", "--json"][..], &["check", "--fine", "--json"]] {
+        let run = project.run(source, args);
+        assert!(run.claim("panic").starts_with("broken") && run.text.contains("seen early"), "{args:?}: {}", run.text);
+    }
+}
+
+const STORES_THEN_SENDS: &str = "enum M { A, B }
+shared x: u64 = 0;
+proc w { store x = 1; send to s: M::A; send to s: M::B; }
+proc s mailbox<M> { receive { M::A => { } M::B => { } } receive { M::A => { } M::B => { } } }
+invariant small: x <= 1;
+";
+
+/// How many states a run says it visited.
+fn states(run: &Run) -> u64 {
+    let end = run.text.rfind(" states").unwrap_or_else(|| panic!("{}", run.text));
+    let digits: String = run.text[..end].chars().rev().take_while(|c| c.is_ascii_digit() || *c == ',').filter(char::is_ascii_digit).collect();
+    digits.chars().rev().collect::<String>().parse().unwrap()
+}
+
+#[test]
+fn a_send_is_a_step_only_where_a_claim_speaks_of_messages() {
+    let project = Project::new("apart");
+    let plain = states(&project.run(STORES_THEN_SENDS, &["check"]));
+    let quiet = STORES_THEN_SENDS.replace("send to s: M::B;", "let unread: u64 = 1; send to s: M::B; aux { assert!(unread == 1); }");
+    assert_eq!(states(&project.run(&quiet, &["check"])), plain, "code of its own does not make a step");
+    for claim in ["invariant c: waiting(M::A) <= 1;", "lemma c: waiting(M::A) <= 1;", "property c: always eventually waiting(M::A) <= 1;"] {
+        let run = project.run(&format!("{STORES_THEN_SENDS}{claim}"), &["check"]);
+        assert!(run.code == 0 && states(&run) > plain, "{claim}: {plain}: {}", run.text);
+    }
+    let property = "property c: eventually (sent(M::A) && !sent(M::B));";
+    let run = project.run(&format!("{STORES_THEN_SENDS}{property}"), &["check"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    let step = "transition c: sent(M::A);";
+    let run = project.run(&format!("{STORES_THEN_SENDS}{step}"), &["check"]);
+    assert!(run.code != 0 && run.text.contains("m.dg:6: `sent(..)` belongs in an invariant, a lemma or a property"), "{}", run.text);
+}
+
+#[test]
+fn an_audit_and_a_test_run_judge_a_claim_between_sends() {
+    let project = Project::new("audited");
+    let held = format!("{STORES_THEN_SENDS}invariant c: !sent(M::B) || sent(M::A);\nexpect [] => pass;\n");
+    assert_eq!(project.run(&held, &["test"]).code, 0);
+    let run = project.run(&held, &["audit"]);
+    assert!(run.code != 4 && !run.text.contains("internal error"), "{}", run.text);
+    let run = project.run(&held.replace("!sent(M::B) || sent(M::A)", "!sent(M::A) || sent(M::B)"), &["test"]);
+    assert!(run.code != 0 && run.text.contains("`c`"), "{}", run.text);
+}
+
+#[test]
+fn a_trace_from_before_a_claim_about_messages_says_why_it_no_longer_fits() {
+    let project = Project::new("traced");
+    let steps = |all: &[(&str, &str)]| {
+        let all: Vec<String> = all.iter().map(|(p, f)| format!(r#"{{"proc":"{p}","from":"{f}"}}"#)).collect();
+        fs::write(project.0.join("t.json"), format!(r#"{{"mode":"coarse","steps":[{}]}}"#, all.join(","))).unwrap();
+    };
+    let told = format!("{STORES_THEN_SENDS}invariant c: waiting(M::A) <= 1;\n");
+    steps(&[("w", "line 3: start"), ("w", "line 3: store x = 1;"), ("s", "line 4: start"), ("s", "line 4: receive"), ("s", "line 4: receive")]);
+    let run = project.run(&told, &["check", "--trace", "t.json"]);
+    assert!(run.code != 0 && run.text.contains("record it again"), "{}", run.text);
+}

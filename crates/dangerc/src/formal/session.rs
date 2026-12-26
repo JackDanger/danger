@@ -48,7 +48,7 @@ fn endpoint(proc: &Proc, peer: &str) -> Option<Vec<(String, LocalType)>> {
     }
     proc.body.iter().map(|stmt| {
         let (label, send) = match &stmt.kind {
-            StmtKind::Send { target, message } if matches!(target.as_slice(), [name] if name.is(peer)) =>
+            StmtKind::Send { target, message, .. } if matches!(target.as_slice(), [name] if name.is(peer)) =>
                 (label(message)?, true),
             StmtKind::Receive { arms, defers, timeout: None, .. } if defers.is_empty() => {
                 let [arm] = arms.as_slice() else { return None };

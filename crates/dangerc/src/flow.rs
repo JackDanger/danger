@@ -87,7 +87,7 @@ fn tokens<'a>(stmt: &'a Stmt, visit: &mut dyn FnMut(&'a Token)) {
         | StmtKind::While { cond: ts, .. }
         | StmtKind::For { iter: ts, .. }
         | StmtKind::Start { member: Some(ts), .. } => ts.iter().for_each(visit),
-        StmtKind::Send { target, message } => target.iter().chain(message).for_each(visit),
+        StmtKind::Send { target, message, .. } => target.iter().chain(message).for_each(visit),
         StmtKind::Lock { index, until, .. } => index.iter().chain(until).flatten().for_each(visit),
         StmtKind::Match { scrutinee, arms, .. } => {
             scrutinee.iter().chain(arms.iter().flat_map(|(p, _)| p)).for_each(visit);

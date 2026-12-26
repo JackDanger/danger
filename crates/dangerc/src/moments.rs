@@ -1,0 +1,249 @@
+//! Which `send` and `start` statements begin a step.
+//!
+//! One joins the step before it where nobody can tell: a message that arrives early only adds to
+//! what others can do, because a receive may take any sender's message or time out, so the moment
+//! before a `send` matters only to a claim about messages, and the moment after it only if the code
+//! up to the sender's next step changes or reads something that is not its own. `place` decides this
+//! once, on the program that the explorer, the audit, a replayed trace and the prover all run.
+use std::collections::BTreeSet;
+
+use crate::ast::{Program, Rhs, Stmt, StmtKind, Temporal};
+use crate::lexer::{Kind, Token};
+
+/// Functions that code after a `send` may call without any risk of a panic.
+const TOTAL: &[&str] = &["Some", "Ok", "Err", "is_some", "is_none", "is_empty", "contains", "len"];
+
+/// What code may do before the next step.
+#[derive(Clone, Copy, Default)]
+struct Doing {
+    /// It can stop the process.
+    stops: bool,
+    /// It changes what a claim, `aux` code or another process can read, or reads what others change.
+    shows: bool,
+}
+
+impl Doing {
+    fn or(self, other: Doing) -> Doing {
+        Doing { stops: self.stops || other.stops, shows: self.shows || other.shows }
+    }
+}
+
+/// What follows a block or a statement.
+#[derive(Clone, Copy, Default)]
+struct Rest {
+    does: Doing,
+    /// The same for what follows a `break` here, and a `continue`.
+    out: (Doing, Doing),
+    /// It starts with code that cannot stop, which stays in the step of a `send` before it.
+    joins: bool,
+    /// What comes after that code can stop the process.
+    later: bool,
+}
+
+struct Placer {
+    /// Whether a claim tells what was sent, received or waits.
+    messages: bool,
+    /// Whether a claim or `aux` code asks what has started.
+    started: bool,
+    /// What a process has beyond its own: the locals that claims, `aux` code and functions read as a
+    /// field of a process, guards, and all that is declared outside of processes.
+    names: BTreeSet<String>,
+}
+
+/// Makes a step of each `send` and `start` that must be one.
+pub fn place(program: &mut Program) {
+    let mut names = BTreeSet::new();
+    let mut read = |tokens: &[Token]| names.extend(tokens.windows(2).filter(|w| w[0].is(".")).map(|w| w[1].text.clone()));
+    let claims = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas);
+    claims.for_each(|c| read(&c.expr));
+    program.models.iter().flat_map(|m| &m.constraints).for_each(|c| read(c));
+    program.refinements.iter().flat_map(|r| &r.fields).for_each(|(_, e)| read(e));
+    program.rust_items.iter().filter(|i| i.keyword == "fn").for_each(|i| read(&i.body));
+    for p in &program.properties {
+        match &p.formula {
+            Temporal::LeadsTo { p, q } => [p, q].into_iter().for_each(|t| read(t)),
+            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => read(p),
+        }
+    }
+    for p in &program.procs {
+        crate::ast::walk(&p.body, &mut |s| {
+            if let StmtKind::Aux(tokens) | StmtKind::Let { aux: true, rhs: Rhs::Expr(tokens), .. } = &s.kind {
+                read(tokens);
+            }
+        });
+    }
+    names.extend(program.auxes.iter().map(|a| a.name.clone()));
+    names.extend(program.shared.iter().map(|s| s.name.clone()));
+    names.extend(program.monitors.iter().map(|m| m.name.clone()));
+    names.insert("announce".to_owned());
+    for p in &program.procs {
+        names.insert(p.name.clone());
+        crate::ast::walk(&p.body, &mut |s| {
+            if let StmtKind::Lock { guard, .. } = &s.kind {
+                names.insert(guard.clone());
+            }
+        });
+    }
+    let messages = crate::messages::claims(program).into_iter().any(|c| !crate::messages::asked(c).is_empty());
+    let placer = Placer { messages, started: names.contains("started"), names };
+    for p in &mut program.procs {
+        placer.block(&mut p.body, Rest::default());
+        if matches!(p.body.first(), Some(Stmt { kind: StmtKind::Pause, .. })) {
+            p.body.remove(0);
+        }
+    }
+}
+
+/// Whether `place` made some step.
+pub fn placed(program: &Program) -> bool {
+    let mut found = false;
+    program.procs.iter().for_each(|p| crate::ast::walk(&p.body, &mut |s| found |= matches!(s.kind, StmtKind::Pause)));
+    found
+}
+
+impl Placer {
+    /// Places the steps in a block. Returns what the code between the start of the block and the next
+    /// step does, and the pause that belongs behind the code that follows the block.
+    fn block(&self, body: &mut Vec<Stmt>, rest: Rest) -> (Doing, Option<Stmt>) {
+        let (mut does, mut owed) = (rest.does, None);
+        let mut placed: Vec<Stmt> = Vec::with_capacity(body.len());
+        let mut from: Vec<Doing> = Vec::with_capacity(body.len());
+        let mut left = std::mem::take(body).into_iter().rev().peekable();
+        while let Some(mut s) = left.next() {
+            let joined = placed.iter().rev().take_while(|s| joins_a_send(s)).count();
+            let (joins, later) = match (placed.len() - joined).checked_sub(1) {
+                Some(next) => (joined > 0, from[next].stops),
+                None => (joined > 0 || rest.joins, if rest.joins { rest.later } else { rest.does.stops }),
+            };
+            let every = match s.kind {
+                StmtKind::Send { .. } => Some(self.messages),
+                StmtKind::Start { .. } => Some(self.started),
+                _ => None,
+            };
+            let begins = every.is_some_and(|every| every || does.shows);
+            let (before, mut late) = self.statement(&mut s, Rest { does, joins, later, ..rest });
+            if begins && later && every == Some(true) {
+                let source = format!("after `{}`", s.source.trim().trim_end_matches(';').trim_end());
+                late = Some(Stmt { line: s.line, source, kind: StmtKind::Pause });
+            }
+            if let Some(pause) = late {
+                if joined == placed.len() && rest.joins {
+                    owed = Some(pause);
+                } else {
+                    placed.insert(placed.len() - joined, pause);
+                    from.insert(from.len() - joined, Doing::default());
+                }
+            }
+            does = before;
+            if begins {
+                let pause = Stmt { line: s.line, source: s.source.clone(), kind: StmtKind::Pause };
+                if let StmtKind::Send { apart, .. } = &mut s.kind {
+                    *apart = true;
+                }
+                placed.push(s);
+                from.push(Doing::default());
+                while let Some(part) = left.next_if(is_part_of_a_send) {
+                    placed.push(part);
+                    from.push(Doing::default());
+                }
+                placed.push(pause);
+                from.push(Doing::default());
+                does = Doing::default();
+            } else {
+                let sending = matches!(&placed[..], [.., before, Stmt { kind: StmtKind::Pause, .. }] if !before.is_interleaving_point());
+                if sending && matches!(s.kind, StmtKind::Label(_)) {
+                    placed.pop();
+                    from.pop();
+                }
+                placed.push(s);
+                from.push(before);
+            }
+        }
+        placed.reverse();
+        *body = placed;
+        (does, owed)
+    }
+
+    /// Places the steps inside one statement, and returns what `block` does.
+    fn statement(&self, s: &mut Stmt, rest: Rest) -> (Doing, Option<Stmt>) {
+        let own = self.own(s);
+        let inner = Rest { joins: false, later: rest.does.stops, ..rest };
+        match &mut s.kind {
+            StmtKind::While { body, .. } | StmtKind::Loop { body } | StmtKind::For { body, .. } => {
+                let past = own.or(rest.does);
+                let once = Rest { does: past, out: (rest.does, past), joins: false, later: past.stops };
+                let again = past.or(self.block(&mut body.clone(), once).0);
+                self.block(body, Rest { does: again, out: (rest.does, again), joins: false, later: again.stops });
+                (again, None)
+            }
+            StmtKind::Break => (rest.out.0, None),
+            StmtKind::Continue => (rest.out.1, None),
+            StmtKind::Return => (Doing::default(), None),
+            StmtKind::Lock { body, .. } => {
+                self.block(body, inner);
+                (Doing::default(), None)
+            }
+            StmtKind::If { then, otherwise, .. } => {
+                let (then, owed) = self.block(then, rest);
+                let (otherwise, more) = otherwise.as_mut().map_or((rest.does, None), |o| self.block(o, rest));
+                (own.or(then).or(otherwise), owed.or(more))
+            }
+            _ => {
+                let boundary = s.is_interleaving_point();
+                let inside: Vec<_> = s.children_mut().into_iter().map(|b| self.block(b, rest)).collect();
+                let next = if inside.is_empty() { rest.does } else { inside.iter().fold(Doing::default(), |all, (does, _)| all.or(*does)) };
+                let does = if boundary { Doing::default() } else { own.or(next) };
+                (does, inside.into_iter().find_map(|(_, owed)| owed))
+            }
+        }
+    }
+
+    /// What the statement does itself, without the blocks in it.
+    fn own(&self, s: &Stmt) -> Doing {
+        let read = |t: &Token| self.names.contains(&t.text);
+        match &s.kind {
+            StmtKind::Aux(tokens) => Doing { stops: true, shows: tokens.iter().any(read) },
+            StmtKind::Let { aux: true, name, .. } => Doing { stops: true, shows: self.names.contains(name) || s.tokens().into_iter().flatten().any(read) },
+            StmtKind::Goto(_) | StmtKind::Start { .. } => Doing { stops: true, shows: true },
+            StmtKind::Rust(tokens) if is_log(tokens) => Doing::default(),
+            StmtKind::Rust(tokens) => Doing { stops: !is_calm(tokens), shows: !tokens.first().is_some_and(Token::is_ident) || tokens.iter().any(read) },
+            kind => {
+                let shows = matches!(kind, StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } if self.names.contains(name));
+                Doing { stops: !s.tokens().into_iter().all(|t| is_calm(t)), shows }
+            }
+        }
+    }
+}
+
+/// Whether the parser made `s` to compute the target or the message of the `send` after it.
+fn is_part_of_a_send(s: &Stmt) -> bool {
+    matches!(&s.kind, StmtKind::Let { name, .. } if name.starts_with("__dg_op_")) && !s.is_interleaving_point()
+}
+
+/// Whether `s` stays in the step of a `send` before it: `aux` code does, and code that cannot stop.
+fn joins_a_send(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Aux(_) | StmtKind::Let { aux: true, .. } => true,
+        StmtKind::Rust(tokens) if is_log(tokens) => true,
+        StmtKind::Let { .. } | StmtKind::Rust(_) | StmtKind::Assign { .. } | StmtKind::If { .. } | StmtKind::Block(_) => {
+            !s.is_interleaving_point() && s.tokens().into_iter().all(|t| is_calm(t)) && s.children().into_iter().flatten().all(joins_a_send)
+        }
+        _ => false,
+    }
+}
+
+/// The model erases `log!`.
+fn is_log(tokens: &[Token]) -> bool {
+    matches!(tokens, [name, bang, ..] if name.is("log") && bang.is("!"))
+}
+
+/// Whether evaluating this can neither panic nor overflow, as far as its words show.
+fn is_calm(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().all(|(k, t)| {
+        let next = tokens.get(k + 1);
+        match t.kind {
+            Kind::Punct => ["=", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", ".", "..", "::", ",", "(", ")", "{", "}", ":", ";"].iter().any(|p| t.is(p)),
+            _ => !next.is_some_and(|n| n.is("!") || (n.is("(") && !TOTAL.iter().any(|f| t.is(f)))),
+        }
+    })
+}

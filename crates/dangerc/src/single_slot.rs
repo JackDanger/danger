@@ -122,7 +122,7 @@ fn range(tokens: &[Token], program: &Program, prim: &str) -> bool {
 // either atomic, transfer control to another block or hide an operation.
 fn local(stmt: &Stmt) -> bool {
     match &stmt.kind {
-        StmtKind::Aux(_) | StmtKind::Label(_) => true,
+        StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => true,
         StmtKind::Rust(tokens)
         | StmtKind::Let {
             rhs: Rhs::Expr(tokens),
@@ -161,7 +161,7 @@ fn matched_range(
             break;
         }
         match &s.kind {
-            StmtKind::Aux(_) | StmtKind::Label(_) => {}
+            StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => {}
             StmtKind::Let {
                 name,
                 ty: Some(ty),
@@ -179,7 +179,7 @@ fn matched_range(
         }
     }
     channel.work.iter().all(|s| match &s.kind {
-        StmtKind::Aux(_) | StmtKind::Label(_) => true,
+        StmtKind::Aux(_) | StmtKind::Label(_) | StmtKind::Pause => true,
         StmtKind::Rust(ts) => matches!(&ts[..], [dst, op, value, end]
             if locals.contains(&dst.text.as_str())
                 && matches!(op.text.as_str(), "+=" | "-=" | "*=" | "^=" | "&=" | "|=" | "=")
