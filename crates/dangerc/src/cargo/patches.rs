@@ -68,7 +68,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
-    ("objc2-core-foundation", &["0.3.2"]),
     ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
     ("phf_shared", &["0.11.3", "0.12.1", "0.13.1"]),
     ("potential_utf", &["0.1.4", "0.1.5", "0.1.6"]),
@@ -108,7 +107,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tracing-subscriber", &["0.3.23"]),
     ("typeid", &["1.0.3"]),
     ("unicode-bidi", &["0.3.18"]),
-    ("unicode-segmentation", &["1.13.2", "1.13.3", "1.14.0"]),
     ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
     ("winnow", &["0.7.14", "0.7.15", "1.0.2", "1.0.4"]),
     ("x509-cert", &["0.2.5"]),
@@ -168,7 +166,7 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = if matches!(package, "tokio" | "tokio-util") { rewrite_nonstatic_try_transmute(&text) } else { text };
     let text = if matches!(package, "iced-x86") { rewrite_iced_decoder(&text) } else { text };
     let text = if matches!(package, "clap_builder") { rewrite_clap_flatten(&text) } else { text };
-    let text = if matches!(package, "clap_builder" | "der" | "kstring" | "objc2-core-foundation" | "winnow") { rewrite_clap_partial_eq(&text) } else { text };
+    let text = if matches!(package, "clap_builder" | "der" | "kstring" | "winnow") { rewrite_clap_partial_eq(&text) } else { text };
     let text = if matches!(package, "bstr" | "winnow") { rewrite_winnow_bits_trace(&text) } else { text };
     let text = if matches!(package, "hcl-edit" | "indexmap") { rewrite_hcl_edit(&text) } else { text };
     let text = patch_table(package, text);
@@ -290,7 +288,6 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("(**self).as_ref()")
             && !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
-            && !text.contains("type Owned: OwnedToRef<Borrowed<'a> = Self>")
             && !text.contains("pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q)")
             && !text.contains("BitError: ParserError<Bits<Input>>,")
             && !text.contains("pub fn pattern<Input, Output, Count, Error: ParserError<Bits<Input>>>(")
@@ -315,10 +312,6 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         (
             "        assert_eq!(\n            version_needed,\n            Vec::<&str>::new(),",
             "        assert!(\n            version_needed.is_empty(),",
-        ),
-        (
-            "    type Owned: OwnedToRef<Borrowed<'a> = Self>\n    where\n        Self: 'a;",
-            "    type Owned: OwnedToRef<Borrowed<'a> = Self>;",
         ),
         (
             "    pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q) -> bool\n    where\n        K: Borrow<Q>,\n        Q: Eq,\n    {\n        for existing in &self.keys {\n            if existing.borrow() == key {",
@@ -3576,14 +3569,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         )],
     },
     CrateRewrite {
-        package: "unicode-segmentation",
-        markers: &[".map(strip_pos as fn(_) -> _)"],
-        replacements: &[(
-            ".map(strip_pos as fn(_) -> _)",
-            ".map(strip_pos as fn((usize, &'a str)) -> &'a str)",
-        )],
-    },
-    CrateRewrite {
         package: "arrayvec",
         markers: &[
             "let range_slice: *const _ = &self[start..end];",
@@ -4639,9 +4624,6 @@ fn nonstatic_typeid<T: ?Sized>() -> TypeId {
         let tokio = "let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();";
         let tokio_out = patch_table("tokio", tokio.to_string());
         assert!(tokio_out.contains("collect::<std::vec::Vec<_>>().into_boxed_slice()"));
-
-        let seg = ".map(strip_pos as fn(_) -> _)";
-        assert!(patch_table("unicode-segmentation", seg.to_string()).contains("fn((usize, &'a str)) -> &'a str"));
 
         let redb = "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
         let redb_out = patch_table("redb", redb.to_string());
