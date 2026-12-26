@@ -2298,38 +2298,11 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("self.deref().", "(**self).")
                     .replace("self.deref_mut().", "(**self).");
             }
-            if out.contains("let raw = self.downcast_raw(TypeId::of::<T>())?;") && out.contains("struct Layered<") {
-                out = out.replace(
-                    "let raw = self.downcast_raw(TypeId::of::<T>())?;",
-                    "let raw = tracing_core::Subscriber::downcast_raw(self, TypeId::of::<T>())?;",
-                );
-            }
-            if out.contains("pub trait MakeWriter<'a> {") && !out.contains("pub struct StdoutMaker") {
-                out.push_str("\n#[derive(Debug, Clone, Copy, Default)]\npub struct StdoutMaker;\nimpl<'a> MakeWriter<'a> for StdoutMaker {\n    type Writer = io::Stdout;\n    fn make_writer(&'a self) -> Self::Writer { io::stdout() }\n}\n");
-            }
-            if out.contains("W = fn() -> io::Stdout") {
-                out = out
-                    .replace("W = fn() -> io::Stdout", "W = crate::fmt::writer::StdoutMaker")
-                    .replace("make_writer: io::stdout as fn() -> io::Stdout", "make_writer: crate::fmt::writer::StdoutMaker")
-                    .replace("make_writer: io::stdout,", "make_writer: crate::fmt::writer::StdoutMaker,")
-                    .replace("std::any::type_name::<E>()", "\"<formatter>\"");
+            if out.contains("std::any::type_name::<E>()") {
+                out = out.replace("std::any::type_name::<E>()", "\"<formatter>\"");
             }
             if out.contains("impl<N, E, F, W> tracing_core::Subscriber for Subscriber<N, E, F, W>") {
                 out = out
-                    .replace("self.inner.register_callsite(meta)", "tracing_core::Subscriber::register_callsite(&self.inner, meta)")
-                    .replace("self.inner.enabled(meta)", "tracing_core::Subscriber::enabled(&self.inner, meta)")
-                    .replace("self.inner.new_span(attrs)", "tracing_core::Subscriber::new_span(&self.inner, attrs)")
-                    .replace("self.inner.record(span, values)", "tracing_core::Subscriber::record(&self.inner, span, values)")
-                    .replace("self.inner.record_follows_from(span, follows)", "tracing_core::Subscriber::record_follows_from(&self.inner, span, follows)")
-                    .replace("self.inner.event_enabled(event)", "tracing_core::Subscriber::event_enabled(&self.inner, event)")
-                    .replace("self.inner.event(event)", "tracing_core::Subscriber::event(&self.inner, event)")
-                    .replace("self.inner.enter(id);", "tracing_core::Subscriber::enter(&self.inner, id);")
-                    .replace("self.inner.exit(id);", "tracing_core::Subscriber::exit(&self.inner, id);")
-                    .replace("self.inner.current_span()", "tracing_core::Subscriber::current_span(&self.inner)")
-                    .replace("self.inner.clone_span(id)", "tracing_core::Subscriber::clone_span(&self.inner, id)")
-                    .replace("self.inner.try_close(id)", "tracing_core::Subscriber::try_close(&self.inner, id)")
-                    .replace("self.inner.max_level_hint()", "tracing_core::Subscriber::max_level_hint(&self.inner)")
-                    .replace("self.inner.downcast_raw(id)", "tracing_core::Subscriber::downcast_raw(&self.inner, id)")
                     .replace(
                         "impl<N, E, F, W> SubscriberBuilder<N, E, F, W>\nwhere\n    N: for<'writer> FormatFields<'writer> + 'static,\n    E: FormatEvent<Registry, N> + 'static,\n    W: for<'writer> MakeWriter<'writer> + 'static,\n    F: layer::Layer<Formatter<N, E, W>> + Send + Sync + 'static,\n    fmt_layer::Layer<Registry, N, E, W>: layer::Layer<Registry> + Send + Sync + 'static,\n{\n    /// Finish the builder, returning a new `FmtSubscriber`.",
                         "impl<N, E, F, W> SubscriberBuilder<N, E, F, W>\nwhere\n    N: for<'writer> FormatFields<'writer> + Send + Sync + 'static,\n    E: FormatEvent<Registry, N> + Send + Sync + 'static,\n    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,\n    F: layer::Layer<Formatter<N, E, W>> + Send + Sync + 'static,\n    fmt_layer::Layer<Registry, N, E, W>: layer::Layer<Registry> + Send + Sync + 'static,\n{\n    /// Finish the builder, returning a new `FmtSubscriber`.",
