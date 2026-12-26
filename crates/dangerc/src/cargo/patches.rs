@@ -4319,15 +4319,15 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         replacements: &[
             (
                 "Ok($crate::Downcast::into_any(self).downcast::<__T>().unwrap())",
-                "{ let ptr = (&*self as *const Self as *const ()) as *mut __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::boxed::Box::from_raw(ptr) }) }",
+                "{ let ptr = self.downcast_ref::<__T>().unwrap() as *const __T as *mut __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::boxed::Box::from_raw(ptr) }) }",
             ),
             (
                 "Ok($crate::Downcast::into_any_rc(self).downcast::<__T>().unwrap())",
-                "{ let ptr = (&*self as *const Self as *const ()) as *const __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::rc::Rc::from_raw(ptr) }) }",
+                "{ let ptr = self.downcast_ref::<__T>().unwrap() as *const __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::rc::Rc::from_raw(ptr) }) }",
             ),
             (
                 "Ok($crate::DowncastSync::into_any_arc(self).downcast::<__T>().unwrap())",
-                "{ let ptr = (&*self as *const Self as *const ()) as *const __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::sync::Arc::from_raw(ptr) }) }",
+                "{ let ptr = self.downcast_ref::<__T>().unwrap() as *const __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::sync::Arc::from_raw(ptr) }) }",
             ),
         ],
     },
@@ -4368,15 +4368,15 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "impl<I> Iterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,\n{\n    type Item = I::Item;",
-                "impl<I, T: Clone> Iterator for IntersperseIter<I, T>\nwhere\n    I: DoubleEndedIterator<Item = T> + ExactSizeIterator,\n{\n    type Item = T;",
+                "impl<I, T: Clone> Iterator for IntersperseIter<I, T>\nwhere\n    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,\n{\n    type Item = T;",
             ),
             (
                 "impl<I> DoubleEndedIterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,",
-                "impl<I, T: Clone> DoubleEndedIterator for IntersperseIter<I, T>\nwhere\n    I: DoubleEndedIterator<Item = T> + ExactSizeIterator,",
+                "impl<I, T: Clone> DoubleEndedIterator for IntersperseIter<I, T>\nwhere\n    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,",
             ),
             (
                 "impl<I> ExactSizeIterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,",
-                "impl<I, T: Clone> ExactSizeIterator for IntersperseIter<I, T>\nwhere\n    I: DoubleEndedIterator<Item = T> + ExactSizeIterator,",
+                "impl<I, T: Clone> ExactSizeIterator for IntersperseIter<I, T>\nwhere\n    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,",
             ),
         ],
     },
@@ -4441,7 +4441,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "self.storage.dyn_hash(state);",
-                "let mut h = std::collections::hash_map::DefaultHasher::new();\n            self.storage.dyn_hash(&mut h);\n            state.write_u64(h.finish());",
+                "let mut h = std::collections::hash_map::DefaultHasher::new();\n            self.storage.dyn_hash(&mut h);\n            state.write_u64(std::hash::Hasher::finish(&h));",
             ),
         ],
     },
