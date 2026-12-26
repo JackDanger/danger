@@ -411,6 +411,9 @@ DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_PROGRAMS=100000 DANGER_SOUNDNESS_CONTRO
   cargo test --release -p dangerc -- soundness the_integers --nocapture
 ```
 
+Every night `.github/workflows/soundness.yml` does this with programs that no earlier run has tried.
+To repeat a failure, start the workflow by hand with the first seed from its summary.
+
 ## Checking the same model with AnTT
 
 With a prebuilt AnTT checker, `danger check even.dg --prove --json` runs
