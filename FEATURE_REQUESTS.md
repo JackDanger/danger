@@ -77,6 +77,15 @@ Where one does not hold yet, the gap is a request below.
   says that it skipped them.
 - **Audit large models.** 52 of 62 breaks in `postgres_lmgr` and 50 of 62 in `postgres_group` stay
   undecided within the memory bound.
+- **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
+  and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
+  run per bug there.
+- **Settle more past a panic.** Once a step panics or overflows, no other claim is settled, even one
+  about words that the panicking process never writes (`crates/danger-rt/src/check.rs`). Done when
+  such a claim is `checked` in the same run, with a proof that this is sound.
+- **Name every word that keeps a search from ending.** A cut search looks at one deep run for one
+  growing word (`growing` in `crates/danger-rt/src/check.rs`). With three independent counters it
+  names none and suggests a larger `--max-states`. Done when it names each word to bound.
 - **Show Danger's own errors for whole projects.** A type error in a project check can still point
   at generated Rust (`crates/dangerc/src/cargo/checkers.rs`).
 
@@ -87,4 +96,6 @@ Where one does not hold yet, the gap is a request below.
   each value arriving once.
 - **Prove `gzippy_ring` and `postgres_fastpath`.** Neither has a proof.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
-  for them.
+  for them, because a proof joins an unlock or a send to the step before it. No claim can read a
+  lock's owner or a mailbox, so the joining may never matter. Done when that is proved, or the
+  prover takes the unlock and the send as steps of their own, and the proof counts.
