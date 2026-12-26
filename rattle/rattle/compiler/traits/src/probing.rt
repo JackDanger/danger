@@ -78,12 +78,15 @@ impl<'a> Solver<'a> {
         {
             return Implements::No;
         }
-        let progress = match inference.survey(self_ty, self.items().limits()) {
+        let mut progress = match inference.survey(self_ty, self.items().limits()) {
             Survey::TooLarge => Progress::GaveUp,
             Survey::Known if self.plainly_implements(inference, trait_id, self_ty) =>
                 Progress::Solved,
             _ => self.attempt_any(inference, trait_id, self_ty),
         };
+        if progress == Progress::Stuck && self.all_candidates_fail(inference, &asked, self_ty) {
+            progress = Progress::Failed;
+        }
 
         match progress {
             Progress::Solved | Progress::Stuck => if self.is_contested_lookup(
@@ -162,6 +165,80 @@ impl<'a> Solver<'a> {
         let fails = inference.unify(declared, found) && self.any_fails(inference, &goals);
         inference.rewind(checkpoint);
         fails
+    }
+
+    /// When probing a multi-parameter trait with open trait arguments gets stuck across several
+    /// impls (e.g. blanket arity impls), check if every candidate impl's bounds fail for `self_ty`.
+    fn all_candidates_fail(&self, inference: &mut Inference, asked: &Asked, self_ty: Ty) -> bool
+        requires ready { IsReady self.now inference.old }
+        requires asked { HasAsked inference.old.table asked.now }
+        requires has { Has inference.old.table self_ty }
+        ensures { Continues self.now inference.old inference.new }
+    {
+        let trait_id = asked.trait_id;
+        let head = inference.head(self_ty);
+        if matches!(head, Head::Unknown(_) | Head::Part(_))
+            || !self.imported().is_empty()
+            || self.impls().rule(trait_id).is_some()
+            || self.impls().fallback(trait_id).is_some()
+            || self.may_fit_missing_impl(inference, asked)
+            || inference.survey(self_ty, self.items().limits()) == Survey::TooLarge
+        {
+            return false;
+        }
+        for &assumed in self.assumed() {
+            if assumed.trait_id() != trait_id {
+                continue;
+            }
+            let Some(&assumed_self) = inference.children(assumed.bound()).first() else {
+                return false;
+            };
+            if matches!(inference.head(assumed_self), Head::Part(_) | Head::Unknown(_)) {
+                return false;
+            }
+            let checkpoint = inference.checkpoint();
+            let found = with_fresh_unknowns(inference, self_ty);
+            let matches_assumed = inference.unify(assumed_self, found);
+            inference.rewind(checkpoint);
+            if matches_assumed {
+                return false;
+            }
+        }
+        let mut room = Vec::new();
+        let for_head = self.impls().for_bound(inference, asked, head, &mut room);
+        let mut checked = 0usize;
+        for &id in for_head.iter().chain(self.impls().blanket(trait_id)) {
+            if !self.impl_ruled_out(inference, id, self_ty) {
+                return false;
+            }
+            checked += 1;
+        }
+        checked > 0
+    }
+
+    fn impl_ruled_out(&self, inference: &mut Inference, id: ItemId, self_ty: Ty) -> bool
+        requires ready { IsReady self.now inference.old }
+        requires has { Has inference.old.table self_ty }
+        requires is_item { IsItem self.now.items.now id }
+        ensures { Continues self.now inference.old inference.new }
+    {
+        let item = self.items().known(id);
+        let types::ItemKind::Impl(header) = item.kind() else {
+            return false;
+        };
+        let checkpoint = inference.checkpoint();
+        let found = with_fresh_unknowns(inference, self_ty);
+        let (arguments, mut goals) = (inference.fresh_arguments(item), Vec::new());
+        let declared = inference.instantiate(
+            item.table(),
+            header.self_ty(),
+            arguments.as_slice(),
+            &mut goals,
+        );
+        inference.require_bounds(item, arguments.as_slice(), &mut goals);
+        let ruled_out = !inference.unify(declared, found) || self.any_fails(inference, &goals);
+        inference.rewind(checkpoint);
+        ruled_out
     }
 
     /// Like a probe of a trait, this overlooks a lacking marker, and which witness a type holds.

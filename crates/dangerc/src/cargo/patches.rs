@@ -748,61 +748,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     );
             }
             if out.contains("( $self_:ident, mut $inner:ident => { $($stmt:stmt)* } ) => {") {
-                out = out
-                    .replace(
-                        "( $self_:ident, mut $inner:ident => { $($stmt:stmt)* } ) => {",
-                        "( $self_:ident, mut $inner:ident => { $($stmt:tt)* } ) => {",
-                    )
-                    .replacen(
-                        "    fn call(&mut self, req: Request<B>) -> Self::Future {\n        self.router.call(req)\n    }",
-                        "    fn call(&mut self, req: Request<B>) -> Self::Future {\n        <Router as Service<Request<B>>>::call(self.router, req)\n    }",
-                        1,
-                    )
-                    .replacen(
-                        "    fn call(&mut self, req: Request<B>) -> Self::Future {\n        self.router.call(req)\n    }",
-                        "    fn call(&mut self, req: Request<B>) -> Self::Future {\n        <Router as Service<Request<B>>>::call(&mut self.router, req)\n    }",
-                        1,
-                    );
-            }
-            if out.contains("self.into_route(state).call(request)") {
-                out = out
-                    .replace(
-                        "self.into_route(state).call(request)",
-                        "tower_service::Service::call(&mut self.into_route(state), request)",
-                    )
-                    .replace(
-                        "(self.layer)(self.inner.into_route(state)).call(request)",
-                        "tower_service::Service::call(&mut (self.layer)(self.inner.into_route(state)), request)",
-                    );
-            }
-            if out.contains("let svc = self.layer.layer(svc);") {
                 out = out.replace(
-                    "let svc = self.layer.layer(svc);",
-                    "let svc = tower_layer::Layer::layer(&self.layer, svc);",
-                );
-            }
-            if out.contains("let endpoint = Endpoint::Route(Route::new(layer.layer(svc)));") {
-                out = out.replace(
-                    "let endpoint = Endpoint::Route(Route::new(layer.layer(svc)));",
-                    "let endpoint = Endpoint::Route(Route::new(tower_layer::Layer::layer(&layer, svc)));",
-                );
-            }
-            if out.contains("let layer_fn = move |svc| Route::new(layer.layer(svc));") {
-                out = out.replace(
-                    "let layer_fn = move |svc| Route::new(layer.layer(svc));",
-                    "let layer_fn = move |svc| Route::new(tower_layer::Layer::layer(&layer, svc));",
-                );
-            }
-            if out.contains("Extension(self.clone()).layer(inner)") && out.contains("MockConnectInfo") {
-                out = out.replace(
-                    "Extension(self.clone()).layer(inner)",
-                    "Extension(ConnectInfo(self.0.clone())).layer(inner)",
-                );
-            }
-            if out.contains("let tower_service = make_service\n        .call(IncomingStream {") {
-                out = out.replace(
-                    "    let tower_service = make_service\n        .call(IncomingStream {\n            io: &io,\n            remote_addr,\n        })\n        .await",
-                    "    let call_fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, Infallible>> + Send + '_>> = Box::pin(make_service.call(IncomingStream {\n        io: &io,\n        remote_addr,\n    }));\n    let tower_service = call_fut.await",
+                    "( $self_:ident, mut $inner:ident => { $($stmt:stmt)* } ) => {",
+                    "( $self_:ident, mut $inner:ident => { $($stmt:tt)* } ) => {",
                 );
             }
         }
