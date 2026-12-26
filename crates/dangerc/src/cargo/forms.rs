@@ -50,11 +50,29 @@ struct Wrapper {
 /// Inline `#[path = "..."] [pub] mod name;` declarations that appear inside function bodies
 /// (brace depth > 0) or inside nested `#[path = "dir"] mod ... { ... }` blocks (such as
 /// `opentelemetry_proto`'s `#[path = "proto/tonic"] pub mod tonic { #[path = ""] pub mod ... }`).
-pub(super) fn inline_local_path_mods(text: &str, folder: &Path) -> Result<String, String> {
-    if !text.contains("path") || !text.contains("mod ") {
-        return Ok(text.to_string());
+fn has_path_attr(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 6 < bytes.len() {
+        if bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes[j..].starts_with(b"path") {
+                return true;
+            }
+        }
+        i += 1;
     }
-    let tokens = Tokens::lex(text)?;
+    false
+}
+
+pub(super) fn inline_local_path_mods(text: String, folder: &Path) -> Result<String, String> {
+    if !text.contains("mod ") || !has_path_attr(&text) {
+        return Ok(text);
+    }
+    let tokens = Tokens::lex(&text)?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut dir_stack: Vec<std::path::PathBuf> = vec![folder.to_path_buf()];
     let mut pending_dir: Option<std::path::PathBuf> = None;
@@ -162,7 +180,7 @@ pub(super) fn inline_local_path_mods(text: &str, folder: &Path) -> Result<String
         i += 1;
     }
     if edits.is_empty() {
-        return Ok(text.to_string());
+        return Ok(text);
     }
     let mut out = String::with_capacity(text.len() + 256);
     let mut cursor = 0;
@@ -209,38 +227,74 @@ fn inline_sibling_mods(contents: &str, dir: &Path) -> String {
     out
 }
 
-pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String> {
-    let tokens = Tokens::lex(text)?;
+pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, String> {
+    let has_sized = text.contains("Sized");
+    let has_range = has_sized || text.contains("transparent");
+    let has_nonnull = text.contains("NonNull");
+    let has_arc_dyn = text.contains("Arc") && text.contains("dyn");
+    let has_borrow = text.contains("Borrow");
+    let has_ellipsis = text.contains("...");
+    let has_box_self = text.contains("Box<Self>");
+    let has_pin_box_dyn = text.contains("Box<dyn ") && text.contains("Pin<");
+    let has_box_dyn_trait = text.contains("Box<dyn ") && text.contains("trait ");
+    let has_unsized_trait = has_sized && text.contains("trait ");
+    let has_fmt_args = text.contains("Arguments<");
+    if !(has_range
+        || has_nonnull
+        || has_arc_dyn
+        || has_borrow
+        || has_ellipsis
+        || has_box_self
+        || has_pin_box_dyn
+        || has_box_dyn_trait
+        || has_unsized_trait
+        || has_fmt_args)
+    {
+        return Ok(text);
+    }
+    let tokens = Tokens::lex(&text)?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut rewritten_names: HashSet<String> = HashSet::new();
 
-    scan_range(&tokens, 0, tokens.len(), &mut edits, &mut rewritten_names);
-    if !rewritten_names.is_empty() {
-        scan_deref_impls(&tokens, 0, tokens.len(), &rewritten_names, &mut edits);
-        scan_wrapper_helpers(&tokens, 0, tokens.len(), &rewritten_names, &mut edits);
+    if has_range {
+        scan_range(&tokens, 0, tokens.len(), &mut edits, &mut rewritten_names);
+        if !rewritten_names.is_empty() {
+            scan_deref_impls(&tokens, 0, tokens.len(), &rewritten_names, &mut edits);
+            scan_wrapper_helpers(&tokens, 0, tokens.len(), &rewritten_names, &mut edits);
+        }
     }
-    scan_nonnull_dyn_wrappers(&tokens, 0, tokens.len(), &mut edits);
-    scan_tail_dyn_arc_wrappers(&tokens, 0, tokens.len(), text, &mut edits);
-    scan_borrow_queries(&tokens, 0, tokens.len(), &mut edits);
-    scan_ellipsis_ranges(&tokens, &mut edits);
-    scan_nonnull_slice_new_unchecked(&tokens, &mut edits);
-    if text.contains("Box<Self>") {
+    if has_nonnull {
+        scan_nonnull_dyn_wrappers(&tokens, 0, tokens.len(), &mut edits);
+        if text.contains("new_unchecked") {
+            scan_nonnull_slice_new_unchecked(&tokens, &mut edits);
+        }
+    }
+    if has_arc_dyn {
+        scan_tail_dyn_arc_wrappers(&tokens, 0, tokens.len(), &text, &mut edits);
+    }
+    if has_borrow {
+        scan_borrow_queries(&tokens, 0, tokens.len(), &mut edits);
+    }
+    if has_ellipsis {
+        scan_ellipsis_ranges(&tokens, &mut edits);
+    }
+    if has_box_self {
         scan_box_self_disjoint_borrows(&tokens, &mut edits);
     }
-    if text.contains("Box<dyn ") && text.contains("Pin<") {
-        scan_pin_box_dyn_impls(&tokens, text, &mut edits);
+    if has_pin_box_dyn {
+        scan_pin_box_dyn_impls(&tokens, &text, &mut edits);
     }
-    if text.contains("Box<dyn ") && text.contains("trait ") {
-        scan_box_dyn_subtrait_impls(&tokens, text, &mut edits);
+    if has_box_dyn_trait {
+        scan_box_dyn_subtrait_impls(&tokens, &text, &mut edits);
     }
-    if text.contains("?Sized") && text.contains("trait ") {
-        scan_unsized_param_traits(&tokens, text, &mut edits);
+    if has_unsized_trait {
+        scan_unsized_param_traits(&tokens, &text, &mut edits);
     }
-    if text.contains("Arguments<") {
+    if has_fmt_args {
         scan_fmt_arguments_impls(&tokens, &mut edits);
     }
     if edits.is_empty() {
-        return Ok(text.to_string());
+        return Ok(text);
     }
     edits.sort_by_key(|(start, _, _)| *start);
     let mut out = String::with_capacity(text.len() + 256);
@@ -3592,7 +3646,7 @@ where
 
 pub struct Untouched<T: ?Sized + Display>(pub Box<T>);
 "#;
-        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("#[str_form(__DgStr_Borrowed)]"), "{out}");
         assert!(out.contains("pub struct Borrowed<__DgP0>(pub __DgP0);"), "{out}");
         assert!(out.contains("pub type __DgStr_Borrowed<'de> = Borrowed<&'de str>;"), "{out}");
@@ -3622,7 +3676,7 @@ pub struct RawValue {
     json: str,
 }
 "#;
-        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("#[ref_form(__DgRef_RawValue)]"), "{out}");
         assert!(out.contains("#[form_in(Box, __DgBox_RawValue)]"), "{out}");
         assert!(out.contains("pub enum RawValue {}"), "{out}");
@@ -3680,7 +3734,7 @@ impl<'a> SliceRead<'a> {
     }
 }
 "#;
-        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("pub fn get<Q>(&self, key: Q) -> Option<&Value>"), "{out}");
         assert!(out.contains("Q: std::lang::rust::collections::LooseComparable<String>"), "{out}");
         assert!(out.contains("impl<Q> ops::Index<Q> for Map"), "{out}");
@@ -3717,7 +3771,7 @@ where
     }
 }
 "#;
-        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("#[dyn_form(__DgDyn_Ref)]"), "{out}");
         assert!(out.contains("pub struct __DgDyn_Ref<'a, __DgD>"), "{out}");
         assert!(out.contains("pub ptr: core::ptr::NonNullDyn<__DgD>"), "{out}");
@@ -3747,7 +3801,7 @@ impl<T, S: ?Sized + Signal> Hook<T, S> {
 
 type SignalVec<T> = VecDeque<Arc<Hook<T, dyn signal::Signal>>>;
 "#;
-        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("struct Hook<T, S>(Arc<Option<Mutex<Option<T>>>>, Arc<S>);"), "{out}");
         assert!(out.contains("__DgTail_Hook<T>"), "{out}");
         assert!(out.contains("pub(crate) struct __DgTail_Hook<T>"), "{out}");
@@ -3785,7 +3839,7 @@ impl State for ExpectFinished {
     }
 }
 "#;
-        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("pub(crate) fn get<Q>(&self, k: Q) -> Option<&V>"), "{out}");
         assert!(out.contains("Q: std::lang::rust::collections::LooseEquivalent<K>"), "{out}");
         assert!(out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, item)"), "{out}");
@@ -3813,7 +3867,7 @@ impl Write for Upgraded {
 
 pub(super) trait Io: Read + Write + Unpin + 'static {}
 "#;
-        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(out.contains("impl Read for Box<dyn Io + Send>"), "{out}");
         assert!(out.contains("Pin::new((&mut *self).as_mut()).poll_read(cx, buf)"), "{out}");
         assert!(out.contains("impl Write for Box<dyn Io + Send>"), "{out}");
@@ -3826,7 +3880,7 @@ pub(super) trait Io: Read + Write + Unpin + 'static {}
 pub unsafe trait Cast<Src: ?Sized, Dst: ?Sized>: Project<Src, Dst> {}
 unsafe impl<T: ?Sized> Cast<T, [u8]> for AsBytesCast {}
 "#;
-        let out = rewrite_unsized_ref_wrappers(input).unwrap();
+        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(!out.contains("__DgSlice_Cast"), "multi-type-param trait should be skipped:\n{out}");
     }
 }

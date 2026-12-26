@@ -614,7 +614,7 @@ fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path:
                 // direct edit is handled by Rattle's open session. Replan if
                 // this edition of the file can now require a Danger rewrite.
                 let Ok(text) = fs::read_to_string(path) else { return false };
-                if text.contains("include") || !super::forms::rewrite_unsized_ref_wrappers(&text)
+                if text.contains("include") || !super::forms::rewrite_unsized_ref_wrappers(text.clone())
                     .is_ok_and(|rewritten| rewritten == text)
                 {
                     return false;

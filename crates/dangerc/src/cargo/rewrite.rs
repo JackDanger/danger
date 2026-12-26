@@ -987,14 +987,14 @@ pub struct Rewriter<'a> {
 impl Rewriter<'_> {
     /// A file's text, rewritten. `folder` is the file's folder, for `include!`.
     pub fn file(&mut self, text: &str, folder: &Path) -> Result<String, String> {
-        let inlined = super::forms::inline_local_path_mods(text, folder)?;
+        let inlined = super::forms::inline_local_path_mods(text.to_string(), folder)?;
         let tokens = Tokens::lex(&inlined)?;
         let imports = Imports::of(&tokens);
         let rewritten = self.text(&inlined, &imports, folder, 0)?;
         let rewritten = strip_cfg_test_mods(rewritten, &self.scope.cfg);
         let rewritten = eval_match_arm_cfgs(rewritten, &self.scope.cfg);
-        let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
-        let rewritten = normalize_exports(&rewritten)?;
+        let rewritten = super::forms::inline_local_path_mods(rewritten, folder)?;
+        let rewritten = normalize_exports(rewritten)?;
         let rewritten = if rewritten.contains("paste!") {
             rewritten
                 .replace("pastey::paste!", "::core::paste!")
@@ -1006,7 +1006,7 @@ impl Rewriter<'_> {
             Some(package) => super::patches::apply_owned(package, rewritten),
             None => rewritten,
         };
-        super::forms::rewrite_unsized_ref_wrappers(&rewritten)
+        super::forms::rewrite_unsized_ref_wrappers(rewritten)
     }
 
     fn text(&mut self, text: &str, imports: &Imports, folder: &Path, depth: usize) -> Result<String, String> {
@@ -1645,11 +1645,11 @@ impl Rewriter<'_> {
 /// Rewrites two forms the front end refuses, wherever a program writes them. `extern { .. }`
 /// becomes the `extern "C" { .. }` it abbreviates. `#[no_mangle]` leaves a function with the
 /// Rust ABI, which no other language can call.
-fn normalize_exports(text: &str) -> Result<String, String> {
+fn normalize_exports(text: String) -> Result<String, String> {
     if !text.contains("no_mangle") && !text.contains("extern") {
-        return Ok(text.to_string());
+        return Ok(text);
     }
-    let tokens = Tokens::lex(text)?;
+    let tokens = Tokens::lex(&text)?;
     let mut edits = Vec::new();
     for index in 0..tokens.len() {
         if tokens.is_ident(index, "extern") && tokens.kind(index + 1) == Some(Kind::Open(b'{')) {
@@ -1677,7 +1677,10 @@ fn normalize_exports(text: &str) -> Result<String, String> {
             edits.push((tokens.list[index].start, tokens.list[index + 3].end, String::new()));
         }
     }
-    Ok(apply(text, edits))
+    if edits.is_empty() {
+        return Ok(text);
+    }
+    Ok(apply(&text, edits))
 }
 
 #[cfg(test)]
@@ -1878,7 +1881,7 @@ fn f() {}
     #[test]
     fn normalizes_exports_by_token() {
         let input = "extern {\n    fn c();\n}\n#[no_mangle]\n#[inline(never)]\npub(crate) unsafe fn hot() {}\n#[no_mangle]\npub extern \"C\" fn kept() {}\n";
-        let out = normalize_exports(input).unwrap();
+        let out = normalize_exports(input.to_string()).unwrap();
         assert_eq!(out, "extern \"C\" {\n    fn c();\n}\n\n#[inline(never)]\npub(crate) unsafe fn hot() {}\n#[no_mangle]\npub extern \"C\" fn kept() {}\n");
     }
 }
