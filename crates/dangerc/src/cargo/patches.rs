@@ -118,7 +118,11 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tower-http", &["0.6.10", "0.6.11", "0.6.8"]),
     ("tract-core", &["0.23.8"]),
     ("tract-data", &["0.23.8"]),
+    ("tract-hir", &["0.23.8"]),
     ("tract-linalg", &["0.23.8"]),
+    ("tract-nnef", &["0.23.8"]),
+    ("tract-onnx", &["0.23.8"]),
+    ("tract-onnx-opl", &["0.23.8"]),
     ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tungstenite", &["0.26.2"]),
@@ -4515,8 +4519,13 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
             "dyn_clone::clone_box(&*self.format)",
             "dyn_clone::clone_box(self.values[0].exotic_fact())",
+            "impl Eq for dyn Lut {}",
         ],
         replacements: &[
+            (
+                "impl Eq for dyn Lut {}",
+                "impl Eq for dyn Lut {}\nimpl PartialEq for Box<dyn Lut> { fn eq(&self, other: &Self) -> bool { self.table() == other.table() } }",
+            ),
             (
                 "pub struct ScratchSpaceImpl<TI: LADatum> {",
                 "pub struct ScratchSpaceImpl<TI> {",
@@ -4565,6 +4574,20 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "pub struct ModelPatch<F, O>",
             "pub struct SimplePlan<F, O>",
             "pub struct SimpleState<F, O>",
+            "pub struct Node<F: Fact, O>",
+            "type Param: ?Sized;",
+            "type Param = [usize];",
+            "inventory::iter::<",
+            "TypedOp::declutter_with_session",
+            "conflicting with {previous:?}.",
+            "output.slice_mut(slice_info.as_ref()).assign(&input);",
+            "pub struct BaseDataShape<D, S>",
+            "std::mem::transmute(Cow::Borrowed(c))",
+            "n.name != *prefix",
+            "n.name == *name",
+            "<Graph<F, O>>::is_source(",
+            "dyn_clone::clone_box(",
+            "clone_box(*p)",
         ],
         replacements: &[
             (
@@ -4573,19 +4596,182 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "pub struct Graph<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: fmt::Debug + fmt::Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
-                "pub struct Graph<F, O>\nwhere\n    F: Fact + Clone + 'static,",
+                "pub struct Graph<F, O>",
             ),
             (
                 "pub struct ModelPatch<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Display + Debug + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
-                "pub struct ModelPatch<F, O>\nwhere\n    F: Fact + Clone + 'static,",
+                "pub struct ModelPatch<F, O>",
             ),
             (
                 "pub struct SimplePlan<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Debug + Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
-                "pub struct SimplePlan<F, O>\nwhere\n    F: Fact + Clone + 'static,",
+                "pub struct SimplePlan<F, O>",
             ),
             (
                 "pub struct SimpleState<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Debug + Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
-                "pub struct SimpleState<F, O>\nwhere\n    F: Fact + Clone + 'static,",
+                "pub struct SimpleState<F, O>",
+            ),
+            ("pub struct Node<F: Fact, O>", "pub struct Node<F, O>"),
+            ("pub struct Outlet<F: Fact>", "pub struct Outlet<F>"),
+            (
+                "impl<F: Fact> fmt::Debug for Outlet<F>",
+                "impl<F: fmt::Debug> fmt::Debug for Outlet<F>",
+            ),
+            (
+                "    pub fn new_with_options(",
+                "    pub fn build_arc(model: Arc<Graph<F, O>>, options: &RunOptions) -> TractResult<Arc<SimplePlan<F, O>>> {\n        Self::build(model, options).map(Arc::new)\n    }\n    pub fn new_with_options(",
+            ),
+            (
+                "crate::plan::SimplePlan::new_with_options(self, options)",
+                "crate::plan::SimplePlan::build_arc(Arc::new(self), options)",
+            ),
+            (
+                "    type Param: ?Sized;\n    fn resolve(&self, param: &Self::Param) -> TractResult<Concrete>;",
+                "    fn resolve(&self, param: &[usize]) -> TractResult<Concrete>;",
+            ),
+            (
+                "pub fn into_concrete(self, param: &S::Param) -> TractResult<Self>",
+                "pub fn into_concrete(self, param: &[usize]) -> TractResult<Self>",
+            ),
+            (
+                "pub fn to_concrete(&self, param: &S::Param) -> TractResult<Cow<'_, C>>",
+                "pub fn to_concrete(&self, param: &[usize]) -> TractResult<Cow<'_, C>>",
+            ),
+            ("Option<&S::Param>", "Option<&[usize]>"),
+            ("    type Param = [usize];\n", ""),
+            (
+                "inventory::iter::<InventorizedRuntime>()",
+                "inventory::iter::<InventorizedRuntime>.into_iter()",
+            ),
+            (
+                "inventory::iter::<ModelTransformFactory>()",
+                "inventory::iter::<ModelTransformFactory>.into_iter()",
+            ),
+            (
+                "TypedOp::declutter_with_session",
+                "|op, s, m, n| op.declutter_with_session(s, m, n)",
+            ),
+            (
+                "\"         {wire:?} {op:?} change on {outlet_group:?} conflicting with {previous:?}. Blocked.\"",
+                "\"         {wire:?} {op:?} change on {outlet_group:?} conflicting with {:?}. Blocked.\", previous.get()",
+            ),
+            (
+                "output.slice_mut(slice_info.as_ref()).assign(&input);",
+                "output.slice_mut(slice_info).assign(&input);",
+            ),
+            (
+                "pub struct BaseDataShape<D, S>\nwhere\n    D: DimLike,\n    S: AsRef<[D]> + fmt::Debug,",
+                "pub struct BaseDataShape<D, S>",
+            ),
+            (
+                "std::mem::transmute(Cow::Borrowed(c))",
+                "std::mem::transmute::<Cow<'_, TVec<usize>>, Cow<'_, TVec<isize>>>(Cow::Borrowed(c))",
+            ),
+            ("n.name != *prefix", "n.name.as_str() != prefix"),
+            ("n.name == *name", "n.name.as_str() == name"),
+            (
+                "<Graph<F, O>>::is_source(",
+                "<Graph<F, O> as SpecialOps<F, O>>::is_source(",
+            ),
+            (
+                "dyn_clone::clone_box(&*mmm.packings()[packing].1)",
+                "mmm.packings()[packing].1.clone()",
+            ),
+            (
+                "dyn_clone::clone_box(self.geometry.out_format())",
+                "{ let __v: &dyn tract_linalg::mmm::MMMInputFormat = self.geometry.out_format(); let mut __fp: *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static) = __v as *const dyn tract_linalg::mmm::MMMInputFormat as *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
+            ),
+            (
+                "dyn_clone::clone_box(bqs.format())",
+                "{ let __v: &dyn tract_linalg::block_quant::BlockQuant = bqs.format(); let mut __fp: *mut (dyn tract_linalg::block_quant::BlockQuant + 'static) = __v as *const dyn tract_linalg::block_quant::BlockQuant as *mut (dyn tract_linalg::block_quant::BlockQuant + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
+            ),
+            (
+                "clone_box(*p)",
+                "{ let __v: &dyn tract_linalg::mmm::MMMInputFormat = *p; let mut __fp: *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static) = __v as *const dyn tract_linalg::mmm::MMMInputFormat as *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
+            ),
+            (
+                "dyn_clone::clone_box(konst.try_storage_as::<PackedMatrixStorage>()?.value())",
+                "{ let __v: &dyn tract_linalg::mmm::MMMInputValue = konst.try_storage_as::<PackedMatrixStorage>()?.value(); let mut __fp: *mut (dyn tract_linalg::mmm::MMMInputValue + 'static) = __v as *const dyn tract_linalg::mmm::MMMInputValue as *mut (dyn tract_linalg::mmm::MMMInputValue + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
+            ),
+            (
+                "dyn_clone::clone_box(format)",
+                "{ let __v: &dyn tract_linalg::mmm::MMMInputFormat = format; let mut __fp: *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static) = __v as *const dyn tract_linalg::mmm::MMMInputFormat as *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
+            ),
+        ],
+    },
+    CrateRewrite {
+        package: "tract-nnef",
+        markers: &[
+            "map(tag(\"complex\"), |_| TypeName::Complex),",
+            "std::mem::size_of_val(ew) == 0",
+            "named_args.push((name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
+            "tract_core::dyn_clone::clone_box(bqs.format())",
+        ],
+        replacements: &[
+            (
+                "        #[cfg(feature = \"complex\")]\n        map(tag(\"complex\"), |_| TypeName::Complex),\n",
+                "",
+            ),
+            ("assert!(std::mem::size_of_val(ew) == 0);\n", ""),
+            ("if std::mem::size_of_val(op.0.as_ref()) == 0 {", "if true {"),
+            (
+                "clone_box(ew)",
+                "{ let __v: &dyn ElementWiseMiniOp = ew; let mut __fp: *mut (dyn ElementWiseMiniOp + 'static) = __v as *const dyn ElementWiseMiniOp as *mut (dyn ElementWiseMiniOp + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = tract_core::dyn_clone::DynClone::__clone_box(__v, tract_core::dyn_clone::__private::Private); Box::from_raw(__fp) } }",
+            ),
+            (
+                "clone_box(op)",
+                "{ let __v: &dyn BinMiniOp = op; let mut __fp: *mut (dyn BinMiniOp + 'static) = __v as *const dyn BinMiniOp as *mut (dyn BinMiniOp + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = tract_core::dyn_clone::DynClone::__clone_box(__v, tract_core::dyn_clone::__private::Private); Box::from_raw(__fp) } }",
+            ),
+            (
+                "named_args.push((name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
+                "named_args.push((*name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
+            ),
+            (
+                "tract_core::dyn_clone::clone_box(bqs.format())",
+                "{ let __v: &dyn tract_core::tract_linalg::block_quant::BlockQuant = bqs.format(); let mut __fp: *mut (dyn tract_core::tract_linalg::block_quant::BlockQuant + 'static) = __v as *const dyn tract_core::tract_linalg::block_quant::BlockQuant as *mut (dyn tract_core::tract_linalg::block_quant::BlockQuant + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = tract_core::dyn_clone::DynClone::__clone_box(__v, tract_core::dyn_clone::__private::Private); Box::from_raw(__fp) } }",
+            ),
+        ],
+    },
+    CrateRewrite {
+        package: "tract-hir",
+        markers: &[
+            "tract_core::dyn_clone::clone_box(it.as_ref())",
+            "let cache = &mut *self.0.as_ptr();",
+        ],
+        replacements: &[
+            ("tract_core::dyn_clone::clone_box(it.as_ref())", "it.clone()"),
+            (
+                "            let cache = &mut *self.0.as_ptr();\n            cache.entry(index).or_insert_with(|| Box::new(default()))",
+                "            let mut guard = self.0.borrow_mut();\n            let ptr: *const V = &**guard.entry(index).or_insert_with(|| Box::new(default()));\n            drop(guard);\n            &*ptr",
+            ),
+        ],
+    },
+    CrateRewrite {
+        package: "tract-onnx-opl",
+        markers: &["self.ensemble.eval(input)?;"],
+        replacements: &[(
+            "self.ensemble.eval(input)?;",
+            "self.ensemble.eval::<_, f32>(input)?;",
+        )],
+    },
+    CrateRewrite {
+        package: "tract-onnx",
+        markers: &["pub trait AttrTVecType<'a>: 'a + Sized {"],
+        replacements: &[
+            (
+                "-> TractResult<Option<TVec<Self>>>",
+                "-> TractResult<Option<Vec<Self>>>",
+            ),
+            (
+                "        T::get_attr_opt_slice(node, name)?.and_ok(Into::into)",
+                "        Ok(T::get_attr_opt_slice(node, name)?.map(|s| s.to_vec()))",
+            ),
+            (
+                "    pub fn get_attr_opt_tvec<'a, T>(&'a self, name: &str) -> TractResult<Option<TVec<T>>>\n    where\n        T: AttrTVecType<'a>,\n    {\n        T::get_attr_opt_tvec(self, name)\n    }",
+                "    pub fn get_attr_opt_tvec<'a, T>(&'a self, name: &str) -> TractResult<Option<TVec<T>>>\n    where\n        T: AttrTVecType<'a>,\n    {\n        Ok(T::get_attr_opt_tvec(self, name)?.map(TVec::from_vec))\n    }",
+            ),
+            (
+                "check_int(node, name, int, true)",
+                "check_int::<Self>(node, name, int, true)",
             ),
         ],
     },
