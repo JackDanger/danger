@@ -2484,7 +2484,6 @@ fn parse_borrow_query_bounds(
 ) -> Option<(String, bool)> {
     let mut key_ty: Option<String> = None;
     let mut has_ord = false;
-    let mut has_hash = false;
     let mut has_eq = false;
     let mut has_maybe_sized = false;
     if let Some((is, ie)) = inline_bounds {
@@ -2500,9 +2499,8 @@ fn parse_borrow_query_bounds(
                 }
                 match segs.last().copied() {
                     Some("Ord") => has_ord = true,
-                    Some("Hash") => has_hash = true,
                     Some("Eq") => has_eq = true,
-                    Some("PartialEq" | "PartialOrd") => {}
+                    Some("Hash" | "PartialEq" | "PartialOrd") => {}
                     _ => return None,
                 }
             } else {
@@ -2545,9 +2543,8 @@ fn parse_borrow_query_bounds(
                     }
                     match segs.last().copied() {
                         Some("Ord") => has_ord = true,
-                        Some("Hash") => has_hash = true,
                         Some("Eq") => has_eq = true,
-                        Some("PartialEq" | "PartialOrd") => {}
+                        Some("Hash" | "PartialEq" | "PartialOrd") => {}
                         _ => return None,
                     }
                 } else {
@@ -2572,7 +2569,7 @@ fn parse_borrow_query_bounds(
             key_ty = Some(tokens.slice(s, colon - 1).trim().to_string());
         }
     }
-    if has_maybe_sized && (has_ord || (has_hash && has_eq)) {
+    if has_maybe_sized && (has_ord || has_eq) {
         Some((key_ty?, has_ord))
     } else {
         None
