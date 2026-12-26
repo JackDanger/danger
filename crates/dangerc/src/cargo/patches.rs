@@ -3900,7 +3900,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "$crate::clone_box(&**self)",
-                "{\n                    let mut fat_ptr = (&**self) as *const _;\n                    unsafe {\n                        let data_ptr = core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ();\n                        *data_ptr = $crate::DynClone::__clone_box(&**self, $crate::__private::Private);\n                        $crate::__private::Box::from_raw(fat_ptr as *mut _)\n                    }\n                }",
+                "{\n                    let mut fat_ptr = (&**self) as *const _ as *mut _;\n                    unsafe {\n                        let data_ptr = core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ();\n                        *data_ptr = $crate::DynClone::__clone_box(&**self, $crate::__private::Private);\n                        Self::from_raw(fat_ptr)\n                    }\n                }",
             ),
             (
                 "    impl Sealed for str {}\n    impl<T: Clone> Sealed for [T] {}",
