@@ -63,6 +63,12 @@ Where one does not hold yet, the gap is a request below.
 
 ### Every architecture
 
+- **Share stack slots in the ARM64 back end.** `compile_function` in `backend/arm64/src/emit.rt` gives
+  each local variable its own slot, so frames of the compiler average 2.5 KB and reach 377 KB. A
+  recursive program runs out of stack far sooner than on x86-64. Done when `tools/stack-depth` bounds
+  the ARM64 compiler too.
+- **Say why an ARM64 program stopped.** Running out of stack, an overflow and a panic all end in a bare
+  `Trace/breakpoint trap`. Done when each prints its reason, as on x86-64.
 - **Run on real ARM hardware.** AArch64 output has run only under `qemu`, which orders memory as
   x86-64 does, so no test has seen ARM's weaker ordering (`docs/power.md`).
 - **More targets.** Only x86-64 and AArch64 are supported. Name what a new target must supply, then
