@@ -1121,9 +1121,73 @@ impl Rewriter<'_> {
                         return Some((root + 6, String::new()));
                     }
                 }
+                if matches!(name, "super" | "crate" | "self")
+                    && tokens.is_path_separator(root + 1)
+                    && tokens.kind(root + 3) == Some(Kind::Open(b'{'))
+                {
+                    let open = root + 3;
+                    let close = tokens.partner[open];
+                    if tokens.is_punct(close + 1, b';') {
+                        if let Some(filtered) = self.strip_proc_macro_use_group(tokens, index, open, close) {
+                            return Some((close + 1, filtered));
+                        }
+                    }
+                }
             }
         }
         None
+    }
+
+    fn strip_proc_macro_use_group(
+        &self,
+        tokens: &Tokens,
+        start: usize,
+        open: usize,
+        close: usize,
+    ) -> Option<String> {
+        let mut kept: Vec<&str> = Vec::new();
+        let mut removed = false;
+        let mut cursor = open + 1;
+        while cursor < close {
+            let item_start = cursor;
+            let mut depth = 0usize;
+            while cursor < close {
+                match tokens.kind(cursor) {
+                    Some(Kind::Open(_)) => depth += 1,
+                    Some(Kind::Close(_)) => depth = depth.saturating_sub(1),
+                    Some(Kind::Punct(b',')) if depth == 0 => break,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if item_start < cursor {
+                let single_ident = item_start + 1 == cursor && tokens.kind(item_start) == Some(Kind::Ident);
+                if single_ident {
+                    let ident = tokens.spelling(item_start).trim_start_matches("r#");
+                    if !matches!(ident, "paste" | "pastey") && self.is_direct_proc_macro(ident) {
+                        removed = true;
+                        if cursor < close {
+                            cursor += 1;
+                        }
+                        continue;
+                    }
+                }
+                let slice_start = tokens.list[item_start].start;
+                let slice_end = tokens.list[cursor - 1].end;
+                kept.push(&tokens.text[slice_start..slice_end]);
+            }
+            if cursor < close {
+                cursor += 1;
+            }
+        }
+        if !removed {
+            return None;
+        }
+        if kept.is_empty() {
+            return Some(String::new());
+        }
+        let prefix = &tokens.text[tokens.list[start].start..tokens.list[open].start];
+        Some(format!("{prefix}{{{}}};", kept.join(", ")))
     }
 
     fn is_direct_proc_macro(&self, name: &str) -> bool {
@@ -1680,6 +1744,7 @@ mod tests {
     fn strips_proc_macro_extern_crate_and_use_reexports() {
         let mut scope = Scope::default();
         scope.reach.insert("serde_derive".to_string(), vec![(0, "serde_derive-1".to_string())]);
+        scope.reach.insert("async_trait".to_string(), vec![(0, "async_trait-0.1".to_string())]);
         scope.reach.insert("serde_core".to_string(), vec![(1, "serde_derive-1".to_string())]);
         let macros = HashMap::new();
         let mut expanders = HashMap::new();
@@ -1693,10 +1758,13 @@ extern crate serde_derive;
 pub use serde_derive::{Deserialize, Serialize};
 
 use ::serde_derive::Serialize as _;
+use super::{async_trait, Bytes, HttpClient};
 pub use serde_core::{Deserialize, Serialize};
 "#;
         let rewritten = rewriter.file(input, Path::new(".")).unwrap();
         assert!(!rewritten.contains("serde_derive"), "proc-macro reference remained:\n{rewritten}");
+        assert!(!rewritten.contains("async_trait"), "proc-macro group entry remained:\n{rewritten}");
+        assert!(rewritten.contains("use super::{Bytes, HttpClient};"), "sibling imports were lost:\n{rewritten}");
         assert!(rewritten.contains("pub use serde_core::{Deserialize, Serialize};"), "normal crate use was stripped:\n{rewritten}");
     }
 

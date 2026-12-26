@@ -69,7 +69,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
     ("objc2-core-foundation", &["0.3.2"]),
-    ("opentelemetry-http", &["0.32.0"]),
     ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
     ("phf_shared", &["0.11.3", "0.12.1", "0.13.1"]),
     ("potential_utf", &["0.1.4", "0.1.5", "0.1.6"]),
@@ -291,7 +290,6 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("(**self).as_ref()")
             && !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
-            && !text.contains("#[unsafe_target_feature(")
             && !text.contains("type Owned: OwnedToRef<Borrowed<'a> = Self>")
             && !text.contains("pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q)")
             && !text.contains("BitError: ParserError<Bits<Input>>,")
@@ -318,7 +316,6 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             "        assert_eq!(\n            version_needed,\n            Vec::<&str>::new(),",
             "        assert!(\n            version_needed.is_empty(),",
         ),
-        ("#[unsafe_target_feature(\"avx2\")]\n", ""),
         (
             "    type Owned: OwnedToRef<Borrowed<'a> = Self>\n    where\n        Self: 'a;",
             "    type Owned: OwnedToRef<Borrowed<'a> = Self>;",
@@ -2266,14 +2263,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     );
             }
         }
-        "opentelemetry-http" => {
-            if out.contains("use super::{async_trait, Bytes, HttpClient, HttpError, Request, Response};") {
-                out = out.replace(
-                    "use super::{async_trait, Bytes, HttpClient, HttpError, Request, Response};",
-                    "use super::{Bytes, HttpClient, HttpError, Request, Response};",
-                );
-            }
-        }
         "opentelemetry_sdk" => {
             if out.contains("builder.description,") && out.contains("builder.unit,") && out.contains("InstrumentKind::") {
                 out = out
@@ -2768,12 +2757,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tracing-subscriber" => {
-            if out.contains("use thread_local::ThreadLocal;") && out.contains("use std::thread_local;") {
-                out = out.replace(
-                    "use thread_local::ThreadLocal;",
-                    "use ::thread_local::ThreadLocal;",
-                );
-            }
             if out.contains("macro_rules! filter_impl_body") || out.contains("macro_rules! layer_impl_body") {
                 out = out
                     .replace("self.deref().", "(**self).")
