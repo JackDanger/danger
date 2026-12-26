@@ -24,10 +24,8 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("cbc", &["0.1.2"]),
     ("chacha20", &["0.10.0", "0.10.2"]),
     ("chrono-tz", &["0.10.4"]),
-    ("cipher", &["0.4.4"]),
     ("clap_builder", &["4.5.60", "4.6.0", "4.6.7"]),
     ("cmov", &["0.5.4"]),
-    ("cron", &["0.12.1"]),
     ("ctutils", &["0.4.2", "0.4.3"]),
     ("deadpool-postgres", &["0.14.2"]),
     ("der", &["0.7.10"]),
@@ -74,10 +72,8 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
-    ("num-rational", &["0.4.2"]),
     ("objc2-core-foundation", &["0.3.2"]),
     ("opentelemetry-http", &["0.32.0"]),
-    ("opentelemetry-proto", &["0.32.0", "0.33.1"]),
     ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
     ("phf_shared", &["0.11.3", "0.12.1", "0.13.1"]),
     ("potential_utf", &["0.1.4", "0.1.5", "0.1.6"]),
@@ -118,12 +114,10 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tract-onnx-opl", &["0.23.8"]),
     ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
-    ("tungstenite", &["0.26.2"]),
     ("typeid", &["1.0.3"]),
     ("unicode-bidi", &["0.3.18"]),
     ("unicode-segmentation", &["1.13.2", "1.13.3", "1.14.0"]),
     ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
-    ("url", &["2.5.8"]),
     ("winnow", &["0.7.14", "0.7.15", "1.0.2", "1.0.4"]),
     ("x509-cert", &["0.2.5"]),
     ("xml5ever", &["0.35.0", "0.38.0"]),
@@ -1980,12 +1974,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 "    // === entry ===\n    ($fields:expr, $($kvs:tt)+) => {\n        $fields.value_set_all($crate::valueset_all!(\n            @ { },\n            $($kvs)+\n        ))\n    };\n    ($fields:expr,) => {\n        $fields.value_set_all(&[])\n    };",
             );
     }
-    if matches!(package, "tungstenite") && out.contains("let headers = HeaderMap::from_httparse(raw.headers)?;") {
-        out = out.replace(
-            "let headers = HeaderMap::from_httparse(raw.headers)?;",
-            "let headers = HeaderMap::from_httparse(&*raw.headers)?;",
-        );
-    }
     if matches!(package, "axum-core" | "tower-http") && out.contains("body_from_impl!(std::borrow::Cow<'static, [u8]>);") {
         out = out
             .replace(
@@ -2122,9 +2110,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             "impl std::fmt::Debug for ManagedAgentGraph {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.debug_struct(\"ManagedAgentGraph\").finish_non_exhaustive()\n    }\n}\n#[derive(Clone)]\npub struct ManagedAgentGraph",
         );
     }
-    if matches!(package, "cron") && out.contains("ToOwned::to_owned,") && out.contains("cron") {
-        out = out.replace("ToOwned::to_owned,", "|s: &str| s.to_owned(),");
-    }
     if matches!(package, "hashlink") && out.contains("union Links<K, V> {\n    value: ValueLinks<K, V>,\n    free: FreeLink<K, V>,\n}") {
         out = out
             .replace(
@@ -2175,12 +2160,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out.replace_range(i1..i2, "");
             }
         }
-    }
-    if matches!(package, "cipher") && out.contains("pub trait Counter:\n    TryFrom<i32>") {
-        out = out.replace(
-            "pub trait Counter:\n    TryFrom<i32>\n    + TryFrom<u32>\n    + TryFrom<u64>\n    + TryFrom<u128>\n    + TryFrom<usize>\n    + TryInto<i32>\n    + TryInto<u32>\n    + TryInto<u64>\n    + TryInto<u128>\n    + TryInto<usize>\n{\n}",
-            "pub trait Counter:\n    TryFrom<i32>\n    + TryFrom<u32>\n    + TryFrom<u64>\n    + TryFrom<u128>\n    + TryFrom<usize>\n    + TryInto<i32>\n    + TryInto<u32>\n    + TryInto<u64>\n    + TryInto<u128>\n    + TryInto<usize>\nwhere\n    <Self as TryFrom<i32>>::Error: Drop,\n    <Self as TryFrom<u32>>::Error: Drop,\n    <Self as TryFrom<u64>>::Error: Drop,\n    <Self as TryFrom<u128>>::Error: Drop,\n    <Self as TryFrom<usize>>::Error: Drop,\n    <Self as TryInto<i32>>::Error: Drop,\n    <Self as TryInto<u32>>::Error: Drop,\n    <Self as TryInto<u64>>::Error: Drop,\n    <Self as TryInto<u128>>::Error: Drop,\n    <Self as TryInto<usize>>::Error: Drop,\n{\n}",
-        );
     }
     if matches!(package, "cbc") && out.contains("impl<'a, BS, BK> BlockBackend for Backend<'a, BS, BK>") {
         if let Some(i1) = out.find("    #[inline(always)]\n    fn proc_par_blocks(") {
@@ -2327,12 +2306,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         out = out.replace(
             "    let phantom_data = PhantomData::<T>;\n    NonStaticAny::get_type_id(unsafe {\n        mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)\n    })",
             "    let _ = PhantomData::<T>;\n    TypeId::of::<()>()",
-        );
-    }
-    if matches!(package, "num-rational") && out.contains("recurse(&self.numer, &self.denom, state);") {
-        out = out.replace(
-            "        recurse(&self.numer, &self.denom, state);\n\n        fn recurse<T: Integer + Hash, H: Hasher>(numer: &T, denom: &T, state: &mut H) {\n            if !denom.is_zero() {\n                let (int, rem) = numer.div_mod_floor(denom);\n                int.hash(state);\n                recurse(denom, &rem, state);\n            } else {\n                denom.hash(state);\n            }\n        }",
-            "        let mut numer = self.numer.clone();\n        let mut denom = self.denom.clone();\n        while !denom.is_zero() {\n            let (int, rem) = numer.div_mod_floor(&denom);\n            int.hash(state);\n            numer = denom;\n            denom = rem;\n        }\n        denom.hash(state);",
         );
     }
     if matches!(package, "num-bigint") && out.contains("impl num_traits::FromBytes for BigInt {") {
@@ -2487,9 +2460,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 "state.d = add_pos(m, sd.to_lanes()[0], 4).into();",
                 "let [sd0, ..] = sd.to_lanes();\n    state.d = add_pos(m, m.unpack(sd0.into()), 4).into();",
             );
-    }
-    if matches!(package, "opentelemetry-proto") && out.contains(".map(ToOwned::to_owned)") && out.contains("opentelemetry") {
-        out = out.replace(".map(ToOwned::to_owned)", ".map(|s| s.to_owned())");
     }
     if matches!(package, "refinery-core") && out.contains("use thiserror::Error as TError;") {
         out = out.replace("use thiserror::Error as TError;", "");
@@ -3343,12 +3313,6 @@ macro_rules! cryptocorrosion_derive_traits {
         out = out.replace(
             "impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}",
             "",
-        );
-    }
-    if matches!(package, "url") && out.contains("#[cfg_attr(not(windows), allow(dead_code))]\nfn path_to_file_url_segments_windows(") {
-        out = out.replace(
-            "#[cfg_attr(not(windows), allow(dead_code))]\nfn path_to_file_url_segments_windows(",
-            "#[cfg(windows)]\nfn path_to_file_url_segments_windows(",
         );
     }
     if matches!(package, "icu_normalizer") && out.contains("impl Uts46MapperBorrowed<'_> {")
