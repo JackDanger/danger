@@ -157,7 +157,7 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = match package {
         "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
         "iced-x86" => rewrite_iced_decoder(text),
-        "clap_builder" => rewrite_clap_partial_eq(rewrite_clap_flatten(text)),
+        "clap_builder" => rewrite_clap_partial_eq(text),
         "winnow" => rewrite_winnow_bits_trace(rewrite_clap_partial_eq(text)),
         "hcl-edit" | "indexmap" => rewrite_hcl_edit(text),
         "generic-array" => rewrite_generic_array_functional(text),
@@ -234,40 +234,6 @@ fn rewrite_iced_decoder(text: String) -> String {
             "let read_op_mem_fns = [",
             "let read_op_mem_fns: [fn(&mut Instruction, &mut Decoder<'a>) -> bool; 0x18] = [",
         );
-    }
-    text
-}
-
-fn rewrite_clap_flatten(mut text: String) -> String {
-    if !text.contains("Flatten<") {
-        return text;
-    }
-    let replacements = [
-        (
-            "Flatten<std::vec::IntoIter<Vec<AnyValue>>>",
-            "Flatten<std::vec::IntoIter<Vec<AnyValue>>, std::vec::IntoIter<AnyValue>>",
-        ),
-        (
-            "Flatten<Iter<'a, Vec<AnyValue>>>",
-            "Flatten<Iter<'a, Vec<AnyValue>>, Iter<'a, AnyValue>>",
-        ),
-        (
-            "Flatten<Iter<'_, Vec<AnyValue>>>",
-            "Flatten<Iter<'_, Vec<AnyValue>>, Iter<'_, AnyValue>>",
-        ),
-        (
-            "Flatten<Iter<'a, Vec<OsString>>>",
-            "Flatten<Iter<'a, Vec<OsString>>, Iter<'a, OsString>>",
-        ),
-        (
-            "Flatten<Iter<'_, Vec<OsString>>>",
-            "Flatten<Iter<'_, Vec<OsString>>, Iter<'_, OsString>>",
-        ),
-    ];
-    for (from, to) in replacements {
-        if text.contains(from) {
-            text = text.replace(from, to);
-        }
     }
     text
 }
