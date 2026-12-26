@@ -119,7 +119,7 @@ danger check --variant reverse_priority
 
 The last command deliberately fails and prints a counterexample. `--module` accepts a full module path, source path or unique short name. A unique `--variant`, `--model` or `--spec` also selects the module. If the selection is ambiguous, use `--module` to choose.
 
-When you configure a Rattle toolchain or build host, Danger uses its MIR explorer by default. This checks modules in the parent crate and can send sources to that host. It requires the [Danger fork](rattle-fork.md). Use it for cross-module calls, Cargo dependencies and Danger operations inside ordinary Rust functions. Specify `--explorer local` for isolated models or `--explorer mir` to require the in-crate check. Danger never retries a failed MIR run with a weaker local check.
+When you configure a Rattle toolchain or build host, Danger uses its MIR explorer by default. That explorer [refuses some passes](explorer.md#passes-the-mir-explorer-cannot-give) that `--explorer local` can give. This checks modules in the parent crate and can send sources to that host. It requires the [Danger fork](rattle-fork.md). Use it for cross-module calls, Cargo dependencies and Danger operations inside ordinary Rust functions. Specify `--explorer local` for isolated models or `--explorer mir` to require the in-crate check. Danger never retries a failed MIR run with a weaker local check.
 
 You can preview the [mixed example](../examples/mixed_cargo) without setting up a host. The other commands require the fork.
 

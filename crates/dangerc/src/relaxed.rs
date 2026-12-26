@@ -103,13 +103,15 @@ fn passed(inv: &Invocation, output: &ExploreOutput) -> bool {
 }
 
 /// Keeps a model's pass only if the explorer saw all that its claims speak of, and the local checker
-/// shows that its weak accesses make no difference.
-pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Source, case: &Case) {
+/// shows that its weak accesses make no difference. `package` is the folder of the model's package.
+pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Source, case: &Case, package: Option<&Path>) {
     if !passed(inv, output) {
         return;
     }
     let mode = if inv.passthrough.iter().any(|a| a == "--fine") { "fine" } else { case.mode };
-    if let Some(withheld) = crate::unseen::withheld(output, &source.program, mode) {
+    let own = source.file.canonicalize().ok();
+    let others: Vec<PathBuf> = package.map(|p| files(&p.join("src"), &["rs", "rt", "dg"])).unwrap_or_default().into_iter().filter(|p| p.canonicalize().ok() != own).collect();
+    if let Some(withheld) = crate::unseen::withheld(output, &source.program, &source.text, mode, &others) {
         return withhold(output, &withheld);
     }
     if case.spec.is_some() {
@@ -185,6 +187,10 @@ fn weak_source(sources: &[PathBuf]) -> Option<&PathBuf> {
 
 /// The package's own Rust and Rattle sources.
 pub(crate) fn sources(folder: &Path) -> Vec<PathBuf> {
+    files(folder, &["rs", "rt"])
+}
+
+fn files(folder: &Path, kinds: &[&str]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut folders = vec![folder.to_owned()];
     while let Some(folder) = folders.pop() {
@@ -192,7 +198,7 @@ pub(crate) fn sources(folder: &Path) -> Vec<PathBuf> {
             let path = entry.path();
             if path.is_dir() && !path.is_symlink() {
                 folders.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs" || e == "rt") {
+            } else if path.extension().is_some_and(|e| kinds.iter().any(|k| e == *k)) {
                 found.push(path);
             }
         }

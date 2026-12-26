@@ -382,6 +382,7 @@ impl Analysis {
             program.apply_model(inv.model.as_deref()).map_err(locate)?;
             if inv.prove {
                 crate::sema::analyze(&program).map_err(locate)?;
+                source.shows_its_state()?;
                 inputs.push((source.file.clone(), source.text.clone()));
             }
             prepared.push((name, source, program));

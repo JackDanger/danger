@@ -645,12 +645,18 @@ exit 3, where it does not see every state that a claim speaks of:
 - **A claim that reads a process's local.** The explorer records a local together with the process's
   next operation, in coarse and fine steps alike. After `store x = 1; a = 2; store x = 0;` it never
   sees `a == 2` with `x == 1`.
-- **`aux` code behind a `lock` region, in coarse steps.** Another process may take the lock before that
-  code runs. A toolchain whose report says `` `aux` code behind an unlock starts a step `` keeps its
-  pass; one without that line runs the code in the step of the release.
+- **`aux` code before a process's first operation, or behind the release of a lock, in coarse steps.**
+  Another process may run before or after that code, which runs in one step with the operation beside it.
+- **A `Mutex` or another lock of the standard library that Rust code takes, in coarse steps.** It can be
+  in the model, in another file of its package or in a dependency that the model calls. Everything around
+  it runs in one step, up to the next operation of the model itself.
 
-Check such a program without `--explorer mir`. If only the MIR explorer can check it, use `--fine` for
-the lock, and let the claim read `aux` state instead of the local.
+A toolchain whose report says `claims see what a process does between its operations` has neither of
+the last two gaps, and keeps its pass.
+
+Both hold for the models of a Cargo package, which go to the MIR explorer by default once a toolchain
+or a build host is configured. The `next:` line names the way to a verdict: `--explorer local`, or, for
+a model that needs its package, `--fine` for the lock and `aux` state in place of the local.
 
 ## Relaxed accesses
 

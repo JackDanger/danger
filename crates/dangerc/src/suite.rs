@@ -111,7 +111,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
             continue;
         }
         let program = cargo::prepare_check(inv, &manifest, Some(&module), false)?;
-        report.batch(Some(label), &cases, || judged(program.run_cases(&cases)?, inv, &source, &cases))?;
+        report.batch(Some(label), &cases, || judged(program.run_cases(&cases)?, inv, &source, &cases, manifest.parent()))?;
     }
     Ok(report.finish())
 }
@@ -219,7 +219,7 @@ fn file_cases(
             passthrough: &inv.passthrough,
             stream: false,
         };
-        return report.batch(module, &cases, || judged(program.run_cases(&cases)?, inv, source, &cases));
+        return report.batch(module, &cases, || judged(program.run_cases(&cases)?, inv, source, &cases, None));
     }
     let mut weak = false;
     let mut previous: Option<&Case> = None;
@@ -253,9 +253,10 @@ fn judged(
     inv: &Invocation,
     source: &Source,
     cases: &[Case],
+    package: Option<&Path>,
 ) -> Result<crate::backend::CheckResults, String> {
     for ((output, _), case) in results.iter_mut().zip(cases) {
-        relaxed::judge(output, inv, source, case);
+        relaxed::judge(output, inv, source, case, package);
         search::mir(output, inv, Some((source, case)));
         if let (Some(report), Verdict::Proved { .. }) = (&mut output.report, &case.expected) {
             report.proved(&proofs(source, inv, case)?);

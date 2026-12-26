@@ -17,7 +17,8 @@ python3 danger/scripts/roundtrip.py target/release/gzippy
 On gzippy's `main`, `danger check` type-checks the Rust package. On
 `danger`, it finds five models in the source tree. A fresh install
 explores their default schedules locally. If you configured Rattle or a
-build host, Danger uses the MIR explorer inside the package by default.
+build host, Danger uses the MIR explorer inside the package by default, which
+[refuses some passes](explorer.md#passes-the-mir-explorer-cannot-give).
 Run `danger check --explorer local` and `danger test --explorer local`
 to reproduce the isolated checks below without building the package.
 Run `danger check --cargo` to type-check the package separately.

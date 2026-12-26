@@ -91,6 +91,10 @@ Where one does not hold yet, the gap is a request below.
   operation (`note` in `rattle/rattle/library/std/src/danger.rt`), so `--explorer mir` refuses every pass
   of a claim that reads one: `examples/stale_generation.dg` gets no verdict there. Done when a local is
   recorded in the step that changes it, the report says so, and `unseen.rs` keeps the pass.
+- **Check a model whose Rust code keeps state in a `static`.** `danger check`, `test` and `prove` refuse
+  it, and only `--explorer mir --fine` gives a verdict. An atomic `static` could count as `shared` state.
+  Done when the local checker finds the failure in the test
+  `state_that_only_rust_code_knows_is_never_passed_over` in place of refusing the program.
 - **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
   and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
   run per bug there.

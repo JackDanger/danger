@@ -156,6 +156,7 @@ fn answer(request: &Request) -> Result<Answer, String> {
     let mut program = source.program.for_build(Only::Model);
     program.apply_model(request.model.as_deref()).map_err(locate)?;
     crate::sema::analyze(&program).map_err(locate)?;
+    source.shows_its_state()?;
     let mut findings = Vec::new();
     let program = translation_val::discharge(&source.stem, &program, &mut findings);
     if let Some(f) = findings.iter().find(|f| f.severity == Severity::Error) {

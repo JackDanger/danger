@@ -102,7 +102,7 @@ pub(crate) fn check(
         )?;
         let source = load(name, path)?;
         let case = Case::selected(&selected);
-        crate::relaxed::judge(&mut output, &selected, &source, &case);
+        crate::relaxed::judge(&mut output, &selected, &source, &case, manifest.parent());
         crate::relaxed::judge_package(&mut output, &selected, &source, &package_sources(manifest));
         crate::search::mir(&mut output, &selected, Some((&source, &case)));
         crate::prove_into(&mut output, analysis.as_ref());
@@ -121,7 +121,7 @@ pub(crate) fn check(
         return Ok(report.defaults(&modules, analysis.as_ref(), |name, path| {
             let mut output = prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)?;
             let (source, case) = (load(name, path)?, Case::selected(request));
-            crate::relaxed::judge(&mut output, request, &source, &case);
+            crate::relaxed::judge(&mut output, request, &source, &case, manifest.parent());
             crate::relaxed::judge_package(&mut output, request, &source, &package_sources(manifest));
             crate::search::mir(&mut output, request, Some((&source, &case)));
             if let (Some(report), Some(proof)) = (&mut output.report, analysis.as_ref().filter(|a| a.proves())) {

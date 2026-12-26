@@ -12,6 +12,7 @@ mod demo;
 mod formal;
 mod gen;
 mod go;
+mod hidden;
 mod home;
 mod helpers;
 mod inline;
@@ -481,7 +482,15 @@ impl Source {
         )
     }
 
+    /// Fails if the model keeps state that neither the local checker nor a proof would see.
+    fn shows_its_state(&self) -> Result<(), String> {
+        let located = |e: diag::Error| located(&self.display, &self.text, e);
+        let program = helpers::with_sources(&self.program, &self.file).map_err(located)?;
+        hidden::refuse(&program.for_build(ast::Only::Model)).map_err(located)
+    }
+
     fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
+        self.shows_its_state()?;
         self.known_variants(variants)?;
         let target_dir = self.home.work.join("danger-build");
         let bin = format!("{}-{}-check", self.stem, self.key);
@@ -979,7 +988,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
         let mut output = output;
         let case = cli::report::Case::selected(invocation);
-        relaxed::judge(&mut output, invocation, &source, &case);
+        relaxed::judge(&mut output, invocation, &source, &case, None);
         search::mir(&mut output, invocation, Some((&source, &case)));
         prove_into(&mut output, analysis);
         return Ok(cli::report::checked_model(invocation, "mir", output, analysis));

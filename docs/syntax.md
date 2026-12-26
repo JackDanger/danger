@@ -57,6 +57,10 @@ overrides in the model build only. `#[model]` and `#[native]` keep an item, `pro
 one build, for helpers that differ in whole. Bug variants are Cargo-style features, read with
 `cfg!(feature = "..")` and `#[cfg(feature = "..")]`.
 
+A `static` may only hold a value that nobody can change. `danger check` and `danger prove` refuse a
+model whose Rust code has a `static mut`, a thread-local value or a `static` of another type than those
+known to be fixed, such as an atomic or a `Mutex`, since they see only `shared`, `aux` and local state.
+
 **Process modifiers**
 - `daemon`: may block forever, and doesn't count as unfinished.
 - `unfair`: no fairness. The process may stop moving at any time.

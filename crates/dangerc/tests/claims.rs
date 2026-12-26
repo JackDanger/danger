@@ -24,6 +24,21 @@ impl Project {
 
     fn with(&self, source: &str, args: &[&str], env: &[(&str, &str)]) -> Run {
         fs::write(self.0.join("m.dg"), source).unwrap();
+        self.execute(&[&[args[0], "m.dg"], &args[1..]].concat(), env)
+    }
+
+    /// Makes the folder a package whose modules are `files`.
+    fn package(&self, files: &[(&str, &str)]) {
+        fs::create_dir_all(self.0.join("src")).unwrap();
+        fs::write(self.0.join("Cargo.toml"), "[package]\nname = \"small\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n").unwrap();
+        let modules: String = files.iter().map(|(name, _)| format!("mod {name};\n")).collect();
+        fs::write(self.0.join("src/main.rs"), format!("{modules}fn main() {{}}\n")).unwrap();
+        for (name, text) in files {
+            fs::write(self.0.join(format!("src/{name}.dg")), text).unwrap();
+        }
+    }
+
+    fn execute(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
         let out = Command::new(env!("CARGO_BIN_EXE_danger"))
             .current_dir(&self.0)
             .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
@@ -31,8 +46,7 @@ impl Project {
             .env("CARGO_TARGET_DIR", self.0.join("target"))
             .env("CARGO_NET_OFFLINE", "true")
             .envs(env.iter().copied())
-            .args([args[0], "m.dg"])
-            .args(&args[1..])
+            .args(args)
             .output()
             .unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -336,11 +350,11 @@ fn a_pass_of_the_mir_explorer_stands_only_for_what_it_sees() {
     let after = format!("{shared}proc p {{ lock v = m {{ aux {{ flag = true; }} }} aux {{ flag = false; }} }}\ninvariant c: !flag;\n");
     let inside = format!("{shared}proc p {{ lock v = m {{ aux {{ flag = true; }} aux {{ flag = false; }} }} }}\ninvariant c: !flag;\n");
     let local = "shared x: u8 = 0;\nproc p { let a: u8 = 3; store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\n";
-    let (pass, separate) = ("RESULT: PASS, 6 states", "  - `aux` code behind an unlock starts a step\\nRESULT: PASS, 6 states");
+    let (pass, separate) = ("RESULT: PASS, 6 states", "  - claims see what a process does between its operations\\nRESULT: PASS, 6 states");
     for (source, text, args) in [(after.as_str(), pass, &[][..]), (local, pass, &[]), (local, separate, &["--fine"])] {
         let run = said(source, text, 0, &[args, &["--json"]].concat());
         assert_eq!((run.code, run.claim("c").as_str()), (3, "undecided unchecked"), "{source}{}", run.text);
-        assert!(run.text.contains(r#""outcome":"refused""#) && run.text.contains(r#""next":"check again without --explorer mir""#), "{}", run.text);
+        assert!(run.text.contains(r#""outcome":"refused""#) && run.text.contains(r#""next":"check again with --explorer local""#), "{}", run.text);
         let run = said(source, text, 0, args);
         assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && !run.text.contains("RESULT: PASS"), "{}", run.text);
         let broken = said(source, "INVARIANT VIOLATED: `c`\\nRESULT: FAIL, 6 states", 1, &[args, &["--json"]].concat());
@@ -352,6 +366,53 @@ fn a_pass_of_the_mir_explorer_stands_only_for_what_it_sees() {
     }
     let real = p.run(local, &["check", "--json"]);
     assert_eq!(real.claim("c"), "broken broken", "{}", real.text);
+}
+
+/// Two stores to `M` run in one step here, so no engine but the MIR explorer may judge the claim.
+#[test]
+fn state_that_only_rust_code_knows_is_never_passed_over() {
+    let source = "use std::sync::atomic::{AtomicU8, Ordering::SeqCst};\nstatic M: AtomicU8 = AtomicU8::new(0);\nshared x: u8 = 0;\nproc p { M.store(1, SeqCst); M.store(2, SeqCst); }\nproc q { let n: u8 = M.load(SeqCst); store x = n; }\ninvariant c: x != 1;\nexpect [] => pass;\n";
+    let p = Project::new("hidden");
+    for args in [&["check"][..], &["check", "--fine"], &["check", "--prove"], &["test"], &["prove"]] {
+        let run = p.run(source, args);
+        assert!(run.code != 0 && run.text.contains("m.dg:2") && run.text.contains("declare it `shared`") && !run.text.contains("PASS"), "{args:?}: {}", run.text);
+    }
+}
+
+/// A package goes to the MIR explorer without being asked once a build host is configured.
+#[test]
+fn a_package_never_passes_over_what_the_default_explorer_does_not_see() {
+    const AFTER: &str = "shared m: Mutex<u8> = 0;\naux flag: bool = false;\nproc p { lock v = m { aux { flag = true; } } aux { flag = false; } }\ninvariant c: !flag;\nexpect [] => pass;\n";
+    const LOCAL: &str = "shared x: u8 = 0;\nproc p { let a: u8 = 3; store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\nexpect [] => pass;\n";
+    const GATE: &str = "shared m: Mutex<u8> = 0;\npub fn put(n: u8) { lock v = m { *v = n; } }\n";
+    const CALLS: &str = "aux last: u8 = 0;\nproc p { crate::gate::put(1); aux { last = 1; } }\ninvariant c: true;\nexpect [] => pass;\n";
+    const RUST: &str = "static M: std::sync::Mutex<u8> = std::sync::Mutex::new(0);\nshared x: u8 = 0;\nproc p { *M.lock().unwrap() = 1; *M.lock().unwrap() = 2; }\nproc q { let n: u8 = *M.lock().unwrap(); store x = n; }\ninvariant c: x != 1;\nexpect [] => pass;\n";
+    const PLAIN: &str = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant c: x < 2;\nexpect [] => pass;\n";
+    let pass = "cat > /dev/null; printf 'RESULT: PASS, 6 states\\n'";
+    let framed = "cat > /dev/null; printf 'danger-mir-v1 0 0 5 23 0\\nRESULT: PASS, 6 states\\n'";
+    let separate = "cat > /dev/null; printf '  - claims see what a process does between its operations\\nRESULT: PASS, 6 states\\n'";
+    for (label, files, next) in [
+        ("after", &[("model", AFTER)][..], "--explorer local"),
+        ("late", &[("model", LOCAL)], "--explorer local"),
+        ("far", &[("gate", GATE), ("model", CALLS)], "--fine"),
+        ("rust", &[("model", RUST)], "--fine"),
+    ] {
+        let p = Project::new(&format!("package-{label}"));
+        p.package(files);
+        let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", pass)]);
+        assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && run.text.contains(&format!("next: check again with {next}")), "{label}: {}", run.text);
+        let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", framed)]);
+        assert!(run.code != 0 && run.text.contains("expected pass, got refused"), "{label}: {}", run.text);
+        let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", separate)]);
+        assert_eq!(run.code, if label == "late" { 3 } else { 0 }, "{label}: {}", run.text);
+    }
+    let p = Project::new("package-many");
+    p.package(&[("after", AFTER), ("late", LOCAL), ("plain", PLAIN)]);
+    let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", pass)]);
+    assert!(run.code != 0 && run.text.matches("RESULT: REFUSED").count() == 2, "{}", run.text);
+    assert!(run.text.contains("PASS  plain") && !run.text.contains("PASS  after") && !run.text.contains("PASS  late"), "{}", run.text);
+    let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", framed)]);
+    assert!(run.code != 0 && run.text.contains("1 matched, 2 failed"), "{}", run.text);
 }
 
 /// Each program is in a state for one moment that its claim excludes: before a `send` that follows

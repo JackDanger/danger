@@ -59,6 +59,8 @@ struct Placer {
     names: BTreeSet<String>,
     /// The first release that shows others what comes behind it.
     shown: RefCell<Option<String>>,
+    /// The first process that shows others something before its first operation.
+    early: Option<String>,
 }
 
 /// Makes a step of each `send` and `start` that must be one.
@@ -66,13 +68,11 @@ pub fn place(program: &mut Program) {
     drop(placer(program));
 }
 
-/// The first release of a lock behind which a process does what others can see before its next step.
-pub fn shown_after_a_release(program: &Program) -> Option<String> {
-    let mut program = program.for_model();
-    let holds = |body: &[Token]| body.iter().enumerate().any(|(k, t)| t.is("lock") && !(k > 0 && body[k - 1].is(".")));
-    let apart = program.rust_items.iter().filter(|i| i.keyword == "fn" && !i.inlined && holds(&i.body)).find_map(|i| i.name.clone());
-    let shown = placer(&mut program).shown.into_inner();
-    shown.or_else(|| apart.filter(|_| !program.auxes.is_empty()).map(|name| format!("a release of a lock in `fn {name}`")))
+/// The first place where a process does what others can see between two steps: behind the release of a
+/// lock, or before its first operation.
+pub fn shown_between_steps(program: &Program) -> Option<String> {
+    let placer = placer(&mut program.for_model());
+    placer.shown.into_inner().or(placer.early.map(|name| format!("before the first operation of `{name}`")))
 }
 
 /// A process and a local of it that a claim reads.
@@ -156,9 +156,12 @@ fn placer(program: &mut Program) -> Placer {
         });
     }
     let messages = crate::messages::claims(program).into_iter().any(|c| !crate::messages::asked(c).is_empty());
-    let placer = Placer { messages, started: names.contains("started"), names, shown: RefCell::new(None) };
+    let mut placer = Placer { early: None, messages, started: names.contains("started"), names, shown: RefCell::new(None) };
     for p in &mut program.procs {
-        placer.block(&mut p.body, Rest::default());
+        let (first, _) = placer.block(&mut p.body, Rest::default());
+        if first.shows && placer.early.is_none() {
+            placer.early = Some(p.name.clone());
+        }
         if matches!(p.body.first(), Some(Stmt { kind: StmtKind::Pause, .. })) {
             p.body.remove(0);
         }
@@ -196,7 +199,7 @@ impl Placer {
             if releases.is_some_and(|next| next.shows || next.stops) {
                 let source = s.source.split(" {").next().unwrap_or_default().trim().trim_end_matches(';');
                 if releases.is_some_and(|next| next.shows) {
-                    self.shown.borrow_mut().get_or_insert_with(|| format!("the release of `{source}` at line {}", s.line));
+                    self.shown.borrow_mut().get_or_insert_with(|| format!("behind the release of `{source}` at line {}", s.line));
                 }
                 placed.push(Stmt { line: s.line, source: format!("after `{source}`"), kind: StmtKind::Pause });
                 from.push(Doing::default());
