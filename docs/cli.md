@@ -99,7 +99,7 @@ resorting to that flag.
 
 ### Prove a model
 
-`danger prove FILE.dg` proves every invariant, lemma and transition by induction and saves the facts it needs in `FILE.proof`. `--try 'FACT'` tests a suggestion, `--check` fails unless the saved proof is current, `--fresh` starts over and `--json` prints one object. It exits 0 when every claim is proved, 1 when a real run breaks one, 2 when a claim or fact is not proved, 3 on a refusal and 4 on invalid input. See [saved facts](formal-induction.md#saved-facts).
+`danger prove FILE.dg` proves every invariant, lemma and transition by induction and saves the facts it needs in `FILE.proof`. `--try 'FACT'` tests a suggestion, `--check` asks only whether the saved proof is current, `--fresh` starts over and `--json` prints one object. It exits 0 when every claim is settled, 1 when a real run breaks one, 2 when a claim or fact is not proved or a proof rests on something open such as `overflow`, 3 on a refusal and 4 on invalid input. With `--check` it exits 0 when the file is current, even if a claim stays open. See [saved facts](formal-induction.md#saved-facts).
 
 ### Model modules in a Rust package
 

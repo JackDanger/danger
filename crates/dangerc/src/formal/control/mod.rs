@@ -24,7 +24,7 @@ use danger_rt::claims;
 use self::eval::Kind;
 use self::infer::{Goal, Overflow, Plan, Source};
 use self::saved::stuck::Stuck;
-use self::saved::{command, Book, ByClaim, Fact, Seeds};
+use self::saved::{command, Book, ByClaim, Fact, Seeds, MOST_FACTS};
 use self::solver::{Halt, Meter, GUARD, SPENT};
 use self::steps::Setup;
 use self::term::Terms;
@@ -37,6 +37,8 @@ use crate::lexer::Token;
 const BUDGET: u64 = 1_000_000_000;
 /// What the first attempt may spend, which settles a small model fast.
 const GUESSING: u64 = 6_000_000;
+/// What cutting the facts of a proof to a few may cost.
+const REDUCING: u64 = 200_000_000;
 /// What a search may spend to show that a proof also outlives an overflow.
 const UPGRADE: u64 = 4_000_000;
 
@@ -130,14 +132,14 @@ struct Job<'j> {
     budget: u64,
     /// Facts to start from, and none for a program without a saved proof.
     seeds: Option<&'j Seeds>,
-    /// Whether to name a few facts that suffice.
-    reduce: bool,
+    /// Name a few facts that suffice, and look for them for at most this much work.
+    reduce: Option<u64>,
     search: Effort,
 }
 
 impl<'j> Job<'j> {
     fn new(module: &'j str, program: &'j Program, selected: &'j [String], budget: u64) -> Self {
-        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: false, search: Effort::Full }
+        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full }
     }
 }
 
@@ -171,6 +173,15 @@ struct Report {
     fates: Vec<(Fact, Fate)>,
 }
 
+/// The facts of a proof, as the source writes them.
+#[derive(Clone, Default)]
+struct Found {
+    /// A few that suffice.
+    few: Option<ByClaim>,
+    /// As many as a file may hold.
+    all: Vec<Fact>,
+}
+
 struct Tried {
     missed: usize,
     /// A real run breaks a claim.
@@ -183,7 +194,7 @@ struct Tried {
     /// What the proof used beyond the given facts.
     helpers: Vec<facts::Fact>,
     findings: Vec<Finding>,
-    facts: Option<ByClaim>,
+    facts: Found,
     /// Each fact that the last attempt started from.
     fates: Vec<(Fact, Fate)>,
 }
@@ -290,7 +301,7 @@ impl Attempts<'_, '_> {
             }));
         }
         let (mut outcome, mut terms) = infer::run(&system, terms, &goals, overflow, plan, &self.refuted, meter)?;
-        for (g, failure) in outcome.failures.iter_mut().filter(|(g, f)| self.job.reduce && f.real && **g < self.goals.len() && !self.refuted.contains_key(g)) {
+        for (g, failure) in outcome.failures.iter_mut().filter(|(g, f)| self.job.reduce.is_some() && f.real && **g < self.goals.len() && !self.refuted.contains_key(g)) {
             if let Some(run) = infer::contradicted(&system, &mut terms, &goals[*g]) {
                 failure.example = Some(run.text());
                 failure.values = run.values;
@@ -303,7 +314,7 @@ impl Attempts<'_, '_> {
                 Ok(g) => match outcome.failures.remove(&g) {
                     None => Fate::Proved,
                     Some(failure) => {
-                        let run = if self.job.reduce { infer::contradicted(&system, &mut terms, &goals[g]) } else { None };
+                        let run = if self.job.reduce.is_some() { infer::contradicted(&system, &mut terms, &goals[g]) } else { None };
                         Fate::Failed { failure: Box::new(failure), run }
                     }
                 },
@@ -311,14 +322,13 @@ impl Attempts<'_, '_> {
             fates.push((fact.clone(), fate));
         }
         let given = fates.iter().filter(|(_, f)| matches!(f, Fate::Proved)).count();
-        let known = if matches!(&plan.source, Source::Given(facts) if facts.is_empty()) { format!("{given} saved helper facts proved again") } else { format!("{} helper facts found{}", outcome.helpers.len() + given, if self.job.reduce { "" } else { ", which `danger prove` can cut to a few and save" }) };
-        let facts = outcome.facts.take().and_then(|all| {
-            let named = all.into_iter().map(|(g, facts)| {
-                let facts: Option<Vec<Fact>> = facts.iter().map(|f| Fact::parse(f).ok()).collect();
-                Some((goals[g].name.to_owned(), facts?))
-            });
-            named.collect::<Option<ByClaim>>()
-        });
+        let known = if matches!(&plan.source, Source::Given(facts) if facts.is_empty()) { format!("{given} saved helper facts proved again") } else { format!("{} helper facts found{}", outcome.helpers.len() + given, if self.job.reduce.is_some() { "" } else { ", which `danger prove` can cut to a few and save" }) };
+        let written = outcome.facts.take().unwrap_or_default();
+        let read = |facts: &[String]| facts.iter().filter_map(|f| Fact::parse(f).ok()).take(MOST_FACTS).collect::<Vec<Fact>>();
+        let facts = Found {
+            few: written.few.map(|few| few.iter().map(|(g, facts)| (goals[*g].name.to_owned(), read(facts))).collect()),
+            all: read(&written.all),
+        };
         Ok(Tried {
             missed: outcome.failures.len(),
             broken: outcome.failures.values().any(|f| f.real),
@@ -372,7 +382,7 @@ impl Attempts<'_, '_> {
     }
 
     /// Checks the claims and `seeds` against each other, without a search.
-    fn recheck(&mut self, seeds: &Seeds, pins: &[String], reduce: bool) -> Result<Option<(Tried, Vec<String>)>, Halt> {
+    fn recheck(&mut self, seeds: &Seeds, pins: &[String], reduce: Option<u64>) -> Result<Option<(Tried, Vec<String>)>, Halt> {
         let held: Vec<String> = seeds.held.iter().filter(|h| self.job.program.params.iter().any(|p| p.name == **h)).cloned().collect();
         let contexts = if !held.is_empty() {
             vec![held]
@@ -401,11 +411,39 @@ impl Attempts<'_, '_> {
         }
         Ok(best)
     }
+
+    /// The proof that `facts` alone give, if they do.
+    fn again(&mut self, facts: &[Fact], held: &[String], reduce: Option<u64>) -> Result<Option<Tried>, Halt> {
+        let mut seeds = Seeds { held: held.iter().cloned().collect(), ..Seeds::default() };
+        seeds.add(facts);
+        self.left = self.job.budget;
+        let found = self.recheck(&seeds, &[], reduce)?;
+        Ok(found.filter(|(tried, _)| tried.missed == 0).map(|(tried, _)| tried))
+    }
+
+    /// What to save of a proof: the few facts of `found`, or more if those do not suffice as they
+    /// are written. Whatever is returned was proved again from its text alone.
+    fn kept(&mut self, found: &Found, held: &[String]) -> Result<Option<(ByClaim, Vec<Finding>)>, Halt> {
+        let together = |facts: &ByClaim| -> Vec<Fact> { facts.values().flatten().cloned().collect() };
+        if let Some(few) = &found.few {
+            if let Some(tried) = self.again(&together(few), held, None)? {
+                return Ok(Some((few.clone(), tried.findings)));
+            }
+        }
+        let Some(whole) = self.again(&found.all, held, self.job.reduce)? else { return Ok(None) };
+        let first = self.goals.first().map(|g| g.name.to_owned()).unwrap_or_default();
+        for facts in whole.facts.few.into_iter().chain([ByClaim::from([(first, whole.facts.all)])]) {
+            if let Some(tried) = self.again(&together(&facts), held, None)? {
+                return Ok(Some((facts, tried.findings)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Says that a check had to do more than read the saved proof.
 fn outdated(job: &Job<'_>, fates: &[(Fact, Fate)], more: &str) -> Option<Finding> {
-    if job.reduce || job.seeds.is_none() {
+    if job.reduce.is_some() || job.seeds.is_none() {
         return None;
     }
     let file = saved::beside(job.path);
@@ -434,7 +472,10 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
             let Some((tried, held)) = all.recheck(seeds, &pins, job.reduce)? else { continue };
             let proved = tried.missed == 0;
             if proved || job.search == Effort::None {
-                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: tried.facts, held, fates: tried.fates };
+                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, held, fates: tried.fates };
+                if proved && job.reduce.is_some() {
+                    report.facts = all.kept(&tried.facts, &report.held)?.map(|(facts, _)| facts);
+                }
                 if proved && !saved.is_empty() {
                     report.findings.extend(outdated(job, &saved, ""));
                 }
@@ -507,12 +548,9 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
         held: pinned.to_vec(),
         fates: tried.fates,
     };
-    if let (true, Some(facts)) = (report.proved, tried.facts) {
-        let mut seeds = Seeds { held: pinned.iter().cloned().collect(), ..Seeds::default() };
-        facts.values().for_each(|f| seeds.add(f));
-        all.left = job.budget;
-        if let Some((again, _)) = all.recheck(&seeds, &pins, false)?.filter(|(again, held)| again.missed == 0 && *held == report.held) {
-            report.findings = again.findings;
+    if report.proved && job.reduce.is_some() {
+        if let Some((facts, findings)) = all.kept(&tried.facts, pinned)? {
+            report.findings = findings;
             report.facts = Some(facts);
         }
     }
@@ -560,7 +598,7 @@ pub(super) fn helped(program: &Program, budget: u64, facts: &[String], search: b
     let mut seeds = Seeds::default();
     seeds.add(&facts.iter().map(|f| Fact::parse(f).unwrap()).collect::<Vec<_>>());
     let search = if search { Effort::Quick } else { Effort::None };
-    let report = prove(&Job { seeds: Some(&seeds), search, reduce: true, ..Job::new("test", program, &[], budget) }).ok()?;
+    let report = prove(&Job { seeds: Some(&seeds), search, reduce: Some(REDUCING), ..Job::new("test", program, &[], budget) }).ok()?;
     let wraps = report.findings.iter().find_map(|f| f.certificate.as_ref()).is_some_and(|c| c.arithmetic == Arithmetic::Wraps);
     let proved = |text: &String| report.fates.iter().any(|(f, fate)| f.text == *text && matches!(fate, Fate::Proved));
     Some(Helped {

@@ -221,10 +221,12 @@ fn order(op: Order) -> &'static str {
     }
 }
 
-/// The source text of `fact`, or nothing if no expression says it.
+/// The source text of `fact`, or nothing if no expression says it. A process that the fact names
+/// without reading it is left out, since the text would then say nothing where no such process exists.
 pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Option<String> {
     let picked = choices(system, &fact.who).into_iter().next()?;
-    let sets: Vec<Option<usize>> = fact.who.iter().map(|w| if let Who::Any(set) = w { Some(*set) } else { None }).collect();
+    let read: Vec<bool> = (0..fact.who.len()).map(|role| fact.any.iter().any(|a| a.reads(role))).collect();
+    let sets: Vec<Option<usize>> = fact.who.iter().zip(read).map(|(w, read)| if let (Who::Any(set), true) = (w, read) { Some(*set) } else { None }).collect();
     let mut w = Writer { terms, system, names, view: view(terms, &system.state), fact, picked, when: Vec::new() };
     let mut any = Vec::new();
     for atom in &fact.any {

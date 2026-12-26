@@ -100,7 +100,28 @@ impl Word {
     }
 }
 
+impl Word {
+    fn reads(&self, role: usize) -> bool {
+        match self {
+            Word::Local(k, _) => *k == role,
+            Word::At(_, index) => index.reads(role),
+            Word::Op(_, a, b) => a.reads(role) || b.reads(role),
+            _ => false,
+        }
+    }
+}
+
 impl Atom {
+    /// Whether the atom says something of the process in `role`.
+    pub fn reads(&self, role: usize) -> bool {
+        match self {
+            Atom::Here(k, ..) => *k == role,
+            Atom::Is(w, _) => w.reads(role),
+            Atom::Compare(_, a, b) => a.reads(role) || b.reads(role),
+            Atom::Total(_) => false,
+        }
+    }
+
     fn renumber(&mut self, role: &[usize]) {
         match self {
             Atom::Here(k, ..) => *k = role[*k],

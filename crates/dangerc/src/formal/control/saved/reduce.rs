@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use super::super::eval::Kind;
 use super::super::facts::Fact;
 use super::super::infer::{Case, Search};
-use super::super::solver::{Halt, Solver, Verdict};
+use super::super::solver::{Halt, Meter, Solver, Verdict};
 use super::super::term::T;
 use super::clause::merged;
 use super::stuck::shrink;
@@ -34,6 +34,18 @@ pub struct Kept<'k> {
     pub alive: &'k [bool],
     pub proving: &'k [bool],
     pub open: &'k BTreeSet<(u32, Kind)>,
+    /// What finding a few may cost. It takes nothing from the search, and the proof stands without it.
+    pub meter: &'k Meter,
+}
+
+/// The facts of a proof, as the source writes them.
+#[derive(Clone, Debug, Default)]
+pub struct Written {
+    /// Those that each claim needs, by the claim's place among the goals. Nothing if the meter ended
+    /// the search for them at once.
+    pub few: Option<BTreeMap<usize, Vec<String>>>,
+    /// Every one, the shortest first.
+    pub all: Vec<String>,
 }
 
 impl Kept<'_> {
@@ -42,8 +54,8 @@ impl Kept<'_> {
     }
 }
 
-/// The facts that each claim needs, by the claim's place among the goals.
-pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Result<BTreeMap<usize, Vec<String>>, Halt> {
+/// The facts that each claim needs. Where the meter ends the search early, more than it needs.
+pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Result<Written, Halt> {
     let claims: Vec<usize> = (0..search.goals.len()).filter(|g| !search.goals[*g].helper).collect();
     let mut text: BTreeMap<Item, String> = BTreeMap::new();
     for (k, fact) in kept.pool.iter().enumerate().filter(|(k, _)| kept.alive[*k]) {
@@ -55,7 +67,13 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     let wanted: BTreeSet<Item> = claims.iter().map(|g| Item::Goal(*g)).collect();
     let every: BTreeSet<Item> = text.keys().copied().chain(wanted.iter().copied()).collect();
     let mut z3 = search.solver()?;
-    let mut needs = grown(search, &mut z3, kept, &every, &wanted, &text)?;
+    let mut all: Vec<String> = text.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+    all.sort_by_key(String::len);
+    let mut needs = match grown(search, &mut z3, kept, &every, &wanted, &text) {
+        Ok(needs) => needs,
+        Err(Halt::Clock) => return Err(Halt::Clock),
+        Err(_) => return Ok(Written { few: None, all }),
+    };
     let whole = |needs: &[Need<'_>]| {
         let places = needs.iter().filter(|n| n.owner.is_none()).flat_map(|n| &n.used);
         reached(needs, wanted.iter().chain(places).copied().collect())
@@ -67,7 +85,12 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
         if !few.contains(&item) {
             continue;
         }
-        if let Some(changed) = without(search, &mut z3, &needs, &few, item, &text)? {
+        let changed = match without(search, &mut z3, kept.meter, &needs, &few, item, &text) {
+            Ok(changed) => changed,
+            Err(Halt::Clock) => return Err(Halt::Clock),
+            Err(_) => break,
+        };
+        if let Some(changed) = changed {
             for (n, used) in changed {
                 needs[n].used = used;
             }
@@ -86,7 +109,7 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     if let Some(first) = out.values_mut().next() {
         first.extend(loose);
     }
-    Ok(out.into_iter().map(|(g, facts)| (g, merged(facts))).collect())
+    Ok(Written { few: Some(out.into_iter().map(|(g, facts)| (g, merged(facts))).collect()), all })
 }
 
 /// What each step rests on once `item` is gone, and with it every fact that cannot stand without
@@ -94,6 +117,7 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
 fn without(
     search: &Search<'_, '_>,
     z3: &mut Solver,
+    meter: &Meter,
     needs: &[Need<'_>],
     few: &BTreeSet<Item>,
     item: Item,
@@ -108,7 +132,7 @@ fn without(
             need.owner.is_none_or(|o| !gone.contains(&o)) && !changed.get(n).unwrap_or(&need.used).is_disjoint(&gone)
         });
         let Some((n, need)) = shaken else { return Ok(Some(changed)) };
-        match (support(search, z3, need, &left, &Cost { needed: &left, text })?, need.owner) {
+        match (support(search, z3, meter, need, &left, &Cost { needed: &left, text })?, need.owner) {
             (Some(used), _) => drop(changed.insert(n, used)),
             (None, Some(fact)) if text.contains_key(&fact) => {
                 gone.insert(fact);
@@ -139,7 +163,7 @@ fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from:
     let mut needed = wanted.clone();
     let mut needs = Vec::new();
     let mut add = |needed: &mut BTreeSet<Item>, mut need: Need<'k>| -> Result<(), Halt> {
-        let used = support(search, z3, &need, from, &Cost { needed, text })?;
+        let used = support(search, z3, kept.meter, &need, from, &Cost { needed, text })?;
         need.used = used.ok_or_else(|| Halt::Failed("z3 did not repeat a step of the proof".into()))?;
         needed.extend(need.used.iter().copied());
         needs.push(need);
@@ -197,7 +221,7 @@ fn assumed(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>) -> V
 ///
 /// Each state that still breaks the goal asks for one more item that rules it out. An item that
 /// other steps need already comes first, then the one that is shortest to read.
-fn support(search: &Search<'_, '_>, z3: &mut Solver, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<BTreeSet<Item>>, Halt> {
+fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>, among: &BTreeSet<Item>, cost: &Cost<'_>) -> Result<Option<BTreeSet<Item>>, Halt> {
     let terms = &search.terms;
     let from = assumed(search, need, among);
     let hold = need.owner.is_some();
@@ -219,7 +243,7 @@ fn support(search: &Search<'_, '_>, z3: &mut Solver, need: &Need<'_>, among: &BT
     let mut used: BTreeSet<Item> = BTreeSet::new();
     loop {
         z3.send(&format!("(push)\n{}", assert(&used)))?;
-        let verdict = z3.check(search.meter)?;
+        let verdict = z3.check(meter)?;
         let next = match verdict {
             Verdict::Unsat => None,
             Verdict::Sat => {
@@ -245,7 +269,7 @@ fn support(search: &Search<'_, '_>, z3: &mut Solver, need: &Need<'_>, among: &BT
     let kept = shrink(order, |some| {
         let some = some.iter().map(|i| **i).collect();
         z3.send(&format!("(push)\n{}", assert(&some)))?;
-        let verdict = z3.check(search.meter)?;
+        let verdict = z3.check(meter)?;
         z3.send("(pop)\n")?;
         Ok(verdict == Verdict::Unsat)
     })?;

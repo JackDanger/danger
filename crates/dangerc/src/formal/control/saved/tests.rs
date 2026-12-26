@@ -1,5 +1,5 @@
 use super::super::super::live_z3;
-use super::super::{alone, prove, Effort, Fate, Job, Report, BUDGET};
+use super::super::{alone, prove, Effort, Fate, Job, Report, BUDGET, REDUCING};
 use super::*;
 use crate::ast::{Only, Program};
 
@@ -38,11 +38,12 @@ const TWICE: &str = "shared n: u32 = 0; proc p[i in 0..2] { fetch n += 1; label 
 
 #[test]
 fn a_book_reads_back_as_it_was_written() {
-    let text = "proof [slow, bug] one { hold CAP; fact x<=1; fact forall a in 0..N{!(w[a].at( \"store x = \\\"1\\\"\" ,2)||w[a].done())||s[a as usize].wrapping_sub(1)==-1}; }
+    let text = "proof [slow, bug] one { hold CAP; given overflow; fact x<=1; fact forall a in 0..N{!(w[a].at( \"store x = \\\"1\\\"\" ,2)||w[a].done())||s[a as usize].wrapping_sub(1)==-1}; }
         proof two { }";
     let book = Book::parse(text);
     assert!(book.problems.is_empty(), "{:?}", book.problems);
     assert_eq!((book.blocks[0].variants.clone(), book.blocks[0].held.clone()), (vec!["bug".into(), "slow".into()], vec!["CAP".into()]));
+    assert_eq!(book.blocks[0].given, ["overflow"]);
     let out = book.text(Path::new("dir/lock.dg"));
     assert_eq!(Book::parse(&out).text(Path::new("lock.dg")), out);
     assert!(out.contains("    fact x <= 1;\n"), "{out}");
@@ -180,6 +181,27 @@ fn a_claim_cannot_hide_a_quantifier_behind_a_name() {
             assert!(!given(&source, &Seeds::default()).is_ok_and(|r| r.proved), "{source}");
         }
     }
+}
+
+/// The facts of a proof can be saved whole, so a proof is never lost for want of work.
+#[test]
+fn a_proof_is_saved_however_little_is_left_to_reduce_it() {
+    if !live_z3() {
+        return;
+    }
+    let program = model(super::super::tests::TICKET);
+    let mut counts = Vec::new();
+    for most in [1, 1_000_000, REDUCING] {
+        let _alone = alone();
+        let report = prove(&Job { reduce: Some(most), ..Job::new("test", &program, &[], BUDGET) }).unwrap_or_else(|e| panic!("{e}"));
+        let facts = report.facts.unwrap_or_else(|| panic!("nothing saved after {most}"));
+        let mut seeds = Seeds::default();
+        facts.values().for_each(|f| seeds.add(f));
+        let again = prove(&Job { seeds: Some(&seeds), search: Effort::None, ..Job::new("test", &program, &[], BUDGET) }).unwrap_or_else(|e| panic!("{e}"));
+        assert!(again.proved && again.held.is_empty(), "{most}");
+        counts.push(seeds.facts.len());
+    }
+    assert!(counts[0] > counts[2] && counts[2] <= 12, "{counts:?}");
 }
 
 #[test]

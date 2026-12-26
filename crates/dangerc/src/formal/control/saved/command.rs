@@ -4,11 +4,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use super::super::{prove, relates_weak, stated, Effort, Fate, Job, Report, BUDGET};
-use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
+use std::collections::{BTreeMap, BTreeSet};
+
+use danger_rt::claims::{Claims, Outcome, Status};
+
+use super::super::{prove, relates_weak, stated, Effort, Fate, Job, Report, BUDGET, REDUCING};
+use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds, MOST_FACTS};
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
-use crate::formal::{translation_val, unbounded, Finding, Severity};
+use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
 const USAGE: &str = "usage: danger prove FILE.dg [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json]";
 
@@ -81,8 +85,47 @@ struct Answer {
     removed: Vec<String>,
     /// The file, if it was written.
     wrote: Option<PathBuf>,
+    /// What the file is worth, for `--check` and after a proof.
+    saved: Option<&'static str>,
+    /// Each claim that is proved but not settled, and what its proof rests on.
+    open: Vec<Open>,
     notes: Vec<String>,
     next: Option<String>,
+}
+
+/// A claim whose proof counts only once other claims are settled.
+struct Open {
+    claim: String,
+    given: Vec<String>,
+    why: String,
+}
+
+/// What the proof of each claim rests on, and the claims that this leaves open.
+fn rests(program: &Program, variants: &[String], findings: &[Finding]) -> (BTreeMap<String, BTreeSet<String>>, Vec<Open>) {
+    let mut all = Claims::default();
+    let mut on: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for mut claim in claims::answers(findings, program, variants) {
+        claim.accepted = program.acceptances.iter().find(|a| a.claim == claim.id).map(|a| a.reason.clone());
+        if let Status::Proved { given, .. } = &claim.status {
+            if on.get(&claim.id).is_none_or(|known| given.len() < known.len()) {
+                on.insert(claim.id.clone(), given.clone());
+            }
+        }
+        all.add(claim);
+    }
+    let declared = program.invariants.iter().chain(&program.transitions).map(|c| &c.name);
+    let open = declared.filter(|c| all.outcome(c) >= Outcome::Undecided).map(|claim| Open {
+        claim: claim.clone(),
+        given: on.get(claim).into_iter().flatten().filter(|g| all.settled(g).is_none()).cloned().collect(),
+        why: all.telling(claim).map_or_else(|| "nothing proves it".to_owned(), |c| c.reason.clone()),
+    });
+    let open = open.collect();
+    (on, open)
+}
+
+fn listed(claims: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
+    let all: Vec<String> = claims.into_iter().map(|c| format!("`{c}`")).collect();
+    if all.is_empty() { "nothing".into() } else { all.join(" and ") }
 }
 
 pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
@@ -128,10 +171,17 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
         let lowered = unbounded::lower_program_with_variants(program, &request.variants);
         let scalar = unbounded::analyze_with_smt(module, program, Some(&lowered), &request.variants);
         if scalar.iter().all(|f| f.severity != Severity::Error) && !relates_weak(program, lowered.is_ok()) {
-            let mut out = Answer { code: SETTLED, headline: "every claim is proved without helper facts".into(), findings: scalar, ..Answer::default() };
+            let mut out = Answer { saved: Some("not_needed"), ..Answer::default() };
+            concluded(request, &mut out, program, scalar);
+            if request.check {
+                out.code = SETTLED;
+                out.headline = "every proof stands without helper facts".into();
+                out.next = None;
+            }
             if known.is_some() {
                 if request.check {
                     out.code = UNDECIDED;
+                    out.saved = Some("stale");
                     out.notes.push(format!("{} still lists facts for them", file.display()));
                     out.next = Some(again(&request.file, &request.variants));
                 } else {
@@ -145,7 +195,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     if !request.tries.is_empty() {
         seeds.get_or_insert_with(Seeds::default).add(&request.tries);
     }
-    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: !request.check, search: Effort::None, ..Job::new(module, program, &request.variants, BUDGET) };
+    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, ..Job::new(module, program, &request.variants, BUDGET) };
     if request.check {
         return Ok(checked(request, &job, book.as_ref()));
     }
@@ -196,9 +246,9 @@ fn unsettled(out: Answer, report: Report, headline: &str) -> Answer {
 fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     let file = beside(&request.file);
     let next = Some(again(&request.file, &request.variants));
-    let stale = |headline: String, findings| Answer { code: UNDECIDED, headline, findings, next: next.clone(), ..Answer::default() };
+    let stale = |headline: String, findings| Answer { code: UNDECIDED, headline, findings, saved: Some("stale"), next: next.clone(), ..Answer::default() };
     let Some(seeds) = job.seeds else {
-        return stale(format!("{} has no saved proof for this selection", file.display()), Vec::new());
+        return Answer { saved: Some("missing"), ..stale(format!("{} has no saved proof for this selection", file.display()), Vec::new()) };
     };
     if let Some((line, why)) = book.and_then(|b| b.problems.first()) {
         return stale(format!("{}:{line}: {why}", file.display()), Vec::new());
@@ -214,10 +264,40 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
         return stale(format!("{}:{}: this fact no longer holds: {}", file.display(), fact.line, fact.text), Vec::new());
     }
     let names: Vec<&str> = stated(job.program).iter().map(|g| g.name).collect();
-    if let Some(gone) = seeds.claims.iter().find(|c| !names.contains(&c.as_str())) {
+    if let Some(gone) = seeds.claims.keys().find(|c| !names.contains(&c.as_str())) {
         return stale(format!("{} has a proof of `{gone}`, which the program does not state", file.display()), Vec::new());
     }
-    Answer { code: SETTLED, headline: format!("{} is current", file.display()), findings: report.findings, ..Answer::default() }
+    if report.held.iter().collect::<BTreeSet<_>>() != seeds.held.iter().collect() {
+        let (now, was) = (listed(&report.held), listed(&seeds.held));
+        return stale(format!("{} holds {was} at the model's value, and its facts now prove the claims with {now} held", file.display()), report.findings);
+    }
+    let (on, open) = rests(job.program, job.selected, &report.findings);
+    for claim in job.program.invariants.iter().chain(&job.program.transitions).map(|c| &c.name) {
+        let Some(was) = seeds.claims.get(claim) else {
+            return stale(format!("{} has no proof of `{claim}`", file.display()), report.findings);
+        };
+        let now = on.get(claim).cloned().unwrap_or_default();
+        if now != *was {
+            return stale(format!("{} says that the proof of `{claim}` rests on {}, and now it rests on {}", file.display(), listed(was), listed(now)), report.findings);
+        }
+    }
+    Answer { code: SETTLED, headline: format!("{} is current", file.display()), findings: report.findings, saved: Some("current"), open, ..Answer::default() }
+}
+
+/// Says whether `findings`, which prove every claim, also settle it.
+fn concluded(request: &Request, out: &mut Answer, program: &Program, findings: Vec<Finding>) {
+    (_, out.open) = rests(program, &request.variants, &findings);
+    out.findings = findings;
+    if out.open.is_empty() {
+        out.code = SETTLED;
+        out.headline = "every claim is proved".into();
+        return;
+    }
+    out.code = UNDECIDED;
+    out.headline = "every claim has a proof, but not every claim is settled".into();
+    let variants: String = request.variants.iter().map(|v| format!(" --variant {v}")).collect();
+    let model = request.model.as_ref().map_or_else(String::new, |m| format!(" --model {m}"));
+    out.next = Some(format!("danger check {}{variants}{model} --prove", request.file.display()));
 }
 
 /// Whether a proof rests on `fact`, on its own or merged with others.
@@ -251,13 +331,14 @@ fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, S
 
 /// Saves the facts of a proof that succeeded.
 fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>, program: &Program) -> Result<Answer, String> {
-    out.code = SETTLED;
-    out.headline = "every claim is proved".into();
-    out.findings = report.findings;
+    let (on, _) = rests(program, &request.variants, &report.findings);
+    concluded(request, &mut out, program, report.findings);
     let Some(facts) = report.facts else {
-        out.notes.push("nothing saved: the work limit ended the search for a few facts that suffice, so each check must search again".into());
+        out.saved = Some("missing");
+        out.notes.push(format!("nothing saved: no {MOST_FACTS} facts that a file can hold prove the claims, so each check must search again"));
         return Ok(out);
     };
+    out.saved = Some("current");
     for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "holds") {
         *why = "it holds in every run, and the proof does not need it".to_owned();
         if used(&facts, fact) {
@@ -269,7 +350,8 @@ fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>
         let mine = facts.get(goal.name).cloned().unwrap_or_default();
         let lemma = program.lemmas.iter().any(|l| l.name == goal.name);
         if !lemma || !mine.is_empty() {
-            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), facts: mine });
+            let given = on.get(goal.name).into_iter().flatten().cloned().collect();
+            blocks.push(Block { variants: request.variants.clone(), claim: goal.name.to_owned(), held: report.held.clone(), given, facts: mine });
         }
     }
     out.facts = blocks.iter().map(|b| (b.claim.clone(), b.facts.iter().map(|f| f.text.clone()).collect())).collect();
@@ -279,7 +361,14 @@ fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>
 
 fn keep(request: &Request, out: &mut Answer, mut book: Book, blocks: Vec<Block>) -> Result<(), String> {
     let file = beside(&request.file);
-    let lines = |b: &Book| -> Vec<String> { b.blocks.iter().flat_map(|b| b.facts.iter().map(move |f| format!("{}: {}", b.claim, f.text))).collect() };
+    let lines = |b: &Book| -> Vec<String> {
+        let of = |b: &Block| -> Vec<String> {
+            let held = b.held.iter().map(|p| format!("{}: hold {p}", b.claim));
+            let given = b.given.iter().map(|c| format!("{}: given {c}", b.claim));
+            held.chain(given).chain(b.facts.iter().map(|f| format!("{}: {}", b.claim, f.text))).collect()
+        };
+        b.blocks.iter().flat_map(of).collect()
+    };
     let before = lines(&book);
     out.notes.extend(book.problems.iter().map(|(line, why)| format!("{}:{line}: dropped, {why}", file.display())));
     book.replace(&request.variants, blocks);
@@ -337,6 +426,12 @@ impl Answer {
         }
         self.notes.iter().for_each(|n| out.push_str(&format!("{n}\n")));
         out.push_str(&format!("{}\n", self.headline));
+        for open in &self.open {
+            out.push_str(&match open.given.as_slice() {
+                [] => format!("open: `{}`, {}\n", open.claim, open.why),
+                given => format!("open: `{}` is proved given {}, which this command does not settle\n", open.claim, listed(given)),
+            });
+        }
         if let Some(next) = &self.next {
             out.push_str(&format!("next: {next}\n"));
         }
@@ -346,7 +441,8 @@ impl Answer {
     fn json(&self) -> String {
         let list = |all: &[String]| format!("[{}]", all.iter().map(|s| quoted(s)).collect::<Vec<_>>().join(","));
         let status = match self.code {
-            SETTLED => "settled",
+            SETTLED if self.open.is_empty() => "settled",
+            SETTLED => "undecided",
             BROKEN => "broken",
             UNDECIDED => "undecided",
             REFUSED => "refused",
@@ -368,11 +464,14 @@ impl Answer {
         });
         let tries = self.tries.iter().map(|(fact, result, why)| format!("{{\"fact\":{},\"result\":{},\"reason\":{}}}", quoted(fact), quoted(result), quoted(why)));
         let facts = self.facts.iter().map(|(claim, facts)| format!("{{\"claim\":{},\"facts\":{}}}", quoted(claim), list(facts)));
+        let open = self.open.iter().map(|o| format!("{{\"claim\":{},\"given\":{},\"reason\":{}}}", quoted(&o.claim), list(&o.given), quoted(&o.why)));
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"next\":{}}}",
+            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"next\":{}}}",
             quoted(status),
             self.code,
             quoted(&self.headline),
+            self.saved.map_or_else(|| "null".into(), quoted),
+            open.collect::<Vec<_>>().join(","),
             tries.collect::<Vec<_>>().join(","),
             findings.collect::<Vec<_>>().join(","),
             facts.collect::<Vec<_>>().join(","),

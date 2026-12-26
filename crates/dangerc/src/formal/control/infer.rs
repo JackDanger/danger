@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use super::eval::{Eval, Kind, Reading, Site, State};
 use super::facts::{cell_choices, choices, view, Atom, Cells, Fact, Reader, Row, View};
-use super::saved::reduce::{self, Kept};
+use super::saved::reduce::{self, Kept, Written};
 use super::saved::run::{self, Run};
 use super::saved::stuck::{self, Stuck};
 use super::saved::written::Names;
@@ -89,8 +89,8 @@ pub struct Outcome {
     pub helpers: Vec<Fact>,
     /// Places the proof does not show to be free of an overflow or panic.
     pub open: BTreeSet<(u32, Kind)>,
-    /// A few facts that prove each claim on their own, by the claim's place among the goals.
-    pub facts: Option<BTreeMap<usize, Vec<String>>>,
+    /// The facts that prove the claims, for a plan that reduces them.
+    pub facts: Option<Written>,
 }
 
 pub struct Case {
@@ -167,8 +167,8 @@ pub enum Source {
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub source: Source,
-    /// Look for the few facts that suffice.
-    pub reduce: bool,
+    /// Look for the few facts that suffice, for at most this much work.
+    pub reduce: Option<u64>,
     /// Say at which step a goal fails. Without it, an attempt ends at the first claim that fails.
     pub explain: bool,
 }
@@ -244,15 +244,13 @@ impl Search<'_, '_> {
         }
         let open = self.open(&start, &cases, &alive, &proving)?;
         let complete = failures.keys().all(|g| self.goals[*g].helper);
-        let facts = if plan.reduce && complete {
+        let facts = if let (Some(most), true) = (plan.reduce, complete) {
             let names = std::mem::take(&mut self.names);
-            let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open };
+            let meter = Meter::new(most, self.meter.guard());
+            let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open, meter: &meter };
             let facts = reduce::facts(self, &names, &kept);
             self.names = names;
-            match facts {
-                Err(Halt::Clock) => return Err(Halt::Clock),
-                facts => facts.ok(),
-            }
+            Some(facts?)
         } else {
             None
         };

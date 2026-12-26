@@ -5,6 +5,20 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const PETERSON: &str = include_str!("../../../examples/peterson.dg");
+const TICKET: &str = "param N: usize = 8;
+model { N = 2; }
+shared next: u32 = 0;
+shared serving: u32 = 0;
+proc worker[i in 0..N] {
+    loop {
+        let mine: u32 = fetch next += 1;
+        load serving until |now| now == mine;
+        label critical;
+        fetch serving += 1;
+    }
+}
+invariant exclusion: forall a in 0..N { forall b in 0..N { a == b || !(worker[a].at(critical) && worker[b].at(critical)) } };
+";
 const TWICE: &str = "shared n: u32 = 0;
 proc p[i in 0..2] {
     fetch n += 1;
@@ -88,6 +102,34 @@ fn a_proof_is_saved_rechecked_and_kept_current() {
     assert!(dir.prove(&["--check"], 2).contains("`gone`"));
     dir.write("m.proof", &saved.replacen("    fact ", "    claim ", 1));
     dir.prove(&["--check"], 2);
+}
+
+/// A ticket lock is proved only up to the first overflow. That leaves its claim open, and the saved
+/// proof can be current all the same.
+#[test]
+fn a_proof_up_to_an_overflow_is_saved_and_settles_nothing() {
+    let dir = Dir::new("ticket", TICKET);
+    let first = dir.prove(&[], 2);
+    assert!(first.contains("wrote m.proof") && first.contains("  + exclusion: given overflow"), "{first}");
+    assert!(first.contains("open: `exclusion` is proved given `overflow`") && first.contains("next: danger check m.dg --prove"), "{first}");
+    assert!(!first.contains("every claim is proved"), "{first}");
+    let saved = dir.proof().unwrap();
+    assert!(!saved.contains("hold ") && saved.matches("    fact ").count() <= 12, "{saved}");
+    assert!(dir.prove(&[], 2).contains("m.proof is unchanged"));
+    let current = dir.prove(&["--check"], 0);
+    assert!(current.contains("m.proof is current") && current.contains("open: `exclusion`"), "{current}");
+    let json = dir.prove(&["--check", "--json"], 0);
+    for part in ["\"status\":\"undecided\"", "\"exit_code\":0", "\"saved\":\"current\"", "\"open\":[{\"claim\":\"exclusion\",\"given\":[\"overflow\"]"] {
+        assert!(json.contains(part), "{part}\n{json}");
+    }
+    dir.write("m.proof", &saved.replace("    given overflow;\n", ""));
+    let silent = dir.prove(&["--check"], 2);
+    assert!(silent.contains("rests on nothing, and now it rests on `overflow`"), "{silent}");
+    dir.write("m.proof", &saved.replace("given overflow;", "given overflow; given panic;"));
+    assert!(dir.prove(&["--check"], 2).contains("rests on `overflow` and `panic`, and now it rests on `overflow`"));
+    dir.write("m.proof", &saved);
+    dir.write("m.dg", &format!("{TICKET}\ninvariant ahead: next >= serving || next < serving;\n"));
+    assert!(dir.prove(&["--check"], 2).contains("no proof of `ahead`"));
 }
 
 #[test]

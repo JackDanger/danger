@@ -3,7 +3,7 @@ use super::{alone, prove, Job, Report, BUDGET};
 use crate::ast::{Only, Program, Verdict};
 use crate::{lexer, parser};
 
-const TICKET: &str = "param N: usize = 8;
+pub const TICKET: &str = "param N: usize = 8;
 model { N = 2; }
 variant torn;
 shared next: u32 = 0;

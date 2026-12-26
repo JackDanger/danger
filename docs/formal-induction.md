@@ -211,6 +211,7 @@ short.
 
 ```text
 proof exclusion {
+    given overflow;
     fact next >= serving;
     fact forall a in 0..N { !worker[a].at(critical) || worker[a].mine == serving };
 }
@@ -231,12 +232,25 @@ calls that choose. It can also say:
 | `total(x)` | The sum of `added(x)` over all processes |
 
 `proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
-says that the proof keeps `CAP` at the model's value.
+says that the proof keeps `CAP` at the model's value. `given overflow;` says
+that the proof stops at the first overflow.
 
 After an edit run `danger prove lock.dg` again. It starts from every fact that
-still holds and prints which ones it added and removed. In CI run
-`danger prove lock.dg --check`, which fails unless the saved facts alone prove
-every claim and none of them is stale.
+still holds and prints which ones it added and removed.
+
+Two questions have separate answers.
+
+| Question | Command | Exits 0 when |
+|---|---|---|
+| Is every claim settled? | `danger prove lock.dg` or `danger check lock.dg --prove` | Each claim is proved, and so is everything its proof rests on |
+| Is the saved proof current? | `danger prove lock.dg --check` | The saved facts alone prove every claim, given no more and no less than the file says, and none is stale |
+
+A ticket lock is proved only up to the first overflow. `danger prove` saves
+that proof, names the claim and `overflow` in an `open:` line and exits 2, since
+[a proof reaches no further than what it rests on](claims.md). `--check` exits
+0 and prints the same `open:` line. Run `--check` in CI to keep the file
+current and `danger check --prove` to decide the claims. In `--json`, `saved`
+answers the second question and `open` lists what the first still lacks.
 
 ### Suggest a fact
 
@@ -249,7 +263,7 @@ danger prove lock.dg --try 'forall a in 0..N { !worker[a].at(critical) || worker
 
 | Answer | Meaning |
 |---|---|
-| `completes` | It holds and the proof is saved |
+| `completes` | It holds, every claim has a proof, and the proof is saved |
 | `insufficient` | It holds. The next stuck step follows. Pass this fact again beside the next one |
 | `holds` | It holds and the proof does not need it |
 | `false` | A real run contradicts it |

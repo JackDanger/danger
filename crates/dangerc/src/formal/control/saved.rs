@@ -19,7 +19,7 @@ use crate::ast::Tokens;
 use crate::lexer::{lex, Kind, Token};
 
 /// Far more than a reader could follow, and few enough to recheck in one pass.
-const MOST_FACTS: usize = 400;
+pub const MOST_FACTS: usize = 400;
 const MOST_TOKENS: usize = 600;
 const MOST_NESTED: usize = 40;
 const MOST_QUANTIFIERS: usize = 3;
@@ -110,6 +110,8 @@ pub struct Block {
     pub claim: String,
     /// Params that the proof holds at the model's value.
     pub held: Vec<String>,
+    /// The claims without which the proof says nothing. It is only compared with what a proof rests on.
+    pub given: Vec<String>,
     pub facts: Vec<Fact>,
 }
 
@@ -177,6 +179,7 @@ impl Book {
                 let end = statement(&tokens, at);
                 match &tokens[at..end] {
                     [word, name] if word.is("hold") && name.is_ident() => block.held.push(name.text.clone()),
+                    [word, name] if word.is("given") && name.is_ident() => block.given.push(name.text.clone()),
                     [word, ..] if word.is("fact") && count == MOST_FACTS => {
                         book.problems.push((first.line, format!("only the first {MOST_FACTS} facts are read")));
                     }
@@ -187,7 +190,7 @@ impl Book {
                         }
                         Err(why) => book.problems.push((first.line, why)),
                     },
-                    _ => book.problems.push((first.line, format!("expected `fact EXPR;` or `hold PARAM;`, found `{}`", first.text))),
+                    _ => book.problems.push((first.line, format!("expected `fact EXPR;`, `hold PARAM;` or `given CLAIM;`, found `{}`", first.text))),
                 }
                 at = if tokens.get(end).is_some_and(|t| t.is(";")) { end + 1 } else { end };
             }
@@ -208,6 +211,9 @@ impl Book {
             for param in &block.held {
                 out.push_str(&format!("    hold {param};\n"));
             }
+            for claim in &block.given {
+                out.push_str(&format!("    given {claim};\n"));
+            }
             for fact in &block.facts {
                 out.push_str(&format!("    fact {};\n", fact.text));
             }
@@ -223,7 +229,7 @@ impl Book {
         for block in self.blocks.iter().filter(|b| b.variants == wanted) {
             let all = seeds.get_or_insert_with(Seeds::default);
             all.held.extend(block.held.iter().cloned());
-            all.claims.insert(block.claim.clone());
+            all.claims.entry(block.claim.clone()).or_default().extend(block.given.iter().cloned());
             all.add(&block.facts);
         }
         seeds
@@ -248,7 +254,8 @@ pub fn sorted(variants: &[String]) -> Vec<String> {
 pub struct Seeds {
     pub facts: Vec<Fact>,
     pub held: BTreeSet<String>,
-    pub claims: BTreeSet<String>,
+    /// Each claim that the file has a proof of, and what it says the proof rests on.
+    pub claims: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Seeds {
@@ -347,7 +354,7 @@ fn header(tokens: &[Token], at: usize) -> Option<(Block, usize)> {
         at += 1;
     }
     let claim = tokens.get(at).filter(|t| t.is_ident())?.text.clone();
-    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), facts: Vec::new() }, at + 1))
+    tokens.get(at + 1)?.is("{").then(|| (Block { variants: sorted(&variants), claim, held: Vec::new(), given: Vec::new(), facts: Vec::new() }, at + 1))
 }
 
 /// The end of the statement at `at`: its `;`, or the bracket that closes the block around it.

@@ -72,7 +72,7 @@ Usage: danger prove FILE.dg [OPTIONS]
   --try 'FACT'     Try a fact (repeatable). It is proved or reported, never assumed.
   --variant NAME   Prove this variant (repeatable). Each selection has its own facts.
   --model NAME     Use a named parameter set
-  --check          Write nothing, and fail unless the saved facts alone prove every claim
+  --check          Write nothing, and ask only whether the saved proof is current
   --fresh          Ignore the saved facts and search again
   --json           Print one JSON object
 
@@ -83,9 +83,10 @@ proves them again from the program, so a wrong fact never proves a false claim.
   danger prove lock.dg --try 'next >= serving'
   danger prove lock.dg --check                    In CI
 
-Exits 0 if every claim is proved, 1 if a real run breaks one, 2 if a claim
-or fact is not proved, 3 if the prover refuses the program and 4 if the
-input is not valid.";
+Exits 0 if every claim is settled, 1 if a real run breaks one, 2 if a claim
+or fact is not proved or a proof holds only up to an overflow or panic, 3 if
+the prover refuses the program and 4 if the input is not valid. With --check
+it exits 0 if the file is current, and names each claim still open.";
 
 const BUILD: &str = "Compile a project or a single file.
 
