@@ -12,8 +12,8 @@ For end-user installation instructions, see [Install Danger](installation.md).
 | Target Triple | CLI Archive (`release.yml`) | Rattle + `mir-llvm` Toolchain (`release-toolchain.yml`) | Notes |
 |---|---|---|---|
 | `x86_64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Primary proof/build target; supports full bootstrap (`bootstrap.sh`) and trusted proof kits (`scripts/release.sh`) |
-| `aarch64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Built via `dev/aarch64-native.sh` using `seed_release`; model verdicts transport: [aarch64-verdicts.sh](../scripts/aarch64-verdicts.sh) pins the lowered MIR byte for byte against the x86-64 kit compiler, and BUILD-INFO in the CLI archive carries the sound-interim (FormalInduction.antt's chain mod) |
-| `aarch64-apple-darwin` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Built via `dev/aarch64-native.sh` using `seed_release` (installs Homebrew `bash`/GNU tools on CI) |
+| `aarch64-unknown-linux-gnu` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Linked by the same run's x86-64 compiler, then has to make itself again byte for byte (`dev/aarch64-native.sh --linked`); model verdicts transport: [aarch64-verdicts.sh](../scripts/aarch64-verdicts.sh) pins the lowered MIR byte for byte against the x86-64 kit compiler, and BUILD-INFO in the CLI archive carries the sound-interim (FormalInduction.antt's chain mod) |
+| `aarch64-apple-darwin` | Automated + smoke-tested | Automated + `toolchain install` smoke-tested | Linked by the same run's x86-64 compiler, then has to make itself again byte for byte (`dev/aarch64-native.sh --linked`) (installs Homebrew `bash`/GNU tools on CI) |
 | `x86_64-apple-darwin` | Automated + smoke-tested | Not yet supported | Rattle (`--target x86_64-linux\|aarch64-linux\|arm64-macos`) and `mir-llvm` have no Darwin x86-64 backend yet |
 | `x86_64-pc-windows-msvc` | Automated + PowerShell smoke-tested | Not yet supported | Uses `rustc` fallback backend today; Rattle/`mir-llvm` toolchain archives are POSIX-only |
 
@@ -30,7 +30,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 ```
 That single push automatically:
 1. Builds, smoke-tests, and publishes all **5 CLI archives** + `SHA256SUMS` to `vX.Y.Z`.
-2. Chains [`release-toolchain.yml`](../.github/workflows/release-toolchain.yml) with `seed_release: auto` to auto-select the latest prior release holding each target's seed binary, unless the workflow's matrix pins a `seed`, build and smoke-test all **3 supported Rattle + `mir-llvm` toolchains**, and attach them + `TOOLCHAIN_SHA256SUMS` to `vX.Y.Z`.
+2. Chains [`release-toolchain.yml`](../.github/workflows/release-toolchain.yml) with `seed_release: auto`, so that the latest prior release's x86-64 Linux compiler builds the new one, which links the ARM64 compilers, to build and smoke-test all **3 supported Rattle + `mir-llvm` toolchains**, and attach them + `TOOLCHAIN_SHA256SUMS` to `vX.Y.Z`.
 
 Verify that `vX.Y.Z` contains:
 - `danger-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz`

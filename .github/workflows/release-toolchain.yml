@@ -17,7 +17,7 @@ on:
         default: false
         type: boolean
       seed_release:
-        description: Prior release tag holding a seed rattle binary ('auto' picks latest)
+        description: Prior release tag whose x86-64 Linux compiler builds the new one ('auto' picks latest)
         required: false
         default: "auto"
         type: string
@@ -46,21 +46,111 @@ env:
   VERSION: ${{ inputs.version }}
 
 jobs:
+  # Only the x86-64 compiler is built by an older release. It links the ARM64 compilers too, so a fault
+  # in a released ARM64 compiler can't stop the next one.
+  compilers:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      SEED_RELEASE: ${{ inputs.seed_release }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm-dev lld pkg-config file
+          rustup target add x86_64-unknown-linux-musl
+          env -C rattle/antt rustup target add x86_64-unknown-linux-musl
+
+      - name: Build the x86-64 compiler with the last release's
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rattle_root="$PWD/rattle/rattle"
+          seed_bin=
+          resolved_seed="$SEED_RELEASE"
+          if [[ -z "$resolved_seed" || "$resolved_seed" == "auto" ]]; then
+            resolved_seed=$(
+              gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName \
+                --jq '.[].tagName' \
+              | while read -r tag; do
+                  [[ "$tag" == "v$VERSION" ]] && continue
+                  ver="${tag#v}"
+                  want="danger-rattle-${ver}-${TARGET}.tar.gz"
+                  if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+                    --jq '.assets[].name' 2>/dev/null | grep -qx "$want"; then
+                    echo "$tag"
+                    break
+                  fi
+                done
+            )
+            echo "Auto-selected seed release for $TARGET: ${resolved_seed:-<none>}"
+          fi
+          if [[ -n "$resolved_seed" ]]; then
+            seed_ver="${resolved_seed#v}"
+            seed_file="danger-rattle-${seed_ver}-${TARGET}.tar.gz"
+            mkdir -p "$PWD/seed"
+            if gh release download "$resolved_seed" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$seed_file" --dir "$PWD/seed" 2>/dev/null; then
+              tar -xzf "$PWD/seed/$seed_file" -C "$PWD/seed"
+              seed_bin=$(find "$PWD/seed" -type f -name rattle -perm -111 | head -n 1 || true)
+              echo "Using seed binary from $resolved_seed: $seed_bin"
+            else
+              echo "No $seed_file found in $resolved_seed; falling back to clean build for $TARGET."
+            fi
+          fi
+
+          if [[ -n "$seed_bin" && -x "$seed_bin" ]]; then
+            env -C "$rattle_root" bash dev/fastloop.sh "$seed_bin"
+            rattle_bin="$rattle_root/build/fast/rattle"
+          else
+            env -C "$rattle_root" bash bootstrap.sh
+            rattle_bin="$rattle_root/build/rattle"
+          fi
+          test -x "$rattle_bin"
+          install -D -m 755 "$rattle_bin" "compilers/$TARGET/rattle"
+
+      - name: Link the ARM64 compilers
+        run: |
+          set -euo pipefail
+          compiler="$PWD/compilers/$TARGET/rattle"
+          for pair in aarch64-linux:aarch64-unknown-linux-gnu arm64-macos:aarch64-apple-darwin; do
+            built="rattle/rattle/build/aarch64-${pair%:*}"
+            bash rattle/rattle/dev/aarch64-native.sh --link-for "${pair%:*}" "$compiler"
+            install -D -m 755 "$built/rattle" "compilers/${pair#*:}/rattle"
+            install -m 644 "$built/antt.shims" "compilers/${pair#*:}/antt.shims"
+          done
+          tar -czf compilers.tar.gz -C compilers .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compilers
+          path: compilers.tar.gz
+          if-no-files-found: error
+
   package-toolchain:
+    needs: compilers
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
         include:
           - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu}
-          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, seed: v0.1.27}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
           - {os: macos-15, target: aarch64-apple-darwin}
           - {os: macos-15-intel, target: x86_64-apple-darwin, optional_intel: true}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
       TARGET: ${{ matrix.target }}
-      SEED_RELEASE: ${{ inputs.seed_release == 'auto' && matrix.seed || inputs.seed_release }}
     steps:
       - name: Skip Intel macOS when disabled
         if: matrix.optional_intel && !inputs.build_intel_macos
@@ -77,12 +167,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         if: ${{ !matrix.optional_intel }}
-
-      - name: Add musl target for x86_64 Linux bootstrap
-        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
-        run: |
-          rustup target add x86_64-unknown-linux-musl
-          env -C rattle/antt rustup target add x86_64-unknown-linux-musl
 
       - name: Install native build dependencies
         if: ${{ !matrix.optional_intel }}
@@ -110,79 +194,27 @@ jobs:
           DANGER_RELEASE_VERSION="$VERSION" cargo build --release --locked -p dangerc
           cargo build --release --manifest-path rattle/rattle/tools/mir-llvm/Cargo.toml
 
-      - name: Build or fetch seed rattle compiler
+      - uses: actions/download-artifact@v4
         if: ${{ !matrix.optional_intel }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
+        with:
+          name: compilers
+          path: compilers
+
+      - name: Take the x86-64 compiler
+        if: ${{ matrix.target == 'x86_64-unknown-linux-gnu' }}
         run: |
           set -euo pipefail
-          rattle_root="$PWD/rattle/rattle"
-          seed_bin=
-          seed_lib=
-          resolved_seed="$SEED_RELEASE"
-          if [[ -z "$resolved_seed" || "$resolved_seed" == "auto" ]]; then
-            resolved_seed=$(
-              gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName \
-                --jq '.[].tagName' \
-              | while read -r tag; do
-                  [[ "$tag" == "v$VERSION" ]] && continue
-                  ver="${tag#v}"
-                  want="danger-rattle-${ver}-${TARGET}.tar.gz"
-                  if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-                    --jq '.assets[].name' 2>/dev/null | grep -qx "$want"; then
-                    echo "$tag"
-                    break
-                  fi
-                done
-            )
-            echo "Auto-selected seed release for $TARGET: ${resolved_seed:-<none>}"
-          fi
-          if [[ -n "$resolved_seed" ]]; then
-            seed_ver="${resolved_seed#v}"
-            seed_file="danger-rattle-${seed_ver}-${TARGET}.tar.gz"
-            mkdir -p "$PWD/seed"
-            if gh release download "$resolved_seed" --repo "$GITHUB_REPOSITORY" \
-              --pattern "$seed_file" --dir "$PWD/seed" 2>/dev/null; then
-              tar -xzf "$PWD/seed/$seed_file" -C "$PWD/seed"
-              seed_bin=$(find "$PWD/seed" -type f -name rattle -perm -111 | head -n 1 || true)
-              if [[ -d "$PWD/seed/rattle/library" ]]; then
-                seed_lib="$PWD/seed/rattle/library"
-              fi
-              echo "Using seed binary from $resolved_seed: $seed_bin"
-            else
-              echo "No $seed_file found in $resolved_seed; falling back to clean build for $TARGET."
-            fi
-          fi
+          tar -xzf compilers/compilers.tar.gz -C compilers
+          echo "RATTLE_BIN=$PWD/compilers/$TARGET/rattle" >> "$GITHUB_ENV"
 
-          if [[ "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
-            if [[ -n "$seed_bin" && -x "$seed_bin" ]]; then
-              (cd "$rattle_root" && bash dev/fastloop.sh "$seed_bin")
-              rattle_bin="$rattle_root/build/fast/rattle"
-            else
-              (cd "$rattle_root" && bash bootstrap.sh)
-              rattle_bin="$rattle_root/build/rattle"
-            fi
-          elif [[ "$TARGET" == "aarch64-unknown-linux-gnu" || "$TARGET" == "aarch64-apple-darwin" ]]; then
-            if [[ -z "$seed_bin" || ! -x "$seed_bin" ]]; then
-              echo "::error::No seed archive found for $TARGET in SEED_RELEASE=${SEED_RELEASE:-<empty>}." >&2
-              exit 1
-            fi
-            if ! (cd "$rattle_root" && bash dev/aarch64-native.sh "$seed_bin"); then
-              if [[ -n "$seed_lib" ]]; then
-                echo "Retrying dev/aarch64-native.sh with --library $seed_lib"
-                (cd "$rattle_root" && bash dev/aarch64-native.sh --library "$seed_lib" "$seed_bin")
-              else
-                exit 1
-              fi
-            fi
-            rattle_bin="$rattle_root/build/aarch64/rattle"
-          else
-            echo "::error::Unsupported toolchain target $TARGET" >&2
-            exit 1
-          fi
-          test -x "$rattle_bin"
-          echo "RATTLE_BIN=$rattle_bin" >> "$GITHUB_ENV"
+      - name: Finish the ARM64 compiler, and have it make itself again
+        if: ${{ startsWith(matrix.target, 'aarch64-') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf compilers/compilers.tar.gz -C compilers
+          bash rattle/rattle/dev/aarch64-native.sh --linked "compilers/$TARGET"
+          echo "RATTLE_BIN=$PWD/rattle/rattle/build/aarch64/rattle" >> "$GITHUB_ENV"
 
       - name: Package toolchain archive
         if: ${{ !matrix.optional_intel }}
