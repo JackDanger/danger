@@ -1070,7 +1070,7 @@ impl Rewriter<'_> {
             let name = tokens.spelling(at + 2).trim_start_matches("r#");
             return self.is_direct_proc_macro(name).then(|| end_of(tokens, at, true)).flatten().map(|last| {
                 let text = if matches!(name, "paste" | "pastey") {
-                    "macro_rules! paste { ($($t:tt)*) => { ::core::paste!($($t)*) }; }".to_string()
+                    "macro_rules! paste { ($($t:tt)*) => { ::core::paste! { $($t)* } }; }".to_string()
                 } else {
                     String::new()
                 };
