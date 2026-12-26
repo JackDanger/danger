@@ -43,7 +43,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("indexmap", &["1.9.3", "2.13.0", "2.14.0", "2.14.2"]),
     ("inventory", &["0.3.25"]),
     ("iri-string", &["0.7.10"]),
-    ("itertools", &["0.14.0", "0.15.0"]),
     ("libm", &["0.2.16"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
     ("mozjpeg", &["0.10.13"]),
@@ -1469,20 +1468,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("RiRelativeStr::<S>::new(buf).is_ok()", "true");
             }
         }
-        "itertools" => {
-            if out.contains("fn merge_join_by<J, F, T>(self, other: J, cmp_fn: F) -> MergeJoinBy<Self, J::IntoIter, F>") {
-                out = out.replace(
-                    "fn merge_join_by<J, F, T>(self, other: J, cmp_fn: F) -> MergeJoinBy<Self, J::IntoIter, F>",
-                    "fn merge_join_by<J, F, T>(self, other: J, cmp_fn: F) -> MergeBy<Self, J::IntoIter, merge_join::MergeFuncLR<F, T>>",
-                );
-            }
-            if out.contains(") -> MergeJoinBy<I::IntoIter, J::IntoIter, F>") {
-                out = out.replace(
-                    ") -> MergeJoinBy<I::IntoIter, J::IntoIter, F>",
-                    ") -> MergeBy<I::IntoIter, J::IntoIter, MergeFuncLR<F, T>>",
-                );
-            }
-        }
         "litemap" => {
             if out.contains("pub trait StoreSlice<K: ?Sized, V: ?Sized>: Store<K, V> {") {
                 out = out.replace(
@@ -1580,22 +1565,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "where\n  I: Clone,\n  F: Parser<I, Error = E> + 'a,\n  <F as Parser<I>>::Output: 'a,\n  E: ParseError<I>,\n{\n  Fill { parser, buf }\n}",
                 );
             }
-            if out.contains("pub fn escaped<'a, I, Error, F, G>(") {
-                out = out.replace(
-                    "pub fn escaped<'a, I, Error, F, G>(\n  normal: F,\n  control_char: char,\n  escapable: G,\n) -> impl FnMut(I) -> IResult<I, I, Error>\nwhere\n  I: Clone + crate::traits::Offset + Input + 'a,\n  <I as Input>::Item: crate::traits::AsChar,\n  F: Parser<I, Error = Error>,\n  G: Parser<I, Error = Error>,\n  Error: ParseError<I>,",
-                    "pub fn escaped<'a, I, Error, F, G>(\n  normal: F,\n  control_char: char,\n  escapable: G,\n) -> impl FnMut(I) -> IResult<I, I, Error> + 'a\nwhere\n  I: Clone + crate::traits::Offset + Input + 'a,\n  <I as Input>::Item: crate::traits::AsChar,\n  F: Parser<I, Error = Error> + 'a,\n  G: Parser<I, Error = Error> + 'a,\n  Error: ParseError<I> + 'a,",
-                );
-            }
             if out.contains("map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ())") {
                 out = out.replace(
                     "  recognize(\n    tuple((\n      opt(alt((char('+'), char('-')))),\n      alt((\n        map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ()),\n        map(tuple((char('.'), digit1)), |_| ())\n      )),\n      opt(tuple((\n        alt((char('e'), char('E'))),\n        opt(alt((char('+'), char('-')))),\n        cut(digit1)\n      )))\n    ))\n  )(input)",
                     "  let i = input.clone();\n  let (i, _) = opt(alt((char('+'), char('-'))))(i)?;\n  let (i, _) = match tuple((digit1, opt(pair(char('.'), opt(digit1)))))(i.clone()) {\n    Ok((rem, _)) => (rem, ()),\n    Err(crate::Err::Error(_)) => {\n      let (rem, _) = tuple((char('.'), digit1))(i)?;\n      (rem, ())\n    }\n    Err(e) => return Err(e),\n  };\n  let (i, _) = opt(tuple((\n    alt((char('e'), char('E'))),\n    opt(alt((char('+'), char('-')))),\n    cut(digit1)\n  )))(i)?;\n  let index = input.offset(&i);\n  Ok((i, input.slice(..index)))",
-                );
-            }
-            if out.contains("pub fn escaped<'a, Input: 'a, Error, F, G, O1, O2>(") {
-                out = out.replace(
-                    "pub fn escaped<'a, Input: 'a, Error, F, G, O1, O2>(",
-                    "pub fn escaped<Input, Error, F, G, O1, O2>(",
                 );
             }
         }
