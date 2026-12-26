@@ -980,6 +980,9 @@ impl Rewriter<'_> {
         let rewritten = eval_match_arm_cfgs(&rewritten, &self.scope.cfg);
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
         let rewritten = normalize_exports(&rewritten)?;
+        let rewritten = rewritten
+            .replace("pastey::paste!", "::core::paste!")
+            .replace("paste::paste!", "::core::paste!");
         let rewritten = match &self.scope.patched {
             Some(package) => super::patches::apply(package, &rewritten),
             None => rewritten,
@@ -1037,8 +1040,8 @@ impl Rewriter<'_> {
         if is_attribute_start(tokens, index) {
             return self.attributed(tokens, index, imports, folder, depth);
         }
-        if let Some(last) = self.proc_macro_item_end(tokens, index) {
-            return Ok(Step::Replace { first: index, last, text: String::new() });
+        if let Some((last, replacement)) = self.proc_macro_item_end(tokens, index) {
+            return Ok(Step::Replace { first: index, last, text: replacement });
         }
         if tokens.kind(index) == Some(Kind::Ident) || tokens.is_path_separator(index) {
             if let Some((segments, after)) = tokens.path(index) {
@@ -1055,7 +1058,7 @@ impl Rewriter<'_> {
     /// If `index` starts an `extern crate <pm>;` or `[pub] use [::]<pm>(::...)?;` referencing a
     /// direct proc-macro dependency, returns the index of its closing `;` so it can be stripped
     /// after host-side macro expansion.
-    fn proc_macro_item_end(&self, tokens: &Tokens, index: usize) -> Option<usize> {
+    fn proc_macro_item_end(&self, tokens: &Tokens, index: usize) -> Option<(usize, String)> {
         let mut at = index;
         if tokens.is_ident(at, "pub") {
             at += 1;
@@ -1065,24 +1068,37 @@ impl Rewriter<'_> {
         }
         if tokens.is_ident(at, "extern") && tokens.is_ident(at + 1, "crate") && tokens.kind(at + 2) == Some(Kind::Ident) {
             let name = tokens.spelling(at + 2).trim_start_matches("r#");
-            return self.is_direct_proc_macro(name).then(|| end_of(tokens, at, true)).flatten();
+            return self.is_direct_proc_macro(name).then(|| end_of(tokens, at, true)).flatten().map(|last| (last, String::new()));
         }
         if tokens.is_ident(at, "use") {
             let mut root = at + 1;
-            if tokens.is_path_separator(root) {
+            let has_leading_colons = tokens.is_path_separator(root);
+            if has_leading_colons {
                 root += 2;
             }
             if tokens.kind(root) == Some(Kind::Ident) {
                 let name = tokens.spelling(root).trim_start_matches("r#");
                 if self.is_direct_proc_macro(name) {
-                    return end_of(tokens, at, true);
+                    let last = end_of(tokens, at, true)?;
+                    if matches!(name, "paste" | "pastey") && tokens.is_path_separator(root + 1) {
+                        let start_byte = tokens.list[index].start;
+                        let root_start = tokens.list[if has_leading_colons { root - 2 } else { root }].start;
+                        let root_end = tokens.list[root].end;
+                        let end_byte = tokens.list[last].end;
+                        let mut text = String::with_capacity(end_byte - start_byte + 8);
+                        text.push_str(&tokens.text[start_byte..root_start]);
+                        text.push_str("::core");
+                        text.push_str(&tokens.text[root_end..end_byte]);
+                        return Some((last, text));
+                    }
+                    return Some((last, String::new()));
                 }
                 if name == "thiserror"
                     && tokens.is_path_separator(root + 1)
                     && tokens.is_ident(root + 3, "Error")
                     && tokens.is_punct(root + 4, b';')
                 {
-                    return Some(root + 4);
+                    return Some((root + 4, String::new()));
                 }
             }
         }
@@ -1123,8 +1139,13 @@ impl Rewriter<'_> {
 
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {
         let after_run = run_end(tokens, index);
-        if let Some(last) = self.proc_macro_item_end(tokens, after_run) {
-            return Ok(Step::Replace { first: index, last, text: String::new() });
+        if let Some((last, replacement)) = self.proc_macro_item_end(tokens, after_run) {
+            let text = if replacement.is_empty() {
+                String::new()
+            } else {
+                format!("{}{}", &tokens.text[tokens.list[index].start..tokens.list[after_run].start], replacement)
+            };
+            return Ok(Step::Replace { first: index, last, text });
         }
         let Some(last) = item_end(tokens, after_run) else { return Ok(Step::Continue(after_run)) };
         let scope: &Scope = self.scope;
