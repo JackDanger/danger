@@ -6,7 +6,7 @@ use super::super::facts::{view, Shape, View};
 use super::super::solver::{number, Halt, Meter, Solver, Verdict};
 use super::super::steps::{System, Transition};
 use super::super::term::{Terms, BOOL, T};
-use super::written::{global, guards, local, number as spelled, quantified, standing, under, Names};
+use super::written::{global, guards, local, number as spelled, standing, Names};
 
 /// Pairs of words compared with each other. Beyond it each word is only compared with constants.
 const RELATED: usize = 40;
@@ -20,8 +20,6 @@ pub struct Stuck {
     /// Conditions that together let the step break the claim. Empty if only the whole state does.
     pub needs: Vec<String>,
     pub after: Vec<String>,
-    /// A fact that says no such state is reached.
-    pub excluded_by: Option<String>,
     pub whole: Vec<String>,
 }
 
@@ -37,9 +35,6 @@ impl Stuck {
             if !self.after.is_empty() {
                 out.push(format!("    which leaves\n        {}", self.after.join(" && ")));
             }
-        }
-        if let Some(fact) = &self.excluded_by {
-            out.push(format!("    this fact would exclude it:\n        {fact}"));
         }
         out.push(format!("    one whole state:\n        {}", self.whole.join("\n        ")));
         out.join("\n")
@@ -69,6 +64,7 @@ enum Part {
     Is(Leaf, u64),
     Not(Leaf, u64),
     Relates(Leaf, &'static str, Leaf),
+    Bound(Leaf, &'static str, u64),
 }
 
 struct Literal {
@@ -129,6 +125,7 @@ impl Reader<'_, '_> {
                 }
             }
             Part::Not(leaf, v) => format!("{} != {}", self.name(terms, now, &leaf.name, &mut when), spelled(leaf.shape, *v)),
+            Part::Bound(leaf, op, v) => format!("{} {op} {}", self.name(terms, now, &leaf.name, &mut when), spelled(leaf.shape, *v)),
             Part::Relates(a, op, b) => {
                 let (x, y) = (self.name(terms, now, &a.name, &mut when), self.name(terms, now, &b.name, &mut when));
                 format!("{x} {op} {y}")
@@ -295,6 +292,18 @@ fn literals(terms: &mut Terms, system: &System<'_>, seen: &Seen<'_>, mover: usiz
             let apart = terms.not(same);
             put(terms, Part::Not((*leaf).clone(), *n), apart, 3);
         }
+        let Shape::Int(_, s) = leaf.shape else { continue };
+        let place = |n: u64| if s { super::super::term::signed(w, n) } else { n as i64 ^ i64::MIN };
+        let near = numbers.iter().filter(|(width, _)| *width == w).map(|(_, n)| *n);
+        let below = near.clone().filter(|n| place(*n) < place(*v)).max_by_key(|n| place(*n));
+        let above = near.filter(|n| place(*n) > place(*v)).min_by_key(|n| place(*n));
+        for (op, n) in [(">", below), ("<", above)] {
+            let Some(n) = n else { continue };
+            let bound = terms.bv(w, n);
+            let (low, high) = if op == ">" { (bound, leaf.t) } else { (leaf.t, bound) };
+            let holds = terms.cmp(if s { "bvslt" } else { "bvult" }, low, high);
+            put(terms, Part::Bound((*leaf).clone(), op, n), holds, 1);
+        }
     }
     for (j, (a, x)) in words.iter().enumerate() {
         for (b, y) in &words[j + 1..] {
@@ -320,7 +329,7 @@ fn literals(terms: &mut Terms, system: &System<'_>, seen: &Seen<'_>, mover: usiz
     out.sort_by_key(|l| {
         let near = match &l.part {
             Part::Relates(a, _, b) => !others(a) && !others(b),
-            Part::Is(a, _) | Part::Not(a, _) => !others(a),
+            Part::Is(a, _) | Part::Not(a, _) | Part::Bound(a, ..) => !others(a),
             _ => true,
         };
         (l.rank, near)
@@ -443,7 +452,7 @@ pub fn explain(
     let mut reader = Reader { system, names, roles: every_role(system) };
     let Some(step) = step else {
         let whole = whole(&reader, terms, &seen);
-        return Ok(Some(Stuck { step: None, needs: Vec::new(), after: Vec::new(), excluded_by: None, whole }));
+        return Ok(Some(Stuck { step: None, needs: Vec::new(), after: Vec::new(), whole }));
     };
 
     let numbers = terms.numbers(&roots);
@@ -491,7 +500,7 @@ pub fn explain(
     for l in &needed {
         match &l.part {
             Part::Exists(k) | Part::At(k, _) => standing_at.push(*k),
-            Part::Is(leaf, _) | Part::Not(leaf, _) => note(leaf),
+            Part::Is(leaf, _) | Part::Not(leaf, _) | Part::Bound(leaf, ..) => note(leaf),
             Part::Relates(a, _, b) => [a, b].into_iter().for_each(&mut note),
         }
     }
@@ -513,8 +522,6 @@ pub fn explain(
             }
         }
     }
-    let sets: Vec<Option<usize>> = any.iter().map(|k| Some(system.state.slots[*k].set)).collect();
-    let excluded_by = (!needs.is_empty() && any.len() <= 2).then(|| quantified(system, names, &sets, under(&needs, None)));
     let mover = &system.state.slots[step.slot];
     let location = &system.locations[mover.set][step.from];
     let who = reader.process(terms, step.slot);
@@ -532,7 +539,6 @@ pub fn explain(
         step: Some(format!("the step of {who} at line {} (`{}`)", location.line, location.text)),
         needs,
         after: left,
-        excluded_by,
         whole: whole(&reader, terms, &seen),
     }))
 }

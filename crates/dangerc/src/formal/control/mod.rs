@@ -22,8 +22,7 @@ use std::time::Instant;
 use danger_rt::claims;
 
 use self::eval::Kind;
-use self::infer::{Goal, Overflow, Plan, Source};
-use self::saved::stuck::Stuck;
+use self::infer::{Goal, Offers, Overflow, Plan, Say, Source};
 use self::saved::{command, Book, ByClaim, Fact, Seeds, MOST_FACTS};
 use self::solver::{Halt, Meter, GUARD, SPENT};
 use self::steps::Setup;
@@ -39,6 +38,17 @@ const BUDGET: u64 = 1_000_000_000;
 const GUESSING: u64 = 6_000_000;
 /// What cutting the facts of a proof to a few may cost.
 const REDUCING: u64 = 200_000_000;
+/// What a search for a fact to suggest may cost, and what trying one may.
+const OFFERING: u64 = 40_000_000;
+const TRYING: u64 = 8_000_000;
+/// How many suggestions `danger prove` follows by itself, and what that may cost.
+const TURNS: usize = 10;
+const FOLLOWING: u64 = 60_000_000;
+/// The suggested facts that are tried before one is printed.
+const OFFERS: usize = 6;
+/// The facts on one command line after which nothing more is suggested. Each step adds one, so an
+/// agent that only follows suggestions comes to an end.
+const MOST_TRIES: usize = 6;
 /// What a search may spend to show that a proof also outlives an overflow.
 const UPGRADE: u64 = 4_000_000;
 
@@ -135,11 +145,15 @@ struct Job<'j> {
     /// Name a few facts that suffice, and look for them for at most this much work.
     reduce: Option<u64>,
     search: Effort,
+    /// What one search may spend.
+    most: u64,
+    /// The named parameter set, for the commands that a report prints.
+    model: Option<&'j str>,
 }
 
 impl<'j> Job<'j> {
     fn new(module: &'j str, program: &'j Program, selected: &'j [String], budget: u64) -> Self {
-        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full }
+        Job { module, path: Path::new(""), program, selected, budget, seeds: None, reduce: None, search: Effort::Full, most: budget, model: None }
     }
 }
 
@@ -149,7 +163,16 @@ enum Effort {
     None,
     /// The plainest facts only.
     Quick,
+    /// Those that the failing steps ask for, too.
     Full,
+}
+
+/// A fact that rules out the step at which a proof is stuck.
+#[derive(Clone)]
+struct Offer {
+    fact: String,
+    /// It is proved, but does not suffice. Otherwise only the runs tried speak for it.
+    holds: bool,
 }
 
 /// What became of a fact that the proof started from.
@@ -159,6 +182,16 @@ enum Fate {
     Failed { failure: Box<infer::Failure>, run: Option<saved::run::Run> },
     /// It says nothing about this program.
     Refused(String),
+}
+
+/// What a stuck proof comes to once a few suggestions are tried.
+enum Turn {
+    Nothing,
+    Suggests(Offer),
+    /// A suggestion completes the proof.
+    Proves(Box<Tried>),
+    /// A run reaches this state, which contradicts the given fact with this number.
+    Refutes(usize, String),
 }
 
 struct Report {
@@ -171,6 +204,9 @@ struct Report {
     held: Vec<String>,
     /// Each fact that the last attempt started from.
     fates: Vec<(Fact, Fate)>,
+    offer: Option<Offer>,
+    /// The one command to run next, if a proof is stuck.
+    next: Option<String>,
 }
 
 /// The facts of a proof, as the source writes them.
@@ -190,6 +226,8 @@ struct Tried {
     over: bool,
     /// The claims that a real run breaks, which stay broken whatever else an attempt proves.
     refuted: BTreeMap<usize, infer::Failure>,
+    /// Every goal that failed, the given facts after the claims.
+    failed: BTreeMap<usize, infer::Failure>,
     overflows: bool,
     /// What the proof used beyond the given facts.
     helpers: Vec<facts::Fact>,
@@ -291,15 +329,7 @@ impl Attempts<'_, '_> {
         let Job { program, selected, .. } = *self.job;
         let mut terms = Terms::default();
         let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets }, &mut terms)?;
-        let mut goals = self.goals.clone();
-        let mut places = Vec::new();
-        for fact in seeds.iter().flat_map(|s| &s.facts) {
-            let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, helper: true };
-            places.push(infer::meaning(&system, &mut terms, &goal).map(|()| {
-                goals.push(goal);
-                goals.len() - 1
-            }));
-        }
+        let (goals, places) = posed(&self.goals, &system, &mut terms, seeds);
         let (mut outcome, mut terms) = infer::run(&system, terms, &goals, overflow, plan, &self.refuted, meter)?;
         for (g, failure) in outcome.failures.iter_mut().filter(|(g, f)| self.job.reduce.is_some() && f.real && **g < self.goals.len() && !self.refuted.contains_key(g)) {
             if let Some(run) = infer::contradicted(&system, &mut terms, &goals[*g]) {
@@ -307,6 +337,7 @@ impl Attempts<'_, '_> {
                 failure.values = run.values;
             }
         }
+        let failed = outcome.failures.clone();
         let mut fates = Vec::new();
         for (fact, place) in seeds.iter().flat_map(|s| &s.facts).zip(places) {
             let fate = match place {
@@ -334,6 +365,7 @@ impl Attempts<'_, '_> {
             broken: outcome.failures.values().any(|f| f.real),
             over: outcome.failures.values().all(|f| f.real || (f.example.is_some() && f.stuck.is_none())),
             refuted: outcome.failures.iter().filter(|(_, f)| f.real).map(|(g, f)| (*g, f.clone())).collect(),
+            failed,
             overflows: outcome.open.iter().any(|(_, kind)| *kind == Kind::Overflow),
             findings: report(self.job, &self.goals, &system, &outcome, overflow, &known),
             helpers: std::mem::take(&mut outcome.helpers),
@@ -358,7 +390,7 @@ impl Attempts<'_, '_> {
             }
             for (source, share) in sources {
                 let meter = Meter::new(self.left.min(share), self.guard);
-                let wrapping = self.once(pinned, &Plan { source, explain: false, ..*plan }, Overflow::Wraps, seeds, &meter);
+                let wrapping = self.once(pinned, &Plan { source, say: Say::First, ..*plan }, Overflow::Wraps, seeds, &meter);
                 self.left -= meter.spent();
                 match wrapping {
                     Ok(wrapping) if wrapping.missed == 0 => return Ok(wrapping),
@@ -391,7 +423,7 @@ impl Attempts<'_, '_> {
         } else {
             vec![Vec::new(), pins.to_vec()]
         };
-        let plan = Plan { source: Source::Given(Vec::new()), reduce, explain: true };
+        let plan = Plan { source: Source::Given(Vec::new()), reduce, say: Say::Steps };
         let mut best: Option<(Tried, Vec<String>)> = None;
         for held in contexts {
             let share = self.left / 4;
@@ -410,6 +442,99 @@ impl Attempts<'_, '_> {
             }
         }
         Ok(best)
+    }
+
+    /// Looks for a fact that helps the first goal at which `tried` is stuck, and tries a few.
+    fn offer(&mut self, tried: &Tried, pinned: &[String], seeds: Option<&Seeds>, work: &Meter) -> Result<Turn, Halt> {
+        let Job { program, selected, .. } = *self.job;
+        let started = seeds.map_or(&[][..], |s| &s.facts);
+        let mut terms = Terms::default();
+        let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets }, &mut terms)?;
+        let (goals, places) = posed(&self.goals, &system, &mut terms, seeds);
+        let suggested: Vec<usize> = started.iter().zip(&places).filter(|(f, _)| f.tried).filter_map(|(_, p)| p.as_ref().ok().copied()).collect();
+        let stuck = |g: usize| tried.failed.get(&g).filter(|f| !f.real && f.stuck.is_some()).map(|f| (f.round, g));
+        let target = suggested.into_iter().filter_map(stuck).min().or_else(|| (0..self.goals.len()).filter_map(stuck).min());
+        let Some((_, target)) = target else { return Ok(Turn::Nothing) };
+        let meter = Meter::new(OFFERING, self.guard);
+        let found = infer::offers(&system, terms, &goals, &tried.helpers, &tried.failed, target, &meter);
+        work.charge(meter.spent())?;
+        let texts = match found? {
+            Offers::Facts(texts) => texts,
+            Offers::Refuted(state) => return Ok(places.iter().position(|p| *p == Ok(target)).map_or(Turn::Nothing, |k| Turn::Refutes(k, state))),
+        };
+        let mut best: Option<(bool, bool, Offer)> = None;
+        for text in texts.into_iter().filter(|t| !started.iter().any(|f| f.text == *t)).take(OFFERS) {
+            let Ok(fact) = Fact::parse(&text) else { continue };
+            let mut more = seeds.cloned().unwrap_or_default();
+            more.add(&[fact]);
+            let place = self.goals.len() + places.iter().filter(|p| p.is_ok()).count();
+            let plan = Plan { source: Source::Given(tried.helpers.clone()), reduce: None, say: Say::Names };
+            let meter = Meter::new(TRYING, self.guard);
+            let now = self.once(pinned, &plan, Overflow::Excluded, Some(&more), &meter);
+            work.charge(meter.spent())?;
+            let now = match now {
+                Ok(now) => now,
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                Err(_) => {
+                    best.get_or_insert((false, false, Offer { fact: text, holds: false }));
+                    continue;
+                }
+            };
+            if now.missed == 0 {
+                let plan = Plan { reduce: self.job.reduce, say: Say::Steps, ..plan };
+                self.left = self.left.max(OFFERING);
+                return Ok(Turn::Proves(Box::new(self.attempt(pinned, &plan, Some(&more), OFFERING)?)));
+            }
+            let (holds, helps) = (!now.failed.contains_key(&place), !now.failed.contains_key(&target));
+            if best.as_ref().is_none_or(|(h, p, _)| (holds, helps) > (*h, *p)) {
+                best = Some((holds, helps, Offer { fact: text, holds }));
+            }
+            if holds && helps {
+                break;
+            }
+        }
+        Ok(best.map_or(Turn::Nothing, |b| Turn::Suggests(b.2)))
+    }
+
+    /// Suggests a fact to go on from `tried`. With `on`, follows the suggestions itself first, and
+    /// suggests one only if that does not end in a proof.
+    fn advise(&mut self, tried: &Tried, pinned: &[String], seeds: Option<&Seeds>, on: bool) -> Result<Turn, Halt> {
+        let started = seeds.cloned().unwrap_or_default();
+        if started.facts.iter().filter(|f| f.tried).count() >= MOST_TRIES {
+            return Ok(Turn::Nothing);
+        }
+        let work = Meter::new(FOLLOWING, self.guard);
+        let mut more = started.clone();
+        let mut first: Option<Offer> = None;
+        let mut now: Option<Tried> = None;
+        for _ in 0..TURNS {
+            let offer = match self.offer(now.as_ref().unwrap_or(tried), pinned, Some(&more), &work) {
+                Ok(Turn::Suggests(offer)) => offer,
+                Ok(Turn::Proves(mut done)) => {
+                    done.fates.retain(|(f, _)| started.facts.iter().any(|s| s.text == f.text));
+                    return Ok(Turn::Proves(done));
+                }
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                Ok(turn) if first.is_none() => return Ok(turn),
+                _ => break,
+            };
+            let fact = Fact::parse(&offer.fact).map(|f| Fact { tried: true, ..f });
+            first.get_or_insert(offer);
+            let (true, Ok(fact)) = (on, fact) else { break };
+            more.add(&[fact]);
+            let plan = Plan { source: Source::Given(tried.helpers.clone()), reduce: None, say: Say::Steps };
+            let meter = Meter::new(TRYING, self.guard);
+            let next = self.once(pinned, &plan, Overflow::Excluded, Some(&more), &meter);
+            if work.charge(meter.spent()).is_err() {
+                break;
+            }
+            match next {
+                Ok(next) => now = Some(next),
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                Err(_) => break,
+            }
+        }
+        Ok(first.map_or(Turn::Nothing, Turn::Suggests))
     }
 
     /// The proof that `facts` alone give, if they do.
@@ -439,6 +564,20 @@ impl Attempts<'_, '_> {
         }
         Ok(None)
     }
+}
+
+/// `claims` and each of `seeds` that means something as goals, with the place of each seed.
+fn posed<'g>(claims: &[Goal<'g>], system: &steps::System<'_>, terms: &mut Terms, seeds: Option<&'g Seeds>) -> (Vec<Goal<'g>>, Vec<Result<usize, String>>) {
+    let mut goals = claims.to_vec();
+    let mut places = Vec::new();
+    for fact in seeds.iter().flat_map(|s| &s.facts) {
+        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, helper: true };
+        places.push(infer::meaning(system, terms, &goal).map(|()| {
+            goals.push(goal);
+            goals.len() - 1
+        }));
+    }
+    (goals, places)
 }
 
 /// Says that a check had to do more than read the saved proof.
@@ -472,7 +611,7 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
             let Some((tried, held)) = all.recheck(seeds, &pins, job.reduce)? else { continue };
             let proved = tried.missed == 0;
             if proved || job.search == Effort::None {
-                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, held, fates: tried.fates };
+                let mut report = Report { findings: tried.findings, proved, broken: tried.broken, facts: None, held, fates: tried.fates, offer: None, next: None };
                 if proved && job.reduce.is_some() {
                     report.facts = all.kept(&tried.facts, &report.held)?.map(|(facts, _)| facts);
                 }
@@ -492,7 +631,7 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
     }
     let seeds = split.as_ref().or(job.seeds);
     let no_pins: &[String] = &[];
-    let plan = |source| Plan { source, reduce: job.reduce, explain: true };
+    let plan = |source| Plan { source, reduce: job.reduce, say: Say::Steps };
     let mut attempts = vec![(no_pins, plan(Source::Plain))];
     if needed {
         attempts.push((&pins, plan(Source::Plain)));
@@ -511,6 +650,7 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
             _ if n + 1 == attempts.len() => all.left,
             _ => all.left / 2,
         };
+        let share = share.min(job.most);
         let tried = match all.attempt(pinned, plan, seeds, share) {
             Ok(tried) => tried,
             Err(Halt::Clock) => return Err(Halt::Clock),
@@ -534,13 +674,50 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
             break;
         }
     }
-    let Some((tried, pinned)) = best else {
+    if best.is_none() && job.search == Effort::Full {
+        let started = match fallback.take() {
+            None => all.recheck(&Seeds::default(), &pins, None)?.map(|(tried, _)| tried),
+            started => started,
+        };
+        if let Some(mut started) = started {
+            started.findings.push(Finding::info(job.module, "induction", None, format!("no proof found: {}", refusals.join("; "))));
+            best = Some((started, no_pins));
+        }
+    }
+    let mut offer = None;
+    if let Some((tried, pinned)) = best.as_mut().filter(|(tried, _)| tried.missed > 0 && !tried.over && job.search != Effort::Quick) {
+        match all.advise(tried, pinned, seeds, job.reduce.is_some()) {
+            Ok(Turn::Nothing) => {}
+            Ok(Turn::Suggests(found)) => offer = Some(found),
+            Ok(Turn::Proves(done)) => *tried = *done,
+            Ok(Turn::Refutes(k, state)) => {
+                if let Some((_, Fate::Failed { failure, .. })) = tried.fates.get_mut(k) {
+                    failure.real = true;
+                    failure.example = Some(state);
+                }
+            }
+            Err(Halt::Clock) => return Err(Halt::Clock),
+            Err(_) => {}
+        }
+    }
+    let Some((mut tried, pinned)) = best else {
         return match fallback {
-            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, held: Vec::new(), fates: tried.fates }),
+            Some(tried) => Ok(Report { findings: tried.findings, proved: false, broken: false, facts: None, held: Vec::new(), fates: tried.fates, offer: None, next: None }),
             None => Err(Halt::Failed(refusals.join("; "))),
         };
     };
+    let suggested = tried.fates.iter().filter(|(f, fate)| f.tried && !matches!(fate, Fate::Refused(_) | Fate::Failed { run: Some(_), .. })).map(|(f, _)| f.text.as_str());
+    let more = offer.as_ref().map_or("FACT", |o| o.fact.as_str());
+    let line = command::try_line(job.path, job.selected, job.model, &suggested.chain([more]).collect::<Vec<_>>());
+    let said = advice(offer.as_ref(), &line);
+    for (g, failure) in tried.failed.iter().filter(|(g, f)| **g < all.goals.len() && !f.real && f.stuck.is_some()) {
+        if let Some(finding) = tried.findings.get_mut(*g) {
+            *finding = stuck_at(job.module, &all.goals[*g], *g < program.lemmas.len(), failure, false, said.clone());
+        }
+    }
     let mut report = Report {
+        next: (tried.missed > 0).then_some(line),
+        offer,
         proved: tried.missed == 0,
         findings: tried.findings,
         broken: tried.broken,
@@ -558,6 +735,43 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
         report.findings.extend(outdated(job, &saved, " and a search found the rest"));
     }
     Ok(report)
+}
+
+/// What a stuck report says to do, in words and as the command `line`.
+fn advice(offer: Option<&Offer>, line: &str) -> String {
+    match offer {
+        Some(Offer { fact, holds: true }) => format!("`{fact}` holds and rules a stuck step out, but does not complete the proof. Go on from it: {line}"),
+        Some(Offer { fact, holds: false }) => format!("`{fact}` rules a stuck step out and no run tried contradicts it, but it is not proved. Try it: {line}"),
+        None => format!("no simple fact rules the step out that the runs tried allow. If no run reaches that state, say why in a fact of your own: {line}"),
+    }
+}
+
+fn stuck_at(module: &str, goal: &Goal<'_>, lemma: bool, f: &infer::Failure, elsewhere: bool, next: String) -> Finding {
+    let (analysis, noun) = named(goal, lemma);
+    let example = f.example.as_ref().map_or_else(String::new, |e| format!("\n{e}"));
+    let finding = Finding::error(module, analysis, Some(goal.line), format!("{noun} `{}` is not proved: {}{example}\n    next: {next}", goal.name, f.reason));
+    if lemma {
+        return finding;
+    }
+    finding.about(Subject {
+        kind: if goal.step { claims::Kind::Transition } else { claims::Kind::Invariant },
+        id: goal.name.to_owned(),
+        reason: f.reason.clone(),
+        stuck: f.example.clone(),
+        elsewhere,
+        next,
+    })
+}
+
+/// The analysis that decides `goal`, and what the source calls it.
+fn named(goal: &Goal<'_>, lemma: bool) -> (&'static str, &'static str) {
+    if goal.step {
+        ("transition", "transition")
+    } else if lemma {
+        ("lemma", "lemma")
+    } else {
+        ("unbounded", "invariant")
+    }
 }
 
 /// Runs `danger prove`.
@@ -693,13 +907,7 @@ fn report(
     let scope = scope(program, system, outcome, overflow);
     let mut out = Vec::new();
     for (g, goal) in goals.iter().enumerate() {
-        let (analysis, noun) = if goal.step {
-            ("transition", "transition")
-        } else if g < program.lemmas.len() {
-            ("lemma", "lemma")
-        } else {
-            ("unbounded", "invariant")
-        };
+        let (analysis, noun) = named(goal, g < program.lemmas.len());
         let line = Some(goal.line);
         out.push(match outcome.failures.get(&g) {
             None => {
@@ -723,23 +931,9 @@ fn report(
                     _ if elsewhere => format!("add `model other {{ {} }}`, and check again with --model other for the run's trace", values.join(" ")),
                     _ if f.real => "a real run breaks it: fix the program or the claim".to_owned(),
                     None if f.example.is_some() => format!("use `seqcst` for {}, or claim only what holds whatever they read", system.world.weak.join(", ")),
-                    Some(Stuck { excluded_by: Some(fact), .. }) => format!("if no run reaches that state, try the fact that excludes it, or a stronger one: {}", command::try_line(path, selected, fact)),
-                    _ => format!("find a fact that rules the step out and try it: {}", command::try_line(path, selected, "FACT")),
+                    _ => advice(None, &command::try_line(path, selected, job.model, &["FACT"])),
                 };
-                let example = f.example.as_ref().map_or_else(String::new, |e| format!("\n{e}"));
-                let finding = Finding::error(module, analysis, line, format!("{noun} `{}` is not proved: {}{example}\n    next: {next}", goal.name, f.reason));
-                if analysis == "lemma" {
-                    finding
-                } else {
-                    finding.about(Subject {
-                        kind: if goal.step { claims::Kind::Transition } else { claims::Kind::Invariant },
-                        id: goal.name.to_owned(),
-                        reason: f.reason.clone(),
-                        stuck: f.example.clone(),
-                        elsewhere,
-                        next,
-                    })
-                }
+                stuck_at(module, goal, g < program.lemmas.len(), f, elsewhere, next)
             }
         });
     }

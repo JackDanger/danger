@@ -5,6 +5,7 @@
 //! from the program like a claim or dropped. No verdict is read from the file.
 
 mod clause;
+pub use self::clause::merged;
 pub mod command;
 pub mod reduce;
 pub mod run;

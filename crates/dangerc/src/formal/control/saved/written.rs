@@ -10,6 +10,8 @@ use super::super::term::{signed, Terms};
 #[derive(Default)]
 pub struct Names {
     roles: Vec<String>,
+    /// Write a fact about one process of a set as a fact about each of them.
+    pub general: bool,
 }
 
 impl Names {
@@ -22,7 +24,7 @@ impl Names {
         taken.extend(world.weak.iter().map(String::as_str));
         let letters = (b'a'..=b'z').map(|c| char::from(c).to_string());
         let roles = letters.chain((0..).map(|n| format!("p{n}"))).filter(|n| !taken.contains(n.as_str())).take(3).collect();
-        Names { roles }
+        Names { roles, general: false }
     }
 
     pub fn role(&self, k: usize) -> &str {
@@ -35,7 +37,7 @@ impl Names {
         let shape = &system.world.procs[slot.set];
         match (&shape.domain, terms.as_bv(slot.index)) {
             (None, _) => shape.name.clone(),
-            (Some(_), Some(n)) if !shape.symbolic => format!("{}[{n}]", shape.name),
+            (Some(_), Some(n)) if !shape.symbolic && !self.general => format!("{}[{n}]", shape.name),
             _ => format!("{}[{}]", shape.name, self.role(role)),
         }
     }
@@ -175,8 +177,8 @@ impl Writer<'_, '_> {
                 let locals = &self.view.slots[slot].locals;
                 let (t, shape) = *locals.get(name)?;
                 if t == system.state.slots[slot].index {
-                    let symbolic = system.world.procs[system.state.slots[slot].set].symbolic;
-                    return if symbolic { Some(self.names.role(*role).to_owned()) } else { self.terms.as_bv(t).map(|v| number(shape, v)) };
+                    let of = &system.world.procs[system.state.slots[slot].set];
+                    return if of.symbolic || self.names.general && of.domain.is_some() { Some(self.names.role(*role).to_owned()) } else { self.terms.as_bv(t).map(|v| number(shape, v)) };
                 }
                 let who = self.names.process(self.terms, system, slot, *role);
                 self.when.extend(guards(name, |n| local(&who, n), |n| locals.contains_key(n)));
@@ -226,7 +228,12 @@ fn order(op: Order) -> &'static str {
 pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Option<String> {
     let picked = choices(system, &fact.who).into_iter().next()?;
     let read: Vec<bool> = (0..fact.who.len()).map(|role| fact.any.iter().any(|a| a.reads(role))).collect();
-    let sets: Vec<Option<usize>> = fact.who.iter().zip(read).map(|(w, read)| if let (Who::Any(set), true) = (w, read) { Some(*set) } else { None }).collect();
+    let sets = fact.who.iter().zip(read).map(|(w, read)| match w {
+        Who::Any(set) if read => Some(*set),
+        Who::Slot(k) if read && names.general => Some(system.state.slots[*k].set).filter(|set| system.world.procs[*set].domain.is_some()),
+        _ => None,
+    });
+    let sets: Vec<Option<usize>> = sets.collect();
     let mut w = Writer { terms, system, names, view: view(terms, &system.state), fact, picked, when: Vec::new() };
     let mut any = Vec::new();
     for atom in &fact.any {
@@ -242,7 +249,8 @@ pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> O
             }
             Atom::Compare(op, a, b) => {
                 let (x, y) = w.pair(a, b, None)?;
-                any.push(format!("{x} {} {y}", order(*op)));
+                let constant = matches!(a, Word::Number(_)) && !matches!(b, Word::Number(_));
+                any.push(if constant { format!("{y} {} {x}", order(op.mirrored())) } else { format!("{x} {} {y}", order(*op)) });
             }
             Atom::Total(name) => any.push(format!("{name} == total({name})")),
         }

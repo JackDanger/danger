@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use super::eval::{Eval, Kind, Reading, Site, State};
-use super::facts::{cell_choices, choices, view, Atom, Cells, Fact, Reader, Row, View};
+use super::facts::{cell_choices, choices, view, Atom, Cells, Fact, Order, Reader, Row, View, Word};
 use super::saved::reduce::{self, Kept, Written};
 use super::saved::run::{self, Run};
 use super::saved::stuck::{self, Stuck};
-use super::saved::written::Names;
+use super::saved::written::{self, Names};
+use super::saved;
 use super::solver::{Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
 use super::syntax::Result as Parsed;
@@ -34,6 +35,8 @@ const CELLS: u64 = 4;
 /// How far the walks go that a cheap first attempt and a search take.
 const FEW: usize = 24_000;
 const MANY: usize = 60_000;
+/// The values of a word that tells cases apart. A word that takes more counts something.
+const KINDS: usize = 6;
 /// The cells that one fact may quantify over.
 const QUANTIFIED: usize = 1;
 /// The shared leaves worth relating to each other one by one.
@@ -93,6 +96,7 @@ pub struct Outcome {
     pub facts: Option<Written>,
 }
 
+#[derive(Clone)]
 pub struct Case {
     pub given: Vec<T>,
     pub before: Vec<Option<Vec<T>>>,
@@ -169,8 +173,18 @@ pub struct Plan {
     pub source: Source,
     /// Look for the few facts that suffice, for at most this much work.
     pub reduce: Option<u64>,
-    /// Say at which step a goal fails. Without it, an attempt ends at the first claim that fails.
-    pub explain: bool,
+    pub say: Say,
+}
+
+/// What an attempt says of the goals that fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Say {
+    /// At which step.
+    Steps,
+    /// Which. The attempt ends at the first claim that fails.
+    First,
+    /// Which.
+    Names,
 }
 
 /// What an attempt does with integer overflow.
@@ -193,6 +207,73 @@ pub fn run(
     let mut search = Search { system, terms, goals, meter, names, solvers: Mutex::new(Vec::new()), reached: Vec::new() };
     let outcome = search.go(overflow, plan, refuted.clone())?;
     Ok((outcome, search.terms))
+}
+
+/// What is known of a goal that failed, beyond the step.
+pub enum Offers {
+    /// A run reaches this state, which contradicts the goal.
+    Refuted(String),
+    /// Facts that rule a failing step out, as the source writes them. No state of the runs tried
+    /// contradicts one, and none is proved.
+    Facts(Vec<String>),
+}
+
+/// Looks for facts that would help `target` through, which is among the `failed` goals. `given` are
+/// known to hold.
+pub fn offers(
+    system: &System<'_>,
+    terms: Terms,
+    goals: &[Goal<'_>],
+    given: &[Fact],
+    failed: &BTreeMap<usize, Failure>,
+    target: usize,
+    meter: &Meter,
+) -> Result<Offers, Halt> {
+    let mut search = Search { system, terms, goals, meter, names: Names::new(system), solvers: Mutex::new(Vec::new()), reached: Vec::new() };
+    let mut refuted = BTreeMap::new();
+    search.walk(FEW, &mut refuted)?;
+    if let Some(Failure { real: true, example: Some(example), .. }) = refuted.remove(&target) {
+        return Ok(Offers::Refuted(example));
+    }
+    let reached = search.reached.clone();
+    let round = failed.get(&target).map_or(0, |f| f.round);
+    let proving: Vec<bool> = (0..goals.len()).map(|g| !refuted.contains_key(&g) && failed.get(&g).is_none_or(|f| !f.real && f.round >= round)).collect();
+    let mut steps = search.cases(given, Overflow::Excluded)?;
+    let start = search.start(given, Overflow::Excluded)?;
+    for case in &mut steps {
+        let known: Vec<T> = case.before.iter().chain(&case.after).flatten().flatten().copied().collect();
+        case.given.extend(known);
+    }
+    let mut found = Vec::new();
+    for short in [true, false] {
+        search.terms.short = short;
+        search.reached.clone_from(&reached);
+        found = directed::Directed::new(&mut search, start.clone(), steps.clone(), proving.clone())?.offers(target)?;
+        if !found.is_empty() {
+            break;
+        }
+    }
+    search.terms.short = false;
+    found.retain(|wide| !search.excludes_one(&wide[0], &reached));
+    let mut out: Vec<String> = Vec::new();
+    for wide in &found {
+        for some in [&wide[..], &wide[..1]] {
+            for general in [true, false] {
+                let mut names = Names::new(system);
+                names.general = general;
+                let texts: Option<Vec<String>> = some.iter().map(|f| written::fact(&search.terms, system, &names, f)).collect();
+                let Some(Ok([text])) = texts.map(|t| <[String; 1]>::try_from(saved::merged(t))) else { continue };
+                if out.contains(&text) {
+                    break;
+                }
+                if search.outlives(&text, &reached)? {
+                    out.push(text);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Offers::Facts(out))
 }
 
 /// One instance of a guess, by the positions at which it speaks.
@@ -227,7 +308,7 @@ impl Search<'_, '_> {
         loop {
             self.settle(&start, &cases, &mut alive, &proving)?;
             let names = std::mem::take(&mut self.names);
-            let broken = self.broken(&start, &cases, &alive, &proving, Some((&names, plan.explain)));
+            let broken = self.broken(&start, &cases, &alive, &proving, (plan.say != Say::Names).then_some((&names, plan.say == Say::Steps)));
             self.names = names;
             let broken = broken?;
             if broken.is_empty() {
@@ -237,7 +318,7 @@ impl Search<'_, '_> {
                 proving[g] = false;
                 failures.insert(g, Failure { round, ..failure });
             }
-            if !plan.explain && failures.keys().any(|g| !self.goals[*g].helper) {
+            if plan.say == Say::First && failures.keys().any(|g| !self.goals[*g].helper) {
                 return Ok(Outcome { failures, helpers: Vec::new(), open: BTreeSet::new(), facts: None });
             }
             round += 1;
@@ -256,6 +337,50 @@ impl Search<'_, '_> {
         };
         let helpers = pool.into_iter().zip(alive).filter(|(_, alive)| *alive).map(|(fact, _)| fact).collect();
         Ok(Outcome { failures, helpers, open, facts })
+    }
+
+    /// Whether `fact` rules out a single value of a word that counts. The next value would only ask for
+    /// the next such fact.
+    fn excludes_one(&self, fact: &Fact, reached: &[Env]) -> bool {
+        let now = view(&self.terms, &self.system.state);
+        let counts = |w: &Word| {
+            let leaf = match w {
+                Word::Global(name) => now.globals.get(name),
+                Word::Local(role, name) => choices(self.system, &fact.who).first().and_then(|picked| now.slots[picked[*role]].locals.get(name)),
+                Word::Param(_) | Word::Cell(_) | Word::Number(_) => return false,
+                _ => return true,
+            };
+            let values: BTreeSet<u64> = leaf.iter().flat_map(|l| reached.iter().filter_map(|env| Known::get(env, l.0).map(Value::word))).collect();
+            values.len() > KINDS
+        };
+        fact.any.iter().any(|atom| match atom {
+            Atom::Compare(Order::Ne, w, Word::Number(_)) | Atom::Compare(Order::Ne, Word::Number(_), w) => counts(w),
+            _ => false,
+        })
+    }
+
+    /// Whether the fact that `text` writes has a meaning and is true in every state of `reached`.
+    fn outlives(&mut self, text: &str, reached: &[Env]) -> Result<bool, Halt> {
+        let Ok(fact) = saved::Fact::parse(text) else { return Ok(false) };
+        let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, helper: true };
+        let system = self.system;
+        let Ok(says) = claim(system, &mut self.terms, &system.state, None, &goal, Reading::Claim) else { return Ok(false) };
+        let mut all = vec![says.holds];
+        for site in &says.overflows {
+            all.push(self.terms.not(site.when));
+        }
+        let holds = self.terms.and(&all);
+        let mut memo = Memo::new(self.terms.len());
+        for env in reached {
+            memo.clear();
+            env.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
+            let mut pick = |sort: Sort| if matches!(sort, Sort::Array(_)) { Value::Words(BTreeMap::new(), 0) } else { Value::Word(0) };
+            if self.terms.value(holds, &mut memo, &mut pick).word() == 0 {
+                return Ok(false);
+            }
+            self.meter.charge(memo.work())?;
+        }
+        Ok(true)
     }
 
     fn directed(&mut self, overflow: Overflow, failures: &BTreeMap<usize, Failure>) -> Result<Vec<Fact>, Halt> {

@@ -254,8 +254,9 @@ answers the second question and `open` lists what the first still lacks.
 
 ### Suggest a fact
 
-When a proof is stuck, take the fact that the report offers or a stronger
-one and try it.
+When a proof is stuck, run the command after `next:`. It tries the suggested
+fact together with those you tried before. If you know a stronger fact, try
+that instead.
 
 ```sh
 danger prove lock.dg --try 'forall a in 0..N { !worker[a].at(critical) || worker[a].mine == serving }'
@@ -270,6 +271,14 @@ danger prove lock.dg --try 'forall a in 0..N { !worker[a].at(critical) || worker
 | `not_inductive` | It may be true. The step that escapes it follows |
 | `depends` | It holds only while the unproved claims do |
 | `refused` | It says nothing about this program |
+
+`danger prove` follows its own suggestions for a few steps before it prints
+one. A suggestion is the widest simple fact that rules a stuck step out and
+that no state of the runs tried contradicts. It says of itself whether it is
+proved. It compares words only with each other and with the program's own
+constants, so it never excludes just the one value of a counterexample. Each
+command adds one fact, and after six there are no more suggestions. When
+`next:` ends in `--try 'FACT'`, the reason has to come from you.
 
 A fact that a reader should see belongs in the source as a `lemma`. A `lemma`
 is explored by the checker too, so it cannot use the forms in the table above.

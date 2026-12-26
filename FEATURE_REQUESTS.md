@@ -107,3 +107,14 @@ Where one does not hold yet, the gap is a request below.
   for them, because a proof joins an unlock or a send to the step before it. No claim can read a
   lock's owner or a mailbox, so the joining may never matter. Done when that is proved, or the
   prover takes the unlock and the send as steps of their own, and the proof counts.
+- **Write a saved fact once for every process.** With a fixed set such as `w[i in 0..2]`,
+  `danger prove` saves `!w[0].at(..) || ..` and the same line for `w[1]`. A suggestion already says
+  `forall c in 0..2`. Done when a saved fact does too, wherever the general form also proves.
+- **Suggest facts about sums, remainders and a process's own number.** When `danger prove` ends in
+  `--try 'FACT'`, it is often because the reason is `n % 2 == 0`, `sent - taken <= 4` or
+  `turn == i as u8`. Done when following `next:` closes `WINDOW` and `EVENS` in
+  `crates/dangerc/src/formal/control/saved/tests.rs`.
+- **Prove large models in seconds.** A cold `danger prove examples/mpmc_queue.dg` takes 84
+  CPU-seconds and its recheck 6. A stuck proof spends several more on following its own suggestions.
+- **Prove a whole package.** `danger prove` takes one file, so CI needs a loop to run `--check` on
+  every `.proof` in a project.

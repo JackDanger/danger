@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use danger_rt::claims::{Claims, Outcome, Status};
 
-use super::super::{prove, relates_weak, stated, Effort, Fate, Job, Report, BUDGET, REDUCING};
+use super::super::{prove, relates_weak, stated, Effort, Fate, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds, MOST_FACTS};
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
@@ -33,11 +33,12 @@ struct Request {
     json: bool,
 }
 
-/// The command that tries `fact` on the program at `path`.
-pub fn try_line(path: &Path, variants: &[String], fact: &str) -> String {
-    let variants: String = variants.iter().map(|v| format!(" --variant {v}")).collect();
+/// The command that tries `facts` together on the program at `path`.
+pub fn try_line(path: &Path, variants: &[String], model: Option<&str>, facts: &[&str]) -> String {
+    let variants: String = variants.iter().map(|v| format!(" --variant {v}")).chain(model.map(|m| format!(" --model {m}"))).collect();
     let path = if path.as_os_str().is_empty() { Path::new("FILE.dg") } else { path };
-    format!("danger prove {}{variants} --try '{}'", path.display(), fact.replace('\'', "'\\''"))
+    let tries: String = facts.iter().map(|f| format!(" --try '{}'", f.replace('\'', "'\\''"))).collect();
+    format!("danger prove {}{variants}{tries}", path.display())
 }
 
 fn parse(args: &[OsString]) -> Result<Request, String> {
@@ -89,6 +90,8 @@ struct Answer {
     saved: Option<&'static str>,
     /// Each claim that is proved but not settled, and what its proof rests on.
     open: Vec<Open>,
+    /// A fact to try next, which `next` includes.
+    offer: Option<Offer>,
     notes: Vec<String>,
     next: Option<String>,
 }
@@ -195,14 +198,14 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     if !request.tries.is_empty() {
         seeds.get_or_insert_with(Seeds::default).add(&request.tries);
     }
-    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, ..Job::new(module, program, &request.variants, BUDGET) };
+    let mut job = Job { path: &request.file, seeds: seeds.as_ref(), reduce: (!request.check).then_some(REDUCING), search: Effort::None, model: request.model.as_deref(), ..Job::new(module, program, &request.variants, BUDGET) };
     if request.check {
         return Ok(checked(request, &job, book.as_ref()));
     }
     let mut out = Answer::default();
     if !request.tries.is_empty() {
-        for effort in [Effort::None, Effort::Quick] {
-            job.search = effort;
+        for effort in [Effort::None, Effort::Quick, Effort::Full] {
+            (job.search, job.most) = (effort, OFFERING);
             let report = match prove(&job) {
                 Ok(report) => report,
                 Err(halt) => return Ok(Answer { code: REFUSED, headline: halt.to_string(), ..Answer::default() }),
@@ -214,12 +217,14 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
             if out.tries.iter().all(|t| t.1 == "holds") {
                 break;
             }
-            if effort == Effort::Quick || out.tries.iter().any(|t| matches!(t.1, "false" | "refused")) {
+            let hopeless = out.tries.iter().any(|t| matches!(t.1, "false" | "refused"));
+            if effort == Effort::Full || hopeless {
+                (out.offer, out.next) = if hopeless { (None, None) } else { (report.offer, report.next) };
                 return Ok(Answer { code: UNDECIDED, headline: "not proved: a suggested fact is not".into(), ..out });
             }
         }
     }
-    job.search = Effort::Full;
+    (job.search, job.most) = (Effort::Full, BUDGET);
     match prove(&job) {
         Err(halt) => Ok(Answer { code: if matches!(halt, super::super::Halt::Failed(_)) { REFUSED } else { UNDECIDED }, headline: halt.to_string(), ..out }),
         Ok(report) if report.proved => settle(request, out, report, book, program),
@@ -239,7 +244,8 @@ pub fn again(path: &Path, variants: &[String]) -> String {
 }
 
 fn unsettled(out: Answer, report: Report, headline: &str) -> Answer {
-    Answer { code: if report.broken { BROKEN } else { UNDECIDED }, headline: headline.into(), findings: report.findings, ..out }
+    let next = report.next.filter(|_| !report.broken);
+    Answer { code: if report.broken { BROKEN } else { UNDECIDED }, headline: headline.into(), findings: report.findings, offer: report.offer, next, ..out }
 }
 
 /// Whether the saved proof alone still proves every claim.
@@ -317,6 +323,10 @@ fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, S
         }
         Fate::Refused(why) => ("refused", format!("it says nothing about this program: {why}")),
         Fate::Failed { run: Some(run), .. } => ("false", format!("this run contradicts it:\n{}", run.text())),
+        Fate::Failed { failure, .. } if failure.real => {
+            let state = failure.example.as_deref().unwrap_or_default();
+            ("false", format!("a run reaches a state that contradicts it:\n{state}"))
+        }
         Fate::Failed { failure, .. } => {
             let step = failure.example.as_ref().map_or_else(String::new, |e| format!("\n{e}"));
             if failure.round > 0 {
@@ -406,7 +416,7 @@ impl Answer {
                 out.push_str(&format!("  to keep it in the source instead: lemma NAME: {fact};\n"));
             }
             if *result == "insufficient" {
-                out.push_str("  it is not saved: pass it again beside the next fact you try\n");
+                out.push_str("  it is not saved, so `next` passes it again\n");
             }
         }
         for f in &self.findings {
@@ -431,6 +441,10 @@ impl Answer {
                 [] => format!("open: `{}`, {}\n", open.claim, open.why),
                 given => format!("open: `{}` is proved given {}, which this command does not settle\n", open.claim, listed(given)),
             });
+        }
+        if let Some(Offer { fact, holds }) = &self.offer {
+            let worth = if *holds { "it holds, but does not complete the proof" } else { "no run tried contradicts it, but it is not proved" };
+            out.push_str(&format!("suggested: {fact}\n  {worth}\n"));
         }
         if let Some(next) = &self.next {
             out.push_str(&format!("next: {next}\n"));
@@ -466,7 +480,7 @@ impl Answer {
         let facts = self.facts.iter().map(|(claim, facts)| format!("{{\"claim\":{},\"facts\":{}}}", quoted(claim), list(facts)));
         let open = self.open.iter().map(|o| format!("{{\"claim\":{},\"given\":{},\"reason\":{}}}", quoted(&o.claim), list(&o.given), quoted(&o.why)));
         format!(
-            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"next\":{}}}",
+            "{{\"version\":1,\"command\":\"prove\",\"status\":{},\"exit_code\":{},\"message\":{},\"saved\":{},\"open\":[{}],\"tries\":[{}],\"findings\":[{}],\"proof\":[{}],\"wrote\":{},\"added\":{},\"removed\":{},\"notes\":{},\"suggested\":{},\"next\":{}}}",
             quoted(status),
             self.code,
             quoted(&self.headline),
@@ -479,6 +493,7 @@ impl Answer {
             list(&self.added),
             list(&self.removed),
             list(&self.notes),
+            self.offer.as_ref().map_or_else(|| "null".into(), |o| format!("{{\"fact\":{},\"proved\":{}}}", quoted(&o.fact), o.holds)),
             self.next.as_ref().map_or_else(|| "null".into(), |n| quoted(n)),
         )
     }

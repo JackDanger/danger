@@ -162,10 +162,10 @@ fn a_check_reads_the_file_and_never_writes_it() {
 fn a_suggested_fact_gets_one_of_five_answers() {
     let dir = Dir::new("try", &TWICE.replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", ""));
     let stuck = dir.prove(&[], 2);
-    let line = stuck.lines().find(|l| l.contains("danger prove m.dg --try '")).unwrap();
-    let offered = line.split_once("--try '").unwrap().1.trim_end_matches('\'');
-    let offered = dir.prove(&["--try", offered], 2);
-    assert!(offered.contains("not_inductive: it may be true") && offered.contains("stuck at the step of"), "{offered}");
+    assert!(stuck.contains("next: no simple fact rules the step out") && stuck.contains("--try 'FACT'"), "{stuck}");
+    let escaped = dir.prove(&["--try", "n != 5"], 2);
+    assert!(escaped.contains("not_inductive: it may be true") && escaped.contains("stuck at the step of"), "{escaped}");
+    assert!(escaped.contains("next: danger prove m.dg --try 'n != 5' --try '"), "{escaped}");
     let wrong = dir.prove(&["--try", "n < 4"], 2);
     assert!(wrong.contains("false: this run contradicts it") && wrong.contains("n == 4"), "{wrong}");
     let idle = dir.prove(&["--try", "n >= 0"], 2);

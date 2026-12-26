@@ -24,6 +24,8 @@ const DEEPEST: usize = 4;
 /// The clauses considered against one state, and those of them that the solver tries.
 const CHOICES: usize = 8;
 const TRIED: usize = 5;
+/// The breaking steps for which clauses are offered.
+const OFFERED: usize = 2;
 /// The recent breaking steps by which clauses are ranked before the solver sees them.
 const STEPS: usize = 60;
 /// The facts tried for a fact before it goes itself.
@@ -1185,6 +1187,81 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                 }
             }
         }
+    }
+
+    /// The clause that denies `cube`, and the same at every other position of its processes where no
+    /// reached state is in the way.
+    fn widened(&self, family: usize, cube: &Cube) -> Vec<Cube> {
+        let of = &self.families[family];
+        let real = &of.real[..of.reached];
+        let mut out = vec![cube.clone()];
+        for (n, _) in cube.iter().filter(|(n, held)| *held && matches!(of.tests[*n], Test::Here(..))) {
+            let Test::Here(role, _) = of.tests[*n] else { continue };
+            let elsewhere = (0..of.tests.len()).filter(|m| m != n && matches!(of.tests[*m], Test::Here(r, _) if r == role));
+            let moved = |c: &Cube, m: usize| -> Cube { c.iter().map(|a| if a.0 == *n { (m, true) } else { *a }).collect() };
+            let stood = |m: &usize| real.iter().any(|row| bit(&row.known, *m) && bit(&row.holds, *m));
+            let free = |c: &Cube| !real.iter().any(|row| of.wrong(c, row));
+            let more: Vec<usize> = elsewhere.filter(stood).filter(|m| out.iter().all(|c| free(&moved(c, *m)))).collect();
+            let wider: Vec<Cube> = more.iter().flat_map(|m| out.iter().map(|c| moved(c, *m))).collect();
+            out.extend(wider);
+        }
+        out
+    }
+
+    /// Whether the clause says something of the state, not only of which processes it speaks of.
+    fn telling(&self, family: usize, cube: &Cube) -> bool {
+        let of = &self.families[family];
+        let index = |w: &Word| match w {
+            Word::Number(_) | Word::Param(_) => true,
+            Word::Local(role, name) => {
+                let slot = of.picks[0][*role];
+                self.view.slots[slot].locals.get(name).is_some_and(|l| l.0 == self.search.system.state.slots[slot].index)
+            }
+            _ => false,
+        };
+        !cube.iter().any(|(n, _)| matches!(of.tests[*n], Test::Compare(_, a, b) if index(&of.words[a].0) && index(&of.words[b].0)))
+    }
+
+    /// Clauses that rule out a step at which goal `g` fails and that every reached state meets,
+    /// those first that let the goal through and that the fewest steps break. Each comes with the
+    /// same clause at the other positions where it is as good.
+    pub fn offers(mut self, g: usize) -> Result<Vec<Vec<Fact>>, Halt> {
+        let every: Vec<usize> = (0..self.cases.len()).collect();
+        let queries: Vec<Query> = every.iter().filter_map(|case| self.query(Item::Goal(g), *case)).collect();
+        let answers = self.answers(&queries)?;
+        let broken = answers.into_iter().filter_map(|a| if let Answer::Breaks(step) = a { Some(step) } else { None });
+        let mut offers: Vec<(bool, usize, usize, Vec<Fact>)> = Vec::new();
+        for step in broken.take(OFFERED) {
+            let mut choices = Vec::new();
+            for point in [&step.cause, &step.before] {
+                for (most, _) in ROUNDS {
+                    if choices.is_empty() {
+                        self.most = most;
+                        choices = self.choices(point)?;
+                        choices.retain(|(family, cube)| self.telling(*family, cube));
+                    }
+                }
+            }
+            for (family, cube) in choices.into_iter().take(CHOICES) {
+                let wide: Vec<Fact> = self.widened(family, &cube).iter().map(|c| self.families[family].fact(c, &self.view)).collect();
+                let fact = wide[0].clone();
+                if offers.iter().any(|o| o.3.contains(&fact)) {
+                    continue;
+                }
+                let k = self.clauses.len();
+                self.clauses.push(Clause { family, cube, fact, alive: true, parent: Item::Goal(g), depth: 1, failed: 0 });
+                let mut left = [0, 0];
+                for (n, item) in [Item::Goal(g), Item::Clause(k)].into_iter().enumerate() {
+                    let queries: Vec<Query> = every.iter().filter_map(|case| self.query(item, *case)).collect();
+                    left[n] = self.answers(&queries)?.iter().filter(|a| !matches!(a, Answer::Holds(_))).count();
+                }
+                self.cached.retain(|(_, c, _), _| *c < k);
+                self.clauses.pop();
+                offers.push((left[0] > 0, left[1], offers.len(), wide));
+            }
+        }
+        offers.sort_by_key(|o| (o.0, o.1, o.2));
+        Ok(offers.into_iter().map(|o| o.3).collect())
     }
 
     /// The facts that prove the claims together, or as much as was found.

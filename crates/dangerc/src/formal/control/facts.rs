@@ -60,6 +60,17 @@ impl Order {
         }
     }
 
+    /// The same order with its sides exchanged.
+    pub fn mirrored(self) -> Self {
+        match self {
+            Order::Le => Order::Ge,
+            Order::Ge => Order::Le,
+            Order::Lt => Order::Gt,
+            Order::Gt => Order::Lt,
+            same => same,
+        }
+    }
+
     pub fn holds(self, a: u64, b: u64, shape: Shape) -> bool {
         let order = match shape {
             Shape::Int(w, true) => signed(w, a).cmp(&signed(w, b)),

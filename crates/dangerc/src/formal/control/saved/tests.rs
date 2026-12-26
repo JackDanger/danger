@@ -204,6 +204,96 @@ fn a_proof_is_saved_however_little_is_left_to_reduce_it() {
     assert!(counts[0] > counts[2] && counts[2] <= 12, "{counts:?}");
 }
 
+const PAIR: &str = "shared m: Mutex<u8> = Mutex::new(0); shared a: u32 = 0; shared b: u32 = 0;
+    proc w[i in 0..2] { loop { lock g = m { let v: u32 = load a;
+        if v < 10 { store a = v + 1; store b = v + 1; } else { store a = 0; store b = 0; } } } }
+    invariant bound: b <= 10;";
+const HANDOVER: &str = "shared turn: u8 = 0; shared inside: u8 = 0;
+    proc p[i in 0..3] { loop { load turn until |t| t == i as u8; fetch inside += 1; label cs; fetch inside -= 1; store turn = ((i + 1) % 3) as u8; } }
+    invariant one: inside <= 1;";
+const FLAGS: &str = "param N: usize = 4; model { N = 2; } shared held: bool = false; shared owner: u64 = 0;
+    proc p[i in 0..N] { loop { let old = swap held = true; if !old { store owner = i as u64; label cs; store held = false; } } }
+    invariant alone: forall a in 0..N { forall b in 0..N { a == b || !(p[a].at(cs) && p[b].at(cs)) } };";
+const WINDOW: &str = "shared sent: u32 = 0; shared taken: u32 = 0;
+    proc s { loop { let n: u32 = load sent; let t: u32 = load taken; if n - t < 4 { store sent = n + 1; } } }
+    proc r { loop { let t: u32 = load taken; let n: u32 = load sent; if t < n { store taken = t + 1; } } }
+    invariant window: sent - taken <= 4;";
+/// True, but only for a reason that no simple fact gives, like the next.
+const EVENS: &str = "shared n: u32 = 0; proc p[i in 0..2] { loop { fetch n += 2; } } invariant seven: n != 7;";
+const ODD: &str = "shared x: u32 = 1; shared y: u32 = 1; proc p { loop { let a: u32 = load x; let b: u32 = load y; store x = a.wrapping_mul(3); store y = b.wrapping_mul(5); } }
+    invariant apart: x != 6 && y != 14;";
+
+/// The facts that a printed command tries.
+fn tries(command: &str) -> Vec<String> {
+    command.split(" --try '").skip(1).map(|t| t.trim_end_matches('\'').to_owned()).collect()
+}
+
+/// Does what the reports say and nothing else, with a search too short to help. Says whether that
+/// proves the claims, and in how many steps.
+fn followed(source: &str, first: &[&str], most: u64) -> (bool, usize) {
+    let program = model(source);
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    let mut facts: Vec<String> = first.iter().map(|f| (*f).to_owned()).collect();
+    loop {
+        let mut seeds = Seeds::default();
+        seeds.add(&facts.iter().map(|f| Fact { tried: true, ..Fact::parse(f).unwrap_or_else(|e| panic!("{f}: {e}")) }).collect::<Vec<_>>());
+        let _alone = alone();
+        let job = Job { seeds: Some(&seeds), most, reduce: Some(REDUCING), ..Job::new("test", &program, &[], BUDGET) };
+        let report = prove(&job).unwrap_or_else(|halt| panic!("{halt}"));
+        if report.proved {
+            return (true, seen.len());
+        }
+        let next = report.next.unwrap_or_default();
+        println!("  {next}");
+        let Some(offer) = report.offer else { return (false, seen.len()) };
+        assert!(!facts.contains(&offer.fact), "{next}");
+        seen.push(facts);
+        facts = tries(&next);
+        assert_eq!(facts.last(), Some(&offer.fact), "{next}");
+        assert!(!seen.contains(&facts) && seen.len() <= super::super::MOST_TRIES, "{seen:?}");
+    }
+}
+
+/// Follows the suggestions for each model and returns how many that proves.
+fn closed(all: &[(&str, &str, &[&str])]) -> usize {
+    let mut closed = 0;
+    for (name, source, first) in all {
+        let began = std::time::Instant::now();
+        let (proved, steps) = followed(source, first, 100_000);
+        println!("{name}: {} after {steps} ({:?})", if proved { "proved" } else { "no suggestion" }, began.elapsed());
+        closed += usize::from(proved);
+    }
+    println!("{closed} of {} proved", all.len());
+    closed
+}
+
+#[test]
+fn following_the_suggestions_ends() {
+    if !live_z3() {
+        return;
+    }
+    let all: [(&str, &str, &[&str]); 5] =
+        [("pair", PAIR, &[]), ("pair, a loose bound", PAIR, &["b <= 200"]), ("pair, the other word", PAIR, &["a <= 10"]), ("flags", FLAGS, &[]), ("evens", EVENS, &["n != 5"])];
+    assert_eq!(closed(&all), 4);
+    let (proved, steps) = followed(EVENS, &["n != 5"], 100_000);
+    assert!(!proved && steps <= 1, "ruling out one count at a time leads nowhere: {steps}");
+}
+
+/// Run it after a change to the suggestions: `cargo test --release -p dangerc suggestions -- --ignored --nocapture`.
+#[test]
+#[ignore = "takes minutes"]
+fn following_the_suggestions_ends_for_larger_models() {
+    let all: [(&str, &str, &[&str]); 6] = [
+        ("odd", ODD, &[]),
+        ("handover", HANDOVER, &[]),
+        ("window", WINDOW, &[]),
+        ("peterson", include_str!("../../../../../../examples/peterson.dg"), &[]),
+        ("stale_generation", include_str!("../../../../../../examples/stale_generation.dg"), &[]),
+        ("ticket", super::super::tests::TICKET, &[]),
+    ];
+    assert!(closed(&all) >= 2);
+}
+
 #[test]
 fn an_edited_statement_keeps_its_facts() {
     let places = |all: &[&str]| BTreeMap::from([("w".to_owned(), all.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())]);
