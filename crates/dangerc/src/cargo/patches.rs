@@ -85,7 +85,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
-    ("tract-data", &["0.23.8"]),
     ("tract-hir", &["0.23.8"]),
     ("tract-linalg", &["0.23.8"]),
     ("tract-nnef", &["0.23.8"]),
@@ -3871,14 +3870,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "<A::VectorType as AvxVector256>::HalfVector::gather32_complex_avx2(input.as_ptr().cast(),",
             ),
         ],
-    },
-    CrateRewrite {
-        package: "tract-data",
-        markers: &["$crate::dyn_eq::DynEq::as_any(other)"],
-        replacements: &[(
-            "$crate::dyn_eq::DynEq::as_any(other)",
-            "$crate::dyn_eq::DynEq::as_any(*other)",
-        )],
     },
     CrateRewrite {
         package: "tract-linalg",
