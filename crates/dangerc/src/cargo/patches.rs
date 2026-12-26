@@ -190,7 +190,22 @@ pub fn apply(package: &str, text: &str) -> String {
     let text = if matches!(package, "markup5ever" | "markup5ever_rcdom" | "option-ext" | "tendril") { rewrite_option_ext_use(&text) } else { text };
     let text = patch_toml_and_getrandom(package, &text);
     let text = if matches!(package, "ndarray") { rewrite_ndarray_parts_ptr(&text) } else { text };
+    let text = if matches!(package, "half") { rewrite_half_zerocopy(&text) } else { text };
     patch_blocks(package, &text)
+}
+
+fn rewrite_half_zerocopy(text: &str) -> String {
+    if !text.contains("only_derive_is_allowed_to_implement_this_trait") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.contains("only_derive_is_allowed_to_implement_this_trait") {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 fn rewrite_ndarray_parts_ptr(text: &str) -> String {
@@ -4146,7 +4161,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "half",
         markers: &[
             "use zerocopy::{transmute_mut, transmute_ref};",
-            "#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]",
+            "pub struct bf16(u16);",
+            "pub struct f16(u16);",
         ],
         replacements: &[
             ("use zerocopy::{transmute_mut, transmute_ref};", ""),
@@ -4159,19 +4175,11 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut _, self.len()) }",
             ),
             (
-                "#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]\npub struct bf16(u16);",
+                "pub struct bf16(u16);",
                 "pub struct bf16(u16);\nunsafe impl zerocopy::KnownLayout for bf16 {}\nunsafe impl zerocopy::Immutable for bf16 {}\nunsafe impl zerocopy::TryFromBytes for bf16 {}\nunsafe impl zerocopy::FromZeros for bf16 {}\nunsafe impl zerocopy::FromBytes for bf16 {}\nunsafe impl zerocopy::IntoBytes for bf16 {}",
             ),
             (
-                "#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]\npub struct f16(u16);",
-                "pub struct f16(u16);\nunsafe impl zerocopy::KnownLayout for f16 {}\nunsafe impl zerocopy::Immutable for f16 {}\nunsafe impl zerocopy::TryFromBytes for f16 {}\nunsafe impl zerocopy::FromZeros for f16 {}\nunsafe impl zerocopy::FromBytes for f16 {}\nunsafe impl zerocopy::IntoBytes for f16 {}",
-            ),
-            (
-                "#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]\r\npub struct bf16(u16);",
-                "pub struct bf16(u16);\nunsafe impl zerocopy::KnownLayout for bf16 {}\nunsafe impl zerocopy::Immutable for bf16 {}\nunsafe impl zerocopy::TryFromBytes for bf16 {}\nunsafe impl zerocopy::FromZeros for bf16 {}\nunsafe impl zerocopy::FromBytes for bf16 {}\nunsafe impl zerocopy::IntoBytes for bf16 {}",
-            ),
-            (
-                "#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]\r\npub struct f16(u16);",
+                "pub struct f16(u16);",
                 "pub struct f16(u16);\nunsafe impl zerocopy::KnownLayout for f16 {}\nunsafe impl zerocopy::Immutable for f16 {}\nunsafe impl zerocopy::TryFromBytes for f16 {}\nunsafe impl zerocopy::FromZeros for f16 {}\nunsafe impl zerocopy::FromBytes for f16 {}\nunsafe impl zerocopy::IntoBytes for f16 {}",
             ),
         ],
