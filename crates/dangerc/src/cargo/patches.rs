@@ -2747,11 +2747,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "zerotrie" => {
-            if out.contains("if !prev.is_less_then(ascii_str) {") {
-                out = out
-                    .replace("if !prev.is_less_then(ascii_str) {", "if !prev.is_less_then(*ascii_str) {")
-                    .replace("prev = Some(ascii_str)", "prev = Some(*ascii_str)");
-            }
             if out.contains("let Ok(len_str) = core::str::from_utf8(&len_bytes) else {") {
                 out = out.replace(
                     "let Ok(len_str) = core::str::from_utf8(&len_bytes) else {\n                unreachable!()\n            };\n            panic!(\"{}\", len_str);",
