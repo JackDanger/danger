@@ -87,8 +87,28 @@ pub enum NoMailbox {}
 
 /// A `Result` held in a process's saved locals between steps, whose default is `Err` of the
 /// default, so locals that hold a `cas` result can be taken and restored.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Outcome<T, E>(pub Result<T, E>);
+
+impl<T: std::fmt::Debug, E: std::fmt::Debug> std::fmt::Debug for Outcome<T, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A claim asks a saved `cas` result what it would ask the `Result`.
+impl<T, E> std::ops::Deref for Outcome<T, E> {
+    type Target = Result<T, E>;
+    fn deref(&self) -> &Result<T, E> {
+        &self.0
+    }
+}
+
+impl<T: PartialEq, E: PartialEq> PartialEq<Result<T, E>> for Outcome<T, E> {
+    fn eq(&self, other: &Result<T, E>) -> bool {
+        self.0 == *other
+    }
+}
 
 impl<T, E: Default> Default for Outcome<T, E> {
     fn default() -> Self {
