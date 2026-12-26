@@ -2338,9 +2338,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "refinery-core" => {
-            if out.contains("use thiserror::Error as TError;") {
-                out = out.replace("use thiserror::Error as TError;", "");
-            }
             if out.contains(".execute(grouped_migrations.iter().map(AsRef::as_ref))") {
                 out = out.replace(
                     ".execute(grouped_migrations.iter().map(AsRef::as_ref))",

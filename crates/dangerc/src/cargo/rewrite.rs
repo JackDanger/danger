@@ -1110,9 +1110,16 @@ impl Rewriter<'_> {
                 if name == "thiserror"
                     && tokens.is_path_separator(root + 1)
                     && tokens.is_ident(root + 3, "Error")
-                    && tokens.is_punct(root + 4, b';')
                 {
-                    return Some((root + 4, String::new()));
+                    if tokens.is_punct(root + 4, b';') {
+                        return Some((root + 4, String::new()));
+                    }
+                    if tokens.is_ident(root + 4, "as")
+                        && tokens.kind(root + 5) == Some(Kind::Ident)
+                        && tokens.is_punct(root + 6, b';')
+                    {
+                        return Some((root + 6, String::new()));
+                    }
                 }
             }
         }
