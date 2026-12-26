@@ -74,7 +74,7 @@ one build, for helpers that differ in whole. Bug variants are Cargo-style featur
 | Statement | Interleaves | Meaning |
 |---|---|---|
 | `let x: T = load S;` / `load S[i]` | yes | |
-| `let x: T = load S until COND;` | yes | Waits until `COND` (over `x`) holds. In the model the process is disabled until then, so a wait adds no states. Natively it spins, then yields, so no wake-up can be lost. |
+| `let x: T = load S until \|v\| COND;` | yes | Waits until `COND` holds of the loaded value `v`, which becomes `x`. In the model the process is disabled until then, so a wait adds no states. Natively it spins, then yields, so no wake-up can be lost. |
 | `store S = e;` | yes | |
 | `let ok: bool = cas S, old, new;`, `fetch_add`, `fetch_sub`, `fetch_or`, `fetch_and`, `swap` | yes | |
 | `lock M [until COND] { .. }` | acquire | `M` names the data inside. With `until`, it waits until the lock is free and `COND` holds, which is a condition variable. Natively every unlock wakes the waiters. The body may not `break`, `continue` or `return`. |
