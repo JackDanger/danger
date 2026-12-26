@@ -35,6 +35,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.10.7", "0.11.3"]),
     ("dyn-clone", &["1.0.20"]),
+    ("dyn-hash", &["1.0.0"]),
     ("either", &["1.16.0", "1.19.0"]),
     ("erased-serde", &["0.4.10"]),
     ("flagset", &["0.4.7"]),
@@ -4102,6 +4103,14 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ("asm!(\"/*{:v}*/\", inout(vreg) ddee_bbcc_hhii_ffgg);", "{}"),
             ("asm!(\"/*{0}*/\", inout(reg) digit);", "{}"),
         ],
+    },
+    CrateRewrite {
+        package: "dyn-hash",
+        markers: &["fn dyn_hash(&self, mut state: &mut dyn Hasher)"],
+        replacements: &[(
+            "impl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, mut state: &mut dyn Hasher) {\n        Hash::hash(self, &mut state);\n    }\n}",
+            "struct DynHasher<'a>(&'a mut dyn Hasher);\nimpl Hasher for DynHasher<'_> {\n    fn finish(&self) -> u64 { self.0.finish() }\n    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n}\nimpl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, state: &mut dyn Hasher) {\n        Hash::hash(self, &mut DynHasher(state));\n    }\n}",
+        )],
     },
     CrateRewrite {
         package: "tract-core",
