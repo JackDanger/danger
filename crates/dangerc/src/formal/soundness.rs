@@ -327,21 +327,27 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
         }
     }
     for about in findings.iter().filter_map(|f| f.subject.as_ref()).filter(|s| control::breaks(s)) {
+        let size = about.run.iter().flatten().find(|(name, _)| name == "N").map_or(5, |(_, n)| *n);
+        if about.elsewhere && size > crate::search::LARGE {
+            continue;
+        }
+        let cut = std::cell::Cell::new(false);
         let shows = |wraps: &faults::Seen, stops: &faults::Seen| {
-            wraps.cut
-                || match about.kind {
-                    Kind::Panic => wraps.panic,
-                    Kind::Overflow => wraps.overflow,
-                    Kind::Deadlock => wraps.deadlock || stops.deadlock,
-                    Kind::Invariant => wraps.broken[claim(&about.id)] || stops.broken[claim(&about.id)],
-                    _ => true,
-                }
+            cut.set(cut.get() || wraps.cut);
+            match about.kind {
+                Kind::Panic => wraps.panic,
+                Kind::Overflow => wraps.overflow,
+                Kind::Deadlock => wraps.deadlock || stops.deadlock,
+                Kind::Invariant => wraps.broken[claim(&about.id)] || stops.broken[claim(&about.id)],
+                _ => true,
+            }
         };
         let mut small = wrapping.iter().zip(&stopping).filter(|((n, _), _)| about.elsewhere || *n == faults::MODEL);
         let shown = small.any(|((_, wraps), (_, stops))| shows(wraps, stops));
         let larger = |n: u8| shows(&program.run(n, true, 200_000), &program.run(n, false, 200_000));
-        assert!(shown || (about.elsewhere && (4..=5).any(larger)), "seed {seed}: no run shows {about:?}\n{source}");
-        tally[5].fetch_add(1, Ordering::Relaxed);
+        let shown = shown || (about.elsewhere && (4..=size.max(5) as u8).any(larger));
+        assert!(shown || cut.get(), "seed {seed}: no run shows {about:?}\n{source}");
+        tally[5].fetch_add(u64::from(shown), Ordering::Relaxed);
     }
 }
 
@@ -377,7 +383,7 @@ fn builtin_claims_mean_the_same_in_every_place() {
     let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_PLACES", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 5]);
+    let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 6]);
     let add = |slot: usize| _ = tally[slot].fetch_add(1, Ordering::Relaxed);
     let check = |seed: u64| {
         let placed = placing::Placed::random(&mut Rng::new(seed));
@@ -409,7 +415,7 @@ fn builtin_claims_mean_the_same_in_every_place() {
                     Kind::Invariant => runs.broken[about.id[1..].parse::<usize>().unwrap()],
                     _ => continue,
                 };
-                add(3);
+                add(if shown { 3 } else { 5 });
                 assert!(shown || about.elsewhere, "seed {seed}: no run shows {about:?}\n{source}");
             }
         }
@@ -428,8 +434,8 @@ fn builtin_claims_mean_the_same_in_every_place() {
             });
         }
     });
-    let [panic, overflow, invariant, real, ran] = tally.map(AtomicU64::into_inner);
-    println!("places: {ran} programs, proved: {panic} panic, {overflow} overflow, {invariant} invariant; {real} shown to break");
+    let [panic, overflow, invariant, real, ran, far] = tally.map(AtomicU64::into_inner);
+    println!("places: {ran} programs, proved: {panic} panic, {overflow} overflow, {invariant} invariant; {real} shown to break, {far} said to at other values");
     for proved in [panic, overflow, invariant] {
         assert!(proved * 20 > ran, "too few proofs to mean anything");
     }

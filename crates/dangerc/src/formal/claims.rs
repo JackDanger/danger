@@ -3,7 +3,7 @@
 //! A [`Certificate`] becomes a `proved` answer no wider than its fields allow. A field that no
 //! scope can express turns the proof down, so nothing a proof rests on is lost on the way.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use danger_rt::claims::{Claim, Kind, Scope, Status};
 
@@ -20,6 +20,8 @@ pub struct Subject {
     pub stuck: Option<String>,
     /// The prover came to `stuck` by a run, at values of the params other than the model's.
     pub elsewhere: bool,
+    /// The values of the params in the run that the prover found, if it found one.
+    pub run: Option<Vec<(String, u64)>>,
     /// The prover does not read the program, or ran out of work: it says nothing of the claim.
     pub declined: bool,
     pub next: String,
@@ -98,6 +100,48 @@ pub(crate) fn coarse_only(claims: &mut [Claim], program: &Program) {
             .into();
         claim.next = "check again with --prove but without --fine, where this proof counts".into();
     }
+}
+
+/// Runs what the prover calls a run, with the explorer, which shares none of the prover's code for a
+/// step. What it does not reach is no run. A check searches the model's own values anyway, and a run
+/// found there outranks what this says.
+pub(crate) fn confirm(findings: &mut [Finding], source: &crate::Source, inv: &crate::Invocation) {
+    let mut known = BTreeMap::new();
+    for finding in findings {
+        let Some(about) = finding.subject.as_mut() else { continue };
+        let Some(values) = about.run.clone() else { continue };
+        let broken = known.entry(values.clone()).or_insert_with(|| {
+            if inv.command == "check" && !about.elsewhere { Ok(Vec::new()) } else { crate::search::broken_at(source, inv, &values, None) }
+        });
+        let why = match broken {
+            Ok(broken) if broken.contains(&about.id) => {
+                if about.elsewhere {
+                    about.reason.push_str(", with other values of the params than the model's");
+                }
+                continue;
+            }
+            Ok(_) if inv.command == "check" && !about.elsewhere => "the search did not reach it".to_owned(),
+            Ok(_) => unreached(),
+            Err(why) => why.clone(),
+        };
+        let with: Vec<String> = values.iter().map(|(name, v)| format!("{name} = {v}")).collect();
+        let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
+        let reason = format!("the prover names a run that breaks it{with}, but {why}, so it is not known to be one");
+        let next = if about.elsewhere { about.next.clone() } else { format!("check again with --max-states {}", 100 * crate::search::AGAIN) };
+        finding.message = finding.message.replacen(&about.reason, &reason, 1).replacen(&about.next, &next, 1);
+        (about.reason, about.next, about.run) = (reason, next, None);
+    }
+}
+
+fn unreached() -> String {
+    format!("a search of up to {} states there did not reach it", crate::search::AGAIN)
+}
+
+/// Whether the explorer finds a run with `values` that contradicts `fact`, or why it found none.
+pub(crate) fn contradicts(source: &crate::Source, inv: &crate::Invocation, values: &[(String, u64)], fact: Option<&crate::ast::Tokens>) -> Result<(), String> {
+    let fact = fact.ok_or("it names a fact that was not suggested")?;
+    let broken = crate::search::broken_at(source, inv, values, Some(fact))?;
+    if broken.iter().any(|id| id == crate::search::SUGGESTED) { Ok(()) } else { Err(unreached()) }
 }
 
 /// The prover's answers. Findings that name no claim say nothing about any.
@@ -211,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_failed_proof_carries_its_stuck_step_and_an_unnamed_finding_answers_nothing() {
-        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, declined: false, next: "n".into() };
+        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, run: None, declined: false, next: "n".into() };
         let declined = Finding::warn("m", "induction", None, "long").about(Subject { declined: true, ..subject.clone() });
         let failed = Finding::error("m", "unbounded", Some(3), "long").about(subject);
         let all = answers(&[failed, Finding::pass("m", "scope", None, "x")], &program(""), &[]);

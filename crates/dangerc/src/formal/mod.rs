@@ -464,7 +464,11 @@ impl Analysis {
         let antt = antt.into_inner().expect("antt checks mutex poisoned");
         let mut parsed = Vec::new();
         let mut modules = Vec::with_capacity(results.len());
-        for ((name, _source, program), mut module) in prepared.into_iter().zip(results) {
+        for ((name, source, program), mut module) in prepared.into_iter().zip(results) {
+            if inv.prove && inv.spec.is_none() {
+                claims::confirm(&mut module.findings, source, inv);
+                module.claims = claims::answers(&module.findings, &program, &inv.variants);
+            }
             if inv.spec.is_some() {
                 // The proof is of the program, and this run explores a specification by itself.
                 module.claims.clear();

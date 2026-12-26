@@ -420,8 +420,8 @@ pub fn run(
 
 /// What is known of a goal that failed, beyond the step.
 pub enum Offers {
-    /// A run reaches this state, which contradicts the goal.
-    Refuted(String),
+    /// A run with these params reaches this state, which contradicts the goal.
+    Refuted(String, Vec<(String, u64)>),
     /// Facts that rule a failing step out, as the source writes them. No state of the runs tried
     /// contradicts one, and none is proved.
     Facts(Vec<String>),
@@ -441,8 +441,8 @@ pub fn offers(
     let mut search = Search::new(system, terms, goals, meter);
     let mut refuted = BTreeMap::new();
     search.walk(FEW, &mut refuted)?;
-    if let Some(Failure { real: true, example: Some(example), .. }) = refuted.remove(&target) {
-        return Ok(Offers::Refuted(example));
+    if let Some(Failure { real: true, example: Some(example), values, .. }) = refuted.remove(&target) {
+        return Ok(Offers::Refuted(example, values));
     }
     let reached = search.reached.clone();
     let round = failed.get(&target).map_or(0, |f| f.round);
@@ -1341,6 +1341,9 @@ impl Search<'_, '_> {
                     stuck
                 });
                 failure.example = failure.stuck.as_ref().map(Stuck::text);
+                if let Some(stuck) = failure.stuck.as_ref().filter(|_| failure.real) {
+                    failure.values.clone_from(&stuck.values);
+                }
             }
         }
         self.solvers.lock().unwrap().push(z3);

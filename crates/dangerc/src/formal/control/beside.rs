@@ -266,17 +266,19 @@ pub(super) fn every(module: &str, program: &Program, variants: &[String], found:
     let mut out = Vec::new();
     for id in EVERY {
         let slug = kind(id).slug();
-        let open = |line: Option<u32>, reason: String, stuck: Option<String>, elsewhere: bool, next: String| {
-            Finding::warn(module, "induction", line, format!("`{slug}` is not proved: {reason}")).about(Subject { kind: kind(id), id: slug.into(), reason, stuck, elsewhere, declined: false, next })
+        let open = |gap: &Gap, elsewhere: bool, next: String| {
+            let Gap { line, reason, example: stuck, .. } = gap.clone();
+            let run = (gap.real && !gap.pumped).then(|| gap.values.clone());
+            Finding::warn(module, "induction", line, format!("`{slug}` is not proved: {reason}")).about(Subject { kind: kind(id), id: slug.into(), reason, stuck, elsewhere, run, declined: false, next })
         };
         if found.of(id).is_empty() {
-            let about = Subject { kind: kind(id), id: slug.into(), reason: halt.to_string(), stuck: None, elsewhere: false, declined: true, next: String::new() };
+            let about = Subject { kind: kind(id), id: slug.into(), reason: halt.to_string(), stuck: None, elsewhere: false, run: None, declined: true, next: String::new() };
             out.push(Finding::warn(module, "induction", None, format!("`{slug}` is not proved: {halt}")).about(about));
         }
         for answer in found.of(id) {
             out.push(match &answer.proof {
                 Ok(covers) => proof(module, program, variants, kind(id), slug, None, covers),
-                Err(gap) => open(gap.line, gap.reason.clone(), gap.example.clone(), answer.elsewhere, if answer.elsewhere { other_model(&gap.values) } else { next(id, gap) }),
+                Err(gap) => open(gap, answer.elsewhere, if answer.elsewhere { other_model(&gap.values) } else { next(id, gap) }),
             });
         }
     }

@@ -200,7 +200,7 @@ fn a_proof_past_an_endless_search_names_what_is_still_open() {
     for (claim, status) in [("exclusion", "settled proved"), ("deadlock", "settled proved"), ("panic", "settled proved"), ("overflow", "undecided unproved")] {
         assert_eq!(run.claim(claim), status, "{claim}: {}", run.text);
     }
-    assert!(run.text.contains("a long enough run overflows here"), "{}", run.text);
+    assert!(run.text.contains("times overflows here. No run was taken that far"), "{}", run.text);
 
     let accepted = p.run(&format!("{TICKET}accept overflow: \"2^32 tickets\";"), &args);
     assert_eq!(accepted.code, 0, "no other claim rests on the overflow: {}", accepted.text);
@@ -267,6 +267,22 @@ fn a_run_at_other_params_keeps_a_searched_claim_open() {
     let model = run.text.split("add `").nth(1).unwrap().split('`').next().unwrap().to_owned();
     let found = p.run(&format!("{source}{model}\n"), &["check", "--json", "--model", "other"]);
     assert_eq!((found.code, found.claim("one").as_str()), (1, "broken broken"), "{model}\n{}", found.text);
+}
+
+#[test]
+fn a_run_that_the_explorer_does_not_reach_is_not_called_one() {
+    if !live_z3() {
+        return;
+    }
+    let p = Project::new("unreached");
+    let words = ["a", "b", "c", "d", "e"];
+    let deep: String = words.iter().map(|w| format!("shared {w}: u8 = 0;\nproc p{w} {{ loop {{ let v: u8 = load {w}; store {w} = v + 1; }} }}\n")).collect();
+    let deep = p.run(&format!("{deep}invariant low: a < 40;\n"), &["check", "--json", "--prove", "--max-states", "30000"]);
+    assert_eq!((deep.code, deep.claim("low").as_str()), (2, "undecided unproved"), "{}", deep.text);
+    assert!(deep.text.contains("the prover names a run that breaks it, but the search did not reach it") && deep.text.contains("--max-states 10000000"), "{}", deep.text);
+    let large = p.run("param N: u64 = 8;\nmodel { N = 2; }\nshared x: u64 = N;\nproc p { store x = 0; }\ninvariant low: x < 1000;\n", &["check", "--json", "--prove"]);
+    assert_eq!((large.code, large.claim("low").as_str()), (2, "undecided unproved"), "{}", large.text);
+    assert!(large.text.contains("is too large to run"), "{}", large.text);
 }
 
 #[test]

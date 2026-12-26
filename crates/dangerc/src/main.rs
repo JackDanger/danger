@@ -47,7 +47,7 @@ use ast::{Program, Verdict};
 use backend::{Backend, Explorer, Target};
 use home::Home;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Invocation {
     command: String,
     file: PathBuf,

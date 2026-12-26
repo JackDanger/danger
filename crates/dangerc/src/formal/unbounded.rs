@@ -261,6 +261,7 @@ fn judge(module: &str, inv: &crate::ast::Invariant, result: Result<Certificate, 
                 reason: format!("no proof of it: {short}"),
                 stuck,
                 elsewhere: false,
+                run: None,
                 declined: false,
                 next: String::new(),
             };

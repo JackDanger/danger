@@ -22,6 +22,8 @@ pub struct Stuck {
     pub needs: Vec<String>,
     pub after: Vec<String>,
     pub whole: Vec<String>,
+    /// The values of the params in that state.
+    pub values: Vec<(String, u64)>,
 }
 
 impl Stuck {
@@ -454,10 +456,11 @@ pub fn explain(
         at: state_now.slots.iter().map(|s| values[&s.pc]).collect(),
         now: &now,
     };
+    let params = system.params.iter().map(|(name, t, _)| (name.clone(), values[t])).collect();
     let mut reader = Reader { system, names, roles: every_role(system) };
     let Some(step) = step else {
         let whole = whole(&reader, terms, &seen);
-        return Ok(Some((Stuck { step: None, needs: Vec::new(), after: Vec::new(), whole }, values)));
+        return Ok(Some((Stuck { step: None, needs: Vec::new(), after: Vec::new(), whole, values: params }, values)));
     };
 
     let numbers = terms.numbers(&roots);
@@ -541,6 +544,7 @@ pub fn explain(
         }
     }
     let stuck = Stuck {
+        values: params,
         step: Some(format!("the step of {who} at line {} (`{}`)", location.line, location.text)),
         needs,
         after: left,

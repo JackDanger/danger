@@ -81,6 +81,8 @@ struct Answer {
     findings: Vec<Finding>,
     /// Each suggested fact, its result in one word, and the explanation.
     tries: Vec<(String, &'static str, String)>,
+    /// The values of the params in the run that contradicts a suggested fact.
+    runs: BTreeMap<String, Vec<(String, u64)>>,
     facts: Vec<(String, Vec<String>)>,
     added: Vec<String>,
     removed: Vec<String>,
@@ -159,7 +161,21 @@ fn answer(request: &Request) -> Result<Answer, String> {
     if let Some(f) = findings.iter().find(|f| f.severity == Severity::Error) {
         return Ok(Answer { code: UNDECIDED, headline: f.message.clone(), ..Answer::default() });
     }
-    decide(request, &source.stem, &program)
+    let mut out = decide(request, &source.stem, &program)?;
+    let run = crate::Invocation { command: "prove".into(), file: request.file.clone(), variants: request.variants.clone(), model: request.model.clone(), ..crate::Invocation::default() };
+    claims::confirm(&mut out.findings, &source, &run);
+    for (fact, result, why) in out.tries.iter_mut().filter(|t| t.1 == "false") {
+        let values = out.runs.get(fact).cloned().unwrap_or_default();
+        let known = request.tries.iter().find(|t| t.text == *fact).map(|t| &t.expr);
+        if let Err(doubt) = claims::contradicts(&source, &run, &values, known) {
+            *result = "not_confirmed";
+            *why = format!("it may be true: the prover names a run that contradicts it, but {doubt}, so it is not known to be one\n{}", why.split_once('\n').map_or("", |w| w.1));
+        }
+    }
+    if out.code == BROKEN && !out.findings.iter().any(|f| f.subject.as_ref().is_some_and(|about| about.run.is_some())) {
+        out.code = UNDECIDED;
+    }
+    Ok(out)
 }
 
 fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, String> {
@@ -213,6 +229,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
                 Err(halt) => return Ok(Answer { code: REFUSED, headline: halt.to_string(), ..Answer::default() }),
             };
             out.tries = report.fates.iter().filter(|(f, _)| f.tried).map(|(fact, fate)| judged(fact, fate, &report)).collect();
+            out.runs = report.fates.iter().filter_map(|(fact, fate)| Some((fact.text.clone(), contradicting(fate)?))).collect();
             if report.proved {
                 return settle(request, out, report, book, program);
             }
@@ -311,6 +328,15 @@ fn concluded(request: &Request, out: &mut Answer, program: &Program, findings: V
 /// Whether a proof rests on `fact`, on its own or merged with others.
 fn used(facts: &ByClaim, fact: &str) -> bool {
     facts.values().flatten().any(|f| f.text == fact || clause::parts(&f.text).iter().any(|p| p == fact))
+}
+
+/// The values of the params in the run that contradicts a fact.
+fn contradicting(fate: &Fate) -> Option<Vec<(String, u64)>> {
+    match fate {
+        Fate::Failed { run: Some(run), .. } => Some(run.values.clone()),
+        Fate::Failed { failure, .. } if failure.real => Some(failure.values.clone()),
+        _ => None,
+    }
 }
 
 fn judged(fact: &Fact, fate: &Fate, report: &Report) -> (String, &'static str, String) {

@@ -20,7 +20,7 @@ the built-in ones that no declaration asks for: no `panic`, no `overflow`, no `d
   is settled only when `overflow` is, and then for the narrower of the two scopes.
 - When the prover itself comes to a failing state by a run, at values of the params that the model
   does not use, a full search of the model does not settle the claim. `next` names the values to
-  search.
+  search. The explorer tries them first, and the reason says so if it did not reach the failure.
 - Proofs that rest on each other settle nothing until something else settles one of them.
 
 The scope of a settled claim is `every` for every value of the params, `model` for the model's

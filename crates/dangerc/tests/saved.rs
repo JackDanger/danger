@@ -176,7 +176,7 @@ fn a_check_reads_the_file_and_never_writes_it() {
 }
 
 #[test]
-fn a_suggested_fact_gets_one_of_five_answers() {
+fn a_suggested_fact_gets_one_word_for_an_answer() {
     let dir = Dir::new("try", &TWICE.replace("n <= 2;", "n != 7;").replace("fetch n += 1;", "loop { fetch n += 2; }").replace("    label up;\n", ""));
     let stuck = dir.prove(&[], 2);
     assert!(stuck.contains("next: no simple fact rules the step out") && stuck.contains("--try 'FACT'"), "{stuck}");
@@ -195,6 +195,9 @@ fn a_suggested_fact_gets_one_of_five_answers() {
     assert!(dir.proof().unwrap().contains("fact n % 2 == 0;"));
     let again = dir.prove(&["--try", "n >= 0"], 0);
     assert!(again.contains("does not need it") && again.contains("unchanged"), "{again}");
+    dir.write("m.dg", "param N: u64 = 8;\nmodel { N = 2; }\nshared n: u64 = N;\nproc p { store n = 0; }\ninvariant small: n <= N;\n");
+    let far = dir.prove(&["--try", "n < 1000"], 0);
+    assert!(far.contains("not_confirmed: it may be true") && far.contains("is too large to run"), "{far}");
 }
 
 #[test]

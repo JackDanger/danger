@@ -184,6 +184,10 @@ A run that breaks a claim at other values of the params than the model's
 breaks the claim, and the other claims are still tried. If the program is not
 meant for those values, say so in the model: `constraint CAP >= 2;`.
 
+The explorer first runs the program with those values. If it does not reach
+the failure within 100000 states, or a value is too large to run, the claim
+is unproved and the reason says that the run is not known to be one.
+
 The engine first guesses plain helper facts, discards those that a small run
 breaks and keeps the largest set that Z3 proves inductive. If a claim is left
 over, it searches from the failure: it takes the state before the step that
@@ -352,7 +356,8 @@ danger prove lock.dg --try 'forall a in 0..N { !worker[a].at(critical) || worker
 | `completes` | It holds, every claim has a proof, and the proof is saved |
 | `insufficient` | It holds. The next stuck step follows. Pass this fact again beside the next one |
 | `holds` | It holds and the proof does not need it |
-| `false` | A real run contradicts it |
+| `false` | A real run contradicts it. The explorer ran it |
+| `not_confirmed` | The prover names a run that contradicts it, and the explorer did not reach it |
 | `not_inductive` | It may be true. The step that escapes it follows |
 | `depends` | It holds only while the unproved claims do |
 | `refused` | It says nothing about this program |

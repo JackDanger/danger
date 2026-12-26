@@ -113,7 +113,7 @@ fn settled(job: &Job<'_>, report: Result<Report, Halt>, scalar: Vec<Finding>, lo
     let (module, program) = (job.module, job.program);
     match report {
         Ok(report) if report.proved => (report.findings, true),
-        Ok(report) if failed && !lowered || !ordered => (report.findings, false),
+        Ok(report) if failed && (!lowered || report.broken) || !ordered => (report.findings, false),
         Ok(report) if !failed => {
             let mut all = scalar;
             all.extend(report.findings.into_iter().filter(|f| f.analysis == "transition"));
@@ -222,7 +222,7 @@ enum Turn {
     /// A suggestion completes the proof.
     Proves(Box<Tried>),
     /// A run reaches this state, which contradicts the given fact with this number.
-    Refutes(usize, String),
+    Refutes(usize, String, Vec<(String, u64)>),
 }
 
 struct Report {
@@ -532,7 +532,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         work.charge(meter.spent())?;
         let texts = match found? {
             Offers::Facts(texts) => texts,
-            Offers::Refuted(state) => return Ok(places.iter().position(|p| *p == Ok(target)).map_or(Turn::Nothing, |k| Turn::Refutes(k, state))),
+            Offers::Refuted(state, values) => return Ok(places.iter().position(|p| *p == Ok(target)).map_or(Turn::Nothing, |k| Turn::Refutes(k, state, values))),
         };
         let mut best: Option<(bool, bool, Offer)> = None;
         for text in texts.into_iter().filter(|t| !started.iter().any(|f| f.text == *t)).take(OFFERS) {
@@ -787,7 +787,7 @@ fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str) -> Finding {
     if job.program.lemmas.iter().any(|l| l.name == goal.name) {
         return finding;
     }
-    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, declined: false, next })
+    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, run: None, declined: false, next })
 }
 
 #[cfg(test)]
@@ -907,10 +907,11 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
             Ok(Turn::Nothing) => {}
             Ok(Turn::Suggests(found)) => offer = Some(found),
             Ok(Turn::Proves(done)) => *tried = *done,
-            Ok(Turn::Refutes(k, state)) => {
+            Ok(Turn::Refutes(k, state, values)) => {
                 if let Some((_, Fate::Failed { failure, .. })) = tried.fates.get_mut(k) {
                     failure.real = true;
                     failure.example = Some(state);
+                    failure.values = values;
                 }
             }
             Err(Halt::Clock) => return Err(Halt::Clock),
@@ -976,6 +977,7 @@ fn stuck_at(module: &str, goal: &Goal<'_>, lemma: bool, f: &infer::Failure, else
         reason: f.reason.clone(),
         stuck: f.example.clone(),
         elsewhere,
+        run: f.real.then(|| f.values.clone()),
         declined: false,
         next,
     })

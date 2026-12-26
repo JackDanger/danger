@@ -284,6 +284,11 @@ impl Report {
         })
     }
 
+    /// The claims that a run breaks.
+    pub(crate) fn broken(&self) -> Vec<String> {
+        self.order.iter().filter(|id| self.claims.outcome(id) == Outcome::Broken).cloned().collect()
+    }
+
     pub(crate) fn overall(&self) -> Overall {
         if self.unnamed.is_some() {
             return Overall::Broken;
@@ -337,7 +342,6 @@ impl Report {
             (_, Outcome::Undecided) if elsewhere.is_some() => {
                 claim = elsewhere.cloned().unwrap_or(claim);
                 claim.line = answers[0].line.or(claim.line);
-                claim.reason.push_str(", with other values of the params than the model's");
             }
             (_, Outcome::Broken) => {
                 claim.next = format!("fix the program so that no run breaks `{id}`: the trace is a real run");

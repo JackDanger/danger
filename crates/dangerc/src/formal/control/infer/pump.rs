@@ -4,7 +4,7 @@
 //! amounts to the same words, so round `k` starts from a state that is linear in `k`. The solver
 //! confirms that every round leads to the next one unless it overflows, and that some round does.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::super::eval::{Kind, State};
 use super::super::solver::{Halt, Verdict};
@@ -114,7 +114,7 @@ impl Search<'_, '_> {
                 let same = start >= length
                     && (0..length).all(|k| run[start + k].step == run[start - length + k].step && run[start + k].drew == run[start - length + k].drew);
                 if same && self.steady(&run[start - length..], length, &now, &vars) {
-                    return self.confirm(&run[start..], &run[start - length..start], &vars, &nexts, &fixed);
+                    return self.confirm(start, &run[start..], &run[start - length..start], &vars, &nexts, &fixed);
                 }
             }
         }
@@ -136,8 +136,49 @@ impl Search<'_, '_> {
         }
     }
 
+    /// The number of whole rounds before the first overflow and its line. The first round, the last
+    /// whole one and the one that overflows are worked out with exact values, step by step.
+    fn ends(&self, round: &[Taken], grows: &[Vec<u64>], vars: &[T], nexts: &BTreeMap<usize, Vec<T>>, fixed: &Env) -> Option<(u64, u32)> {
+        let at = |n: usize, v: usize, k: u64| round[n].from[v].wrapping_add(grows[n][v].wrapping_mul(k)) & self.mask(vars[v]);
+        let mut rounds = BTreeSet::from([0]);
+        for (n, v) in (0..round.len()).flat_map(|n| (0..vars.len()).map(move |v| (n, v))).filter(|(n, v)| grows[*n][*v] != 0) {
+            let (from, by, most) = (round[n].from[v], grows[n][v], self.mask(vars[v]));
+            for last in [(most - from) / by, (most / 2).saturating_sub(from) / by, from / (most - by + 1)] {
+                rounds.extend([last.saturating_sub(1), last, last.saturating_add(1)]);
+            }
+        }
+        for k in rounds {
+            for (n, taken) in round.iter().enumerate() {
+                let mut env = fixed.clone();
+                env.extend((0..vars.len()).map(|v| (vars[v], Value::Word(at(n, v, k)))));
+                env.extend(taken.drew.iter().map(|(t, v)| (*t, Value::Word(*v))));
+                let mut unknown = false;
+                let mut pick = |_: Sort| {
+                    unknown = true;
+                    Value::Word(0)
+                };
+                let step = &self.system.transitions[taken.step];
+                let runs = step.when.iter().all(|t| self.terms.value(*t, &mut env, &mut pick).word() == 1);
+                let hit = step.sites.iter().find(|s| s.kind.ends() && self.terms.value(s.when, &mut env, &mut pick).word() == 1);
+                let hit = hit.map(|s| (s.kind, s.line));
+                let next = |v: usize| if n + 1 == round.len() { at(0, v, k.wrapping_add(1)) } else { at(n + 1, v, k) };
+                let leads = hit.is_some() || (0..vars.len()).all(|v| self.terms.value(nexts[&taken.step][v], &mut env, &mut pick).word() == next(v));
+                if !runs || !leads || unknown {
+                    return None;
+                }
+                match hit {
+                    Some((Kind::Overflow, line)) => return Some((k, line)),
+                    Some(_) => return None,
+                    None => {}
+                }
+            }
+        }
+        None
+    }
+
     fn confirm(
         &mut self,
+        prefix: usize,
         round: &[Taken],
         before: &[Taken],
         vars: &[T],
@@ -200,7 +241,10 @@ impl Search<'_, '_> {
             }
         }
         self.solvers.lock().unwrap().push(z3);
-        let Some(line) = hit else { return Ok(None) };
+        if hit.is_none() {
+            return Ok(None);
+        }
+        let Some((times, line)) = self.ends(round, &grows, vars, nexts, fixed) else { return Ok(None) };
         let slot = system.transitions[round[0].step].slot;
         let set = system.state.slots[slot].set;
         let mut lines: Vec<u32> = round.iter().map(|t| system.locations[set][system.transitions[t.step].from].line).filter(|l| *l > 0).collect();
@@ -211,7 +255,11 @@ impl Search<'_, '_> {
             kind: Some(Kind::Overflow),
             real: true,
             pumped: true,
-            reason: format!("a long enough run overflows here: one `{}` that keeps repeating lines {} gets there", system.world.procs[set].name, lines.join(", ")),
+            reason: format!(
+                "after {prefix} steps, one `{}` repeating lines {} {times} times overflows here. No run was taken that far: the solver shows that each round leads to the next, and the first and last rounds were worked out exactly",
+                system.world.procs[set].name,
+                lines.join(", ")
+            ),
             example: None,
             values: Vec::new(),
         }))

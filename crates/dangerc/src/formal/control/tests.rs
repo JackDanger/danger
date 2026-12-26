@@ -926,7 +926,7 @@ fn a_ticket_lock_keeps_its_claims_while_its_counters_wrap() {
         return;
     }
     let most = "N <= 4294967296";
-    let long = "line 13 a long enough run overflows here: one `worker` that keeps repeating lines 13, 15, 16, 17 gets there";
+    let long = "line 13 after 5 steps, one `worker` repeating lines 13, 15, 16, 17 4294967294 times overflows here. No run was taken that far: the solver shows that each round leads to the next, and the first and last rounds were worked out exactly";
     let found = found(TICKET);
     let claims = ["exclusion", "panic", "overflow", "deadlock"].map(|id| claimed(&found, id));
     assert_eq!(claims, [&format!("{most}; given overflow"), "whole", long, most]);
@@ -1002,7 +1002,7 @@ fn an_overflow_is_ruled_out_or_reported_by_line() {
     assert!(found.starts_with("line 3 a run reaches an overflow"), "{found}");
     let shut = "shared x: u32 = 0; proc p { loop { let v = fetch x += 1; if v == 9 { load x until |w| w == 0; } } }";
     let found = settled(shut, "overflow");
-    assert!(!found.contains("a long enough run"), "the loop ends early: {found}");
+    assert!(!found.contains("times overflows here"), "the loop ends early: {found}");
 }
 
 /// Arithmetic outside the steps, with a version that never overflows and one that does for some

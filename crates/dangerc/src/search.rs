@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use danger_rt::claims::{Answers, Claim, Kind, Scope, Status, ANSWERS};
 
-use crate::ast::{Only, Verdict};
+use crate::ast::{Invariant, ModelConfig, Only, Tokens, Verdict};
 use crate::backend::{code_of, ExploreOutput};
 use crate::claims::Report;
 use crate::cli::report::{Case, Outcome};
@@ -18,6 +18,13 @@ use crate::{Invocation, Source};
 const FIRST: usize = 20_000;
 /// The bound of the search that follows a proof, since a model that needs one is often endless.
 const REST: usize = 1_000_000;
+
+/// The bound of the search for a run that the prover named.
+pub(crate) const AGAIN: usize = 100_000;
+/// The name of a fact that is not a claim of the program.
+pub(crate) const SUGGESTED: &str = "a_suggested_fact";
+/// The largest value of a param to build a checker for, since params size its arrays and processes.
+pub(crate) const LARGE: u64 = 64;
 
 /// What the person or agent waiting for a search sees of it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,6 +154,55 @@ pub(crate) fn local(
         output.report = Some(Box::new(report));
     }
     Ok(output)
+}
+
+/// The claims that a run breaks with `values` for the params, or why nothing could be run. A `fact`
+/// is one more claim, [`SUGGESTED`]. The checker of the model's own values is used again.
+pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u64)], fact: Option<&Tokens>) -> Result<Vec<String>, String> {
+    if let Some((name, v)) = values.iter().find(|(_, v)| *v > LARGE) {
+        return Err(format!("{name} = {v} is too large to run"));
+    }
+    let failed = |why: String| format!("the program does not run there: {}", why.lines().next().unwrap_or_default());
+    let explore = |there: &Source, model: Option<String>| -> Result<Vec<String>, String> {
+        let _lock = crate::home::lock(&there.crate_dir).map_err(failed)?;
+        there.generate(model.as_deref()).map_err(failed)?;
+        let binary = there.build_checker(&inv.variants).map_err(failed)?;
+        let case = Case { mode: if inv.fine { "fine" } else { "coarse" }, variants: inv.variants.clone(), model, spec: None, expected: Verdict::Pass };
+        let output = local(&binary, there, inv, &case, Show::Nothing, Some(AGAIN)).map_err(failed)?;
+        Ok(output.report.map_or_else(Vec::new, |report| report.broken()))
+    };
+    let mut own = source.program.clone();
+    own.apply_model(inv.model.as_deref()).map_err(|e| failed(e.message))?;
+    let same = |(name, v): &(String, u64)| own.params.iter().any(|p| p.name == *name && crate::lexer::render(&p.value) == v.to_string());
+    if fact.is_none() && values.iter().all(same) {
+        return explore(source, inv.model.clone());
+    }
+    let model = "the prover's run".to_owned();
+    let mut program = source.program.clone();
+    program.invariants.extend(fact.map(|fact| Invariant { name: SUGGESTED.into(), expr: fact.clone() }));
+    let chosen = program.models.iter().find(|m| m.name == inv.model).cloned();
+    let mut chosen = chosen.unwrap_or(ModelConfig { name: None, values: Vec::new(), constraints: Vec::new(), line: 0 });
+    for (name, v) in values {
+        chosen.values.retain(|(n, _)| n != name);
+        chosen.values.push((name.clone(), crate::sugar::toks(&v.to_string(), chosen.line)));
+    }
+    chosen.name = Some(model.clone());
+    program.models.push(chosen);
+    let key = format!("{}-run", source.key);
+    let there = Source {
+        file: source.file.clone(),
+        display: source.display.clone(),
+        text: source.text.clone(),
+        stem: source.stem.clone(),
+        program,
+        variants: source.variants.clone(),
+        crate_dir: source.home.work.join("danger").join(format!("{}-{key}", source.stem)),
+        key,
+        home: source.home.clone(),
+        show_timings: false,
+        facts: crate::facts::Facts::default(),
+    };
+    explore(&there, Some(model))
 }
 
 fn unanswered(report: &Report, reason: &str, next: &str) -> Answers {

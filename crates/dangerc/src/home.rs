@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// Where `danger` finds the runtime crate and the fork's toolchain, and where it writes the code
 /// it generates and the programs it builds.
+#[derive(Clone)]
 pub struct Home {
     /// Holds `crates/danger-rt`, which every checker build depends on.
     pub root: PathBuf,
