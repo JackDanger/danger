@@ -34,6 +34,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("der", &["0.7.10"]),
     ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.10.7", "0.11.3"]),
+    ("downcast-rs", &["2.0.2"]),
     ("dyn-clone", &["1.0.20"]),
     ("dyn-hash", &["1.0.0"]),
     ("either", &["1.16.0", "1.19.0"]),
@@ -4313,6 +4314,24 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         )],
     },
     CrateRewrite {
+        package: "downcast-rs",
+        markers: &["$crate::Downcast::into_any(self)"],
+        replacements: &[
+            (
+                "$crate::Downcast::into_any(self)",
+                "<Self as $crate::Downcast>::into_any(self)",
+            ),
+            (
+                "$crate::Downcast::into_any_rc(self)",
+                "<Self as $crate::Downcast>::into_any_rc(self)",
+            ),
+            (
+                "$crate::DowncastSync::into_any_arc(self)",
+                "<Self as $crate::DowncastSync>::into_any_arc(self)",
+            ),
+        ],
+    },
+    CrateRewrite {
         package: "rayon",
         markers: &[
             "fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
@@ -4336,12 +4355,24 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "            folder = slice.consume_chunk_by(pred, folder);",
             ),
             (
-                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer<Item: Clone + Send>,",
-                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer,\n    P::Item: Clone + Send,\n    P::IntoIter: Iterator<Item = P::Item> + DoubleEndedIterator + ExactSizeIterator,",
+                "    type IntoIter = IntersperseIter<P::IntoIter>;",
+                "    type IntoIter = IntersperseIter<P::IntoIter, P::Item>;",
             ),
             (
-                "    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,",
-                "    I: DoubleEndedIterator + ExactSizeIterator,\n    I::Item: Clone,",
+                "struct IntersperseIter<I>\nwhere\n    I: Iterator,\n{\n    base: Fuse<I>,\n    item: I::Item,",
+                "struct IntersperseIter<I, T>\nwhere\n    I: Iterator<Item = T>,\n{\n    base: Fuse<I>,\n    item: T,",
+            ),
+            (
+                "impl<I> Iterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,\n{\n    type Item = I::Item;",
+                "impl<I, T: Clone> Iterator for IntersperseIter<I, T>\nwhere\n    I: DoubleEndedIterator<Item = T> + ExactSizeIterator,\n{\n    type Item = T;",
+            ),
+            (
+                "impl<I> DoubleEndedIterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,",
+                "impl<I, T: Clone> DoubleEndedIterator for IntersperseIter<I, T>\nwhere\n    I: DoubleEndedIterator<Item = T> + ExactSizeIterator,",
+            ),
+            (
+                "impl<I> ExactSizeIterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,",
+                "impl<I, T: Clone> ExactSizeIterator for IntersperseIter<I, T>\nwhere\n    I: DoubleEndedIterator<Item = T> + ExactSizeIterator,",
             ),
         ],
     },
@@ -4389,6 +4420,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         markers: &[
             "$crate::__eq_trait_object!($trait, + ::core::marker::Send);",
             "dyn_hash::hash_trait_object!(ExoticFact);",
+            "self.storage.dyn_hash(state);",
         ],
         replacements: &[
             (
@@ -4401,7 +4433,11 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "dyn_hash::hash_trait_object!(ExoticFact);",
-                "dyn_hash::hash_trait_object!(ExoticFact);\nimpl std::hash::Hash for Box<dyn ExoticFact> {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        dyn_hash::DynHash::dyn_hash(&**self, state);\n    }\n}",
+                "dyn_hash::hash_trait_object!(ExoticFact);\nstruct ExoticHasher<'a, H>(&'a mut H);\nimpl<H: std::hash::Hasher> std::hash::Hasher for ExoticHasher<'_, H> {\n    fn finish(&self) -> u64 { self.0.finish() }\n    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n}\nimpl std::hash::Hash for Box<dyn ExoticFact> {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        dyn_hash::DynHash::dyn_hash(&**self, &mut ExoticHasher(state));\n    }\n}",
+            ),
+            (
+                "self.storage.dyn_hash(state);",
+                "struct StorageHasher<'a, H>(&'a mut H);\n            impl<H: std::hash::Hasher> std::hash::Hasher for StorageHasher<'_, H> {\n                fn finish(&self) -> u64 { self.0.finish() }\n                fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n            }\n            self.storage.dyn_hash(&mut StorageHasher(state));",
             ),
         ],
     },
