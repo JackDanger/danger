@@ -43,6 +43,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("futures-sink", &["0.3.32", "0.3.34"]),
     ("generic-array", &["0.14.7"]),
     ("getrandom", &["0.2.17", "0.3.4"]),
+    ("half", &["2.7.1"]),
     ("hashlink", &["0.12.2", "0.9.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("hcl-rs", &["0.19.10", "0.19.8", "0.19.9", "0.20.0", "0.20.1", "0.20.2"]),
@@ -4137,7 +4138,22 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "string == unsafe { backend.resolve_unchecked(*symbol) }",
-                "string.as_ref() == unsafe { backend.resolve_unchecked(*symbol) }",
+                "AsRef::<str>::as_ref(&string) == unsafe { backend.resolve_unchecked(*symbol) }",
+            ),
+        ],
+    },
+    CrateRewrite {
+        package: "half",
+        markers: &["use zerocopy::{transmute_mut, transmute_ref};"],
+        replacements: &[
+            ("use zerocopy::{transmute_mut, transmute_ref};", ""),
+            (
+                "transmute_ref!(self)",
+                "unsafe { core::slice::from_raw_parts(self.as_ptr() as *const _, self.len()) }",
+            ),
+            (
+                "transmute_mut!(self)",
+                "unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut _, self.len()) }",
             ),
         ],
     },
