@@ -10,9 +10,13 @@
 use crate::ast::{walk, Op, Ordering, Program, Tokens};
 use crate::backend::ExploreOutput;
 use crate::cli::report::{Case, Outcome};
+use crate::unseen::Withheld;
 use crate::{cargo, search, Invocation, Source};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+/// What stands before the way out of a refusal.
+pub(crate) const NEXT: &str = "Next: ";
 
 fn both(order: Ordering) -> bool {
     order.acquires() && order.releases()
@@ -76,16 +80,21 @@ fn in_rust(tokens: &Tokens) -> bool {
 }
 
 fn refuse(output: &mut ExploreOutput, why: &str) {
+    withhold(output, &Withheld {
+        why: why.to_owned(),
+        how: "The MIR explorer runs `relaxed` as acquire or release, so the order this pass relied on may not exist on the hardware.",
+        next: "write acquire on loads, release on stores and acqrel on updates, and check again".to_owned(),
+    });
+}
+
+/// Turns a pass into a refusal that says what the pass does not cover and what to do.
+fn withhold(output: &mut ExploreOutput, Withheld { why, how, next }: &Withheld) {
     let start = output.stdout.rfind("\nRESULT: ").map_or(0, |i| i + 1);
     output.stdout.replace_range(start..start + "RESULT: PASS".len(), "RESULT: REFUSED");
     if !output.stdout.ends_with('\n') {
         output.stdout.push('\n');
     }
-    output.stdout.push_str(&format!(
-        "  No failure was found, but {why}.\n  \
-           The MIR explorer runs `relaxed` as acquire or release, so the order this pass relied on may not exist on the hardware.\n  \
-           Write acquire on loads, release on stores and acqrel on updates to get a verdict.\n"
-    ));
+    output.stdout.push_str(&format!("  No failure was found, but {why}.\n  {how}\n  {NEXT}{next}.\n"));
     output.exit_code = crate::cli::report::REFUSED.into();
 }
 
@@ -93,9 +102,17 @@ fn passed(inv: &Invocation, output: &ExploreOutput) -> bool {
     !inv.scripted_replay() && Outcome::read(output).status == "pass"
 }
 
-/// Keeps a model's pass only if the local checker shows its weak accesses make no difference.
+/// Keeps a model's pass only if the explorer saw all that its claims speak of, and the local checker
+/// shows that its weak accesses make no difference.
 pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Source, case: &Case) {
-    if case.spec.is_some() || !passed(inv, output) {
+    if !passed(inv, output) {
+        return;
+    }
+    let mode = if inv.passthrough.iter().any(|a| a == "--fine") { "fine" } else { case.mode };
+    if let Some(withheld) = crate::unseen::withheld(output, &source.program, mode) {
+        return withhold(output, &withheld);
+    }
+    if case.spec.is_some() {
         return;
     }
     let places = places(&source.program);

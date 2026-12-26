@@ -11,6 +11,7 @@
 //! in a row are one, since a lock that is free early only lets others do more.
 //!
 //! `place` decides this once, on the program that the explorer, the audit, a replayed trace and the prover all run.
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use crate::ast::{Program, Rhs, Stmt, StmtKind, Temporal};
@@ -56,10 +57,71 @@ struct Placer {
     /// What a process has beyond its own: the locals that claims, `aux` code and functions read as a
     /// field of a process, guards, and all that is declared outside of processes.
     names: BTreeSet<String>,
+    /// The first release that shows others what comes behind it.
+    shown: RefCell<Option<String>>,
 }
 
 /// Makes a step of each `send` and `start` that must be one.
 pub fn place(program: &mut Program) {
+    drop(placer(program));
+}
+
+/// The first release of a lock behind which a process does what others can see before its next step.
+pub fn shown_after_a_release(program: &Program) -> Option<String> {
+    let mut program = program.for_model();
+    let holds = |body: &[Token]| body.iter().enumerate().any(|(k, t)| t.is("lock") && !(k > 0 && body[k - 1].is(".")));
+    let apart = program.rust_items.iter().filter(|i| i.keyword == "fn" && !i.inlined && holds(&i.body)).find_map(|i| i.name.clone());
+    let shown = placer(&mut program).shown.into_inner();
+    shown.or_else(|| apart.filter(|_| !program.auxes.is_empty()).map(|name| format!("a release of a lock in `fn {name}`")))
+}
+
+/// A process and a local of it that a claim reads.
+pub fn local_in_a_claim(program: &Program) -> Option<(String, String)> {
+    let program = program.for_model();
+    let maps = program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e));
+    let steps = program.transitions.iter().map(|t| &t.expr);
+    let read: BTreeSet<&str> = crate::messages::claims(&program).into_iter().chain(maps).chain(steps).flat_map(|t| fields(&program, t)).collect();
+    program.procs.iter().find_map(|p| {
+        let mut found = None;
+        crate::ast::walk(&p.body, &mut |s| {
+            if let StmtKind::Let { name, .. } | StmtKind::For { var: name, .. } = &s.kind {
+                if found.is_none() && read.contains(name.as_str()) {
+                    found = Some((p.name.clone(), name.clone()));
+                }
+            }
+        });
+        found
+    })
+}
+
+/// The names that `tokens` reads as a field of something other than `aux` or `shared` state.
+fn fields<'t>(program: &Program, tokens: &'t [Token]) -> Vec<&'t str> {
+    let state = |name: &str| program.auxes.iter().any(|a| a.name == name) || program.shared.iter().any(|s| s.name == name);
+    let field = |k: usize| tokens[k].is(".") && tokens.get(k + 1).is_some_and(Token::is_ident) && !tokens.get(k + 2).is_some_and(|t| t.is("("));
+    let own = |k: usize| !owner(tokens, k).is_some_and(|o| state(&tokens[o].text));
+    (0..tokens.len()).filter(|k| field(*k) && own(*k)).map(|k| tokens[k + 1].text.as_str()).collect()
+}
+
+/// Where the name stands that the path before the `.` at `dot` starts with.
+fn owner(tokens: &[Token], dot: usize) -> Option<usize> {
+    let mut k = dot.checked_sub(1)?;
+    while tokens[k].is("]") {
+        let mut depth = 0;
+        loop {
+            depth += i32::from(tokens[k].is("]")) - i32::from(tokens[k].is("["));
+            k = k.checked_sub(1)?;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    match k.checked_sub(1) {
+        Some(before) if tokens[before].is(".") => owner(tokens, before),
+        _ => Some(k),
+    }
+}
+
+fn placer(program: &mut Program) -> Placer {
     program.placed = true;
     let mut names = BTreeSet::new();
     let mut read = |tokens: &[Token]| names.extend(tokens.windows(2).filter(|w| w[0].is(".")).map(|w| w[1].text.clone()));
@@ -94,13 +156,14 @@ pub fn place(program: &mut Program) {
         });
     }
     let messages = crate::messages::claims(program).into_iter().any(|c| !crate::messages::asked(c).is_empty());
-    let placer = Placer { messages, started: names.contains("started"), names };
+    let placer = Placer { messages, started: names.contains("started"), names, shown: RefCell::new(None) };
     for p in &mut program.procs {
         placer.block(&mut p.body, Rest::default());
         if matches!(p.body.first(), Some(Stmt { kind: StmtKind::Pause, .. })) {
             p.body.remove(0);
         }
     }
+    placer
 }
 
 /// Whether `place` made some step.
@@ -132,6 +195,9 @@ impl Placer {
             };
             if releases.is_some_and(|next| next.shows || next.stops) {
                 let source = s.source.split(" {").next().unwrap_or_default().trim().trim_end_matches(';');
+                if releases.is_some_and(|next| next.shows) {
+                    self.shown.borrow_mut().get_or_insert_with(|| format!("the release of `{source}` at line {}", s.line));
+                }
                 placed.push(Stmt { line: s.line, source: format!("after `{source}`"), kind: StmtKind::Pause });
                 from.push(Doing::default());
                 does = Doing::default();

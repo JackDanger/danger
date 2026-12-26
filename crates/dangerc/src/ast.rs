@@ -51,12 +51,22 @@ pub struct Program {
 impl Program {
     /// The program as one build sees it: items and processes marked for the other build are gone.
     pub fn for_build(&self, build: Only) -> Program {
-        let mut program = self.clone();
-        program.rust_items.retain(|i| i.only.is_none_or(|only| only == build));
-        program.procs.retain(|p| p.only.is_none_or(|only| only == build));
+        let mut program = self.only(build);
         if build == Only::Model {
             crate::moments::place(&mut program);
         }
+        program
+    }
+
+    /// What of the program a model build has, before its steps are decided.
+    pub fn for_model(&self) -> Program {
+        self.only(Only::Model)
+    }
+
+    fn only(&self, build: Only) -> Program {
+        let mut program = self.clone();
+        program.rust_items.retain(|i| i.only.is_none_or(|only| only == build));
+        program.procs.retain(|p| p.only.is_none_or(|only| only == build));
         program
     }
 

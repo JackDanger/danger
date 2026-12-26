@@ -323,6 +323,37 @@ fn the_other_explorers_prose_settles_no_more_than_it_says() {
     assert_eq!((killed.code, killed.claim("small").as_str()), (2, "undecided unchecked"), "{}", killed.text);
 }
 
+/// The installed MIR explorer may join what follows a release to it, and it records locals late.
+#[test]
+fn a_pass_of_the_mir_explorer_stands_only_for_what_it_sees() {
+    let p = Project::new("unseen");
+    let said = |source: &str, said: &str, code: i32, args: &[&str]| {
+        let host = format!("cat > /dev/null; printf '{said}\\n'; exit {code}");
+        let args: Vec<&str> = ["check", "--explorer", "mir"].iter().chain(args).copied().collect();
+        p.with(source, &args, &[("DANGER_BUILD_HOST", &host)])
+    };
+    let shared = "shared m: Mutex<u8> = 0;\naux flag: bool = false;\n";
+    let after = format!("{shared}proc p {{ lock v = m {{ aux {{ flag = true; }} }} aux {{ flag = false; }} }}\ninvariant c: !flag;\n");
+    let inside = format!("{shared}proc p {{ lock v = m {{ aux {{ flag = true; }} aux {{ flag = false; }} }} }}\ninvariant c: !flag;\n");
+    let local = "shared x: u8 = 0;\nproc p { let a: u8 = 3; store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\n";
+    let (pass, separate) = ("RESULT: PASS, 6 states", "  - `aux` code behind an unlock starts a step\\nRESULT: PASS, 6 states");
+    for (source, text, args) in [(after.as_str(), pass, &[][..]), (local, pass, &[]), (local, separate, &["--fine"])] {
+        let run = said(source, text, 0, &[args, &["--json"]].concat());
+        assert_eq!((run.code, run.claim("c").as_str()), (3, "undecided unchecked"), "{source}{}", run.text);
+        assert!(run.text.contains(r#""outcome":"refused""#) && run.text.contains(r#""next":"check again without --explorer mir""#), "{}", run.text);
+        let run = said(source, text, 0, args);
+        assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && !run.text.contains("RESULT: PASS"), "{}", run.text);
+        let broken = said(source, "INVARIANT VIOLATED: `c`\\nRESULT: FAIL, 6 states", 1, &[args, &["--json"]].concat());
+        assert_eq!((broken.code, broken.claim("c").as_str()), (1, "broken broken"), "{}", broken.text);
+    }
+    for (source, text, args) in [(inside.as_str(), pass, &["--json"][..]), (&after, separate, &["--json"]), (&after, pass, &["--json", "--fine"])] {
+        let run = said(source, text, 0, args);
+        assert_eq!((run.code, run.claim("c").as_str()), (0, "settled checked"), "{source}{}", run.text);
+    }
+    let real = p.run(local, &["check", "--json"]);
+    assert_eq!(real.claim("c"), "broken broken", "{}", real.text);
+}
+
 /// Each program is in a state for one moment that its claim excludes: before a `send` that follows
 /// other work, or after one that the process does not survive.
 const MOMENTS: &[(&str, &str)] = &[

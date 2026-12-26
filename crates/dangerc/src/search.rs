@@ -312,8 +312,8 @@ pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(
         }
         "refused" => {
             let why = output.stdout.lines().skip_while(|l| !l.starts_with("RESULT: ")).nth(1).map_or("", str::trim).to_owned();
-            let next = "write acquire on loads, release on stores and acqrel on updates, and check again";
-            Answers { refused: Some(why.clone()), ..unanswered(&report, &why, next) }
+            let next = output.stdout.lines().rev().find_map(|l| l.trim().strip_prefix(crate::relaxed::NEXT)).unwrap_or_default();
+            Answers { refused: Some(why.clone()), ..unanswered(&report, &why, next.trim_end_matches('.')) }
         }
         _ => {
             let why = crate::cli::report::interrupted(output.exit_code).unwrap_or("the MIR explorer stopped before it saw every state");

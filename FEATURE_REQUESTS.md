@@ -87,6 +87,10 @@ Where one does not hold yet, the gap is a request below.
   examples, with its claims removed, gets a line that closes it.
 - **Audit in `danger test` without `rustc`.** A new small model pays about 0.5 CPU-seconds for it,
   nearly all of it the build of the broken programs. The interpreter asked for above would serve both.
+- **Read locals in the MIR explorer when they change.** It records a local only with the process's next
+  operation (`note` in `rattle/rattle/library/std/src/danger.rt`), so `--explorer mir` refuses every pass
+  of a claim that reads one: `examples/stale_generation.dg` gets no verdict there. Done when a local is
+  recorded in the step that changes it, the report says so, and `unseen.rs` keeps the pass.
 - **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
   and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
   run per bug there.

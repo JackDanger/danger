@@ -637,6 +637,21 @@ FOREVER`.
 - Spurious futex wakes and weak compare-exchange failures are not explored, and a use of a freed
   heap object is not a fault; every verdict says so.
 
+## Passes the MIR explorer cannot give
+
+A failure that the MIR explorer reports is a real run. `danger` changes its `PASS` to `REFUSED`, with
+exit 3, where it does not see every state that a claim speaks of:
+
+- **A claim that reads a process's local.** The explorer records a local together with the process's
+  next operation, in coarse and fine steps alike. After `store x = 1; a = 2; store x = 0;` it never
+  sees `a == 2` with `x == 1`.
+- **`aux` code behind a `lock` region, in coarse steps.** Another process may take the lock before that
+  code runs. A toolchain whose report says `` `aux` code behind an unlock starts a step `` keeps its
+  pass; one without that line runs the code in the step of the release.
+
+Check such a program without `--explorer mir`. If only the MIR explorer can check it, use `--fine` for
+the lock, and let the claim read `aux` state instead of the local.
+
 ## Relaxed accesses
 
 Rattle's machine has no relaxed mode. It runs `relaxed` as acquire or release, and does the same

@@ -37,6 +37,7 @@ mod sema;
 mod sugar;
 mod suite;
 mod symmetry;
+mod unseen;
 #[cfg(test)]
 mod tests;
 
