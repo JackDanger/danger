@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use super::syntax::{expression, refuse, Expr, ExprKind, Result as Parsed};
 use crate::ast::Tokens;
 use crate::lexer::{lex, Kind, Token};
+use crate::messages::{Asked, How, MACRO};
 
 /// Far more than a reader could follow, and few enough to recheck in one pass.
 pub const MOST_FACTS: usize = 400;
@@ -64,13 +65,14 @@ fn tidy(tokens: &[Token]) -> String {
         let before = k.checked_sub(1).map(|k| &tokens[k]);
         let any = |all: &[&str]| all.iter().any(|s| t.is(s));
         let after_value = before.is_some_and(|b| b.is_ident() || b.kind == Kind::Literal || b.is(")") || b.is("]"));
-        let joins = any(&[",", ";", ".", ")", "]", "..", "..=", "::"]) || (any(&["(", "["]) && after_value && !before.is_some_and(|b| b.is("in")));
+        let rest = t.is("..") && tokens.get(k + 1).is_some_and(|n| n.is("}"));
+        let joins = !rest && any(&[",", ";", ":", ".", ")", "]", "..", "..=", "::"]) || (any(&["(", "["]) && after_value && !before.is_some_and(|b| b.is("in")));
         if !tight && !joins {
             out.push(' ');
         }
         out.push_str(&t.text);
         let prefix = any(&["!"]) || (any(&["-", "*", "&"]) && !after_value);
-        tight = prefix || any(&["(", "[", ".", "..", "..=", "::"]);
+        tight = !rest && (prefix || any(&["(", "[", ".", "..", "..=", "::"]));
     }
     out
 }
@@ -100,8 +102,21 @@ fn plain(e: &Expr) -> Parsed<()> {
         ExprKind::Call(name, _) if name == "__dg_choose" => refuse(e.line, "`choose` in a fact"),
         ExprKind::Call(_, args) => args.iter().try_for_each(plain),
         ExprKind::Block(b) if b.stmts.is_empty() => b.value.as_ref().map_or_else(|| refuse(e.line, "an empty block in a fact"), plain),
+        ExprKind::Macro(name, body) if name == MACRO => match Asked::read(body, e.line) {
+            Some(asked) => about_messages(&asked),
+            None => refuse(e.line, "a claim about messages that cannot be read"),
+        },
         _ => refuse(e.line, "a fact is a single predicate, built from comparisons, `!`, `&&`, `||`, `forall` and `exists`"),
     }
+}
+
+/// What a predicate about messages compares or asks of them must be plain too.
+fn about_messages(asked: &Asked) -> Parsed<()> {
+    let ends = [&asked.from, &asked.to].into_iter().flatten().filter_map(|end| end.index.clone());
+    let values = asked.fields().0.into_iter().map(|(_, value)| value);
+    let body = [asked.body.clone()].into_iter();
+    let parts: Vec<Tokens> = if asked.how == How::Is { ends.chain(values.filter(|v| !matches!(v.as_slice(), [one] if one.is("_")))).collect() } else { body.collect() };
+    parts.iter().try_for_each(|part| expression(part, asked.line).and_then(|e| plain(&e)))
 }
 
 /// The facts for one claim under one selection of variants.

@@ -53,7 +53,8 @@ impl Search<'_, '_> {
 
     /// Whether the claim follows from what is `known` and from `others`. It starts from `known`
     /// alone, and takes from `others` what each counterexample contradicts.
-    pub(super) fn judged(&mut self, z3: &mut Solver, question: &Question<'_>) -> Result<Verdict, Halt> {
+    pub(super) fn judged(&mut self, z3: &mut Solver, question: &Question<'_>) -> Result<(Verdict, Option<Vec<T>>), Halt> {
+        let mut whole = true;
         let Question { known, others, stated, lemmas, claim, skolems } = *question;
         let mut used = parts(&self.terms, known);
         let mut left = parts(&self.terms, others);
@@ -67,10 +68,11 @@ impl Search<'_, '_> {
             let all: Vec<T> = known.iter().chain(others).copied().collect();
             let verdict = self.follow(z3, &all, &[part], Ask::Full)?;
             if verdict != Verdict::Unsat {
-                return Ok(verdict);
+                return Ok((verdict, None));
             }
+            whole = false;
         }
-        Ok(Verdict::Unsat)
+        Ok((Verdict::Unsat, whole.then_some(used)))
     }
 
     /// Whether a few hypotheses prove `claim`. They stay in `used`, since they may serve again. A
@@ -155,7 +157,7 @@ impl Search<'_, '_> {
 }
 
 /// The conjuncts of `all`.
-fn parts(terms: &Terms, all: &[T]) -> Vec<T> {
+pub fn parts(terms: &Terms, all: &[T]) -> Vec<T> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for t in all {

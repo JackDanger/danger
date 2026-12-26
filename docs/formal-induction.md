@@ -332,6 +332,13 @@ calls that choose. It can also say:
 | `w[a].added(x)` | How much `w[a]` has added to `x`, where the engine counts it |
 | `total(x)` | The sum of `added(x)` over all processes |
 
+Facts about messages use the [syntax of claims about them](syntax.md#claims-about-messages), as in
+`forall Msg::Vote { ballot, .. } in sent { ballot > 0 }`. `--try` takes one only
+where a claim of the file speaks of messages too, because only then is each `send`
+a step of its own. Where the proof needs something that no fact can say, such as
+who sent a message that waits in an `unordered` mailbox, `danger prove` saves
+nothing and names the claim and what it needs to know.
+
 `proof [torn] exclusion { .. }` is a proof of the variant `torn`. `hold CAP;`
 says that the proof keeps `CAP` at the model's value. `given overflow;` says
 that the proof stops at the first overflow.

@@ -440,10 +440,10 @@ impl Program {
                 body,
             });
         }
-        let ordered = procs.iter().all(|p| !p.unordered);
-        let claims: Vec<Claim> = (0..CLAIMS).map(|_| maker.claim(ordered)).collect();
-        let wanted = maker.rng.below(CLAIMS);
-        let mut program = Program { procs, claim: claims[wanted].clone() };
+        let mut program = Program { procs, claim: Claim::Ghost("==", 0) };
+        let claims: Vec<Claim> = program.claiming(rng, CLAIMS).into_iter().map(|(_, other)| other.claim).collect();
+        let wanted = rng.below(CLAIMS);
+        program.claim = claims[wanted].clone();
         let first = program.first();
         let codes = program.codes();
         let mut broken: Vec<Option<usize>> = vec![None; CLAIMS];
@@ -459,6 +459,17 @@ impl Program {
         let choice = (0..CLAIMS).filter(|k| starts[*k] && broken[*k].is_some() == breaks).max_by_key(|k| broken[*k]);
         program.claim = claims[choice.unwrap_or(wanted)].clone();
         program
+    }
+
+    /// The same program with other claims, each beside its text.
+    pub fn claiming(&self, rng: &mut Rng, count: usize) -> Vec<(String, Program)> {
+        let ordered = self.procs.iter().all(|p| !p.unordered);
+        let mut maker = Maker { rng, counts: self.procs.iter().map(|p| p.count).collect(), points: 0 };
+        let one = |_| {
+            let program = Program { claim: maker.claim(ordered), ..self.clone() };
+            (program.said(), program)
+        };
+        (0..count).map(one).collect()
     }
 
     fn members(&self) -> Vec<(usize, usize)> {
@@ -758,19 +769,9 @@ impl Program {
         Shape { from: all(&shape.from), to: all(&shape.to), ..shape.clone() }
     }
 
-    pub fn source(&self) -> String {
-        let mut out = String::from("#[derive(Clone, Copy)]\nenum Msg { A { n: u8 }, B { n: u8, ok: bool }, C }\naux g: u8 = 0;\n");
-        for (k, p) in self.procs.iter().enumerate() {
-            let many = if p.count > 1 { format!("[i in 0..{}]", p.count) } else { String::new() };
-            let words = [(p.unordered, "unordered"), (p.lossy, "lossy"), (p.duplicating, "duplicating")];
-            let words: Vec<&str> = words.iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect();
-            let kind = if words.is_empty() { String::new() } else { format!("({})", words.join(", ")) };
-            let reply = if p.unordered { "" } else { ", reply Msg" };
-            writeln!(out, "proc p{k}{many} daemon mailbox<Msg{reply}>{kind} {{\n    let mut a: u8 = 0;\n    let mut b: u8 = 0;").unwrap();
-            self.stmts(&p.body, 1, &mut out);
-            out.push_str("}\n");
-        }
-        let claim = match &self.claim {
+    /// The claim as the program states it.
+    fn said(&self) -> String {
+        match &self.claim {
             Claim::Ghost(op, n) => format!("g {op} {n}"),
             Claim::Done(set, local, op, n) => format!("forall p in p{set} {{ !p.done() || p.{} {op} {n} }}", name(*local)),
             Claim::Pair(x, n, y, m) => format!("forall p in p{x} {{ forall q in p{y} {{ !(p.a == {n} && q.b == {m}) }} }}"),
@@ -784,8 +785,22 @@ impl Program {
                 let k = if self.procs[set].count > 1 { "k" } else { "0" };
                 format!("forall {} in sent {{ p{set}[{k}].a == n || n != {n} }}", self.shape(shape, Some("n"), (k == "k").then_some("k")))
             }
-        };
-        writeln!(out, "invariant claim: {claim};").unwrap();
+        }
+    }
+
+    pub fn source(&self) -> String {
+        let mut out = String::from("#[derive(Clone, Copy)]\nenum Msg { A { n: u8 }, B { n: u8, ok: bool }, C }\naux g: u8 = 0;\n");
+        for (k, p) in self.procs.iter().enumerate() {
+            let many = if p.count > 1 { format!("[i in 0..{}]", p.count) } else { String::new() };
+            let words = [(p.unordered, "unordered"), (p.lossy, "lossy"), (p.duplicating, "duplicating")];
+            let words: Vec<&str> = words.iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect();
+            let kind = if words.is_empty() { String::new() } else { format!("({})", words.join(", ")) };
+            let reply = if p.unordered { "" } else { ", reply Msg" };
+            writeln!(out, "proc p{k}{many} daemon mailbox<Msg{reply}>{kind} {{\n    let mut a: u8 = 0;\n    let mut b: u8 = 0;").unwrap();
+            self.stmts(&p.body, 1, &mut out);
+            out.push_str("}\n");
+        }
+        writeln!(out, "invariant claim: {};", self.said()).unwrap();
         out
     }
 }

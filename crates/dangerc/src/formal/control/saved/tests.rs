@@ -1,4 +1,7 @@
 use super::super::super::live_z3;
+use super::super::facts::{Atom, Fact as Clause, Order, Who, Word};
+use super::super::steps::{build, Setup};
+use super::super::term::Terms;
 use super::super::{alone, prove, Effort, Fate, Job, Report, BUDGET, REDUCING};
 use super::*;
 use crate::ast::{Only, Program};
@@ -303,4 +306,22 @@ fn an_edited_statement_keeps_its_facts() {
     assert_eq!(followed.facts[0].text, "!w[a].at(\"let new = load x\") || x == 1");
     assert_eq!(followed.facts[1].text, seeds.facts[1].text);
     assert!(seeds.follow(&places(&["store x = 1", "fence"])).is_none(), "nothing like it is left");
+}
+
+#[test]
+fn a_fact_that_no_text_states_says_what_it_is_about() {
+    let stated = |kind: &str| {
+        let source = format!("#[derive(Clone, Copy)]\nenum Msg {{ A }}\nproc sink daemon mailbox<Msg>{kind} {{ loop {{ receive {{ Msg::A => {{}} }} }} }}\nproc p[i in 0..2] {{ send to sink: Msg::A; }}\ninvariant few: waiting(Msg::A to sink) <= 2;");
+        let program = model(&source);
+        let mut terms = Terms::default();
+        let setup = Setup { program: &program, selected: &[], pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new() };
+        let system = build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
+        let count = Word::Local(0, "__waiting(Msg::A to sink) by sender set, sender".into());
+        let fact = Clause::new(vec![Who::Slot(1)], Vec::new(), vec![Atom::Compare(Order::Eq, count, Word::Number(0))]);
+        (written::fact(&terms, &system, &written::Names::new(&system), &fact), written::subject(&system, &fact))
+    };
+    assert_eq!(stated("").0.as_deref(), Some("waiting(Msg::A from p[0] to sink) == 0"));
+    let (text, about) = stated("(unordered)");
+    assert_eq!(text, None);
+    assert_eq!(about, "which process sent a `Msg::A` that waits in the `unordered` mailbox of `sink`");
 }

@@ -351,6 +351,8 @@ pub struct Setup<'a> {
     pub asked: &'a [&'a [Token]],
     /// Assume at most this many processes in each set of symbolic size.
     pub most: Option<u64>,
+    /// Saved or suggested facts, which may count messages in ways that no claim does.
+    pub facts: Vec<&'a Tokens>,
 }
 
 fn at<X>(line: u32) -> impl FnOnce(crate::diag::Error) -> Result<X> {
@@ -471,7 +473,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         info.hoisted.iter().map(|h| (h.name.clone(), ty(h))).collect()
     };
     let types: Vec<BTreeMap<String, Ty>> = infos.iter().enumerate().map(typed).collect();
-    world.mail = Mail::of(program, &world)?;
+    world.mail = Mail::of(program, &world, &setup.facts)?;
     world.sets = Sets::of(program, &world, terms);
 
     let mut writers: BTreeMap<String, (bool, bool)> = BTreeMap::new();
@@ -1057,7 +1059,8 @@ impl Run<'_, '_> {
         let location = &self.locations[from];
         e.guards.clone_from(&location.guards);
         let mut when = Vec::new();
-        self.enter(&mut e, location)?;
+        let working = self.enter(&mut e, location)?;
+        e.facts.extend(working);
         let arrival = self.head(&mut e, location, &mut when)?;
         let enabled = if self.waits_unseen(location) { e.terms.bool(false) } else { e.terms.and(&when) };
         let locked = match &location.head {
@@ -1176,24 +1179,28 @@ impl Run<'_, '_> {
         }
     }
 
-    /// Binds the names that the arms around `l` give to the messages they took.
-    fn enter(&self, e: &mut Eval<'_>, l: &Location<'_>) -> Result<()> {
+    /// Binds the names that the arms around `l` give to the messages they took. Returns that the
+    /// process has each of these messages and that it matches its arm, which holds wherever a step
+    /// starts, since only the choice of an arm leads there and the message stays until the arm ends.
+    fn enter(&self, e: &mut Eval<'_>, l: &Location<'_>) -> Result<Vec<T>> {
+        let mut out = Vec::new();
         e.scopes = vec![BTreeMap::new()];
         for (id, arm) in &l.arms {
-            let Some((from, message)) = self.kept(e, *id) else { continue };
-            let bound = e.takes((&arm.pattern, arm.from.as_deref(), None), &from, &message, arm.line)?.1;
+            let Some((has, from, message)) = self.kept(e, *id) else { continue };
+            let (fits, bound) = e.takes((&arm.pattern, arm.from.as_deref(), None), &from, &message, arm.line)?;
             e.scopes.push(bound);
+            out.extend([has, fits]);
         }
         e.scopes.push(BTreeMap::new());
-        Ok(())
+        Ok(out)
     }
 
     /// The message that a `receive` with interleaving points in its arms holds.
-    fn kept(&self, e: &Eval<'_>, id: usize) -> Option<(Val, Val)> {
+    fn kept(&self, e: &Eval<'_>, id: usize) -> Option<(T, Val, Val)> {
         let v = e.state.slots[self.slot].locals.get(&format!("{}{id}", super::mail::KEPT))?;
-        let Val::Option { inner, .. } = v else { return None };
+        let Val::Option { some, inner } = v else { return None };
         let Val::Tuple(parts) = &**inner else { return None };
-        Some((parts[0].clone(), parts[1].clone()))
+        Some((*some, parts[0].clone(), parts[1].clone()))
     }
 
     fn head(&self, e: &mut Eval<'_>, l: &Location<'_>, when: &mut Vec<T>) -> Result<Option<Arrival>> {

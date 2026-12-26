@@ -178,6 +178,44 @@ fn facts_of_unknown_worth_prove_nothing_false() {
     assert!(claims * 20 > count && facts > 0 && lies > 0, "too few to mean anything: {claims}, {facts}, {lies} of {count}");
 }
 
+/// Starts each proof of a program with mailboxes from facts that are random, false or saved from
+/// another program. Every claim and every fact that the engine calls proved must hold in every run.
+#[test]
+fn facts_about_messages_prove_nothing_false() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_TOLD", 10);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let budget = setting("DANGER_SOUNDNESS_BUDGET", 40_000_000);
+    let (mut claims, mut facts, mut lies, mut borrowed) = (0, 0, 0, Vec::new());
+    for seed in first..first + count {
+        let mut rng = Rng::new(seed);
+        let program = messages::Program::random(&mut rng, seed % 2 == 0);
+        if !program.starts_true() {
+            continue;
+        }
+        let source = program.source();
+        let others = program.claiming(&mut rng, 6);
+        let mut given: Vec<String> = others.iter().map(|(text, _)| text.clone()).collect();
+        given.push("false".to_owned());
+        given.append(&mut borrowed);
+        let Some(helped) = control::helped(&parse(&source), budget, &given, seed % 4 == 1) else { continue };
+        borrowed = helped.saved;
+        if helped.proved {
+            claims += 1;
+            assert!(program.run(60_000) != messages::Outcome::Broken, "seed {seed}: proved, and a run breaks it\n{given:#?}\n{source}");
+        }
+        assert!(!helped.facts[others.len()], "seed {seed}: `false` is proved\n{source}");
+        for ((text, other), proved) in others.iter().zip(&helped.facts) {
+            let broken = !other.starts_true() || other.run(60_000) == messages::Outcome::Broken;
+            facts += u64::from(*proved);
+            lies += u64::from(broken);
+            assert!(!(*proved && broken), "seed {seed}: `{text}` is proved, and a run breaks it\n{source}");
+        }
+    }
+    println!("facts about messages: {count} programs, {claims} claims and {facts} facts proved, {lies} false facts turned down");
+    assert!(claims * 20 > count && facts > 0 && lies > 0, "too few to mean anything: {claims}, {facts}, {lies} of {count}");
+}
+
 /// Protocols that hand out numbers, whose claims need facts that count. What is proved must hold
 /// for every number of processes that the proof covers.
 #[test]

@@ -225,6 +225,43 @@ fn a_proof_without_helper_facts_needs_no_file() {
     assert!(dir.prove(&[], 4).contains("no invariant"));
 }
 
+const RELAY: &str = "#[derive(Clone, Copy)]
+enum Msg { Ask { n: u8 }, Answer { n: u8 } }
+proc server daemon mailbox<Msg> {
+    loop { receive { Msg::Ask { n } => { send to client: Msg::Answer { n }; } Msg::Answer { .. } => {} } }
+}
+proc client mailbox<Msg> {
+    send to server: Msg::Ask { n: 3 };
+    receive { Msg::Answer { .. } => {} Msg::Ask { .. } => {} }
+}
+invariant same: forall Msg::Answer { n } in sent { n == 3 };
+";
+
+#[test]
+fn facts_about_messages_are_saved_and_checked_against_the_program() {
+    let dir = Dir::new("relay", RELAY);
+    let first = dir.prove(&[], 0);
+    let saved = dir.proof().unwrap_or_else(|| panic!("{first}"));
+    assert!(saved.contains("forall Msg::Ask {") && saved.contains(" in sent {"), "{saved}");
+    assert!(dir.prove(&["--check"], 0).contains("m.proof is current"));
+    dir.write("m.proof", &saved.replacen("    fact ", "    fact sent(Msg::Lost from client to server);\n    fact ", 1));
+    assert!(dir.prove(&["--check"], 2).contains("`Msg` has no variant `Lost`"));
+    dir.write("m.proof", &saved.replace("== 3", "== 4"));
+    assert!(!dir.prove(&["--check"], 2).contains("is current"));
+}
+
+#[test]
+fn a_tried_fact_about_messages_needs_a_claim_about_messages() {
+    let silent = RELAY.replace("forall Msg::Answer { n } in sent { n == 3 }", "true");
+    let dir = Dir::new("tried", &silent);
+    let fact = "forall Msg::Ask { n } in sent { n == 3 }";
+    let text = dir.prove(&["--try", fact], 3);
+    assert!(text.contains(&format!("next: state it in the file: lemma NAME: {fact};")), "{text}");
+    dir.write("m.dg", RELAY);
+    let text = dir.prove(&["--try", fact], 0);
+    assert!(text.contains("completes"), "{text}");
+}
+
 #[test]
 fn the_proofs_beside_the_examples_are_current() {
     let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");

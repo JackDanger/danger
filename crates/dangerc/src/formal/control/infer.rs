@@ -14,6 +14,7 @@ mod pump;
 mod relevance;
 mod walk;
 
+pub use ask::parts;
 use ask::Question;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -201,15 +202,15 @@ struct Chosen {
 
 /// The hypotheses about a step, read at the few messages that one claim and the step speak of.
 #[derive(Clone)]
-struct Lens {
+pub struct Lens {
     keys: Keys,
-    claim: Option<T>,
-    known: Vec<Option<T>>,
+    pub claim: Option<T>,
+    pub known: Vec<Option<T>>,
     /// The lemmas before the claim, after the step.
-    stated: Vec<Option<T>>,
+    pub stated: Vec<Option<T>>,
     /// The instances before and after the step of each guess that speaks of messages.
-    said: Vec<(usize, Vec<T>)>,
-    network: Vec<T>,
+    pub said: Vec<(usize, Vec<T>)>,
+    pub network: Vec<T>,
 }
 
 /// What the claims say before a step, and with them the network. Where the evaluation of a claim, by
@@ -333,6 +334,11 @@ pub fn contradicted(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> 
 }
 
 impl Case {
+    /// What the proof of claim `g` read in place of the claims, the facts and the network at large.
+    pub fn lens(&self, g: usize) -> Option<&Lens> {
+        self.focus.get(g)?.as_ref()
+    }
+
     /// What fact `k` says of the state after, once it is shown.
     pub fn says(&self, k: usize) -> &[T] {
         match &self.counts[k] {
@@ -360,6 +366,8 @@ pub struct Search<'s, 'a> {
     generic: Keys,
     /// The words that a walk cannot follow.
     unknown: HashSet<T>,
+    /// The hypotheses that sufficed for a claim, by the place of the step and of the claim.
+    pub rested: BTreeMap<(usize, usize), Vec<T>>,
 }
 
 /// Where an attempt gets its helper facts. The solver proves them in any case.
@@ -508,7 +516,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Cover::stated(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new(), unknown: HashSet::new() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new(), unknown: HashSet::new(), rested: BTreeMap::new() }
     }
 }
 
@@ -599,8 +607,7 @@ impl Search<'_, '_> {
             builtins.iter().flat_map(|b| b.gaps.iter().filter_map(|g| Some((g.line?, g.kind?)))).collect()
         };
         let complete = failures.keys().all(|g| self.goals[*g].helper);
-        let reduce = plan.reduce.filter(|_| system.world.mail.families.is_empty());
-        let facts = if let (Some(most), true) = (reduce, complete) {
+        let facts = if let (Some(most), true) = (plan.reduce, complete) {
             let names = std::mem::take(&mut self.names);
             let meter = Meter::new(most, self.meter.guard());
             let kept = Kept { start: &start, cases: &cases, pool: &pool, alive: &alive, proving: &proving, open: &open, meter: &meter };
@@ -891,7 +898,9 @@ impl Search<'_, '_> {
             pre.slots[step.slot].pc = self.terms.bv(16, step.from as u64);
             let (before, after) = (watched(&mut self.terms, system, &pre), watched(&mut self.terms, system, &step.next));
             for (g, goal) in self.goals.iter().enumerate() {
-                let Some(says) = case.claims[g].filter(|t| proving[g] && self.terms.as_bool(*t) != Some(true)) else {
+                let Chosen { skolems, partial, sought } = case.chosen[g].clone();
+                let plain = goal.helper && skolems.is_empty() && !partial && !sought;
+                let Some(says) = case.claims[g].filter(|t| !plain && proving[g] && self.terms.as_bool(*t) != Some(true)) else {
                     case.focus.push(None);
                     continue;
                 };
@@ -903,7 +912,6 @@ impl Search<'_, '_> {
                 let mut roots = vec![says];
                 roots.extend(&step.when);
                 named(&self.terms, &groups, &roots, &mut keys);
-                let Chosen { skolems, partial, sought } = case.chosen[g].clone();
                 let asked = keys.clone();
                 let at = self.places(&roots, &skolems);
                 let Assumed { known, members, mut network, spilled } = self.assumed(&pre, &roots, &mut keys, &at, overflow)?;
@@ -1278,7 +1286,7 @@ impl Search<'_, '_> {
             let mut declared = HashSet::new();
             let mut ready = false;
             let mut order: Vec<usize> = (0..self.goals.len()).collect();
-            order.sort_by_key(|g| self.covers[*g].is_none());
+            order.sort_by_key(|g| (case.lens(*g).is_some(), self.covers[*g].is_none()));
             let settled = self.after(case, alive, proving, true);
             let mut told = false;
             for g in order {
@@ -1290,12 +1298,16 @@ impl Search<'_, '_> {
                 let mut real = step.is_none() && !self.system.start_drawn;
                 let lens = case.focus.get(g).and_then(Option::as_ref);
                 let verdict = if let Some(l) = lens {
+                    (ready, told) = (false, false);
                     let lost = out.keys().copied().collect();
                     let others = self.against(case, g, alive, proving, &lost);
                     let known: Vec<T> = case.given.iter().chain(&l.known[g]).copied().collect();
                     let [stated, lemmas] = [&l.stated, &l.known].map(|all| all.iter().flatten().copied().collect::<Vec<T>>());
                     let question = Question { known: &known, others: &others, stated: &stated, lemmas: &lemmas, claim: l.claim.unwrap_or(t), skolems: &case.chosen[g].skolems };
-                    self.judged(&mut z3, &question)?
+                    let (verdict, used) = self.judged(&mut z3, &question)?;
+                    drop(self.rested.remove(&(n, g)));
+                    self.rested.extend(used.map(|used| ((n, g), used)));
+                    verdict
                 } else {
                     if !ready {
                         let lost = out.keys().copied().collect();

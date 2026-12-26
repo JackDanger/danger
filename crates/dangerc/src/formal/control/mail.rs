@@ -36,6 +36,8 @@ pub struct Family {
     pub to: usize,
     /// `Enum::Variant`, or the message type.
     pub path: String,
+    /// Whether its mailbox knows who sent a message.
+    pub signed: bool,
     variant: Option<usize>,
     pub fields: Vec<(String, Ty)>,
     copies: Vec<u64>,
@@ -126,7 +128,7 @@ fn slot(seen: Seen, family: usize) -> String {
 }
 
 impl Mail {
-    pub fn of(program: &Program, world: &World) -> Result<Self> {
+    pub fn of(program: &Program, world: &World, facts: &[&Tokens]) -> Result<Self> {
         let mut out = Self::default();
         for (to, proc) in program.procs.iter().enumerate() {
             let Some(mailbox) = &proc.mailbox else { continue };
@@ -141,7 +143,7 @@ impl Mail {
             let ty = super::eval::parse_ty(&name);
             let mut add = |path: String, variant: Option<usize>, fields: Vec<(String, Ty)>| {
                 let senders = (0..program.procs.len()).filter(|k| sends(program, *k, to, variant.map(|_| path.as_str()))).collect();
-                out.families.push(Family { to, path, variant, fields, copies: copies.clone(), senders });
+                out.families.push(Family { to, path, signed: !mailbox.unordered, variant, fields, copies: copies.clone(), senders });
             };
             match (&ty, world.enums.get(&name), world.structs.get(&name)) {
                 (_, Some(variants), _) => {
@@ -171,6 +173,9 @@ impl Mail {
         for inv in program.invariants.iter().chain(&program.lemmas).chain(&program.transitions) {
             out.track(world, &inv.expr)?;
         }
+        for fact in facts {
+            out.track(world, fact)?;
+        }
         Ok(out)
     }
 
@@ -189,7 +194,8 @@ impl Mail {
         Ok(())
     }
 
-    fn name(&self, world: &World, k: usize) -> String {
+    /// What the state calls the total `k`.
+    pub fn name(&self, world: &World, k: usize) -> String {
         let t = &self.tracked[k];
         let f = &self.families[t.family];
         let parts: Vec<String> = t.keep.iter().map(|p| part_name(world, f, *p)).collect();
@@ -293,6 +299,11 @@ impl Mail {
         out
     }
 
+    /// What a process calls the total `k` of its own messages.
+    pub fn beside(&self, world: &World, k: usize) -> String {
+        format!("__{}", self.name(world, k).replace('.', " "))
+    }
+
     /// What the network holds of and for one process, which facts read as if they were its locals.
     pub fn about(&self, world: &World, terms: &mut Terms, state: &State, slot: usize) -> Vec<(String, T)> {
         let me = &state.slots[slot];
@@ -308,7 +319,7 @@ impl Mail {
             };
             if known {
                 let v = self.read(world, terms, state, k, &[index, mine, index]);
-                out.push((format!("__{}", self.name(world, k).replace('.', " ")), v));
+                out.push((self.beside(world, k), v));
             }
         }
         out
@@ -443,6 +454,18 @@ fn part_name(world: &World, f: &Family, part: usize) -> String {
         at += n;
     }
     String::new()
+}
+
+/// How a predicate reads each word of a value of `ty` that it calls `name`. Nothing for a word
+/// that means something only beside others.
+pub fn readings(world: &World, name: &str, ty: &Ty) -> Vec<Option<String>> {
+    match ty {
+        Ty::Bool | Ty::Int(..) => vec![Some(name.to_owned())],
+        Ty::Tuple(all) => all.iter().enumerate().flat_map(|(k, ty)| readings(world, &format!("{name}.{k}"), ty)).collect(),
+        Ty::Struct(of) if world.structs.contains_key(of) => world.structs[of].iter().flat_map(|(f, ty)| readings(world, &format!("{name}.{f}"), ty)).collect(),
+        Ty::Option(inner) => [vec![Some(format!("{name}.is_some()"))], vec![None; scalars(world, inner).map_or(0, |s| s.len())]].concat(),
+        _ => vec![None; scalars(world, ty).map_or(0, |s| s.len())],
+    }
 }
 
 /// The words that hold a value of `ty`.

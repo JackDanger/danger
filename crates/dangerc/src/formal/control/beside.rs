@@ -157,7 +157,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     if program.procs.iter().any(|p| p.mailbox.is_some()) {
         return Err(partial());
     }
-    let build = |witnesses: bool, terms: &mut Terms| steps::build(&Setup { program, selected, pinned: &[], offsets: &all.offsets, witnesses, asked: &[], most: None }, terms);
+    let build = |witnesses: bool, terms: &mut Terms| steps::build(&Setup { program, selected, pinned: &[], offsets: &all.offsets, witnesses, asked: &[], most: None, facts: Vec::new() }, terms);
     let meter = Meter::new(all.left / 4, all.guard);
     let mut terms = Terms::default();
     let system = build(false, &mut terms)?;

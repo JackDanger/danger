@@ -114,6 +114,9 @@ Where one does not hold yet, the gap is a request below.
 - **Name every word that keeps a search from ending.** A cut search looks at one deep run for one
   growing word (`growing` in `crates/danger-rt/src/check.rs`). With three independent counters it
   names none and suggests a larger `--max-states`. Done when it names each word to bound.
+- **Allow a type named `State` in a model.** `enum State { Idle }` ends in 39 Rust errors about
+  generated code, because the generated checker has a `State` of its own. `Globals` is taken in the same
+  way (read in `src/check.rs`, not tried). Done when generated names cannot collide with the model's.
 - **Show Danger's own errors for whole projects.** A type error in a project check can still point
   at generated Rust (`crates/dangerc/src/cargo/checkers.rs`).
 - **Say when a break only takes behavior away.** `danger audit` calls a broken program the same if it
@@ -132,6 +135,14 @@ Where one does not hold yet, the gap is a request below.
   it still spent its work. What it lacks is likely, not tried, that a backend between raising the
   count and dropping it has its partition in `strong_held`.
   Done when a query encodes only what its claim depends on and the example has a saved proof.
+- **Check a saved proof about messages in seconds.** `danger prove --check` took 25 s for
+  `examples/two_phase_commit.dg` and 52 s for `examples/termination.dg`, where the full search took 84 s
+  and 66 s, on a busy machine. Done when a query encodes only the messages that its step sends or reads.
+- **Save facts about who sent a waiting message.** The search can use the sender of a message that waits
+  in an `unordered` mailbox, but no claim can say it, so `danger prove` saves nothing for such a proof.
+- **Prove facts about locals that hold an `enum` with fields.** With `state: Mood` and
+  `Mood::Busy { n: u8 }`, a claim that a sent `bad: state != Mood::Idle` is false is `checked` and not
+  `proved`, although `state` never changes.
 - **Carry every settled claim to the next.** When all claims together are too much, each gets a part
   of the work, and one that needed no helper fact is assumed for those after it, proved again beside
   them. One that needed facts is not carried. Done when it is, with its facts, and `given` names it.

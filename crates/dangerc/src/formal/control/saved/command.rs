@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use danger_rt::claims::{Claims, Outcome, Status};
 
 use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
-use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds, MOST_FACTS};
+use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
@@ -186,6 +186,15 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     if goals.is_empty() {
         return Err(format!("{} declares no invariant, lemma or transition to prove", request.file.display()));
     }
+    let asks = |tokens: &crate::ast::Tokens| !crate::messages::asked(tokens).is_empty();
+    if let Some(fact) = request.tries.iter().find(|f| asks(&f.expr)).filter(|_| !crate::messages::claims(program).into_iter().any(asks)) {
+        return Ok(Answer {
+            code: REFUSED,
+            headline: format!("`{}` speaks of messages and no claim of {} does, so its steps hide the moments between sends", fact.text, request.file.display()),
+            next: Some(format!("state it in the file: lemma NAME: {};", fact.text)),
+            ..Answer::default()
+        });
+    }
     let known = book.as_ref().and_then(|b| b.select(&request.variants));
     if request.tries.is_empty() && program.transitions.is_empty() {
         let lowered = unbounded::lower_program_with_variants(program, &request.variants);
@@ -286,8 +295,9 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     if !report.proved {
         return stale(format!("{} no longer proves every claim", file.display()), report.findings);
     }
-    if let Some((fact, _)) = report.fates.iter().find(|(_, fate)| !matches!(fate, Fate::Proved)) {
-        return stale(format!("{}:{}: this fact no longer holds: {}", file.display(), fact.line, fact.text), Vec::new());
+    if let Some((fact, fate)) = report.fates.iter().find(|(_, fate)| !matches!(fate, Fate::Proved)) {
+        let why = if let Fate::Refused(why) = fate { format!(", since {why}") } else { String::new() };
+        return stale(format!("{}:{}: this fact no longer holds: {}{why}", file.display(), fact.line, fact.text), Vec::new());
     }
     let names: Vec<&str> = stated(job.program).iter().map(|g| g.name).collect();
     if let Some(gone) = seeds.claims.keys().find(|c| !names.contains(&c.as_str())) {
@@ -374,7 +384,9 @@ fn settle(request: &Request, mut out: Answer, report: Report, book: Option<Book>
     concluded(request, &mut out, program, report.findings);
     let Some(facts) = report.facts else {
         out.saved = Some("missing");
-        out.notes.push(format!("nothing saved: no {MOST_FACTS} facts that a file can hold prove the claims, so each check must search again"));
+        let why = report.unsaved.unwrap_or_else(|| "the search kept no facts".into());
+        out.notes.push(format!("nothing saved, so each check must search again: {why}"));
+        out.next.get_or_insert_with(|| format!("state what the proof needs as a lemma about messages and locals, then run {}", again(&request.file, &request.variants)));
         return Ok(out);
     };
     out.saved = Some("current");

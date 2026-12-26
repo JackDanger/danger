@@ -277,7 +277,7 @@ impl Solver {
     }
 
     fn ask(&mut self, meter: &Meter, command: &str, most: u64) -> Result<Verdict, Halt> {
-        self.write(&format!("(set-option :rlimit {most})\n{command}\n(get-info :rlimit)\n"))?;
+        self.write(&format!("(set-option :rlimit {most})\n{command}\n(set-option :rlimit 0)\n(get-info :rlimit)\n"))?;
         self.flush()?;
         let verdict = match self.line()?.as_str() {
             "sat" => Verdict::Sat,

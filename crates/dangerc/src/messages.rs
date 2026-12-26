@@ -25,6 +25,8 @@ pub enum Seen {
 }
 
 impl Seen {
+    pub const ALL: [Seen; 3] = [Seen::Sent, Seen::Received, Seen::Waiting];
+
     pub fn parse(word: &str) -> Option<Self> {
         Some(match word {
             "sent" => Seen::Sent,
@@ -353,6 +355,11 @@ fn check_one(program: &Program, asked: &Asked) -> Result<()> {
     Ok(())
 }
 
+/// Whether every message that `tokens` names is one that `program` could send.
+pub fn fits(program: &Program, tokens: &[Token]) -> Result<()> {
+    asked(tokens).iter().try_for_each(|a| check_one(program, a))
+}
+
 pub fn claims(program: &Program) -> Vec<&Tokens> {
     let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.lemmas).map(|p| &p.expr).collect();
     for p in &program.properties {
@@ -366,7 +373,7 @@ pub fn claims(program: &Program) -> Vec<&Tokens> {
 
 pub fn check(program: &Program) -> Result<()> {
     for tokens in claims(program) {
-        asked(tokens).iter().try_for_each(|a| check_one(program, a))?;
+        fits(program, tokens)?;
     }
     let constraints = program.models.iter().flat_map(|m| &m.constraints);
     let maps = program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e));
