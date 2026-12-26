@@ -4461,7 +4461,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "tract-nnef",
         markers: &[
             "map(tag(\"complex\"), |_| TypeName::Complex),",
-            "std::mem::size_of_val(ew) == 0",
             "named_args.push((name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
             "tract_core::dyn_clone::clone_box(bqs.format())",
         ],
@@ -4470,8 +4469,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "        #[cfg(feature = \"complex\")]\n        map(tag(\"complex\"), |_| TypeName::Complex),\n",
                 "",
             ),
-            ("assert!(std::mem::size_of_val(ew) == 0);\n", ""),
-            ("if std::mem::size_of_val(op.0.as_ref()) == 0 {", "if true {"),
             (
                 "clone_box(ew)",
                 "{ let __v: &dyn ElementWiseMiniOp = ew; let mut __fp: *mut (dyn ElementWiseMiniOp + 'static) = __v as *const dyn ElementWiseMiniOp as *mut (dyn ElementWiseMiniOp + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = tract_core::dyn_clone::DynClone::__clone_box(__v, tract_core::dyn_clone::__private::Private); Box::from_raw(__fp) } }",
