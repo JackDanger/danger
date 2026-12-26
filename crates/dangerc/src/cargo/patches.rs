@@ -1032,17 +1032,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "hashlink" => {
-            if out.contains("union Links<K, V> {\n    value: ValueLinks<K, V>,\n    free: FreeLink<K, V>,\n}") {
-                out = out
-                    .replace(
-                        "union Links<K, V> {\n    value: ValueLinks<K, V>,\n    free: FreeLink<K, V>,\n}",
-                        "struct Links<K, V> {\n    value: ValueLinks<K, V>,\n    free: FreeLink<K, V>,\n}",
-                    )
-                    .replace(
-                        "                links: Links {\n                    value: ValueLinks {\n                        next: NonNull::dangling(),\n                        prev: NonNull::dangling(),\n                    },\n                },",
-                        "                links: Links {\n                    value: ValueLinks {\n                        next: NonNull::dangling(),\n                        prev: NonNull::dangling(),\n                    },\n                    free: FreeLink { next: None },\n                },",
-                    );
-            }
             if out.contains("let hash = hash_key(&self.map.hash_builder, k);")
                 && out.contains("self.from_key_hashed_nocheck(hash, k)") {
                 out = out
@@ -2102,17 +2091,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "            let _ = core::sync::atomic::Ordering::Relaxed;",
                     );
             }
-            if out.contains("#[repr(C)]\npub(super) union InOut<T>") {
-                out = out
-                    .replace(
-                        "#[repr(C)]\npub(super) union InOut<T>\nwhere\n    T: Copy,\n{\n    pub(super) input: T,\n    pub(super) out: Out,\n}",
-                        "#[repr(C)]\npub(super) struct InOut<T>\nwhere\n    T: Copy,\n{\n    pub(super) input: T,\n}",
-                    )
-                    .replace(
-                        "&data.out.tag",
-                        "&(*(core::ptr::addr_of!(data).cast::<Out>())).tag",
-                    );
-            }
         }
         "rusqlite" => {
             if out.contains("pub(crate) unsafe extern \"C\" fn free_boxed_value<T>(p: *mut std::ffi::c_void) {") {
@@ -3118,25 +3096,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 let target = "    pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<\n            &[u8],\n            &VarZeroSlice<T, F>,\n        >(bytes)))\n    }";
                 let repl = "}\n\nimpl<'a, T: ?Sized, F> VarZeroVec<'a, T, F> {\n    pub const unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {\n        Self(VarZeroVecInner::Borrowed(core::mem::transmute::<\n            &[u8],\n            &VarZeroSlice<T, F>,\n        >(bytes)))\n    }\n}\n\nimpl<'a, T: VarULE + ?Sized, F: VarZeroVecFormat> VarZeroVec<'a, T, F> {";
                 out = out.replace(target, repl);
-            }
-            if out.contains("pub union NichedOptionULE<U: NicheBytes<N> + ULE, const N: usize>") {
-                out = out
-                    .replace(
-                        "#[repr(C)]\npub union NichedOptionULE<U: NicheBytes<N> + ULE, const N: usize> {\n    /// Invariant: The value is `niche` only if the bytes equal NICHE_BIT_PATTERN.\n    niche: [u8; N],\n    /// Invariant: The value is `valid` if the `niche` field does not match NICHE_BIT_PATTERN.\n    valid: U,\n}",
-                        "#[repr(transparent)]\npub struct NichedOptionULE<U: NicheBytes<N> + ULE, const N: usize> {\n    niche: [u8; N],\n    _marker: core::marker::PhantomData<U>,\n}",
-                    )
-                    .replace(
-                        "        match opt {\n            Some(u) => Self { valid: u },\n            None => Self {\n                niche: <U as NicheBytes<N>>::NICHE_BIT_PATTERN,\n            },\n        }",
-                        "        match opt {\n            Some(u) => {\n                let mut niche = [0u8; N];\n                unsafe {\n                    core::ptr::copy_nonoverlapping((&u as *const U).cast::<u8>(), niche.as_mut_ptr(), N);\n                }\n                Self { niche, _marker: core::marker::PhantomData }\n            }\n            None => Self {\n                niche: <U as NicheBytes<N>>::NICHE_BIT_PATTERN,\n                _marker: core::marker::PhantomData,\n            },\n        }",
-                    )
-                    .replace(
-                        "Some(self.valid)",
-                        "Some(core::ptr::read_unaligned(self.niche.as_ptr().cast::<U>()))",
-                    )
-                    .replace(
-                        "Some(&self.valid)",
-                        "Some(&*(self.niche.as_ptr().cast::<U>()))",
-                    );
             }
             if out.contains("impl<'a, T, F> Eq for VarZeroVec<'a, T, F>\nwhere\n    T: VarULE,\n    T: ?Sized,\n    T: Eq,") {
                 out = out
