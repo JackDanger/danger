@@ -216,14 +216,14 @@ fn rewrite_ndarray_parts_ptr(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
-        if line.contains("pub(crate) fn parts_ptr")
-            || line.contains("ArrayPartsSized::new(self.parts.ptr")
+        if line.contains("ArrayPartsSized::new(self.parts.ptr")
             || line.contains("array.parts.ptr = owned.parts.ptr;")
             || line.contains(".parts.ptr =")
+            || line.contains(".parts.ptr.cast()")
         {
             out.push_str(line);
         } else {
-            out.push_str(&line.replace(".parts.ptr", ".parts_ptr()"));
+            out.push_str(&line.replace(".parts.ptr", ".parts.ptr.cast()"));
         }
     }
     out
@@ -3986,6 +3986,13 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "self.parts.ptr = self.data.clone_from_with_ptr(&other.data, other.parts.ptr);",
             "pub fn as_raw_ref_mut(&mut self) -> &mut RawRef<A, D>",
             "unsafe { NonNull::new_unchecked(x as *const A as *mut A) }",
+            "let (data, ptr) = self.data.clone_with_ptr(self.parts.ptr);",
+            "indices(array.dim())",
+            "res_dim.set_axis(axis, arrays.len());",
+            "ArrayView::from(&[])",
+            "where P: IntoNdProducer<Dim=D>,",
+            "Some(sum / aview0(&axis_length))",
+            "fn into_ptr(self) -> Self::Ptr",
         ],
         replacements: &[
             (
@@ -3999,6 +4006,50 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "parts: ArrayPartsSized::new(ptr, dim, strides),",
                 "parts: ArrayPartsSized::new(ptr.cast(), dim, strides),",
+            ),
+            (
+                "parts: ArrayPartsSized::new(ptr, self.parts.dim.clone(), self.parts.strides.clone()),",
+                "parts: ArrayPartsSized::new(ptr.cast(), self.parts.dim.clone(), self.parts.strides.clone()),",
+            ),
+            (
+                "indices(array.dim())",
+                "indices(array.raw_dim())",
+            ),
+            (
+                "res_dim.set_axis(axis, arrays.len());",
+                "Dimension::set_axis(&mut res_dim, axis, arrays.len());",
+            ),
+            (
+                "res_dim.set_axis(axis, 0);",
+                "Dimension::set_axis(&mut res_dim, axis, 0);",
+            ),
+            (
+                "ArrayView::from(&[])",
+                "ArrayView::from(&([] as [A; 0])[..])",
+            ),
+            (
+                "ArrayViewMut::from(&mut [])",
+                "ArrayViewMut::from(&mut ([] as [A; 0])[..])",
+            ),
+            (
+                "where P: IntoNdProducer<Dim=D>,",
+                "where P: IntoNdProducer<Dim=D>, P::Output: NdProducer<Dim=D>,",
+            ),
+            (
+                "                where Q: IntoNdProducer<Dim=D>,\n                      Q::Item: AssignElem<R>",
+                "                where Q: IntoNdProducer<Dim=D>,\n                      Q::Output: NdProducer<Dim=D, Item=Q::Item>,\n                      Q::Item: AssignElem<R>",
+            ),
+            (
+                "                where\n                    S: DataOwned<Elem = R>,",
+                "                where\n                    S: DataOwned<Elem = R>,\n                    S::MaybeUninit: crate::RawDataSubst<R, Elem = std::mem::MaybeUninit<R>, Output = S>,",
+            ),
+            (
+                "Some(sum / aview0(&axis_length))",
+                "Some(sum / axis_length)",
+            ),
+            (
+                "        self.parts\n    }\n\n    fn layout(&self) -> Layout",
+                "        crate::ArrayPartsSized::new(self.parts.ptr.cast(), self.parts.dim, self.parts.strides)\n    }\n\n    fn layout(&self) -> Layout",
             ),
             (
                 "#[derive(Debug)]\nstruct ArrayParts<A, D, T: ?Sized>",
@@ -4046,7 +4097,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "self.parts.ptr = self.data.clone_from_with_ptr(&other.data, other.parts.ptr);",
-                "self.parts.ptr = self.data.clone_from_with_ptr(&other.data, other.parts_ptr()).cast();",
+                "self.parts.ptr = self.data.clone_from_with_ptr(&other.data, other.parts.ptr.cast()).cast();",
             ),
             (
                 "impl<'a, A, Slice: ?Sized> From<&'a Slice> for ArrayView<'a, A, Ix1>\nwhere Slice: AsRef<[A]>\n{\n    /// Create a one-dimensional read-only array view of the data in `slice`.\n    ///\n    /// **Panics** if the slice length is greater than `isize::MAX`.\n    fn from(slice: &'a Slice) -> Self\n    {\n        aview1(slice.as_ref())\n    }\n}",
@@ -4058,7 +4109,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "impl<'a, A, Slice: ?Sized> From<&'a Slice> for CowArray<'a, A, Ix1>\nwhere Slice: AsRef<[A]>\n{\n    /// Create a one-dimensional clone-on-write view of the data in `slice`.\n    ///\n    /// **Panics** if the slice length is greater than [`isize::MAX`].\n    ///\n    /// ```\n    /// use ndarray::{array, CowArray};\n    ///\n    /// let array = CowArray::from(&[1., 2., 3., 4.]);\n    /// assert!(array.is_view());\n    /// assert_eq!(array, array![1., 2., 3., 4.]);\n    /// ```\n    fn from(slice: &'a Slice) -> Self\n    {\n        Self::from(ArrayView1::from(slice))\n    }\n}",
-                "impl<'a, A> From<&'a [A]> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a [A]) -> Self { Self::from(ArrayView1::from(slice)) }\n}\nimpl<'a, A> From<&'a Vec<A>> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a Vec<A>) -> Self { Self::from(ArrayView1::from(slice.as_slice())) }\n}\nimpl<'a, A, const N: usize> From<&'a [A; N]> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a [A; N]) -> Self { Self::from(ArrayView1::from(slice.as_slice())) }\n}",
+                "impl<'a, A> From<&'a [A]> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a [A]) -> Self { Self::from(ArrayView1::<A>::from(slice)) }\n}\nimpl<'a, A> From<&'a Vec<A>> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a Vec<A>) -> Self { Self::from(ArrayView1::<A>::from(slice.as_slice())) }\n}\nimpl<'a, A, const N: usize> From<&'a [A; N]> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a [A; N]) -> Self { Self::from(ArrayView1::<A>::from(slice.as_slice())) }\n}",
             ),
             (
                 "impl<A, S, D> ArrayBase<S, D>\nwhere\n    S: RawDataSubst<A, Elem = MaybeUninit<A>>,\n    D: Dimension,\n{",
@@ -4074,7 +4125,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "pub struct ArrayBase<S, D, A = <S as RawData>::Elem>\nwhere S: RawData<Elem = A>\n{\n    /// Data buffer / ownership information. (If owned, contains the data\n    /// buffer; if borrowed, contains the lifetime and mutability.)\n    data: S,\n    /// The dimension, strides, and pointer to inside of `data`\n    parts: ArrayPartsSized<A, D>,\n}",
-                "pub struct ArrayBase<S, D>\n{\n    data: S,\n    parts: ArrayPartsSized<(), D>,\n}\n\nimpl<S: RawData, D> ArrayBase<S, D>\n{\n    #[inline]\n    pub(crate) fn parts_ptr(&self) -> NonNull<S::Elem>\n    {\n        self.parts.ptr.cast()\n    }\n}",
+                "pub struct ArrayBase<S, D>\n{\n    data: S,\n    parts: ArrayPartsSized<(), D>,\n}",
             ),
             (
                 "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
