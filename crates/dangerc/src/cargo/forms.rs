@@ -2267,23 +2267,30 @@ fn try_rewrite_borrow_method(
     }
     let params_close = tokens.partner[params_open];
     let params = split_top_level(tokens, params_open + 1, params_close, b',');
-    if params.len() != 2 {
+    if !(2..=3).contains(&params.len()) {
         return None;
     }
-    // Second parameter must be `<ident>: &Q`.
-    let (p1_s, p1_e) = params[1];
-    let p1_s = skip_attrs(tokens, p1_s, p1_e);
-    if tokens.kind(p1_s) != Some(Kind::Ident)
-        || !tokens.is_punct(p1_s + 1, b':')
-        || !tokens.is_punct(p1_s + 2, b'&')
-        || tokens.kind(p1_s + 3) != Some(Kind::Ident)
-        || tokens.spelling(p1_s + 3) != q_name
-        || p1_s + 4 != p1_e
-    {
-        return None;
+    // Find the unique non-receiver parameter `<ident>: &Q`.
+    let mut found_param = None;
+    for &(ps, pe) in &params[1..] {
+        let ps = skip_attrs(tokens, ps, pe);
+        if tokens.kind(ps) == Some(Kind::Ident)
+            && tokens.is_punct(ps + 1, b':')
+            && tokens.is_punct(ps + 2, b'&')
+            && tokens.kind(ps + 3) == Some(Kind::Ident)
+            && tokens.spelling(ps + 3) == q_name
+            && ps + 4 == pe
+        {
+            if found_param.is_some() {
+                return None;
+            }
+            found_param = Some((
+                tokens.spelling(ps),
+                (tokens.list[ps + 2].start, tokens.list[ps + 2].end),
+            ));
+        }
     }
-    let param_name = tokens.spelling(p1_s);
-    let amp_span = (tokens.list[p1_s + 2].start, tokens.list[p1_s + 2].end);
+    let (param_name, amp_span) = found_param?;
 
     let where_kw = find_where_before_brace(tokens, params_close + 1, limit)?;
     // Ensure `Q` does not appear in the return type.
@@ -2294,14 +2301,59 @@ fn try_rewrite_borrow_method(
     }
     let body_open = find_brace_open(tokens, where_kw + 1, limit)?;
     let body_close = tokens.partner[body_open];
-    let (key_ty, is_ord) = parse_borrow_query_bounds(tokens, inline_bounds, where_kw + 1, body_open, q_name)?;
+    let (key_ty, is_ord, has_hash) =
+        parse_borrow_query_bounds(tokens, inline_bounds, where_kw + 1, body_open, q_name)?;
 
-    // Check body: skip `self.inner.*`, and allow `borrow` only in `<ident>.borrow() == <param_name>`.
+    // Check body: skip `self.inner.*`, and allow `borrow` only in `<ident>.borrow() == <param_name>`
+    // or `<param_name>.eq(<ident>.borrow())`.
     let mut borrow_eq_edits: Vec<(usize, usize, String)> = Vec::new();
     let mut idx = body_open + 1;
     while idx < body_close {
         if tokens.is_ident(idx, "inner") {
             return None;
+        }
+        if has_hash
+            && tokens.is_ident(idx, "hash_key")
+            && tokens.kind(idx + 1) == Some(Kind::Open(b'('))
+        {
+            let call_close = tokens.partner[idx + 1];
+            let call_args = split_top_level(tokens, idx + 2, call_close, b',');
+            if let Some(&(as_, ae)) = call_args.last() {
+                if as_ + 1 == ae
+                    && tokens.kind(as_) == Some(Kind::Ident)
+                    && tokens.spelling(as_) == param_name
+                {
+                    borrow_eq_edits.push((
+                        tokens.list[as_].start,
+                        tokens.list[as_].end,
+                        format!("&{param_name}"),
+                    ));
+                    idx = call_close + 1;
+                    continue;
+                }
+            }
+        }
+        if !is_ord
+            && tokens.kind(idx) == Some(Kind::Ident)
+            && tokens.spelling(idx) == param_name
+            && idx + 8 < body_close
+            && tokens.is_punct(idx + 1, b'.')
+            && tokens.is_ident(idx + 2, "eq")
+            && tokens.kind(idx + 3) == Some(Kind::Open(b'('))
+            && tokens.kind(idx + 4) == Some(Kind::Ident)
+            && tokens.is_punct(idx + 5, b'.')
+            && tokens.is_ident(idx + 6, "borrow")
+            && tokens.kind(idx + 7) == Some(Kind::Open(b'('))
+            && tokens.partner[idx + 7] == idx + 8
+            && tokens.partner[idx + 3] == idx + 9
+        {
+            let item_ident = tokens.spelling(idx + 4);
+            let expr = format!(
+                "std::lang::rust::collections::LooseEquivalent::equivalent(&{param_name}, {item_ident})"
+            );
+            borrow_eq_edits.push((tokens.list[idx].start, tokens.list[idx + 9].end, expr));
+            idx += 10;
+            continue;
         }
         if tokens.is_ident(idx, "borrow") {
             if idx >= body_open + 3
@@ -2386,10 +2438,15 @@ fn try_rewrite_borrow_method(
             &tokens.text[amp_span.1..where_start],
         )
     };
+    let hash_bound = if has_hash && !is_ord {
+        " + core::hash::Hash"
+    } else {
+        ""
+    };
     if borrow_eq_edits.is_empty() {
         let end = tokens.list[body_open].start;
         let rep = format!(
-            "{gen_part}\nwhere\n    {q_name}: {query_trait}<{key_ty}>,\n"
+            "{gen_part}\nwhere\n    {q_name}: {query_trait}<{key_ty}>{hash_bound},\n"
         );
         Some((start, end, rep, body_close + 1))
     } else {
@@ -2403,7 +2460,7 @@ fn try_rewrite_borrow_method(
         }
         body.push_str(&tokens.text[cursor..end]);
         let rep = format!(
-            "{gen_part}\nwhere\n    {q_name}: {query_trait}<{key_ty}>,\n{body}"
+            "{gen_part}\nwhere\n    {q_name}: {query_trait}<{key_ty}>{hash_bound},\n{body}"
         );
         Some((start, end, rep, body_close + 1))
     }
@@ -2471,7 +2528,7 @@ fn try_rewrite_index_borrow_impl(
 }
 
 fn parse_borrow_ord_where(tokens: &Tokens, from: usize, to: usize, q_name: &str) -> Option<String> {
-    let (key_ty, is_ord) = parse_borrow_query_bounds(tokens, None, from, to, q_name)?;
+    let (key_ty, is_ord, _) = parse_borrow_query_bounds(tokens, None, from, to, q_name)?;
     is_ord.then_some(key_ty)
 }
 
@@ -2481,10 +2538,11 @@ fn parse_borrow_query_bounds(
     from: usize,
     to: usize,
     q_name: &str,
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, bool)> {
     let mut key_ty: Option<String> = None;
     let mut has_ord = false;
     let mut has_eq = false;
+    let mut has_hash = false;
     let mut has_maybe_sized = false;
     if let Some((is, ie)) = inline_bounds {
         for (bs, be) in split_top_level(tokens, is, ie, b'+') {
@@ -2500,7 +2558,8 @@ fn parse_borrow_query_bounds(
                 match segs.last().copied() {
                     Some("Ord") => has_ord = true,
                     Some("Eq") => has_eq = true,
-                    Some("Hash" | "PartialEq" | "PartialOrd") => {}
+                    Some("Hash") => has_hash = true,
+                    Some("PartialEq" | "PartialOrd") => {}
                     _ => return None,
                 }
             } else {
@@ -2544,7 +2603,8 @@ fn parse_borrow_query_bounds(
                     match segs.last().copied() {
                         Some("Ord") => has_ord = true,
                         Some("Eq") => has_eq = true,
-                        Some("Hash" | "PartialEq" | "PartialOrd") => {}
+                        Some("Hash") => has_hash = true,
+                        Some("PartialEq" | "PartialOrd") => {}
                         _ => return None,
                     }
                 } else {
@@ -2570,7 +2630,7 @@ fn parse_borrow_query_bounds(
         }
     }
     if has_maybe_sized && (has_ord || has_eq) {
-        Some((key_ty?, has_ord))
+        Some((key_ty?, has_ord, has_hash))
     } else {
         None
     }
@@ -4157,5 +4217,32 @@ where
             pin_out.contains("impl<'__dg_ref, '__dg> AsyncRead for Pin<&'__dg_ref mut (dyn AsyncRead + Send + '__dg)>"),
             "{pin_out}"
         );
+
+        let hashlink_input = r#"
+impl<'a, K, V, S> RawEntryBuilder<'a, K, V, S> {
+    pub fn from_key<Q>(self, k: &Q) -> Option<(&'a K, &'a V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = hash_key(&self.map.hash_builder, k);
+        self.from_key_hashed_nocheck(hash, k)
+    }
+
+    pub fn from_key_hashed_nocheck<Q>(self, hash: u64, k: &Q) -> Option<(&'a K, &'a V)>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.from_hash(hash, move |o| k.eq(o.borrow()))
+    }
+}
+"#;
+        let hl_out = rewrite_unsized_ref_wrappers(hashlink_input.to_string()).unwrap();
+        assert!(hl_out.contains("pub fn from_key<Q>(self, k: Q)"), "{hl_out}");
+        assert!(hl_out.contains("Q: std::lang::rust::collections::LooseEquivalent<K> + core::hash::Hash"), "{hl_out}");
+        assert!(hl_out.contains("hash_key(&self.map.hash_builder, &k)"), "{hl_out}");
+        assert!(hl_out.contains("pub fn from_key_hashed_nocheck<Q>(self, hash: u64, k: Q)"), "{hl_out}");
+        assert!(hl_out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, o)"), "{hl_out}");
     }
 }

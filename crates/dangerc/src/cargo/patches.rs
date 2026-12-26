@@ -30,7 +30,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("flagset", &["0.4.7"]),
     ("generic-array", &["0.14.7"]),
     ("half", &["2.7.1"]),
-    ("hashlink", &["0.12.2", "0.9.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("hcl-rs", &["0.19.10", "0.19.8", "0.19.9", "0.20.0", "0.20.1", "0.20.2"]),
     ("hmac", &["0.13.0"]),
@@ -847,20 +846,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("set |= flag;", "set |= FlagSet(flag.__dg_into_bits());")
                     .replace("set |= *f", "set |= FlagSet((*f).__dg_into_bits())")
                     .replace("*self -= f", "*self -= FlagSet(f.__dg_into_bits())");
-            }
-        }
-        "hashlink" => {
-            if out.contains("let hash = hash_key(&self.map.hash_builder, k);")
-                && out.contains("self.from_key_hashed_nocheck(hash, k)") {
-                out = out
-                    .replace(
-                        "    pub fn from_key<Q>(self, k: &Q) -> Option<(&'a K, &'a V)>\n    where\n        K: Borrow<Q>,\n        Q: Hash + Eq + ?Sized,\n    {\n        let hash = hash_key(&self.map.hash_builder, k);\n        self.from_key_hashed_nocheck(hash, k)\n    }",
-                        "    pub fn from_key<Q>(self, k: Q) -> Option<(&'a K, &'a V)>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<K> + Hash,\n    {\n        let mut state = self.map.hash_builder.build_hasher();\n        Hash::hash(&k, &mut state);\n        let hash = state.finish();\n        self.from_hash(hash, move |o| std::lang::rust::collections::LooseEquivalent::equivalent(&k, o))\n    }",
-                    )
-                    .replace(
-                        "    pub fn from_key<Q>(self, k: &Q) -> RawEntryMut<'a, K, V, S>\n    where\n        K: Borrow<Q>,\n        Q: Hash + Eq + ?Sized,\n    {\n        let hash = hash_key(&self.map.hash_builder, k);\n        self.from_key_hashed_nocheck(hash, k)\n    }",
-                        "    pub fn from_key<Q>(self, k: Q) -> RawEntryMut<'a, K, V, S>\n    where\n        Q: std::lang::rust::collections::LooseEquivalent<K> + Hash,\n    {\n        let mut state = self.map.hash_builder.build_hasher();\n        Hash::hash(&k, &mut state);\n        let hash = state.finish();\n        self.from_hash(hash, move |o| std::lang::rust::collections::LooseEquivalent::equivalent(&k, o))\n    }",
-                    );
             }
         }
         "hmac" => {
