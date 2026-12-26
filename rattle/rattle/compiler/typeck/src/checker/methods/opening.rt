@@ -17,11 +17,75 @@ use crate::checker::steps::Step;
 use crate::{Callee, Error, Expr, ExprKind, Feature};
 use base::Span;
 use resolve::Method;
-use types::{Access, Head, LangItem, Receiver, Ty};
+use types::{Access, Head, Item, LangItem, Owner, Receiver, Signature, Ty};
 
 impl<'src> Checker<'src> {
+    /// Dispatches UFCS `Trait::method(ptr, ...)` where `method` takes `self: Box<Self>` / `Rc<Self>` / `Arc<Self>`
+    /// and `ptr` is the matching `dyn` pointer (`BoxDyn` / `RcDyn` / `ArcDyn`).
+    pub(crate) fn ufcs_opened_dyn(
+        &mut self,
+        site: Site<'src>,
+        item: &'src Item,
+        signature: &'src Signature,
+        types: &[Ty],
+        first: Option<Expr>,
+    ) -> Option<Step>
+        requires {
+            HasSite self.old.cx site
+            × HasTys self.old.cx types.now
+            × AreEnough item.now types.now
+        }
+        ensures {
+            Grows self.old.cx self.new.cx × IfSome result (Continues self.old.cx self.new.cx)
+        }
+    {
+        if site.arguments.len().saturating_sub(site.legacy) == 0 {
+            return None;
+        }
+        let Owner::Trait(trait_id, _) = signature.owner() else {
+            return None;
+        };
+        let method = Method { item, signature };
+        if holder_of(&self.cx, method).is_none() {
+            return None;
+        }
+        let arg0 = first.or_else(|| self.leaf(site.arguments.element(0), None))?;
+        let arg0_ty = self.cx.ty(arg0);
+        if !takes_in_form(&self.cx, method, arg0_ty) {
+            return None;
+        }
+        let (_, object) = self.as_holder(arg0_ty, false)?;
+        if self.cx.head(object) != Head::Dyn || self.cx.dyn_bounds(object, trait_id).is_empty() {
+            return None;
+        }
+        let pick = Pick {
+            method,
+            self_ty: object,
+            receiver: arg0,
+        };
+        Some(self.call_opened_as(site, pick, types, true))
+    }
+
     /// It becomes a call through a bound on the hidden type.
     pub(super) fn call_opened(&mut self, site: Site<'src>, pick: Pick<'src>, types: &[Ty]) -> Step
+        requires {
+            HasSite self.old.cx site
+            × HasPick self.old.cx pick
+            × HasTys self.old.cx types.now
+            × AreEnough pick.method.item.now types.now
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        self.call_opened_as(site, pick, types, false)
+    }
+
+    fn call_opened_as(
+        &mut self,
+        site: Site<'src>,
+        pick: Pick<'src>,
+        types: &[Ty],
+        is_ufcs: bool,
+    ) -> Step
         requires {
             HasSite self.old.cx site
             × HasPick self.old.cx pick
@@ -34,7 +98,7 @@ impl<'src> Checker<'src> {
             return self.reject_call(site, Error::Unsupported(feature));
         }
         let Some((hidden, object)) = self.open(site.span, pick) else {
-            return self.call_unopened(site, pick, types);
+            return self.call_unopened(site, pick, types, is_ufcs);
         };
         let Some(receiver) = self.opened_receiver(site.span, pick, hidden, object) else {
             return self.reject_call(site, Error::MissingLangItem);
@@ -52,12 +116,22 @@ impl<'src> Checker<'src> {
             pick.method.item.id(),
             self.add_instance(pick.method.item, types),
         );
-        self.apply_type(site, callee, ty, Some(receiver))
+        if is_ufcs {
+            self.apply_type_opened_ufcs(site, callee, ty, receiver)
+        } else {
+            self.apply_type(site, callee, ty, Some(receiver))
+        }
     }
 
     /// The error stands unless the body is checked again. A result that doesn't name `Self` keeps its
     /// type, so that one more check finds the openings of a whole chain of calls.
-    fn call_unopened(&mut self, site: Site<'src>, pick: Pick<'src>, types: &[Ty]) -> Step
+    fn call_unopened(
+        &mut self,
+        site: Site<'src>,
+        pick: Pick<'src>,
+        types: &[Ty],
+        is_ufcs: bool,
+    ) -> Step
         requires {
             HasSite self.old.cx site
             × HasPick self.old.cx pick
@@ -73,7 +147,11 @@ impl<'src> Checker<'src> {
             pick.method.item.id(),
             self.add_instance(pick.method.item, types),
         );
-        self.apply_type(site, callee, ty, Some(pick.receiver))
+        if is_ufcs {
+            self.apply_type_opened_ufcs(site, callee, ty, pick.receiver)
+        } else {
+            self.apply_type(site, callee, ty, Some(pick.receiver))
+        }
     }
 
     pub(super) fn bars_opening(&self, pick: Pick<'src>) -> Option<Feature>

@@ -25,7 +25,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("der", &["0.7.10"]),
     ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.10.7", "0.11.3"]),
-    ("downcast-rs", &["2.0.2"]),
     ("dyn-clone", &["1.0.20"]),
     ("dyn-hash", &["1.0.0"]),
     ("erased-serde", &["0.4.10"]),
@@ -3763,24 +3762,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "pub struct f16(u16);",
                 "pub struct f16(u16);\nunsafe impl zerocopy::KnownLayout for f16 {}\nunsafe impl zerocopy::Immutable for f16 {}\nunsafe impl zerocopy::TryFromBytes for f16 {}\nunsafe impl zerocopy::FromZeros for f16 {}\nunsafe impl zerocopy::FromBytes for f16 {}\nunsafe impl zerocopy::IntoBytes for f16 {}",
-            ),
-        ],
-    },
-    CrateRewrite {
-        package: "downcast-rs",
-        markers: &["$crate::Downcast::into_any(self)"],
-        replacements: &[
-            (
-                "Ok($crate::Downcast::into_any(self).downcast::<__T>().unwrap())",
-                "{ let ptr = self.downcast_ref::<__T>().unwrap() as *const __T as *mut __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::boxed::Box::from_raw(ptr) }) }",
-            ),
-            (
-                "Ok($crate::Downcast::into_any_rc(self).downcast::<__T>().unwrap())",
-                "{ let ptr = self.downcast_ref::<__T>().unwrap() as *const __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::rc::Rc::from_raw(ptr) }) }",
-            ),
-            (
-                "Ok($crate::DowncastSync::into_any_arc(self).downcast::<__T>().unwrap())",
-                "{ let ptr = self.downcast_ref::<__T>().unwrap() as *const __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::sync::Arc::from_raw(ptr) }) }",
             ),
         ],
     },
