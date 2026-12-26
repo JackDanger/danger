@@ -224,6 +224,9 @@ struct Found {
     held: Vec<(String, u64)>,
 }
 
+/// What an attempt gave, and the params that it held at the model's values.
+type Best<'p> = Option<(Tried, &'p [String])>;
+
 struct Tried {
     missed: usize,
     /// A real run breaks a claim.
@@ -550,6 +553,115 @@ impl Attempts<'_, '_> {
         Ok(first.map_or(Turn::Nothing, Turn::Suggests))
     }
 
+    /// The first attempt that settles every claim, or the one that comes closest, and why others
+    /// gave nothing.
+    fn first<'p>(&mut self, attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> Result<(Best<'p>, Vec<String>), Halt> {
+        let mut best: Best<'p> = None;
+        let mut refusals: Vec<String> = Vec::new();
+        for (n, (pinned, plan)) in attempts.iter().enumerate() {
+            let share = match plan.source {
+                Source::Plain => self.left.min(GUESSING),
+                Source::Given(_) => self.left / 4,
+                _ if n + 1 == attempts.len() => self.left,
+                _ => self.left / 2,
+            };
+            let share = share.min(self.job.most);
+            let tried = match self.attempt(pinned, plan, seeds, share) {
+                Ok(tried) => tried,
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                Err(halt) => {
+                    let reason = match halt {
+                        Halt::Failed(reason) => reason,
+                        _ => SPENT.into(),
+                    };
+                    let reason = if pinned.is_empty() { reason } else { format!("with {} held at the model's value: {reason}", pinned.join(" and ")) };
+                    if !refusals.contains(&reason) {
+                        refusals.push(reason);
+                    }
+                    continue;
+                }
+            };
+            let done = tried.missed == 0 || tried.over;
+            if done || best.as_ref().is_none_or(|(least, _)| tried.missed < least.missed) {
+                best = Some((tried, pinned));
+            }
+            if done {
+                break;
+            }
+        }
+        Ok((best, refusals))
+    }
+
+    /// Goes on from `tried` one claim at a time, each with an equal part of the work, so that one
+    /// that needs too much takes nothing from the others. Claims that need no helper fact are proved
+    /// again beside each later one, which may rest on them. Says whether a proof holds the params.
+    fn each(&mut self, tried: &mut Tried, attempts: &[(&[String], Plan)], seeds: Option<&Seeds>) -> Result<bool, Halt> {
+        let goals = std::mem::take(&mut self.goals);
+        let bare = Plan { source: Source::Given(Vec::new()), reduce: self.job.reduce, say: Say::Steps };
+        let attempts: Vec<(&[String], Plan)> = [(&[][..], bare)].into_iter().chain(attempts.iter().cloned()).collect();
+        let passes = |f: &Finding| f.severity == super::Severity::Pass;
+        let (settled, rest): (Vec<usize>, Vec<usize>) = (0..goals.len()).partition(|g| passes(&tried.findings[*g]));
+        let mut carried: Vec<Goal<'_>> = settled.iter().map(|g| goals[*g]).collect();
+        let mut few: ByClaim = settled.iter().map(|g| (goals[*g].name.to_owned(), Vec::new())).collect();
+        let mut holds = false;
+        for &g in &rest {
+            if tried.refuted.contains_key(&g) {
+                continue;
+            }
+            (self.goals, self.refuted, self.left) = (carried.clone(), BTreeMap::new(), self.job.budget / 2 / rest.len() as u64);
+            self.goals.push(goals[g]);
+            let place = carried.len();
+            let (Some((mut alone, pinned)), _) = self.first(&attempts, seeds)? else { continue };
+            tried.findings[g] = alone.findings.swap_remove(place);
+            tried.broken |= alone.broken;
+            if let Some(failure) = alone.failed.remove(&place) {
+                if failure.real {
+                    tried.refuted.insert(g, failure.clone());
+                }
+                tried.failed.insert(g, failure);
+                continue;
+            }
+            tried.failed.remove(&g);
+            tried.missed -= 1;
+            holds |= !pinned.is_empty();
+            if alone.helpers.is_empty() && pinned.is_empty() {
+                carried.push(goals[g]);
+            }
+            for (claim, facts) in alone.facts.few.into_iter().flatten() {
+                let of = few.entry(claim).or_default();
+                let new: Vec<Fact> = facts.into_iter().filter(|f| !of.iter().any(|o| o.text == f.text)).collect();
+                of.extend(new);
+            }
+            let new: Vec<Fact> = alone.facts.all.into_iter().filter(|f| !tried.facts.all.iter().any(|o| o.text == f.text)).collect();
+            tried.facts.all.extend(new);
+            tried.facts.chosen.extend(alone.facts.chosen);
+            tried.facts.held = alone.facts.held;
+            tried.helpers.extend(alone.helpers);
+        }
+        self.goals = goals;
+        self.refuted.clone_from(&tried.refuted);
+        tried.facts.few = Some(few);
+        tried.over = tried.failed.values().all(|f| f.real);
+        Ok(holds)
+    }
+
+    /// What to go on from when no attempt says anything of any claim.
+    fn nothing(&self, reason: &str) -> Tried {
+        let findings: Vec<Finding> = self.goals.iter().map(|g| unsettled(self.job, g, reason)).collect();
+        Tried {
+            missed: self.goals.len(),
+            broken: false,
+            over: false,
+            refuted: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            overflows: false,
+            helpers: Vec::new(),
+            findings,
+            facts: Found::default(),
+            fates: Vec::new(),
+        }
+    }
+
     /// The proof that `facts` alone give, if they do.
     fn again(&mut self, facts: &[Fact], held: &[String], reduce: Option<u64>) -> Result<Option<Tried>, Halt> {
         let mut seeds = Seeds { held: held.iter().cloned().collect(), ..Seeds::default() };
@@ -604,6 +716,22 @@ fn outdated(job: &Job<'_>, fates: &[(Fact, Fate)], more: &str) -> Option<Finding
     Some(Finding::warn(job.module, "saved-proof", None, text))
 }
 
+/// Whether claims may be tried one at a time once no attempt at all of them ends.
+fn goals_alone(job: &Job<'_>, goals: &[Goal<'_>]) -> bool {
+    job.search == Effort::Full && goals.len() > 1
+}
+
+/// What to say of a claim for which every attempt ended early.
+fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str) -> Finding {
+    let (analysis, kind) = if goal.step { ("transition", claims::Kind::Transition) } else { ("unbounded", claims::Kind::Invariant) };
+    let next = format!("find a fact that it needs and try it: {}", command::try_line(job.path, job.selected, job.model, &["FACT"]));
+    let finding = Finding::error(job.module, analysis, Some(goal.line), format!("`{}` is not proved: {reason}\n    next: {next}", goal.name));
+    if job.program.lemmas.iter().any(|l| l.name == goal.name) {
+        return finding;
+    }
+    finding.about(Subject { kind, id: goal.name.to_owned(), reason: reason.to_owned(), stuck: None, elsewhere: false, next })
+}
+
 fn prove(job: &Job<'_>) -> Result<Report, Halt> {
     let guard = Instant::now() + GUARD;
     solver::Solver::probe(guard)?;
@@ -656,36 +784,24 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
             attempts.push((&pins, plan(Source::Search)));
         }
     }
-    let mut best: Option<(Tried, &[String])> = None;
-    let mut refusals: Vec<String> = Vec::new();
-    for (n, (pinned, plan)) in attempts.iter().enumerate() {
-        let share = match plan.source {
-            Source::Plain => all.left.min(GUESSING),
-            _ if n + 1 == attempts.len() => all.left,
-            _ => all.left / 2,
+    let alone = goals_alone(job, &all.goals);
+    if alone {
+        all.left /= 2;
+    }
+    let (mut best, refusals) = all.first(&attempts, seeds)?;
+    if best.is_none() && job.search == Effort::Full {
+        all.left = all.left.max(job.budget / 2);
+        let started = match fallback.take() {
+            None => all.recheck(&Seeds::default(), &pins, None)?.map(|(tried, _)| tried),
+            started => started,
         };
-        let share = share.min(job.most);
-        let tried = match all.attempt(pinned, plan, seeds, share) {
-            Ok(tried) => tried,
-            Err(Halt::Clock) => return Err(Halt::Clock),
-            Err(halt) => {
-                let reason = match halt {
-                    Halt::Failed(reason) => reason,
-                    _ => SPENT.into(),
-                };
-                let reason = if pinned.is_empty() { reason } else { format!("with {} held at the model's value: {reason}", pinned.join(" and ")) };
-                if !refusals.contains(&reason) {
-                    refusals.push(reason);
-                }
-                continue;
+        let started = started.or_else(|| alone.then(|| all.nothing(&refusals.join("; "))));
+        if let Some(mut started) = started {
+            let holds = alone && all.each(&mut started, &attempts, seeds)?;
+            if started.missed > 0 {
+                started.findings.push(Finding::info(job.module, "induction", None, format!("no proof found: {}", refusals.join("; "))));
             }
-        };
-        let done = tried.missed == 0 || tried.over;
-        if done || best.as_ref().is_none_or(|(least, _)| tried.missed < least.missed) {
-            best = Some((tried, pinned));
-        }
-        if done {
-            break;
+            best = Some((started, if holds { &pins } else { no_pins }));
         }
     }
     if let Some((tried, pinned)) = &best {
@@ -697,16 +813,6 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
                 Err(Halt::Clock) => return Err(Halt::Clock),
                 _ => {}
             }
-        }
-    }
-    if best.is_none() && job.search == Effort::Full {
-        let started = match fallback.take() {
-            None => all.recheck(&Seeds::default(), &pins, None)?.map(|(tried, _)| tried),
-            started => started,
-        };
-        if let Some(mut started) = started {
-            started.findings.push(Finding::info(job.module, "induction", None, format!("no proof found: {}", refusals.join("; "))));
-            best = Some((started, no_pins));
         }
     }
     let mut offer = None;
@@ -956,7 +1062,7 @@ fn report(
     let scope = scope(program, system, outcome, overflow);
     let mut out = Vec::new();
     for (g, goal) in goals.iter().enumerate() {
-        let (analysis, noun) = named(goal, g < program.lemmas.len());
+        let (analysis, noun) = named(goal, program.lemmas.iter().any(|l| l.name == goal.name));
         let line = Some(goal.line);
         out.push(match outcome.failures.get(&g) {
             None => {

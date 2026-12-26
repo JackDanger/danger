@@ -215,6 +215,10 @@ set of unknown size. A refusal proves nothing. For an `exists` over a range
 whose bounds are not literals, the proof tries the cells that the step and the
 state before it name.
 
+Several claims are proved together, and may rest on each other. If that takes too
+much, each gets an equal part of the work. A claim that needs no helper fact is
+proved again beside each later one, which may rest on it.
+
 The search has a limit of work, which Z3 counts alike on every machine, so
 the same source gets the same verdict on a slow or busy one. A report of `undecided: time ran out on this
 machine` comes from the 15-minute guard against a hung solver and says

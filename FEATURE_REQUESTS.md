@@ -103,15 +103,17 @@ Where one does not hold yet, the gap is a request below.
 
 - **Prove that `mpmc_queue` delivers.** Its saved proof covers the order of its positions for every
   size, up to the first integer overflow. It says nothing yet about each value arriving once.
-- **Prove `postgres_fastpath` for every size.** `danger prove --fresh` on it runs into the 15-minute
-  guard, because one try costs about 4M units of Z3's work, a third of a second. Done when a
-  search encodes only the state that a claim depends on, and the example has a saved proof.
-- **Settle one claim before the next, and use it.** All claims and facts of a file are proved in one
-  set, so a large file pays for all of them in each query. Done when each `lemma` is proved in the
-  order of its dependencies, later ones assume it, and `given` names it.
-- **Find proofs in seconds.** On a busy machine `danger prove --fresh` took 12 s for `gzippy_ring`
-  and 160 s for `mpmc_queue`, and `--check` of the queue took 18 s of processor time. It took 4 s
-  when the proof covered one size. Done when finding takes under 10 s and checking under 1 s.
+- **Prove the other five claims of `postgres_fastpath`.** `check --prove` proves `slot_counts` and
+  `strong_counts_calm`, and the rest spend their work. `strong_count_justified` indexes the two
+  cells of `strong_held` with `p < BACKENDS`, so it needs `constraint BACKENDS <= 2`. With that
+  it still spent its work. What it lacks is likely, not tried, that a backend between raising the
+  count and dropping it has its partition in `strong_held`.
+  Done when a query encodes only what its claim depends on and the example has a saved proof.
+- **Carry every settled claim to the next.** When all claims together are too much, each gets a part
+  of the work, and one that needed no helper fact is assumed for those after it, proved again beside
+  them. One that needed facts is not carried. Done when it is, with its facts, and `given` names it.
+- **Guess cells of short arrays at a local index.** The search does not try `flag[p[a].k]` when
+  `flag` has a literal length, so such a proof stays at one size unless the fact is given.
 - **Count over words of any width.** A fact that counts processes needs `u64` words, `==` and
   conditions on positions alone, so a `u32` ticket lock gets none. Done when any width and any
   condition on the process that holds the number works.
@@ -128,7 +130,9 @@ Where one does not hold yet, the gap is a request below.
   `--try 'FACT'`, it is often because the reason is `n % 2 == 0`, `sent - taken <= 4` or
   `turn == i as u8`. Done when following `next:` closes `WINDOW` and `EVENS` in
   `crates/dangerc/src/formal/control/saved/tests.rs`.
-- **Prove large models in seconds.** A cold `danger prove examples/mpmc_queue.dg` takes 84
-  CPU-seconds and its recheck 6. A stuck proof spends several more on following its own suggestions.
+- **Prove large models in seconds.** On a busy machine `danger prove --fresh` took 241 s for
+  `examples/mpmc_queue.dg` and 12 s for `gzippy_ring.dg`, and `check --prove` gave up on five claims
+  of `postgres_fastpath.dg` after 11 minutes. The recheck of the queue takes 18 CPU-seconds, and
+  took 4 when it covered one size. Done when finding takes under 10 s and checking under 1 s.
 - **Prove a whole package.** `danger prove` takes one file, so CI needs a loop to run `--check` on
   every `.proof` in a project.

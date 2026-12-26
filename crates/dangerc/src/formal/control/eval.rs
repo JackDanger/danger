@@ -1860,7 +1860,7 @@ impl<'w> Eval<'w> {
         let at: Vec<T> = if skolem {
             let kept = if self.seeking == 0 { self.again.pop_front() } else { None };
             let member = kept.unwrap_or_else(|| self.terms.fresh(var, Sort::Scalar(Scalar::Bv(w))));
-            if self.seeking == 0 && !matches!(self.reading, Reading::Assume(_)) {
+            if self.seeking == 0 || matches!(self.reading, Reading::Assume(_)) {
                 self.members.push(member);
             }
             vec![member]

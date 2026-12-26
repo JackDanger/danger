@@ -29,6 +29,8 @@ use super::term::{Env, Known, Memo, Scalar, Sort, Terms, Value, T};
 use crate::ast::Tokens;
 
 const WORKERS: usize = 4;
+/// How many members that one assumption says exist a claim may try as what it asks for.
+const WITNESSES: usize = 8;
 /// The work of building one term, in the solver's units.
 const BUILT: u64 = 10;
 /// The array cells at which a quantified fact is read in a real run.
@@ -130,6 +132,7 @@ struct Claim {
     holds: T,
     overflows: Vec<Site>,
     /// The arbitrary members it speaks of, and whether it says that something exists in a range.
+    /// Those of an assumption are the ones that it says exist.
     members: Vec<T>,
     sought: bool,
 }
@@ -238,14 +241,7 @@ pub fn run(
     refuted: &BTreeMap<usize, Failure>,
     meter: &Meter,
 ) -> Result<(Outcome, Terms), Halt> {
-    let names = Names::new(system);
-    let mut terms = terms;
-    let now = view(&terms, &system.state);
-    let covers = goals
-        .iter()
-        .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step).and_then(|e| Cover::stated(&mut terms, system, &now, &e)))
-        .collect();
-    let mut search = Search { system, terms, goals, meter, names, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new() };
+    let mut search = Search::new(system, terms, goals, meter);
     let outcome = search.go(overflow, plan, refuted.clone())?;
     Ok((outcome, search.terms))
 }
@@ -270,7 +266,7 @@ pub fn offers(
     target: usize,
     meter: &Meter,
 ) -> Result<Offers, Halt> {
-    let mut search = Search { system, terms, goals, meter, names: Names::new(system), solvers: Mutex::new(Vec::new()), reached: Vec::new() };
+    let mut search = Search::new(system, terms, goals, meter);
     let mut refuted = BTreeMap::new();
     search.walk(FEW, &mut refuted)?;
     if let Some(Failure { real: true, example: Some(example), .. }) = refuted.remove(&target) {
@@ -322,6 +318,17 @@ struct Check {
     guess: usize,
     also: Option<(usize, u64)>,
     holds: T,
+}
+
+impl<'s, 'a> Search<'s, 'a> {
+    fn new(system: &'s System<'a>, mut terms: Terms, goals: &'s [Goal<'s>], meter: &'s Meter) -> Self {
+        let now = view(&terms, &system.state);
+        let covers = goals
+            .iter()
+            .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step).and_then(|e| Cover::stated(&mut terms, system, &now, &e)))
+            .collect();
+        Search { system, terms, goals, meter, names: Names::new(system), covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new() }
+    }
 }
 
 impl Search<'_, '_> {
@@ -413,7 +420,7 @@ impl Search<'_, '_> {
         let Ok(fact) = saved::Fact::parse(text) else { return Ok(false) };
         let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, helper: true };
         let system = self.system;
-        let Ok(says) = claim(system, &mut self.terms, &system.state, None, &goal, Reading::Claim) else { return Ok(false) };
+        let Ok(says) = claim(system, &mut self.terms, &system.state, None, &goal, Reading::Seen, Vec::new()) else { return Ok(false) };
         let mut all = vec![says.holds];
         for site in &says.overflows {
             all.push(self.terms.not(site.when));
@@ -499,14 +506,17 @@ impl Search<'_, '_> {
             at.dedup();
             at.truncate(40);
             at.extend(&fresh);
-            let mut known = Vec::new();
+            let (mut known, mut members) = (Vec::new(), Vec::new());
             for (g, goal) in self.goals.iter().enumerate() {
                 let count = self.covers[g].as_ref().and_then(|c| c.bound(&mut self.terms, system, &before));
                 known.push(if goal.step {
                     None
                 } else {
                     match claim(system, &mut self.terms, &pre, None, goal, Reading::Assume(at.clone()), Vec::new()) {
-                        Ok(c) => Some(count.map_or(c.holds, |count| self.terms.and(&[c.holds, count]))),
+                        Ok(c) => {
+                            members.extend(c.members.into_iter().take(WITNESSES));
+                            Some(count.map_or(c.holds, |count| self.terms.and(&[c.holds, count])))
+                        }
                         Err(_) if goal.helper => None,
                         Err(refusal) => return Err(refusal.into()),
                     }
@@ -516,6 +526,7 @@ impl Search<'_, '_> {
                 self.seeks = true;
                 let mut among: Vec<T> = self.terms.indexes(&known.iter().flatten().copied().collect::<Vec<T>>());
                 among.extend(&at);
+                among.extend(members);
                 among.sort_unstable();
                 among.dedup();
                 for (c, goal) in stated.iter_mut().zip(self.goals).filter(|(c, _)| c.sought) {

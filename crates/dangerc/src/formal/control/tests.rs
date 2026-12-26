@@ -408,3 +408,45 @@ fn a_count_says_nothing_once_its_sum_wraps() {
     super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(few, [Some(false), None]);
 }
+
+/// The array has a fixed length, so no index of it names the cell that the claim held at before.
+#[test]
+fn what_a_claim_said_to_exist_is_a_witness_after_the_step() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param N: usize = 2;\nmodel { constraint N <= 2; }\nshared flag: [bool; 2] = |_| false;\nshared any: bool = false;\nshared y: u64 = 0;\n\
+        proc p[w in 0..N] {\n    let k: usize = w;\n    store flag[k] = true;\n    store any = true;\n}\nproc q {\n    loop { store y = 1; }\n}\n\
+        invariant some: !any || exists k in 0..N { flag[k] };\n";
+    let texts = [
+        "!any || exists k in 0..N { flag[k] }",
+        "forall a in 0..N { !p[a].at(\"store any = true\") || flag[p[a].k] }",
+        "forall a in 0..N { p[a].at(\"start\") || p[a].k == a }",
+    ]
+    .map(str::to_owned);
+    let _alone = super::alone();
+    let some = [source.to_owned(), source.replace("store y = 1", "store flag[0] = false")].map(|source| {
+        let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
+        super::covers(&program, BUDGET, &texts, true).and_then(|proved| proved[0])
+    });
+    assert_eq!(some, [Some(false), None]);
+}
+
+/// Three claims share the work, one of them needs more than all of it, and the last rests on the
+/// first.
+#[test]
+fn a_claim_that_needs_too_much_leaves_the_others_proved() {
+    if !live_z3() {
+        return;
+    }
+    let source = "shared a: u64 = 0;\nshared b: u64 = 0;\nshared c: u64 = 0;\nshared x: u64 = 0;\n\
+        proc p[i in 0..2] {\n    loop {\n        fetch a += 1;\n        fetch b += 1;\n        fetch c += 1;\n    }\n}\nproc q {\n    loop { store x = 1; }\n}\n\
+        invariant low: x <= 1;\ninvariant hard: a * b <= (c + 2) * (c + 2);\ntransition up: old.x <= x;\n";
+    let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
+    let _alone = super::alone();
+    let report = prove(&Job::new("test", &program, &[], 8_000_000)).unwrap();
+    let verdict = |name: &str| report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).map(|f| f.severity);
+    let (pass, error) = (Some(Severity::Pass), Some(Severity::Error));
+    assert_eq!([verdict("low"), verdict("hard"), verdict("up")], [pass, error, pass], "{:?}", report.findings);
+    assert!(!report.proved);
+}
