@@ -516,21 +516,24 @@ fn what_stands_beside_a_quantifier_is_read_even_if_it_found_nothing() {
     }
     let _alone = super::alone();
     super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
-    let covers: Vec<bool> = [
+    let claims = [
         "((0..n).any(|j| j == 7) && y + 1 > 0) || y >= 0",
         "(!(0..n).all(|j| j != 7) && y + 1 > 0) || y >= 0",
         "((0..2).any(|i| (0..n).any(|j| j == 7 + i)) && y + 1 > 0) || y >= 0",
         "((0..n).any(|j| j == 700) && y >= 0) || y >= 0",
-    ]
-    .iter()
-    .map(|claim| {
-        let source = format!("shared n: u64 = 9;\nshared y: u8 = 0;\nproc p {{ store y = 255; }}\ninvariant c: {claim};\n");
-        let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
-        super::answered(&program, 30_000_000).is_ok_and(|all| all[0].as_ref().is_some_and(|l| !l.given[1]))
-    })
-    .collect();
+    ];
+    let runs = [(0, 255), (255, 0)];
+    let covers: Vec<bool> = runs
+        .iter()
+        .flat_map(|run| claims.iter().map(move |claim| (run, claim)))
+        .map(|((first, then), claim)| {
+            let source = format!("shared n: u64 = 9;\nshared y: u8 = {first};\nproc p {{ store y = {then}; }}\ninvariant c: {claim};\n");
+            let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
+            super::answered(&program, 30_000_000).is_ok_and(|all| all[0].as_ref().is_some_and(|l| !l.given[1]))
+        })
+        .collect();
     super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(covers, [false, false, false, true]);
+    assert_eq!(covers, [false, false, false, true, false, false, false, true]);
 }
 
 /// Each claim is false, and was once within reach of a proof that took what errs on the safe side

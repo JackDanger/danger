@@ -122,6 +122,9 @@ Where one does not hold yet, the gap is a request below.
 - **Count over words of any width.** A fact that counts processes needs `u64` words, `==` and
   conditions on positions alone, so a `u32` ticket lock gets none. Done when any width and any
   condition on the process that holds the number works.
+- **Prove programs that search a range they load.** `(0..v).any(..)` in a step, or in a claim under
+  `==`, a cast or a `let`, is refused, and with it every claim of the file. In the soundness fuzzer
+  that stops 80 of 900 programs. Done when a step takes both outcomes, each with what it implies.
 - **Look further for a witness.** For `exists` over a range that is not literal, a proof tries only
   the cells that the step names. It says so when it fails, but not which cell it lacked.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
