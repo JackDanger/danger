@@ -42,6 +42,13 @@ pub(crate) fn withheld(output: &ExploreOutput, program: &Program, text: &str, mo
             next: instead(format!("keep `{local}` in `aux` state, and let the claim read that")),
         });
     }
+    if let Some(what) = kind_network(program) {
+        return Some(Withheld {
+            why: format!("{what}, and this explorer delivers every message once, in the order of the sends"),
+            how: "The local checker runs every order that the senders allow, every loss and repeat, and each `else`.",
+            next: instead("put the processes that send in a model of their own, and check that with --explorer local".to_owned()),
+        });
+    }
     if mode == "fine" || sees {
         return None;
     }
@@ -81,6 +88,41 @@ fn is_followed(program: &Program, text: &str, process: &str, local: &str) -> boo
     let at_top = |p: &&crate::ast::Proc| p.body.iter().any(|s| matches!(s.kind, StmtKind::Let { .. }) && declares(&s.kind));
     let changing = written.windows(2).filter(|w| (w[0].is("mut") || w[0].is("var")) && w[1].is(local)).count();
     declared == 1 && plain && at_top(&p) && changing <= program.procs.iter().filter(at_top).count()
+}
+
+/// What a mailbox may do in the model that a queue of all sends never does.
+fn kind_network(program: &Program) -> Option<String> {
+    let program = program.for_model();
+    let boxes: Vec<_> = program.procs.iter().filter_map(|p| Some((p, p.mailbox.as_ref()?))).collect();
+    for (p, mailbox) in &boxes {
+        let kinds = [("unordered", mailbox.unordered), ("lossy", mailbox.lossy), ("duplicating", mailbox.duplicating)];
+        if let Some((kind, _)) = kinds.iter().find(|(_, is)| *is) {
+            return Some(format!("the mailbox of `{}` is `{kind}`", p.name));
+        }
+        let mut waits = false;
+        walk(&p.body, &mut |s| waits |= matches!(&s.kind, StmtKind::Receive { timeout: Some(_), .. }));
+        if waits {
+            return Some(format!("a `receive` of `{}` has an `else` arm, which may run at any time", p.name));
+        }
+    }
+    let in_rust = |one: &str, two: &str| program.rust_items.iter().any(|i| i.body.windows(2).any(|w| w[0].is(one) && w[1].is(two)));
+    if !boxes.is_empty() && (in_rust("send", "to") || in_rust("receive", "{")) {
+        return Some("a function sends or receives messages".to_owned());
+    }
+    boxes.iter().find(|(to, _)| {
+        let mut senders = 0;
+        for from in &program.procs {
+            let mut sends = false;
+            walk(&from.body, &mut |s| {
+                if let StmtKind::Send { target, .. } = &s.kind {
+                    let named = target.first().filter(|t| program.procs.iter().any(|p| t.is(&p.name)));
+                    sends |= named.is_none_or(|t| t.is(&to.name));
+                }
+            });
+            senders += usize::from(sends) * if from.index.is_some() { 2 } else { 1 };
+        }
+        senders > 1
+    }).map(|(to, _)| format!("more than one process may send to `{}`", to.name))
 }
 
 const LOCKS: &[&str] = &["Mutex", "MutexGuard", "RwLock", "RwLockReadGuard", "RwLockWriteGuard", "Condvar", "ReentrantLock"];
@@ -230,6 +272,32 @@ mod tests {
         }
         for claim in ["invariant c: x < 2;", "invariant c: !p[0].done() || x == 1;", "invariant c: g == 0;"] {
             assert_eq!(asked(&program(claim), "coarse", ""), None, "{claim}");
+        }
+    }
+
+    #[test]
+    fn a_network_that_may_reorder_lose_or_repeat_is_never_passed() {
+        let program = |kinds: &str, receiver: &str, more: &str| {
+            format!("#[derive(Clone, Copy)]\nenum Msg {{ A, B }}\nproc r mailbox<Msg>{kinds} {{ {receiver} }}\nproc s {{ send to r: Msg::A; send to r: Msg::B; }}\n{more}\n")
+        };
+        let takes = "receive { Msg::A => {} Msg::B => {} }";
+        for (source, why) in [
+            (program("(unordered)", takes, ""), "`unordered`"),
+            (program("(lossy)", takes, ""), "`lossy`"),
+            (program("(duplicating)", takes, ""), "`duplicating`"),
+            (program("", "receive { _ => {} else => {} }", ""), "`else` arm"),
+            (program("", takes, "proc t { send to r: Msg::B; }"), "more than one process may send to `r`"),
+            (program("", takes, "proc t[i in 0..2] { send to r: Msg::B; }"), "more than one process may send to `r`"),
+            (program("", "receive { _ => { send to r: Msg::A; } }", ""), "more than one process may send to `r`"),
+            (program("", takes, "fn tell() { send to r: Msg::A; }\nproc t { tell(); }"), "a function sends"),
+        ] {
+            for (mode, said) in [("coarse", ""), ("fine", ""), ("coarse", SEES), ("fine", SEES)] {
+                let told = asked(&source, mode, said).unwrap_or_else(|| panic!("{source}"));
+                assert!(told.contains(why) && told.contains("--explorer local"), "{told}");
+            }
+        }
+        for more in ["", "proc t mailbox<Msg> { send to t: Msg::A; receive { _ => {} } }"] {
+            assert_eq!(asked(&program("", takes, more), "coarse", ""), None, "{more}");
         }
     }
 

@@ -65,7 +65,8 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
    plain access after the first spawn. A call into `std::danger` (a mailbox's send or receive, a
    `lock` block, a gate) is one visible operation: the step ends where the call starts, and the next
    runs the whole call, the locks and futexes inside it folded in, unless it blocks. `aux` code behind an
-   unlock starts a step too, since another process may take the lock first.
+   unlock starts a step too, since another process may take the lock first. In a Danger model `--fine`
+   ends no step at a plain access, which would part `aux` code from the operation before it.
 4. **Predicates as MIR functions:** the interim form above.
 
 **Bounding the runtime.** A native program's state space includes its runtime: every atomic in the
@@ -97,7 +98,7 @@ replays every state from the start on a fresh machine, which checks the cache.
 | Search | breadth first, equality after hashing | breadth first or depth first, canonical key equality |
 | Counterexamples | replay of the parent chain's choices | the same |
 | Steps | `(R\|N) L*`: an unlock folds into the step before it, and so do a send and the code behind an unlock where [nobody can tell](syntax.md#when-claims-are-judged) | `N* V`: plain work folds into the step that ends at a visible operation |
-| `--fine` | sends and unlocks get their own transitions | plain accesses get their own transitions |
+| `--fine` | sends and unlocks get their own transitions | the same in a model; elsewhere plain accesses get their own transitions |
 | Weak memory | release/acquire views per location | the interpreter's: message ages chosen per atomic read, `SeqCst` through a fenced view |
 | Races | a robustness check (`Races.antt`) | the interpreter's happens-before race detector, a fault |
 | Fairness, liveness | weak per process, strong per mailbox sender; `~>` and `eventually always` | weak per thread, `--fair` naming the fair procs; strong per mailbox sender, and per thread for procs `--strong` names; `--leads-to` and `--eventually-always` |
@@ -639,10 +640,13 @@ FOREVER`.
 
 ## Passes the MIR explorer cannot give
 
-A failure that the MIR explorer reports is a real run, though `--fine` also looks between two plain
-accesses that the local checker runs together. `danger` changes its `PASS` to `REFUSED`, with
+A failure that the MIR explorer reports is a real run. `danger` changes its `PASS` to `REFUSED`, with
 exit 3, where it does not see every state that a claim speaks of:
 
+- **A mailbox whose messages can arrive in more than one way.** The explorer delivers each message once,
+  in the order of all sends. It does not run what `unordered`, `lossy` and `duplicating` allow, the
+  orders in which several senders' messages can arrive, or an `else` arm while a message waits. It keeps
+  a pass only for plain mailboxes with one sender each and no `else`.
 - **A claim that reads a process's local.** The explorer records a local together with the process's
   next operation, in coarse and fine steps alike. After `store x = 1; a = 2; store x = 0;` it never
   sees `a == 2` with `x == 1`.
@@ -652,9 +656,12 @@ exit 3, where it does not see every state that a claim speaks of:
   in the model, in another file of its package or in a dependency that the model calls. Everything around
   it runs in one step, up to the next operation of the model itself.
 
-A toolchain whose report says `claims see what a process does between its operations` has none of these
-gaps, and keeps its pass. It follows a local that one `let` at the top of the process declares and plain
+A toolchain whose report says `claims see what a process does between its operations` has only the first of
+these gaps. It follows a local that one `let` at the top of the process declares and plain
 assignments change. A claim on a local that changes in another way, such as through `&mut`, is refused.
+
+Other toolchains also look between an operation and the `aux` code behind it with `--fine`, where no run
+of the model stops. If a check fails with `--fine` alone, confirm the failure with `--explorer local`.
 
 The gaps are the same for the models of a Cargo package, which go to the MIR explorer by default once a toolchain
 or a build host is configured. The `next:` line names the way to a verdict: `--explorer local`, or, for
