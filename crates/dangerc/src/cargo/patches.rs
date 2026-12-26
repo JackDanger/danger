@@ -2298,9 +2298,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("self.deref().", "(**self).")
                     .replace("self.deref_mut().", "(**self).");
             }
-            if out.contains("std::any::type_name::<E>()") {
-                out = out.replace("std::any::type_name::<E>()", "\"<formatter>\"");
-            }
             if out.contains("impl<N, E, F, W> tracing_core::Subscriber for Subscriber<N, E, F, W>") {
                 out = out
                     .replace(
@@ -2809,7 +2806,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
             if out.contains("pub fn parse<T: ?Sized + 'static>() -> UleError {") {
                 out = out
-                    .replace("ty: any::type_name::<T>(),", "ty: \"ULE\",")
                     .replace(
                         "    fn parse_bytes(bytes: &[u8]) -> Result<&Self, UleError> {\n        Self::validate_bytes(bytes)?;\n        let result = unsafe { Self::from_bytes_unchecked(bytes) };\n        debug_assert_eq!(mem::size_of_val(result), mem::size_of_val(bytes));\n        Ok(result)\n    }",
                         "    fn parse_bytes(_bytes: &[u8]) -> Result<&Self, UleError> {\n        unreachable!(\"VarULE::parse_bytes\")\n    }",
