@@ -68,6 +68,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("markup5ever_rcdom", &["0.35.0+unofficial", "0.38.0+unofficial"]),
     ("md-5", &["0.11.0"]),
     ("mozjpeg", &["0.10.13"]),
+    ("ndarray", &["0.17.2"]),
     ("nom", &["7.1.3", "8.0.0"]),
     ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
@@ -3913,6 +3914,28 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "impl<T> DynClone for [T]\nwhere\n    T: Clone,\n{\n    fn __clone_box(&self, _: Private) -> *mut () {\n        Box::<[T]>::into_raw(self.iter().cloned().collect()) as *mut ()\n    }\n}",
                 "",
+            ),
+        ],
+    },
+    CrateRewrite {
+        package: "ndarray",
+        markers: &[
+            "pub struct ArrayBase<S, D, A = <S as RawData>::Elem>",
+            "type Output = <IxDynImpl as Index<usize>>::Output;",
+            "type Output = <[Ix] as Index<J>>::Output;",
+        ],
+        replacements: &[
+            (
+                "pub struct ArrayBase<S, D, A = <S as RawData>::Elem>\nwhere S: RawData<Elem = A>\n{\n    /// Data buffer / ownership information. (If owned, contains the data\n    /// buffer; if borrowed, contains the lifetime and mutability.)\n    data: S,\n    /// The dimension, strides, and pointer to inside of `data`\n    parts: ArrayPartsSized<A, D>,\n}",
+                "pub struct ArrayBase<S, D>\nwhere S: RawData\n{\n    data: S,\n    parts: ArrayPartsSized<S::Elem, D>,\n}",
+            ),
+            (
+                "type Output = <IxDynImpl as Index<usize>>::Output;",
+                "type Output = Ix;",
+            ),
+            (
+                "impl<J> Index<J> for IxDynImpl\nwhere [Ix]: Index<J>\n{\n    type Output = <[Ix] as Index<J>>::Output;\n    fn index(&self, index: J) -> &Self::Output\n    {\n        &self.0[index]\n    }\n}\n\nimpl<J> IndexMut<J> for IxDynImpl\nwhere [Ix]: IndexMut<J>\n{\n    fn index_mut(&mut self, index: J) -> &mut Self::Output\n    {\n        &mut self.0[index]\n    }\n}",
+                "impl Index<usize> for IxDynImpl {\n    type Output = Ix;\n    fn index(&self, index: usize) -> &Ix { &self.0[index] }\n}\nimpl IndexMut<usize> for IxDynImpl {\n    fn index_mut(&mut self, index: usize) -> &mut Ix { &mut self.0[index] }\n}\nimpl Index<std::ops::Range<usize>> for IxDynImpl {\n    type Output = [Ix];\n    fn index(&self, index: std::ops::Range<usize>) -> &[Ix] { &self.0[index] }\n}\nimpl IndexMut<std::ops::Range<usize>> for IxDynImpl {\n    fn index_mut(&mut self, index: std::ops::Range<usize>) -> &mut [Ix] { &mut self.0[index] }\n}\nimpl Index<std::ops::RangeFrom<usize>> for IxDynImpl {\n    type Output = [Ix];\n    fn index(&self, index: std::ops::RangeFrom<usize>) -> &[Ix] { &self.0[index] }\n}\nimpl IndexMut<std::ops::RangeFrom<usize>> for IxDynImpl {\n    fn index_mut(&mut self, index: std::ops::RangeFrom<usize>) -> &mut [Ix] { &mut self.0[index] }\n}\nimpl Index<std::ops::RangeTo<usize>> for IxDynImpl {\n    type Output = [Ix];\n    fn index(&self, index: std::ops::RangeTo<usize>) -> &[Ix] { &self.0[index] }\n}\nimpl IndexMut<std::ops::RangeTo<usize>> for IxDynImpl {\n    fn index_mut(&mut self, index: std::ops::RangeTo<usize>) -> &mut [Ix] { &mut self.0[index] }\n}\nimpl Index<std::ops::RangeFull> for IxDynImpl {\n    type Output = [Ix];\n    fn index(&self, index: std::ops::RangeFull) -> &[Ix] { &self.0[index] }\n}\nimpl IndexMut<std::ops::RangeFull> for IxDynImpl {\n    fn index_mut(&mut self, index: std::ops::RangeFull) -> &mut [Ix] { &mut self.0[index] }\n}",
             ),
         ],
     },
