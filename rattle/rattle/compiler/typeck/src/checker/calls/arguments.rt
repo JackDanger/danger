@@ -333,6 +333,14 @@ impl<'src> Checker<'src> {
             return (changed_callee, changed_param, changed_result, parameters);
         }
         if index == 0
+            && self.cx.types(parameters).len() == 1
+            && matches!(self.cx.head(ty), Head::Reference(_))
+            && let Some((changed_callee, changed_param)) =
+                self.loose_cmp_unsized_arg(span, callee, self.cx.ty(value), ty)
+        {
+            return (changed_callee, changed_param, result, parameters);
+        }
+        if index == 0
             && matches!(self.cx.head(ty), Head::Reference(_))
             && matches!(self.cx.head(self.cx.ty(value)), Head::Named(_))
         {
@@ -361,13 +369,6 @@ impl<'src> Checker<'src> {
             {
                 return (changed_callee, changed_param, result, changed_params.unwrap_or(parameters));
             }
-        }
-        if index == 0
-            && matches!(self.cx.head(ty), Head::Reference(_))
-            && let Some((changed_callee, changed_param)) =
-                self.loose_cmp_unsized_arg(span, callee, self.cx.ty(value), ty)
-        {
-            return (changed_callee, changed_param, result, parameters);
         }
         if index == 0
             && matches!(self.cx.head(ty), Head::Pointer { .. })
@@ -414,14 +415,27 @@ impl<'src> Checker<'src> {
             return None;
         }
         let &self_ty = self.cx.types(args).first()?;
-        if !matches!(self.cx.head(self_ty), Head::Named(sid) if !self.cx.item(sid).is_in_library()) {
+        let self_is_str = self.lang_of(self_ty) == Some(LangItem::RefStr);
+        let self_slice_elem = match self.cx.as_slice(self_ty) {
+            Some((Access::Shared, elem)) => Some(elem),
+            _ => None,
+        };
+        if !self_is_str
+            && self_slice_elem.is_none()
+            && !matches!(self.cx.head(self_ty), Head::Named(sid) if !self.cx.item(sid).is_in_library())
+        {
             return None;
         }
-        // Only rewrite when the method's parameter is `&Other` and `given` is `&str`/`&&str`/`&[T]`/`&&[T]`.
+        // Only rewrite when the method's parameter is `&Other` and `given` is `&str`/`&&str`/`&[T]`/`&&[T]`
+        // (or derefs to `&str`/`&[T]` when `Other` is still unconstrained).
         let inner = match self.cx.as_reference(given) {
             Some((Access::Shared, pointee)) => pointee,
             _ => given,
         };
+        let param_open = matches!(
+            self.cx.as_reference(expected_param),
+            Some((_, pointee)) if matches!(self.cx.head(pointee), Head::Unknown(_))
+        );
         let traits = ItemId::root("core").child("lang").child("rust").child("traits");
         let (target_trait, type_args, param_ty): (ItemId, Vec<Ty>, Ty) =
             if self.lang_of(inner) == Some(LangItem::RefStr) {
@@ -441,6 +455,38 @@ impl<'src> Checker<'src> {
                 });
                 let p = self.wide_type(LangItem::RefSlice, elem)?;
                 (tid, vec![self_ty, elem], p)
+            } else if param_open
+                && self_is_str
+                && (self.candidate(LangItem::DerefStr, inner).is_some()
+                    || {
+                        let ref_str = self.cx.lang(LangItem::RefStr)?;
+                        let p = self.cx.make(Head::Named(ref_str), &[types::Lifetime::Inferred], &[]);
+                        self.derefs_to(given, p)
+                    })
+            {
+                let ref_str = self.cx.lang(LangItem::RefStr)?;
+                let p = self.cx.make(Head::Named(ref_str), &[types::Lifetime::Inferred], &[]);
+                let tid = traits.child(if is_eq {
+                    "LoosePartialEqStr"
+                } else {
+                    "LoosePartialOrdStr"
+                });
+                (tid, vec![self_ty], p)
+            } else if param_open
+                && let Some(elem) = self_slice_elem
+                && (self.candidate(LangItem::DerefSlice, inner).is_some()
+                    || {
+                        let p = self.wide_type(LangItem::RefSlice, elem)?;
+                        self.derefs_to(given, p)
+                    })
+            {
+                let p = self.wide_type(LangItem::RefSlice, elem)?;
+                let tid = traits.child(if is_eq {
+                    "LoosePartialEqSlice"
+                } else {
+                    "LoosePartialOrdSlice"
+                });
+                (tid, vec![self_ty, elem], p)
             } else {
                 return None;
             };
@@ -454,7 +500,9 @@ impl<'src> Checker<'src> {
         if old_args.len() >= 3 {
             self.wake_goals();
             let _ = self.cx.withdraw(old_args.as_slice()[2]);
-            self.expect(span, old_args.as_slice()[1], param_ty);
+            if matches!(self.cx.head(old_args.as_slice()[1]), Head::Unknown(_)) {
+                self.expect(span, old_args.as_slice()[1], param_ty);
+            }
         }
         let (target_item, _) = self.cx.signature(target_method);
         let arguments = self.cx.fresh_arguments(target_item);
