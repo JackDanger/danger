@@ -2037,19 +2037,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     ") -> MergeBy<I::IntoIter, J::IntoIter, MergeFuncLR<F, T>>",
                 );
             }
-            if out.contains("group_map::into_group_map_with_hasher(self, RandomState::new())") {
-                out = out
-                    .replace("group_map::into_group_map_with_hasher(self, RandomState::new())", "group_map::into_group_map_with_hasher(self, Default::default())")
-                    .replace("group_map::into_group_map_by_with_hasher(self, f, RandomState::new())", "group_map::into_group_map_by_with_hasher(self, f, Default::default())")
-                    .replace("self.counts_with_hasher(RandomState::new())", "self.counts_with_hasher(Default::default())")
-                    .replace("self.counts_by_with_hasher(f, RandomState::new())", "self.counts_by_with_hasher(f, Default::default())");
-            }
-            if out.contains("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }") {
-                out = out
-                    .replace("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }", "")
-                    .replace("peeking_next_by_clone! { ['a, T] alloc::collections::binary_heap::Iter<'a, T> }", "")
-                    .replace("peeking_next_by_clone! { ['a, T] std::collections::hash_set::Iter<'a, T> }", "");
-            }
             if out.contains("fn partition_result<A, B, T, E>(self) -> (A, B)") {
                 out = out.replace(
                     "        self.partition_map(|r| match r {\n            Ok(v) => Either::Left(v),\n            Err(v) => Either::Right(v),\n        })",
@@ -2665,12 +2652,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out.replace(
                     "stream.try_next().await?",
                     "TryStreamExt::try_next(&mut stream).await?",
-                );
-            }
-            if out.contains("if connection.poll_unpin(cx)?.is_ready() {\n                    return Poll::Ready(Some(Err(Error::closed())));\n                }") {
-                out = out.replace(
-                    "if connection.poll_unpin(cx)?.is_ready() {\n                    return Poll::Ready(Some(Err(Error::closed())));\n                }",
-                    "match connection.poll_unpin(cx) {\n                    Poll::Ready(Ok(())) => return Poll::Ready(Some(Err(Error::closed()))),\n                    Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),\n                    Poll::Pending => {},\n                }",
                 );
             }
             if out.contains("pub trait ToStatement: Sealed {")
