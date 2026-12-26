@@ -959,6 +959,42 @@ pub(super) fn helped(program: &Program, budget: u64, facts: &[String], search: b
 #[cfg(test)]
 pub(super) static BLIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The claims that are proved, with whether each proof covers runs whose arithmetic wraps, and
+/// whether the engine refused some of the program because it says `what`.
+#[cfg(test)]
+pub(super) fn proofs(program: &Program, budget: u64, what: &str) -> (std::collections::BTreeMap<String, bool>, bool) {
+    match prove(&Job::new("test", program, &[], budget)) {
+        Ok(report) => {
+            let refused = report.findings.iter().any(|f| f.message.contains(what));
+            let proofs = report.findings.into_iter().filter_map(|f| f.certificate);
+            (proofs.map(|c| (c.invariant, c.arithmetic == Arithmetic::Wraps)).collect(), refused)
+        }
+        Err(halt) => (std::collections::BTreeMap::new(), halt.to_string().contains(what)),
+    }
+}
+
+/// What a proof of a claim leaves out.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Limits {
+    /// Every size but the model's own.
+    pub pinned: bool,
+    /// What comes after the first panic, and after the first overflow.
+    pub given: [bool; 2],
+}
+
+/// For each invariant of `program` that is proved, what the proof leaves out.
+#[cfg(test)]
+pub(super) fn answered(program: &Program, budget: u64) -> Result<Vec<Option<Limits>>, String> {
+    let report = prove(&Job::new("test", program, &[], budget)).map_err(|halt| halt.to_string())?;
+    let limits = |name: &str| {
+        let proof = report.findings.iter().filter_map(|f| f.certificate.as_ref()).find(|c| c.invariant == name)?;
+        let pinned = proof.params.iter().any(|(_, scope)| matches!(scope, ParamScope::Only(_)));
+        Some(Limits { pinned, given: [!proof.outlives_panics, proof.arithmetic != Arithmetic::Wraps] })
+    };
+    Ok(program.invariants.iter().map(|i| limits(&i.name)).collect())
+}
+
 /// For each invariant of `program`, stated by one of `texts`, whether it is proved, and then
 /// whether only with the params held at the model's values. With `given`, the same texts are also
 /// facts to start from.

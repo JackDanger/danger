@@ -3,6 +3,8 @@
 #[path = "../../tests/support/programs.rs"]
 mod programs;
 mod counting;
+mod placing;
+mod searches;
 
 use super::{Severity, claims, control, inductive, unbounded};
 use crate::{lexer, parser};
@@ -164,4 +166,68 @@ fn counts_hold_for_every_number_of_processes() {
     }
     println!("counts: {count} programs, {proved} claims proved, {near} of them near the end of a word, {false_claims} are false");
     assert!(proved * 20 > count && false_claims > 0, "too few to mean anything: {proved}, {false_claims} of {count}");
+}
+
+/// A quantifier over a range, and a literal whose type its use decides, must mean the same to the
+/// proof and to a run wherever they stand. Three programs in four are proved without a look at a
+/// real run, which would hide a proof that is wrong.
+#[test]
+fn an_expression_means_the_same_in_every_place() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_PLACES", 60);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let mut wrong = Vec::new();
+    let (mut proved, mut lies, mut refused) = (0, 0, std::collections::BTreeMap::<String, u64>::new());
+    for seed in first..first + count {
+        let placed = placing::Placed::random(&mut Rng::new(seed));
+        if !placed.starts() {
+            continue;
+        }
+        let source = placed.source();
+        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let answers = control::answered(&parse(&source), 20_000_000);
+        control::BLIND.store(false, Ordering::Relaxed);
+        let answers = match answers {
+            Ok(answers) => answers,
+            Err(why) => {
+                *refused.entry(why.split_once(": ").map_or(why.clone(), |(_, what)| what.split(';').next().unwrap_or(what).to_owned())).or_insert(0) += 1;
+                continue;
+            }
+        };
+        let (here, anywhere) = (placed.broken(true), placed.broken(false));
+        lies += anywhere.iter().filter(|b| b.somehow()).count() as u64;
+        for (k, limits) in answers.into_iter().enumerate().filter_map(|(k, a)| Some((k, a?))) {
+            proved += 1;
+            if (if limits.pinned { &here } else { &anywhere })[k].despite(limits.given) {
+                wrong.push(format!("seed {seed}: `c{k}` is proved but for {limits:?}, and a run breaks it\n{source}"));
+            }
+        }
+    }
+    println!("places: {count} programs, {proved} claims proved, {lies} are false, refused: {refused:#?}");
+    assert!(wrong.is_empty(), "{} of them are false\n{}", wrong.len(), wrong.join("\n"));
+    assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
+}
+
+/// A search whose outcome the engine does not know must not count as one, in a step or at any
+/// position of a claim.
+#[test]
+fn searches_of_unknown_ranges_prove_nothing_false() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_SEARCHES", 150);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let (mut proved, mut lies, mut refused) = (0, 0, 0);
+    for seed in first..first + count {
+        let program = searches::Program::random(&mut Rng::new(seed));
+        let source = program.source();
+        let (settled, stopped) = control::proofs(&parse(&source), 4_000_000, "has to be exact");
+        refused += u64::from(stopped);
+        for k in 0..program.claims.len() {
+            lies += u64::from(!program.holds(k, true));
+            let Some(wraps) = settled.get(&format!("c{k}")) else { continue };
+            proved += 1;
+            assert!(program.holds(k, *wraps), "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
+        }
+    }
+    println!("searches: {count} programs, {refused} refused, {proved} claims proved, {lies} are false");
+    assert!(proved * 20 > count && lies > 0 && refused > 0, "too few to mean anything: {proved}, {lies}, {refused} of {count}");
 }

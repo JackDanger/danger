@@ -450,3 +450,188 @@ fn a_claim_that_needs_too_much_leaves_the_others_proved() {
     assert_eq!([verdict("low"), verdict("hard"), verdict("up")], [pass, error, pass], "{:?}", report.findings);
     assert!(!report.proved);
 }
+
+/// Outside a claim nothing errs on the safe side: a search that finds no cell is no answer.
+#[test]
+fn a_search_through_a_range_in_a_step_is_refused() {
+    if !live_z3() {
+        return;
+    }
+    let source = |step: &str| format!("shared x: u64 = 3;\nshared y: u8 = 0;\nproc p {{ let v = load x;\n{step} }}\ninvariant never: y == 0;");
+    for step in [
+        "let mut ok: bool = (0..v).any(|j| j == 1); if ok { store y = 1; }",
+        "let mut ok: bool = !(0..v).all(|j| j != 1); if ok { store y = 1; }",
+        "let mut ok: bool = (0..v).all(|j| j < 3); if ok { store y = 1; }",
+        "if (0..v).any(|j| j == 1) { store y = 1; }",
+        "load x until |w| (0..w).any(|j| j == 1); store y = 1;",
+        "assert!((0..v).any(|j| j == 1)); store y = 1;",
+        "assert!(!(0..v).all(|j| j != 1)); store y = 1;",
+    ] {
+        refused(&source(step), 4, "has to be exact");
+    }
+    for (step, what) in [
+        ("let mut ok: bool = (0..v).contains(&1); if ok { store y = 1; }", "contains"),
+        ("let mut ok: bool = (0..v).position(|j| j == 1).is_some(); if ok { store y = 1; }", "position"),
+        ("let mut ok: bool = false; for j in 0..v { if j == 1 { ok = true; } } if ok { store y = 1; }", "not literal"),
+    ] {
+        refused(&source(step), 4, what);
+    }
+    let function = "fn some(v: u64) -> bool { (0..v).any(|j| j == 1) }\nshared x: u64 = 3; shared y: u8 = 0;\nproc p { let v = load x; if some(v) { store y = 1; } }\ninvariant never: y == 0;";
+    refused(function, 1, "has to be exact");
+    assert!(proves(&source("assert!((0..v).all(|j| j < 3)); store x = 2;").replace("y == 0", "x <= 3"), &[]));
+    assert!(!proves(&source("if (0..3).any(|j| j == v - 2) { store y = 1; }"), &[]));
+}
+
+/// A search in a claim may miss only where that makes the claim harder to prove, and what stands
+/// beside it has to be free of panics and overflows whatever the search finds.
+#[test]
+fn a_search_in_a_claim_never_helps_to_prove_it() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| format!("fn clear(y: u8) -> bool {{ assert!(y == 0); true }}\nshared n: u64 = 9;\nshared y: u8 = 0;\nproc p {{ store y = 1; }}\n{claim}");
+    let far = "(0..n).any(|j| j == 7)";
+    for claim in [
+        format!("invariant c: !({far}) || y == 0;"),
+        format!("invariant c: {{ let a: bool = {far}; !a || y == 0 }};"),
+        format!("lemma c: !({far}) || y == 0;"),
+        format!("transition c: !({}) || y == 0;", far.replace("n)", "old.n)")),
+        format!("invariant c: ({far} && clear(y)) || y == 1;"),
+        "invariant c: (!(0..n).all(|j| j != 7) && clear(y)) || y == 1;".to_owned(),
+    ] {
+        assert!(!proves(&source(&claim), &[]), "{claim}");
+    }
+    let spills = attempt(&source("invariant c: (0..n).any(|j| j == 1 || (j as u8 + 249) > 0);"), &[]);
+    let findings = spills.map_or_else(|_| Vec::new(), |r| r.findings);
+    let covers = findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.arithmetic == Arithmetic::Wraps);
+    assert!(!covers, "{findings:?}");
+}
+
+/// A quantifier that found nothing among what it tried has a value that is no answer, so what stands
+/// beside it is read all the same.
+#[test]
+fn what_stands_beside_a_quantifier_is_read_even_if_it_found_nothing() {
+    if !live_z3() {
+        return;
+    }
+    let _alone = super::alone();
+    super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let covers: Vec<bool> = [
+        "((0..n).any(|j| j == 7) && y + 1 > 0) || y >= 0",
+        "(!(0..n).all(|j| j != 7) && y + 1 > 0) || y >= 0",
+        "((0..2).any(|i| (0..n).any(|j| j == 7 + i)) && y + 1 > 0) || y >= 0",
+        "((0..n).any(|j| j == 700) && y >= 0) || y >= 0",
+    ]
+    .iter()
+    .map(|claim| {
+        let source = format!("shared n: u64 = 9;\nshared y: u8 = 0;\nproc p {{ store y = 255; }}\ninvariant c: {claim};\n");
+        let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
+        super::answered(&program, 30_000_000).is_ok_and(|all| all[0].as_ref().is_some_and(|l| !l.given[1]))
+    })
+    .collect();
+    super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(covers, [false, false, false, true]);
+}
+
+/// Each claim is false, and was once within reach of a proof that took what errs on the safe side
+/// in one place for exact in another. The proofs go on without a look at a real run.
+#[test]
+fn what_errs_on_the_safe_side_is_never_taken_as_exact() {
+    if !live_z3() {
+        return;
+    }
+    let step = |body: &str| format!("shared x: u64 = 3;\nshared y: u8 = 0;\nproc p {{ let v: u64 = load x; {body} }}\ninvariant never: y == 0;\n");
+    let given = |constraint: &str| {
+        format!("param N: u64 = 6;\nparam M: u64 = 9;\nmodel {{ constraint {constraint}; }}\nshared y: u8 = 0;\nproc p {{ if N <= 5 {{ store y = 1; }} }}\ninvariant never: y == 0;\n")
+    };
+    let claim = |init: &str, step: &str, claim: &str| {
+        format!("param N: usize = 3;\nmodel {{ constraint N >= 3; }}\nshared a: [u8; N] = [{init}; N];\nshared y: u8 = 0;\nproc p {{ {step} }}\ninvariant never: {claim};\n")
+    };
+    let sources = [
+        step("let ok: bool = (0..v).any(|j| j == 1); if ok { store y = 1; }"),
+        step("let bad: bool = !(0..v).all(|j| j == 1); if bad { store y = 1; }"),
+        step("if (0..v).any(|j| j == 1) { store y = 1; }"),
+        step("assert!((0..v).any(|j| j == 1)); store y = 1;"),
+        step("assert!(!(0..v).all(|j| j == 1)); store y = 1;"),
+        step("let k: u8 = (0..v).any(|j| j == 1) as u8; store y = k;"),
+        step("let mut n: u8 = 0; while (0..v).any(|j| j == 1) && n == 0 { n = 1; } store y = n;"),
+        given("N > 5 || (exists j in 0..N { j == M })"),
+        given("N > 5 || !(forall j in 0..N { j == M })"),
+        step("let h: u8 = 254 + (v - 2) as u8; if (0..2u8).any(|j| j == 0 || h + j == 5) { store y = 1; }"),
+        step("let h: u8 = 254 + (v - 2) as u8; if !(0..2u8).all(|j| j != 0 && h + j == 5) { store y = 1; }"),
+        step("let h: u8 = 254 + (v - 2) as u8; let mut k: u8 = 0; match v { 0 if h + 1 == 5 => {} _ => { k = 1; } } store y = k;"),
+        step("let h: u8 = 254 + (v - 2) as u8; let k: u8 = match v { 0 if h + 1 == 5 => 0, _ => 1 }; store y = k;"),
+        "shared y: u8 = 0;\nproc p[i in 0..2] { let mut h: u8 = 0; h = if i == 1 { 255 } else { 9 }; store y = 1; }\ninvariant never: y == 0 || (0..2).all(|i| p[i].h + 1 < 5);\n".to_owned(),
+        "param N: usize = 2;\nshared y: u8 = 0;\nproc p[i in 0..N] { let mut h: u8 = 0; h = if i == 0 { 9 } else { 255 }; store y = 1; }\ninvariant never: y == 0 || (0..N).all(|i| p[i].h + 1 < 5);\n".to_owned(),
+        "param N: u64 = 3;\nshared b: bool = (0..N).any(|j| j == 1);\nproc p { store b = false; }\ninvariant never: !b;\n".to_owned(),
+        claim("0", "store a[2] = 1;", "{ let ok: bool = (0..N).any(|j| a[j] == 1); !ok }"),
+        claim("1", "store y = 1;", "{ let mut ok: bool = false; ok = (0..N).any(|j| a[j] == 1); !ok }"),
+        claim("1", "store y = 1;", "{ let ok: bool = (0..N).all(|j| a[j] == 1); !ok }"),
+        claim("0", "store y = 1;", "((0..N).any(|j| a[j] == 0) && 10 / (1 - y) > 1) || y == 1"),
+        claim("0", "store y = 1;", "(!(0..N).all(|j| a[j] != 0) && 10 / (1 - y) > 1) || y == 1"),
+        claim("0", "store a[2] = 1;", "(0..N).any(|j| 10 / (1 - a[j]) > 100) || a[0] == 0"),
+        claim("0", "store a[2] = 1;", "(0..N).any(|j| (0..N).any(|k| 10 / (1 - a[k]) > 100 && j == k)) || a[0] == 0"),
+        claim("4", "store a[1] = 255; store y = 1;", "(exists j in 0..N { a[j] + 1 == 5 }) && y == 0"),
+        claim("4", "store a[2] = 5; store y = 1; store y = 255;", "((exists j in 0..N { a[j] == 5 }) || y + 1 == 1 || y + 1 == 2) && y != 255"),
+    ];
+    let _alone = super::alone();
+    super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let proved: Vec<usize> = (0..sources.len())
+        .filter(|k| {
+            let program = crate::parser::parse(crate::lexer::lex(&sources[*k]).unwrap()).unwrap();
+            let answer = super::answered(&program, 60_000_000);
+            println!("{k}: {answer:?}");
+            answer.is_ok_and(|all| all[0].is_some())
+        })
+        .collect();
+    super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(proved.is_empty(), "proved, and false: {proved:?}");
+}
+
+/// The range of the inner quantifier is one that the outer one names, not the whole set.
+#[test]
+fn a_name_that_a_quantifier_hides_counts_nothing() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param N: u64 = 2;\nmodel { constraint N >= 2; }\nshared y: u64 = 0;\nproc p[i in 0..N] { let mut n: u64 = 5; n = 0; store y = 1; }\n\
+        invariant never: y == 0 || (forall N in 0..1 { exists k in 0..N { p[k].n == N } });\ninvariant bare: forall N in 0..1 { exists k in 0..N { p[k].n == N } };\n";
+    let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
+    let _alone = super::alone();
+    super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let answer = super::answered(&program, 60_000_000);
+    super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+    println!("{answer:?}");
+    assert!(answer.is_ok_and(|all| all.iter().all(Option::is_none)));
+}
+
+/// An assertion may say that every member of a range is fine, and what follows may rest on it.
+#[test]
+fn an_assertion_about_every_member_still_counts() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param N: u64 = 2;\nshared y: u64 = 0;\nproc p { let v: u64 = 3; assert!((0..N).all(|j| j < N)); store y = v; }\ninvariant few: y <= 3;\n";
+    let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
+    let _alone = super::alone();
+    assert_eq!(super::answered(&program, 60_000_000), Ok(vec![Some(super::Limits { pinned: false, given: [false, false] })]));
+}
+
+/// Another process may see what a step wrote before the same step panics, so a claim that is false
+/// just then is proved only up to the first panic.
+#[test]
+fn a_write_that_a_panic_follows_is_proved_given_that_panic() {
+    if !live_z3() {
+        return;
+    }
+    let given = |step: &str, claim: &str| {
+        let source = format!("shared y: u64 = 0;\nproc p {{ {step} }}\nproc q {{ let v: u64 = load y; }}\ninvariant even: {claim};\n");
+        let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
+        super::answered(&program, 60_000_000).unwrap().remove(0).map(|l| l.given)
+    };
+    let _alone = super::alone();
+    assert_eq!(given("store y = 1; assert!(1 > 2);", "y % 2 == 0"), Some([true, false]));
+    assert_eq!(given("store y = 1; let h: u8 = load y as u8; let k: u8 = h + 255; store y = 2;", "y % 2 == 0"), None);
+    assert_eq!(given("store y = 2; assert!(2 > 1);", "y % 2 == 0"), Some([false, false]));
+    assert_eq!(given("store y = 1; assert!(2 > 1);", "y % 2 == 0"), None);
+}

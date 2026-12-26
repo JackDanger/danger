@@ -94,8 +94,15 @@ impl Cover {
     pub fn stated(terms: &mut Terms, system: &System<'_>, view: &View, e: &Expr) -> Option<Cover> {
         let (range, number, inner) = quantifier(e, "all")?;
         let ExprKind::Range(from, to, false) = &*range.kind else { return None };
+        let taken = |name: &String| view.globals.contains_key(name) || system.world.constants.contains_key(name) || system.world.procs.iter().any(|p| p.name == *name);
+        if taken(number) {
+            return None;
+        }
         let (from, to) = (word(terms, system, view, from)?, word(terms, system, view, to)?);
         let (domain, member, body) = quantifier(inner, "any")?;
+        if taken(member) {
+            return None;
+        }
         let set = match &*domain.kind {
             ExprKind::Name(name) => system.world.procs.iter().position(|p| p.name == *name)?,
             ExprKind::Range(..) => process(body, &|e| matches!(&*e.kind, ExprKind::Name(n) if n == member)).and_then(|name| system.world.procs.iter().position(|p| p.name == name))?,

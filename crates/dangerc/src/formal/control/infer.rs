@@ -24,7 +24,7 @@ use super::saved::written::{self, Names};
 use super::saved;
 use super::solver::{Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
-use super::syntax::{expression, Result as Parsed};
+use super::syntax::{expression, Expr, ExprKind, Result as Parsed};
 use super::term::{Env, Known, Memo, Scalar, Sort, Terms, Value, T};
 use crate::ast::Tokens;
 
@@ -130,42 +130,80 @@ pub struct Case {
 /// What a claim says of `state`, and where evaluating it overflows.
 struct Claim {
     holds: T,
+    /// Those that a proof must rule out or assume away.
     overflows: Vec<Site>,
+    /// Those after which it already says nothing.
+    spared: Vec<Site>,
     /// The arbitrary members it speaks of, and whether it says that something exists in a range.
     /// Those of an assumption are the ones that it says exist.
     members: Vec<T>,
     sought: bool,
 }
 
-fn claim(system: &System<'_>, terms: &mut Terms, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, again: Vec<T>) -> Parsed<Claim> {
-    let mut e = Eval::new(&system.world, terms, state.clone());
-    e.old = old.cloned();
+/// `on` is a state, and for a step the one before it.
+fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>), goal: &Goal<'_>, reading: Reading, overflow: Overflow, again: Vec<T>) -> Parsed<Claim> {
+    let mut e = Eval::new(&system.world, terms, on.0.clone());
+    e.old = on.1.cloned();
     e.reading = reading;
     e.again = again.into();
-    let v = e.tokens(goal.expr, goal.line)?;
+    let assumed = matches!(e.reading, Reading::Assume(_));
+    e.lenient = !assumed && !goal.helper && overflow == Overflow::Excluded && quantifiers(goal) > 0;
+    let v = e.predicate(goal.expr, goal.line)?;
     let holds = e.truth(v, goal.line)?;
-    let (overflows, panics): (Vec<Site>, Vec<Site>) =
+    let (mut overflows, mut panics): (Vec<Site>, Vec<Site>) =
         std::mem::take(&mut e.sites).into_iter().partition(|s| s.kind == Kind::Overflow);
+    let mut spared = std::mem::take(&mut e.spared);
+    let (over, fails): (Vec<Site>, Vec<Site>) = std::mem::take(&mut e.risks).into_iter().partition(|s| s.kind == Kind::Overflow);
+    if e.lenient { spared.extend(over) } else { overflows.extend(over) }
+    panics.extend(fails);
     let mut all = vec![holds];
-    for s in panics {
-        all.push(e.terms.not(s.when));
+    if !assumed || flat(goal) {
+        for s in panics {
+            all.push(e.terms.not(s.when));
+        }
     }
     let (members, sought) = (std::mem::take(&mut e.members), e.sought);
-    Ok(Claim { holds: e.terms.and(&all), overflows, members, sought })
+    Ok(Claim { holds: e.terms.and(&all), overflows, spared, members, sought })
+}
+
+fn quantifiers(goal: &Goal<'_>) -> usize {
+    goal.expr.iter().filter(|t| matches!(t.text.as_str(), "forall" | "exists" | "all" | "any")).count()
+}
+
+/// Whether every quantifier of `goal` is a `forall` that must be true for the goal to be. Then a true
+/// goal evaluates each member of each range. Any other may stop before a member whose evaluation
+/// panics, so that none does is no part of what the goal says.
+fn flat(goal: &Goal<'_>) -> bool {
+    fn needed(e: &Expr) -> usize {
+        match &*e.kind {
+            ExprKind::Binary(op, a, b) if op == "&&" => needed(a) + needed(b),
+            ExprKind::Block(b) if b.stmts.is_empty() => b.value.as_ref().map_or(0, needed),
+            ExprKind::Method(_, name, args) if name == "all" => match args.first().map(|a| &*a.kind) {
+                Some(ExprKind::Closure(_, body)) => 1 + needed(body),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+    let all = quantifiers(goal);
+    all == 0 || expression(goal.expr, goal.line).is_ok_and(|e| needed(&e) == all)
 }
 
 /// Why `goal` says nothing about the states of `system`.
 pub fn meaning(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Result<(), String> {
     for state in [&system.state, &system.init] {
-        claim(system, terms, state, None, goal, Reading::Claim(Vec::new()), Vec::new()).map_err(|r| r.what)?;
+        claim(system, terms, (state, None), goal, Reading::Claim(Vec::new()), Overflow::Wraps, Vec::new()).map_err(|r| r.what)?;
     }
-    claim(system, terms, &system.state, None, goal, Reading::Assume(Vec::new()), Vec::new()).map(drop).map_err(|r| r.what)
+    claim(system, terms, (&system.state, None), goal, Reading::Assume(Vec::new()), Overflow::Wraps, Vec::new()).map(drop).map_err(|r| r.what)
 }
 
 /// A real run to a state that contradicts `goal`, if a small one does.
 pub fn contradicted(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Option<Run> {
-    let says = claim(system, terms, &system.state, None, goal, Reading::Seen, Vec::new()).ok()?;
-    let bad = terms.not(says.holds);
+    let says = claim(system, terms, (&system.state, None), goal, Reading::Seen, Overflow::Wraps, Vec::new()).ok()?;
+    let mut either: Vec<T> = says.overflows.iter().map(|s| s.when).collect();
+    either.push(says.holds);
+    let fine = terms.or(&either);
+    let bad = terms.not(fine);
     run::reach(terms, system, &Names::new(system), bad)
 }
 
@@ -420,7 +458,7 @@ impl Search<'_, '_> {
         let Ok(fact) = saved::Fact::parse(text) else { return Ok(false) };
         let goal = Goal { name: text, line: 1, expr: &fact.expr, step: false, helper: true };
         let system = self.system;
-        let Ok(says) = claim(system, &mut self.terms, &system.state, None, &goal, Reading::Seen, Vec::new()) else { return Ok(false) };
+        let Ok(says) = claim(system, &mut self.terms, (&system.state, None), &goal, Reading::Seen, Overflow::Wraps, Vec::new()) else { return Ok(false) };
         let mut all = vec![says.holds];
         for site in &says.overflows {
             all.push(self.terms.not(site.when));
@@ -483,9 +521,10 @@ impl Search<'_, '_> {
             let mut stated = Vec::new();
             for (g, goal) in self.goals.iter().enumerate() {
                 let old = (!goal.helper).then_some(&pre);
-                let mut c = self.stated_by(&step.next, old, goal, Reading::Claim(Vec::new()), Vec::new())?;
+                let mut c = self.stated_by(&step.next, old, goal, Reading::Claim(Vec::new()), overflow, Vec::new())?;
                 if let Some(kept) = self.covers[g].as_ref().and_then(|c| c.kept(&mut self.terms, system, &before, &after, fresh[0])) {
-                    c.holds = implied[g].map_or(kept, |implied| self.terms.or(&[kept, implied]));
+                    let any: Vec<T> = [kept].into_iter().chain(implied[g]).chain(c.spared.iter().map(|s| s.when)).collect();
+                    c.holds = self.terms.or(&any);
                 }
                 stated.push(c);
             }
@@ -512,7 +551,7 @@ impl Search<'_, '_> {
                 known.push(if goal.step {
                     None
                 } else {
-                    match claim(system, &mut self.terms, &pre, None, goal, Reading::Assume(at.clone()), Vec::new()) {
+                    match claim(system, &mut self.terms, (&pre, None), goal, Reading::Assume(at.clone()), overflow, Vec::new()) {
                         Ok(c) => {
                             members.extend(c.members.into_iter().take(WITNESSES));
                             Some(count.map_or(c.holds, |count| self.terms.and(&[c.holds, count])))
@@ -531,12 +570,12 @@ impl Search<'_, '_> {
                 among.dedup();
                 for (c, goal) in stated.iter_mut().zip(self.goals).filter(|(c, _)| c.sought) {
                     let old = (!goal.helper).then_some(&pre);
-                    *c = self.stated_by(&step.next, old, goal, Reading::Claim(among.clone()), std::mem::take(&mut c.members))?;
+                    *c = self.stated_by(&step.next, old, goal, Reading::Claim(among.clone()), overflow, std::mem::take(&mut c.members))?;
                 }
             }
             let (mut claims, mut spilled) = (Vec::new(), Vec::new());
             for (c, goal) in stated.into_iter().zip(self.goals) {
-                claims.push(Some(self.exact(c, overflow, goal.helper, &mut given, &mut spilled)));
+                claims.push(Some(self.exact(c, overflow, goal, &mut given, &mut spilled)));
             }
             let (counts, tallies) = self.counted(pool, &after, &implied);
             let terms = &mut self.terms;
@@ -576,28 +615,28 @@ impl Search<'_, '_> {
     }
 
     /// What `goal` says of `state`. A helper fact without a meaning there does not hold.
-    fn stated_by(&mut self, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, again: Vec<T>) -> Result<Claim, Halt> {
-        match claim(self.system, &mut self.terms, state, old, goal, reading, again) {
+    fn stated_by(&mut self, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, overflow: Overflow, again: Vec<T>) -> Result<Claim, Halt> {
+        match claim(self.system, &mut self.terms, (state, old), goal, reading, overflow, again) {
             Ok(c) => Ok(c),
-            Err(_) if goal.helper => Ok(Claim { holds: self.terms.bool(false), overflows: Vec::new(), members: Vec::new(), sought: false }),
+            Err(_) if goal.helper => Ok(Claim { holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), members: Vec::new(), sought: false }),
             Err(refusal) => Err(refusal.into()),
         }
     }
 
-    /// A claim whose evaluation may overflow either assumes it does not, or must show it.
-    fn exact(&mut self, claim: Claim, overflow: Overflow, helper: bool, given: &mut Vec<T>, spilled: &mut Vec<Site>) -> T {
-        let mut all = vec![claim.holds];
-        for site in claim.overflows {
-            let fine = self.terms.not(site.when);
-            match overflow {
-                Overflow::Excluded if !helper => {
-                    given.push(fine);
-                    spilled.push(site);
-                }
-                _ => all.push(fine),
-            }
+    /// Only a claim without quantifiers is evaluated just as a run would, so only that may lend the
+    /// others that no state overflows in it. Of one with quantifiers each part already says nothing
+    /// once it overflows.
+    fn exact(&mut self, claim: Claim, overflow: Overflow, goal: &Goal<'_>, given: &mut Vec<T>, spilled: &mut Vec<Site>) -> T {
+        let over: Vec<T> = claim.overflows.iter().map(|s| s.when).collect();
+        let over = self.terms.or(&over);
+        let fine = self.terms.not(over);
+        spilled.extend(claim.spared);
+        if overflow == Overflow::Excluded && !goal.helper && quantifiers(goal) == 0 {
+            spilled.extend(claim.overflows);
+            given.push(fine);
+            return claim.holds;
         }
-        self.terms.and(&all)
+        self.terms.and(&[claim.holds, fine])
     }
 
     fn start(&mut self, pool: &[Fact], overflow: Overflow) -> Result<Case, Halt> {
@@ -612,14 +651,14 @@ impl Search<'_, '_> {
             claims.push(if goal.step {
                 None
             } else {
-                let mut c = self.stated_by(&system.init, None, goal, Reading::Claim(Vec::new()), Vec::new())?;
+                let mut c = self.stated_by(&system.init, None, goal, Reading::Claim(Vec::new()), overflow, Vec::new())?;
                 if c.sought {
                     let mut among = self.terms.indexes(&[c.holds]);
                     among.extend(&c.members);
                     among.extend([self.terms.bv(64, 0), self.terms.bv(64, 1)]);
-                    c = self.stated_by(&system.init, None, goal, Reading::Claim(among), c.members)?;
+                    c = self.stated_by(&system.init, None, goal, Reading::Claim(among), overflow, c.members)?;
                 }
-                Some(self.exact(c, overflow, goal.helper, &mut given, &mut spilled))
+                Some(self.exact(c, overflow, goal, &mut given, &mut spilled))
             });
         }
         let after = view(&self.terms, &system.init);

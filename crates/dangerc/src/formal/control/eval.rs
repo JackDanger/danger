@@ -26,6 +26,7 @@ pub enum Ty {
 
 /// How many values of a range a claim about a reached state is tried at.
 const SEEN: u64 = 8;
+const INEXACT: &str = "a quantifier over a range whose bounds are not literals, or over a set with a symbolic size, where its value has to be exact";
 const UNWRITTEN: &str = "a value whose integer type is not written: annotate its `let`";
 
 #[derive(Clone, Debug)]
@@ -176,7 +177,24 @@ pub struct Eval<'w> {
     skip: T,
     returned: T,
     value: Val,
+    /// Whether what it reads now makes a predicate more true, or less. Nothing says so outside a
+    /// predicate: there a value must be exact.
     positive: Option<bool>,
+    /// Whether it reads a predicate, and not what a program does.
+    stated: bool,
+    /// Whether a part of a claim that overflows makes the claim say nothing, instead of leaving the
+    /// overflow in `sites`. A run ends there, or stops before it for a reason of its own.
+    pub lenient: bool,
+    /// The overflows that `lenient` took out of `sites`.
+    pub spared: Vec<Site>,
+    /// What may fail in a claim where only an inexact quantifier says that a run does not get there.
+    pub risks: Vec<Site>,
+    /// The part of `path` that is exact.
+    sure: Vec<T>,
+    /// How many quantifiers so far may have missed something.
+    hazy: usize,
+    /// Whether only what may fail counts, and the value does not.
+    probing: bool,
     /// How many arbitrary processes the predicate read so far relates.
     depth: usize,
 }
@@ -261,19 +279,49 @@ impl<'w> Eval<'w> {
             skip: no,
             returned: no,
             value: Val::Never,
-            positive: Some(true),
+            positive: None,
+            stated: false,
+            lenient: false,
+            spared: Vec::new(),
+            risks: Vec::new(),
+            sure: Vec::new(),
+            hazy: 0,
+            probing: false,
             depth: 0,
         }
     }
 
     fn site(&mut self, when: T, line: u32, kind: Kind) {
+        let fails = when;
         let mut all = self.path.clone();
         all.push(when);
         let when = self.terms.and(&all);
-        if self.terms.as_bool(when) != Some(false) {
-            let kind = if self.ghost && kind == Kind::Panic { Kind::Ghost } else { kind };
+        let kind = if self.ghost && kind == Kind::Panic { Kind::Ghost } else { kind };
+        if self.stated && (self.probing || self.sure.len() < self.path.len()) {
+            let mut sure = self.sure.clone();
+            sure.push(fails);
+            let when = self.terms.and(&sure);
+            if self.terms.as_bool(when) != Some(false) {
+                self.risks.push(Site { when, line, kind });
+            }
+        }
+        if !self.probing && self.terms.as_bool(when) != Some(false) {
             self.sites.push(Site { when, line, kind });
         }
+    }
+
+    /// Evaluates what a run gets to only if `cond` holds, which is `exact` or may be so for another
+    /// reason.
+    fn under<X>(&mut self, cond: T, exact: bool, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+        let (path, sure) = (self.path.len(), self.sure.len());
+        self.path.push(cond);
+        if exact {
+            self.sure.push(cond);
+        }
+        let out = run(self);
+        self.path.truncate(path);
+        self.sure.truncate(sure);
+        out
     }
 
     pub fn require(&mut self, holds: T, line: u32) {
@@ -811,6 +859,9 @@ impl<'w> Eval<'w> {
     /// `op` on every pair of the literals that the operands may be.
     fn each(&mut self, op: &str, a: Val, b: Val, line: u32) -> Result<Val> {
         let (a, b) = (self.options(a), self.options(b));
+        if matches!(op, "<<" | ">>") && b.iter().any(|(_, by)| *by >= 8) {
+            return refuse(line, UNWRITTEN);
+        }
         let (mut holds, mut numbers) = (Vec::new(), Vec::new());
         for (p, x) in &a {
             for (q, y) in &b {
@@ -1106,6 +1157,12 @@ impl<'w> Eval<'w> {
         self.typed(&e, ty)
     }
 
+    /// Reads a predicate, whose quantifiers may err on the safe side.
+    pub fn predicate(&mut self, tokens: &[Token], line: u32) -> Result<Val> {
+        (self.positive, self.stated) = (Some(true), true);
+        self.tokens(tokens, line)
+    }
+
     pub fn tokens(&mut self, tokens: &[Token], line: u32) -> Result<Val> {
         let e = expression(tokens, line)?;
         self.expr(&e)
@@ -1129,7 +1186,40 @@ impl<'w> Eval<'w> {
         out
     }
 
+    /// The value of `e`. Only a part whose truth can but help the whole, or only hurt it, keeps the
+    /// side on which a quantifier may err. Everywhere else a quantifier is exact or refused.
     pub fn expr(&mut self, e: &Expr) -> Result<Val> {
+        use ExprKind as Is;
+        let helps = match &*e.kind {
+            Is::Unary(op, _) => matches!(op, '&' | '*' | '!'),
+            Is::Binary(op, ..) => op == "&&" || op == "||",
+            Is::Method(_, name, _) => name == "all" || name == "any",
+            Is::If(..) | Is::Match(..) | Is::Block(_) => true,
+            Is::Int(..) | Is::Bool(_) | Is::Text(_) | Is::Name(_) | Is::Assign(..) | Is::Cast(..) | Is::Call(..) => false,
+            Is::Field(..) | Is::Index(..) | Is::Array(_) | Is::Repeat(..) | Is::Tuple(_) | Is::Struct(..) | Is::Range(..) => false,
+            Is::Closure(..) | Is::For(..) | Is::While(..) | Is::Loop(_) | Is::Break | Is::Continue | Is::Return(_) => false,
+            Is::Macro(..) => false,
+        };
+        let from = self.sites.len();
+        let v = if helps { self.value_of(e)? } else { self.unsigned(|s| s.value_of(e))? };
+        let (true, Some(positive), Val::Bool(holds)) = (self.lenient, self.positive, &v) else { return Ok(v) };
+        let (over, rest): (Vec<Site>, Vec<Site>) = self.sites.drain(from..).partition(|s| s.kind == Kind::Overflow);
+        self.sites.extend(rest);
+        if over.is_empty() {
+            return Ok(v);
+        }
+        let mut any: Vec<T> = over.iter().map(|s| s.when).collect();
+        self.spared.extend(over);
+        if positive {
+            any.push(*holds);
+            return Ok(Val::Bool(self.terms.or(&any)));
+        }
+        let any = self.terms.or(&any);
+        let fine = self.terms.not(any);
+        Ok(Val::Bool(self.terms.and(&[*holds, fine])))
+    }
+
+    fn value_of(&mut self, e: &Expr) -> Result<Val> {
         let line = e.line;
         match &*e.kind {
             ExprKind::Int(n, None) => Ok(Val::Lit(*n)),
@@ -1170,16 +1260,14 @@ impl<'w> Eval<'w> {
                 _ => refuse(line, "`-` on this value"),
             },
             ExprKind::Binary(op, a, b) if op == "&&" || op == "||" => {
+                let hazy = self.hazy;
                 let a = self.expr(a)?;
                 let a = self.truth(a, line)?;
                 let runs = if op == "&&" { a } else { self.terms.not(a) };
-                if self.terms.as_bool(runs) == Some(false) {
+                if self.hazy == hazy && self.terms.as_bool(runs) == Some(false) {
                     return Ok(Val::Bool(a));
                 }
-                self.path.push(runs);
-                let b = self.expr(b);
-                self.path.pop();
-                let b = b?;
+                let b = self.under(runs, self.hazy == hazy, |s| s.expr(b))?;
                 let b = self.truth(b, line)?;
                 Ok(Val::Bool(if op == "&&" { self.terms.and(&[a, b]) } else { self.terms.or(&[a, b]) }))
             }
@@ -1374,7 +1462,7 @@ impl<'w> Eval<'w> {
         let mut fits = self.fits(pattern, on, &mut bound, line)?;
         if let Some(guard) = guard {
             self.scopes.push(bound.clone());
-            let g = self.unsigned(|s| s.expr(guard));
+            let g = self.under(fits, true, |s| s.unsigned(|s| s.expr(guard)));
             self.scopes.pop();
             let g = g?;
             let g = self.truth(g, line)?;
@@ -1442,10 +1530,7 @@ impl<'w> Eval<'w> {
             None => {}
         }
         let before = (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.value.clone());
-        self.path.push(cond);
-        let a = then(self);
-        self.path.pop();
-        let a = a?;
+        let a = self.under(cond, true, then)?;
         let after = (
             std::mem::replace(&mut self.state, before.0),
             std::mem::replace(&mut self.scopes, before.1),
@@ -1455,10 +1540,7 @@ impl<'w> Eval<'w> {
             std::mem::replace(&mut self.value, before.5),
         );
         let not = self.terms.not(cond);
-        self.path.push(not);
-        let b = otherwise(self);
-        self.path.pop();
-        let b = b?;
+        let b = self.under(not, true, otherwise)?;
         let other = std::mem::take(&mut self.state);
         self.state = self.merge_state(cond, after.0, other, line)?;
         let others = std::mem::take(&mut self.scopes);
@@ -1546,7 +1628,7 @@ impl<'w> Eval<'w> {
                 Item::Let { line, .. } => *line,
                 Item::Expr(e) => e.line,
             };
-            self.when_active(line, &mut |s| match item {
+            self.when_active(line, &mut |s| s.unsigned(|s| match item {
                 Item::Let { name, ty, value, .. } => {
                     let ty = ty.as_ref().map(|t| parse_ty(&render(t)));
                     let v = match (value, &ty) {
@@ -1559,7 +1641,7 @@ impl<'w> Eval<'w> {
                     Ok(())
                 }
                 Item::Expr(e) => s.expr(e).map(|_| ()),
-            })?;
+            }))?;
         }
         let Some(value) = &b.value else {
             let left = self.terms.or(&[self.stop, self.skip, self.returned]);
@@ -1810,10 +1892,13 @@ impl<'w> Eval<'w> {
         };
         if let Some((set, as_process)) = set {
             let symbolic = self.world.procs[set].symbolic;
-            let Some(positive) = self.positive else { return refuse(line, "a quantifier whose polarity is unclear") };
-            if symbolic && matches!(self.reading, Reading::Assume(_)) && all != positive {
-                return Ok(Val::Bool(self.terms.fresh("quantifier", BOOL)));
+            if symbolic {
+                let Some(positive) = self.positive.filter(|_| self.stated) else { return refuse(line, INEXACT) };
+                if matches!(self.reading, Reading::Assume(_)) && all != positive {
+                    return Ok(Val::Bool(self.terms.fresh("quantifier", BOOL)));
+                }
             }
+            let (path, sure) = (self.path.len(), self.sure.len());
             let before = std::mem::take(&mut self.depth);
             let mut inner = 0;
             for k in 0..self.state.slots.len() {
@@ -1823,15 +1908,29 @@ impl<'w> Eval<'w> {
                 }
                 let (exists, index) = (slot.exists, slot.index);
                 let v = if as_process { Val::Proc(k) } else { Val::Int { signed: false, t: index } };
-                self.path.push(exists);
                 self.depth = 0;
-                let v = self.applied(var, v, body, None);
+                let hazy = self.hazy;
+                let v = self.under(exists, true, |s| {
+                    let v = s.applied(var, v, body, None)?;
+                    s.truth(v, line)
+                });
                 inner = inner.max(self.depth);
-                self.path.pop();
-                let v = v?;
-                let v = self.truth(v, line)?;
+                let v = match v {
+                    Ok(v) => v,
+                    Err(refusal) => {
+                        self.path.truncate(path);
+                        self.sure.truncate(sure);
+                        return Err(refusal);
+                    }
+                };
+                if !symbolic {
+                    self.goes_on(all, v, self.hazy == hazy);
+                }
                 parts.push(if all { self.terms.implies(exists, v) } else { self.terms.and(&[exists, v]) });
             }
+            self.path.truncate(path);
+            self.sure.truncate(sure);
+            self.hazy += usize::from(symbolic);
             self.depth = before + inner + usize::from(symbolic);
             if self.depth > 2 && !matches!(self.reading, Reading::Assume(_)) {
                 return refuse(line, "a claim that relates more than two processes of sets with a symbolic size");
@@ -1843,20 +1942,33 @@ impl<'w> Eval<'w> {
         if let (Some(a), Some(b)) = (self.terms.as_bv(lo), self.terms.as_bv(hi)) {
             let b = b + u64::from(inclusive);
             if b.saturating_sub(a) <= 256 {
+                let (path, sure) = (self.path.len(), self.sure.len());
                 for n in a..b {
                     let v = Val::Int { signed, t: self.terms.bv(w, n) };
-                    let v = self.applied(var, v, body, None)?;
-                    let v = self.truth(v, line)?;
+                    let hazy = self.hazy;
+                    let v = self.applied(var, v, body, None).and_then(|v| self.truth(v, line));
+                    let Ok(v) = v else {
+                        self.path.truncate(path);
+                        self.sure.truncate(sure);
+                        return v.map(Val::Bool);
+                    };
+                    self.goes_on(all, v, self.hazy == hazy);
                     parts.push(v);
                 }
+                self.path.truncate(path);
+                self.sure.truncate(sure);
                 return Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }));
             }
         }
-        let Some(positive) = self.positive else { return refuse(line, "a quantifier whose polarity is unclear") };
+        let Some(positive) = self.positive else { return refuse(line, INEXACT) };
         let skolem = match self.reading {
             Reading::Claim(_) | Reading::Seen => all == positive,
             Reading::Assume(_) => all != positive,
         };
+        if !skolem && !self.stated {
+            return refuse(line, INEXACT);
+        }
+        self.hazy += 1;
         let at: Vec<T> = if skolem {
             let kept = if self.seeking == 0 { self.again.pop_front() } else { None };
             let member = kept.unwrap_or_else(|| self.terms.fresh(var, Sort::Scalar(Scalar::Bv(w))));
@@ -1888,9 +2000,7 @@ impl<'w> Eval<'w> {
             let above = self.terms.cmp(le, lo, t);
             let below = self.terms.cmp(if inclusive { le } else { lt }, t, hi);
             let inside = self.terms.and(&[above, below]);
-            self.path.push(inside);
-            let v = self.applied(var, Val::Int { signed, t }, body, None);
-            self.path.pop();
+            let v = self.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None));
             if v.is_err() {
                 self.seeking -= usize::from(!skolem);
             }
@@ -1898,8 +2008,31 @@ impl<'w> Eval<'w> {
             let v = self.truth(v, line)?;
             parts.push(if all { self.terms.implies(inside, v) } else { self.terms.and(&[inside, v]) });
         }
+        if !skolem && matches!(self.reading, Reading::Claim(_)) {
+            let t = self.terms.fresh(var, Sort::Scalar(Scalar::Bv(w)));
+            let above = self.terms.cmp(le, lo, t);
+            let below = self.terms.cmp(if inclusive { le } else { lt }, t, hi);
+            let inside = self.terms.and(&[above, below]);
+            let around = std::mem::replace(&mut self.probing, true);
+            let v = self.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None));
+            self.probing = around;
+            if let Err(refusal) = v {
+                self.seeking -= 1;
+                return Err(refusal);
+            }
+        }
         self.seeking -= usize::from(!skolem);
         Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
+    }
+
+    /// A run tries the next member only if the last one, of which the body says `v`, does not settle
+    /// the quantifier.
+    fn goes_on(&mut self, all: bool, v: T, exact: bool) {
+        let on = if all { v } else { self.terms.not(v) };
+        self.path.push(on);
+        if exact {
+            self.sure.push(on);
+        }
     }
 
     /// The process set that `body` indexes by exactly `var`, if any.
@@ -1965,7 +2098,12 @@ impl<'w> Eval<'w> {
     }
 
     /// A statement with no interleaving point. At the outer level a `let` writes a process local.
+    /// What it writes may be read in any way later, so a quantifier in it must be exact.
     pub fn structured(&mut self, s: &Stmt, outer: bool, types: &BTreeMap<String, Ty>) -> Result<()> {
+        self.unsigned(|e| e.statement(s, outer, types))
+    }
+
+    fn statement(&mut self, s: &Stmt, outer: bool, types: &BTreeMap<String, Ty>) -> Result<()> {
         let line = s.line;
         match &s.kind {
             StmtKind::Let { name, aux: true, rhs: Rhs::Expr(e), .. } => {
@@ -2062,7 +2200,7 @@ impl<'w> Eval<'w> {
         let mut fits = self.fits(pattern, on, &mut bound, line)?;
         if let Some(guard) = guard {
             self.scopes.push(bound.clone());
-            let g = self.expr(guard);
+            let g = self.under(fits, true, |s| s.expr(guard));
             self.scopes.pop();
             let g = g?;
             let g = self.truth(g, line)?;

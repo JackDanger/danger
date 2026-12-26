@@ -174,6 +174,8 @@ Read the scope in the message before relying on a proof.
   and keeps what holds for every size.
 - `up to the first integer overflow` leaves overflow unproved at the lines
   it lists. `up to the first panic` does the same for panics.
+  A step that writes and then panics leaves its write for others to see. A claim
+  that is false just then is proved only up to that panic.
 - An access weaker than `seqcst` outside a mutex returns an arbitrary value.
   A proof that survives this holds under the weaker orderings. A claim that
   reads such a word directly is refused.
@@ -214,6 +216,11 @@ processes, unwinding, contracts and a claim over more than two processes of a
 set of unknown size. A refusal proves nothing. For an `exists` over a range
 whose bounds are not literals, the proof tries the cells that the step and the
 state before it name.
+
+Outside a claim, `any`, `all`, `exists` and `forall` need a range with literal
+bounds. `assert!` may also say that `all` of any range hold. In a claim, join
+such a quantifier to the rest with `&&`, `||`, `!`, or in a branch of `if`. Do not
+compare or cast it, or name it with `let`.
 
 Several claims are proved together, and may rest on each other. If that takes too
 much, each gets an equal part of the work. A claim that needs no helper fact is
