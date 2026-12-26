@@ -24,7 +24,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("chrono-tz", &["0.10.4"]),
     ("clap_builder", &["4.5.60", "4.6.0", "4.6.7"]),
     ("cmov", &["0.5.4"]),
-    ("ctutils", &["0.4.2", "0.4.3"]),
     ("deadpool-postgres", &["0.14.2"]),
     ("der", &["0.7.10"]),
     ("deranged", &["0.5.8", "0.5.9"]),
@@ -1027,14 +1026,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "impl<T, const N: usize> CmovEq for [T; N]\nwhere\n    [T]: CmovEq,\n{\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        self.as_slice().cmovne(rhs, input, output);\n    }\n}",
                         "impl<T: CmovEq, const N: usize> CmovEq for [T; N] {\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        let mut i = 0;\n        while i < N {\n            self[i].cmovne(&rhs[i], input, output);\n            i += 1;\n        }\n    }\n}",
                     );
-            }
-        }
-        "ctutils" => {
-            if out.contains("self.as_slice().ct_eq(other.as_slice())") {
-                out = out.replace(
-                    "self.as_slice().ct_eq(other.as_slice())",
-                    "self.as_slice().ct_eq(&other.as_slice())",
-                );
             }
         }
         "der" => {
@@ -4363,8 +4354,8 @@ mod tests {
 
     #[test]
     fn a_patch_runs_only_on_the_package_it_names() {
-        let text = "self.as_slice().ct_eq(other.as_slice())";
-        assert_eq!(apply("ctutils", text), "self.as_slice().ct_eq(&other.as_slice())");
+        let text = "TIMEZONES.get(s).cloned().ok_or(ParseError(()))";
+        assert_ne!(apply("chrono-tz", text), text);
         assert_eq!(apply("serde", text), text);
     }
 
