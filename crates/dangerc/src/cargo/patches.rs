@@ -1814,28 +1814,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "        let mut a = A::default();\n        let mut b = B::default();\n        for r in self {\n            match r {\n                Ok(v) => a.extend(core::iter::once(v)),\n                Err(v) => b.extend(core::iter::once(v)),\n            }\n        }\n        (a, b)",
                 );
             }
-            if out.contains("Some(vals[0..k].to_vec())") {
-                out = out.replace(
-                    "Some(vals[0..k].to_vec())",
-                    "Some((0..k).map(|i| vals[i].clone()).collect())",
-                );
-            }
-            if out.contains("impl<A> DoubleEndedIterator for RepeatN<A>") {
-                out = out.replace(
-                    "    #[inline]\n    fn rfold<B, F>(self, init: B, f: F) -> B\n    where\n        F: FnMut(B, Self::Item) -> B,\n    {\n        self.fold(init, f)\n    }\n",
-                    "",
-                );
-            }
-            if out.contains("impl<T, U> DoubleEndedIterator for ZipLongest<T, U>") {
-                if let (Some(i1), Some(i2)) = (
-                    out.find("    fn rfold<B, F>"),
-                    out.find("}\n\nimpl<T, U> ExactSizeIterator"),
-                ) {
-                    if i1 < i2 {
-                        out.replace_range(i1..i2, "");
-                    }
-                }
-            }
         }
         "litemap" => {
             if out.contains("pub trait StoreSlice<K: ?Sized, V: ?Sized>: Store<K, V> {") {
@@ -2323,12 +2301,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("pub(crate) const fn checked_nth_prev_occurrence(", "pub(crate) fn checked_nth_prev_occurrence(");
             }
             if out.contains("validate_version!(VERSION);") {
-                out = out
-                    .replace("validate_version!(VERSION);", "debug_assert!(VERSION <= 2);")
-                    .replace(
-                        "let items = format_items.collect::<Result<Box<_>, _>>()?;",
-                        "let items = format_items.collect::<Result<alloc::vec::Vec<_>, _>>()?.into_boxed_slice();",
-                    );
+                out = out.replace("validate_version!(VERSION);", "debug_assert!(VERSION <= 2);");
             }
             if out.contains("fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        items.as_slice().into()\n    }") {
                 out = out.replace(
