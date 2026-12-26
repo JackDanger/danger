@@ -1,9 +1,14 @@
 //! Short, command-specific help. These pages also work without Cargo, a
 //! manifest, a cache directory, or access to the build host.
 
+/// The language on one page: a model that `danger test` passes.
+pub(crate) const LANGUAGE: &str = include_str!("language.dg");
+
 const OVERVIEW: &str = "Compile Rust, Go and Rattle programs and check concurrent Danger models.
 
 Usage: danger [+TOOLCHAIN] <COMMAND> [OPTIONS]
+
+Agents: run danger help agents, then danger help language.
 
 Start here
   new        Create a Cargo project, a Rattle program (--rattle), or a .dg model (--model)
@@ -34,7 +39,12 @@ Try it
   danger example counter -o counter.dg
   danger check counter.dg --variant racy
 
-Use danger help <COMMAND> for options or danger help backends for setup.
+Help topics
+  danger help agents     How an agent uses Danger, and what each answer means
+  danger help language   The .dg language on one page
+  danger help backends   Compilers and their setup
+
+Use danger help <COMMAND> for options.
 Use danger --version to see the installed version and platform.";
 
 const AUDIT: &str = "Break a .dg model on purpose and report each break no claim notices.
@@ -413,6 +423,8 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "test" => TEST,
         "audit" => AUDIT,
         "backends" => BACKENDS,
+        "language" | "syntax" => LANGUAGE.trim_end(),
+        "agents" | "agent" => include_str!("../../../../AGENTS.md").trim_end(),
         "demo" => "See a lost update in the bundled counter model.\n\nUsage: danger demo [--trace | --source]\n\n  --trace    Show the complete failing schedule\n  --source   Print the exact .dg source without compiling it\n\nThe demo succeeds when the atomic variant passes and the racy one fails.",
         "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",
         "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks the runtime and tools for the current project. Rattle projects\nrequire Rattle. For Cargo, use --backend rattle to require that compiler\nor --backend rustc for Rust. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",

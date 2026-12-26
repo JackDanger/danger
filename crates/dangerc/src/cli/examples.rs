@@ -55,14 +55,25 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
                 "gzippy_ring" => "A bounded ring for parallel compression",
                 "mpmc_queue" => "A queue with multiple producers and consumers",
                 "paxos" => "Agreement in single-decree Paxos",
+                "even" => "The smallest proof: a byte that stays even",
+                "lemma_decomposition" => "A claim that needs a helper lemma",
+                "postgres_fastpath" => "PostgreSQL's fast-path locks",
+                "postgres_group" => "PostgreSQL's group locking",
+                "postgres_lmgr" => "PostgreSQL's lock manager",
+                "postgres_releaseprocess" => "PostgreSQL's release of every lock when a process exits",
+                "quorum_ack" => "Late replies, replayed from a log with --trace",
+                "s3_cleanup" => "A sweep that goes on after a failure",
+                "stale_generation" => "A late release of a lock, replayed from a log",
+                "three_counters" => "A search too large for memory (16 million states)",
+                "two_phase_commit" => "All commit or all abort, proved with lemmas about messages",
                 "termination" => "Distributed termination detection",
                 "unwind_linear" => "Linear resources during unwinding (experimental)",
                 "unwind_worker" => "Worker panics and unwinding (experimental)",
                 _ => "",
             };
-            println!("  {name:<20} {description}");
+            println!("  {name:<24} {description}");
         }
-        println!("\nSave and test a model\n  danger example counter -o counter.dg\n  danger test counter.dg");
+        println!("\nSave and test a model\n  danger example counter -o counter.dg\n  danger test counter.dg\n\nThe language on one page\n  danger help language");
         return Ok(());
     };
     let file = find(&name.to_string_lossy())?;

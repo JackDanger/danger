@@ -1,0 +1,59 @@
+// The .dg language on one page. This file is a model that passes `danger test`.
+// Everything not shown here is ordinary Rust: types, functions, closures, match, for, assert!.
+
+param JOBS: u64 = 1_000;                  // the native value
+model { JOBS = 2; }                       // the small value that is checked
+variant forgets_lock;                     // a bug to switch on: --variant forgets_lock
+
+#[derive(Clone, Copy, PartialEq)]
+enum Msg { Job(u64), Stop }
+
+shared total: Mutex<u64> = 0;             // only `lock` reaches it
+shared finished: u64 = 0;                 // an integer or bool is atomic
+shared claimed: bool = false;
+shared slots: [u64; 2] = [0; 2];
+aux taken: u64 = 0;                       // for checking only, not in the native build
+
+proc worker[i in 0..2] mailbox<Msg> {     // two processes: worker[0] and worker[1]
+    let mut mine: u64 = 0;                // a claim can read it as worker[0].mine
+    loop {
+        receive {                         // waits for a message that an arm takes
+            Msg::Job(n) => {
+                lock t = total { *t += n; }            // t is &mut u64 inside the block
+                mine += n;
+                aux { taken += 1; }
+            }
+            Msg::Stop => { break; }
+        }
+    }
+    store slots[i] = mine;
+    let before: u64 = fetch finished += 1;             // returns the old value
+    if before == 0 && (cas claimed: false => true).is_ok() { log!("worker {i} was first"); }
+}
+
+proc boss {
+    for n in 0..JOBS {
+        let to: usize = choose(0..2);                  // the checker tries every value
+        send to worker[to]: Msg::Job(1);
+    }
+    for w in 0..2 { send to worker[w]: Msg::Stop; }
+    let done: u64 = load finished until |v| v == 2;    // waits. load@acquire sets an ordering
+    label joined;                                      // a claim can ask boss[0].at(joined)
+    if forgets_lock { store claimed = false; }
+}
+
+// Claims. panic, overflow, deadlock and leak are checked without being written.
+invariant nothing_lost: !boss[0].at(joined) || slots[0] + slots[1] == JOBS && *total == JOBS;
+invariant first_is_recorded: !(boss[0].done() && worker[0].done() && worker[1].done()) || claimed;
+invariant each_counts_its_own: forall w in 0..2 { worker[w].mine <= JOBS };
+transition finished_only_grows: old.finished <= finished;
+property boss_finishes: eventually boss[0].done();     // also: always eventually P, P leads_to Q
+lemma taken_is_bounded: taken <= JOBS;                 // a claim that helps to prove the others
+
+// What `danger test` expects. A variant that breaks a claim shows that the claim works.
+expect [] => pass;
+expect [forgets_lock] => violates first_is_recorded;
+
+// Locks taken inside one another need levels, and an inner lock has the lower level:
+//   shared outer: Mutex<u8> level 2 = 0;    shared inner: Mutex<u8> level 1 = 0;
+// To leave a claim open on purpose, say why:  accept NAME: "REASON";

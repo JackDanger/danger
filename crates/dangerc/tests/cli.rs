@@ -187,6 +187,21 @@ fn doctor_explains_optional_tools_and_does_not_connect_or_echo_commands() {
 }
 
 #[test]
+fn the_language_page_is_a_model_that_passes_and_whose_claims_miss_nothing() {
+    let p = Project::new("language-page");
+    let page = p.cmd().args(["help", "language"]).output().unwrap();
+    p.file("language.dg", &String::from_utf8(page.stdout).unwrap());
+    for command in ["test", "audit"] {
+        let run = p.cmd().args([command, "language.dg"]).output().unwrap();
+        assert!(run.status.success(), "{command}: {}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    }
+    let agents = p.cmd().args(["help", "agents"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&agents.stdout).contains("danger help language"));
+    let check = p.cmd().args(["check", "language.dg", "--json"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&check.stdout).contains(r#""next":["danger audit language.dg","danger prove language.dg"]"#));
+}
+
+#[test]
 fn examples_are_the_actual_demo_source_and_never_clobber_files() {
     let p = Project::new("example");
     let listing = stdout(p.run(&["example"]));

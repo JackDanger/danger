@@ -1,4 +1,7 @@
-# Agent Quickstart: Using Danger with Claude Code & Codex
+# Use Danger in your own project with an agent
+
+[AGENTS.md](../AGENTS.md) teaches an agent the commands and how to read their answers. This page has text to
+paste into your own project.
 
 In a Rust checkout, run `danger` to see the available checks. A bare `danger check` type-checks Rust when no models are present. With models under `src/` it explores their default cases. Use `danger test --json` to compare declared expectations, including fault cases.
 
@@ -10,7 +13,7 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
 
 ## Copy-paste prompt for Claude Code / Codex
 
-> Run `danger demo --source` (or `danger example mpmc_queue -o src/queue.dg`) to inspect `.dg` syntax. Then write a small, self-contained `.dg` model in `src/` for the concurrent handoff in `<file.rs>`. Keep `model { ... }` bounds small (2–3 threads/items), add an `invariant` stating the safety property, and add a `variant bug;` that deliberately breaks it. Iterate with `danger test src/<name>.dg --json` until `complete == true && failed == 0`, then summarize the failing counterexample, the fix, and any modeling assumptions.
+> Run `danger help agents` and `danger help language`. Then write a small, self-contained `.dg` model in `src/` for the concurrent handoff in `<file.rs>`. Keep `model { ... }` bounds small (2–3 threads/items), add an `invariant` stating the safety property, and add a `variant bug;` that deliberately breaks it. Iterate with `danger test src/<name>.dg --json` until `complete == true && failed == 0`, then summarize the failing counterexample, the fix, and any modeling assumptions.
 
 ## Drop-in `CLAUDE.md` / `AGENTS.md` snippet
 
@@ -18,7 +21,7 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
 ## Concurrency verification (Danger)
 - Before merging tricky lock/atomic/queue/state-machine changes, model the coordination protocol
   in a small self-contained `.dg` file under `models/`.
-- Inspect valid `.dg` syntax with `danger demo --source` or `danger example` before writing a new model.
+- Run `danger help agents` and `danger help language` before writing a new model.
 - Always include at least one positive `expect [] => pass;` and one fault-injection
   `expect [bug_variant] => violates <invariant>;` so the model proves it can catch the bug.
 - `danger check models/<file>.dg --json` answers each claim in `claims[]`. Follow `next` until none is
@@ -59,42 +62,11 @@ danger check src/queue.dg --json | jq '.claims[] | select(.outcome != "settled")
 - When a gap is acceptable, write `accept CLAIM: "REASON";` in the file. Do that only for a gap that a person
   would sign off on, and say so in your summary. It never excuses a broken claim.
 
-## Minimal `.dg` syntax cheat sheet
+## The language
 
-```rust
-param ROUNDS: u64 = 100_000;   // native value
-model { ROUNDS = 2; }          // small bound for exhaustive exploration
-variant racy;                  // toggled via --variant racy or expect [racy]
-
-shared count: u64 = 0;         // atomic shared state (or shared lock_var: mutex T = ...;)
-aux expected: u64 = 0;         // model-only ghost state (erased in native builds)
-
-proc worker[i in 0..2] {       // indexed concurrent threads (0, 1)
-    let mut n: u64 = 0;        // locals live across interleavings need explicit types locally
-    while n < ROUNDS {
-        if racy {
-            let seen: u64 = load count;
-            store count = seen + 1;
-        } else {
-            fetch count += 1;
-        }
-        aux { expected += 1; }
-        n += 1;
-    }
-}
-
-invariant nothing_lost: !(worker[0].done() && worker[1].done()) || count == 2 * ROUNDS;
-
-expect []     => pass;
-expect [racy] => violates nothing_lost;
-```
-
-### Core operations (inside `proc` blocks for `--explorer local`)
-- **Atomics:** `load x`, `load @acquire x`, `store x = v`, `store @release x = v`, `fetch x += 1`, `cas x: old -> new`, `load x until |v| v > 0`.
-- **Locks:** `shared m: mutex State = State::new();` with `lock m { m.field += 1; }`.
-- **Messages:** `proc rx { receive { Msg::Ping(x) => { ... } } }` and `send rx, Msg::Ping(1);`.
-- **Specifications & liveness:** `spec Name { ... }`, `refines Name { ... }`, `property live: eventually (...);`.
-- **Built-in reference models:** run `danger example` to list (`counter`, `peterson`, `mpmc_queue`, `epoch_reclamation`, `alternating_bit`, `termination`, `paxos`).
+`danger help language` prints the whole language on one page. It's a model that Danger's own tests
+check, so it always matches the version you run. `danger example` lists finished models, and
+`danger example NAME` prints one.
 
 ## Structured JSON feedback loop
 

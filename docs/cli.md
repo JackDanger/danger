@@ -134,7 +134,7 @@ For an ordinary Rust executable, request MIR explicitly with `danger check --exp
 
 ## Consume results from an agent or CI
 
-For a 1-page `.dg` syntax cheat sheet and copy-paste Claude Code / Codex workflow, see [agent-quickstart.md](agent-quickstart.md).
+`danger help language` prints the `.dg` language on one page, and `danger help agents` the workflow for agents. For text to paste into your own project, see [agent-quickstart.md](agent-quickstart.md).
 
 Run `danger check --json` for one result on standard output. The report format leaves the choice of checker unchanged. Use `danger check --cargo --json` to type-check Rust in a mixed package. For Cargo’s own stream of structured messages, use `danger check --message-format=json` instead.
 

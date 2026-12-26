@@ -888,7 +888,7 @@ same function in a program with no unwind crate.
 
 No check is added to a call or a return. Unwinding is driven by tables, as in rustc.
 
-**The gate** ([AGENTS.md](../AGENTS.md): release speed is never traded away): each program in
+**The gate** ([CONTRIBUTING.md](../CONTRIBUTING.md#rules-for-every-change): release speed is never traded away): each program in
 `bench/`, with `#![panic(unwind)]` added and built by the LLVM back end, runs within measurement
 noise of the same program built by `rustc -O`, whose default is also to unwind. A bench that
 fails the gate blocks the milestone that caused it.

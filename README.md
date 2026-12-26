@@ -1,5 +1,7 @@
 # Danger
 
+**Agents: start with [AGENTS.md](AGENTS.md)**, or run `danger help agents`.
+
 **Danger is Rust with its concurrency checked.** Keep your Cargo or Go project, write the parts that share state as `.dg` models, and `danger check` explores their schedules and shows you the exact one that breaks a rule. `danger build` compiles the same source.
 
 - **Checked:** invariants, deadlocks, progress and refinement, over every schedule of a finite model. `danger check --prove` goes further for simple atomic invariants and proves them for any number of steps.
@@ -153,7 +155,7 @@ danger test counter.dg --json
 danger check counter.dg --variant racy --json
 ```
 
-The first command lists cases without running them. Each case includes a `replay` argument array. The second compares results with the file’s `expect` lines. The third returns a counterexample. A pass covers the model and bounds you ran. An incomplete search leaves the question open. See the [CLI guide](docs/cli.md) for exit codes, JSON fields, and CI examples.
+The first command lists cases without running them. Each case includes a `replay` argument array. The second compares results with the file’s `expect` lines. The third returns a counterexample. `danger audit counter.dg` then shows which bugs the claims would miss. A pass covers the model and bounds you ran. An incomplete search leaves the question open. See the [CLI guide](docs/cli.md) for exit codes, JSON fields, and CI examples.
 
 ## Already using Rattle?
 

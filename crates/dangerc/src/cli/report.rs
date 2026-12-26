@@ -2,6 +2,7 @@
 use super::quoted;
 use crate::backend::ExploreOutput;
 use crate::claims::{Overall, Report as ClaimReport};
+use danger_rt::claims::Status;
 use crate::{verdict_of, Invocation, Verdict};
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -541,6 +542,24 @@ pub(crate) fn start_analysis(
     Some(ExitCode::from(REFUSED))
 }
 
+/// The commands that test a pass further: what its claims miss, and runs of every length.
+fn further(inv: &Invocation, explorer: &str, result: &Outcome, report: &ClaimReport) -> Vec<(String, &'static str)> {
+    let whole = inv.variants.is_empty() && inv.spec.is_none() && inv.module.is_none() && inv.trace.is_none();
+    if result.status != "pass" || explorer != "local" || !whole || inv.file.extension().is_none_or(|e| e != "dg") {
+        return Vec::new();
+    }
+    let command = |name: &str| {
+        let mut args = vec!["danger".into(), name.into(), inv.file.to_string_lossy().into_owned()];
+        args.extend(inv.model.iter().flat_map(|m| ["--model".to_owned(), m.clone()]));
+        command_text(&args)
+    };
+    let mut out = vec![(command("audit"), "finds bugs that these claims would miss")];
+    if report.rows().iter().any(|r| matches!(r.claim.status, Status::Checked { .. })) {
+        out.push((command("prove"), "looks for a proof that covers runs of every length"));
+    }
+    out
+}
+
 fn analysis_json(inv: &Invocation, analysis: Option<&crate::formal::Analysis>) -> Result<String, String> {
     let Some(analysis) = analysis else { return Ok(String::new()) };
     if inv.prove {
@@ -570,9 +589,11 @@ pub(crate) fn checked_model(
             return ExitCode::from(INVALID);
         }
     };
+    let further = output.report.as_ref().map_or_else(Vec::new, |report| further(inv, explorer, &result, report));
     if inv.json {
-        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"trace\":{},\"fine\":{},\"options\":[{}],{}{details} }}",
-            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),string(inv.trace.as_ref().map(|p| p.to_string_lossy()).as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true));
+        let commands: Vec<String> = further.into_iter().map(|(command, _)| command).collect();
+        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"trace\":{},\"fine\":{},\"options\":[{}],{}{details},\"next\":[{}] }}",
+            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),string(inv.trace.as_ref().map(|p| p.to_string_lossy()).as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true),list(&commands));
         return ExitCode::from(result.code);
     }
     match &output.report {
@@ -585,6 +606,9 @@ pub(crate) fn checked_model(
             }
             print!("{}", report.text());
             println!("\n{}", result.summary(report));
+            for (command, what) in &further {
+                println!("  next: {command}  ({what})");
+            }
         }
         None if !shown => print!("{}", output.stdout),
         None => {}

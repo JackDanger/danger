@@ -1164,7 +1164,7 @@ Ranked by what they would cost in three years.
    defense, and it needs AArch64 and RISC-V hardware in CI, plus a port of the runtime and the
    `os` layer to each target before a single test can run there.
 5. **`noalias` rests on `unsafe` code obeying Rust's aliasing rules.** Release speed comes first
-   ([AGENTS.md](../AGENTS.md)), so the LLVM path emits `noalias` as rustc does, and an `unsafe`
+   ([CONTRIBUTING.md](../CONTRIBUTING.md#rules-for-every-change)), so the LLVM path emits `noalias` as rustc does, and an `unsafe`
    block that breaks Tree Borrows miscompiles there as it would under rustc. Neither MIR's
    semantics nor the checker detects such a break. Closing that takes an aliasing model in MIR.
 6. **`send` and `receive` only inside a `proc` or `machine`.** A protocol helper that sends cannot

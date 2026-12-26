@@ -282,6 +282,7 @@ fn located(display: &str, text: &str, error: diag::Error) -> String {
     if let Some(line) = line {
         message.push_str(&format!("\n  {:>4} | {}", error.line, line.trim_end()));
     }
+    message.push_str("\n  The language on one page: danger help language");
     message
 }
 

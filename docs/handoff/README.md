@@ -1,7 +1,7 @@
 # Handoff: resuming the Danger build-out
 
 Work stopped on 2026-12-21 at Jack's request. No agent is running. Every change is committed
-and pushed. Start here, then read `AGENTS.md` ("Write first, build later", "Keep the work fast").
+and pushed. Start here, then read `CONTRIBUTING.md` ("Write first, build later", "Keep the work fast").
 
 ## Goal
 
