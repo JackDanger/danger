@@ -4559,11 +4559,35 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "tract-core",
-        markers: &["anymap3::Map<dyn std::any::Any + Send>"],
-        replacements: &[(
+        markers: &[
             "anymap3::Map<dyn std::any::Any + Send>",
-            "anymap3::Map<Box<dyn std::any::Any + Send>>",
-        )],
+            "pub struct Graph<F, O>",
+            "pub struct ModelPatch<F, O>",
+            "pub struct SimplePlan<F, O>",
+            "pub struct SimpleState<F, O>",
+        ],
+        replacements: &[
+            (
+                "anymap3::Map<dyn std::any::Any + Send>",
+                "anymap3::Map<Box<dyn std::any::Any + Send>>",
+            ),
+            (
+                "pub struct Graph<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: fmt::Debug + fmt::Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
+                "pub struct Graph<F, O>\nwhere\n    F: Fact + Clone + 'static,",
+            ),
+            (
+                "pub struct ModelPatch<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Display + Debug + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
+                "pub struct ModelPatch<F, O>\nwhere\n    F: Fact + Clone + 'static,",
+            ),
+            (
+                "pub struct SimplePlan<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Debug + Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
+                "pub struct SimplePlan<F, O>\nwhere\n    F: Fact + Clone + 'static,",
+            ),
+            (
+                "pub struct SimpleState<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Debug + Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
+                "pub struct SimpleState<F, O>\nwhere\n    F: Fact + Clone + 'static,",
+            ),
+        ],
     },
 ];
 
