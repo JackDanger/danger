@@ -2021,11 +2021,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "serde_with" => {
-            if out.contains("pinned_wrapper!(Rc);") && out.contains("pinned_wrapper!(Arc);") {
-                out = out
-                    .replace("pinned_wrapper!(Rc);", "")
-                    .replace("pinned_wrapper!(Arc);", "");
-            }
             if out.contains("$m!(Slice<$T>);") && out.contains("foreach_seq!") {
                 out = out.replace("            $m!(Slice<$T>);", "");
             }
