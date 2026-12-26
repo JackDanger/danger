@@ -615,6 +615,11 @@ impl Search<'_, '_> {
         reached
     }
 
+    /// Whether a walk knows too little to say what `t` is.
+    fn guesses(&self, t: T) -> bool {
+        super::super::facts::reads(&self.terms, t, &self.unknown)
+    }
+
     /// Records the claims that a reached state breaks. `whole` says that it shows every process.
     fn fails(&self, env: &Env, whole: bool, reached: &mut BTreeMap<Id, Gap>, pick: &mut dyn FnMut(Sort) -> Value) {
         let system = self.system;
@@ -627,13 +632,13 @@ impl Search<'_, '_> {
                 continue;
             }
             let set = system.state.slots[stop.slot].set;
-            moves |= self.terms.value(stop.enabled, &mut env, pick).word() == 1;
+            moves |= self.guesses(stop.enabled) || self.terms.value(stop.enabled, &mut env, pick).word() == 1;
             waits |= !system.daemons[set] || self.terms.value(stop.locked, &mut env, pick).word() == 1;
             let mut drawn = env.clone();
-            if stop.drawn || !stop.facts.iter().all(|t| self.terms.value(*t, &mut drawn, pick).word() == 1) {
+            if stop.drawn || stop.facts.iter().any(|t| self.guesses(*t)) || !stop.facts.iter().all(|t| self.terms.value(*t, &mut drawn, pick).word() == 1) {
                 continue;
             }
-            let hit = stop.sites.iter().find(|s| s.kind.ends() && self.terms.value(s.when, &mut drawn, pick).word() == 1);
+            let hit = stop.sites.iter().find(|s| s.kind.ends() && !self.guesses(s.when) && self.terms.value(s.when, &mut drawn, pick).word() == 1);
             let Some(site) = hit else { continue };
             reached.entry(if site.kind == Kind::Overflow { Id::Overflow } else { Id::Panic }).or_insert_with(|| Gap {
                 line: Some(site.line),

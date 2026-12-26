@@ -1134,3 +1134,32 @@ fn an_overflow_behind_a_quantifier_that_is_not_settled_is_not_passed_over() {
         assert_ne!(settled(&source(claim), "overflow"), "whole", "{claim}");
     }
 }
+
+/// The walk goes on past `aux` code that the engine cannot read, and makes up nothing for it.
+#[test]
+fn a_walk_says_nothing_of_a_word_it_cannot_follow() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| format!("shared n: u8 = 0;\naux a: u32 = 0;\nproc p {{ let v = load n; aux {{ a = v.leading_zeros() + 1; }} store n = 1; }}\ninvariant c: {claim};");
+    let runs = |claim: &str| found(&source(claim)).iter().filter_map(|f| f.subject.as_ref()).any(|s| s.id == "c" && s.run.is_some());
+    assert!(runs("n != 1"));
+    for claim in ["a != 1", "a != 2", "a == 0", "a < 9 || n > 1"] {
+        assert!(!runs(claim), "{claim}");
+    }
+}
+
+/// A proof knows a network or a set only at what a step names, so nothing vouches for the rest.
+#[test]
+fn builtin_claims_stay_open_beside_messages_and_sets() {
+    if !live_z3() {
+        return;
+    }
+    let sets = "shared n: u8 = 0;\naux seen: BTreeSet<u8> = BTreeSet::new();\nproc p { store n = 1; aux { seen.insert(1); } }\ninvariant small: n <= 1;";
+    for source in [include_str!("../../../../../examples/two_phase_commit.dg"), sets] {
+        for id in ["panic", "overflow", "deadlock"] {
+            let said = settled(source, id);
+            assert!(said.contains("only in part"), "`{id}`: {said}");
+        }
+    }
+}

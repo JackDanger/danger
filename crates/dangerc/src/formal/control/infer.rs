@@ -358,6 +358,8 @@ pub struct Search<'s, 'a> {
     reached: Vec<Env>,
     /// One arbitrary message of each kind.
     generic: Keys,
+    /// The words that a walk cannot follow.
+    unknown: HashSet<T>,
 }
 
 /// Where an attempt gets its helper facts. The solver proves them in any case.
@@ -506,7 +508,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Cover::stated(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new(), unknown: HashSet::new() }
     }
 }
 
@@ -1409,7 +1411,7 @@ impl Search<'_, '_> {
         let mut asked: Vec<T> = Vec::new();
         stuck::state(&self.terms, self.system, &self.names, &mut |t| {
             asked.push(t);
-            0
+            Some(0)
         });
         let mut text = String::new();
         for t in &asked {
@@ -1421,7 +1423,7 @@ impl Search<'_, '_> {
         }
         let values = z3.values(&asked.iter().map(|t| self.terms.text(*t)).collect::<Vec<_>>())?;
         let known: HashMap<T, u64> = asked.into_iter().zip(values.iter().map(|v| number(v).unwrap_or(0))).collect();
-        let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| known.get(&t).copied().unwrap_or(0));
+        let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| Some(known.get(&t).copied().unwrap_or(0)));
         Ok(Some(format!("    the state\n        {}", lines.join("\n        "))))
     }
 
@@ -1531,7 +1533,10 @@ impl Search<'_, '_> {
 
     fn shown(&self, env: &Env) -> String {
         let mut known = env.clone();
-        let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| self.terms.value(t, &mut known, &mut |_| Value::Word(0)).word());
+        let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| {
+            let lacks = self.terms.is_constant(t) && !env.contains_key(&t);
+            (!lacks).then(|| self.terms.value(t, &mut known, &mut |_| Value::Word(0)).word())
+        });
         format!("    the state\n        {}", lines.join("\n        "))
     }
 }

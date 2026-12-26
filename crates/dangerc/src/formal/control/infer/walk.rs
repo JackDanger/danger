@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use super::super::eval::{Reading, State};
-use super::super::facts::{loses, view, Row, View};
+use super::super::facts::{reads, unknown, view, Row, View};
 use super::super::solver::Halt;
 use super::super::steps::Transition;
 use super::super::term::{Env, Known, Memo, Scalar, Sort, Value, T};
@@ -87,20 +87,24 @@ impl Search<'_, '_> {
         };
         let now = view(&self.terms, &system.state);
         let vars = leaves(&now, &now, &system.state);
-        let begins = view(&self.terms, &system.init);
-        if loses(&now, &begins) {
-            return Ok(());
-        }
-        let first = leaves(&now, &begins, &system.init);
+        let every = || system.transitions.iter().chain(&system.mirrored);
+        let states: Vec<&State> = std::iter::once(&system.init).chain(every().map(|s| &s.next)).collect();
+        let unknown = unknown(&self.terms, &system.state, &states);
+        claims.retain(|(_, t)| !reads(&self.terms, *t, &unknown));
+        let known = |after: Vec<Option<T>>| -> Vec<Option<T>> {
+            after.into_iter().zip(&vars).map(|(t, var)| t.filter(|_| var.is_none_or(|var| !unknown.contains(&var)))).collect()
+        };
+        let first = known(leaves(&now, &view(&self.terms, &system.init), &system.init));
         let mut moves: BTreeMap<(usize, u64), Vec<Move<'_>>> = BTreeMap::new();
-        for step in system.transitions.iter().chain(&system.mirrored) {
-            let next = view(&self.terms, &step.next);
-            if loses(&now, &next) {
+        for step in every() {
+            let ends = step.sites.iter().filter(|s| s.kind.ends()).map(|s| s.when);
+            if step.when.iter().copied().chain(ends).any(|t| reads(&self.terms, t, &unknown)) {
                 continue;
             }
-            let after = leaves(&now, &next, &step.next);
+            let after = known(leaves(&now, &view(&self.terms, &step.next), &step.next));
             moves.entry((step.slot, step.from as u64)).or_default().push((step, after));
         }
+        self.unknown = unknown;
         let terms = &self.terms;
         let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
         let mut memo = Memo::new(terms.len());

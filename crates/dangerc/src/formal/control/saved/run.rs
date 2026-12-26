@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use super::super::eval::Val;
-use super::super::facts::{loses, view, View};
+use super::super::facts::{reads, unknown, view, View};
 use super::super::steps::{System, Transition};
 use super::super::term::{Env, Scalar, Sort, Terms, Value, T};
 use super::stuck;
@@ -48,6 +48,7 @@ fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Optio
     out.extend(like.globals.keys().map(|k| v.globals.get(k).map(|l| l.0)));
     let whole = v.whole();
     out.extend(like.whole().keys().map(|k| whole.get(k).map(|l| l.0)));
+    out.extend(like.maps.keys().map(|k| v.maps.get(k).copied()));
     for (k, slot) in like.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
         out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
@@ -63,13 +64,23 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         return None;
     }
     let now = view(terms, &system.state);
-    if loses(&now, &view(terms, &system.init)) {
+    let every = || system.transitions.iter().chain(&system.mirrored);
+    let states: Vec<_> = std::iter::once(&system.init).chain(every().map(|s| &s.next)).collect();
+    let unknown = unknown(terms, &system.state, &states);
+    if reads(terms, bad, &unknown) {
         return None;
     }
+    let follows = |s: &Transition| {
+        let ends = s.sites.iter().filter(|s| s.kind.ends()).map(|s| s.when);
+        !s.when.iter().copied().chain(ends).any(|t| reads(terms, t, &unknown))
+    };
     let vars = leaves(&now, &now, &system.state);
-    let first = leaves(&now, &view(terms, &system.init), &system.init);
+    let known = |after: Vec<Option<T>>| -> Vec<Option<T>> {
+        after.into_iter().zip(&vars).map(|(t, var)| t.filter(|_| var.is_none_or(|var| !unknown.contains(&var)))).collect()
+    };
+    let first = known(leaves(&now, &view(terms, &system.init), &system.init));
     let steps: Vec<(&Transition, Vec<Option<T>>)> =
-        system.transitions.iter().chain(&system.mirrored).filter(|s| !loses(&now, &view(terms, &s.next))).map(|s| (s, leaves(&now, &view(terms, &s.next), &s.next))).collect();
+        every().filter(|s| follows(s)).map(|s| (s, known(leaves(&now, &view(terms, &s.next), &s.next)))).collect();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut roll = move || {
         seed ^= seed << 13;
@@ -190,7 +201,10 @@ fn retrace(terms: &Terms, system: &System<'_>, names: &Names, nodes: &[Node], en
     taken.reverse();
     let mut known = env.clone();
     let mut none = |_: Sort| Value::Word(0);
-    let ends = stuck::state(terms, system, names, &mut |t| terms.value(t, &mut known, &mut none).word());
+    let ends = stuck::state(terms, system, names, &mut |t| {
+        let lacks = terms.is_constant(t) && !env.contains_key(&t);
+        (!lacks).then(|| terms.value(t, &mut known, &mut none).word())
+    });
     let values = system.params.iter().map(|(n, t, _)| (n.clone(), env.get(t).map_or(0, Value::word))).collect();
     Run { values, steps: taken, ends }
 }

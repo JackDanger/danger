@@ -224,16 +224,18 @@ fn whole(reader: &Reader<'_, '_>, terms: &Terms, seen: &Seen<'_>) -> Vec<String>
     lines
 }
 
-/// Describes the state in which `values` holds, for a state that a run reaches.
-pub fn state(terms: &Terms, system: &System<'_>, names: &Names, value: &mut dyn FnMut(T) -> u64) -> Vec<String> {
+/// Describes the state in which `value` holds, for a state that a run reaches. What it does not know
+/// is left out.
+pub fn state(terms: &Terms, system: &System<'_>, names: &Names, value: &mut dyn FnMut(T) -> Option<u64>) -> Vec<String> {
     let now = view(terms, &system.state);
-    let leaves = scalars(system, &now);
-    let values: BTreeMap<T, u64> = leaves.iter().map(|l| (l.t, value(l.t))).collect();
+    let mut leaves = scalars(system, &now);
+    let values: BTreeMap<T, u64> = leaves.iter().filter_map(|l| Some((l.t, value(l.t)?))).collect();
+    leaves.retain(|l| values.contains_key(&l.t));
     let reader = Reader { system, names, roles: every_role(system) };
     let seen = Seen {
         leaves: leaves.into_iter().filter(|l| meaningful(l, &values, &now)).map(|l| (l.clone(), values[&l.t])).collect(),
-        exists: system.state.slots.iter().map(|s| value(s.exists) == 1).collect(),
-        at: system.state.slots.iter().map(|s| value(s.pc)).collect(),
+        exists: system.state.slots.iter().map(|s| value(s.exists) == Some(1)).collect(),
+        at: system.state.slots.iter().map(|s| value(s.pc).unwrap_or(0)).collect(),
         now: &now,
     };
     whole(&reader, terms, &seen)

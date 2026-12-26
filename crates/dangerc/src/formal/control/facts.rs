@@ -2,7 +2,7 @@
 //!
 //! A fact is a clause over every choice of distinct processes and array cells.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::cover::Cover;
 use super::eval::{State, Ty, Val};
@@ -393,14 +393,40 @@ pub struct Told<'r> {
     pub key: &'r [T],
 }
 
-/// Whether `after` lacks something that `now` has, other than what an option without a value holds.
-/// Nothing says what that is, so no run goes on from there.
-pub fn loses(now: &View, after: &View) -> bool {
-    let kept = |name: &String, there: bool| there || name.contains(".unwrap");
-    let globals = now.globals.keys().all(|k| kept(k, after.globals.contains_key(k)));
-    let arrays = now.arrays.keys().all(|k| kept(k, after.arrays.contains_key(k)));
-    let locals = now.slots.iter().zip(&after.slots).all(|(a, b)| a.locals.keys().all(|k| kept(k, b.locals.contains_key(k))));
-    !(globals && arrays && locals)
+/// The words of `state` whose value one of the states `nexts` leaves out, and those that take theirs
+/// from such a word. A run does not know them. What an option without a value holds is not one.
+pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> HashSet<T> {
+    let now = view(terms, state);
+    let mut out = HashSet::new();
+    let mut takes: Vec<(T, T)> = Vec::new();
+    for next in nexts {
+        let next = view(terms, next);
+        let mut put = |name: &str, var: T, after: Option<T>| match after {
+            Some(after) if after != var => takes.push((var, after)),
+            None if !name.contains(".unwrap") => drop(out.insert(var)),
+            _ => {}
+        };
+        now.globals.iter().for_each(|(k, l)| put(k, l.0, next.globals.get(k).map(|l| l.0)));
+        let whole = next.whole();
+        now.whole().iter().for_each(|(k, l)| put(k, l.0, whole.get(k).map(|l| l.0)));
+        now.maps.iter().for_each(|(k, t)| put(k, *t, next.maps.get(k).copied()));
+        for (a, b) in now.slots.iter().zip(&next.slots) {
+            a.locals.iter().for_each(|(k, l)| put(k, l.0, b.locals.get(k).map(|l| l.0)));
+        }
+    }
+    while !out.is_empty() {
+        let before = out.len();
+        takes.retain(|(var, after)| !(out.contains(var) || reads(terms, *after, &out) && out.insert(*var)));
+        if out.len() == before {
+            break;
+        }
+    }
+    out
+}
+
+/// Whether the value of `t` depends on one of `words`.
+pub fn reads(terms: &Terms, t: T, words: &HashSet<T>) -> bool {
+    !words.is_empty() && terms.constants(&[t]).iter().any(|c| words.contains(c))
 }
 
 /// Where a fact is read: the processes and the cells its names stand for.
