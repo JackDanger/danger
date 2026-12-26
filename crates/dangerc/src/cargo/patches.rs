@@ -2137,6 +2137,13 @@ fn patch_blocks(package: &str, text: &str) -> String {
             ") -> MergeBy<I::IntoIter, J::IntoIter, MergeFuncLR<F, T>>",
         );
     }
+    if matches!(package, "itertools") && out.contains("group_map::into_group_map_with_hasher(self, RandomState::new())") {
+        out = out
+            .replace("group_map::into_group_map_with_hasher(self, RandomState::new())", "group_map::into_group_map_with_hasher(self, Default::default())")
+            .replace("group_map::into_group_map_by_with_hasher(self, f, RandomState::new())", "group_map::into_group_map_by_with_hasher(self, f, Default::default())")
+            .replace("self.counts_with_hasher(RandomState::new())", "self.counts_with_hasher(Default::default())")
+            .replace("self.counts_by_with_hasher(f, RandomState::new())", "self.counts_by_with_hasher(f, Default::default())");
+    }
     if matches!(package, "itertools") && out.contains("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }") {
         out = out
             .replace("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }", "")
