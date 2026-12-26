@@ -3219,7 +3219,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         }
         _ => {}
     }
-    if matches!(package, "axum-core" | "tower-http") && out.contains("body_from_impl!(std::borrow::Cow<'static, [u8]>);") {
+    if package == "axum-core" && out.contains("body_from_impl!(std::borrow::Cow<'static, [u8]>);") {
         out = out
             .replace(
                 "body_from_impl!(std::borrow::Cow<'static, [u8]>);",
