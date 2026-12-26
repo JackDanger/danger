@@ -3925,8 +3925,13 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "type Output = <[Ix] as Index<J>>::Output;",
             "pub trait AsArray<'a, A: 'a, D = Ix1>: Into<ArrayView<'a, A, D>>",
             "type Item = <Self::Output as NdProducer>::Item;",
+            "+ DimMax<<Self as Dimension>::Smaller, Output = Self>",
         ],
         replacements: &[
+            (
+                "    + DimMax<Ix0, Output = Self>\n    + DimMax<Self, Output = Self>\n    + DimMax<IxDyn, Output = IxDyn>\n    + DimMax<<Self as Dimension>::Smaller, Output = Self>\n    + DimMax<<Self as Dimension>::Larger, Output = <Self as Dimension>::Larger>\n    + DimAdd<Self>\n    + DimAdd<<Self as Dimension>::Smaller>\n    + DimAdd<<Self as Dimension>::Larger>\n    + DimAdd<Ix0, Output = Self>\n    + DimAdd<Ix1, Output = <Self as Dimension>::Larger>\n    + DimAdd<IxDyn, Output = IxDyn>",
+                "",
+            ),
             (
                 "pub struct ArrayBase<S, D, A = <S as RawData>::Elem>\nwhere S: RawData<Elem = A>\n{\n    /// Data buffer / ownership information. (If owned, contains the data\n    /// buffer; if borrowed, contains the lifetime and mutability.)\n    data: S,\n    /// The dimension, strides, and pointer to inside of `data`\n    parts: ArrayPartsSized<A, D>,\n}",
                 "pub struct ArrayBase<S, D>\nwhere S: RawData\n{\n    data: S,\n    parts: ArrayPartsSized<S::Elem, D>,\n}",
@@ -3959,11 +3964,36 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "clap_builder",
-        markers: &["pub(crate) fn of<A: ?Sized + 'static>() -> Self"],
-        replacements: &[(
+        markers: &[
             "pub(crate) fn of<A: ?Sized + 'static>() -> Self",
-            "pub(crate) fn of<A: std::any::Any>() -> Self",
-        )],
+            "pub trait TypedValueParser: Clone + Send + Sync + 'static",
+        ],
+        replacements: &[
+            (
+                "pub(crate) fn of<A: ?Sized + 'static>() -> Self",
+                "pub(crate) fn of<A: std::any::Any>() -> Self",
+            ),
+            (
+                "    type Value: Send + Sync + Clone;",
+                "    type Value: std::any::Any + Send + Sync + Clone;",
+            ),
+            (
+                "    T: Send + Sync + Clone,",
+                "    T: std::any::Any + Send + Sync + Clone,",
+            ),
+            (
+                "impl<E: crate::ValueEnum + Clone + Send + Sync + 'static> TypedValueParser for EnumValueParser<E>",
+                "impl<E: crate::ValueEnum + Clone + Send + Sync + std::any::Any> TypedValueParser for EnumValueParser<E>",
+            ),
+            (
+                "impl<T: TryFrom<i64> + Clone + Send + Sync + 'static> TypedValueParser for RangedI64ValueParser<T>",
+                "impl<T: TryFrom<i64> + Clone + Send + Sync + std::any::Any> TypedValueParser for RangedI64ValueParser<T>",
+            ),
+            (
+                "impl<T: TryFrom<u64> + Clone + Send + Sync + 'static> TypedValueParser for RangedU64ValueParser<T>",
+                "impl<T: TryFrom<u64> + Clone + Send + Sync + std::any::Any> TypedValueParser for RangedU64ValueParser<T>",
+            ),
+        ],
     },
     CrateRewrite {
         package: "tract-core",
