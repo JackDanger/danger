@@ -3899,6 +3899,14 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "pub use alloc::boxed::Box;",
             ),
             (
+                "    impl Sealed for str {}\n    impl<T: Clone> Sealed for [T] {}",
+                "",
+            ),
+            (
+                "impl DynClone for str {\n    fn __clone_box(&self, _: Private) -> *mut () {\n        Box::<str>::into_raw(Box::from(self)) as *mut ()\n    }\n}",
+                "",
+            ),
+            (
                 "impl<T> DynClone for [T]\nwhere\n    T: Clone,\n{\n    fn __clone_box(&self, _: Private) -> *mut () {\n        Box::<[T]>::into_raw(self.iter().cloned().collect()) as *mut ()\n    }\n}",
                 "",
             ),
