@@ -480,3 +480,34 @@ fn sets_and_messages_mean_the_same_in_every_place() {
     assert!(wrong.is_empty(), "{} of them are false\n{}", wrong.len(), wrong.join("\n"));
     assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
 }
+
+/// A proof knows a network only at the messages that a step names, so a panic, an overflow or a
+/// deadlock may hide behind the rest.
+#[test]
+fn no_builtin_claim_is_proved_beside_a_mailbox() {
+    let _alone = control::alone();
+    let open = |what: &str, source: &str| {
+        let findings = control::findings(&parse(source).for_build(crate::ast::Only::Model), 1_000_000);
+        for kind in [Kind::Panic, Kind::Overflow, Kind::Deadlock] {
+            assert!(!findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.kind == kind), "{what}: {kind:?} is proved\n{source}");
+            let why = findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.kind == kind);
+            assert!(why.is_some_and(|s| s.reason.contains("only in part") && s.run.is_none()), "{what}: {why:?}\n{source}");
+        }
+    };
+    for seed in 1..=40 {
+        open(&format!("messages {seed}"), &messages::Program::random(&mut Rng::new(seed), seed % 2 == 0).source());
+        let telling = telling::Telling::random(&mut Rng::new(seed)).source();
+        if telling.contains("mailbox") {
+            open(&format!("telling {seed}"), &telling);
+        }
+    }
+    let examples = [
+        ("alternating_bit", include_str!("../../../../examples/alternating_bit.dg")),
+        ("paxos", include_str!("../../../../examples/paxos.dg")),
+        ("termination", include_str!("../../../../examples/termination.dg")),
+        ("two_phase_commit", include_str!("../../../../examples/two_phase_commit.dg")),
+    ];
+    for (name, source) in examples {
+        open(name, source);
+    }
+}
