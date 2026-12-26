@@ -2840,3 +2840,62 @@ fn a_mir_pass_does_not_stand_on_relaxed_accesses_that_race() {
     let json = String::from_utf8(output.stdout).unwrap();
     assert!(json.contains(r#""outcome":"fail","verdict":"violates safe""#), "{json}");
 }
+
+/// What stopped agents who had read only the language page.
+#[test]
+fn a_model_written_from_the_language_page_gets_answers_it_can_use() {
+    let p = Project::new("first-model");
+    let said = |args: &[&str]| {
+        let run = p.cmd().args(args).output().unwrap();
+        (run.status.code(), format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr)))
+    };
+    let bank = |verdict: &str| {
+        format!(
+            "variant wrong_order; shared bank: [Mutex<i64>; 3] = [2; 3];
+            proc teller[t in 0..2] {{
+                let a: usize = choose(0..3); let b: usize = choose(0..3);
+                if a != b {{
+                    let first: usize = if a < b || wrong_order {{ a }} else {{ b }};
+                    let second: usize = a + b - first;
+                    lock from = bank[first] {{ lock to = bank[second] {{ *from -= 1; *to += 1; }} }}
+                }}
+            }}
+            invariant kept: bank[0] + bank[1] + bank[2] == 6;
+            expect [] => pass; expect [wrong_order] => {verdict};"
+        )
+    };
+    p.file("bank.dg", &bank("deadlock"));
+    let (code, text) = said(&["test", "bank.dg"]);
+    assert_eq!(code, Some(0), "{text}");
+    p.file("named.dg", &bank("violates deadlock"));
+    let (code, text) = said(&["test", "named.dg"]);
+    assert!(code == Some(4) && text.contains("write `=> deadlock`"), "{text}");
+
+    let mail = |claim: &str| {
+        format!(
+            "variant unordered; #[derive(Clone, Copy)] enum Msg {{ Add }} shared x: u8 = 0;
+            proc adder daemon mailbox<Msg> {{ let mut seen: u8 = 0; loop {{ receive {{ Msg::Add => {{ seen = 1; store x = seen; }} }} }} }}
+            proc boss {{ if unordered {{ send to adder: Msg::Add; }} send to adder: Msg::Add; }}
+            invariant small: {claim}; lemma helps: x <= 1;"
+        )
+    };
+    p.file("mail.dg", &mail("x < 2 && adder[0].seen < 2"));
+    let (code, text) = said(&["check", "mail.dg", "--json"]);
+    assert!(code == Some(0) && text.contains(r#""not_checked":"`helps` is a lemma"#), "{text}");
+    p.file("set.dg", &mail("adder.seen < 2"));
+    let (code, text) = said(&["check", "set.dg"]);
+    assert!(code == Some(4) && text.contains("write `adder[0].seen`"), "{text}");
+
+    let (_, page) = said(&["help", "agents"]);
+    assert!(page.contains("](https://github.com/JackDanger/danger/blob/main/docs/") && !page.contains("](docs/") && !page.contains("CONTRIBUTING"));
+}
+
+#[test]
+fn a_reader_who_stops_reading_ends_the_command_quietly() {
+    let p = Project::new("closed-pipe");
+    p.file("one.dg", "shared x: u8 = 0; proc p { store x = 1; } invariant c: x < 2;");
+    let mut child = p.cmd().args(["check", "one.dg"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr).matches("panicked").count(), 0, "{}", String::from_utf8_lossy(&out.stderr));
+}

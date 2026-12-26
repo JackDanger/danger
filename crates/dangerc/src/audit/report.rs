@@ -112,7 +112,7 @@ pub fn short(request: &Request, audited: Result<Audit, String>) -> Short {
     };
     let (outcome, _) = verdict(&audit);
     if audit.cut.is_some() {
-        return said("not_audited", format!("claims not audited: the model has more states than a quick audit explores\n  next: run `{next}`"), String::new());
+        return said("not_audited", format!("claims not audited here: the model has more states than the quick audit of `danger test` explores\n  next: run `{next}`, unless it has already passed"), String::new());
     }
     if let Some((_, _, why)) = &audit.stopped {
         return said("not_audited", format!("claims not audited: {why}\n  next: run `{next}`"), String::new());

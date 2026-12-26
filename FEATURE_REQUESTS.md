@@ -122,6 +122,11 @@ Where one does not hold yet, the gap is a request below.
 - **Name every word that keeps a search from ending.** A cut search looks at one deep run for one
   growing word (`growing` in `crates/danger-rt/src/check.rs`). With three independent counters it
   names none and suggests a larger `--max-states`. Done when it names each word to bound.
+- **Give a process a local array of more than 32 elements.** `let s: [bool; 40] = [false; 40];` that lives
+  across a step ends in Rust's `[bool; 40]: Default is not satisfied`, though the program is valid.
+- **Answer an agent in fewer words.** One round of `test`, `audit` and `prove` with `--json` on a model of
+  70 lines printed about 40 KB. A `--brief` form could give each claim's outcome and `next`, and leave
+  traces and states to a second call.
 - **Allow a type named `State` in a model.** `enum State { Idle }` ends in 39 Rust errors about
   generated code, because the generated checker has a `State` of its own. `Globals` is taken in the same
   way (read in `src/check.rs`, not tried). Done when generated names cannot collide with the model's.
@@ -210,6 +215,14 @@ Where one does not hold yet, the gap is a request below.
 - **Notice that a loop runs at least once.** `moments.rs` follows a `while` as if its condition could
   fail at once, so `examples/paxos.dg` gets steps it does not need: 6,855,668 states, not 4,725,817.
   Done when the count is back.
+- **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or
+  a `&mut` parameter, is refused by name. So is `let (from, to) = if down { (high, low) } else { (low, high) };`,
+  the natural way to write a transfer between two locks.
+- **Guess facts about a process's own long arrays.** `let s: [u8; 20] = [0; 20]; store a = s[0];` never
+  makes `a` other than 0, but the search tries no fact about an array of more than 16 elements, or of
+  a length that a param gives, unless a claim names it.
+- **Read `server.seen` alike everywhere.** `danger prove` takes `server.seen` as the local of a set with
+  one process, and `danger check` refuses it and asks for `server[0].seen`.
 - **Prove Paxos.** `examples/paxos.dg` with 23 lemmas about its messages spends the work limit at
   three acceptors and two proposers. Every question the prover got to was settled. The steps of the
   acceptor alone took more than half the limit. Done when agreement is proved for every number of

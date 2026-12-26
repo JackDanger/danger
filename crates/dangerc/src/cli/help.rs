@@ -4,6 +4,14 @@
 /// The language on one page: a model that `danger test` passes.
 pub(crate) const LANGUAGE: &str = include_str!("language.dg");
 
+/// `AGENTS.md` for a reader without the repository: its links lead to the web, and the paragraph for
+/// those who change Danger itself is left out.
+static AGENTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let page = include_str!("../../../../AGENTS.md").trim_end();
+    let kept: Vec<&str> = page.split("\n\n").filter(|p| !p.starts_with("**Changing Danger itself?**")).collect();
+    kept.join("\n\n").replace("](docs/", "](https://github.com/JackDanger/danger/blob/main/docs/")
+});
+
 const OVERVIEW: &str = "Compile Rust, Go and Rattle programs and check concurrent Danger models.
 
 Usage: danger [+TOOLCHAIN] <COMMAND> [OPTIONS]
@@ -424,7 +432,7 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "audit" => AUDIT,
         "backends" => BACKENDS,
         "language" | "syntax" => LANGUAGE.trim_end(),
-        "agents" | "agent" => include_str!("../../../../AGENTS.md").trim_end(),
+        "agents" | "agent" => &AGENTS,
         "demo" => "See a lost update in the bundled counter model.\n\nUsage: danger demo [--trace | --source]\n\n  --trace    Show the complete failing schedule\n  --source   Print the exact .dg source without compiling it\n\nThe demo succeeds when the atomic variant passes and the racy one fails.",
         "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",
         "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks the runtime and tools for the current project. Rattle projects\nrequire Rattle. For Cargo, use --backend rattle to require that compiler\nor --backend rustc for Rust. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",

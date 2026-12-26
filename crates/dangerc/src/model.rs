@@ -238,9 +238,9 @@ pub fn generated(
     out.push_str("    unreachable!(\"no process {pid}\")\n}\n\n");
     out.push_str(
         "fn __deliver(net: &mut danger_rt::Net<__Message>, to: usize, from: usize, message: __Message, o: &mut danger_rt::Oracle) {\n    \
-         let (unordered, lossy, duplicating) = __discipline(to);\n    \
-         let copies = match (lossy, duplicating) { (false, false) => 1, (true, false) => o.choose(2), (false, true) => 1 + o.choose(2), (true, true) => o.choose(3) };\n    \
-         for _ in 0..copies { net.send(to, from, message.clone(), unordered); }\n}\n\n",
+         let (__unordered, __lossy, __duplicating) = __discipline(to);\n    \
+         let copies = match (__lossy, __duplicating) { (false, false) => 1, (true, false) => o.choose(2), (false, true) => 1 + o.choose(2), (true, true) => o.choose(3) };\n    \
+         for _ in 0..copies { net.send(to, from, message.clone(), __unordered); }\n}\n\n",
     );
     for monitor in &program.monitors {
         out.push_str(&monitor_code(monitor));

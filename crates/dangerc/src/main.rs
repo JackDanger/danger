@@ -265,7 +265,20 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
     Ok(invocation)
 }
 
+/// Ends quietly, as other commands do, when whoever reads the output stops reading: `danger check F | head`.
+fn stop_with_the_reader() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let said = panic.payload_as_str().unwrap_or_default();
+        if said.starts_with("failed printing to std") && said.contains("Broken pipe") {
+            std::process::exit(141);
+        }
+        report(panic);
+    }));
+}
+
 fn main() -> ExitCode {
+    stop_with_the_reader();
     match drive() {
         Ok(code) => code,
         Err(message) => {

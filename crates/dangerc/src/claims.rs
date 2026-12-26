@@ -201,6 +201,8 @@ pub(crate) struct Report {
     growing: Option<Growing>,
     /// These are a specification's claims, which `--prove` and `accept` do not cover.
     spec: bool,
+    /// The lemmas, which a search does not read.
+    lemmas: Vec<String>,
 }
 
 /// A claim as a reader sees it: one status, one reason, one thing to do.
@@ -217,6 +219,7 @@ impl Report {
     /// The claims of a `.dg` program under one selection, all still open.
     pub(crate) fn of(program: &Program, file: &str, spec: Option<&str>, default: bool) -> Self {
         let mut report = Report { file: file.to_owned(), default: default && spec.is_none(), spec: spec.is_some(), ..Report::default() };
+        report.lemmas = program.lemmas.iter().map(|l| l.name.clone()).collect();
         for mut claim in declared(program, spec) {
             if spec.is_none() {
                 claim.accepted = program.acceptances.iter().find(|a| a.claim == claim.id).map(|a| a.reason.clone());
@@ -466,6 +469,9 @@ impl Report {
                 out.push_str(&format!("  next: {}\n", claim.next));
             }
         }
+        if let Some(unread) = self.unread() {
+            out.push_str(&format!("\nnot checked: {unread}\n"));
+        }
         for id in self.stale() {
             out.push_str(&format!("\nerror: `accept {id}` accepts a gap that this run closes\n  next: delete the `accept {id}` line\n"));
         }
@@ -473,6 +479,14 @@ impl Report {
             out.push_str(&format!("\nThe search failed: {why}\n"));
         }
         out
+    }
+
+    /// The lemmas that this run says nothing about.
+    fn unread(&self) -> Option<String> {
+        let lemmas: Vec<&str> = self.lemmas.iter().map(String::as_str).collect();
+        let (verb, one) = if lemmas.len() == 1 { ("is a lemma", "it") } else { ("are lemmas", "one") };
+        (!self.proving && !self.spec && !lemmas.is_empty())
+            .then(|| format!("{} {verb}, which only `danger prove` reads. To check {one}, write it as an `invariant`", listed(&lemmas)))
     }
 
     /// `2 of 5 claims settled`, with the accepted ones, and those that wait only for another claim.
@@ -505,6 +519,9 @@ impl Report {
         let mut out = format!("\"overall\":{},\"claims\":[{}]", quoted(self.overall().slug()), rows.join(","));
         if !stale.is_empty() {
             out.push_str(&format!(",\"stale_acceptances\":[{}]", stale.join(",")));
+        }
+        if let Some(unread) = self.unread() {
+            out.push_str(&format!(",\"not_checked\":{}", quoted(&unread)));
         }
         out
     }

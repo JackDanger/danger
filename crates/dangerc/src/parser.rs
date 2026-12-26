@@ -1306,7 +1306,13 @@ impl Parser {
         let line = self.line();
         Ok(match self.ident()?.as_str() {
             "pass" => Verdict::Pass,
-            "violates" => Verdict::Violates(self.ident()?),
+            "violates" => {
+                let claim = self.ident()?;
+                if matches!(claim.as_str(), "assertion" | "overflow" | "deadlock" | "leak" | "barrier") {
+                    return Err(Error::at(line, format!("`{claim}` is a verdict of its own: write `=> {claim}`. `violates` takes the name of a claim")));
+                }
+                Verdict::Violates(claim)
+            }
             "assertion" => Verdict::Assertion,
             "overflow" => Verdict::Overflow,
             "deadlock" => Verdict::Deadlock,

@@ -59,6 +59,7 @@ The answer is in `claims[]`. Each claim has an `outcome`, a `reason` and what to
 | What each answer means, and the JSON | [docs/claims.md](docs/claims.md), [docs/cli.md](docs/cli.md) |
 | Messages, liveness, refinement, step by step | [docs/tutorial.md](docs/tutorial.md) |
 | The full grammar | [docs/syntax-v3.md](docs/syntax-v3.md#the-grammar) |
+| Two locks at once, lemmas, `accept` | the end of `danger help language` |
 | Claims about messages, and when a claim is judged | [docs/syntax.md](docs/syntax.md#claims-about-messages) |
 | Weak claims, and how to strengthen them | [docs/audit.md](docs/audit.md) |
 | Helper facts for a proof that gets stuck | [docs/formal-induction.md](docs/formal-induction.md) |

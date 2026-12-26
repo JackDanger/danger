@@ -160,7 +160,7 @@ pub(crate) fn local(
 /// is one more claim, [`SUGGESTED`]. The checker of the model's own values is used again.
 pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u64)], fact: Option<&Tokens>) -> Result<Vec<String>, String> {
     if let Some((name, v)) = values.iter().find(|(_, v)| *v > LARGE) {
-        return Err(format!("{name} = {v} is too large to run"));
+        return Err(format!("{name} = {v} is too large to run. To claim nothing of such values, write `constraint {name} < 100;` in the `model {{ .. }}` block"));
     }
     let failed = |why: String| format!("the program does not run there: {}", why.lines().next().unwrap_or_default());
     let explore = |there: &Source, model: Option<String>| -> Result<Vec<String>, String> {

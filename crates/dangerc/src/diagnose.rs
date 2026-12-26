@@ -16,6 +16,14 @@ fn origin(generated: &str, line: usize, column: usize) -> Option<u32> {
     marks.iter().rev().find(|(at, _)| *at <= column).or(marks.first()).map(|(_, line)| *line)
 }
 
+/// What to write instead of `p.x`, where a claim reads a local of a process: a name stands for all
+/// the processes of its set.
+fn of_a_set(text: &str) -> Option<String> {
+    let (field, on) = text.strip_prefix("no field `")?.split_once("` on type `&Vec<")?;
+    let set = on.strip_suffix("Locals>`")?;
+    Some(format!(". `{set}` names a set of processes, even if it has one: write `{set}[0].{field}`"))
+}
+
 /// What rustc says of generated Rust, told as errors in the `.dg` file: `rendered` is rustc's own
 /// account of the same program without markers, and `json` its account of the marked one. `None`
 /// when some error has no line in the file.
@@ -38,8 +46,9 @@ pub fn explain(display: &str, source: &str, generated: &str, json: &str, rendere
         let at = origin(generated, place("line_start")?, place("column_start")?)?;
         let label = primary.get("label").text();
         let label = if label.is_empty() || text.contains(label) { String::new() } else { format!(" ({label})") };
+        let hint = of_a_set(text).unwrap_or_default();
         if seen.insert((at, text.to_string())) {
-            out.push(crate::located(display, source, crate::diag::Error::at(at, format!("{text}{label}"))));
+            out.push(crate::located(display, source, crate::diag::Error::at(at, format!("{text}{label}{hint}"))));
         }
     }
     (!out.is_empty()).then(|| out.join("\nerror: "))
@@ -48,6 +57,13 @@ pub fn explain(display: &str, source: &str, generated: &str, json: &str, rendere
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_of_a_set_is_read_from_one_process() {
+        let hint = of_a_set("no field `seen` on type `&Vec<serverLocals>`").unwrap();
+        assert!(hint.ends_with("write `server[0].seen`"), "{hint}");
+        assert_eq!(of_a_set("no field `x` on type `u64`"), None);
+    }
 
     #[test]
     fn a_place_belongs_to_the_marker_before_it() {
