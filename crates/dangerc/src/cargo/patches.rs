@@ -87,6 +87,8 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("ppv-lite86", &["0.2.21"]),
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rand_chacha", &["0.9.0"]),
+    ("rand_distr", &["0.6.0"]),
+    ("rayon-core", &["1.13.0"]),
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
     ("refinery-core", &["0.9.2"]),
     ("regex", &["1.12.3", "1.12.4", "1.13.0", "1.13.1"]),
@@ -3983,8 +3985,21 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ".reserve(len_to_append)",
             "self.parts.ptr = self.data.clone_from_with_ptr(&other.data, other.parts.ptr);",
             "pub fn as_raw_ref_mut(&mut self) -> &mut RawRef<A, D>",
+            "unsafe { NonNull::new_unchecked(x as *const A as *mut A) }",
         ],
         replacements: &[
+            (
+                "unsafe { NonNull::new_unchecked(x as *const A as *mut A) }",
+                "unsafe { NonNull::new_unchecked(x as *const A as *mut ()) }",
+            ),
+            (
+                "unsafe { NonNull::new_unchecked(xs.as_ptr() as *mut A) }",
+                "unsafe { NonNull::new_unchecked(xs.as_ptr() as *mut ()) }",
+            ),
+            (
+                "parts: ArrayPartsSized::new(ptr, dim, strides),",
+                "parts: ArrayPartsSized::new(ptr.cast(), dim, strides),",
+            ),
             (
                 "#[derive(Debug)]\nstruct ArrayParts<A, D, T: ?Sized>",
                 "#[repr(C)]\n#[derive(Debug)]\nstruct ArrayParts<A, D, T: ?Sized>",
@@ -4183,6 +4198,22 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "pub struct f16(u16);\nunsafe impl zerocopy::KnownLayout for f16 {}\nunsafe impl zerocopy::Immutable for f16 {}\nunsafe impl zerocopy::TryFromBytes for f16 {}\nunsafe impl zerocopy::FromZeros for f16 {}\nunsafe impl zerocopy::FromBytes for f16 {}\nunsafe impl zerocopy::IntoBytes for f16 {}",
             ),
         ],
+    },
+    CrateRewrite {
+        package: "rayon-core",
+        markers: &["let _: Box<Box<_>> = ManuallyDrop::into_inner(err);"],
+        replacements: &[(
+            "let _: Box<Box<_>> = ManuallyDrop::into_inner(err);",
+            "let _ = ManuallyDrop::into_inner(err);",
+        )],
+    },
+    CrateRewrite {
+        package: "rand_distr",
+        markers: &["let u = rng.sample(OpenClosed01);"],
+        replacements: &[(
+            "let u = rng.sample(OpenClosed01);",
+            "let u: F = rng.sample(OpenClosed01);",
+        )],
     },
     CrateRewrite {
         package: "tract-core",
