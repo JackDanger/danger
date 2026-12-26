@@ -108,7 +108,7 @@ pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Sourc
     if !passed(inv, output) {
         return;
     }
-    let mode = if inv.passthrough.iter().any(|a| a == "--fine") { "fine" } else { case.mode };
+    let mode = if inv.fine || inv.passthrough.iter().any(|a| a == "--fine") { "fine" } else { case.mode };
     let own = source.file.canonicalize().ok();
     let others: Vec<PathBuf> = package.map(|p| files(&p.join("src"), &["rs", "rt", "dg"])).unwrap_or_default().into_iter().filter(|p| p.canonicalize().ok() != own).collect();
     if let Some(withheld) = crate::unseen::withheld(output, &source.program, &source.text, mode, &others) {
@@ -222,6 +222,9 @@ mod tests {
                 let mut output = ExploreOutput { exit_code: 0, stdout: format!("{said}RESULT: PASS, 4 states\n"), stderr: String::new(), report: None };
                 judge(&mut output, &Invocation::default(), &source, &case, None);
                 assert_eq!(Outcome::read(&output).status, status, "{:?}: {}", case.spec, output.stdout);
+                let mut output = ExploreOutput { exit_code: 0, stdout: format!("{said}RESULT: PASS, 4 states\n"), stderr: String::new(), report: None };
+                judge(&mut output, &Invocation { fine: true, ..Invocation::default() }, &source, &case, None);
+                assert_eq!(Outcome::read(&output).status, "pass", "in fine steps, {:?}: {}", case.spec, output.stdout);
             }
         }
     }

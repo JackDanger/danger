@@ -60,8 +60,8 @@ struct Tally {
     passed: AtomicU64,
     cut_short: AtomicU64,
     refused: AtomicU64,
-    /// Failures in fine steps, which also end between two plain accesses, where no other explorer looks.
-    finer: AtomicU64,
+    /// Failures that no run has.
+    invented: AtomicU64,
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
                 for (mode, tally) in [&[][..], &["--fine"]].iter().zip(&tallies[(seed % 2) as usize]) {
                     let (code, text) = checked(&file, &folder.join("cache"), mode);
                     let ended = if text.contains("RESULT: FAIL") && code != Some(0) {
-                        if fails { &tally.found } else { &tally.finer }
+                        if fails { &tally.found } else { &tally.invented }
                     } else if text.contains("RESULT: PASS") && code == Some(0) {
                         &tally.passed
                     } else if text.contains("RESULT: INCOMPLETE") {
@@ -98,7 +98,7 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
                         &tally.refused
                     };
                     ended.fetch_add(1, Ordering::Relaxed);
-                    if fails && std::ptr::eq(ended, &tally.passed) || mode.is_empty() && std::ptr::eq(ended, &tally.finer) {
+                    if fails && std::ptr::eq(ended, &tally.passed) || std::ptr::eq(ended, &tally.invented) {
                         wrong.lock().unwrap().push(format!("seed {seed} {mode:?}: a run {} it\n{source}", if fails { "breaks" } else { "never breaks" }));
                     }
                 }
