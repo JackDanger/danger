@@ -3571,15 +3571,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
         package: "arrayvec",
         markers: &[
-            "let range_slice: *const _ = &self[start..end];",
             "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP>",
             "impl<const CAP: usize> PartialOrd for ArrayString<CAP>",
         ],
         replacements: &[
-            (
-                "let range_slice: *const _ = &self[start..end];",
-                "let range_slice: *const [T] = &self[start..end];",
-            ),
             (
                 "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP> where T: PartialOrd {\n    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {\n        (**self).partial_cmp(other)\n    }\n\n    fn lt(&self, other: &Self) -> bool {\n        (**self).lt(other)\n    }\n\n    fn le(&self, other: &Self) -> bool {\n        (**self).le(other)\n    }\n\n    fn ge(&self, other: &Self) -> bool {\n        (**self).ge(other)\n    }\n\n    fn gt(&self, other: &Self) -> bool {\n        (**self).gt(other)\n    }\n}",
                 "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP> where T: PartialOrd {\n    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {\n        cmp::PartialOrd::partial_cmp(self.as_slice(), other.as_slice())\n    }\n\n    fn lt(&self, other: &Self) -> bool {\n        self.as_slice() < other.as_slice()\n    }\n\n    fn le(&self, other: &Self) -> bool {\n        self.as_slice() <= other.as_slice()\n    }\n\n    fn ge(&self, other: &Self) -> bool {\n        self.as_slice() >= other.as_slice()\n    }\n\n    fn gt(&self, other: &Self) -> bool {\n        self.as_slice() > other.as_slice()\n    }\n}",
