@@ -16,6 +16,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("anymap3", &["1.1.0"]),
     ("arrayvec", &["0.7.6", "0.7.8"]),
     ("axum", &["0.8.9"]),
+    ("axum-core", &["0.5.6"]),
     ("block-buffer", &["0.10.4"]),
     ("bstr", &["1.12.1", "1.13.1"]),
     ("bytemuck", &["1.25.2"]),
@@ -25,6 +26,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("clap_builder", &["4.5.60", "4.6.0", "4.6.7"]),
     ("cmov", &["0.5.4"]),
     ("ctutils", &["0.4.2", "0.4.3"]),
+    ("deadpool-postgres", &["0.14.2"]),
     ("der", &["0.7.10"]),
     ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.10.7", "0.11.3"]),
@@ -59,7 +61,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("kstring", &["2.0.2", "2.0.5"]),
     ("libm", &["0.2.16"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
-    ("md-5", &["0.11.0"]),
     ("mozjpeg", &["0.10.13"]),
     ("ndarray", &["0.17.2"]),
     ("nom", &["7.1.3", "8.0.0"]),
@@ -82,7 +83,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("rustfft", &["6.4.1"]),
     ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
     ("sha1", &["0.10.6", "0.10.7"]),
-    ("sha2", &["0.11.0", "0.11.1"]),
     ("string_cache", &["0.8.9", "0.9.0"]),
     ("string-interner", &["0.20.0"]),
     ("tar", &["0.4.46"]),
@@ -3373,18 +3373,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         }
         _ => {}
     }
-    if matches!(package, "md-5" | "sha2") && (out.contains("u64::from_le_bytes(*serialized_block_len.as_ref())")
-        || out.contains("u128::from_le_bytes(*serialized_block_len.as_ref())")) {
-        out = out
-            .replace(
-                "u64::from_le_bytes(*serialized_block_len.as_ref())",
-                "u64::from_le_bytes(serialized_block_len.into())",
-            )
-            .replace(
-                "u128::from_le_bytes(*serialized_block_len.as_ref())",
-                "u128::from_le_bytes(serialized_block_len.into())",
-            );
-    }
     if matches!(package, "axum-core" | "tower-http") && out.contains("body_from_impl!(std::borrow::Cow<'static, [u8]>);") {
         out = out
             .replace(
@@ -3395,9 +3383,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 "body_from_impl!(std::borrow::Cow<'static, str>);",
                 "impl From<std::borrow::Cow<'static, str>> for Body {\n    fn from(buf: std::borrow::Cow<'static, str>) -> Self {\n        match buf {\n            std::borrow::Cow::Borrowed(b) => Self::new(http_body_util::Full::from(b)),\n            std::borrow::Cow::Owned(o) => Self::new(http_body_util::Full::from(o)),\n        }\n    }\n}",
             );
-    }
-    if matches!(package, "launchdarkly-server-sdk-evaluation" | "serde_with") && out.contains("use serde_with::skip_serializing_none;") {
-        out = out.replace("use serde_with::skip_serializing_none;", "");
     }
     if matches!(package, "nom" | "winnow") && out.contains("self.map_input(ToOwned::to_owned)") {
         out = out.replace("self.map_input(ToOwned::to_owned)", "self.map_input(|i| i.to_owned())");
