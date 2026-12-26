@@ -59,10 +59,8 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("iri-string", &["0.7.10"]),
     ("itertools", &["0.14.0", "0.15.0"]),
     ("kstring", &["2.0.2", "2.0.5"]),
-    ("launchdarkly-server-sdk-evaluation", &["2.1.3", "2.2.1", "2.2.2"]),
     ("libm", &["0.2.16"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
-    ("markup5ever_rcdom", &["0.35.0+unofficial", "0.38.0+unofficial"]),
     ("md-5", &["0.11.0"]),
     ("mozjpeg", &["0.10.13"]),
     ("ndarray", &["0.17.2"]),
@@ -932,14 +930,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
         }
-        "aho-corasick" => {
-            if out.contains("#[repr(packed)]\npub(crate) struct Transition {") {
-                out = out.replace(
-                    "#[repr(packed)]\npub(crate) struct Transition {",
-                    "pub(crate) struct Transition {",
-                );
-            }
-        }
         "axum" => {
             if out.contains("type Rejection = <Extension<Self> as FromRequestParts<S>>::Rejection;") {
                 out = out
@@ -1087,12 +1077,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             if out.contains("TIMEZONES.get(s).cloned().ok_or(ParseError(()))") {
                 out = out.replace(
                     "TIMEZONES.get(s).cloned().ok_or(ParseError(()))",
-                    "TIMEZONES.get::<&str>(&s).cloned().ok_or(ParseError(()))",
-                );
-            }
-            if out.contains("TIMEZONES.get::<&str>(&s).cloned().ok_or(ParseError(()))") {
-                out = out.replace(
-                    "TIMEZONES.get::<&str>(&s).cloned().ok_or(ParseError(()))",
                     "TIMEZONES.entries().find(|(k, _)| **k == s).map(|(_, v)| *v).ok_or(ParseError(()))",
                 );
             }
@@ -2110,11 +2094,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 }
             }
         }
-        "launchdarkly-server-sdk-evaluation" => {
-            if out.contains("self.kind.eq(kind)") && out.contains("Context") {
-                out = out.replace("self.kind.eq(kind)", "(self.kind == *kind)");
-            }
-        }
         "litemap" => {
             if out.contains("pub trait StoreSlice<K: ?Sized, V: ?Sized>: Store<K, V> {") {
                 out = out.replace(
@@ -2141,20 +2120,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out.replace(
                     "fn lm_get_range(&self, range: Range<usize>) -> Option<&Self::Slice> {",
                     "fn lm_get_range(&self, range: Range<usize>) -> Option<&[(K, V)]> {",
-                );
-            }
-        }
-        "markup5ever_rcdom" => {
-            if out.contains("contents.borrow_mut().push_slice(text);") {
-                out = out.replace(
-                    "contents.borrow_mut().push_slice(text);",
-                    "contents.borrow_mut().push_slice(&text);",
-                );
-            }
-            if out.contains("contents.borrow_mut().push_slice(&text);") {
-                out = out.replace(
-                    "contents.borrow_mut().push_slice(&text);",
-                    "let mut c = contents.borrow_mut(); c.push_slice(text);",
                 );
             }
         }
@@ -2526,9 +2491,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out
                     .replace("pinned_wrapper!(Rc);", "")
                     .replace("pinned_wrapper!(Arc);", "");
-            }
-            if out.contains("(K, V): $($($bound +)*)?,") {
-                out = out.replace("(K, V): $($($bound +)*)?,", "$((K, V): $($bound +)+,)?");
             }
             if out.contains("$m!(Slice<$T>);") && out.contains("foreach_seq!") {
                 out = out.replace("            $m!(Slice<$T>);", "");
