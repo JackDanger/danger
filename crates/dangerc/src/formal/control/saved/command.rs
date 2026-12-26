@@ -32,6 +32,7 @@ struct Request {
 /// The command that tries `fact` on the program at `path`.
 pub fn try_line(path: &Path, variants: &[String], fact: &str) -> String {
     let variants: String = variants.iter().map(|v| format!(" --variant {v}")).collect();
+    let path = if path.as_os_str().is_empty() { Path::new("FILE.dg") } else { path };
     format!("danger prove {}{variants} --try '{}'", path.display(), fact.replace('\'', "'\\''"))
 }
 
