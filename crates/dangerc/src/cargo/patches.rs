@@ -82,7 +82,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
     ("sha1", &["0.10.6", "0.10.7"]),
     ("string_cache", &["0.8.9", "0.9.0"]),
-    ("string-interner", &["0.20.0"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("time", &["0.3.45", "0.3.47", "0.3.55"]),
@@ -3916,20 +3915,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }",
                 "        impl<'hash, $($generics)*> $crate::__private::Hash for ::alloc::boxed::Box<dyn $($path)* + 'hash> where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                let mut h = $crate::__private::FnvHasher::new();\n                $crate::DynHash::dyn_hash(&**self, &mut h);\n                state.write_u64($crate::__private::Hasher::finish(&h));\n            }\n        }",
-            ),
-        ],
-    },
-    CrateRewrite {
-        package: "string-interner",
-        markers: &["T: Copy + Hash + AsRef<str> + for<'a> PartialEq<&'a str>,"],
-        replacements: &[
-            (
-                "T: Copy + Hash + AsRef<str> + for<'a> PartialEq<&'a str>,",
-                "T: Copy + Hash + AsRef<str>,",
-            ),
-            (
-                "string == unsafe { backend.resolve_unchecked(*symbol) }",
-                "AsRef::<str>::as_ref(&string) == unsafe { backend.resolve_unchecked(*symbol) }",
             ),
         ],
     },
