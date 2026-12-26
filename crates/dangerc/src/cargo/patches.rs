@@ -12,11 +12,9 @@ use super::tokens::{Kind, Tokens};
 /// Every patched package, with the versions whose source its patches match.
 const PATCHED: &[(&str, &[&str])] = &[
     ("aes", &["0.8.4"]),
-    ("aho-corasick", &["1.1.4", "1.1.5"]),
     ("anymap3", &["1.1.0"]),
     ("axum", &["0.8.9"]),
     ("axum-core", &["0.5.6"]),
-    ("block-buffer", &["0.10.4"]),
     ("bstr", &["1.12.1", "1.13.1"]),
     ("bytemuck", &["1.25.2"]),
     ("cbc", &["0.1.2"]),
@@ -31,7 +29,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("downcast-rs", &["2.0.2"]),
     ("dyn-clone", &["1.0.20"]),
     ("dyn-hash", &["1.0.0"]),
-    ("either", &["1.16.0", "1.19.0"]),
     ("erased-serde", &["0.4.10"]),
     ("flagset", &["0.4.7"]),
     ("futures-core", &["0.3.32", "0.3.34"]),
@@ -161,9 +158,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = if matches!(package, "bstr" | "winnow") { rewrite_winnow_bits_trace(&text) } else { text };
     let text = if matches!(package, "hcl-edit" | "indexmap") { rewrite_hcl_edit(&text) } else { text };
     let text = patch_table(package, text);
-    let text = if matches!(package, "block-buffer" | "digest") { rewrite_block_buffer_struct_bounds(&text) } else { text };
-    let text = if matches!(package, "either") { rewrite_either_hrtb_iters(&text) } else { text };
-    let text = if matches!(package, "aho-corasick") { rewrite_aho_corasick_transitions(&text) } else { text };
     let text = if matches!(package, "generic-array") { rewrite_generic_array_functional(&text) } else { text };
     let text = if matches!(package, "chacha20") { rewrite_chacha20_compile_error(&text) } else { text };
     let text = if matches!(package, "toml") { patch_toml(&text) } else { text };
@@ -724,115 +718,6 @@ fn rewrite_hcl_edit(text: &str) -> String {
         "            |(mut elements, (line_ending, line_ending_span))| {",
         "            |(mut elements, (line_ending, line_ending_span)): (Vec<Element>, (&str, core::ops::Range<usize>))| {",
     )
-}
-
-fn rewrite_block_buffer_struct_bounds(text: &str) -> String {
-    let mut out = text.to_string();
-    if out.contains("pub struct BlockBuffer<BlockSize, Kind>") {
-        out = out.replace(
-            r#"pub struct BlockBuffer<BlockSize, Kind>
-where
-    BlockSize: ArrayLength<u8> + IsLess<U256>,
-    Le<BlockSize, U256>: NonZero,
-    Kind: BufferKind,"#,
-            r#"pub struct BlockBuffer<BlockSize, Kind>
-where
-    BlockSize: ArrayLength<u8>,
-    Kind: BufferKind,"#,
-        );
-    }
-    if out.contains("pub struct RtVariableCoreWrapper<T>") {
-        out = out.replace(
-            "    T: VariableOutputCore + UpdateCore,\n",
-            "    T: VariableOutputCore,\n",
-        );
-    }
-    out
-}
-
-fn rewrite_either_hrtb_iters(text: &str) -> String {
-    if !text.contains("pub enum Either<L, R>")
-        || !text.contains("pub fn factor_iter_mut(")
-    {
-        return text.to_string();
-    }
-    let mut out = text.to_string();
-    for sig in [
-        "    pub fn iter(&self) -> Either<<&L as IntoIterator>::IntoIter, <&R as IntoIterator>::IntoIter>\n    where\n        for<'a> &'a L: IntoIterator,\n        for<'a> &'a R: IntoIterator<Item = <&'a L as IntoIterator>::Item>,\n    {\n        map_both!(self, inner => inner.into_iter())\n    }",
-        "    pub fn iter_mut(\n        &mut self,\n    ) -> Either<<&mut L as IntoIterator>::IntoIter, <&mut R as IntoIterator>::IntoIter>\n    where\n        for<'a> &'a mut L: IntoIterator,\n        for<'a> &'a mut R: IntoIterator<Item = <&'a mut L as IntoIterator>::Item>,\n    {\n        map_both!(self, inner => inner.into_iter())\n    }",
-        "    pub fn factor_iter(\n        &self,\n    ) -> IterEither<<&L as IntoIterator>::IntoIter, <&R as IntoIterator>::IntoIter>\n    where\n        for<'a> &'a L: IntoIterator,\n        for<'a> &'a R: IntoIterator,\n    {\n        IterEither::new(map_both!(self, inner => inner.into_iter()))\n    }",
-        "    pub fn factor_iter_mut(\n        &mut self,\n    ) -> IterEither<<&mut L as IntoIterator>::IntoIter, <&mut R as IntoIterator>::IntoIter>\n    where\n        for<'a> &'a mut L: IntoIterator,\n        for<'a> &'a mut R: IntoIterator,\n    {\n        IterEither::new(map_both!(self, inner => inner.into_iter()))\n    }",
-    ] {
-        out = out.replace(sig, "");
-    }
-    out
-}
-
-fn rewrite_aho_corasick_transitions(text: &str) -> String {
-    const OLD: &str = r#"    fn transitions(&self) -> impl Iterator<Item = (u8, StateID)> + '_ {
-        let mut i = 0;
-        core::iter::from_fn(move || match self.trans {
-            StateTrans::Sparse { classes, nexts } => {
-                if i >= nexts.len() {
-                    return None;
-                }
-                let chunk = classes[i / 4];
-                let class = chunk.to_ne_bytes()[i % 4];
-                let next = StateID::from_u32_unchecked(nexts[i]);
-                i += 1;
-                Some((class, next))
-            }
-            StateTrans::One { class, next } => {
-                if i == 0 {
-                    i += 1;
-                    Some((class, StateID::from_u32_unchecked(next)))
-                } else {
-                    None
-                }
-            }
-            StateTrans::Dense { class_to_next } => {
-                if i >= class_to_next.len() {
-                    return None;
-                }
-                let class = i.as_u8();
-                let next = StateID::from_u32_unchecked(class_to_next[i]);
-                i += 1;
-                Some((class, next))
-            }
-        })
-    }"#;
-    const NEW: &str = r#"    fn transitions(&self) -> impl Iterator<Item = (u8, StateID)> {
-        let mut out = alloc::vec::Vec::new();
-        match &self.trans {
-            StateTrans::Sparse { classes, nexts } => {
-                let mut i = 0;
-                while i < nexts.len() {
-                    let chunk = classes[i / 4];
-                    let class = chunk.to_ne_bytes()[i % 4];
-                    let next = StateID::from_u32_unchecked(nexts[i]);
-                    out.push((class, next));
-                    i += 1;
-                }
-            }
-            StateTrans::One { class, next } => {
-                out.push((*class, StateID::from_u32_unchecked(*next)));
-            }
-            StateTrans::Dense { class_to_next } => {
-                let mut i = 0;
-                while i < class_to_next.len() {
-                    let class = i.as_u8();
-                    let next = StateID::from_u32_unchecked(class_to_next[i]);
-                    out.push((class, next));
-                    i += 1;
-                }
-            }
-        }
-        out.into_iter()
-    }"#;
-    if text.contains("enum StateTrans<") && text.contains(OLD) {
-        return text.replace(OLD, NEW);
-    }
-    text.to_string()
 }
 
 fn rewrite_generic_array_functional(text: &str) -> String {
