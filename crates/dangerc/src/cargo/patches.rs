@@ -147,7 +147,7 @@ pub fn apply_owned(package: &str, text: String) -> String {
         "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
         "iced-x86" => rewrite_iced_decoder(text),
         "clap_builder" => rewrite_clap_partial_eq(text),
-        "winnow" => rewrite_winnow_bits_trace(rewrite_clap_partial_eq(text)),
+        "winnow" => rewrite_winnow_bits_trace(text),
         "hcl-edit" | "indexmap" => rewrite_hcl_edit(text),
         "generic-array" => rewrite_generic_array_functional(text),
         "chacha20" => rewrite_chacha20_compile_error(text),
@@ -229,10 +229,6 @@ fn rewrite_iced_decoder(text: String) -> String {
 fn rewrite_clap_partial_eq(text: String) -> String {
     if !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
-            && !text.contains("BitError: ParserError<Bits<Input>>,")
-            && !text.contains("pub fn pattern<Input, Output, Count, Error: ParserError<Bits<Input>>>(")
-            && !text.contains("any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),")
-            && !text.contains("any.verify(move |t: &<Input as Stream>::Token| set.contains_token(t.clone())),")
     {
         return text;
     }
@@ -244,26 +240,6 @@ fn rewrite_clap_partial_eq(text: String) -> String {
         (
             "self.cmd.get_keymap().get(long_arg)",
             "self.cmd.get_keymap().get(&long_arg)",
-        ),
-        (
-            "    ByteError: ParserError<Input> + ErrorConvert<BitError>,\n    BitError: ParserError<Bits<Input>>,\n    Input: Stream<Token = u8> + Clone,\n    ParseNext: Parser<Input, Output, ByteError>,",
-            "    Input: Stream<Token = u8> + Clone,\n    ByteError: ParserError<Input> + ErrorConvert<BitError>,\n    BitError: ParserError<Bits<Input>>,\n    ParseNext: Parser<Input, Output, ByteError>,",
-        ),
-        (
-            "pub fn pattern<Input, Output, Count, Error: ParserError<Bits<Input>>>(\n    pattern: Output,\n    count: Count,\n) -> impl Parser<Bits<Input>, Output, Error>\nwhere\n    Input: Stream<Token = u8> + StreamIsPartial + Clone,",
-            "pub fn pattern<Input, Output, Count, Error>(\n    pattern: Output,\n    count: Count,\n) -> impl Parser<Bits<Input>, Output, Error>\nwhere\n    Input: Stream<Token = u8> + Clone + StreamIsPartial,\n    Error: ParserError<Bits<Input>>,",
-        ),
-        (
-            "pub fn bool<Input, Error: ParserError<Bits<Input>>>(input: &mut Bits<Input>) -> Result<bool, Error>\nwhere\n    Input: Stream<Token = u8> + StreamIsPartial + Clone,",
-            "pub fn bool<Input, Error>(input: &mut Bits<Input>) -> Result<bool, Error>\nwhere\n    Input: Stream<Token = u8> + Clone + StreamIsPartial,\n    Error: ParserError<Bits<Input>>,",
-        ),
-        (
-            "        any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),",
-            "        any::<Input, Error>.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),",
-        ),
-        (
-            "        any.verify(move |t: &<Input as Stream>::Token| set.contains_token(t.clone())),",
-            "        any::<Input, Error>.verify(move |t: &<Input as Stream>::Token| set.contains_token(t.clone())),",
         ),
     ];
     let mut out = text.to_string();
@@ -279,59 +255,8 @@ fn rewrite_winnow_bits_trace(text: String) -> String {
     if !text.contains("Bits<Input>")
             && !text.contains("impl_partial_eq!(Bytes,")
             && !text.contains("impl_partial_eq!(BStr,")
-            && !text.contains("empty.value(self.clone()).parse_next(input)")
-            && !text.contains("let e = e.into_inner().unwrap_or_else(|_err| {")
-            && !text.contains("alt(((one_of('1'..='9'), digit0).void(), one_of('0').void()))")
     {
         return text;
-    }
-    if text.contains("alt(((one_of('1'..='9'), digit0).void(), one_of('0').void()))") {
-        return text
-            .replace(
-                "alt(((one_of('1'..='9'), digit0).void(), one_of('0').void()))",
-                "alt::<Input, (), Error, _>(((one_of::<Input, _, Error>('1'..='9'), digit0::<Input, Error>).void(), one_of::<Input, _, Error>('0').void()))",
-            )
-            .replace(
-                "alt(((sign, one_of('1'..='9'), digit0).void(), one_of('0').void()))",
-                "alt::<Input, (), Error, _>(((sign, one_of::<Input, _, Error>('1'..='9'), digit0::<Input, Error>).void(), one_of::<Input, _, Error>('0').void()))",
-            )
-            .replace(
-                "let sign = opt(dispatch! {any.map(AsChar::as_char);\n            '+' => empty.value(true),\n            '-' => empty.value(false),\n            _ => fail,\n        });",
-                "let sign = opt::<Input, bool, Error, _>(dispatch! {any::<Input, Error>.map(AsChar::as_char);\n            '+' => empty::<Input, Error>.value(true),\n            '-' => empty::<Input, Error>.value(false),\n            _ => fail::<Input, bool, Error>,\n        });",
-            )
-            .replace(
-                "dispatch! {opt(peek(any).map(AsChar::as_char));",
-                "dispatch! {opt(peek(any::<I, E>).map(AsChar::as_char));",
-            )
-            .replace(
-                "Some('+') | Some('-') => (any, take_unsigned_float_or_exceptions).void(),",
-                "Some('+') | Some('-') => (any::<I, E>, take_unsigned_float_or_exceptions::<I, E>).void(),",
-            )
-            .replace(
-                "Some('.') => ('.', digit1, take_exp).void(),",
-                "Some('.') => ('.', digit1::<I, E>, take_exp::<I, E>).void(),",
-            )
-            .replace(
-                "_ => (digit1, opt(('.', opt(digit1))), take_exp).void(),",
-                "_ => (digit1::<I, E>, opt(('.', opt(digit1::<I, E>))), take_exp::<I, E>).void(),",
-            )
-            .replace(
-                "Some('E') | Some('e') => (one_of(['e', 'E']), opt(one_of(['+', '-'])), digit1).void(),",
-                "Some('E') | Some('e') => (one_of::<I, _, E>(['e', 'E']), opt(one_of::<I, _, E>(['+', '-'])), digit1::<I, E>).void(),",
-            );
-    }
-    if text.contains("empty.value(self.clone()).parse_next(input)") {
-        return text.replace(
-            "empty.value(self.clone()).parse_next(input)",
-            "empty::<I, E>.value(self.clone()).parse_next(input)",
-        );
-    }
-    if text.contains("let e = e.into_inner().unwrap_or_else(|_err| {") {
-        return text
-            .replace(
-                "        let (o, _) = (self.by_ref(), crate::combinator::eof)\n            .parse_next(&mut input)\n            .map_err(|e| {\n                let e = e.into_inner().unwrap_or_else(|_err| {\n                    panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\")\n                });\n                ParseError::new(input, start, e)\n            })?;\n        Ok(o)",
-                "        let o = match self.parse_next(&mut input) {\n            Ok(o) => o,\n            Err(e) => {\n                let e = match e.into_inner() {\n                    Ok(e) => e,\n                    Err(_err) => panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\"),\n                };\n                return Err(ParseError::new(input, start, e));\n            }\n        };\n        match crate::combinator::eof::<I, E>.parse_next(&mut input) {\n            Ok(_) => Ok(o),\n            Err(e) => {\n                let e = match e.into_inner() {\n                    Ok(e) => e,\n                    Err(_err) => panic!(\"complete parsers should not report `ErrMode::Incomplete(_)`\"),\n                };\n                Err(ParseError::new(input, start, e))\n            }\n        }",
-            );
     }
     if text.contains("impl_partial_eq!(Bytes,") || text.contains("impl_partial_eq!(BStr,") {
         let mut out = text.to_string();
@@ -1340,15 +1265,10 @@ fn patch_blocks(package: &str, mut out: String) -> String {
         }
         "inventory" => {
             if out.contains("let value_ptr = ptr::addr_of!(*node.value).cast::<T>();") {
-                out = out
-                    .replace(
-                        "        fn deref(&self) -> &Self::Target {\n            &(into_iter as fn() -> Iter<T>)\n        }",
-                        "        fn deref(&self) -> &Self::Target {\n            unreachable!()\n        }",
-                    )
-                    .replace(
-                        "let value_ptr = ptr::addr_of!(*node.value).cast::<T>();",
-                        "let value_ptr = (node.value as *const dyn ErasedNode as *const ()).cast::<T>();",
-                    );
+                out = out.replace(
+                    "let value_ptr = ptr::addr_of!(*node.value).cast::<T>();",
+                    "let value_ptr = (node.value as *const dyn ErasedNode as *const ()).cast::<T>();",
+                );
                 if let Some(idx) = out.find("macro_rules! __do_submit") {
                     let end = out[idx..].find("\n}\n").map(|n| idx + n + 3).unwrap_or(out.len());
                     out.replace_range(
@@ -3478,7 +3398,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         markers: &[
             "pub struct ScratchSpaceImpl<TI: LADatum> {",
             "pub enum FusedKerSpec<TI: Copy> {",
-            "inventory::iter::<",
             "pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {",
             "    T: LADatum,",
             "PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end }",
@@ -3500,11 +3419,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "pub struct DynKernel<const MR: usize, const NR: usize, Acc> {",
             ),
             ("    T: LADatum,", "    T: LADatum + 'static,"),
-            ("inventory::iter::<Routine>()", "inventory::iter::<Routine>.into_iter()"),
-            ("inventory::iter::<Settled>()", "inventory::iter::<Settled>.into_iter()"),
-            ("inventory::iter::<MmmExtractor>()", "inventory::iter::<MmmExtractor>.into_iter()"),
-            ("inventory::iter::<MmmRoutine>()", "inventory::iter::<MmmRoutine>.into_iter()"),
-            ("inventory::iter::<MmmTier>()", "inventory::iter::<MmmTier>.into_iter()"),
             (
                 "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
                 "WeightType::BlockQuant(pbqf.bq.clone())",
@@ -3538,7 +3452,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "pub struct Node<F: Fact, O>",
             "type Param: ?Sized;",
             "type Param = [usize];",
-            "inventory::iter::<",
             "TypedOp::declutter_with_session",
             "conflicting with {previous:?}.",
             "output.slice_mut(slice_info.as_ref()).assign(&input);",
@@ -3599,14 +3512,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             ("Option<&S::Param>", "Option<&[usize]>"),
             ("    type Param = [usize];\n", ""),
-            (
-                "inventory::iter::<InventorizedRuntime>()",
-                "inventory::iter::<InventorizedRuntime>.into_iter()",
-            ),
-            (
-                "inventory::iter::<ModelTransformFactory>()",
-                "inventory::iter::<ModelTransformFactory>.into_iter()",
-            ),
             (
                 "TypedOp::declutter_with_session",
                 "|op, s, m, n| op.declutter_with_session(s, m, n)",
