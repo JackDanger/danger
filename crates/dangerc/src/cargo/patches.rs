@@ -3807,7 +3807,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "tar",
-        markers: &["Archive<dyn Read", "ArchiveInner<dyn Read"],
+        markers: &["Archive<dyn Read", "ArchiveInner<dyn Read", "io::copy(&mut file.take"],
         replacements: &[
             (
                 "pub struct Archive<R: ?Sized + Read> {\n    inner: ArchiveInner<R>,\n}\n\npub struct ArchiveInner<R: ?Sized> {",
@@ -3847,8 +3847,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ("self.archive.inner.preserve_mtime", "self.archive.preserve_mtime"),
             ("self.archive.inner.overwrite", "self.archive.overwrite"),
             ("self.archive.inner.preserve_ownerships", "self.archive.preserve_ownerships"),
-            ("let reader = &self.archive.inner;", "let mut reader = self.archive;"),
-            ("reader.take(", "(&mut reader).take("),
+            ("let reader = &self.archive.inner;", "let reader = self.archive;"),
             (
                 "        if let Some(seekable_archive) = self.seekable_archive {\n            let pos = io::SeekFrom::Current(\n                i64::try_from(amt).map_err(|_| other(\"seek position out of bounds\"))?,\n            );\n            (&seekable_archive.inner).seek(pos)?;\n        } else {\n            let mut buf = [0u8; 4096 * 8];\n            while amt > 0 {\n                let n = cmp::min(amt, buf.len() as u64);\n                let n = (&self.archive.inner).read(&mut buf[..n as usize])?;",
                 "        if let Some((pos_cell, seek_obj)) = self.seekable_archive {\n            let pos = io::SeekFrom::Current(\n                i64::try_from(amt).map_err(|_| other(\"seek position out of bounds\"))?,\n            );\n            let new_pos = seek_obj.seek_cell(pos)?;\n            pos_cell.set(new_pos);\n        } else {\n            let mut buf = [0u8; 4096 * 8];\n            while amt > 0 {\n                let n = cmp::min(amt, buf.len() as u64);\n                let n = self.archive.read(&mut buf[..n as usize])?;",
@@ -3857,6 +3856,14 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ("impl<R: ?Sized + Seek> Seek for &ArchiveInner<R>", "impl<R: Seek> Seek for &ArchiveInner<R>"),
             ("use crate::archive::ArchiveInner;", "use crate::archive::ArchiveInnerRef;"),
             ("Data(io::Take<&'a ArchiveInner<dyn Read + 'a>>),", "Data(io::Take<ArchiveInnerRef<'a>>),"),
+            (
+                "io::copy(&mut file.take(entry.num_bytes), dst)?;",
+                "{ let mut d = dst; io::copy(&mut file.take(entry.num_bytes), &mut d)?; }",
+            ),
+            (
+                "let len = io::copy(file, dst)?;",
+                "let len = { let mut d = dst; io::copy(file, &mut d)? };",
+            ),
         ],
     },
 ];
