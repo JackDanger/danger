@@ -22,7 +22,7 @@ use std::sync::Mutex;
 
 pub use self::builtin::{Builtin, Gap, Id};
 use super::cover::Cover;
-use super::eval::{Eval, Kind, Reading, Site, State, Val};
+use super::eval::{Eval, Kind, Reached, Reading, Site, State, Val};
 use super::facts::{cell_choices, choices, view, watched, Atom, Cells, Fact, Keys, Order, Reader, Row, Told, View, Word};
 use super::mail::{group, Seen};
 use super::saved::reduce::{self, Kept, Written};
@@ -768,7 +768,7 @@ impl Search<'_, '_> {
             }
             let mut presumed = Vec::new();
             if mail && overflow == Overflow::Excluded {
-                given.extend(presumable.iter().map(|(_, s)| self.terms.not(s.when)));
+                given.extend(presumable.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
                 presumed.extend(presumable.into_iter().filter(|(g, _)| chosen[*g].partial).map(|(_, s)| s));
             }
             let (counts, tallies) = self.counted(pool, &after, &implied);
@@ -849,10 +849,15 @@ impl Search<'_, '_> {
                     match claim(system, &mut self.terms, (pre, None), goal, Reading::Assume(at.to_vec()), overflow, (keys, &[])) {
                         Ok(c) => {
                             members.extend(c.skolems.into_iter().take(WITNESSES));
-                            if !goal.helper && flat(system, goal) {
-                                spilled.extend(c.overflows.into_iter().map(|s| (g, s)));
+                            let mut holds = vec![c.holds];
+                            holds.extend(counts[g]);
+                            for site in c.overflows.into_iter().filter(|s| !goal.helper && s.reached != Reached::Maybe) {
+                                if overflow == Overflow::Excluded && site.reached == Reached::IfTrue {
+                                    holds.push(self.terms.not(site.when));
+                                }
+                                spilled.push((g, site));
                             }
-                            Some(counts[g].map_or(c.holds, |count| self.terms.and(&[c.holds, count])))
+                            Some(self.terms.and(&holds))
                         }
                         Err(_) if goal.helper => None,
                         Err(refusal) => return Err(refusal.into()),
@@ -900,7 +905,7 @@ impl Search<'_, '_> {
                 let at = self.places(&roots, &skolems);
                 let Assumed { known, members, mut network, spilled } = self.assumed(&pre, &roots, &mut keys, &at, overflow)?;
                 if overflow == Overflow::Excluded {
-                    network.extend(spilled.iter().map(|(_, s)| self.terms.not(s.when)));
+                    network.extend(spilled.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
                     let partial = |g: &usize| case.chosen[*g].partial;
                     case.presumed.extend(spilled.into_iter().filter(|(g, _)| partial(g)).map(|(_, s)| s));
                 }

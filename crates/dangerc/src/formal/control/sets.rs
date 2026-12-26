@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::eval::{names, parse_ty, visit, Eval, Kind, Reading, Site, Ty, Val, World};
+use super::eval::{names, parse_ty, visit, Eval, Kind, Reached, Reading, Site, Ty, Val, World};
 use super::syntax::{refuse, Expr, ExprKind, Pattern, Result};
 use super::term::{Terms, T};
 use crate::ast::{Program, StmtKind, Tokens};
@@ -375,7 +375,11 @@ impl Eval<'_> {
     fn quantify(&mut self, domain: &Val, all: bool, line: u32, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<Val> {
         let generic = self.arbitrary(all);
         let hazy = self.hazy;
-        let found = self.kept(domain, all, generic.unwrap_or(false), line)?;
+        let needed = self.needed;
+        self.needed = false;
+        let found = self.kept(domain, all, generic.unwrap_or(false), line);
+        self.needed = needed;
+        let found = found?;
         if generic.is_none() && !found.exact {
             return refuse(line, "a set, or a count, that a proof knows only in part, where its value has to be exact");
         }
@@ -385,7 +389,7 @@ impl Eval<'_> {
         let (path, sure) = (self.path.len(), self.sure.len());
         let mut parts = Vec::new();
         for e in found.all {
-            let t = self.part(e, all, path, holds)?;
+            let t = self.part(e, (all, found.exact), path, holds)?;
             if found.exact {
                 self.goes_on(all, t, self.hazy == hazy);
             }
@@ -396,7 +400,7 @@ impl Eval<'_> {
         if looked && matches!(self.reading, Reading::Claim(_)) {
             let around = std::mem::replace(&mut self.probing, true);
             for e in self.kept(domain, all, true, line)?.all {
-                self.part(e, all, path, holds)?;
+                self.part(e, (all, false), path, holds)?;
             }
             self.probing = around;
         }
@@ -415,18 +419,23 @@ impl Eval<'_> {
 
     /// What a quantifier says of one element. Computing the element fails only in a run that gets to
     /// it, past what `path` has gathered since the quantifier began.
-    fn part(&mut self, e: Element, all: bool, path: usize, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<T> {
+    fn part(&mut self, e: Element, (all, whole): (bool, bool), path: usize, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<T> {
         let mut over = Vec::new();
         for mut site in e.fails {
             let mut when = self.path[path..].to_vec();
             when.push(site.when);
             site.when = self.terms.and(&when);
+            site.reached = match () {
+                () if self.path.len() > self.sure.len() || !whole && !(all && self.needed) => Reached::Maybe,
+                () if !whole => site.reached.max(Reached::IfTrue),
+                () => site.reached,
+            };
             match (self.lenient && site.kind == Kind::Overflow, self.positive) {
                 (true, Some(_)) => over.push(site),
                 _ => self.sites.push(site),
             }
         }
-        let t = self.under(e.there, e.exact, |s| holds(s, e.value))?;
+        let t = self.through(all, whole, |s| s.under(e.there, e.exact, |s| holds(s, e.value)))?;
         let t = if all { self.terms.implies(e.there, t) } else { self.terms.and(&[e.there, t]) };
         let mut any: Vec<T> = over.iter().map(|s| s.when).collect();
         self.spared.extend(over);

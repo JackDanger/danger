@@ -1218,7 +1218,7 @@ impl Eval<'_> {
                 let (sites, scopes, seeking) = (self.sites.len(), self.scopes.len(), self.seeking);
                 self.scopes.push(bound);
                 self.depth = before;
-                let mut v = self.under(guard, true, |s| s.expr(&expr));
+                let mut v = self.through(all, false, |s| s.under(guard, true, |s| s.expr(&expr)));
                 if anyone && v.is_err() {
                     self.sites.truncate(sites);
                     self.scopes.truncate(scopes + 1);

@@ -618,6 +618,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             let share = match plan.source {
                 Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => self.left.min(GUESSING),
                 Source::Given(_) => self.left / 4,
+                Source::Outline { helped: true } => self.left / 4 * 3,
                 _ if n + 1 == attempts.len() => self.left,
                 _ => self.left / 2,
             };

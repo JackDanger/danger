@@ -161,11 +161,21 @@ impl Kind {
     }
 }
 
+/// Whether a run that evaluates a predicate gets to a place in it whenever `when` of that place says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reached {
+    Always,
+    /// Only if it finds the predicate true. It may stop at a member that makes it false.
+    IfTrue,
+    Maybe,
+}
+
 #[derive(Clone, Debug)]
 pub struct Site {
     pub when: T,
     pub line: u32,
     pub kind: Kind,
+    pub reached: Reached,
 }
 
 /// How a predicate is read: as something to prove, or as a hypothesis with the index terms at
@@ -231,6 +241,13 @@ pub struct Eval<'w> {
     pub(super) sure: Vec<T>,
     /// How many quantifiers so far may have missed something.
     pub(super) hazy: usize,
+    /// Whether the predicate is true only if what it reads now is.
+    pub(super) needed: bool,
+    /// How many of the quantifiers around what it reads now may have missed a member, and may stop
+    /// before they get to this one.
+    pub(super) loose: usize,
+    /// How many of them a run goes through to the end only because the predicate is true.
+    pub(super) leaning: usize,
     /// Whether only what may fail counts, and the value does not.
     pub(super) probing: bool,
     /// How many arbitrary processes the predicate read so far relates.
@@ -338,6 +355,9 @@ impl<'w> Eval<'w> {
             sure: Vec::new(),
             hazy: 0,
             probing: false,
+            needed: false,
+            loose: 0,
+            leaning: 0,
             depth: 0,
         }
     }
@@ -353,11 +373,16 @@ impl<'w> Eval<'w> {
             sure.push(fails);
             let when = self.terms.and(&sure);
             if self.terms.as_bool(when) != Some(false) {
-                self.risks.push(Site { when, line, kind });
+                self.risks.push(Site { when, line, kind, reached: Reached::Maybe });
             }
         }
         if !self.probing && self.terms.as_bool(when) != Some(false) {
-            self.sites.push(Site { when, line, kind });
+            let reached = match (self.stated && self.loose == 0 && self.sure.len() == self.path.len(), self.leaning) {
+                (false, _) => Reached::Maybe,
+                (true, 0) => Reached::Always,
+                (true, _) => Reached::IfTrue,
+            };
+            self.sites.push(Site { when, line, kind, reached });
         }
     }
 
@@ -1361,7 +1386,7 @@ impl<'w> Eval<'w> {
 
     /// Reads a predicate, whose quantifiers may err on the safe side.
     pub fn predicate(&mut self, tokens: &[Token], line: u32) -> Result<Val> {
-        (self.positive, self.stated) = (Some(true), true);
+        (self.positive, self.stated, self.needed) = (Some(true), true, true);
         self.tokens(tokens, line)
     }
 
@@ -1379,6 +1404,19 @@ impl<'w> Eval<'w> {
 
     pub fn bind(&mut self, var: &str, v: Val, body: &Expr) -> Result<Val> {
         self.applied(var, v, body, None)
+    }
+
+    /// Reads the members of a quantifier. A run that finds the predicate true has tried all of those
+    /// of a needed `all`. Of any other it may have tried only some, and the proof may know only some
+    /// of those unless it is `exact`.
+    pub(super) fn through<X>(&mut self, all: bool, exact: bool, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+        let around = (self.needed, self.loose, self.leaning);
+        self.needed &= all;
+        self.loose += usize::from(!exact && !self.needed);
+        self.leaning += usize::from(!exact && self.needed);
+        let out = run(self);
+        (self.needed, self.loose, self.leaning) = around;
+        out
     }
 
     pub(super) fn unsigned<X>(&mut self, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
@@ -1403,7 +1441,17 @@ impl<'w> Eval<'w> {
             Is::Closure(..) | Is::Lambda(..) | Is::For(..) | Is::While(..) | Is::Loop(_) | Is::Break | Is::Continue | Is::Return(_) => false,
         };
         let from = self.sites.len();
-        let v = if helps { self.value_of(e)? } else { self.unsigned(|s| s.value_of(e))? };
+        let needed = self.needed;
+        self.needed &= match &*e.kind {
+            Is::Binary(op, ..) => op == "&&",
+            Is::Block(b) => b.stmts.is_empty(),
+            Is::Method(_, name, _) => name == "all",
+            Is::Macro(..) => true,
+            _ => false,
+        };
+        let v = if helps { self.value_of(e) } else { self.unsigned(|s| s.value_of(e)) };
+        self.needed = needed;
+        let v = v?;
         let (true, Some(positive), Val::Bool(holds)) = (self.lenient, self.positive, &v) else { return Ok(v) };
         let (over, rest): (Vec<Site>, Vec<Site>) = self.sites.drain(from..).partition(|s| s.kind == Kind::Overflow);
         self.sites.extend(rest);
@@ -2220,9 +2268,11 @@ impl<'w> Eval<'w> {
                 let v = if as_process { Val::Proc(k) } else { Val::Int { signed: false, t: index } };
                 self.depth = 0;
                 let hazy = self.hazy;
-                let v = self.under(exists, true, |s| {
-                    let v = s.applied(var, v, body, None)?;
-                    s.truth(v, line)
+                let v = self.through(all, !symbolic, |s| {
+                    s.under(exists, true, |s| {
+                        let v = s.applied(var, v, body, None)?;
+                        s.truth(v, line)
+                    })
                 });
                 inner = inner.max(self.depth);
                 let v = match v {
@@ -2256,7 +2306,7 @@ impl<'w> Eval<'w> {
                 for n in a..b {
                     let v = Val::Int { signed, t: self.terms.bv(w, n) };
                     let hazy = self.hazy;
-                    let v = self.applied(var, v, body, None).and_then(|v| self.truth(v, line));
+                    let v = self.through(all, true, |s| s.applied(var, v, body, None)).and_then(|v| self.truth(v, line));
                     let Ok(v) = v else {
                         self.path.truncate(path);
                         self.sure.truncate(sure);
@@ -2306,7 +2356,7 @@ impl<'w> Eval<'w> {
             let above = self.terms.cmp(le, lo, t);
             let below = self.terms.cmp(if inclusive { le } else { lt }, t, hi);
             let inside = self.terms.and(&[above, below]);
-            let v = self.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None));
+            let v = self.through(all, false, |s| s.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None)));
             if v.is_err() {
                 self.seeking -= usize::from(!skolem);
             }
@@ -2320,7 +2370,7 @@ impl<'w> Eval<'w> {
             let below = self.terms.cmp(if inclusive { le } else { lt }, t, hi);
             let inside = self.terms.and(&[above, below]);
             let around = std::mem::replace(&mut self.probing, true);
-            let v = self.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None));
+            let v = self.through(all, false, |s| s.under(inside, true, |s| s.applied(var, Val::Int { signed, t }, body, None)));
             self.probing = around;
             if let Err(refusal) = v {
                 self.seeking -= 1;

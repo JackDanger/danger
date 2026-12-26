@@ -774,6 +774,34 @@ fn proves_unseen(source: &str) -> bool {
     report.is_ok_and(|r| r.proved)
 }
 
+/// A run that reads `first` stops at the message 0, so it never adds to `y`. That `first` is not
+/// proved must not leave behind that no state overflows in it.
+#[test]
+fn a_claim_that_fails_lends_nothing_to_the_others() {
+    if !live_z3() {
+        return;
+    }
+    let source = "enum M { A { v: u8 } }\n\
+         aux y: u8 = 0;\n\
+         aux bad: bool = false;\n\
+         proc w {\n\
+             send to s: M::A { v: 0 };\n\
+             send to s: M::A { v: 1 }; aux { y = 200; }\n\
+         }\n\
+         proc s daemon mailbox<M>(unordered) {\n\
+             loop {\n\
+                 receive { M::A { v } => { aux { if v == 1 && y == 200 { bad = true; } } } }\n\
+             }\n\
+         }\n\
+         invariant first: forall M::A { v } to s in waiting { v != 0 && y + 100 > 0 };\n\
+         invariant second: !bad;";
+    let _alone = alone();
+    super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (proved, _) = super::proofs(&model(source), 50_000_000, "");
+    super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(proved.is_empty(), "{proved:?}");
+}
+
 /// A claim that computes with every member says nothing of a value that is not one, so it must not
 /// lend its proof that such a value cannot make it panic.
 #[test]

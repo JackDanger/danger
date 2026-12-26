@@ -159,12 +159,10 @@ Where one does not hold yet, the gap is a request below.
   three acceptors and two proposers. Every question the prover got to was settled. The steps of the
   acceptor alone took more than half the limit. Done when agreement is proved for every number of
   ballots, and the example has the lemmas.
-- **Prove `termination.dg`.** Its lemmas about the token add the counters of several nodes. The prover
-  proves six of the nine and then no longer knows that a sum did not overflow before the step.
-  Done when `no_false_alarm` is proved for every `WORK`.
 - **Prove what depends on the order of messages.** A proof lets messages in an ordered mailbox
-  overtake each other, so a claim that needs their order stays undecided. Done when a proof knows
-  which of two messages from one sender waits first.
+  overtake each other. After `send A; send B` to a default mailbox, `check` settles that B is not
+  received first, and `--prove` does not. Done when a proof knows which of two messages from one
+  sender waits first.
 - **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.
