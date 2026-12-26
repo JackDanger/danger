@@ -127,6 +127,21 @@ Where one does not hold yet, the gap is a request below.
   that stops 80 of 900 programs. Done when a step takes both outcomes, each with what it implies.
 - **Look further for a witness.** For `exists` over a range that is not literal, a proof tries only
   the cells that the step names. It says so when it fails, but not which cell it lacked.
+- **Search for the facts that built-in claims need.** `panic`, `overflow` and `deadlock` are proved
+  from fixed guesses and the facts that the declared claims needed, in `formal/control/infer/builtin.rs`.
+  Work back from the step that is stuck, as for a declared claim, and save those facts in the `.proof`.
+- **Prove the built-in claims beside messages and sets.** `two_phase_commit.dg` proves its declared claims
+  and leaves `panic`, `overflow` and `deadlock` open, as does any program with a mailbox or with a set as
+  `aux` state. Read each step's sites at every message it can take, and decide when a `receive` can go on.
+- **Prove `leads_to` for every number of processes.** `peterson.dg` settles `no_starvation` by
+  search, for the model's values only. Rank the states under weak fairness.
+- **Show more overflows that need billions of steps.** The engine follows one process that repeats a
+  loop, in programs without arrays or weak orderings. Two processes that take turns, or a counter in
+  an array, leave `overflow` unproved.
+- **Say which params a limited proof covers.** The ticket lock's `exclusion` holds for
+  `N <= 4294967296`, and the text report says "the model's values". Only the JSON `reason` has the limit.
+- **Stop proving sooner.** `check gzippy_ring.dg --prove` took 165 s on a busy machine and proved
+  nothing beyond the 3,514 states that the search had covered. Done when it takes a few seconds.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
   for them, because a proof joins an unlock or a send to the step before it. No claim can read a
   lock's owner, so that joining may never matter. A claim can read a mailbox, so a send has to be a

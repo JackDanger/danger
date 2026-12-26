@@ -6,9 +6,11 @@
 //! facts, ends the search.
 
 mod ask;
+mod builtin;
 mod directed;
 mod messages;
 mod plain;
+mod pump;
 mod relevance;
 mod walk;
 
@@ -18,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
+pub use self::builtin::{Builtin, Gap, Id};
 use super::cover::Cover;
 use super::eval::{Eval, Kind, Reading, Site, State, Val};
 use super::facts::{cell_choices, choices, view, watched, Atom, Cells, Fact, Keys, Order, Reader, Row, Told, View, Word};
@@ -27,7 +30,7 @@ use super::saved::run::{self, Run};
 use super::saved::stuck::{self, Stuck};
 use super::saved::written::{self, Names};
 use super::saved;
-use super::solver::{Ask, Halt, Meter, Solver, Verdict};
+use super::solver::{number, Ask, Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
 use super::syntax::{expression, Expr, ExprKind, Result as Parsed};
 use super::term::{Env, Known, Memo, Scalar, Sort, Terms, Value, T};
@@ -150,6 +153,8 @@ pub struct Outcome {
     pub open: BTreeSet<(u32, Kind)>,
     /// The facts that prove the claims, for a plan that reduces them.
     pub facts: Option<Written>,
+    /// What a [`Source::Witnessed`] attempt says of the claims that every program makes.
+    pub builtins: Vec<Builtin>,
 }
 
 #[derive(Clone)]
@@ -181,6 +186,8 @@ pub struct Case {
     presumed: Vec<Site>,
     /// The array cells at which quantified facts are assumed. The last are arbitrary.
     pub at: Vec<T>,
+    /// Where evaluating a step obligation, given by its number, may overflow or panic.
+    risky: Vec<(usize, Site)>,
 }
 
 /// The arbitrary values at which a claim was read after a step, and whether it was read only at some
@@ -235,6 +242,7 @@ struct Claim {
     skolems: Vec<T>,
     sought: bool,
     partial: bool,
+    panics: Vec<Site>,
 }
 
 /// The messages at which a claim is read, and the values of its quantifiers from an earlier reading.
@@ -261,12 +269,12 @@ fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>), g
     }
     let mut all = vec![holds];
     if !assumed || flat(system, goal) {
-        for s in panics {
+        for s in &panics {
             all.push(e.terms.not(s.when));
         }
     }
     let (skolems, sought, partial) = (std::mem::take(&mut e.skolems), e.sought, e.partial);
-    Ok(Claim { holds: e.terms.and(&all), overflows, spared, skolems, sought, partial })
+    Ok(Claim { holds: e.terms.and(&all), overflows, spared, panics, skolems, sought, partial })
 }
 
 fn quantifiers(system: &System<'_>, goal: &Goal<'_>) -> usize {
@@ -365,6 +373,9 @@ pub enum Source {
     Search,
     /// These.
     Given(Vec<Fact>),
+    /// These, plain ones, and what the witnesses in the system say. The attempt also decides the
+    /// claims that every program makes, for at most this many processes in each set.
+    Witnessed(Vec<Fact>, Option<u64>),
 }
 
 #[derive(Clone, Debug)]
@@ -474,6 +485,11 @@ pub fn offers(
     Ok(Offers::Facts(out))
 }
 
+/// A run of one process, too long to walk, that ends in an overflow.
+pub fn pumped(system: &System<'_>, terms: Terms, meter: &Meter) -> Result<Option<Gap>, Halt> {
+    Search::new(system, terms, &[], meter).pumped()
+}
+
 /// One instance of a guess, by the positions at which it speaks.
 struct Check {
     guess: usize,
@@ -520,6 +536,15 @@ impl Search<'_, '_> {
                 pool
             }
             Source::Given(facts) => facts.clone(),
+            Source::Witnessed(facts, _) => {
+                let mut pool = plain::guesses(&mut self.terms, system, false);
+                pool.extend(builtin::witnessed(&mut self.terms, system));
+                pool.retain(|g| builtin::telling(system, g, overflow));
+                self.walk(FEW, &mut failures)?;
+                self.unrefuted(&mut pool)?;
+                pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
+                pool
+            }
             Source::Search => {
                 self.walk(MANY, &mut failures)?;
                 #[cfg(test)]
@@ -560,12 +585,17 @@ impl Search<'_, '_> {
                 failures.insert(g, Failure { round, ..failure });
             }
             if plan.say == Say::First && failures.keys().any(|g| !self.goals[*g].helper) {
-                return Ok(Outcome { failures, helpers: Vec::new(), open: BTreeSet::new(), facts: None });
+                return Ok(Outcome { failures, helpers: Vec::new(), open: BTreeSet::new(), facts: None, builtins: Vec::new() });
             }
             round += 1;
         }
         let alive = standing(&alive, &covers);
-        let open = self.open(&start, &cases, &alive, &proving)?;
+        let builtins = if matches!(plan.source, Source::Witnessed(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow)? } else { Vec::new() };
+        let open = if builtins.is_empty() {
+            self.open(&start, &cases, &alive, &proving)?
+        } else {
+            builtins.iter().flat_map(|b| b.gaps.iter().filter_map(|g| Some((g.line?, g.kind?)))).collect()
+        };
         let complete = failures.keys().all(|g| self.goals[*g].helper);
         let reduce = plan.reduce.filter(|_| system.world.mail.families.is_empty());
         let facts = if let (Some(most), true) = (reduce, complete) {
@@ -579,7 +609,7 @@ impl Search<'_, '_> {
             None
         };
         let helpers = pool.into_iter().zip(alive).filter(|(_, alive)| *alive).map(|(fact, _)| fact).collect();
-        Ok(Outcome { failures, helpers, open, facts })
+        Ok(Outcome { failures, helpers, open, facts, builtins })
     }
 
     /// Whether `fact` rules out a single value of a word that counts. The next value would only ask for
@@ -726,9 +756,12 @@ impl Search<'_, '_> {
                     *c = self.stated_by(&step.next, old, goal, Reading::Claim(among.clone()), overflow, (&keys, &c.skolems))?;
                 }
             }
-            let (mut claims, mut spilled, mut chosen) = (Vec::new(), Vec::new(), Vec::new());
-            for (c, goal) in stated.into_iter().zip(self.goals) {
+            let (mut claims, mut spilled, mut chosen, mut risky) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (g, (c, goal)) in stated.into_iter().zip(self.goals).enumerate() {
                 chosen.push(Chosen { skolems: c.skolems.clone(), partial: c.partial, sought: c.sought });
+                if goal.step {
+                    risky.extend(c.overflows.iter().chain(&c.panics).map(|s| (g, s.clone())));
+                }
                 claims.push(Some(self.exact(c, overflow, goal, &mut given, &mut spilled)));
             }
             let mut presumed = Vec::new();
@@ -757,6 +790,7 @@ impl Search<'_, '_> {
                 spilled,
                 presumed,
                 at,
+                risky,
             });
             self.meter.charge((self.terms.len() - built) as u64 * BUILT)?;
         }
@@ -927,7 +961,7 @@ impl Search<'_, '_> {
     fn stated_by(&mut self, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, overflow: Overflow, at: At<'_>) -> Result<Claim, Halt> {
         match claim(self.system, &mut self.terms, (state, old), goal, reading, overflow, at) {
             Ok(c) => Ok(c),
-            Err(_) if goal.helper => Ok(Claim { holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), skolems: Vec::new(), sought: false, partial: false }),
+            Err(_) if goal.helper => Ok(Claim { holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), panics: Vec::new(), skolems: Vec::new(), sought: false, partial: false }),
             Err(refusal) => Err(refusal.into()),
         }
     }
@@ -972,7 +1006,9 @@ impl Search<'_, '_> {
         let mut given = system.shape.clone();
         given.extend(&system.starts);
         for site in &system.start_sites {
-            given.push(self.terms.not(site.when));
+            if site.kind == Kind::Panic || (site.kind == Kind::Overflow && overflow == Overflow::Excluded) {
+                given.push(self.terms.not(site.when));
+            }
         }
         let (mut claims, mut spilled) = (Vec::new(), Vec::new());
         for goal in self.goals {
@@ -1013,6 +1049,7 @@ impl Search<'_, '_> {
             spilled,
             presumed: Vec::new(),
             at: fresh,
+            risky: Vec::new(),
         })
     }
 
@@ -1208,6 +1245,7 @@ impl Search<'_, '_> {
     ) -> Result<Vec<(usize, Failure)>, Halt> {
         let mut out: BTreeMap<usize, Failure> = BTreeMap::new();
         let mut at: BTreeMap<usize, usize> = BTreeMap::new();
+        let ends: Vec<T> = self.system.start_sites.iter().filter(|s| s.kind.ends()).map(|s| s.when).collect();
         let mut z3 = self.solver()?;
         for (n, case) in [start].into_iter().chain(cases).enumerate() {
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
@@ -1223,6 +1261,7 @@ impl Search<'_, '_> {
                 if !proving[g] || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
                 }
+                let mut real = step.is_none() && !self.system.start_drawn;
                 let lens = case.focus.get(g).and_then(Option::as_ref);
                 let verdict = if let Some(l) = lens {
                     let lost = out.keys().copied().collect();
@@ -1246,6 +1285,13 @@ impl Search<'_, '_> {
                     }
                     let verdict = self.refute(&mut z3, &[t], &mut declared)?;
                     z3.send("(pop)\n")?;
+                    real &= verdict == Verdict::Sat;
+                    if real && !ends.is_empty() {
+                        let unless: Vec<T> = ends.iter().copied().chain([t]).collect();
+                        let begins = self.terms.or(&unless);
+                        real = self.refute(&mut z3, &[begins], &mut declared)? == Verdict::Sat;
+                        z3.send("(pop)\n")?;
+                    }
                     verdict
                 };
                 let failure = match verdict {
@@ -1255,11 +1301,12 @@ impl Search<'_, '_> {
                     }
                     Verdict::Sat => {
                         let reason = match step {
+                            None if !real => "it does not hold in an initial state, though a panic or overflow there may keep any run from reaching it".to_owned(),
                             None => "it does not hold in every initial state".to_owned(),
                             Some(_) if goal.step => format!("a step breaks it{}", self.during(step)),
                             Some(_) => format!("it is not inductive{}", self.during(step)),
                         };
-                        Some(Failure { round: 0, real: step.is_none(), reached: step.is_none(), reason, example: None, stuck: None, values: Vec::new() })
+                        Some(Failure { round: 0, real, reached: real, reason, example: None, stuck: None, values: Vec::new() })
                     }
                 };
                 if let Some(failure) = failure {
@@ -1282,7 +1329,10 @@ impl Search<'_, '_> {
                     continue;
                 };
                 let step = at[g].checked_sub(1).map(|k| &self.system.transitions[k]);
-                let hypotheses = self.against(case, *g, alive, proving, &lost);
+                let mut hypotheses = self.against(case, *g, alive, proving, &lost);
+                if step.is_none() && failure.real {
+                    hypotheses.extend(ends.iter().map(|t| self.terms.not(*t)));
+                }
                 let system = self.system;
                 let keys = case.focus.get(*g).and_then(Option::as_ref).map_or(&case.keys, |l| &l.keys);
                 let (letters, asked) = self.letters(step, keys);
@@ -1351,15 +1401,33 @@ impl Search<'_, '_> {
         out.into_iter().collect()
     }
 
+    /// The state of the model that `z3` holds.
+    fn example(&self, z3: &mut Solver, declared: &mut HashSet<T>) -> Result<Option<String>, Halt> {
+        let mut asked: Vec<T> = Vec::new();
+        stuck::state(&self.terms, self.system, &self.names, &mut |t| {
+            asked.push(t);
+            0
+        });
+        let mut text = String::new();
+        for t in &asked {
+            self.terms.declare(*t, declared, &mut text);
+        }
+        z3.send(&text)?;
+        if z3.check(self.meter)? != Verdict::Sat {
+            return Ok(None);
+        }
+        let values = z3.values(&asked.iter().map(|t| self.terms.text(*t)).collect::<Vec<_>>())?;
+        let known: HashMap<T, u64> = asked.into_iter().zip(values.iter().map(|v| number(v).unwrap_or(0))).collect();
+        let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| known.get(&t).copied().unwrap_or(0));
+        Ok(Some(format!("    the state\n        {}", lines.join("\n        "))))
+    }
+
     pub fn open(&mut self, start: &Case, cases: &[Case], alive: &[bool], proving: &[bool]) -> Result<BTreeSet<(u32, Kind)>, Halt> {
         let mut open: BTreeSet<(u32, Kind)> = BTreeSet::new();
-        for site in &self.system.start_sites {
-            open.insert((site.line, site.kind));
-        }
         let mut z3 = self.solver()?;
         let system = self.system;
         let steps = system.transitions.iter().map(|s| (s.when.as_slice(), s.sites.as_slice()));
-        for (case, (when, sites)) in [start].into_iter().chain(cases).zip([(system.starts.as_slice(), &[][..])].into_iter().chain(steps)) {
+        for (case, (when, sites)) in [start].into_iter().chain(cases).zip([(system.starts.as_slice(), system.start_sites.as_slice())].into_iter().chain(steps)) {
             open.extend(case.presumed.iter().map(|s| (s.line, s.kind)));
             if sites.is_empty() && case.spilled.is_empty() {
                 continue;
@@ -1458,7 +1526,7 @@ impl Search<'_, '_> {
         Ok(())
     }
 
-    fn reached(&self, env: &Env) -> String {
+    fn shown(&self, env: &Env) -> String {
         let mut known = env.clone();
         let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| self.terms.value(t, &mut known, &mut |_| Value::Word(0)).word());
         format!("    the state\n        {}", lines.join("\n        "))

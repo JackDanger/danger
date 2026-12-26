@@ -142,6 +142,8 @@ pub struct Certificate {
     pub params: Vec<(String, ParamScope)>,
     /// Constraints on the params that the proof assumes.
     pub assumptions: Vec<String>,
+    /// Limits on the params that the proof assumes and the model's values meet.
+    pub bounds: Vec<String>,
     pub order: MemoryOrder,
     pub arithmetic: Arithmetic,
     /// Whether the proof also covers runs in which a process panics.
@@ -161,6 +163,7 @@ impl Certificate {
             variants: variants.to_vec(),
             params: params.collect(),
             assumptions: Vec::new(),
+            bounds: Vec::new(),
             order: memory_order(program),
             arithmetic,
             outlives_panics: true,

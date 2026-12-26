@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::super::facts::{view, Shape, View};
 use super::super::solver::{number, Halt, Meter, Solver, Verdict};
+use super::super::steps::witness::ghostly;
 use super::super::steps::{System, Transition};
 use super::super::term::{Terms, BOOL, T};
 use super::written::{global, guards, local, number as spelled, standing, Names};
@@ -162,7 +163,7 @@ fn scalars(system: &System<'_>, now: &View) -> Vec<Leaf> {
         let signed = matches!(system.world.constants.get(name), Some(super::super::eval::Val::Int { signed: true, .. }));
         out.push(Leaf { name: Name::Param(name.clone()), t: *t, shape: Shape::Int(0, signed) });
     }
-    for (name, (t, shape)) in &now.globals {
+    for (name, (t, shape)) in now.globals.iter().filter(|(n, _)| !ghostly(n)) {
         out.push(Leaf { name: Name::Global(name.clone()), t: *t, shape: *shape });
     }
     for (k, slot) in now.slots.iter().enumerate() {
@@ -170,7 +171,7 @@ fn scalars(system: &System<'_>, now: &View) -> Vec<Leaf> {
         if system.world.procs[system.state.slots[k].set].symbolic {
             out.push(Leaf { name: Name::Index(k), t: index, shape: Shape::Int(64, false) });
         }
-        for (name, (t, shape)) in slot.locals.iter().filter(|(_, l)| l.0 != index) {
+        for (name, (t, shape)) in slot.locals.iter().filter(|(n, l)| l.0 != index && !ghostly(n)) {
             out.push(Leaf { name: Name::Local(k, name.clone()), t: *t, shape: *shape });
         }
     }

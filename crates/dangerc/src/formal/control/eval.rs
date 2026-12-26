@@ -31,7 +31,7 @@ pub enum Ty {
 /// How many values of a range a claim about a reached state is tried at.
 const SEEN: u64 = 8;
 const INEXACT: &str = "a quantifier over a range whose bounds are not literals, or over a set with a symbolic size, where its value has to be exact";
-const UNWRITTEN: &str = "a value whose integer type is not written: annotate its `let`";
+pub const UNWRITTEN: &str = "a value whose integer type is not written: annotate its `let`";
 
 #[derive(Clone, Debug)]
 pub enum Val {
@@ -67,7 +67,7 @@ pub enum Val {
 }
 
 /// Whether `v` holds one of several literals: an expression may, a variable may not.
-fn vague(v: &Val) -> bool {
+pub fn vague(v: &Val) -> bool {
     match v {
         Val::Lits(_) => true,
         Val::Struct(_, fields) => fields.values().any(vague),
@@ -150,6 +150,15 @@ pub enum Kind {
     Panic,
     /// An assertion in erased `aux` code: the native program runs past it.
     Ghost,
+    /// Code without a meaning here, or that the exploration skips, which may overflow or panic.
+    Unread,
+}
+
+impl Kind {
+    /// Whether the exploration ends a run there.
+    pub fn ends(self) -> bool {
+        matches!(self, Kind::Overflow | Kind::Panic)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -179,6 +188,8 @@ pub struct Eval<'w> {
     pub guards: Vec<(String, String)>,
     pub path: Vec<T>,
     pub sites: Vec<Site>,
+    /// Some value here stands for any of several, so one choice of it does not make a real run.
+    pub drawn: bool,
     /// Constraints on the fresh constants an evaluation introduced.
     pub facts: Vec<T>,
     pub reading: Reading,
@@ -301,6 +312,7 @@ impl<'w> Eval<'w> {
             guards: Vec::new(),
             path: Vec::new(),
             sites: Vec::new(),
+            drawn: false,
             facts: Vec::new(),
             reading: Reading::Claim(Vec::new()),
             known: BTreeMap::new(),
@@ -361,6 +373,28 @@ impl<'w> Eval<'w> {
         self.path.truncate(path);
         self.sure.truncate(sure);
         out
+    }
+
+    /// Code that may do anything when `when` holds.
+    pub fn unread(&mut self, when: T, line: u32) {
+        self.site(when, line, Kind::Unread);
+    }
+
+    /// Evaluates the values that a message shows when `when` holds.
+    fn shown(&mut self, values: &[Vec<Token>], when: T, line: u32) {
+        for value in values {
+            let named = value.len() > 2 && value[0].is_ident() && value[1].is("=");
+            let _ = self.under(when, true, |s| {
+                let (sites, risks) = (s.sites.len(), s.risks.len());
+                if s.unsigned(|s| s.tokens(if named { &value[2..] } else { value }, line)).is_err() {
+                    s.sites.truncate(sites);
+                    s.risks.truncate(risks);
+                    let yes = s.terms.bool(true);
+                    s.unread(yes, line);
+                }
+                Ok(())
+            });
+        }
     }
 
     pub fn require(&mut self, holds: T, line: u32) {
@@ -1076,6 +1110,7 @@ impl<'w> Eval<'w> {
                 let (p, q) = (self.terms.eq(a, least), self.terms.eq(b, minus));
                 let both = self.terms.and(&[p, q]);
                 self.site(both, line, Kind::Panic);
+                self.site(both, line, Kind::Overflow);
             }
             let name = match (op, signed) {
                 ("/", false) => "bvudiv",
@@ -1209,6 +1244,11 @@ impl<'w> Eval<'w> {
         self.facts.push(fact);
         let some = self.terms.cmp(if inclusive { le } else { lt }, lo, hi);
         self.require(some, line);
+        if signed {
+            let zero = self.terms.bv(self.terms.width(lo), 0);
+            let natural = self.terms.cmp("bvsle", zero, lo);
+            self.require(natural, line);
+        }
         Ok(Val::Int { signed, t })
     }
 
@@ -1264,12 +1304,25 @@ impl<'w> Eval<'w> {
                 if self.sites[sites..].iter().any(|s| s.kind != Kind::Overflow) {
                     return refuse(e.line, "an array initializer that may panic");
                 }
+                let risky = self.sites.len() > sites;
                 self.sites.truncate(sites);
                 let item = self.word(item, e.line)?;
                 let len = match shape {
                     Ok(t) => t,
                     Err(n) => self.terms.bv(64, n),
                 };
+                let indexes = match shape {
+                    _ if !risky => Vec::new(),
+                    Err(n) if n <= 256 => (0..n).map(|k| self.terms.bv(64, k)).collect(),
+                    _ => {
+                        self.drawn = true;
+                        vec![self.terms.fresh("k", Sort::Scalar(Scalar::Bv(64)))]
+                    }
+                };
+                for k in indexes {
+                    let inside = self.terms.cmp("bvult", k, len);
+                    self.under(inside, true, |s| s.applied(var, Val::Int { signed: false, t: k }, body, Some(elem)))?;
+                }
                 Ok(Val::Words { elem: (**elem).clone(), len, words: self.terms.lambda(bound, item) })
             }
             (ExprKind::If(cond, then, otherwise), _) => self.conditional(cond, then, otherwise.as_ref(), Some(ty), e.line),
@@ -1589,6 +1642,12 @@ impl<'w> Eval<'w> {
                 if body.iter().any(writes) {
                     return refuse(line, format!("an effect inside `{name}!`"));
                 }
+                let sites = self.sites.len();
+                let yes = self.terms.bool(true);
+                self.shown(parts.get(1..).unwrap_or_default(), yes, line);
+                for site in &mut self.sites[sites..] {
+                    site.kind = Kind::Unread;
+                }
                 Ok(Val::Unit)
             }
             "assert" | "debug_assert" => {
@@ -1596,6 +1655,8 @@ impl<'w> Eval<'w> {
                 let v = self.tokens(&parts[0], line);
                 self.positive = around;
                 let holds = self.truth(v?, line)?;
+                let fails = self.terms.not(holds);
+                self.shown(parts.get(2..).unwrap_or_default(), fails, line);
                 self.require(holds, line);
                 Ok(Val::Unit)
             }
@@ -1603,11 +1664,14 @@ impl<'w> Eval<'w> {
                 let (a, b) = (self.tokens(&parts[0], line)?, self.tokens(&parts[1], line)?);
                 let same = self.equal(a, b, line)?;
                 let holds = if name == "assert_ne" { self.terms.not(same) } else { same };
+                let fails = self.terms.not(holds);
+                self.shown(parts.get(3..).unwrap_or_default(), fails, line);
                 self.require(holds, line);
                 Ok(Val::Unit)
             }
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 let yes = self.terms.bool(true);
+                self.shown(parts.get(1..).unwrap_or_default(), yes, line);
                 self.site(yes, line, Kind::Panic);
                 Ok(Val::Never)
             }
@@ -2139,6 +2203,7 @@ impl<'w> Eval<'w> {
             let symbolic = self.world.procs[set].symbolic;
             if symbolic {
                 let Some(positive) = self.positive.filter(|_| self.stated) else { return refuse(line, INEXACT) };
+                self.drawn = true;
                 if matches!(self.reading, Reading::Assume(_)) && all != positive {
                     return Ok(Val::Bool(self.terms.fresh("quantifier", BOOL)));
                 }
@@ -2214,6 +2279,7 @@ impl<'w> Eval<'w> {
             return refuse(line, INEXACT);
         }
         self.hazy += 1;
+        self.drawn = true;
         let at: Vec<T> = if skolem {
             vec![self.skolem(var, Scalar::Bv(w))]
         } else {
@@ -2312,6 +2378,7 @@ impl<'w> Eval<'w> {
                 let yes = self.terms.bool(true);
                 self.ghost = true;
                 self.site(yes, line, Kind::Panic);
+                self.unread(yes, line);
                 self.ghost = false;
                 let why = format!("aux state that line {} computes with {}", refusal.line, refusal.what);
                 let named: Vec<String> = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.clone()).collect();

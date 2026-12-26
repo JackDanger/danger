@@ -86,7 +86,7 @@ line runs. See [Auditing claims](audit.md#accepting-a-gap).
 state instead what is proved:
 
 ```rust
-expect [] => proved exclusion given overflow;
+expect [] => proved lag given overflow;
 ```
 
 `danger test` then runs the prover, and the case matches only if the claim is proved, the proof

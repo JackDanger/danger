@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use super::super::eval::{Kind, Val};
-use super::super::facts::{view, View};
+use super::super::eval::Val;
+use super::super::facts::{loses, view, View};
 use super::super::steps::{System, Transition};
 use super::super::term::{Env, Scalar, Sort, Terms, Value, T};
 use super::stuck;
@@ -63,10 +63,13 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         return None;
     }
     let now = view(terms, &system.state);
+    if loses(&now, &view(terms, &system.init)) {
+        return None;
+    }
     let vars = leaves(&now, &now, &system.state);
     let first = leaves(&now, &view(terms, &system.init), &system.init);
     let steps: Vec<(&Transition, Vec<Option<T>>)> =
-        system.transitions.iter().chain(&system.mirrored).map(|s| (s, leaves(&now, &view(terms, &s.next), &s.next))).collect();
+        system.transitions.iter().chain(&system.mirrored).filter(|s| !loses(&now, &view(terms, &s.next))).map(|s| (s, leaves(&now, &view(terms, &s.next), &s.next))).collect();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut roll = move || {
         seed ^= seed << 13;
@@ -108,6 +111,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         }
         let mut memo = fixed.clone();
         memo.extend(system.state.slots.iter().map(|s| (s.pc, Value::Word(0))));
+        large |= system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut pick).word() == 1);
         if large || system.shape.iter().any(|t| terms.value(*t, &mut memo, &mut pick).word() == 0) {
             continue;
         }
@@ -147,7 +151,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
                         pick(s)
                     };
                     let runs = step.when.iter().all(|t| terms.value(*t, &mut here, &mut choose).word() == 1)
-                        && !step.sites.iter().any(|s| s.kind != Kind::Ghost && terms.value(s.when, &mut here, &mut choose).word() == 1);
+                        && !step.drawn && !step.sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut here, &mut choose).word() == 1);
                     if runs && nodes.len() < STATES {
                         let state: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut here, &mut choose))).collect();
                         if seen.insert(format!("{state:?}")) {

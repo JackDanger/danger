@@ -62,6 +62,22 @@ enum Step {
     Write(u64, u64),
 }
 
+/// What some run does.
+#[derive(Debug, Default)]
+pub struct Reached {
+    /// Which claims are false, or panic, in some state.
+    pub broken: Vec<bool>,
+    pub panic: bool,
+    pub overflow: bool,
+}
+
+impl Reached {
+    fn ends(&mut self, why: &Ended) {
+        self.panic |= *why == Ended::Panic;
+        self.overflow |= *why == Ended::Overflow;
+    }
+}
+
 pub struct Placed {
     start: [u64; 2],
     byte: u64,
@@ -441,6 +457,54 @@ impl Placed {
             }
         }
         broken
+    }
+
+    /// What some run does, with the params at the model's values or at any small ones. A run ends
+    /// where a step overflows or panics, and unless it `goes_on`, where a claim does. A claim that
+    /// panics is broken.
+    pub fn reached(&self, pinned: bool, goes_on: bool) -> Reached {
+        let mut reached = Reached { broken: vec![false; self.claims.len()], ..Reached::default() };
+        for (n, m) in (1..=3).flat_map(|n| (0..=4).map(move |m| (n, m))) {
+            if !self.allows(n, m) || pinned && (n, m) != (2, 1) {
+                continue;
+            }
+            let start = State { words: self.start, flag: false, bytes: vec![self.byte; n], procs: vec![(0, 0, 0); if self.many { n } else { 2 }], ended: [false; 2] };
+            let mut seen = HashSet::from([start.clone()]);
+            let mut left = VecDeque::from([start]);
+            while let Some(state) = left.pop_front() {
+                let mut ends = false;
+                for (k, claim) in self.claims.iter().enumerate() {
+                    match claim.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }) {
+                        Ok(holds) => reached.broken[k] |= !holds,
+                        Err(why) => {
+                            reached.broken[k] |= why == Ended::Panic;
+                            reached.ends(&why);
+                            ends = !goes_on;
+                        }
+                    }
+                }
+                for at in (0..state.procs.len()).filter(|_| !ends) {
+                    let mut next = state.clone();
+                    let place = state.procs[at].0;
+                    let ran = match place.checked_sub(1).map(|k| self.steps.get(k)) {
+                        None => Ok(()),
+                        Some(Some(step)) => step.run(&mut next, at, m),
+                        Some(None) => continue,
+                    };
+                    next.procs[at].0 = match ran.and_then(|()| self.next(&next, at, m, place)) {
+                        Ok(place) => place,
+                        Err(why) => {
+                            reached.ends(&why);
+                            continue;
+                        }
+                    };
+                    if seen.insert(next.clone()) {
+                        left.push_back(next);
+                    }
+                }
+            }
+        }
+        reached
     }
 }
 

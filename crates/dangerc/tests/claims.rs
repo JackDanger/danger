@@ -197,21 +197,35 @@ fn a_proof_past_an_endless_search_names_what_is_still_open() {
     let args = ["check", "--json", "--prove", "--max-states", "2000"];
     let run = p.run(TICKET, &args);
     assert_eq!(run.code, 2, "{}", run.text);
-    assert_eq!((run.claim("exclusion").as_str(), run.claim("overflow").as_str()), ("undecided proved", "undecided unchecked"), "{}", run.text);
+    for (claim, status) in [("exclusion", "settled proved"), ("deadlock", "settled proved"), ("panic", "settled proved"), ("overflow", "undecided unproved")] {
+        assert_eq!(run.claim(claim), status, "{claim}: {}", run.text);
+    }
+    assert!(run.text.contains("a long enough run overflows here"), "{}", run.text);
+
+    let accepted = p.run(&format!("{TICKET}accept overflow: \"2^32 tickets\";"), &args);
+    assert_eq!(accepted.code, 0, "no other claim rests on the overflow: {}", accepted.text);
+
+    let test = p.run(&format!("{TICKET}expect [] => proved exclusion;"), &["test", "--max-states", "2000"]);
+    assert_eq!(test.code, 0, "{}", test.text);
+}
+
+#[test]
+fn an_accepted_overflow_settles_nothing_that_rests_on_it() {
+    if !live_z3() {
+        return;
+    }
+    let p = Project::new("resting");
+    let source = "shared a: u8 = 0;\nshared b: u8 = 0;\nproc p { loop { fetch a += 1; fetch b += 1; } }\ninvariant lag: b <= a;\n";
+    let accepted = format!("{source}accept overflow: \"it restarts\";\n");
+    let run = p.run(&accepted, &["check", "--json", "--prove", "--max-states", "100"]);
+    assert_eq!((run.code, run.claim("lag").as_str()), (2, "undecided proved"), "{}", run.text);
     assert!(run.text.contains(r#""given":["overflow"]"#) && run.text.contains(r#""next":"settle `overflow`""#), "{}", run.text);
 
-    let text = p.run(TICKET, &["check", "--prove", "--max-states", "2000"]);
-    assert!(text.text.contains("0 of 5 claims settled; `exclusion` proved given `overflow`"), "{}", text.text);
-
-    // An accepted overflow settles nothing that rests on it.
-    let accepted = p.run(&format!("{TICKET}accept overflow: \"2^32 tickets\";"), &args);
-    assert_eq!((accepted.code, accepted.claim("exclusion").as_str()), (2, "undecided proved"), "{}", accepted.text);
-
-    let test = |line: &str| p.run(&format!("{TICKET}{line}"), &["test", "--max-states", "2000"]);
-    let exact = test("expect [] => proved exclusion given overflow;");
+    let test = |line: &str| p.run(&format!("{source}expect [] => {line};"), &["test", "--max-states", "100"]);
+    let exact = test("proved lag given overflow");
     assert_eq!(exact.code, 0, "{}", exact.text);
-    for wrong in ["proved exclusion", "proved exclusion given overflow, panic", "proved overflow"] {
-        let run = test(&format!("expect [] => {wrong};"));
+    for wrong in ["proved lag", "proved lag given overflow, panic", "proved overflow"] {
+        let run = test(wrong);
         assert_eq!(run.code, 2, "{wrong}: {}", run.text);
     }
 }
@@ -226,11 +240,12 @@ fn an_endless_search_names_the_word_that_grows_and_a_step_that_ends_it() {
     if !live_z3() {
         return;
     }
-    let proved = p.run(TICKET, &["check", "--json", "--prove", "--max-states", "2000"]);
-    let constraint = proved.text.split(r#""next":"add `"#).nth(1).unwrap_or_else(|| panic!("{}", proved.text)).split('`').next().unwrap();
-    let bounded = TICKET.replace("N = 2;", &format!("N = 2; {constraint}"));
-    let ended = p.run(&bounded, &["check", "--json", "--prove"]);
-    assert_eq!((ended.code, ended.claim("exclusion").as_str()), (0, "settled proved"), "{constraint}: {}", ended.text);
+    // The prover cannot read `leading_zeros`, so the search is all there is.
+    let unread = "shared n: u64 = 0;\nproc w {\n    loop {\n        let v = fetch n += 1;\n        if v.leading_zeros() == 0 { store n = 0; }\n    }\n}\ninvariant low: n < 1000000;\nmodel { }\n";
+    let refused = p.run(unread, &["check", "--json", "--prove", "--max-states", "2000"]);
+    let constraint = refused.text.split(r#""next":"add `"#).nth(1).unwrap_or_else(|| panic!("{}", refused.text)).split('`').next().unwrap();
+    let ended = p.run(&unread.replace("model { }", &format!("model {{ {constraint} }}")), &["check", "--json", "--prove"]);
+    assert_eq!((ended.code, ended.claim("low").as_str()), (0, "settled checked"), "{constraint}: {}", ended.text);
     assert!(ended.text.contains(r#""scope":"constrained""#) && !ended.text.contains(r#""scope":"every""#), "{}", ended.text);
 
     // The prover's stuck step says more than the search that was cut short.

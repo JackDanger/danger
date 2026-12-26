@@ -3,6 +3,10 @@
 
 #[path = "support/programs.rs"]
 mod programs;
+#[path = "support/faults.rs"]
+mod faults;
+#[path = "../src/formal/soundness/placing.rs"]
+mod placing;
 
 #[path = "support/messages.rs"]
 mod messages;
@@ -150,5 +154,89 @@ fn claims_about_sets_and_messages_agree_with_the_checker() {
     println!("{holding} programs whose claims hold and {broken} with a broken one checked");
     for name in ["random.dg", "Cargo.toml"] {
         std::fs::remove_file(dir.join(name)).unwrap();
+    }
+}
+
+/// What the report says of a claim, as `outcome`.
+fn outcome<'t>(report: &'t str, id: &str) -> &'t str {
+    let of = report.split(&format!("\"id\":\"{id}\"")).nth(1).unwrap_or_else(|| panic!("no `{id}` in {report}"));
+    of.split("\"outcome\":\"").nth(1).unwrap().split('"').next().unwrap()
+}
+
+#[test]
+fn the_checker_finds_the_faults_that_a_plain_run_finds() {
+    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("faults");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let path = dir.join("random.dg");
+    let (wanted, mut tried) = (setting("DANGER_SOUNDNESS_CHECKS", 4), 0);
+    for seed in setting("DANGER_SOUNDNESS_SEED", 1).. {
+        if tried == wanted {
+            break;
+        }
+        let program = faults::Program::random(&mut Rng::new(seed));
+        let seen = program.run(faults::MODEL, false, 5_000);
+        if seen.cut {
+            continue;
+        }
+        tried += 1;
+        let source = program.source();
+        std::fs::write(&path, &source).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json"]).args(if tried % 2 == 0 { &["--prove"][..] } else { &[] }).arg(&path).output().unwrap();
+        let report = String::from_utf8_lossy(&out.stdout).into_owned();
+        if report.contains("this operation will panic at runtime") {
+            continue;
+        }
+        let faults = [("panic", seen.panic), ("overflow", seen.overflow), ("deadlock", seen.deadlock), (faults::CLAIMS[0], seen.broken[0]), (faults::CLAIMS[1], seen.broken[1])];
+        for (id, reached) in faults {
+            match outcome(&report, id) {
+                "broken" => assert!(reached, "seed {seed}: no run breaks `{id}`\n{report}\n{source}"),
+                "settled" => assert!(!reached, "seed {seed}: a run breaks `{id}`\n{report}\n{source}"),
+                _ => {}
+            }
+        }
+        let clean = faults.iter().all(|(_, reached)| !reached);
+        assert_eq!(clean, !faults.iter().any(|(id, _)| outcome(&report, id) == "broken"), "seed {seed}\n{report}\n{source}");
+    }
+}
+
+#[test]
+fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
+    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("places");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let path = dir.join("random.dg");
+    let (wanted, mut tried) = (setting("DANGER_SOUNDNESS_CHECKS", 4), 0);
+    for seed in setting("DANGER_SOUNDNESS_SEED", 1).. {
+        if tried == wanted {
+            break;
+        }
+        let placed = placing::Placed::random(&mut Rng::new(seed));
+        if !placed.starts() {
+            continue;
+        }
+        let source = placed.source();
+        std::fs::write(&path, &source).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json", "--prove"]).arg(&path).output().unwrap();
+        let report = String::from_utf8_lossy(&out.stdout).into_owned();
+        if report.contains("\"outcome\":\"error\"") {
+            continue;
+        }
+        tried += 1;
+        let seen = placed.reached(true, true);
+        for (k, broken) in placed.broken(true).iter().enumerate() {
+            assert!(!seen.broken[k] || broken.somehow(), "seed {seed}: `c{k}`\n{source}");
+            assert!(!broken.despite([true, true]) || seen.broken[k], "seed {seed}: `c{k}`\n{source}");
+        }
+        let claims = seen.broken.iter().enumerate().map(|(k, broken)| (format!("c{k}"), *broken));
+        for (id, reached) in claims.chain([("panic".to_owned(), seen.panic), ("overflow".to_owned(), seen.overflow)]) {
+            match outcome(&report, &id) {
+                "broken" => assert!(reached, "seed {seed}: no run breaks `{id}`\n{report}\n{source}"),
+                "settled" => assert!(!reached, "seed {seed}: a run breaks `{id}`\n{report}\n{source}"),
+                _ => {}
+            }
+        }
     }
 }

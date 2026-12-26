@@ -136,6 +136,11 @@ impl Terms {
         self.names.iter().find(|(n, _)| *n == t).map(|(_, name)| name.as_str())
     }
 
+    /// Whether `t` is a constant whose value the script does not fix.
+    pub fn is_constant(&self, t: T) -> bool {
+        matches!(self.nodes[t as usize].0, Node::Var(_))
+    }
+
     pub fn bool(&mut self, b: bool) -> T {
         self.add(Node::Bool(b), BOOL)
     }

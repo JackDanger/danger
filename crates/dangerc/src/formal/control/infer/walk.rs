@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use super::super::eval::{Kind, Reading, State};
-use super::super::facts::{view, Row, View};
+use super::super::eval::{Reading, State};
+use super::super::facts::{loses, view, Row, View};
 use super::super::solver::Halt;
 use super::super::steps::Transition;
 use super::super::term::{Env, Known, Memo, Scalar, Sort, Value, T};
@@ -87,10 +87,18 @@ impl Search<'_, '_> {
         };
         let now = view(&self.terms, &system.state);
         let vars = leaves(&now, &now, &system.state);
-        let first = leaves(&now, &view(&self.terms, &system.init), &system.init);
+        let begins = view(&self.terms, &system.init);
+        if loses(&now, &begins) {
+            return Ok(());
+        }
+        let first = leaves(&now, &begins, &system.init);
         let mut moves: BTreeMap<(usize, u64), Vec<Move<'_>>> = BTreeMap::new();
         for step in system.transitions.iter().chain(&system.mirrored) {
-            let after = leaves(&now, &view(&self.terms, &step.next), &step.next);
+            let next = view(&self.terms, &step.next);
+            if loses(&now, &next) {
+                continue;
+            }
+            let after = leaves(&now, &next, &step.next);
             moves.entry((step.slot, step.from as u64)).or_default().push((step, after));
         }
         let terms = &self.terms;
@@ -121,7 +129,8 @@ impl Search<'_, '_> {
             memo.clear();
             fixed.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
             system.state.slots.iter().for_each(|s| memo.put(s.pc, Value::Word(0)));
-            if system.shape.iter().any(|t| terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0) {
+            let ended = system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut |s| dice.pick(s)).word() == 1);
+            if ended || system.shape.iter().any(|t| terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0) {
                 continue;
             }
             let mut seen: HashSet<String> = HashSet::new();
@@ -145,7 +154,7 @@ impl Search<'_, '_> {
                     if seen.insert(format!("{state:?}")) {
                         for (g, t) in &claims {
                             if !failures.contains_key(g) && terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0 {
-                                let example = self.reached(&env);
+                                let example = self.shown(&env);
                                 let values = system.params.iter().map(|(name, t, _)| (name.clone(), Known::get(&env, *t).map_or(0, Value::word))).collect();
                                 failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
                             }
@@ -169,8 +178,9 @@ impl Search<'_, '_> {
                             let mark = memo.mark();
                             chosen.iter().flat_map(|c| &arrivals[*c]).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
                             let mut pick = |s| dice.pick(s);
-                            let runs = step.when.iter().all(|t| terms.value(*t, &mut memo, &mut pick).word() == 1)
-                                && !step.sites.iter().any(|s| s.kind != Kind::Ghost && terms.value(s.when, &mut memo, &mut pick).word() == 1);
+                            let runs = !step.drawn
+                                && step.when.iter().all(|t| terms.value(*t, &mut memo, &mut pick).word() == 1)
+                                && !step.sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut pick).word() == 1);
                             if runs {
                                 if matches!(schedule, Schedule::Bursts) {
                                     order[..=n].rotate_right(1);

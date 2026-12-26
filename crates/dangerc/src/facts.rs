@@ -122,6 +122,7 @@ fn covers(proof: &Certificate, native: &Program, variants: &[String]) -> bool {
     selected(&proof.variants) == selected(variants)
         && native.params.iter().all(param)
         && proof.assumptions.is_empty()
+        && proof.bounds.is_empty()
         && proof.order == MemoryOrder::SequentiallyConsistent
         && proof.arithmetic == Arithmetic::Wraps
         && proof.outlives_panics
@@ -139,7 +140,7 @@ mod tests {
         model.apply_model(None).unwrap();
         let found = crate::formal::inductive("test", &model, variants);
         assert!(found.iter().any(|f| f.severity == Severity::Pass), "{source}: {found:?}");
-        let proofs: Vec<&Certificate> = found.iter().filter_map(|f| f.certificate.as_ref()).collect();
+        let proofs: Vec<&Certificate> = found.iter().filter_map(|f| f.certificate.as_ref()).filter(|c| c.kind == claims::Kind::Invariant).collect();
         assert!(!proofs.is_empty());
         proofs.iter().all(|c| covers(c, &native, variants))
     }
@@ -173,6 +174,7 @@ mod tests {
             variants: Vec::new(),
             params: vec![("N".into(), ParamScope::Only("4".into()))],
             assumptions: Vec::new(),
+            bounds: Vec::new(),
             order: MemoryOrder::SequentiallyConsistent,
             arithmetic: Arithmetic::Wraps,
             outlives_panics: true,
@@ -185,6 +187,7 @@ mod tests {
             Certificate { params: vec![("N".into(), ParamScope::Only("2".into()))], ..whole.clone() },
             Certificate { params: Vec::new(), ..whole.clone() },
             Certificate { assumptions: vec!["N <= 5".into()], ..whole.clone() },
+            Certificate { bounds: vec!["N <= 5".into()], ..whole.clone() },
             Certificate { order: MemoryOrder::Weaker, ..whole.clone() },
             Certificate { arithmetic: Arithmetic::UntilOverflow, ..whole.clone() },
             Certificate { arithmetic: Arithmetic::Unbounded, ..whole.clone() },

@@ -162,7 +162,7 @@ impl Writer<'_, '_> {
                 Some(Shape::Int(self.terms.width(*t), false))
             }
             Word::Op(_, a, b) => self.shape(a).or_else(|| self.shape(b)),
-            Word::Part(_) | Word::Copies | Word::Taken | Word::Wide(..) => None,
+            Word::Part(_) | Word::Copies | Word::Taken | Word::Wide(..) | Word::Sum(..) | Word::Sized(..) | Word::Fixed(_) => None,
         }
     }
 
@@ -197,7 +197,7 @@ impl Writer<'_, '_> {
             }
             Word::Number(n) => number(beside?, *n),
             Word::Param(name) => name.clone(),
-            Word::Part(_) | Word::Copies | Word::Taken | Word::Wide(..) => return None,
+            Word::Part(_) | Word::Copies | Word::Taken | Word::Wide(..) | Word::Sum(..) | Word::Sized(..) | Word::Fixed(_) => return None,
             Word::Op(op, a, b) => {
                 let (x, y) = self.pair(a, b, beside)?;
                 let x = if matches!(**a, Word::Op(Arith::Rem, ..)) { format!("({x})") } else { x };

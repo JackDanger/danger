@@ -212,7 +212,7 @@ fn e2e_smt_induction_pass_and_fail() {
         let out = run_check(&path, &["--prove", "--json"]);
         let text = combined_of(&out);
         assert_eq!(out.status.code(), Some(if available { 2 } else { 4 }), "{text}");
-        assert!(!text.contains("proved for runs"), "{text}");
+        assert!(!text.contains("`bad`: proved"), "{text}");
         if available {
             assert!(text.contains(expected) && text.contains("--model other"), "{text}");
         }

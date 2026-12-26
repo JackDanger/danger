@@ -211,6 +211,37 @@ the least that must be true before that step. The step may start from an unreach
 with a [fact](#saved-facts). `transition` obligations are proved
 over each step.
 
+### Panic, overflow and deadlock
+
+`--prove` tries these claims for every program that this engine can read, with or without a declared
+invariant. One induction proves them together with the declared claims, so none rests on another.
+What stays open is named in the `given` of the rest.
+
+- `panic` covers each `assert!`, explicit panic, `unwrap`, index, division and `choose` over an empty
+  range, in processes, in claims and in the initial state.
+- `overflow` covers the same places. When it is open, the engine lets the arithmetic wrap and proves
+  what survives. The ticket lock above keeps `exclusion` and `deadlock` for `N <= 4294967296`,
+  because more waiting processes than tickets would share one.
+- Both also cover what runs outside a step: the ends of a process range, each index of an array
+  initializer, limits on params, the start of a weakly ordered word, and the values that a failed
+  assertion or a `log!` prints. Only a build evaluates the arguments of `log!`, so the exploration
+  never reports those. Code that the engine cannot read, in `aux` or in a `log!`, leaves both open at
+  its line.
+- An overflow that only billions of steps reach is found without running them. When one process can
+  repeat a loop and each round adds the same amounts, the solver confirms that some round overflows.
+  Bound the counter, or write `accept overflow: "REASON";`.
+- `deadlock` holds when each state has a process that can step, or nobody waits. For any number of
+  processes the engine names the one that a waiter needs: the holder of the lock, the last process
+  to change the word, or the one that took the awaited value from a counter. It also counts the
+  processes past a `fetch`. A wait on a word that some access reaches with an ordering weaker than
+  `seqcst` is never taken to end.
+- `leak` concerns linear messages, so a program without mailboxes proves it at once.
+
+State the missing fact as a `lemma` when one of these stays open. A deadlock report shows the state
+in which nothing was shown to step.
+
+The three stay open in a program with mailboxes or with a set as `aux` state.
+
 It refuses these by line: `if let`, arrays of locks, dormant
 processes, unwinding, contracts and a claim over more than two processes of a
 set of unknown size. A refusal proves nothing. For an `exists` over a range
@@ -263,7 +294,6 @@ short.
 
 ```text
 proof exclusion {
-    given overflow;
     fact next >= serving;
     fact forall a in 0..N { !worker[a].at(critical) || worker[a].mine == serving };
 }
@@ -297,7 +327,10 @@ Two questions have separate answers.
 | Is every claim settled? | `danger prove lock.dg` or `danger check lock.dg --prove` | Each claim is proved, and so is everything its proof rests on |
 | Is the saved proof current? | `danger prove lock.dg --check` | The saved facts alone prove every claim, given no more and no less than the file says, and none is stale |
 
-A ticket lock is proved only up to the first overflow. `danger prove` saves
+Once the declared claims are proved, `danger prove` also reports `panic`,
+`overflow`, `deadlock` and `leak`. They do not change its exit code unless a declared
+claim rests on one. Take two `u8` counters `a` and `b` that a loop raises in
+turn, and the claim `b <= a`. It holds only up to the first overflow. `danger prove` saves
 that proof, names the claim and `overflow` in an `open:` line and exits 2, since
 [a proof reaches no further than what it rests on](claims.md). `--check` exits
 0 and prints the same `open:` line. Run `--check` in CI to keep the file

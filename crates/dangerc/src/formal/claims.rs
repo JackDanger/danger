@@ -20,6 +20,8 @@ pub struct Subject {
     pub stuck: Option<String>,
     /// The prover came to `stuck` by a run, at values of the params other than the model's.
     pub elsewhere: bool,
+    /// The prover does not read the program, or ran out of work: it says nothing of the claim.
+    pub declined: bool,
     pub next: String,
 }
 
@@ -47,7 +49,7 @@ pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]
     let free = |name: &str| proof.params.iter().any(|(n, scope)| n == name && *scope == ParamScope::Every);
     let scope = if !proof.assumptions.is_empty() {
         Scope::Constrained
-    } else if program.params.iter().all(|p| free(&p.name)) {
+    } else if proof.bounds.is_empty() && program.params.iter().all(|p| free(&p.name)) {
         Scope::Every
     } else {
         Scope::Model
@@ -55,7 +57,7 @@ pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]
     Ok(Status::Proved { scope, given })
 }
 
-fn covers(proof: &Certificate, program: &Program) -> String {
+pub(super) fn covers(proof: &Certificate, program: &Program) -> String {
     let mut out = "proved for runs of every length".to_owned();
     let held: Vec<String> = program
         .params
@@ -71,6 +73,9 @@ fn covers(proof: &Certificate, program: &Program) -> String {
     }
     if !proof.assumptions.is_empty() {
         out.push_str(&format!(", only where {}", proof.assumptions.join(" and ")));
+    }
+    if !proof.bounds.is_empty() {
+        out.push_str(&format!(", for every value of the params where {}", proof.bounds.join(" and ")));
     }
     if proof.order == MemoryOrder::Weaker {
         out.push_str(", whatever value a read weaker than `seqcst` returns");
@@ -114,12 +119,17 @@ pub(crate) fn answers(findings: &[Finding], program: &Program, variants: &[Strin
                 accepted: None,
             });
         } else if let (Some(about), Severity::Error | Severity::Warning) = (&finding.subject, finding.severity) {
+            let (status, reason) = if about.declined {
+                (Status::Unchecked, format!("the prover declined: {}", about.reason))
+            } else {
+                (Status::Unproved { stuck: about.stuck.clone(), elsewhere: about.elsewhere }, about.reason.clone())
+            };
             out.push(Claim {
                 kind: about.kind,
                 id: about.id.clone(),
                 line: finding.line,
-                status: Status::Unproved { stuck: about.stuck.clone(), elsewhere: about.elsewhere },
-                reason: about.reason.clone(),
+                status,
+                reason,
                 next: about.next.clone(),
                 accepted: None,
             });
@@ -164,6 +174,7 @@ mod tests {
             variants: Vec::new(),
             params: vec![("N".into(), ParamScope::Every)],
             assumptions: Vec::new(),
+            bounds: Vec::new(),
             order: MemoryOrder::SequentiallyConsistent,
             arithmetic: Arithmetic::Wraps,
             outlives_panics: true,
@@ -190,6 +201,7 @@ mod tests {
         assert_eq!(proved(&held).0, Scope::Model);
         assert_eq!(proved(&Certificate { params: Vec::new(), ..whole() }).0, Scope::Model, "a param the proof does not mention");
         assert_eq!(proved(&Certificate { assumptions: vec!["N <= 5".into()], ..whole() }).0, Scope::Constrained);
+        assert_eq!(proved(&Certificate { bounds: vec!["N <= 9".into()], ..whole() }).0, Scope::Model);
         let other = Certificate { variants: vec!["bug".into()], ..whole() };
         assert!(status(&other, &program(""), &[]).is_err());
         let weak = Certificate { order: MemoryOrder::Weaker, ..whole() };
@@ -199,10 +211,13 @@ mod tests {
 
     #[test]
     fn a_failed_proof_carries_its_stuck_step_and_an_unnamed_finding_answers_nothing() {
-        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, next: "n".into() };
+        let subject = Subject { kind: Kind::Invariant, id: "i".into(), reason: "r".into(), stuck: Some("s".into()), elsewhere: false, declined: false, next: "n".into() };
+        let declined = Finding::warn("m", "induction", None, "long").about(Subject { declined: true, ..subject.clone() });
         let failed = Finding::error("m", "unbounded", Some(3), "long").about(subject);
         let all = answers(&[failed, Finding::pass("m", "scope", None, "x")], &program(""), &[]);
         assert_eq!(all.len(), 1);
         assert_eq!((all[0].line, all[0].status.clone()), (Some(3), Status::Unproved { stuck: Some("s".into()), elsewhere: false }));
+        let all = answers(&[declined], &program(""), &[]);
+        assert_eq!((all[0].status.clone(), all[0].reason.as_str()), (Status::Unchecked, "the prover declined: r"));
     }
 }

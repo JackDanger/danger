@@ -1,5 +1,5 @@
-use super::super::{live_z3, Arithmetic, Certificate, MemoryOrder, ParamScope, Severity};
-use super::{alone, prove, Job, Report, BUDGET};
+use super::super::{live_z3, Arithmetic, Certificate, Finding, MemoryOrder, ParamScope, Severity};
+use super::{alone, findings, prove, Job, Report, BUDGET};
 use crate::ast::{Only, Program, Verdict};
 use crate::{lexer, parser};
 
@@ -877,4 +877,260 @@ fn a_reply_that_is_refused_is_not_skipped() {
         invariant claim: x == 0;".replace("{{", "{").replace("}}", "}");
     assert!(!proves_unseen(&source));
     refused(&source, 5, "has to be exact");
+}
+
+/// What a claim's proofs cover, or the line and reason of the gap.
+fn claimed(found: &[Finding], id: &str) -> String {
+    let proofs = found.iter().filter_map(|f| f.certificate.as_ref()).filter(|c| c.invariant == id);
+    let covers = |c: &Certificate| {
+        let mut out: Vec<String> = c.params.iter().filter(|(_, s)| *s != ParamScope::Every).map(|(n, _)| format!("only the model's {n}")).collect();
+        out.extend(c.assumptions.iter().chain(&c.bounds).cloned());
+        if c.arithmetic != Arithmetic::Wraps {
+            out.push("given overflow".into());
+        }
+        if !c.outlives_panics {
+            out.push("given panic".into());
+        }
+        if out.is_empty() { "whole".to_owned() } else { out.join(", ") }
+    };
+    let mut proved: Vec<String> = proofs.map(covers).collect();
+    proved.sort();
+    let open = found.iter().filter(|f| f.subject.as_ref().is_some_and(|s| s.id == id));
+    let open = open.map(|f| {
+        let about = f.subject.as_ref().unwrap();
+        assert!(about.declined || !about.next.is_empty(), "{id} has no next step");
+        format!("{} {}", f.line.map_or("open".into(), |l| format!("line {l}")), about.reason)
+    });
+    proved.into_iter().chain(open).collect::<Vec<_>>().join("; ")
+}
+
+fn found(source: &str) -> Vec<Finding> {
+    let _alone = alone();
+    findings(&model(source), BUDGET)
+}
+
+fn settled(source: &str, id: &str) -> String {
+    claimed(&found(source), id)
+}
+
+fn every_builtin(source: &str) -> [String; 3] {
+    let found = found(source);
+    ["panic", "overflow", "deadlock"].map(|id| claimed(&found, id))
+}
+
+const FREE: &str = "param N: usize = 8; model { N = 2; }";
+
+#[test]
+fn a_ticket_lock_keeps_its_claims_while_its_counters_wrap() {
+    if !live_z3() {
+        return;
+    }
+    let most = "N <= 4294967296";
+    let long = "line 13 a long enough run overflows here: one `worker` that keeps repeating lines 13, 15, 16, 17 gets there";
+    let found = found(TICKET);
+    let claims = ["exclusion", "panic", "overflow", "deadlock"].map(|id| claimed(&found, id));
+    assert_eq!(claims, [&format!("{most}; given overflow"), "whole", long, most]);
+}
+
+#[test]
+fn a_wait_that_some_process_ends_is_no_deadlock() {
+    if !live_z3() {
+        return;
+    }
+    let spin = |unlock: &str| format!("{FREE} shared l: u8 = 0; proc p[i in 0..N] {{ let t = swap l = 1; if t == 1 {{ load l until |v| v == 0; }} else {{ {unlock} }} }}");
+    assert_eq!(settled(&spin("store l = 0;"), "deadlock"), "whole");
+    assert!(settled(&spin("store l = 1;"), "deadlock").contains("a run reaches"));
+    let nested = |a: &str, b: &str| {
+        format!("{FREE} shared m: Mutex<u8> = Mutex::new(0); shared k: Mutex<u8> = Mutex::new(0);
+            proc p[i in 0..N] {{ lock g = m {{ lock h = k {{ }} }} }} proc q {{ lock g = {a} {{ lock h = {b} {{ }} }} }}")
+    };
+    assert_eq!(every_builtin(&nested("m", "k")), ["whole", "whole", "whole"]);
+    assert!(settled(&nested("k", "m"), "deadlock").contains("a run reaches"));
+}
+
+#[test]
+fn a_wait_for_what_never_comes_is_a_deadlock_unless_a_daemon_waits() {
+    if !live_z3() {
+        return;
+    }
+    let source = |daemon: &str| format!("shared x: u8 = 0; proc p {daemon} {{ load x until |v| v == 2; }} proc q {{ store x = 1; }}");
+    assert!(settled(&source(""), "deadlock").contains("a run reaches"));
+    assert_eq!(settled(&source("daemon"), "deadlock"), "whole");
+    let lock = "shared m: Mutex<u8> = Mutex::new(0); shared x: u8 = 0;
+        proc p { lock g = m { load x until |v| v == 1; } } proc q daemon { lock g = m { } }";
+    assert!(settled(lock, "deadlock").contains("a run reaches"), "a daemon that waits for a lock counts");
+}
+
+#[test]
+fn a_deadlock_that_only_more_processes_reach_is_not_proved() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param N: usize = 3; model { N = 2; } shared x: u8 = 0;
+        proc p[i in 0..N] { let t = fetch x += 1; if t == 2 { load x until |v| v == 0; } }";
+    let found = settled(source, "deadlock");
+    assert!(found.starts_with("open"), "{found}");
+}
+
+#[test]
+fn a_panic_is_ruled_out_or_reported_by_line() {
+    if !live_z3() {
+        return;
+    }
+    let source = |step: &str| format!("shared x: u8 = 0; shared a: [u8; 3] = [0, 1, 2];\nproc p[i in 0..3] {{ let v = load x;\n{step}\nif v < 2 {{ store x = v + 1; }} }}");
+    for (safe, reached) in [
+        ("assert!(v <= 2);", "assert!(v < 2);"),
+        ("let _w = load a[v as usize];", "let _w = load a[v as usize + 1];"),
+        ("let _w: u8 = 6 / (v + 1);", "let _w: u8 = 6 / v;"),
+        ("if v > 2 { panic!(\"no\"); }", "if v > 1 { panic!(\"no\"); }"),
+        ("let _w: u8 = (if v < 3 { Some(v) } else { None }).unwrap();", "let _w: u8 = (if v < 2 { Some(v) } else { None }).unwrap();"),
+    ] {
+        assert_eq!(settled(&source(safe), "panic"), "whole", "{safe}");
+        let found = settled(&source(reached), "panic");
+        assert!(found.starts_with("line 3 a run reaches a panic"), "{reached}: {found}");
+    }
+}
+
+#[test]
+fn an_overflow_is_ruled_out_or_reported_by_line() {
+    if !live_z3() {
+        return;
+    }
+    let source = |cap: u8| format!("shared x: u8 = 250;\nproc p[i in 0..2] {{ loop {{ let v = load x; if v < {cap} {{ cas x: v => v + 1; }}\nlet _w: u8 = v + 5; }} }}");
+    assert_eq!(settled(&source(250), "overflow"), "whole");
+    let found = settled(&source(253), "overflow");
+    assert!(found.starts_with("line 3 a run reaches an overflow"), "{found}");
+    let shut = "shared x: u32 = 0; proc p { loop { let v = fetch x += 1; if v == 9 { load x until |w| w == 0; } } }";
+    let found = settled(shut, "overflow");
+    assert!(!found.contains("a long enough run"), "the loop ends early: {found}");
+}
+
+/// Arithmetic outside the steps, with a version that never overflows and one that does for some
+/// value of `N` or some index.
+#[test]
+fn an_overflow_outside_the_steps_is_never_passed_over() {
+    if !live_z3() {
+        return;
+    }
+    let proc = "shared x: u8 = 1; proc p { let _w = load x; }";
+    let many = |range: &str| format!("param N: usize = 8; model {{ N = 2; }} shared x: u8 = 1; proc p[i in {range}] {{ let _w = load x; }}");
+    let array = |len: &str, more: u8| format!("param N: usize = 8; model {{ N = 2; }} shared a: [u8; {len}] = |k| (k % 200) as u8 + {more}; {proc}");
+    let limit = |more: u8| format!("param N: u8 = 8; model {{ N = 2; constraint N + {more} > 0; }} {proc}");
+    let message = |by: u8| format!("shared x: u8 = 1; proc p {{ let v = load x; log!(\"{{}}\", v - {by}); }}");
+    let assertion = |by: u8| format!("shared x: u8 = 1; proc p {{ let v = load x; assert!(v == 0, \"{{}}\", v - {by}); }}");
+    let weak = |by: u8| format!("fn less(v: u8) -> u8 {{ v - {by} }} shared w: u8 = less(1); proc p {{ store@relaxed w = 1; }}");
+    for (safe, reached) in [
+        (many("0..N"), many("0..N - 1")),
+        (array("40", 0), array("40", 217)),
+        (array("300", 0), array("300", 57)),
+        (array("600", 0), array("600", 57)),
+        (array("N", 0), array("N", 57)),
+        (limit(0), limit(1)),
+        (message(1), message(2)),
+        (assertion(1), assertion(2)),
+        (weak(1), weak(2)),
+    ] {
+        let found = settled(&safe, "overflow");
+        assert!(["whole", "N + 0 > 0", "given panic"].contains(&found.as_str()), "{safe}: {found}");
+        let found = settled(&reached, "overflow");
+        let few = reached.contains("[u8; N]") && found == "only the model's N";
+        assert!(few || found.starts_with("line 1 ") || found.starts_with("open line 1"), "{reached}: {found}");
+    }
+    let cast = format!("param N: usize = 8; model {{ N = 2; constraint N as u8 + 253 > 0; }} {proc} invariant few: N < 3;");
+    let found = found(&cast);
+    assert!(claimed(&found, "overflow").starts_with("line 1 "));
+    assert!(!claimed(&found, "few").contains("N == 3"), "no run starts with `N = 3`");
+    let never = "shared a: [u8; 300] = |k| (k / 60) as u8 + 254; shared x: u8 = 2; proc p { let _w = load x; } invariant claim: x != 2;";
+    let sometimes = "param N: u8 = 8; model { N = 2; } shared x: u8 = N - 2; proc p { let _w = load x; } invariant claim: x != 0;";
+    for (source, real) in [(never, false), (sometimes, true)] {
+        let findings = self::found(source);
+        let about = findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.id == "claim").unwrap();
+        assert_eq!(super::breaks(about), real, "{source}: {about:?}");
+    }
+    let named = format!("param N: u8 = 8; model {{ N = 2; }} model big {{ N = 255; constraint N + 1 > 0; }} {proc}");
+    assert!(settled(&named, "overflow").starts_with("line 1 "));
+    let unread = "shared n: u8 = 0; proc p { let v = load n; log!(\"{}\", v.leading_zeros()); }";
+    let hidden = "shared n: u8 = 0; aux a: u32 = 0; proc p { let v = load n; aux { a = v.leading_zeros() + 1; } }";
+    for source in [unread, hidden] {
+        for id in ["panic", "overflow"] {
+            assert!(settled(source, id).starts_with("line 1 "), "{id}: {source}");
+        }
+    }
+}
+
+#[test]
+fn a_builtin_claim_needs_no_declared_one_and_a_refusal_names_its_line() {
+    let refused = "shared n: u64 = 0;\nproc p {\nlet v = load n;\nlet w: u32 = v.leading_zeros();\nif w == 3 { store n = 1; }\n}";
+    if live_z3() {
+        for id in ["panic", "overflow", "deadlock"] {
+            let found = settled(refused, id);
+            assert!(found.starts_with("open") && found.contains("line 4: "), "{found}");
+        }
+        assert_eq!(every_builtin("shared n: u8 = 0; proc p { store n = 1; }"), ["whole", "whole", "whole"]);
+    }
+}
+
+#[test]
+fn a_wait_on_a_weak_word_is_never_said_to_end() {
+    if !live_z3() {
+        return;
+    }
+    let source = |order: &str| format!("shared x: u8 = 0; proc p {{ load{order} x until |v| v == 1; }} proc q {{ store{order} x = 1; }}");
+    assert_eq!(settled(&source(""), "deadlock"), "whole");
+    assert!(settled(&source("@relaxed"), "deadlock").starts_with("open"));
+}
+
+/// Up to the first overflow, whatever is known of a state rests on the claims not overflowing
+/// there, so none of it may show that they do not.
+#[test]
+fn a_claim_that_overflows_does_not_prove_that_it_never_does() {
+    if !live_z3() {
+        return;
+    }
+    let source = |to: u8, claim: &str| format!("shared x: u8 = 0;\nproc p {{ store x = {to}; }}\ninvariant up: {claim};");
+    for claim in ["x + 1 > x", "x + 1 != 0", "x + 1 > 0 && x <= 255"] {
+        assert!(settled(&source(255, claim), "overflow").starts_with("line "), "{claim}");
+        assert_eq!(settled(&source(254, claim), "overflow"), "whole", "{claim}");
+    }
+    let starts = "shared x: u8 = 255; proc p { store x = 0; } invariant up: x + 1 > x;";
+    assert!(settled(starts, "overflow").starts_with("line "));
+    let moves = "shared x: u8 = 0; proc p { store x = 255; } transition up: x + 1 > old.x;";
+    assert!(settled(moves, "overflow").starts_with("line "));
+}
+
+/// Which of two literals a step stores is decided there, so the word has their type and no other
+/// value.
+#[test]
+fn a_choice_of_literals_is_stored_with_the_type_of_the_word() {
+    if !live_z3() {
+        return;
+    }
+    let source = |step: &str, claim: &str| format!("param M: u64 = 1;\nshared y: u64 = 0;\nshared l: [u8; 2] = [0, 0];\nproc p {{ {step} }}\ninvariant c: {claim};");
+    let pick = "if M > 2 { 3 } else { 0 }";
+    for (step, claim) in [
+        (format!("store y = {pick};"), "y != 1"),
+        (format!("cas y: 0 => {pick};"), "y != 1"),
+        (format!("fetch y += {pick};"), "y != 1"),
+        (format!("store l[1] = {pick};"), "l[1] != 1"),
+    ] {
+        assert!(proves(&source(&step, claim), &[]), "{step}");
+        assert!(!proves(&source(&step, &claim.replace('1', "3").replace("l[3]", "l[1]")), &[]), "{step}");
+        assert_eq!(settled(&source(&step, claim), "overflow"), "whole", "{step}");
+    }
+}
+
+/// What the engine cannot settle about a quantifier hides no overflow behind it.
+#[test]
+fn an_overflow_behind_a_quantifier_that_is_not_settled_is_not_passed_over() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| format!("shared n: u64 = 9;\nshared y: u8 = 0;\nproc p {{ store y = 255; }}\ninvariant c: {claim};");
+    for claim in [
+        "((0..n).any(|j| j == 7) && y + 1 > 0) || y >= 0",
+        "(!(0..n).any(|j| j == 7) || y + 1 > 0) || y >= 0",
+        "(0..n).all(|j| j != 7 || y + 1 > 0) || y >= 0",
+    ] {
+        assert_ne!(settled(&source(claim), "overflow"), "whole", "{claim}");
+    }
 }

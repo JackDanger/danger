@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use danger_rt::claims::{Claims, Outcome, Status};
 
-use super::super::{prove, relates_weak, stated, Effort, Fate, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
+use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds, MOST_FACTS};
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
@@ -175,6 +175,8 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
         let scalar = unbounded::analyze_with_smt(module, program, Some(&lowered), &request.variants);
         if scalar.iter().all(|f| f.severity != Severity::Error) && !relates_weak(program, lowered.is_ok()) {
             let mut out = Answer { saved: Some("not_needed"), ..Answer::default() };
+            let mut scalar = scalar;
+            scalar.extend(alongside(&Job::new(module, program, &request.variants, BUDGET)));
             concluded(request, &mut out, program, scalar);
             if request.check {
                 out.code = SETTLED;
@@ -206,7 +208,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     if !request.tries.is_empty() {
         for effort in [Effort::None, Effort::Quick, Effort::Full] {
             (job.search, job.most) = (effort, OFFERING);
-            let report = match prove(&job) {
+            let report = match entire(&job) {
                 Ok(report) => report,
                 Err(halt) => return Ok(Answer { code: REFUSED, headline: halt.to_string(), ..Answer::default() }),
             };
@@ -225,7 +227,7 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
         }
     }
     (job.search, job.most) = (Effort::Full, BUDGET);
-    match prove(&job) {
+    match entire(&job) {
         Err(halt) => Ok(Answer { code: if matches!(halt, super::super::Halt::Failed(_)) { REFUSED } else { UNDECIDED }, headline: halt.to_string(), ..out }),
         Ok(report) if report.proved => settle(request, out, report, book, program),
         Ok(report) => {
@@ -259,7 +261,7 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     if let Some((line, why)) = book.and_then(|b| b.problems.first()) {
         return stale(format!("{}:{line}: {why}", file.display()), Vec::new());
     }
-    let report = match prove(job) {
+    let report = match entire(job) {
         Ok(report) => report,
         Err(halt) => return Answer { code: REFUSED, headline: halt.to_string(), next, ..Answer::default() },
     };

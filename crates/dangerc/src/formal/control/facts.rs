@@ -38,6 +38,12 @@ pub enum Word {
     Taken,
     /// An unsigned word made this many bits long.
     Wide(Box<Word>, u32),
+    /// The first words less the second, without a sign.
+    Sum(Vec<Word>, Vec<Word>),
+    /// At another width, without a sign.
+    Sized(Box<Word>, u32),
+    /// A value that no step changes.
+    Fixed(T),
 }
 
 /// The process of a fact that its message comes from or goes to.
@@ -138,6 +144,8 @@ impl Word {
                 a.renumber(role);
                 b.renumber(role);
             }
+            Word::Sum(more, less) => more.iter_mut().chain(less).for_each(|w| w.renumber(role)),
+            Word::Sized(w, _) => w.renumber(role),
             _ => {}
         }
     }
@@ -385,6 +393,16 @@ pub struct Told<'r> {
     pub key: &'r [T],
 }
 
+/// Whether `after` lacks something that `now` has, other than what an option without a value holds.
+/// Nothing says what that is, so no run goes on from there.
+pub fn loses(now: &View, after: &View) -> bool {
+    let kept = |name: &String, there: bool| there || name.contains(".unwrap");
+    let globals = now.globals.keys().all(|k| kept(k, after.globals.contains_key(k)));
+    let arrays = now.arrays.keys().all(|k| kept(k, after.arrays.contains_key(k)));
+    let locals = now.slots.iter().zip(&after.slots).all(|(a, b)| a.locals.keys().all(|k| kept(k, b.locals.contains_key(k))));
+    !(globals && arrays && locals)
+}
+
 /// Where a fact is read: the processes and the cells its names stand for.
 pub struct Reader<'r> {
     pub system: &'r System<'r>,
@@ -446,6 +464,25 @@ impl Reader<'_> {
                 };
                 (terms.bin(op, a, b), shape)
             }
+            Word::Sum(more, less) => {
+                let mut sum = None;
+                for (op, w) in more.iter().map(|w| ("bvadd", w)).chain(less.iter().map(|w| ("bvsub", w))) {
+                    let t = self.word(terms, w, None)?.0;
+                    let width = terms.width(t);
+                    let before = sum.unwrap_or_else(|| terms.bv(width, 0));
+                    if terms.width(before) != width {
+                        return None;
+                    }
+                    sum = Some(terms.bin(op, before, t));
+                }
+                let sum = sum?;
+                (sum, Shape::Int(terms.width(sum), false))
+            }
+            Word::Sized(w, width) => {
+                let t = self.word(terms, w, None)?.0;
+                (terms.resize(t, *width, false), Shape::Int(*width, false))
+            }
+            Word::Fixed(t) => (*t, Shape::Int(terms.width(*t), false)),
         })
     }
 

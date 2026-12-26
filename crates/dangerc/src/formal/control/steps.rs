@@ -3,14 +3,17 @@
 //!
 //! The locations and their order are those of the model that the explorer runs (`model.rs`).
 
+pub(super) mod witness;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::eval::{parse_ty, Eval, Function, Place as Position, ProcShape, Slot, State, Ty, Val, Variant, World};
+use self::witness::{Graph, Witnesses};
+use super::eval::{parse_ty, vague, Eval, Function, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, UNWRITTEN};
 use super::mail::{Arrival, Mail};
 use super::sets::Sets;
 use super::syntax::{refuse, Refusal, Result};
-use super::term::{Scalar, Sort, Terms, T};
-use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Timeout, Tokens};
+use super::term::{Env, Scalar, Sort, Terms, Value, T};
+use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Temporal, Timeout, Tokens};
 use crate::lexer::{render, Token};
 use crate::sugar::split_top;
 
@@ -243,8 +246,26 @@ pub struct Transition {
     /// What the step assumes: where the process is, the branches it takes, the values it draws.
     pub when: Vec<T>,
     pub next: State,
-    pub sites: Vec<super::eval::Site>,
     pub arrival: Option<Arrival>,
+    pub sites: Vec<Site>,
+    /// The step reads a value that stands for any of several.
+    pub drawn: bool,
+}
+
+/// A process about to step from a location: whether it can, and what may go wrong when it does.
+pub struct Stop {
+    pub slot: usize,
+    pub from: usize,
+    /// The process exists and is here.
+    pub here: Vec<T>,
+    /// Whether it can step. A wait on a value that is not tracked counts as one that may last.
+    pub enabled: T,
+    /// Whether it waits for a mutex that someone holds, which even a `daemon` may not do forever.
+    pub locked: T,
+    /// Constraints on the values the step draws.
+    pub facts: Vec<T>,
+    pub sites: Vec<Site>,
+    pub drawn: bool,
 }
 
 pub struct System<'a> {
@@ -255,10 +276,19 @@ pub struct System<'a> {
     pub shape: Vec<T>,
     pub init: State,
     pub starts: Vec<T>,
-    pub start_sites: Vec<super::eval::Site>,
+    pub start_sites: Vec<Site>,
+    /// The start reads a value that stands for any of several.
+    pub start_drawn: bool,
     pub transitions: Vec<Transition>,
     /// Steps of the other representatives, which the simulation takes and the proof covers by symmetry.
     pub mirrored: Vec<Transition>,
+    /// Every location of every slot, whether or not some step leaves it.
+    pub stops: Vec<Stop>,
+    pub witnesses: Witnesses,
+    /// The locations that the selected variants leave reachable, and where each leads.
+    pub graphs: Vec<Graph>,
+    /// The sets whose processes may wait forever.
+    pub daemons: Vec<bool>,
     pub params: Vec<(String, T, Option<u64>)>,
     /// The values of the params held at the model's.
     pub pinned: Vec<T>,
@@ -268,9 +298,35 @@ pub struct System<'a> {
     pub tallied: Vec<String>,
     /// The locals of each set that some statement uses together with shared or aux state.
     pub linked: Vec<BTreeSet<String>>,
+    /// The locals of each set that count up.
+    pub stepped: Vec<BTreeSet<String>>,
     pub assumed: Vec<String>,
     /// The names that processes give their own index.
     pub indexes: Vec<String>,
+    /// Limits on the params that the model's values meet.
+    pub bounds: Vec<String>,
+    /// Predicates that only the explorer judges, but whose evaluation must not fail either.
+    pub watched: Vec<(String, Tokens)>,
+    /// Declarations that only the explorer evaluates.
+    pub unread: Vec<String>,
+}
+
+impl System<'_> {
+    /// Whether a proof knows some of the state only at the messages or members that a step names.
+    pub fn partial(&self) -> bool {
+        fn listed(v: &Val) -> bool {
+            match v {
+                Val::Set { .. } => true,
+                Val::Struct(_, fields) => fields.values().any(listed),
+                Val::Array(parts) | Val::Tuple(parts) | Val::Enum { cases: parts, .. } => parts.iter().any(listed),
+                Val::Option { inner, .. } => listed(inner),
+                Val::Result { good, bad, .. } => listed(good) || listed(bad),
+                _ => false,
+            }
+        }
+        let set = |state: &State| state.globals.values().chain(state.slots.iter().flat_map(|s| s.locals.values())).any(listed);
+        !self.world.mail.families.is_empty() || !self.world.sets.derived.is_empty() || set(&self.state) || set(&self.init)
+    }
 }
 
 pub fn tally(name: &str) -> String {
@@ -283,6 +339,10 @@ pub struct Setup<'a> {
     /// Params fixed at the model's value instead of standing for every value of their type.
     pub pinned: &'a [String],
     pub offsets: &'a [String],
+    /// Track who holds, wrote or took each word that some process waits on, and count processes.
+    pub witnesses: bool,
+    /// Assume at most this many processes in each set of symbolic size.
+    pub most: Option<u64>,
 }
 
 fn at<X>(line: u32) -> impl FnOnce(crate::diag::Error) -> Result<X> {
@@ -303,14 +363,14 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     if let Some(c) = program.contracts.first() {
         return refuse(c.line, format!("the contract `{}`", c.name));
     }
-    let (symbols, infos) = crate::sema::analyze(program).or_else(at(1))?;
+    let (symbols, infos) = crate::sema::analyze(program).or_else(at(0))?;
     let mut world = World { weak: symbols.weak.iter().chain(&symbols.havoc).cloned().collect(), ..World::default() };
     world.auxes = program.auxes.iter().map(|a| a.name.clone()).collect();
     mark_weak(program, &mut world);
     items(program, &mut world);
-    let mut constraints = Vec::new();
-    let params = constants(setup, &mut world, terms, &mut constraints)?;
-    let (mut shape, assumed): (Vec<T>, Vec<String>) = constraints.into_iter().unzip();
+    let (mut constraints, mut opening) = (Vec::new(), Vec::new());
+    let params = constants(setup, &mut world, terms, &mut constraints, &mut opening)?;
+    let (mut shape, mut assumed): (Vec<T>, Vec<String>) = constraints.into_iter().unzip();
 
     let mut locations = Vec::new();
     for proc in &program.procs {
@@ -337,7 +397,9 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
             match &proc.index {
                 Some((_, lo, hi)) => {
                     let (lo, hi) = (e.tokens(lo, proc.line)?, e.tokens(hi, proc.line)?);
-                    (e.int(lo, 64, proc.line)?, e.int(hi, 64, proc.line)?)
+                    let ends = (e.int(lo, 64, proc.line)?, e.int(hi, 64, proc.line)?);
+                    opening.append(&mut e.sites);
+                    ends
                 }
                 None => (e.terms.bv(64, 0), e.terms.bv(64, 1)),
             }
@@ -354,6 +416,27 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
             done: b.at.len() as u64,
         });
         locations.push(b.at);
+    }
+    let mut bounds = Vec::new();
+    if let Some(most) = setup.most {
+        for (proc, set) in program.procs.iter().zip(&world.procs).filter(|(_, set)| set.symbolic) {
+            let (count, limit) = (terms.bin("bvsub", set.hi, set.lo), terms.bv(64, most));
+            let few = terms.cmp("bvule", count, limit);
+            let few = unless(terms, few, &opening);
+            let Some((_, lo, hi)) = &proc.index else { continue };
+            let count = if terms.as_bv(set.lo) == Some(0) { render(hi) } else { format!("({}) - ({})", render(hi), render(lo)) };
+            if terms.as_bool(few) != Some(true) {
+                shape.push(few);
+                let mut known: Env = params.iter().filter_map(|(_, t, v)| Some((*t, Value::Word((*v)?)))).collect();
+                let mut unknown = false;
+                let met = terms.value(few, &mut known, &mut |_| {
+                    unknown = true;
+                    Value::Word(0)
+                });
+                let list = if met.word() == 1 && !unknown { &mut bounds } else { &mut assumed };
+                list.push(format!("{count} <= {most}"));
+            }
+        }
     }
     let mut pinned = Vec::new();
     for p in &program.params {
@@ -403,13 +486,17 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         .map(|s| s.name.clone())
         .collect();
 
-    let (init, start_sites) = initial(program, &world, terms, &types, &tallied, &mut shape)?;
+    let (mut init, start_sites, start_drawn) = initial(program, &world, terms, &types, &tallied, &mut shape, setup.witnesses)?;
     for name in &tallied {
         if let Val::Int { t, .. } = init.globals[name] {
             world.tallied.insert(name.clone(), t);
         }
     }
+    let graphs: Vec<Graph> = locations.iter().map(|all| witness::graph(&world, terms, all)).collect();
+    let witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms) } else { Witnesses::default() };
+    witnesses.begin(&world, terms, &mut init);
     let state = arbitrary(program, &world, terms, &types, &tallied, &init)?;
+    shape.extend(witnesses.counted(&world, terms, &state));
     for slot in &state.slots {
         let boundary = locations[slot.set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
         let mut real = Vec::new();
@@ -420,16 +507,25 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         shape.push(terms.or(&real));
     }
     shape.extend(genuine(&world, terms, &state));
-    let (mut transitions, mut mirrored) = (Vec::new(), Vec::new());
+    let (mut transitions, mut mirrored, mut stops) = (Vec::new(), Vec::new(), Vec::new());
     for (slot, mover) in state.slots.iter().enumerate() {
         let first = !world.procs[mover.set].symbolic || state.slots.iter().position(|s| s.set == mover.set) == Some(slot);
         let into = if first { &mut transitions } else { &mut mirrored };
         for (from, location) in locations[mover.set].iter().enumerate() {
             if location.boundary {
                 let index_var = program.procs[mover.set].index.as_ref().map(|(var, _, _)| var);
-                let run =
-                    Run { world: &world, locations: &locations[mover.set], types: &types[mover.set], tallied: &tallied, index_var, slot };
-                into.extend(run.transition(terms, &state, from)?);
+                let run = Run {
+                    world: &world,
+                    locations: &locations[mover.set],
+                    types: &types[mover.set],
+                    tallied: &tallied,
+                    witnesses: &witnesses,
+                    index_var,
+                    slot,
+                };
+                let (step, stop) = run.transition(terms, &state, from)?;
+                into.extend(step);
+                stops.push(stop);
             }
         }
     }
@@ -438,7 +534,85 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         starts.extend([terms.eq(a.index, b.index), terms.eq(a.exists, b.exists)]);
     }
     let indexes = program.procs.iter().filter_map(|p| p.index.as_ref()).map(|(var, _, _)| var.clone()).collect();
-    Ok(System { world, locations, state, shape, init, starts, start_sites, transitions, mirrored, params, pinned, offsets, tallied, linked: linked(program), assumed, indexes })
+    let daemons = program.procs.iter().map(|p| p.daemon).collect();
+    let linked = linked(program);
+    Ok(System {
+        world,
+        locations,
+        state,
+        shape,
+        init,
+        starts,
+        start_sites: opening.into_iter().chain(start_sites).collect(),
+        start_drawn,
+        transitions,
+        mirrored,
+        stops,
+        witnesses,
+        graphs,
+        daemons,
+        params,
+        pinned,
+        offsets,
+        tallied,
+        linked,
+        stepped: stepped(program),
+        assumed,
+        bounds,
+        watched: watched(program),
+        unread: unread(program),
+        indexes,
+    })
+}
+
+fn unread(program: &Program) -> Vec<String> {
+    let refinements = program.refinements.iter().map(|r| format!("the refinement of `{}`", r.spec));
+    refinements.chain(program.monitors.iter().map(|m| format!("the monitor `{}`", m.name))).collect()
+}
+
+/// The names that `tokens` reads, without the types it converts to.
+fn named(tokens: &Tokens) -> Vec<&Token> {
+    let mut out = crate::sema::free_identifiers(tokens);
+    out.retain(|t| !t.is("as") && !matches!(parse_ty(&t.text), Ty::Int(..) | Ty::Bool));
+    out
+}
+
+fn watched(program: &Program) -> Vec<(String, Tokens)> {
+    let mut out = Vec::new();
+    for p in &program.properties {
+        let parts = match &p.formula {
+            Temporal::LeadsTo { p, q } => vec![p, q],
+            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
+        };
+        out.extend(parts.into_iter().map(|expr| {
+            let expr = match (&p.forall, expr.first()) {
+                (Some((var, range)), Some(t)) => crate::sugar::toks(&format!("({}).all(|{var}| {{ {} }})", render(range), render(expr)), t.line),
+                _ => expr.clone(),
+            };
+            (p.name.clone(), expr)
+        }));
+    }
+    let params: BTreeSet<&str> = program.params.iter().map(|p| p.name.as_str()).collect();
+    for c in program.models.iter().flat_map(|m| &m.constraints) {
+        if !named(c).iter().all(|t| params.contains(t.text.as_str())) {
+            out.push(("a constraint".into(), c.clone()));
+        }
+    }
+    out
+}
+
+fn stepped(program: &Program) -> Vec<BTreeSet<String>> {
+    let of = |proc: &crate::ast::Proc| {
+        let mut found = BTreeSet::new();
+        crate::ast::walk(&proc.body, &mut |s| {
+            let tokens = crate::lexer::lex(&s.source).unwrap_or_default();
+            found.extend(tokens.windows(2).filter(|w| w[0].is_ident() && w[1].is("+=")).map(|w| w[0].text.clone()));
+            let again = tokens.windows(4).filter(|w| w[0].is_ident() && w[1].is("=") && w[2].text == w[0].text && w[3].is("+"));
+            found.extend(again.map(|w| w[0].text.clone()));
+        });
+        found
+    };
+    program.procs.iter().map(of).collect()
 }
 
 fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<Position> {
@@ -571,7 +745,7 @@ fn function(body: &[Token]) -> Option<Function> {
     Some(Function { params, result, body: body[brace + 1..body.len() - 1].to_vec() })
 }
 
-fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &mut Vec<(T, String)>) -> Result<Vec<(String, T, Option<u64>)>> {
+fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &mut Vec<(T, String)>, opening: &mut Vec<Site>) -> Result<Vec<(String, T, Option<u64>)>> {
     let program = setup.program;
     for v in &program.variants {
         let on = terms.bool(setup.selected.contains(&v.name));
@@ -606,17 +780,38 @@ fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &m
     }
     let params: Vec<&str> = program.params.iter().map(|p| p.name.as_str()).collect();
     for c in program.models.iter().filter(|m| m.name.is_none()).flat_map(|m| &m.constraints) {
-        let free = crate::sema::free_identifiers(c);
-        let only_params = !free.is_empty() && free.iter().all(|t| params.contains(&t.text.as_str()) || t.is("as"));
+        let free = named(c);
+        let only_params = !free.is_empty() && free.iter().all(|t| params.contains(&t.text.as_str()));
         if only_params {
             let line = c[0].line;
             let mut e = Eval::new(world, terms, State::default());
             let v = e.tokens(c, line)?;
             let t = e.truth(v, line)?;
-            stated.push((t, render(c)));
+            let mut inside = std::mem::take(&mut e.sites);
+            stated.push((unless(terms, t, &inside), render(c)));
+            opening.append(&mut inside);
+        }
+    }
+    let known = |c: &Tokens| named(c).iter().all(|t| params.contains(&t.text.as_str()));
+    for m in &program.models {
+        for c in m.constraints.iter().filter(|c| known(c) && (m.name.is_some() || named(c).is_empty())) {
+            let line = c[0].line;
+            let mut e = Eval::new(world, terms, State::default());
+            if e.tokens(c, line).is_err() {
+                let yes = e.terms.bool(true);
+                e.unread(yes, line);
+            }
+            opening.append(&mut e.sites);
         }
     }
     Ok(symbolic)
+}
+
+/// `holds`, or one of `sites` ends the run before that is known.
+fn unless(terms: &mut Terms, holds: T, sites: &[Site]) -> T {
+    let mut any: Vec<T> = sites.iter().map(|s| s.when).collect();
+    any.push(holds);
+    terms.or(&any)
 }
 
 fn slots(world: &World, terms: &mut Terms, shape: &mut Vec<T>) -> Vec<Slot> {
@@ -649,7 +844,7 @@ fn slots(world: &World, terms: &mut Terms, shape: &mut Vec<T>) -> Vec<Slot> {
     out
 }
 
-type Opening = (State, Vec<super::eval::Site>);
+type Opening = (State, Vec<Site>, bool);
 
 fn initial(
     program: &Program,
@@ -658,19 +853,24 @@ fn initial(
     types: &[BTreeMap<String, Ty>],
     tallied: &[String],
     shape: &mut Vec<T>,
+    witnesses: bool,
 ) -> Result<Opening> {
     let slots = slots(world, terms, shape);
     let mut e = Eval::new(world, terms, State { globals: BTreeMap::new(), slots });
     for s in &program.shared {
-        if world.weak.contains(&s.name) {
-            continue;
-        }
         let ty = match &s.kind {
             SharedKind::Mutex { len: Some(_), .. } => return refuse(s.line, "an array of locks"),
             SharedKind::Mutex { inner, len: None } => parse_ty(&render(inner)),
             SharedKind::Atomic { prim } => parse_ty(prim),
             SharedKind::AtomicArray { prim, len } => Ty::Array(Box::new(parse_ty(prim)), render(len)),
         };
+        if world.weak.contains(&s.name) {
+            if e.typed_tokens(&s.init, &ty, s.line).is_err() {
+                let yes = e.terms.bool(true);
+                e.unread(yes, s.line);
+            }
+            continue;
+        }
         let v = e.typed_tokens(&s.init, &ty, s.line)?;
         e.state.globals.insert(s.name.clone(), v);
         if matches!(s.kind, SharedKind::Mutex { .. }) {
@@ -681,7 +881,11 @@ fn initial(
     world.mail.open(world, e.terms, &mut e.state);
     for a in program.auxes.iter().filter(|a| !world.sets.derived.contains_key(&a.name)) {
         let ty = parse_ty(&render(&a.ty));
-        let mut v = e.typed_tokens(&a.init, &ty, a.line).unwrap_or_else(|r| Val::Opaque(format!("`{}`, which starts as {}", a.name, r.what)));
+        let mut v = e.typed_tokens(&a.init, &ty, a.line).unwrap_or_else(|r| {
+            let yes = e.terms.bool(true);
+            e.unread(yes, a.line);
+            Val::Opaque(format!("`{}`, which starts as {}", a.name, r.what))
+        });
         if let Val::Set { name, .. } = &mut v {
             name.clone_from(&a.name);
         }
@@ -692,16 +896,19 @@ fn initial(
             return refuse(a.line, format!("`{}`, which does not start as what the steps make it", a.name));
         }
     }
-    let sites = std::mem::take(&mut e.sites);
+    let (sites, drawn) = (std::mem::take(&mut e.sites), e.drawn);
     for k in 0..e.state.slots.len() {
         let set = e.state.slots[k].set;
         for (name, ty) in &types[set] {
             let v = e.zero(ty, name);
             e.state.slots[k].locals.insert(name.clone(), v);
         }
+        let index = e.state.slots[k].index;
         if let Some((var, _, _)) = &program.procs[set].index {
-            let index = e.state.slots[k].index;
             e.state.slots[k].locals.insert(var.clone(), Val::Int { signed: false, t: index });
+        }
+        if witnesses {
+            e.state.slots[k].locals.insert(witness::INDEX.into(), Val::Int { signed: false, t: index });
         }
         for name in tallied {
             let Val::Int { signed, t } = e.state.globals[name] else { continue };
@@ -710,7 +917,7 @@ fn initial(
             e.state.slots[k].locals.insert(tally(name), Val::Int { signed, t: zero });
         }
     }
-    Ok((e.state, sites))
+    Ok((e.state, sites, drawn))
 }
 
 pub fn held(lock: &str) -> String {
@@ -797,6 +1004,7 @@ struct Run<'r, 'a> {
     locations: &'r [Location<'a>],
     types: &'r BTreeMap<String, Ty>,
     tallied: &'r [String],
+    witnesses: &'r Witnesses,
     index_var: Option<&'r String>,
     slot: usize,
 }
@@ -809,7 +1017,7 @@ struct Path {
 }
 
 impl Run<'_, '_> {
-    fn transition(&self, terms: &mut Terms, state: &State, from: usize) -> Result<Option<Transition>> {
+    fn transition(&self, terms: &mut Terms, state: &State, from: usize) -> Result<(Option<Transition>, Stop)> {
         let mut e = Eval::new(self.world, terms, state.clone());
         e.me = Some(self.slot);
         let here = e.terms.bv(16, from as u64);
@@ -821,6 +1029,14 @@ impl Run<'_, '_> {
         let mut when = Vec::new();
         self.enter(&mut e, location)?;
         let arrival = self.head(&mut e, location, &mut when)?;
+        let enabled = if self.waits_unseen(location) { e.terms.bool(false) } else { e.terms.and(&when) };
+        let locked = match &location.head {
+            Head::Lock { lock, .. } => match state.globals[&held(lock)] {
+                Val::Bool(taken) => taken,
+                _ => unreachable!(),
+            },
+            _ => e.terms.bool(false),
+        };
         let mut pending = vec![Path { at: from, when, state: std::mem::take(&mut e.state), visits: BTreeMap::new() }];
         let mut ended: Vec<(Vec<T>, State)> = Vec::new();
         let mut seen = 0;
@@ -852,7 +1068,7 @@ impl Run<'_, '_> {
                 }
             };
             match &l.term {
-                Term::Open => {}
+                Term::Open => return refuse(l.line, "a path with no end"),
                 Term::Done => {
                     let state = std::mem::take(&mut e.state);
                     arrive(&mut e, self.locations.len(), path.when, state, path.visits);
@@ -891,15 +1107,36 @@ impl Run<'_, '_> {
                 }
             });
         }
-        let Some((guard, next)) = merged else { return Ok(None) };
+        let stop = Stop { slot: self.slot, from, here: base.clone(), enabled, locked, facts: e.facts.clone(), sites: e.sites.clone(), drawn: e.drawn };
+        let Some((guard, mut next)) = merged else { return Ok((None, stop)) };
+        self.witnesses.step(self.world, e.terms, state, &mut next, self.slot, from, self.takes(from).as_deref());
         let moved = next.slots.iter().zip(&state.slots).any(|(a, b)| self.fixed(a) != self.fixed(b));
         if moved {
             return refuse(location.line, "a write to the process index");
         }
+        let (was, is) = (&state.slots[self.slot].locals, &next.slots[self.slot].locals);
+        let lost = state.globals.iter().filter_map(|(name, v)| Some((name, v, next.globals.get(name)?)));
+        let mut lost = lost.chain(was.iter().filter_map(|(name, v)| Some((name, v, is.get(name)?))));
+        if let Some((name, ..)) = lost.find(|(_, before, after)| untyped(before, after)) {
+            return refuse(location.line, format!("the value that this step gives to `{name}`, whose type is not known"));
+        }
         let mut when = base;
         when.push(guard);
         when.append(&mut e.facts);
-        Ok(Some(Transition { slot: self.slot, from, when, next, sites: e.sites, arrival }))
+        Ok((Some(Transition { slot: self.slot, from, when, next, sites: e.sites, drawn: e.drawn, arrival }), stop))
+    }
+
+    /// A wait for a value that the engine does not track.
+    fn waits_unseen(&self, l: &Location<'_>) -> bool {
+        matches!(&l.head, Head::Op(Op::Load { until: Some(_), place, .. }, _) if self.world.weak.contains(&place.name))
+    }
+
+    /// The word whose value the step from `from` takes for itself, as a ticket is taken.
+    fn takes(&self, from: usize) -> Option<String> {
+        match &self.locations[from].head {
+            Head::Op(Op::Fetch { place, .. }, _) if place.index.is_none() => Some(place.name.clone()),
+            _ => None,
+        }
     }
 
     fn fixed(&self, slot: &Slot) -> Option<T> {
@@ -1161,13 +1398,36 @@ fn satisfied(e: &mut Eval<'_>, closure: &Tokens, name: &str, v: Val, line: u32) 
     e.truth(v, line)
 }
 
+/// Whether a step leaves a value without the type it had. What is opaque stays so: reading it is
+/// refused where it is read.
+fn untyped(before: &Val, after: &Val) -> bool {
+    match (before, after) {
+        (Val::Opaque(_), _) | (_, Val::Opaque(_)) => false,
+        (Val::Bool(_), Val::Bool(_)) | (Val::Int { .. }, Val::Int { .. }) | (Val::Words { .. }, Val::Words { .. }) | (Val::Unit, Val::Unit) => false,
+        (Val::Map(_), Val::Map(_)) | (Val::Set { .. }, Val::Set { .. }) | (Val::Pid { .. }, Val::Pid { .. }) => false,
+        (Val::Enum { cases: a, .. }, Val::Enum { cases: b, .. }) => a.len() != b.len() || a.iter().zip(b).any(|(a, b)| !matches!(b, Val::Never) && untyped(a, b)),
+        (Val::Struct(_, a), Val::Struct(_, b)) => a.iter().any(|(name, a)| b.get(name).is_none_or(|b| untyped(a, b))),
+        (Val::Array(a), Val::Array(b)) | (Val::Tuple(a), Val::Tuple(b)) => a.len() != b.len() || a.iter().zip(b).any(|(a, b)| untyped(a, b)),
+        (Val::Option { inner: a, .. }, Val::Option { inner: b, .. }) => !matches!(**b, Val::Never) && untyped(a, b),
+        (Val::Result { good: a, bad: c, .. }, Val::Result { good: b, bad: d, .. }) => {
+            [(a, b), (c, d)].into_iter().any(|(a, b)| !matches!(**b, Val::Never) && untyped(a, b))
+        }
+        _ => true,
+    }
+}
+
 fn like(e: &mut Eval<'_>, current: &Val, v: Val, line: u32) -> Result<Val> {
     match (current, v) {
         (Val::Int { signed, t }, Val::Lit(n)) => {
             let w = e.terms.width(*t);
             Ok(Val::Int { signed: *signed, t: e.terms.bv(w, n as u64) })
         }
+        (Val::Int { signed, t }, v @ Val::Lits(_)) => {
+            let ty = Ty::Int(e.terms.width(*t), *signed);
+            e.coerce(v, &ty, line)
+        }
         (_, Val::Opaque(what)) => refuse(line, what),
+        (_, v) if vague(&v) => refuse(line, UNWRITTEN),
         (_, v) => Ok(v),
     }
 }

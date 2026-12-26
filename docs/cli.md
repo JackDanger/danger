@@ -183,14 +183,14 @@ line, then says of each open one why it is open and what to do next. The last li
 
 ```
 claims
-  OPEN      exclusion  proved, every value of the params, given `overflow`  ticket.dg:20
-  OPEN      overflow   unchecked
+  OPEN      lag       proved, every value of the params, given `overflow`  counters.dg:4
+  OPEN      overflow  unproved  counters.dg:3
 
-exclusion  ticket.dg:20
+lag  counters.dg:4
   why: proved for runs of every length, given `overflow`, but `overflow` is not settled
   next: settle `overflow`
 
-RESULT: INCOMPLETE, 1000000 states, 0 of 2 claims settled; `exclusion` proved given `overflow`
+RESULT: INCOMPLETE, 1000000 states, 0 of 2 claims settled; `lag` proved given `overflow`
 ```
 
 One run goes on [past the first failure](claims.md#after-a-failure), so it can print several traces.

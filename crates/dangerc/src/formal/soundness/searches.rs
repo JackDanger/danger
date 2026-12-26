@@ -133,14 +133,14 @@ impl Program {
         state.1 == 1 && self.claims.iter().any(|c| c.1 == "spills")
     }
 
-    /// Whether claim `k` is true in every run, up to the first panic of a step and, unless the
-    /// proof covers sums that wrap, up to the first state where a claim may overflow.
-    pub fn holds(&self, k: usize, wraps: bool) -> bool {
+    /// Shows `visit` the start and every step of every run, until it says to go no further there.
+    /// Says whether an assertion of a step fails.
+    fn walk(&self, mut visit: impl FnMut(Option<State>, State) -> bool) -> bool {
         let start: State = (self.first, 0, 0, self.then.is_none());
-        let step = self.claims[k].0 == "transition";
-        if !step && !self.fine(k, 0, start) {
+        if !visit(None, start) {
             return false;
         }
+        let mut fails = false;
         let (mut seen, mut left) = (HashSet::from([start]), vec![start]);
         while let Some(state) = left.pop() {
             let (n, y, at, stored) = state;
@@ -148,7 +148,8 @@ impl Program {
             let mut next = Vec::new();
             match (at, yes, self.step) {
                 (0, true, _) => next.push((n, y, 1, stored)),
-                (0, false, "assert" | "await") => {}
+                (0, false, "assert") => fails = true,
+                (0, false, "await") => {}
                 (0, false, _) => next.push((n, y, 2, stored)),
                 (1, ..) => next.push((n, 1, 2, stored)),
                 _ => {}
@@ -157,17 +158,47 @@ impl Program {
                 next.push((k, y, at, true));
             }
             for to in next {
-                if !wraps && self.spills(to) {
-                    continue;
-                }
-                if !self.fine(k, n, to) {
-                    return false;
-                }
-                if seen.insert(to) {
+                if visit(Some(state), to) && seen.insert(to) {
                     left.push(to);
                 }
             }
         }
-        true
+        fails
+    }
+
+    /// Whether some run panics, and whether one overflows. A claim that does ends no run.
+    pub fn faults(&self) -> (bool, bool) {
+        let (mut panics, mut overflows) = (false, false);
+        let fails = self.walk(|old, to| {
+            for (kind, shape, search) in &self.claims {
+                let n = match (*kind, old) {
+                    ("transition", None) => continue,
+                    ("transition", Some(old)) => old.0,
+                    _ => to.0,
+                };
+                let q = search.holds(n);
+                panics |= to.1 == 1 && (*shape == "panics" && q || *shape == "guarded" && !q);
+                overflows |= to.1 == 1 && *shape == "spills" && q;
+            }
+            true
+        });
+        (panics || fails, overflows)
+    }
+
+    /// Whether claim `k` is true in every run, up to the first panic of a step and, unless the
+    /// proof covers sums that wrap, up to the first state where a claim may overflow.
+    pub fn holds(&self, k: usize, wraps: bool) -> bool {
+        let step = self.claims[k].0 == "transition";
+        let mut fine = true;
+        self.walk(|old, to| {
+            if old.is_some() && !wraps && self.spills(to) {
+                return false;
+            }
+            if old.is_some() || !step {
+                fine &= self.fine(k, old.map_or(0, |o| o.0), to);
+            }
+            fine
+        });
+        fine
     }
 }

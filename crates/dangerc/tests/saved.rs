@@ -19,6 +19,11 @@ proc worker[i in 0..N] {
 }
 invariant exclusion: forall a in 0..N { forall b in 0..N { a == b || !(worker[a].at(critical) && worker[b].at(critical)) } };
 ";
+const LAG: &str = "shared a: u8 = 0;
+shared b: u8 = 0;
+proc p { loop { fetch a += 1; label mid; fetch b += 1; } }
+invariant lag: b <= a;
+";
 const TWICE: &str = "shared n: u32 = 0;
 proc p[i in 0..2] {
     fetch n += 1;
@@ -104,22 +109,34 @@ fn a_proof_is_saved_rechecked_and_kept_current() {
     dir.prove(&["--check"], 2);
 }
 
-/// A ticket lock is proved only up to the first overflow. That leaves its claim open, and the saved
-/// proof can be current all the same.
+/// The counters of a ticket lock wrap, and it still excludes for as many processes as they can count.
+#[test]
+fn a_proof_that_outlives_an_overflow_settles_its_claim() {
+    let dir = Dir::new("ticket", TICKET);
+    let first = dir.prove(&[], 0);
+    assert!(first.contains("wrote m.proof") && first.contains("every claim is proved") && first.contains("where N <= 4294967296"), "{first}");
+    assert!(!dir.proof().unwrap().contains("given "), "{first}");
+    let current = dir.prove(&["--check"], 0);
+    assert!(current.contains("m.proof is current") && !current.contains("open: "), "{current}");
+    assert!(dir.prove(&[], 0).contains("m.proof is unchanged"));
+}
+
+/// These counters keep their order only up to the first overflow. That leaves the claim open, and the
+/// saved proof can be current all the same.
 #[test]
 fn a_proof_up_to_an_overflow_is_saved_and_settles_nothing() {
-    let dir = Dir::new("ticket", TICKET);
+    let dir = Dir::new("lag", LAG);
     let first = dir.prove(&[], 2);
-    assert!(first.contains("wrote m.proof") && first.contains("  + exclusion: given overflow"), "{first}");
-    assert!(first.contains("open: `exclusion` is proved given `overflow`") && first.contains("next: danger check m.dg --prove"), "{first}");
+    assert!(first.contains("wrote m.proof") && first.contains("  + lag: given overflow"), "{first}");
+    assert!(first.contains("open: `lag` is proved given `overflow`") && first.contains("next: danger check m.dg --prove"), "{first}");
     assert!(!first.contains("every claim is proved"), "{first}");
     let saved = dir.proof().unwrap();
     assert!(!saved.contains("hold ") && saved.matches("    fact ").count() <= 12, "{saved}");
     assert!(dir.prove(&[], 2).contains("m.proof is unchanged"));
     let current = dir.prove(&["--check"], 0);
-    assert!(current.contains("m.proof is current") && current.contains("open: `exclusion`"), "{current}");
+    assert!(current.contains("m.proof is current") && current.contains("open: `lag`"), "{current}");
     let json = dir.prove(&["--check", "--json"], 0);
-    for part in ["\"status\":\"undecided\"", "\"exit_code\":0", "\"saved\":\"current\"", "\"open\":[{\"claim\":\"exclusion\",\"given\":[\"overflow\"]"] {
+    for part in ["\"status\":\"undecided\"", "\"exit_code\":0", "\"saved\":\"current\"", "\"open\":[{\"claim\":\"lag\",\"given\":[\"overflow\"]"] {
         assert!(json.contains(part), "{part}\n{json}");
     }
     dir.write("m.proof", &saved.replace("    given overflow;\n", ""));
@@ -128,7 +145,7 @@ fn a_proof_up_to_an_overflow_is_saved_and_settles_nothing() {
     dir.write("m.proof", &saved.replace("given overflow;", "given overflow; given panic;"));
     assert!(dir.prove(&["--check"], 2).contains("rests on `overflow` and `panic`, and now it rests on `overflow`"));
     dir.write("m.proof", &saved);
-    dir.write("m.dg", &format!("{TICKET}\ninvariant ahead: next >= serving || next < serving;\n"));
+    dir.write("m.dg", &format!("{LAG}\ninvariant ahead: a >= b || a < b;\n"));
     assert!(dir.prove(&["--check"], 2).contains("no proof of `ahead`"));
 }
 
