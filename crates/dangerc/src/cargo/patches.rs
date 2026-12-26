@@ -66,7 +66,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
     ("refinery-core", &["0.9.2"]),
     ("reqwest", &["0.12.28", "0.13.2", "0.13.3", "0.13.5"]),
-    ("ring", &["0.17.14"]),
     ("rusqlite", &["0.31.0", "0.32.1", "0.41.1"]),
     ("rustfft", &["6.4.1"]),
     ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
@@ -79,7 +78,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tokio-postgres", &["0.7.18"]),
     ("tokio-tungstenite", &["0.26.2"]),
     ("tokio-util", &["0.7.18", "0.7.20"]),
-    ("toml", &["0.9.12+spec-1.1.0", "1.0.3+spec-1.1.0", "1.1.2+spec-1.1.0", "1.1.8+spec-1.1.0"]),
     ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
@@ -156,7 +154,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
         "hcl-edit" | "indexmap" => rewrite_hcl_edit(text),
         "generic-array" => rewrite_generic_array_functional(text),
         "chacha20" => rewrite_chacha20_compile_error(text),
-        "toml" => patch_toml(text),
         "ndarray" => rewrite_ndarray_parts_ptr(text),
         "half" => rewrite_half_zerocopy(text),
         _ => text,
@@ -726,16 +723,6 @@ fn rewrite_chacha20_compile_error(text: String) -> String {
         "`chacha20_backend = \"sse2\"`",
         "`chacha20_backend = \\\"sse2\\\"`",
     )
-}
-
-fn patch_toml(mut text: String) -> String {
-    if text.contains("impl<'i, I: core::slice::SliceIndex<[Spanned<DeValue<'i>>]>> core::ops::Index<I> for DeArray<'i>") {
-        text = text.replace(
-            "fn index(&self, index: I) -> &Self::Output {\n        self.items.index(index)\n    }",
-            "fn index(&self, index: I) -> &Self::Output {\n        index.index(self.items.as_slice())\n    }",
-        );
-    }
-    text
 }
 
 fn patch_blocks(package: &str, mut out: String) -> String {
@@ -1771,12 +1758,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     ") -> MergeBy<I::IntoIter, J::IntoIter, MergeFuncLR<F, T>>",
                 );
             }
-            if out.contains("fn partition_result<A, B, T, E>(self) -> (A, B)") {
-                out = out.replace(
-                    "        self.partition_map(|r| match r {\n            Ok(v) => Either::Left(v),\n            Err(v) => Either::Right(v),\n        })",
-                    "        let mut a = A::default();\n        let mut b = B::default();\n        for r in self {\n            match r {\n                Ok(v) => a.extend(core::iter::once(v)),\n                Err(v) => b.extend(core::iter::once(v)),\n            }\n        }\n        (a, b)",
-                );
-            }
         }
         "litemap" => {
             if out.contains("pub trait StoreSlice<K: ?Sized, V: ?Sized>: Store<K, V> {") {
@@ -2051,19 +2032,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}",
                     "",
                 );
-            }
-        }
-        "ring" => {
-            if out.contains("static avx2_available: AtomicU32;") {
-                out = out
-                    .replace(
-                        "        // Declared as `uint32_t` in the C code.\n        prefixed_extern! {\n            static avx2_available: AtomicU32;\n        }\n        // SAFETY: The C code only reads `avx2_available`, and its reads are\n        // synchronized through the `OnceNonZeroUsize` Acquire/Release\n        // semantics as we ensure we have a `cpu::Features` instance before\n        // calling into the C code.\n        let flag = unsafe { &avx2_available };\n        flag.store(1, core::sync::atomic::Ordering::Relaxed);",
-                        "        let _ = core::sync::atomic::Ordering::Relaxed;",
-                    )
-                    .replace(
-                        "            // Declared as `uint32_t` in the C code.\n            prefixed_extern! {\n                static adx_bmi2_available: AtomicU32;\n            }\n            // SAFETY: The C code only reads `adx_bmi2_available`, and its\n            // reads are synchronized through the `OnceNonZeroUsize`\n            // Acquire/Release semantics as we ensure we have a\n            // `cpu::Features` instance before calling into the C code.\n            let flag = unsafe { &adx_bmi2_available };\n            flag.store(1, core::sync::atomic::Ordering::Relaxed);",
-                        "            let _ = core::sync::atomic::Ordering::Relaxed;",
-                    );
             }
         }
         "rusqlite" => {
