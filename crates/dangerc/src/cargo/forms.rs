@@ -2301,16 +2301,76 @@ fn try_rewrite_borrow_method(
     }
     let body_open = find_brace_open(tokens, where_kw + 1, limit)?;
     let body_close = tokens.partner[body_open];
-    let (key_ty, is_ord, has_hash) =
+    let (key_ty, is_ord, has_hash, has_phf_hash) =
         parse_borrow_query_bounds(tokens, inline_bounds, where_kw + 1, body_open, q_name)?;
 
-    // Check body: skip `self.inner.*`, and allow `borrow` only in `<ident>.borrow() == <param_name>`
-    // or `<param_name>.eq(<ident>.borrow())`.
+    // Check body: skip `self.inner.*`, and allow `borrow` only in `<ident>.borrow() == <param_name>`,
+    // `<param_name>.eq(<ident>.borrow())`, or `let <b_ident>: &<Q> = <expr>.borrow(); if <b_ident> == <param_name>`.
     let mut borrow_eq_edits: Vec<(usize, usize, String)> = Vec::new();
     let mut idx = body_open + 1;
     while idx < body_close {
         if tokens.is_ident(idx, "inner") {
             return None;
+        }
+        if has_phf_hash
+            && tokens.is_ident(idx, "hash")
+            && idx >= body_open + 2
+            && tokens.is_path_separator(idx - 2)
+            && tokens.kind(idx + 1) == Some(Kind::Open(b'('))
+        {
+            let call_close = tokens.partner[idx + 1];
+            let call_args = split_top_level(tokens, idx + 2, call_close, b',');
+            if let Some(&(as_, ae)) = call_args.first() {
+                if as_ + 1 == ae
+                    && tokens.kind(as_) == Some(Kind::Ident)
+                    && tokens.spelling(as_) == param_name
+                {
+                    borrow_eq_edits.push((
+                        tokens.list[as_].start,
+                        tokens.list[as_].end,
+                        format!("&{param_name}"),
+                    ));
+                    idx = call_close + 1;
+                    continue;
+                }
+            }
+        }
+        if has_phf_hash
+            && tokens.is_ident(idx, "let")
+            && idx + 12 < body_close
+            && tokens.kind(idx + 1) == Some(Kind::Ident)
+            && tokens.is_punct(idx + 2, b':')
+            && tokens.is_punct(idx + 3, b'&')
+            && tokens.kind(idx + 4) == Some(Kind::Ident)
+            && tokens.spelling(idx + 4) == q_name
+            && tokens.is_punct(idx + 5, b'=')
+        {
+            let bind_name = tokens.spelling(idx + 1);
+            if let Some(semi) = (idx + 6..body_close).find(|&s| tokens.is_punct(s, b';')) {
+                // Expect `<expr>.borrow();` followed by `if <bind_name> == <param_name>`
+                if semi >= idx + 10
+                    && tokens.is_punct(semi - 4, b'.')
+                    && tokens.is_ident(semi - 3, "borrow")
+                    && tokens.kind(semi - 2) == Some(Kind::Open(b'('))
+                    && tokens.partner[semi - 2] == semi - 1
+                    && semi + 5 < body_close
+                    && tokens.is_ident(semi + 1, "if")
+                    && tokens.kind(semi + 2) == Some(Kind::Ident)
+                    && tokens.spelling(semi + 2) == bind_name
+                    && tokens.is_punct(semi + 3, b'=')
+                    && tokens.is_punct(semi + 4, b'=')
+                    && tokens.kind(semi + 5) == Some(Kind::Ident)
+                    && tokens.spelling(semi + 5) == param_name
+                {
+                    let recv_text = tokens.slice(idx + 6, semi - 5).trim();
+                    let rep = format!(
+                        "if std::lang::rust::collections::LooseEqKey::equivalent(&{param_name}, &{recv_text})"
+                    );
+                    borrow_eq_edits.push((tokens.list[idx].start, tokens.list[semi + 5].end, rep));
+                    idx = semi + 6;
+                    continue;
+                }
+            }
         }
         if has_hash
             && tokens.is_ident(idx, "hash_key")
@@ -2419,6 +2479,8 @@ fn try_rewrite_borrow_method(
 
     let query_trait = if is_ord {
         "std::lang::rust::collections::LooseComparable"
+    } else if has_phf_hash {
+        "std::lang::rust::collections::LooseEqKey"
     } else {
         "std::lang::rust::collections::LooseEquivalent"
     };
@@ -2438,7 +2500,9 @@ fn try_rewrite_borrow_method(
             &tokens.text[amp_span.1..where_start],
         )
     };
-    let hash_bound = if has_hash && !is_ord {
+    let hash_bound = if has_phf_hash && !is_ord {
+        " + phf_shared::PhfHash"
+    } else if has_hash && !is_ord {
         " + core::hash::Hash"
     } else {
         ""
@@ -2476,39 +2540,87 @@ fn try_rewrite_index_borrow_impl(
         return None;
     }
     let gen_close = find_angle_close(tokens, gen_open, limit)?;
-    if gen_close != gen_open + 2 || tokens.kind(gen_open + 1) != Some(Kind::Ident) {
-        return None;
-    }
-    let q_name = tokens.spelling(gen_open + 1);
     let (trait_segs, after_trait) = tokens.path(gen_close + 1)?;
     let last_seg = trait_segs.last().copied()?;
     if !matches!(last_seg, "Index" | "IndexMut") || !tokens.is_punct(after_trait, b'<') {
         return None;
     }
     let t_close = find_angle_close(tokens, after_trait, limit)?;
-    if t_close != after_trait + 3
-        || !tokens.is_punct(after_trait + 1, b'&')
-        || tokens.kind(after_trait + 2) != Some(Kind::Ident)
-        || tokens.spelling(after_trait + 2) != q_name
-    {
+    if !tokens.is_punct(after_trait + 1, b'&') {
         return None;
     }
-    let trait_amp = (tokens.list[after_trait + 1].start, tokens.list[after_trait + 1].end);
+    let (ref_lt, q_idx) = if t_close == after_trait + 3
+        && tokens.kind(after_trait + 2) == Some(Kind::Ident)
+    {
+        (None, after_trait + 2)
+    } else if t_close == after_trait + 4
+        && tokens.kind(after_trait + 2) == Some(Kind::Lifetime)
+        && tokens.kind(after_trait + 3) == Some(Kind::Ident)
+    {
+        (Some(tokens.spelling(after_trait + 2)), after_trait + 3)
+    } else {
+        return None;
+    };
+    let q_name = tokens.spelling(q_idx);
+    let trait_amp = (tokens.list[after_trait + 1].start, tokens.list[q_idx].start);
+
+    // Find `q_name` in `<...>` and optionally its inline bounds (e.g. `T: ?Sized`).
+    let mut inline_bounds = None;
+    let mut kept_gens: Vec<String> = Vec::new();
+    let mut found_q = false;
+    for (gs, ge) in split_top_level(tokens, gen_open + 1, gen_close, b',') {
+        if gs >= ge {
+            continue;
+        }
+        if let Some(lt) = ref_lt {
+            if gs + 1 == ge && tokens.kind(gs) == Some(Kind::Lifetime) && tokens.spelling(gs) == lt {
+                continue;
+            }
+        }
+        if tokens.kind(gs) == Some(Kind::Ident) && tokens.spelling(gs) == q_name {
+            found_q = true;
+            if gs + 1 < ge && tokens.is_punct(gs + 1, b':') && !tokens.is_path_separator(gs + 1) {
+                inline_bounds = Some((gs + 2, ge));
+            }
+            kept_gens.push(q_name.to_string());
+        } else {
+            kept_gens.push(tokens.slice(gs, ge - 1).trim().to_string());
+        }
+    }
+    if !found_q {
+        return None;
+    }
+
     let where_kw = find_where_before_brace(tokens, t_close + 1, limit)?;
     let body_open = find_brace_open(tokens, where_kw + 1, limit)?;
     let body_close = tokens.partner[body_open];
-    let key_ty = parse_borrow_ord_where(tokens, where_kw + 1, body_open, q_name)?;
+    let (key_ty, is_ord, _, has_phf_hash) =
+        parse_borrow_query_bounds(tokens, inline_bounds, where_kw + 1, body_open, q_name)?;
+    if !is_ord && !has_phf_hash {
+        return None;
+    }
 
-    // Also strip `&` from `fn index(&self, index: &Q)` / `fn index_mut(&mut self, index: &Q)`.
+    // Also strip `&` / `&'a` from `fn index(&self, index: &[ 'a ] Q)` / `fn index_mut(...)`.
     let mut param_amp = None;
     for idx in (body_open + 1)..body_close {
-        if tokens.is_punct(idx, b':')
-            && tokens.is_punct(idx + 1, b'&')
-            && tokens.kind(idx + 2) == Some(Kind::Ident)
-            && tokens.spelling(idx + 2) == q_name
-        {
-            param_amp = Some((tokens.list[idx + 1].start, tokens.list[idx + 1].end));
-            break;
+        if tokens.is_punct(idx, b':') && tokens.is_punct(idx + 1, b'&') {
+            if ref_lt.is_none()
+                && tokens.kind(idx + 2) == Some(Kind::Ident)
+                && tokens.spelling(idx + 2) == q_name
+            {
+                param_amp = Some((tokens.list[idx + 1].start, tokens.list[idx + 2].start));
+                break;
+            }
+            if let Some(lt) = ref_lt {
+                if tokens.kind(idx + 2) == Some(Kind::Lifetime)
+                    && tokens.spelling(idx + 2) == lt
+                    && tokens.kind(idx + 3) == Some(Kind::Ident)
+                    && tokens.spelling(idx + 3) == q_name
+                {
+                    param_amp = Some((tokens.list[idx + 1].start, tokens.list[idx + 3].start));
+                    break;
+                }
+            }
         }
     }
     let param_amp = param_amp?;
@@ -2517,19 +2629,20 @@ fn try_rewrite_index_borrow_impl(
     let end = tokens.list[body_close].end;
     let where_start = tokens.list[where_kw].start;
     let body_start = tokens.list[body_open].start;
+    let bound = if has_phf_hash {
+        format!("std::lang::rust::collections::LooseEqKey<{key_ty}> + phf_shared::PhfHash")
+    } else {
+        format!("std::lang::rust::collections::LooseComparable<{key_ty}>")
+    };
+    let gen_str = kept_gens.join(", ");
     let rep = format!(
-        "{}{}\nwhere\n    {q_name}: std::lang::rust::collections::LooseComparable<{key_ty}>,\n{}{}",
-        &tokens.text[start..trait_amp.0],
+        "impl<{gen_str}>{}{}\nwhere\n    {q_name}: {bound},\n{}{}",
+        &tokens.text[tokens.list[gen_close].end..trait_amp.0],
         &tokens.text[trait_amp.1..where_start],
         &tokens.text[body_start..param_amp.0],
         &tokens.text[param_amp.1..end],
     );
     Some((start, end, rep, body_close + 1))
-}
-
-fn parse_borrow_ord_where(tokens: &Tokens, from: usize, to: usize, q_name: &str) -> Option<String> {
-    let (key_ty, is_ord, _) = parse_borrow_query_bounds(tokens, None, from, to, q_name)?;
-    is_ord.then_some(key_ty)
 }
 
 fn parse_borrow_query_bounds(
@@ -2538,11 +2651,12 @@ fn parse_borrow_query_bounds(
     from: usize,
     to: usize,
     q_name: &str,
-) -> Option<(String, bool, bool)> {
+) -> Option<(String, bool, bool, bool)> {
     let mut key_ty: Option<String> = None;
     let mut has_ord = false;
     let mut has_eq = false;
     let mut has_hash = false;
+    let mut has_phf_hash = false;
     let mut has_maybe_sized = false;
     if let Some((is, ie)) = inline_bounds {
         for (bs, be) in split_top_level(tokens, is, ie, b'+') {
@@ -2559,6 +2673,7 @@ fn parse_borrow_query_bounds(
                     Some("Ord") => has_ord = true,
                     Some("Eq") => has_eq = true,
                     Some("Hash") => has_hash = true,
+                    Some("PhfHash") => has_phf_hash = true,
                     Some("PartialEq" | "PartialOrd") => {}
                     _ => return None,
                 }
@@ -2604,6 +2719,7 @@ fn parse_borrow_query_bounds(
                         Some("Ord") => has_ord = true,
                         Some("Eq") => has_eq = true,
                         Some("Hash") => has_hash = true,
+                        Some("PhfHash") => has_phf_hash = true,
                         Some("PartialEq" | "PartialOrd") => {}
                         _ => return None,
                     }
@@ -2612,9 +2728,9 @@ fn parse_borrow_query_bounds(
                 }
             }
         } else {
-            // Expect `<Key>: [core::borrow::|std::borrow::]Borrow<Q>`.
+            // Expect `<Key>: [core::borrow::|std::borrow::]Borrow<Q>` or `PhfBorrow<Q>`.
             let (segs, after) = tokens.path(colon + 1)?;
-            if segs.last().copied() != Some("Borrow")
+            if !matches!(segs.last().copied(), Some("Borrow" | "PhfBorrow"))
                 || !tokens.is_punct(after, b'<')
                 || after + 3 != e
                 || tokens.kind(after + 1) != Some(Kind::Ident)
@@ -2630,7 +2746,7 @@ fn parse_borrow_query_bounds(
         }
     }
     if has_maybe_sized && (has_ord || has_eq) {
-        Some((key_ty?, has_ord, has_hash))
+        Some((key_ty?, has_ord, has_hash, has_phf_hash))
     } else {
         None
     }
@@ -4244,5 +4360,45 @@ impl<'a, K, V, S> RawEntryBuilder<'a, K, V, S> {
         assert!(hl_out.contains("hash_key(&self.map.hash_builder, &k)"), "{hl_out}");
         assert!(hl_out.contains("pub fn from_key_hashed_nocheck<Q>(self, hash: u64, k: Q)"), "{hl_out}");
         assert!(hl_out.contains("std::lang::rust::collections::LooseEquivalent::equivalent(&k, o)"), "{hl_out}");
+
+        let phf_input = r#"
+impl<'a, K, V, T: ?Sized> Index<&'a T> for Map<K, V>
+where
+    T: Eq + PhfHash,
+    K: PhfBorrow<T>,
+{
+    type Output = V;
+    fn index(&self, k: &'a T) -> &V {
+        self.get(k).expect("invalid key")
+    }
+}
+
+impl<K, V> Map<K, V> {
+    pub fn get<T: ?Sized>(&self, key: &T) -> Option<&V>
+    where
+        T: Eq + PhfHash,
+        K: PhfBorrow<T>,
+    {
+        self.get_entry(key).map(|e| e.1)
+    }
+
+    pub fn get_entry<T: ?Sized>(&self, key: &T) -> Option<(&K, &V)>
+    where
+        T: Eq + PhfHash,
+        K: PhfBorrow<T>,
+    {
+        let hashes = phf_shared::hash(key, &self.key);
+        let entry = &self.entries[0];
+        let b: &T = entry.0.borrow();
+        if b == key { Some((&entry.0, &entry.1)) } else { None }
+    }
+}
+"#;
+        let phf_out = rewrite_unsized_ref_wrappers(phf_input.to_string()).unwrap();
+        assert!(phf_out.contains("impl<K, V, T> Index<T> for Map<K, V>"), "{phf_out}");
+        assert!(phf_out.contains("T: std::lang::rust::collections::LooseEqKey<K> + phf_shared::PhfHash"), "{phf_out}");
+        assert!(phf_out.contains("pub fn get<T>(&self, key: T)"), "{phf_out}");
+        assert!(phf_out.contains("phf_shared::hash(&key, &self.key)"), "{phf_out}");
+        assert!(phf_out.contains("if std::lang::rust::collections::LooseEqKey::equivalent(&key, &entry.0)"), "{phf_out}");
     }
 }

@@ -17,11 +17,9 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("bytemuck", &["1.25.2"]),
     ("cbc", &["0.1.2"]),
     ("chacha20", &["0.10.0", "0.10.2"]),
-    ("chrono-tz", &["0.10.4"]),
     ("clap_builder", &["4.5.60", "4.6.0", "4.6.7"]),
     ("cmov", &["0.5.4"]),
     ("deadpool-postgres", &["0.14.2"]),
-    ("der", &["0.7.10"]),
     ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.10.7", "0.11.3"]),
     ("dyn-clone", &["1.0.20"]),
@@ -85,7 +83,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("unicode-bidi", &["0.3.18"]),
     ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
     ("winnow", &["0.7.14", "0.7.15", "1.0.2", "1.0.4"]),
-    ("xml5ever", &["0.35.0", "0.38.0"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
     ("zerotrie", &["0.2.3", "0.2.4", "0.2.5"]),
@@ -697,14 +694,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 }
             }
         }
-        "chrono-tz" => {
-            if out.contains("TIMEZONES.get(s).cloned().ok_or(ParseError(()))") {
-                out = out.replace(
-                    "TIMEZONES.get(s).cloned().ok_or(ParseError(()))",
-                    "TIMEZONES.entries().find(|(k, _)| **k == s).map(|(_, v)| *v).ok_or(ParseError(()))",
-                );
-            }
-        }
         "cmov" => {
             if out.contains("self.as_mut_slice().cmovnz(value, condition);") {
                 out = out
@@ -716,16 +705,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "impl<T, const N: usize> CmovEq for [T; N]\nwhere\n    [T]: CmovEq,\n{\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        self.as_slice().cmovne(rhs, input, output);\n    }\n}",
                         "impl<T: CmovEq, const N: usize> CmovEq for [T; N] {\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        let mut i = 0;\n        while i < N {\n            self[i].cmovne(&rhs[i], input, output);\n            i += 1;\n        }\n    }\n}",
                     );
-            }
-        }
-        "der" => {
-            if out.contains("impl EncodeValue for str {")
-                && out.contains("fn value_len(&self) -> Result<Length>")
-                && !out.contains("fn header(&self) -> Result<Header> where Self: crate::Tagged") {
-                out = out.replace(
-                    "impl EncodeValue for str {\n",
-                    "impl EncodeValue for str {\n    fn header(&self) -> Result<Header> where Self: crate::Tagged { Header::new(crate::Tag::Utf8String, self.value_len()?) }\n",
-                );
             }
         }
         "deranged" => {
@@ -2704,12 +2683,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             .replace("statement : & 'life1 T", "statement : T")
             .replace("T : ? Sized + ToStatement", "T : ToStatement");
     }
-    if matches!(package, "html5ever" | "xml5ever") && out.contains("match data::NAMED_ENTITIES.get(&self.name_buf()[..]) {") {
-        out = out.replace(
-            "match data::NAMED_ENTITIES.get(&self.name_buf()[..]) {",
-            "match data::NAMED_ENTITIES.entries().find(|(k, _)| **k == &self.name_buf()[..]).map(|(_, v)| v) {",
-        );
-    }
 
     out
 }
@@ -3614,8 +3587,8 @@ mod tests {
 
     #[test]
     fn a_patch_runs_only_on_the_package_it_names() {
-        let text = "TIMEZONES.get(s).cloned().ok_or(ParseError(()))";
-        assert_ne!(apply("chrono-tz", text), text);
+        let text = "pub unsafe trait TransparentWrapper<Inner: ?Sized>";
+        assert_ne!(apply("bytemuck", text), text);
         assert_eq!(apply("serde", text), text);
     }
 
