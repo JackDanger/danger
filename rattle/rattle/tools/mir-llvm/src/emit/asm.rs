@@ -100,6 +100,29 @@ fn constraint_of(register: &str) -> Result<String> {
     })
 }
 
+fn narrow_vector_constraint(class: &str, carried: Carried) -> String {
+    let bytes = match carried {
+        Carried::Scalar(_) => 8,
+        Carried::Bytes(n) => n,
+    };
+    if let Some(inner) = class.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        if let Some(idx) = inner.strip_prefix("zmm") {
+            if idx.chars().all(|c| c.is_ascii_digit()) {
+                if bytes <= 16 {
+                    return format!("{{xmm{idx}}}");
+                } else if bytes <= 32 {
+                    return format!("{{ymm{idx}}}");
+                }
+            }
+        } else if let Some(idx) = inner.strip_prefix("ymm") {
+            if idx.chars().all(|c| c.is_ascii_digit()) && bytes <= 16 {
+                return format!("{{xmm{idx}}}");
+            }
+        }
+    }
+    class.to_string()
+}
+
 /// LLVM's operand modifier for Rust's (x86-64 and AArch64).
 fn modifier_of(register: &str, modifier: &str) -> Result<&'static str> {
     if matches!(register, "vreg" | "vreg_low16") {
@@ -397,7 +420,8 @@ impl FunctionEmitter<'_, '_> {
                 let inner = self.inside_maybe_uninit(field)?;
                 let (llvm, carried) = self.carried(inner)?;
                 let is_late = matches!(direction.as_str(), "lateout" | "inlateout");
-                output_constraints.push(format!("{}{class}", if is_late { "=" } else { "=&" }));
+                let out_class = narrow_vector_constraint(&class, carried);
+                output_constraints.push(format!("{}{out_class}", if is_late { "=" } else { "=&" }));
                 output_types.push(llvm);
                 let at = self.offset_pointer(&output_pointer, offset);
                 destinations.push((at, carried));
@@ -424,7 +448,7 @@ impl FunctionEmitter<'_, '_> {
                         tied_inputs.push((output.to_string(), format!("{llvm} {value}")));
                     }
                     None => {
-                        input_constraints.push(class);
+                        input_constraints.push(narrow_vector_constraint(&class, carried));
                         input_arguments.push(format!("{llvm} {value}"));
                         number = Some(output_count + input_arguments.len() - 1);
                     }
