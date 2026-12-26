@@ -378,7 +378,7 @@ impl Eval<'_> {
 
     /// `take()` on an `Option`, and `insert(x)` on a set.
     pub fn mutate(&mut self, base: &Expr, name: &str, args: &[Expr], line: u32) -> Result<Val> {
-        match (self.expr(base)?, args) {
+        match (self.used(base)?, args) {
             (Val::Option { some, inner }, []) => {
                 let none = self.terms.bool(false);
                 self.assign(base, Val::Option { some: none, inner: inner.clone() })?;

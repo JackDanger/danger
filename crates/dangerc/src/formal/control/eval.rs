@@ -3,9 +3,9 @@
 //! Integer arithmetic wraps, and every place it could overflow or panic is recorded as a
 //! [`Site`] with the condition that reaches it. A construct without a meaning here is refused.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::syntax::{expression, refuse, statements, Block, Expr, ExprKind, Item, Pattern, Refusal, Result};
+use super::syntax::{expression, refuse, statements, Block, Expr, ExprKind, Item, Pattern, Refusal, Result, MUTABLY};
 use super::term::{Scalar, Sort, Terms, BOOL, T};
 use crate::ast::{Op, Rhs, Stmt, StmtKind, Tokens};
 use crate::lexer::{render, Token};
@@ -233,6 +233,10 @@ pub struct Eval<'w> {
     pub incoming: Option<super::mail::Incoming>,
     pub(super) scopes: Vec<BTreeMap<String, Val>>,
     pub(super) in_function: usize,
+    /// The `&mut` parameters of each function being followed, the innermost last.
+    borrowed: Vec<BTreeSet<String>>,
+    /// Whether the expression read next stands where a mutable reference is used and not renamed.
+    direct: bool,
     results: Vec<Ty>,
     ghost: bool,
     stop: T,
@@ -355,6 +359,8 @@ impl<'w> Eval<'w> {
             incoming: None,
             scopes: Vec::new(),
             in_function: 0,
+            borrowed: Vec::new(),
+            direct: false,
             results: Vec::new(),
             ghost: false,
             stop: no,
@@ -523,6 +529,18 @@ impl<'w> Eval<'w> {
                 let cases = world.enums[s].iter().map(|(_, fields)| case(self, fields)).collect();
                 Val::Enum { name: s.clone(), tag: self.terms.bv(8, 0), cases }
             }
+            Ty::Array(elem, len) => match (self.array_len(len), &**elem) {
+                (Ok(Err(count)), _) if count <= 16 => Val::Array((0..count).map(|_| self.zero(elem, name)).collect()),
+                (Ok(len), Ty::Bool | Ty::Int(..)) => {
+                    let len = len.unwrap_or_else(|count| self.terms.bv(64, count));
+                    let zero = match &**elem {
+                        Ty::Int(w, _) => self.terms.bv(*w, 0),
+                        _ => self.terms.bool(false),
+                    };
+                    Val::Words { elem: (**elem).clone(), len, words: self.terms.constant_array(zero) }
+                }
+                _ => self.fresh(ty, name),
+            },
             _ => self.fresh(ty, name),
         }
     }
@@ -818,6 +836,21 @@ impl<'w> Eval<'w> {
         }
     }
 
+    /// Whether `name` is a mutable reference: a lock's data, or a `&mut` parameter.
+    fn refers(&self, name: &str) -> bool {
+        match self.scopes.iter().rposition(|s| s.contains_key(name)) {
+            Some(0) if self.in_function > 0 => self.borrowed.last().is_some_and(|b| b.contains(name)),
+            Some(_) => false,
+            None => self.in_function == 0 && self.guards.iter().any(|(g, _)| g == name),
+        }
+    }
+
+    /// The value of `e` where a mutable reference is read or passed on, which gives it no second name.
+    pub(super) fn used(&mut self, e: &Expr) -> Result<Val> {
+        self.direct = matches!(&*e.kind, ExprKind::Name(_));
+        self.expr(e)
+    }
+
     fn write(&mut self, name: &str, v: Val, line: u32) -> Result<()> {
         if vague(&v) {
             return refuse(line, UNWRITTEN);
@@ -848,7 +881,13 @@ impl<'w> Eval<'w> {
     fn place(&mut self, e: &Expr) -> Result<(String, Vec<Step>)> {
         match &*e.kind {
             ExprKind::Name(name) => Ok((name.clone(), Vec::new())),
-            ExprKind::Unary('*' | '&', e) => self.place(e),
+            ExprKind::Unary('*', e) => match &*e.kind {
+                ExprKind::Name(name) if !self.refers(name) => {
+                    refuse(e.line, format!("a write through `{name}`, which is neither a lock's data nor a `&mut` parameter"))
+                }
+                _ => self.place(e),
+            },
+            ExprKind::Unary('&' | MUTABLY, e) => self.place(e),
             ExprKind::Field(base, field) => {
                 let (name, mut steps) = self.place(base)?;
                 steps.push(Step::Field(field.clone()));
@@ -904,6 +943,7 @@ impl<'w> Eval<'w> {
     }
 
     pub(super) fn assign(&mut self, target: &Expr, v: Val) -> Result<()> {
+        let target = if let ExprKind::Unary(MUTABLY, place) = &*target.kind { place } else { target };
         let line = target.line;
         let (name, steps) = self.place(target)?;
         if name == "_" {
@@ -1485,6 +1525,7 @@ impl<'w> Eval<'w> {
 
     fn value_of(&mut self, e: &Expr) -> Result<Val> {
         let line = e.line;
+        let direct = std::mem::take(&mut self.direct);
         match &*e.kind {
             ExprKind::Int(n, None) => Ok(Val::Lit(*n)),
             ExprKind::Int(n, Some(ty)) => self.coerce(Val::Lit(*n), &parse_ty(ty), line),
@@ -1497,10 +1538,14 @@ impl<'w> Eval<'w> {
                 }
                 _ => match self.variant(name) {
                     Some((ty, k)) => self.enumerated(&ty, k, Vec::new(), line),
+                    None if !direct && self.refers(name) => {
+                        refuse(line, format!("a second name for the mutable reference `{name}`: use `{name}` itself, or read `*{name}`"))
+                    }
                     None => self.lookup(name, line),
                 },
             },
-            ExprKind::Unary('&' | '*', e) => self.expr(e),
+            ExprKind::Unary('&' | '*', e) => self.used(e),
+            ExprKind::Unary(MUTABLY, _) => refuse(line, "a `&mut` that is not an argument of a function in this file"),
             ExprKind::Unary('!', inner) => {
                 self.positive = self.positive.map(|p| !p);
                 let v = self.expr(inner);
@@ -1539,7 +1584,7 @@ impl<'w> Eval<'w> {
                 Ok(Val::Bool(if op == "&&" { self.terms.and(&[a, b]) } else { self.terms.or(&[a, b]) }))
             }
             ExprKind::Binary(op, x, y) => {
-                let (a, b) = self.unsigned(|s| Ok((s.expr(x)?, s.expr(y)?)))?;
+                let (a, b) = self.unsigned(|s| Ok((s.used(x)?, s.used(y)?)))?;
                 let untyped = matches!((&a, &b), (Val::Lit(_), Val::Lit(_)));
                 let out = self.binary(op, a, b, line)?;
                 match out {
@@ -1550,6 +1595,11 @@ impl<'w> Eval<'w> {
                 }
             }
             ExprKind::Assign(op, target, value) => {
+                if let ExprKind::Name(name) = &*target.kind {
+                    if self.refers(name) {
+                        return refuse(line, format!("a write to the reference `{name}` and not to what it refers to"));
+                    }
+                }
                 let v = self.expr(value)?;
                 let v = if op.is_empty() {
                     v
@@ -1578,7 +1628,7 @@ impl<'w> Eval<'w> {
             ExprKind::Call(name, args) => self.call(name, args, line),
             ExprKind::Method(base, name, args) => self.method(base, name, args, line),
             ExprKind::Field(base, field) => {
-                let base = self.expr(base)?;
+                let base = self.used(base)?;
                 match base {
                     Val::Struct(kind, fields) => {
                         if kind == "old" && self.world.weak.iter().any(|w| w == field) {
@@ -1606,7 +1656,7 @@ impl<'w> Eval<'w> {
                 }
             }
             ExprKind::Index(base, index) => {
-                let base = self.expr(base)?;
+                let base = self.used(base)?;
                 let index = self.unsigned(|s| s.expr(index))?;
                 self.index(base, index, line)
             }
@@ -2039,7 +2089,11 @@ impl<'w> Eval<'w> {
         }
         let mut scope = BTreeMap::new();
         for ((param, _, ty), arg) in f.params.iter().zip(args) {
-            let v = self.unsigned(|s| s.typed(arg, ty))?;
+            let read = if let ExprKind::Unary(MUTABLY, place) = &*arg.kind { place } else { arg };
+            let v = self.unsigned(|s| {
+                s.direct = matches!(&*read.kind, ExprKind::Name(_));
+                s.typed(read, ty)
+            })?;
             scope.insert(param.clone(), v);
         }
         let body = statements(&f.body, line)?;
@@ -2054,7 +2108,9 @@ impl<'w> Eval<'w> {
         );
         self.in_function += 1;
         self.results.push(f.result.clone());
-        let tail = self.block_here(&body, Some(&f.result));
+        self.borrowed.push(f.params.iter().filter(|(_, by_ref, _)| *by_ref).map(|(param, ..)| param.clone()).collect());
+        let tail = self.block(&body, Some(&f.result));
+        self.borrowed.pop();
         self.results.pop();
         self.in_function -= 1;
         let inner = std::mem::replace(&mut self.scopes, scopes);
@@ -2075,7 +2131,12 @@ impl<'w> Eval<'w> {
         if let ("take", []) | ("insert", [_]) = (name, args) {
             return self.mutate(base, name, args, line);
         }
-        let on = self.unsigned(|s| s.expr(base))?;
+        if let (ExprKind::Name(of), "into_iter") = (&*base.kind, name) {
+            if self.refers(of) {
+                return refuse(line, format!("`{of}.into_iter()`, which hands out references into `{of}`"));
+            }
+        }
+        let on = self.unsigned(|s| s.used(base))?;
         if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or(matches!(name, "started" | "done").then_some(name))) {
             let _ = label;
             let set = *set;

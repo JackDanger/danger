@@ -62,6 +62,7 @@ fn leaves(now: &View, v: &View, state: &State) -> Vec<Option<T>> {
     for (k, slot) in now.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
         out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
+        out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).copied()));
     }
     out
 }
@@ -78,7 +79,8 @@ impl Search<'_, '_> {
             }
             let mut either: Vec<T> = if goal.helper { Vec::new() } else { c.overflows.iter().map(|s| s.when).collect() };
             either.push(c.holds);
-            claims.push((g, self.terms.or(&either)));
+            let unreadable: Vec<T> = c.panics.iter().map(|s| s.when).collect();
+            claims.push((g, self.terms.or(&either), self.terms.or(&unreadable)));
         }
         let (real, reason) = match (system.world.weak.is_empty(), system.world.mail.reorders) {
             (true, false) => (true, "a run reaches a state that violates it"),
@@ -90,7 +92,7 @@ impl Search<'_, '_> {
         let every = || system.transitions.iter().chain(&system.mirrored);
         let states: Vec<&State> = std::iter::once(&system.init).chain(every().map(|s| &s.next)).collect();
         let unknown = unknown(&self.terms, &system.state, &states);
-        claims.retain(|(_, t)| !reads(&self.terms, *t, &unknown));
+        claims.retain(|(_, t, _)| !reads(&self.terms, *t, &unknown));
         let known = |after: Vec<Option<T>>| -> Vec<Option<T>> {
             after.into_iter().zip(&vars).map(|(t, var)| t.filter(|_| var.is_none_or(|var| !unknown.contains(&var)))).collect()
         };
@@ -156,9 +158,12 @@ impl Search<'_, '_> {
                         env.insert(t, v);
                     }
                     if seen.insert(format!("{state:?}")) {
-                        for (g, t) in &claims {
+                        for (g, t, unreadable) in &claims {
                             if !failures.contains_key(g) && terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0 {
-                                let example = self.shown(&env);
+                                let mut example = self.shown(&env);
+                                if terms.value(*unreadable, &mut memo, &mut |s| dice.pick(s)).word() == 1 {
+                                    example.push_str("\n        where reading the claim panics: an index is outside its array, or a value is missing");
+                                }
                                 let values = system.params.iter().map(|(name, t, _)| (name.clone(), Known::get(&env, *t).map_or(0, Value::word))).collect();
                                 failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
                             }

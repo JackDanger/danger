@@ -52,6 +52,7 @@ fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Optio
     for (k, slot) in like.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
         out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
+        out.extend(slot.arrays.keys().map(|n| v.slots[k].arrays.get(n).copied()));
     }
     out
 }
@@ -115,7 +116,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
                 *k += 1;
             }
         }
-        for v in system.state.globals.values() {
+        for v in system.state.globals.values().chain(system.state.slots.iter().flat_map(|s| s.locals.values())) {
             if let Val::Words { len, .. } = v {
                 large |= terms.value(*len, &mut fixed, &mut pick).word() > EXACT;
             }

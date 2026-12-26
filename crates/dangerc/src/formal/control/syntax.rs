@@ -35,6 +35,9 @@ pub enum Pattern {
     Or(Vec<Pattern>),
 }
 
+/// The `&mut` of [`ExprKind::Unary`].
+pub const MUTABLY: char = 'm';
+
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i128, Option<String>),
@@ -333,9 +336,9 @@ impl<'a> Parser<'a> {
             }
         }
         if self.eat("&") {
-            self.eat("mut");
+            let op = if self.eat("mut") { MUTABLY } else { '&' };
             let e = self.unary(structs)?;
-            return Ok(self.make(line, ExprKind::Unary('&', e)));
+            return Ok(self.make(line, ExprKind::Unary(op, e)));
         }
         let e = self.primary(structs)?;
         self.postfix(e)

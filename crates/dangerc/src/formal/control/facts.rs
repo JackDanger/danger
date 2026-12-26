@@ -241,6 +241,8 @@ pub struct SlotView {
     pub exists: T,
     pub pc: T,
     pub locals: Leaves,
+    /// The arrays that one term holds whole.
+    pub arrays: BTreeMap<String, T>,
 }
 
 /// The scalars of a state by path, and its arrays.
@@ -369,12 +371,13 @@ pub fn view(terms: &Terms, state: &State) -> View {
         .slots
         .iter()
         .map(|s| {
-            let mut locals = Leaves::new();
+            let (mut locals, mut found) = (Leaves::new(), Vec::new());
             for (name, v) in &s.locals {
-                flatten(name, v, (&mut locals, &mut Vec::new()));
+                flatten(name, v, (&mut locals, &mut found));
             }
             sized(terms, &mut locals);
-            SlotView { exists: s.exists, pc: s.pc, locals }
+            let whole = |(name, row): (String, Row)| if let Cells::Words { words, .. } = row.cells { Some((name, words)) } else { None };
+            SlotView { exists: s.exists, pc: s.pc, locals, arrays: found.into_iter().filter_map(whole).collect() }
         })
         .collect();
     let mut held = BTreeMap::new();
@@ -412,6 +415,7 @@ pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> HashSet<T> {
         now.maps.iter().for_each(|(k, t)| put(k, *t, next.maps.get(k).copied()));
         for (a, b) in now.slots.iter().zip(&next.slots) {
             a.locals.iter().for_each(|(k, l)| put(k, l.0, b.locals.get(k).map(|l| l.0)));
+            a.arrays.iter().for_each(|(k, t)| put(k, *t, b.arrays.get(k).copied()));
         }
     }
     while !out.is_empty() {

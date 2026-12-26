@@ -1269,3 +1269,52 @@ fn builtin_claims_stay_open_beside_messages_and_sets() {
         }
     }
 }
+
+#[test]
+fn a_write_through_a_second_name_for_a_reference_is_never_lost() {
+    if !live_z3() {
+        return;
+    }
+    let source = |more: &str, body: &str| {
+        format!(
+            "shared a: Mutex<i64> = 2; shared b: Mutex<i64> = 2; {more}
+            proc p {{ lock x = a {{ lock y = b {{ {body} }} }} }} invariant same: *a == 2;"
+        )
+    };
+    for (more, body) in [
+        ("fn f(l: &mut i64) { let s = l; *s -= 1; }", "f(x);"),
+        ("fn f(l: &mut i64, h: &mut i64, d: bool) { let s = if d { h } else { l }; *s -= 1; }", "f(x, y, false);"),
+        ("fn f(l: &mut i64, h: &mut i64) { let (s, t) = (l, h); *s -= 1; }", "f(x, y);"),
+        ("fn f(l: &mut i64) { match l { s => { *s -= 1; } } }", "f(x);"),
+        ("fn f(l: &mut i64) { *l = 1; let l: i64 = 2; }", "f(x);"),
+        ("", "match 1u8 { _ => { let r = x; *r = 9; } }"),
+        ("fn f(l: &mut i64) { *l -= 1; }", "f(x);"),
+    ] {
+        assert!(!proves(&source(more, body), &[]), "{more} {body}");
+    }
+    assert!(proves(&source("fn f(l: &mut i64) { *l -= 1; }", "f(y);"), &[]));
+    assert!(proves(&source("fn f(l: &mut i64, h: &i64) { *l = *h; let k: i64 = *l; *l = k; }", "*y = 2; f(x, y);"), &[]));
+}
+
+#[test]
+fn a_long_array_of_a_process_keeps_what_it_holds() {
+    if !live_z3() {
+        return;
+    }
+    let source = |body: &str, claim: &str| {
+        format!("param N: usize = 2; model {{ N = 2; }} shared a: u8 = 0; proc p {{ {body} }} invariant c: {claim};")
+    };
+    for (body, claim) in [
+        ("store a = 1; let s: [bool; 40] = [false; 40]; store a = 2;", "!p.s[7]"),
+        ("store a = 1; let s: [bool; N] = [false; N]; store a = 2;", "forall k in 0..N { !p.s[k] }"),
+    ] {
+        assert!(proves(&source(body, claim), &[]), "{body}");
+    }
+    for (body, claim) in [
+        ("let mut s: [u8; 20] = [0; 20]; s[4] = 1; store a = s[4];", "a == 0"),
+        ("store a = 1; let mut s: [bool; 40] = [false; 40]; s[7] = true; store a = 2;", "!p.s[7]"),
+        ("let s: [bool; 40] = [true; 40]; store a = 2; if s[3] { store a = 3; }", "a != 3"),
+    ] {
+        assert!(!proves(&source(body, claim), &[]), "{body}");
+    }
+}
