@@ -3958,6 +3958,14 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         ],
     },
     CrateRewrite {
+        package: "clap_builder",
+        markers: &["pub(crate) fn of<A: ?Sized + 'static>() -> Self"],
+        replacements: &[(
+            "pub(crate) fn of<A: ?Sized + 'static>() -> Self",
+            "pub(crate) fn of<A: std::any::Any>() -> Self",
+        )],
+    },
+    CrateRewrite {
         package: "tract-core",
         markers: &["anymap3::Map<dyn std::any::Any + Send>"],
         replacements: &[(
