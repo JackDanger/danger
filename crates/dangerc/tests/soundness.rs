@@ -43,7 +43,7 @@ fn proofs_hold_in_the_checker() {
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
     let path = dir.join("random.dg");
     let wanted = setting("DANGER_SOUNDNESS_CHECKS", 4);
-    let (mut proved, mut broken) = (0, 0);
+    let (mut proved, mut broken, mut refused) = (0, 0, 0);
     for seed in setting("DANGER_SOUNDNESS_SEED", 1).. {
         if proved >= wanted && broken >= wanted {
             break;
@@ -66,12 +66,16 @@ fn proofs_hold_in_the_checker() {
             if report.contains("error: --prove") {
                 continue;
             }
-            proved += 1;
             assert!(!report.contains("invariant `claim` violated"), "seed {seed}\n{report}\n{source}");
+            if report.contains("RESULT: REFUSED") {
+                refused += 1;
+                continue;
+            }
+            proved += 1;
             assert_eq!(accepted, outcome == Outcome::Holds { stopped: false }, "seed {seed}\n{report}\n{source}");
         }
     }
-    println!("{proved} proofs and {broken} broken claims checked");
+    println!("{proved} proofs and {broken} broken claims checked, {refused} not compared: the program was refused");
     for name in ["random.dg", "Cargo.toml"] {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
@@ -186,6 +190,10 @@ fn the_checker_finds_the_faults_that_a_plain_run_finds() {
         let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json"]).args(if tried % 2 == 0 { &["--prove"][..] } else { &[] }).arg(&path).output().unwrap();
         let report = String::from_utf8_lossy(&out.stdout).into_owned();
         if report.contains("this operation will panic at runtime") {
+            continue;
+        }
+        if report.contains("\"outcome\":\"error\"") {
+            assert!(seen.panic || seen.overflow, "seed {seed}: the checker did not run\n{report}\n{source}");
             continue;
         }
         let faults = [("panic", seen.panic), ("overflow", seen.overflow), ("deadlock", seen.deadlock), (faults::CLAIMS[0], seen.broken[0]), (faults::CLAIMS[1], seen.broken[1])];

@@ -130,6 +130,10 @@ Where one does not hold yet, the gap is a request below.
 - **Search for the facts that built-in claims need.** `panic`, `overflow` and `deadlock` are proved
   from fixed guesses and the facts that the declared claims needed, in `formal/control/infer/builtin.rs`.
   Work back from the step that is stuck, as for a declared claim, and save those facts in the `.proof`.
+- **Lower `!(a && b)` to AnTT.** `check --prove` proves `invariant claim: !(y <= 0 && x < 0);` in
+  `shared x: u8 = 2; shared y: u8 = 0; proc p { store x = 1; } proc q { store y = 3; }`, and then ends
+  in `REFUSED` because `antt` cannot lower the `&&` inside. Distribute the `!`, or report the gap
+  without a refusal.
 - **Prove the built-in claims beside messages and sets.** `two_phase_commit.dg` proves its declared claims
   and leaves `panic`, `overflow` and `deadlock` open, as does any program with a mailbox or with a set as
   `aux` state. Read each step's sites at every message it can take, and decide when a `receive` can go on.
