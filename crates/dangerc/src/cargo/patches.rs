@@ -4341,8 +4341,40 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "C: Consumer<I::Item>,",
             "impl<'r, I, OP, CA> ParallelIterator for UnzipB<'r, I, OP, CA>",
             "fn cool<'a, T>(fuse: &'a Fuse<'_>) -> impl Fn(&T) -> bool + 'a",
+            "let mut indices: Vec<_> = slice\n                    .par_iter_mut()",
+            "ptr::drop_in_place::<[T]>(slice_ptr)",
+            "extend_reserved!(self, par_iter, osstring_len);",
+            "self.slice.len().saturating_sub(const { N - 1 })",
         ],
         replacements: &[
+            (
+                "let mut indices: Vec<_> = slice\n                    .par_iter_mut()",
+                "let mut indices: Vec<_> = (*slice)\n                    .par_iter_mut()",
+            ),
+            (
+                "        let slice_ptr: *mut [T] = mem::take::<&'data mut [T]>(&mut self.slice);\n        unsafe { ptr::drop_in_place::<[T]>(slice_ptr) };",
+                "        let s = mem::take::<&'data mut [T]>(&mut self.slice); let n = s.len(); let p = s.as_mut_ptr(); for i in 0..n { unsafe { ptr::drop_in_place(p.add(i)) }; }",
+            ),
+            (
+                "        let slice_ptr: *mut [T] = mem::replace(&mut self.iter, [].iter_mut()).into_slice();\n        unsafe { ptr::drop_in_place::<[T]>(slice_ptr) };",
+                "        let s = mem::replace(&mut self.iter, [].iter_mut()).into_slice(); let n = s.len(); let p = s.as_mut_ptr(); for i in 0..n { unsafe { ptr::drop_in_place(p.add(i)) }; }",
+            ),
+            (
+                "impl<'a, T> ParallelExtend<&'a T> for BTreeSet<T>\nwhere\n    T: 'a + Copy + Ord + Send + Sync,\n{\n    fn par_extend<I>(&mut self, par_iter: I)\n    where\n        I: IntoParallelIterator<Item = &'a T>,\n    {\n        extend!(self, par_iter);\n    }\n}",
+                "impl<'a, T> ParallelExtend<&'a T> for BTreeSet<T>\nwhere\n    T: 'a + Copy + Ord + Send + Sync,\n{\n    fn par_extend<I>(&mut self, par_iter: I)\n    where\n        I: IntoParallelIterator<Item = &'a T>,\n    {\n        self.par_extend(par_iter.into_par_iter().copied());\n    }\n}",
+            ),
+            (
+                "extend_reserved!(self, par_iter, osstring_len);",
+                "let vecs = fast_collect(par_iter); self.reserve(osstring_len(&vecs)); match vecs { Either::Left(vec) => { for s in vec { self.push(s); } }, Either::Right(list) => { for vec in list { for s in vec { self.push(s); } } } }",
+            ),
+            (
+                "impl ParallelExtend<Box<str>> for String {\n    fn par_extend<I>(&mut self, par_iter: I)\n    where\n        I: IntoParallelIterator<Item = Box<str>>,\n    {\n        extend_reserved!(self, par_iter, string_len);\n    }\n}",
+                "impl ParallelExtend<Box<str>> for String {\n    fn par_extend<I>(&mut self, par_iter: I)\n    where\n        I: IntoParallelIterator<Item = Box<str>>,\n    {\n        self.par_extend(par_iter.into_par_iter().map(String::from));\n    }\n}",
+            ),
+            (
+                "self.slice.len().saturating_sub(const { N - 1 })",
+                "self.slice.len().saturating_sub(N - 1)",
+            ),
             (
                 "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: Consumer<Vec<I::Item>>,",
                 "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: UnindexedConsumer<Self::Item>,",
