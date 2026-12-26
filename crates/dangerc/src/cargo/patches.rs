@@ -4314,7 +4314,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "rayon",
-        markers: &["fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;"],
+        markers: &[
+            "fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
+            "impl<P> Producer for IntersperseProducer<P>",
+        ],
         replacements: &[
             (
                 "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
@@ -4332,6 +4335,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "            folder = folder.consume_iter(slice.chunk_by(pred));",
                 "            folder = slice.consume_chunk_by(pred, folder);",
             ),
+            (
+                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer<Item: Clone + Send>,",
+                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer<Item: Clone + Send>,\n    P::IntoIter: DoubleEndedIterator<Item = P::Item> + ExactSizeIterator,",
+            ),
         ],
     },
     CrateRewrite {
@@ -4340,6 +4347,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "trait LoadStore<T: FftNum>: DerefMut {",
             "trait AvxArray<T: AvxNum>: Deref {",
             "trait SseArray<S: SseNum>: Deref {",
+            "fn construct_plan(",
+            "AvxVector128::gather64_complex_avx2(",
         ],
         replacements: &[
             ("trait LoadStore<T: FftNum>: DerefMut {", "trait LoadStore<T: FftNum> {"),
@@ -4348,15 +4357,41 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ("trait AvxArrayMut<T: AvxNum>: AvxArray<T> + DerefMut {", "trait AvxArrayMut<T: AvxNum>: AvxArray<T> {"),
             ("trait SseArray<S: SseNum>: Deref {", "trait SseArray<S: SseNum> {"),
             ("trait SseArrayMut<S: SseNum>: SseArray<S> + DerefMut {", "trait SseArrayMut<S: SseNum>: SseArray<S> {"),
+            (
+                "AvxVector128::gather64_complex_avx2(",
+                "<A::VectorType as AvxVector256>::HalfVector::gather64_complex_avx2(",
+            ),
+            (
+                "AvxVector128::gather32_complex_avx2(",
+                "<A::VectorType as AvxVector256>::HalfVector::gather32_complex_avx2(",
+            ),
+            (
+                "    fn construct_plan(",
+                "}\nmacro_rules! impl_avx_construct_plan { ($A:ty) => {\nimpl<T: FftNum> AvxPlannerInternal<$A, T> {\n    fn construct_plan(",
+            ),
+            ("::<A, T>", "::<$A, T>"),
+            (
+                "    fn plan_bluesteins(",
+                "}\n};\n}\nimpl_avx_construct_plan!(f32);\nimpl_avx_construct_plan!(f64);\nimpl<A: AvxNum, T: FftNum> AvxPlannerInternal<A, T> {\n    fn plan_bluesteins(",
+            ),
         ],
     },
     CrateRewrite {
         package: "tract-data",
-        markers: &["$crate::__eq_trait_object!($trait, + ::core::marker::Send);"],
-        replacements: &[(
-            "        $crate::__eq_trait_object!($trait, + ::core::marker::Send);\n        $crate::__eq_trait_object!($trait, + ::core::marker::Sync);\n        $crate::__eq_trait_object!($trait, + ::core::marker::Send + ::core::marker::Sync);",
-            "",
-        )],
+        markers: &[
+            "$crate::__eq_trait_object!($trait, + ::core::marker::Send);",
+            "dyn_hash::hash_trait_object!(ExoticFact);",
+        ],
+        replacements: &[
+            (
+                "        $crate::__eq_trait_object!($trait, + ::core::marker::Send);\n        $crate::__eq_trait_object!($trait, + ::core::marker::Sync);\n        $crate::__eq_trait_object!($trait, + ::core::marker::Send + ::core::marker::Sync);",
+                "",
+            ),
+            (
+                "dyn_hash::hash_trait_object!(ExoticFact);",
+                "dyn_hash::hash_trait_object!(ExoticFact);\nimpl std::hash::Hash for Box<dyn ExoticFact> {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        dyn_hash::DynHash::dyn_hash(&**self, state);\n    }\n}",
+            ),
+        ],
     },
     CrateRewrite {
         package: "tract-core",
