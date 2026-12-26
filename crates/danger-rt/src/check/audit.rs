@@ -235,6 +235,20 @@ struct Seen {
     progress: Vec<Goal>,
 }
 
+impl Seen {
+    fn stood(&mut self, all: &[Standing]) {
+        for group in groups(all) {
+            self.places.insert(group.places);
+            self.joint.insert(group.joint);
+        }
+    }
+
+    /// Processes that know what they never knew together where they stand.
+    fn apart(&self, all: &[Standing]) -> Option<Vec<usize>> {
+        groups(all).into_iter().find(|g| self.places.contains(&g.places) && !self.joint.contains(&g.joint)).map(|g| g.pids)
+    }
+}
+
 /// Two processes, each at a label.
 type Together = [(u8, u8); 2];
 
@@ -387,15 +401,30 @@ fn standing<M: Audited>(s: &M::State, processes: usize) -> Vec<Standing> {
     (0..processes).filter_map(of).collect()
 }
 
+/// Processes that stand somewhere at once: which, a hash of where, and one of what they know there.
+struct Group {
+    pids: Vec<usize>,
+    places: u64,
+    joint: u64,
+}
+
 /// Each two of them, and all of them when there are more. A group that never stood where it stands
 /// now says nothing about what its processes know, because any reordering can bring that about.
-fn groups(all: &[Standing]) -> impl Iterator<Item = (Vec<Standing>, u64, u64)> + '_ {
-    let pairs = (0..all.len()).flat_map(move |a| (a + 1..all.len()).map(move |b| vec![all[a], all[b]]));
-    pairs.chain((all.len() > 2).then(|| all.to_vec())).map(|group| {
+fn groups(all: &[Standing]) -> Vec<Group> {
+    let mut found = Vec::new();
+    let mut add = |group: &[Standing]| {
         let hash = |part: fn(&Standing) -> u64| hash_with(group.len() as u64, |h| group.iter().for_each(|one| h.write_u64(part(one))));
-        let (places, joint) = (hash(|one| one.place), hash(|one| one.view));
-        (group, places, joint)
-    })
+        found.push(Group { pids: group.iter().map(|one| one.pid).collect(), places: hash(|one| one.place), joint: hash(|one| one.view) });
+    };
+    for a in 0..all.len() {
+        for b in a + 1..all.len() {
+            add(&[all[a], all[b]]);
+        }
+    }
+    if all.len() > 2 {
+        add(all);
+    }
+    found
 }
 
 /// Each process that is at a label or finished, with a hash of what it sees and the shared state.
@@ -543,10 +572,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
             if all.seen.labels.insert(labels_hash::<M>(state, processes)) {
                 all.seen.together.extend(together::<M>(state, &names));
             }
-            for (_, places, joint) in groups(&standing::<M>(state, processes)) {
-                all.seen.places.insert(places);
-                all.seen.joint.insert(joint);
-            }
+            all.seen.stood(&standing::<M>(state, processes));
             let memory = memory_hash::<M>(state);
             all.seen.memories.insert(memory);
             all.seen.beside.extend(beside::<M>(state, processes, memory).map(|(_, _, hash)| hash));
@@ -1037,9 +1063,7 @@ impl<'a, M: Audited> Search<'a, M> {
                 return new.map(Shows::Labels);
             }
         }
-        let all = standing::<M>(s, processes);
-        let new = groups(&all).find(|(_, places, joint)| seen.places.contains(places) && !seen.joint.contains(joint));
-        new.map(|(group, _, _)| Shows::Joint(group.iter().map(|one| one.pid).collect()))
+        seen.apart(&standing::<M>(s, processes)).map(Shows::Joint)
     }
 
     /// What the original reads there, and one value too many when there are more than `KNOWN`.
@@ -1114,73 +1138,16 @@ impl<'a, M: Audited> Search<'a, M> {
         M::State: 's,
     {
         let cells = M::cells(s);
-        let mut mine = Vec::new();
-        M::values(s, &mut mine);
-        let chosen: Vec<usize> = (0..cells.len().min(mine.len())).filter(|&c| mine[c] != OPAQUE && about(&cells[c])).collect();
-        let mut had: Vec<std::collections::BTreeSet<i64>> = vec![Default::default(); chosen.len()];
-        let whole: Vec<usize> = chosen.iter().copied().filter(|&c| cells[c].expr == cells[c].of).collect();
-        let mut apart: HashSet<Vec<u64>> = HashSet::new();
         let mut row = Vec::new();
+        M::values(s, &mut row);
+        let chosen = (0..cells.len().min(row.len())).filter(|&c| row[c] != OPAQUE && about(&cells[c])).collect();
+        let mut odd = Odd::new(cells, row.clone(), chosen);
         for other in others {
             row.clear();
             M::values(other, &mut row);
-            let mut set = vec![0u64; whole.len().div_ceil(64)];
-            for (k, _) in whole.iter().enumerate().filter(|(_, &c)| row.get(c) != Some(&mine[c])) {
-                set[k / 64] |= 1 << (k % 64);
-            }
-            if apart.len() < COMPARED {
-                apart.insert(set);
-            }
-            for (set, &c) in had.iter_mut().zip(&chosen) {
-                if set.len() < 64 {
-                    set.extend(row.get(c));
-                }
-            }
+            odd.compare(&row);
         }
-        let say = |c: usize, v: i64| if cells[c].ty == "bool" { (v != 0).to_string() } else { v.to_string() };
-        let (new, odd): (Vec<String>, Vec<String>) = chosen
-            .iter()
-            .zip(&had)
-            .filter(|(&c, _)| !cells[c].coded)
-            .filter(|(&c, set)| set.len() < 64 && !set.contains(&mine[c]))
-            .map(|(&c, set)| {
-                let before: Vec<String> = set.iter().take(4).map(|&v| say(c, v)).collect();
-                let more = if set.len() > 4 { " and others" } else { "" };
-                (format!("{} = {}, which was only ever {}{more}", cells[c].expr, say(c, mine[c]), before.join(", ")), cells[c].expr.clone())
-            })
-            .take(3)
-            .unzip();
-        if !new.is_empty() {
-            return (format!("{place} with {}", new.join("; ")), odd);
-        }
-        let texts: HashMap<String, String> = M::describe(s).into_iter().map(|(key, text)| (key.trim_start_matches("aux ").to_string(), text)).collect();
-        let few = if apart.len() < COMPARED { telling(&apart, whole.len()) } else { Vec::new() };
-        let of: Vec<&str> = few.iter().map(|&k| cells[whole[k]].of.as_str()).collect();
-        let mut said: Vec<String> = few
-            .iter()
-            .map(|&k| {
-                let cell = &cells[whole[k]];
-                if !cell.coded {
-                    return format!("{} = {}", cell.of, say(whole[k], mine[whole[k]]));
-                }
-                let root = cell.of.trim_start_matches('*').split(['.', '[']).next().unwrap_or_default();
-                let names = [cell.of.clone(), cell.of.replacen("[0]", "", 1), root.to_string()];
-                match names.iter().find_map(|name| Some((name, texts.get(name)?))) {
-                    Some((name, text)) if name == root => format!("{root} = {}", short(text)),
-                    Some((_, text)) => format!("{} = {}", cell.of, short(text)),
-                    None => cell.of.clone(),
-                }
-            })
-            .collect();
-        said.dedup();
-        let odd = cells.iter().filter(|cell| of.contains(&cell.of.as_str())).map(|cell| cell.expr.clone()).collect();
-        if said.is_empty() {
-            (format!("{place} with values never seen together there"), odd)
-        } else if said.len() > TOLD {
-            (format!("{place} with {} and others, never seen together there", said[..TOLD].join(" and ")), odd)
-        } else {
-            (format!("{place} with {}, never seen together there", said.join(" and ")), odd)
-        }
+        odd.told(place, M::describe(s))
     }
 
     /// The bound that the original's processes of this kind keep on one of their locals whenever
@@ -1242,6 +1209,90 @@ impl<'a, M: Audited> Search<'a, M> {
 fn owner<M: Model>(pid: usize) -> String {
     let name = M::process_name(pid);
     if name.ends_with(']') { format!("{name}.") } else { format!("{name}[0].") }
+}
+
+/// The search for what a state has that no other has: one value, or else a few together.
+struct Odd {
+    cells: Vec<Cell>,
+    mine: Vec<i64>,
+    chosen: Vec<usize>,
+    /// Those of `chosen` that are no part of another.
+    whole: Vec<usize>,
+    /// The values that each of `chosen` has elsewhere.
+    had: Vec<std::collections::BTreeSet<i64>>,
+    /// For each other state, the set of `whole` values that differ there.
+    apart: HashSet<Vec<u64>>,
+}
+
+impl Odd {
+    fn new(cells: Vec<Cell>, mine: Vec<i64>, chosen: Vec<usize>) -> Self {
+        let whole = chosen.iter().copied().filter(|&c| cells[c].expr == cells[c].of).collect();
+        let had = vec![Default::default(); chosen.len()];
+        Odd { cells, mine, chosen, whole, had, apart: HashSet::new() }
+    }
+
+    fn compare(&mut self, row: &[i64]) {
+        let mut set = vec![0u64; self.whole.len().div_ceil(64)];
+        for (k, _) in self.whole.iter().enumerate().filter(|(_, &c)| row.get(c) != Some(&self.mine[c])) {
+            set[k / 64] |= 1 << (k % 64);
+        }
+        if self.apart.len() < COMPARED {
+            self.apart.insert(set);
+        }
+        for (set, &c) in self.had.iter_mut().zip(&self.chosen) {
+            if set.len() < 64 {
+                set.extend(row.get(c));
+            }
+        }
+    }
+
+    fn told(&self, place: &str, described: Vec<(String, String)>) -> Told {
+        let Odd { cells, mine, chosen, whole, had, apart } = self;
+        let say = |c: usize, v: i64| if cells[c].ty == "bool" { (v != 0).to_string() } else { v.to_string() };
+        let (new, odd): (Vec<String>, Vec<String>) = chosen
+            .iter()
+            .zip(had)
+            .filter(|(&c, _)| !cells[c].coded)
+            .filter(|(&c, set)| set.len() < 64 && !set.contains(&mine[c]))
+            .map(|(&c, set)| {
+                let before: Vec<String> = set.iter().take(4).map(|&v| say(c, v)).collect();
+                let more = if set.len() > 4 { " and others" } else { "" };
+                (format!("{} = {}, which was only ever {}{more}", cells[c].expr, say(c, mine[c]), before.join(", ")), cells[c].expr.clone())
+            })
+            .take(3)
+            .unzip();
+        if !new.is_empty() {
+            return (format!("{place} with {}", new.join("; ")), odd);
+        }
+        let texts: HashMap<String, String> = described.into_iter().map(|(key, text)| (key.trim_start_matches("aux ").to_string(), text)).collect();
+        let few = if apart.len() < COMPARED { telling(apart, whole.len()) } else { Vec::new() };
+        let of: Vec<&str> = few.iter().map(|&k| cells[whole[k]].of.as_str()).collect();
+        let mut said: Vec<String> = few
+            .iter()
+            .map(|&k| {
+                let cell = &cells[whole[k]];
+                if !cell.coded {
+                    return format!("{} = {}", cell.of, say(whole[k], mine[whole[k]]));
+                }
+                let root = cell.of.trim_start_matches('*').split(['.', '[']).next().unwrap_or_default();
+                let names = [cell.of.clone(), cell.of.replacen("[0]", "", 1), root.to_string()];
+                match names.iter().find_map(|name| Some((name, texts.get(name)?))) {
+                    Some((name, text)) if name == root => format!("{root} = {}", short(text)),
+                    Some((_, text)) => format!("{} = {}", cell.of, short(text)),
+                    None => cell.of.clone(),
+                }
+            })
+            .collect();
+        said.dedup();
+        let odd = cells.iter().filter(|cell| of.contains(&cell.of.as_str())).map(|cell| cell.expr.clone()).collect();
+        if said.is_empty() {
+            (format!("{place} with values never seen together there"), odd)
+        } else if said.len() > TOLD {
+            (format!("{place} with {} and others, never seen together there", said[..TOLD].join(" and ")), odd)
+        } else {
+            (format!("{place} with {}, never seen together there", said.join(" and ")), odd)
+        }
+    }
 }
 
 /// A few of the `count` values, such that every one of the `apart` sets of values that differ

@@ -80,6 +80,8 @@ Where one does not hold yet, the gap is a request below.
   `--max-states 1600000`. Done when plain `danger audit` decides every example.
 - **Audit projects and unwinding models.** `danger audit` takes one `.dg` file. It refuses models that
   unwind, and does not break Rust code that only the MIR explorer checks.
+- **Compare groups of three in `danger audit`.** It compares what two processes know together, and all
+  of them. A break that only three of four or more processes show together is counted as no difference.
 - **Always suggest a claim.** `danger audit` checks one line to add for most gaps. For some it finds
   none and only says where the values differ. Done when every unnoticed or unread break of the
   examples, with its claims removed, gets a line that closes it.
