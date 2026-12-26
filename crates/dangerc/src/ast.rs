@@ -35,6 +35,9 @@ pub struct Program {
     pub acceptances: Vec<Acceptance>,
     /// `#![panic(unwind)]`: a panic unwinds, and only the fork's explorer judges what a caught one does.
     pub unwinds: bool,
+    /// [`crate::moments::place`] has decided where each `send` stands. What is proved of a program
+    /// before that says nothing of its runs.
+    pub placed: bool,
     /// Rely-guarantee contracts (`requires` / `guarantees`).
     pub contracts: Vec<Contract>,
     /// Drift-resistant model-to-Rust bindings (`binds "path::item";`).

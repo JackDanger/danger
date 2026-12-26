@@ -24,8 +24,9 @@ fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().map_or(default, |v| v.parse().unwrap())
 }
 
+/// The program that every command proves things about.
 fn parse(source: &str) -> crate::ast::Program {
-    parser::parse(lexer::lex(source).unwrap()).unwrap_or_else(|e| panic!("{e:?}\n{source}"))
+    parser::parse(lexer::lex(source).unwrap()).unwrap_or_else(|e| panic!("{e:?}\n{source}")).for_build(crate::ast::Only::Model)
 }
 
 /// Counts the proofs among `count` programs. `proves` says whether one covers runs whose
@@ -256,7 +257,7 @@ fn searches_of_unknown_ranges_prove_nothing_false() {
     for seed in first..first + count {
         let program = searches::Program::random(&mut Rng::new(seed));
         let source = program.source();
-        let mut parsed = parse(&source).for_build(crate::ast::Only::Model);
+        let mut parsed = parse(&source);
         parsed.apply_model(None).unwrap();
         let (panics, overflows) = program.faults();
         for proof in control::findings(&parsed, 4_000_000).into_iter().filter_map(|f| f.certificate) {
@@ -290,7 +291,7 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
     let program = faults::Program::random(&mut Rng::new(seed));
     let claim = |id: &str| faults::CLAIMS.iter().position(|c| *c == id).unwrap();
     let source = program.source();
-    let mut parsed = parse(&source).for_build(crate::ast::Only::Model);
+    let mut parsed = parse(&source);
     parsed.apply_model(None).unwrap();
     let findings = control::findings(&parsed, 60_000_000);
     let runs = |wraps: bool| (0..4).map(|n| (n, program.run(n, wraps, 20_000))).collect::<Vec<_>>();
@@ -391,7 +392,7 @@ fn builtin_claims_mean_the_same_in_every_place() {
             return;
         }
         let source = placed.source();
-        let mut parsed = parse(&source).for_build(crate::ast::Only::Model);
+        let mut parsed = parse(&source);
         parsed.apply_model(None).unwrap();
         let (here, anywhere) = (placed.reached(true, false), placed.reached(false, false));
         for finding in control::findings(&parsed, 20_000_000) {
@@ -487,7 +488,7 @@ fn sets_and_messages_mean_the_same_in_every_place() {
 fn no_builtin_claim_is_proved_beside_a_mailbox() {
     let _alone = control::alone();
     let open = |what: &str, source: &str| {
-        let findings = control::findings(&parse(source).for_build(crate::ast::Only::Model), 1_000_000);
+        let findings = control::findings(&parse(source), 1_000_000);
         for kind in [Kind::Panic, Kind::Overflow, Kind::Deadlock] {
             assert!(!findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.kind == kind), "{what}: {kind:?} is proved\n{source}");
             let why = findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.kind == kind);

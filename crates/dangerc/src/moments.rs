@@ -52,6 +52,7 @@ struct Placer {
 
 /// Makes a step of each `send` and `start` that must be one.
 pub fn place(program: &mut Program) {
+    program.placed = true;
     let mut names = BTreeSet::new();
     let mut read = |tokens: &[Token]| names.extend(tokens.windows(2).filter(|w| w[0].is(".")).map(|w| w[1].text.clone()));
     let claims = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas);

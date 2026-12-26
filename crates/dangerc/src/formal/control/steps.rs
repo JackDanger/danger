@@ -355,6 +355,9 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     if program.unwinds {
         return refuse(1, "`#![panic(unwind)]`: a caught panic");
     }
+    if let Some(p) = program.procs.iter().find(|p| p.mailbox.is_some() && !program.placed) {
+        return refuse(p.line, "a mailbox in a program whose steps are not decided yet");
+    }
     if let Some((name, _)) = program.invariant_scopes.iter().find(|(_, s)| *s == InvariantScope::Assumed) {
         return refuse(1, format!("the assumed invariant `{name}`"));
     }
