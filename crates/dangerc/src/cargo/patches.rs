@@ -219,7 +219,8 @@ fn rewrite_ndarray_parts_ptr(text: &str) -> String {
         if line.contains("ArrayPartsSized::new(self.parts.ptr")
             || line.contains("array.parts.ptr = owned.parts.ptr;")
             || line.contains(".parts.ptr =")
-            || line.contains(".parts.ptr.cast()")
+            || line.contains(".parts.ptr.cast(")
+            || line.contains(".parts.ptr.cast::<")
         {
             out.push_str(line);
         } else {
@@ -3996,8 +3997,22 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "self.parts\n            .ptr",
             "S: DataOwned<Elem=A> + DataMut,",
             "pub fn assign_to<P>(&self, to: P)",
+            "is_aligned(self.parts.ptr.as_ptr())",
+            "let ptr_re: *mut T = self.parts.ptr.as_ptr().cast();",
         ],
         replacements: &[
+            (
+                "is_aligned(self.parts.ptr.as_ptr())",
+                "is_aligned(self.parts.ptr.cast::<A>().as_ptr())",
+            ),
+            (
+                "let ptr_re: *mut T = self.parts.ptr.as_ptr().cast();",
+                "let ptr_re: *mut T = self.parts.ptr.cast::<T>().as_ptr();",
+            ),
+            (
+                "        if_commutative!($commutative {\n            rhs.$mth(self)\n        } or {{\n            let mut rhs = rhs;\n            rhs.map_inplace(move |elt| {\n                *elt = self $operator *elt;\n            });\n            rhs\n        }})",
+                "        let mut rhs = rhs;\n        rhs.map_inplace(move |elt| {\n            *elt = self $operator *elt;\n        });\n        rhs",
+            ),
             (
                 "self.parts\n            .ptr",
                 "self.parts.ptr.cast()",
@@ -4044,11 +4059,11 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "ArrayView::from(&[])",
-                "ArrayView::from(&([] as [A; 0])[..])",
+                "unsafe { ArrayView::from_shape_ptr(0, core::ptr::NonNull::dangling().as_ptr()) }",
             ),
             (
                 "ArrayViewMut::from(&mut [])",
-                "ArrayViewMut::from(&mut ([] as [A; 0])[..])",
+                "unsafe { ArrayViewMut::from_shape_ptr(0, core::ptr::NonNull::dangling().as_ptr()) }",
             ),
             (
                 "where P: IntoNdProducer<Dim=D>,",
@@ -4064,7 +4079,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "Some(sum / aview0(&axis_length))",
-                "Some(sum.mapv_into(|v| v / axis_length))",
+                "Some(sum.mapv_into(|v| v / axis_length.clone()))",
             ),
             (
                 "        self.parts\n    }\n\n    fn layout(&self) -> Layout",
