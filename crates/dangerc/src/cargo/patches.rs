@@ -3893,10 +3893,16 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
         package: "dyn-clone",
         markers: &["pub type Box<T> = alloc::boxed::Box<T>;"],
-        replacements: &[(
-            "pub type Box<T> = alloc::boxed::Box<T>;",
-            "pub use alloc::boxed::Box;",
-        )],
+        replacements: &[
+            (
+                "pub type Box<T> = alloc::boxed::Box<T>;",
+                "pub use alloc::boxed::Box;",
+            ),
+            (
+                "impl<T> DynClone for [T]\nwhere\n    T: Clone,\n{\n    fn __clone_box(&self, _: Private) -> *mut () {\n        Box::<[T]>::into_raw(self.iter().cloned().collect()) as *mut ()\n    }\n}",
+                "",
+            ),
+        ],
     },
     CrateRewrite {
         package: "tract-core",
