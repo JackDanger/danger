@@ -118,6 +118,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tower-http", &["0.6.10", "0.6.11", "0.6.8"]),
     ("tract-core", &["0.23.8"]),
     ("tract-data", &["0.23.8"]),
+    ("tract-linalg", &["0.23.8"]),
     ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tungstenite", &["0.26.2"]),
@@ -4501,6 +4502,14 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "let mut h = std::collections::hash_map::DefaultHasher::new();\n            self.storage.dyn_hash(&mut h);\n            state.write_u64(std::hash::Hasher::finish(&h));",
             ),
         ],
+    },
+    CrateRewrite {
+        package: "tract-linalg",
+        markers: &["pub struct ScratchSpaceImpl<TI: LADatum> {"],
+        replacements: &[(
+            "pub struct ScratchSpaceImpl<TI: LADatum> {",
+            "pub struct ScratchSpaceImpl<TI> {",
+        )],
     },
     CrateRewrite {
         package: "tract-core",
