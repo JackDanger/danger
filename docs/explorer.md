@@ -639,7 +639,8 @@ FOREVER`.
 
 ## Passes the MIR explorer cannot give
 
-A failure that the MIR explorer reports is a real run. `danger` changes its `PASS` to `REFUSED`, with
+A failure that the MIR explorer reports is a real run, though `--fine` also looks between two plain
+accesses that the local checker runs together. `danger` changes its `PASS` to `REFUSED`, with
 exit 3, where it does not see every state that a claim speaks of:
 
 - **A claim that reads a process's local.** The explorer records a local together with the process's
@@ -651,10 +652,11 @@ exit 3, where it does not see every state that a claim speaks of:
   in the model, in another file of its package or in a dependency that the model calls. Everything around
   it runs in one step, up to the next operation of the model itself.
 
-A toolchain whose report says `claims see what a process does between its operations` has neither of
-the last two gaps, and keeps its pass.
+A toolchain whose report says `claims see what a process does between its operations` has none of these
+gaps, and keeps its pass. It follows a local that one `let` at the top of the process declares and plain
+assignments change. A claim on a local that changes in another way, such as through `&mut`, is refused.
 
-Both hold for the models of a Cargo package, which go to the MIR explorer by default once a toolchain
+The gaps are the same for the models of a Cargo package, which go to the MIR explorer by default once a toolchain
 or a build host is configured. The `next:` line names the way to a verdict: `--explorer local`, or, for
 a model that needs its package, `--fine` for the lock and `aux` state in place of the local.
 

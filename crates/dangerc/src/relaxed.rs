@@ -206,3 +206,23 @@ fn files(folder: &Path, kinds: &[&str]) -> Vec<PathBuf> {
     found.sort();
     found
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Verdict;
+
+    #[test]
+    fn an_old_toolchain_passes_no_refinement_of_state_behind_a_release() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/mixed_cargo/src/work_queue.dg");
+        let source = Source::load(&file).unwrap();
+        for (said, status) in [("", "refused"), ("- claims see what a process does between its operations\n", "pass")] {
+            for spec in [None, Some("WorkAccounting".to_owned())] {
+                let case = Case { mode: "coarse", variants: Vec::new(), model: None, spec, expected: Verdict::Pass };
+                let mut output = ExploreOutput { exit_code: 0, stdout: format!("{said}RESULT: PASS, 4 states\n"), stderr: String::new(), report: None };
+                judge(&mut output, &Invocation::default(), &source, &case, None);
+                assert_eq!(Outcome::read(&output).status, status, "{:?}: {}", case.spec, output.stdout);
+            }
+        }
+    }
+}

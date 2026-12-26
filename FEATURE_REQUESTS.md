@@ -87,10 +87,16 @@ Where one does not hold yet, the gap is a request below.
   examples, with its claims removed, gets a line that closes it.
 - **Audit in `danger test` without `rustc`.** A new small model pays about 0.5 CPU-seconds for it,
   nearly all of it the build of the broken programs. The interpreter asked for above would serve both.
-- **Read locals in the MIR explorer when they change.** It records a local only with the process's next
-  operation (`note` in `rattle/rattle/library/std/src/danger.rt`), so `--explorer mir` refuses every pass
-  of a claim that reads one: `examples/stale_generation.dg` gets no verdict there. Done when a local is
-  recorded in the step that changes it, the report says so, and `unseen.rs` keeps the pass.
+- **Read `shared` state in a macro of `aux` code with the MIR explorer.** `aux { assert!(x == 1); }` on a
+  `shared x` stops it with "nothing named `x` is in scope", but the local checker accepts it. Done when
+  the test `mir_agrees` has no program without an answer for that reason.
+- **Check a companion model on the default path.** With a toolchain configured, `danger test` in
+  `examples/cargo_companion` fails with "nothing named `handoff` is in scope", as no Rust file imports
+  the model. It passes with `--explorer local`. Done when a model that the crate does not reach goes to
+  the local checker, and the output says so.
+- **Follow a local through `&mut` in the MIR explorer.** Only a `let` at the top of a process and plain
+  assignments record a local, so `unseen.rs` refuses a pass of a claim whose local changes otherwise.
+  Done when such a claim gets a verdict.
 - **Check a model whose Rust code keeps state in a `static`.** `danger check`, `test` and `prove` refuse
   it, and only `--explorer mir --fine` gives a verdict. An atomic `static` could count as `shared` state.
   Done when the local checker finds the failure in the test

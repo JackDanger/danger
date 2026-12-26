@@ -350,8 +350,9 @@ fn a_pass_of_the_mir_explorer_stands_only_for_what_it_sees() {
     let after = format!("{shared}proc p {{ lock v = m {{ aux {{ flag = true; }} }} aux {{ flag = false; }} }}\ninvariant c: !flag;\n");
     let inside = format!("{shared}proc p {{ lock v = m {{ aux {{ flag = true; }} aux {{ flag = false; }} }} }}\ninvariant c: !flag;\n");
     let local = "shared x: u8 = 0;\nproc p { let a: u8 = 3; store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\n";
+    let lent = "fn set(n: &mut u8) { *n = 3; }\nshared x: u8 = 0;\nproc p { let mut a: u8 = 0; set(&mut a); store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\n";
     let (pass, separate) = ("RESULT: PASS, 6 states", "  - claims see what a process does between its operations\\nRESULT: PASS, 6 states");
-    for (source, text, args) in [(after.as_str(), pass, &[][..]), (local, pass, &[]), (local, separate, &["--fine"])] {
+    for (source, text, args) in [(after.as_str(), pass, &[][..]), (local, pass, &[]), (local, pass, &["--fine"]), (lent, separate, &["--fine"])] {
         let run = said(source, text, 0, &[args, &["--json"]].concat());
         assert_eq!((run.code, run.claim("c").as_str()), (3, "undecided unchecked"), "{source}{}", run.text);
         assert!(run.text.contains(r#""outcome":"refused""#) && run.text.contains(r#""next":"check again with --explorer local""#), "{}", run.text);
@@ -360,12 +361,14 @@ fn a_pass_of_the_mir_explorer_stands_only_for_what_it_sees() {
         let broken = said(source, "INVARIANT VIOLATED: `c`\\nRESULT: FAIL, 6 states", 1, &[args, &["--json"]].concat());
         assert_eq!((broken.code, broken.claim("c").as_str()), (1, "broken broken"), "{}", broken.text);
     }
-    for (source, text, args) in [(inside.as_str(), pass, &["--json"][..]), (&after, separate, &["--json"]), (&after, pass, &["--json", "--fine"])] {
+    for (source, text, args) in [(inside.as_str(), pass, &["--json"][..]), (&after, separate, &["--json"]), (local, separate, &["--json"]), (&after, pass, &["--json", "--fine"])] {
         let run = said(source, text, 0, args);
         assert_eq!((run.code, run.claim("c").as_str()), (0, "settled checked"), "{source}{}", run.text);
     }
-    let real = p.run(local, &["check", "--json"]);
-    assert_eq!(real.claim("c"), "broken broken", "{}", real.text);
+    for source in [local, lent] {
+        let real = p.run(source, &["check", "--json"]);
+        assert_eq!(real.claim("c"), "broken broken", "{}", real.text);
+    }
 }
 
 /// Two stores to `M` run in one step here, so no engine but the MIR explorer may judge the claim.
@@ -404,7 +407,7 @@ fn a_package_never_passes_over_what_the_default_explorer_does_not_see() {
         let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", framed)]);
         assert!(run.code != 0 && run.text.contains("expected pass, got refused"), "{label}: {}", run.text);
         let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", separate)]);
-        assert_eq!(run.code, if label == "late" { 3 } else { 0 }, "{label}: {}", run.text);
+        assert_eq!(run.code, 0, "{label}: {}", run.text);
     }
     let p = Project::new("package-many");
     p.package(&[("after", AFTER), ("late", LOCAL), ("plain", PLAIN)]);

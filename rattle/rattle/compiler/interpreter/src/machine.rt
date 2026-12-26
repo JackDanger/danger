@@ -99,6 +99,9 @@ const DANGER: &str = "std::danger::";
 /// splits a step or holds a lock across step boundaries.
 const DANGER_AUX: &str = "std::danger_aux::";
 
+/// Where the standard library's locks are, which code outside the model takes.
+const LOCKS: [&str; 3] = ["os::lock", "std::sync::", "std::lang::rust::sync"];
+
 /// How a step of a lowered Danger model merges operations; see `Machine::run_step`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reduction {
@@ -125,6 +128,9 @@ pub(crate) enum Kind {
     /// A left mover, which joins the step before it, and after which the step takes no
     /// operation: an unlock.
     Moves,
+    /// `model::note` and `Word::word`, which record a local that a predicate reads: part of the step around it, under
+    /// every reduction.
+    Notes,
     /// Nothing another process sees, such as `Pid::new`, `choose` or a held lock's data.
     Local,
 }
@@ -137,6 +143,7 @@ impl Reduction {
             "operation" | "send" | "receive" | "lock" | "wait" | "open" | "is_open" | "finish"
             | "is_at" | "is_done" | "variable" => Kind::Operation,
             "leave" => Kind::Opens,
+            "note" | "word" => Kind::Notes,
             "drop" if self == Reduction::LeftMoversButUnlocks => Kind::Operation,
             "drop" => Kind::Moves,
             _ => Kind::Local,
@@ -578,8 +585,10 @@ impl<'a> Machine<'a> {
     /// operation by `Reduction::kind` joins the step, and the step ends where the next operation
     /// starts, a call into `std::danger` or a visible intrinsic outside the `opaque` paths.
     ///
-    /// `aux` code behind an unlock starts a step under every reduction: another process may take the
-    /// lock at once and run its own `aux` code first.
+    /// `aux` code or a note behind an unlock, also one of the standard library, starts a step under
+    /// every reduction: another process may take the lock at once and go on first. `aux` code and
+    /// notes that no operation of the step comes before are a step of their own, since
+    /// predicates read what they write.
     fn run_step(
         &mut self,
         me: ThreadId,
@@ -608,6 +617,8 @@ impl<'a> Machine<'a> {
             has_acted = matches!(reduction.kind(self.danger_call(me)), Kind::Operation | Kind::Moves);
         }
         let mut has_released = is_in_danger && Reduction::LeftMovers.kind(self.danger_call(me)) == Kind::Moves;
+        let mut has_shown =
+            is_in_danger_aux || is_in_danger && Reduction::LeftMovers.kind(self.danger_call(me)) == Kind::Notes;
         let mut has_run = false;
         loop {
             let Some(thread) = self.threads.get_mut(me) else {
@@ -619,7 +630,7 @@ impl<'a> Machine<'a> {
             if !is_main
                 && !is_finishing
                 && reduction != Reduction::None
-                && has_acted
+                && (has_acted || has_shown)
                 && !is_in_danger
                 && !is_in_danger_aux
                 && !is_in_opaque
@@ -664,22 +675,26 @@ impl<'a> Machine<'a> {
             }
             let is_moving_left =
                 reduction == Reduction::None && !is_fine && splitting.is_empty() && self.is_moving_left_in_tail(me);
+            let mut is_noting = false;
             if is_in_danger && !was_in_danger {
-                has_released |= Reduction::LeftMovers.kind(self.danger_call(me)) == Kind::Moves;
+                let kind = Reduction::LeftMovers.kind(self.danger_call(me));
+                has_released |= kind == Kind::Moves;
+                is_noting = kind == Kind::Notes;
             }
-            if !is_main && !is_finishing && has_released && is_in_danger_aux && !was_in_danger_aux {
+            if !is_main && !is_finishing && has_released && (is_noting || is_in_danger_aux && !was_in_danger_aux) {
                 return Ok(());
             }
+            has_shown |= is_noting || is_in_danger_aux && !was_in_danger_aux;
             if !is_main && !is_finishing && !is_moving_left {
                 if reduction == Reduction::None {
-                    if is_in_danger && !was_in_danger && has_run {
+                    if is_in_danger && !was_in_danger && has_run && !is_noting {
                         return Ok(());
                     }
                 } else if is_in_danger && !was_in_danger {
                     match reduction.kind(self.danger_call(me)) {
-                        Kind::Operation | Kind::Opens if has_acted => return Ok(()),
+                        Kind::Operation | Kind::Opens if has_acted || has_shown => return Ok(()),
                         Kind::Operation | Kind::Moves => has_acted = true,
-                        Kind::Opens | Kind::Local => {}
+                        Kind::Opens | Kind::Notes | Kind::Local => {}
                     }
                 }
             }
@@ -698,6 +713,7 @@ impl<'a> Machine<'a> {
                         self.missed_boundaries = self.missed_boundaries.max(step_missed);
                     }
                     has_acted = true;
+                    has_released |= self.is_in_a_lock(me);
                 }
                 if !is_in_danger && !is_in_danger_aux && !has_moved_opaquely && is_in_splitting {
                     has_moved_opaquely = true;
@@ -742,6 +758,13 @@ impl<'a> Machine<'a> {
             Some(frame) => paths.iter().any(|path| frame.name().starts_with(path.as_str())),
             None => false,
         }
+    }
+
+    /// Whether the thread is inside a lock of the standard library.
+    fn is_in_a_lock(&self, thread: ThreadId) -> bool {
+        self.threads.get(thread).is_some_and(|found| {
+            found.frames.iter().any(|frame| LOCKS.iter().any(|path| frame.name().starts_with(path)))
+        })
     }
 
     /// The outermost `std::danger` function the thread is in.

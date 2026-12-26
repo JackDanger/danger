@@ -75,23 +75,23 @@ pub fn shown_between_steps(program: &Program) -> Option<String> {
     placer.shown.into_inner().or(placer.early.map(|name| format!("before the first operation of `{name}`")))
 }
 
-/// A process and a local of it that a claim reads.
-pub fn local_in_a_claim(program: &Program) -> Option<(String, String)> {
+/// Each process with a local of it that a claim reads.
+pub fn locals_in_claims(program: &Program) -> Vec<(String, String)> {
     let program = program.for_model();
     let maps = program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e));
     let steps = program.transitions.iter().map(|t| &t.expr);
     let read: BTreeSet<&str> = crate::messages::claims(&program).into_iter().chain(maps).chain(steps).flat_map(|t| fields(&program, t)).collect();
-    program.procs.iter().find_map(|p| {
-        let mut found = None;
+    let mut found = Vec::new();
+    for p in &program.procs {
         crate::ast::walk(&p.body, &mut |s| {
             if let StmtKind::Let { name, .. } | StmtKind::For { var: name, .. } = &s.kind {
-                if found.is_none() && read.contains(name.as_str()) {
-                    found = Some((p.name.clone(), name.clone()));
+                if read.contains(name.as_str()) {
+                    found.push((p.name.clone(), name.clone()));
                 }
             }
         });
-        found
-    })
+    }
+    found
 }
 
 /// The names that `tokens` reads as a field of something other than `aux` or `shared` state.

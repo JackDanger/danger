@@ -25,6 +25,7 @@ pub(crate) struct Renderer<'p, 'a> {
     quantified_sets: Vec<Option<usize>>,
     is_transition: bool,
     noted: Vec<(String, usize, usize)>,
+    inserts: Vec<(usize, String)>,
     pub(crate) shadowed: Vec<String>,
     pub(crate) wanted: Vec<(usize, String, Span)>,
 }
@@ -61,9 +62,9 @@ fn is_name(text: &str) -> bool {
     !first
 }
 
-fn lower(known: Option<u64>, level: u64) -> u64 {
+fn higher(known: Option<u64>, level: u64) -> u64 {
     match known {
-        Some(known) if known < level => known,
+        Some(known) if known > level => known,
         _ => level,
     }
 }
@@ -80,6 +81,11 @@ fn label_number(name: &str) -> u64 {
         hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
     }
     if hash == 0 { 1 } else { hash }
+}
+
+/// Records the value of a variable that a predicate reads.
+pub(crate) fn note(name: &str, k: usize) -> String {
+    format!("::std::danger::model::note(&__dg_g.__dg_model, __dg_me, {k}, ::std::danger::model::Word::word({name})); ")
 }
 
 /// The name a `let` pattern binds, without `mut`.
@@ -132,6 +138,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
             quantified_sets: Vec::new(),
             is_transition: false,
             noted: Vec::new(),
+            inserts: Vec::new(),
             shadowed: Vec::new(),
             wanted: Vec::new(),
             levels: Vec::new(),
@@ -202,9 +209,9 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 return String::from(text);
             }
         };
+        self.note_variables(body.block());
         let mut nodes = Vec::new();
         self.collect_block(body.block(), &mut nodes);
-        self.note_variables(body.block());
         self.has_labels = self.program.is_model
             && self.process.is_some()
             && nodes.iter().any(|it| matches!(it.kind(), ExprKind::Label(_)));
@@ -212,7 +219,8 @@ impl<'p, 'a> Renderer<'p, 'a> {
     }
 
     /// The variables of this process that a predicate reads, each with where it is in scope from:
-    /// after its `let` at the top of a `proc`'s body, or throughout a machine's handler.
+    /// after its `let` at the top of a `proc`'s body, or throughout a machine's handler. Its `let`
+    /// notes the value at once, as each assignment does.
     fn note_variables(&mut self, block: Block<'_>) {
         let Some(process) = self.process else {
             return;
@@ -233,7 +241,13 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 if let StatementKind::Let { pattern, value, .. } = statements.element(index).kind()
                     && bound_name(text_at(self.text, pattern.span())) == observed.name.as_str()
                 {
-                    after = Some(end_of(value.map_or(pattern.span(), |it| it.span())));
+                    let end = end_of(value.map_or(pattern.span(), |it| it.span()));
+                    after = Some(end);
+                    if value.is_some()
+                        && let Some(semicolon) = self.text[end..].find(';')
+                    {
+                        self.inserts.push((end + semicolon + 1, note(observed.name.as_str(), k)));
+                    }
                 }
             }
             if let Some(after) = after {
@@ -271,7 +285,42 @@ impl<'p, 'a> Renderer<'p, 'a> {
     }
 
     fn copy(&self, start: usize, end: usize) -> String {
-        copied(&self.text[start..end], self.origin as usize + start)
+        let origin = self.origin as usize;
+        let mut out = String::new();
+        let mut at = start;
+        for (position, inserted) in &self.inserts {
+            if at < *position && *position <= end {
+                out.push_str(copied(&self.text[at..*position], origin + at).as_str());
+                out.push_str(region(inserted.as_str(), origin + *position - 1, 1).as_str());
+                at = *position;
+            }
+        }
+        out.push_str(copied(&self.text[at..end], origin + at).as_str());
+        out
+    }
+
+    /// The variables that a predicate reads among those an assignment to `place` changes.
+    fn assigned(&self, place: Expr<'_>) -> Vec<(String, usize)> {
+        let at = place.span().start() as usize;
+        let mut found = Vec::new();
+        match place.kind() {
+            ExprKind::Path(path) => {
+                if let Some(name) = path.as_ident() {
+                    for (noted, k, after) in &self.noted {
+                        if noted.as_str() == name.as_str() && *after <= at {
+                            found.push((noted.clone(), *k));
+                        }
+                    }
+                }
+            }
+            ExprKind::Tuple(list) | ExprKind::Array(list) => {
+                for index in 0..list.len() {
+                    found.append(&mut self.assigned(list.element(index)));
+                }
+            }
+            _ => {}
+        }
+        found
     }
 
     fn first_at(nodes: &[Expr<'_>], start: usize) -> usize {
@@ -405,6 +454,9 @@ impl<'p, 'a> Renderer<'p, 'a> {
                 self.collect(place, nodes)
             }
             ExprKind::Assign { place, value, .. } => {
+                if !self.assigned(place).is_empty() {
+                    nodes.push(expr);
+                }
                 self.collect(place, nodes);
                 self.collect(value, nodes);
             }
@@ -445,6 +497,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
                         nodes.push(expr);
                     }
                     Some(name) if self.program.passes_globals(name.as_str()) => nodes.push(expr),
+                    Some(name) if !self.is_predicate && self.program.defines(name.as_str()) => nodes.push(expr),
                     Some(name) if name.as_str() == "announce" && !self.program.defines("announce") => {
                         nodes.push(expr);
                         return;
@@ -487,7 +540,12 @@ impl<'p, 'a> Renderer<'p, 'a> {
             }
             ExprKind::Update { change, .. } => {
                 nodes.push(expr);
-                self.collect(change, nodes);
+                if let ExprKind::Assign { place, value, .. } = change.kind() {
+                    self.collect(place, nodes);
+                    self.collect(value, nodes);
+                } else {
+                    self.collect(change, nodes);
+                }
             }
             ExprKind::Cas { place, expected, new, .. } => {
                 nodes.push(expr);
@@ -806,8 +864,8 @@ impl<'p, 'a> Renderer<'p, 'a> {
         if takes.unleveled {
             self.refuse(span, Refusal::CallUnleveledUnderLevel);
         }
-        if let Some(lowest) = takes.lowest
-            && lowest >= held
+        if let Some(highest) = takes.highest
+            && highest >= held
         {
             self.refuse(span, Refusal::CallUnorderedLevel);
         }
@@ -834,7 +892,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
                         None => None,
                     };
                     match level {
-                        Some(level) => takes.lowest = Some(lower(takes.lowest, level)),
+                        Some(level) => takes.highest = Some(higher(takes.highest, level)),
                         None => takes.unleveled = true,
                     }
                     if until.is_some() {
@@ -886,7 +944,7 @@ impl<'p, 'a> Renderer<'p, 'a> {
         if !is_atomic && !is_library {
             return self.generate_form(nodes, index);
         }
-        let before = self.prelude(node);
+        let before = self.prelude();
         if is_atomic {
             self.preludes.push(before);
             let generated = self.generate_form(nodes, index);
@@ -900,20 +958,12 @@ impl<'p, 'a> Renderer<'p, 'a> {
         format!("{{ ::std::danger::model::operation(|| {{ {before}}}); {generated} }}")
     }
 
-    fn prelude(&self, node: Expr<'_>) -> String {
-        let at = node.span().start() as usize;
-        let mut before = String::new();
-        for (name, k, after) in &self.noted {
-            if *after <= at {
-                before.push_str(
-                    format!("::std::danger::model::note(&__dg_g.__dg_model, __dg_me, {k}, ::std::danger::model::Word::word({name})); ").as_str(),
-                );
-            }
-        }
+    fn prelude(&self) -> String {
         if self.has_labels {
-            before.push_str("::std::danger::model::leave(&__dg_g.__dg_model, __dg_me); ");
+            String::from("::std::danger::model::leave(&__dg_g.__dg_model, __dg_me); ")
+        } else {
+            String::new()
         }
-        before
     }
 
     fn operation(&self, operation: String) -> String {
@@ -1062,6 +1112,9 @@ impl<'p, 'a> Renderer<'p, 'a> {
                     };
                 }
                 self.check_call(callee.span(), name.as_str());
+                if !self.program.passes_globals(name.as_str()) {
+                    return self.render(nodes, span.start() as usize, node_end, index + 1);
+                }
                 let after = end_of(callee.span());
                 let open = match self.text[after..node_end].find('(') {
                     Some(at) => after + at + 1,
@@ -1180,6 +1233,14 @@ impl<'p, 'a> Renderer<'p, 'a> {
                         String::from("()")
                     }
                 }
+            }
+            ExprKind::Assign { place, .. } => {
+                let mut out = format!("{{ {}; ", self.render(nodes, span.start() as usize, node_end, index + 1));
+                for (name, k) in self.assigned(place) {
+                    out.push_str(note(name.as_str(), k).as_str());
+                }
+                out.push('}');
+                out
             }
             ExprKind::Lock { guard, place, until, body } => self.lock(nodes, node, guard, place, until, body),
             ExprKind::Choose { arms } => self.choose(nodes, node, arms),

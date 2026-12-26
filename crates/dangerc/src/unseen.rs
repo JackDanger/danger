@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ast::{walk, Program};
+use crate::ast::{walk, Program, StmtKind};
 use crate::backend::ExploreOutput;
 use crate::lexer::{lex, Token};
 use crate::moments;
@@ -30,14 +30,19 @@ pub(crate) fn withheld(output: &ExploreOutput, program: &Program, text: &str, mo
     let roots = roots(text);
     let alone = roots.is_empty() && crate::cargo::models::reason(program).is_none();
     let instead = |otherwise: String| if alone { "check again with --explorer local".to_owned() } else { otherwise };
-    if let Some((process, local)) = moments::local_in_a_claim(program) {
+    let sees = output.stdout.lines().any(|l| l.trim() == SEES);
+    if let Some((process, local)) = moments::locals_in_claims(program).into_iter().find(|(p, l)| !sees || !is_followed(program, text, p, l)) {
         return Some(Withheld {
             why: format!("a claim reads `{local}` of `{process}`, and this explorer does not see every value it takes"),
-            how: "The MIR explorer records a local only with the process's next operation, so it misses the state before that operation.",
+            how: if sees {
+                "The MIR explorer follows a local that one `let` at the top of the process declares and plain assignments change."
+            } else {
+                "The installed MIR explorer records a local only with the process's next operation, so it misses the state before that operation."
+            },
             next: instead(format!("keep `{local}` in `aux` state, and let the claim read that")),
         });
     }
-    if mode == "fine" || output.stdout.lines().any(|l| l.trim() == SEES) {
+    if mode == "fine" || sees {
         return None;
     }
     if let Some(place) = lock_in_rust(program).or_else(|| lock_outside(&roots, package)) {
@@ -56,6 +61,26 @@ pub(crate) fn withheld(output: &ExploreOutput, program: &Program, text: &str, mo
         how: "The installed MIR explorer runs that code in one step with the operation beside it, although another process may run in between.",
         next: instead("check again with --fine".to_owned()),
     })
+}
+
+/// Whether only one `let` at the top of the process and plain assignments give the local its values.
+/// The parser gives a `let` that shadows another a name of its own, so the text counts those.
+fn is_followed(program: &Program, text: &str, process: &str, local: &str) -> bool {
+    let Ok(written) = lex(text) else { return false };
+    let Some(p) = program.procs.iter().find(|p| p.name == process) else { return false };
+    let declares = |kind: &StmtKind| matches!(kind, StmtKind::Let { name, .. } | StmtKind::For { var: name, .. } if name == local);
+    let (mut declared, mut plain) = (0, true);
+    let has_traits = program.rust_items.iter().any(|i| i.keyword == "trait");
+    walk(&p.body, &mut |s| {
+        declared += usize::from(declares(&s.kind));
+        for tokens in s.tokens() {
+            plain &= !tokens.iter().any(|t| t.is("ref"));
+            plain &= !tokens.windows(2).any(|w| w[0].is("mut") && w[1].is(local) || w[0].is("}") && w[1].is("=") || has_traits && w[0].is(local) && w[1].is("."));
+        }
+    });
+    let at_top = |p: &&crate::ast::Proc| p.body.iter().any(|s| matches!(s.kind, StmtKind::Let { .. }) && declares(&s.kind));
+    let changing = written.windows(2).filter(|w| (w[0].is("mut") || w[0].is("var")) && w[1].is(local)).count();
+    declared == 1 && plain && at_top(&p) && changing <= program.procs.iter().filter(at_top).count()
 }
 
 const LOCKS: &[&str] = &["Mutex", "MutexGuard", "RwLock", "RwLockReadGuard", "RwLockWriteGuard", "Condvar", "ReentrantLock"];
@@ -194,16 +219,33 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_that_reads_a_local_is_never_passed() {
+    fn a_claim_that_reads_a_local_needs_a_toolchain_that_follows_it() {
         let program = |claim: &str| format!("aux g: u8 = 0;\nshared x: u8 = 0;\nproc p[i in 0..2] {{ let a: u8 = 3; store x = 1; }}\n{claim}\n");
         for claim in ["invariant c: p[0].a != 2;", "invariant c: forall q in p { q.a != 2 || x == 0 };", "invariant c: true;\nlemma l: p[1].a < 9;"] {
             for mode in ["coarse", "fine"] {
-                let why = asked(&program(claim), mode, SEES).unwrap_or_else(|| panic!("{claim}"));
+                let why = asked(&program(claim), mode, "").unwrap_or_else(|| panic!("{claim}"));
                 assert!(why.contains("reads `a` of `p`"), "{why}");
+                assert_eq!(asked(&program(claim), mode, SEES), None, "{claim}");
             }
         }
         for claim in ["invariant c: x < 2;", "invariant c: !p[0].done() || x == 1;", "invariant c: g == 0;"] {
             assert_eq!(asked(&program(claim), "coarse", ""), None, "{claim}");
         }
+    }
+
+    #[test]
+    fn a_local_that_changes_out_of_sight_is_never_passed() {
+        let program = |items: &str, body: &str| format!("shared x: u8 = 0;\n{items}\nproc p {{ {body} store x = 1; }}\ninvariant c: p[0].a != 2;\n");
+        for (items, body) in [
+            ("fn set(n: &mut u8) { *n = 2; }", "let mut a: u8 = 1; set(&mut a);"),
+            ("", "let mut a: u8 = 1; { let r = &mut a; *r = 2; }"),
+            ("", "let mut a: u8 = 1; { let mut a: u8 = 2; a = 3; store x = a; }"),
+            ("", "for a in 0..3 { store x = 2; }"),
+            ("struct S { n: u8 }", "let mut a: u8 = 1; S { n: a } = S { n: 2 };"),
+            ("trait Bump { fn bump(&mut self); }\nimpl Bump for u8 { fn bump(&mut self) { *self = 2; } }", "let mut a: u8 = 1; a.bump();"),
+        ] {
+            assert!(asked(&program(items, body), "fine", SEES).is_some(), "{body}");
+        }
+        assert_eq!(asked(&program("", "let mut a: u8 = 1; a = 3; if x == 0 { a += 1; }"), "fine", SEES), None);
     }
 }
