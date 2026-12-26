@@ -65,7 +65,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("ppv-lite86", &["0.2.21"]),
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rand_chacha", &["0.9.0"]),
-    ("rand_distr", &["0.6.0"]),
     ("rayon", &["1.12.0"]),
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
     ("refinery-core", &["0.9.2"]),
@@ -3766,14 +3765,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "pub struct f16(u16);\nunsafe impl zerocopy::KnownLayout for f16 {}\nunsafe impl zerocopy::Immutable for f16 {}\nunsafe impl zerocopy::TryFromBytes for f16 {}\nunsafe impl zerocopy::FromZeros for f16 {}\nunsafe impl zerocopy::FromBytes for f16 {}\nunsafe impl zerocopy::IntoBytes for f16 {}",
             ),
         ],
-    },
-    CrateRewrite {
-        package: "rand_distr",
-        markers: &["let u = rng.sample(OpenClosed01);"],
-        replacements: &[(
-            "let u = rng.sample(OpenClosed01);",
-            "let u: F = rng.sample(OpenClosed01);",
-        )],
     },
     CrateRewrite {
         package: "downcast-rs",
