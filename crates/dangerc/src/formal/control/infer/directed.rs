@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use super::super::cover::{positions, Cover, LONG};
 use super::super::facts::{choices, view, Arith, Atom, Cells, Fact, Leaves, Order, Shape, View, Who, Word};
 use super::super::solver::{number, Halt, Solver, Verdict};
 use super::super::steps::System;
 use super::super::term::{Env, Sort, Terms, Value, T};
 use super::plain::spans;
 use super::relevance::{Kinds, Live};
-use super::{all_instances, Case, Search, PAIRED, WORKERS};
+use super::{all_instances, shown, Case, Search, PAIRED, WORKERS};
 
 /// The queries answered at once, whatever the number of workers.
 const BATCH: usize = 8;
@@ -40,6 +41,7 @@ const ROUNDS: [(u32, usize); 8] = [(5, 3), (7, 3), (7, 6), (9, 6), (9, 12), (12,
 /// The array cells at which a state of a real run is read.
 const SEEN: u64 = 5;
 const MOST_ATOMS: usize = 6000;
+const MOST_COVERS: usize = 200;
 /// The rows that one wrong clause adds to its table, and those kept for the next state.
 const TOLD: usize = 4;
 const TELLING: usize = 200;
@@ -86,8 +88,6 @@ struct Layout {
     asked: Vec<(T, Shape)>,
 }
 
-const LONG: Shape = Shape::Int(64, false);
-
 fn leaves(now: &Leaves, found: &Leaves, asked: &mut Vec<(T, Shape)>) -> Vec<Leaf> {
     let names: Vec<&String> = now.keys().collect();
     let mut out = Vec::new();
@@ -131,6 +131,23 @@ fn layout(terms: &mut Terms, system: &System<'_>, now: &View, view: &View, at: &
 }
 
 impl Layout {
+    /// The cells asked for, by their place, that lie beyond their array where the words are `values`.
+    fn beyond(&self, values: &[u64]) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        let first = self.globals.len();
+        let mut place = first + self.at;
+        for parts in &self.arrays {
+            let Some(count) = parts else {
+                let len = values[place];
+                out.extend((0..self.at).filter(|k| values[first + k] >= len).map(|k| place + 1 + k));
+                place += 1 + self.at;
+                continue;
+            };
+            place += count;
+        }
+        out
+    }
+
     /// What is left of `point` without the words, by their place among those asked for, that `used`
     /// lacks.
     fn part(&self, point: &Point, used: &BTreeSet<usize>) -> Point {
@@ -324,8 +341,9 @@ impl Family {
             }
         }
         if let Some(array) = cell {
-            out.word(Word::Cell(0), Shape::Int(64, false), None, Read::Cell);
             let lens: Vec<(&String, &super::super::facts::Row)> = view.arrays.iter().collect();
+            let kind = if let Cells::Words { words, .. } = &lens[array].1.cells { kinds.index(*words) } else { None };
+            out.word(Word::Cell(0), Shape::Int(64, false), kind, Read::Cell);
             for (k, (name, row)) in lens.iter().enumerate() {
                 if length(row) == length(lens[array].1) {
                     let kind = match &row.cells {
@@ -717,6 +735,80 @@ impl Table<'_> {
     }
 }
 
+/// A cover that no reached state contradicts, with the bounds of its set.
+struct Counted {
+    cover: Cover,
+    set: (Word, Word),
+}
+
+/// The covers over the program's positions that some run needs and none contradicts, first those
+/// that say the most.
+fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word], live: &Live, linked: &dyn Fn(usize, &str) -> bool) -> Vec<Counted> {
+    let system = search.system;
+    let long: Vec<(&String, Option<usize>)> =
+        now.globals.iter().filter(|(n, l)| l.1 == LONG && !n.contains('[')).map(|(n, l)| (n, kinds.word(l.0))).filter(|l| l.1.is_some()).collect();
+    let mut all = Vec::new();
+    for (set, shape) in system.world.procs.iter().enumerate().filter(|(_, p)| p.domain.is_some()) {
+        let Some(slot) = system.state.slots.iter().position(|s| s.set == set) else { continue };
+        let named = |t: T| system.params.iter().find(|p| p.1 == t).map(|p| Word::Param(p.0.clone())).or_else(|| search.terms.as_bv(t).map(Word::Number));
+        let Some(ends) = named(shape.lo).zip(named(shape.hi)) else { continue };
+        for (local, (t, shape)) in &now.slots[slot].locals {
+            if *shape != LONG || *t == system.state.slots[slot].index || !linked(slot, local) {
+                continue;
+            }
+            let alike = |k: Option<usize>| k == kinds.word(*t);
+            let done = system.world.procs[set].done;
+            let away: Vec<u64> = positions(system, set).into_iter().filter(|at| *at != done && !live.reads(slot, *at, local)).collect();
+            let mut ways = vec![away, Vec::new()];
+            ways.dedup();
+            for (to, _) in long.iter().filter(|g| alike(g.1)) {
+                let mut froms = vec![Word::Number(0)];
+                for (from, _) in long.iter().filter(|g| alike(g.1) && g.0 != *to) {
+                    let from = Word::Global((*from).clone());
+                    froms.push(from.clone());
+                    froms.extend(spans.iter().map(|s| plus(&from, s)));
+                }
+                for from in froms {
+                    let cover = |away: &Vec<u64>| Cover { set, local: local.clone(), away: away.clone(), from: from.clone(), to: Word::Global((*to).clone()) };
+                    all.push((ways.iter().map(cover).collect::<Vec<Cover>>(), ends.clone()));
+                }
+            }
+        }
+    }
+    all.truncate(MOST_COVERS);
+    let mut pick = |sort: Sort| match sort {
+        Sort::Array(_) => Value::Words(BTreeMap::new(), 0),
+        Sort::Scalar(_) => Value::Word(0),
+    };
+    let mut out = Vec::new();
+    for (cover, set) in all.into_iter().flat_map(|(ways, set)| ways.into_iter().map(move |c| (c, set.clone()))) {
+        let twin = |c: &(std::cmp::Reverse<u64>, Counted)| (&c.1.cover.local, &c.1.cover.from, &c.1.cover.to) == (&cover.local, &cover.from, &cover.to) && c.1.cover.set == cover.set;
+        if out.iter().any(twin) {
+            continue;
+        }
+        let Some((from, to)) = cover.ends(&mut search.terms, system, now) else { continue };
+        let holders: Vec<(T, T, T)> = (0..now.slots.len())
+            .filter(|k| system.state.slots[*k].set == cover.set)
+            .map(|k| (now.slots[k].exists, now.slots[k].pc, now.slots[k].locals[&cover.local].0))
+            .collect();
+        let mut said = 0;
+        let mut reached = std::mem::take(&mut search.reached);
+        let true_there = reached.iter_mut().all(|env| {
+            let mut value = |t: T| search.terms.value(t, env, &mut pick).word();
+            let (from, to) = (value(from), value(to));
+            let held: Vec<u64> = holders.iter().filter_map(|(e, pc, l)| (value(*e) == 1 && !cover.away.contains(&value(*pc))).then(|| value(*l))).collect();
+            said += to.saturating_sub(from);
+            to <= from || (to - from <= held.len() as u64 && (from..to).all(|n| held.contains(&n)))
+        });
+        search.reached = reached;
+        if true_there && said > 0 {
+            out.push((std::cmp::Reverse(said), Counted { cover, set }));
+        }
+    }
+    out.sort_by_key(|c| c.0);
+    out.into_iter().map(|c| c.1).collect()
+}
+
 /// One step as the search asks about it.
 struct Stage {
     before: Layout,
@@ -756,6 +848,7 @@ pub struct Directed<'d, 's, 'a> {
     clauses: Vec<Clause>,
     view: View,
     live: Live,
+    covers: Vec<Counted>,
     /// The goals that are not mere suggestions, and all those that no real run refutes.
     claims: Vec<usize>,
     wanted: Vec<bool>,
@@ -799,7 +892,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             stages.push(Stage { before, after, pre, post });
         }
         let claims: Vec<T> = cases.iter().flat_map(|c| c.known.iter().flatten()).copied().collect();
-        let (kinds, live) = (Kinds::new(&search.terms, system, &claims), Live::new(&search.terms, system, &claims));
+        let (kinds, mut live) = (Kinds::new(&search.terms, system, &claims), Live::new(&search.terms, system, &claims));
         let mut spans = spans(&search.terms, system);
         let base = spans.clone();
         for (k, a) in base.iter().enumerate() {
@@ -841,6 +934,23 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         let linked = |slot: usize, name: &str| {
             name.starts_with("__") || system.linked[system.state.slots[slot].set].contains(name.split(['.', '[']).next().unwrap_or(name))
         };
+        let covers = covers(search, &now, vocabulary.kinds, &vocabulary.spans, &live, &linked);
+        if search.seeks {
+            let named: Vec<Option<usize>> =
+                now.arrays.values().filter_map(|row| if let Cells::Words { words, .. } = &row.cells { Some(kinds.index(*words)) } else { None }).collect();
+            for (slot, of) in now.slots.iter().enumerate() {
+                for (name, (t, shape)) in &of.locals {
+                    if *shape == LONG && kinds.word(*t).is_some() && named.contains(&kinds.word(*t)) {
+                        live.keep(slot, name);
+                    }
+                }
+            }
+        }
+        for counted in covers.iter().filter(|c| c.cover.away.is_empty()) {
+            for slot in (0..system.state.slots.len()).filter(|k| system.state.slots[*k].set == counted.cover.set) {
+                live.keep(slot, &counted.cover.local);
+            }
+        }
         let mut scopes: Vec<(Vec<Who>, Option<usize>)> = vec![(Vec::new(), None)];
         scopes.extend(groups.iter().map(|g| (Vec::new(), Some(*g))));
         for who in &whos {
@@ -879,6 +989,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             clauses: Vec::new(),
             view: now,
             live,
+            covers,
             proving,
             pending: Vec::new(),
             shown: HashMap::new(),
@@ -899,8 +1010,13 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         let stage = &self.stages[case];
         let at = &self.cases[case].at;
         let fresh = &at[at.len() - super::QUANTIFIED..];
-        let (view, cells) = if after { (&stage.post, fresh) } else { (&stage.pre, at.as_slice()) };
-        let mut found = all_instances(&mut self.search.terms, self.search.system, view, &self.clauses[clause].fact, cells).unwrap_or_default();
+        let (terms, system, fact) = (&mut self.search.terms, self.search.system, &self.clauses[clause].fact);
+        let mut found = if after {
+            shown(terms, system, (case > 0).then_some(&stage.pre), &stage.post, fact, fresh)
+        } else {
+            all_instances(terms, system, &stage.pre, fact, at)
+        }
+        .unwrap_or_default();
         found.retain(|t| self.search.terms.as_bool(*t) != Some(true));
         self.cached.insert((case, clause, after), found.clone());
         found
@@ -982,7 +1098,9 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         for (name, value) in names[both..].iter().zip(&texts[both..]) {
             text.push_str(&format!("(assert (= {name} {value}))\n"));
         }
-        for (n, (name, value)) in names.iter().zip(texts).enumerate().take(count) {
+        let values: Vec<u64> = texts[..count].iter().map(|v| number(v).unwrap_or(0)).collect();
+        let beyond = stage.before.beyond(&values);
+        for (n, (name, value)) in names.iter().zip(texts).enumerate().take(count).filter(|(n, _)| !beyond.contains(n)) {
             text.push_str(&format!("(assert (! (= {name} {value}) :named h{n}))\n"));
         }
         let given: Vec<String> = query.given.iter().map(|t| format!("(not {})", search.terms.text(*t))).collect();
@@ -994,7 +1112,9 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         }
         let Some(used) = z3.core()? else { return Ok(None) };
         let asked: Vec<T> = stage.before.asked.iter().map(|a| a.0).collect();
-        let used: HashSet<T> = used.into_iter().filter_map(|n| asked.get(n)).copied().collect();
+        let mut used: HashSet<T> = used.into_iter().filter_map(|n| asked.get(n)).copied().collect();
+        let named: Vec<T> = used.iter().filter_map(|t| search.terms.applied(*t).filter(|(op, _)| *op == "select").map(|(_, args)| args[1])).collect();
+        used.extend(named);
         Ok(Some((0..count).filter(|n| used.contains(&asked[*n]) || search.terms.as_bv(asked[*n]).is_some()).collect()))
     }
 
@@ -1030,10 +1150,38 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
     }
 
     fn excluded(&self, point: &Point) -> bool {
-        self.clauses.iter().any(|c| {
+        self.clauses.iter().filter(|c| !c.cube.is_empty()).any(|c| {
             let family = &self.families[c.family];
             c.alive && family.sights(point).iter().any(|s| family.denied(&c.cube, s))
         })
+    }
+
+    /// The number that `w` is at `point`.
+    fn number(&self, w: &Word, point: &Point) -> Option<u64> {
+        let globals = self.view.globals.len();
+        match w {
+            Word::Number(n) => Some(*n),
+            Word::Global(name) => point.globals[self.view.globals.keys().position(|k| k == name)?],
+            Word::Param(name) => point.globals[globals + self.search.system.params.iter().position(|p| p.0 == *name)?],
+            Word::Op(Arith::Plus, a, b) => Some(self.number(a, point)?.wrapping_add(self.number(b, point)?)),
+            _ => None,
+        }
+    }
+
+    /// A cover whose count rules out the state before a step, or for a goal the state after.
+    fn cover(&self, item: Item, step: &Break) -> Option<Cover> {
+        let long = |c: &Counted, point: &Point| {
+            let value = |w: &Word| self.number(w, point);
+            let size = value(&c.set.1)?.saturating_sub(value(&c.set.0)?);
+            Some(value(&c.cover.to)?.checked_sub(value(&c.cover.from)?)? > size)
+        };
+        let ruled = |c: &Counted| long(c, &step.before) == Some(true) || matches!(item, Item::Goal(_)) && long(c, &step.after) == Some(true);
+        let fresh = |c: &Counted| {
+            let same = |k: &Clause| k.alive && Cover::of(&k.fact) == Some(&c.cover);
+            !self.gone.contains(&c.cover.clone().fact()) && !self.clauses.iter().any(same)
+        };
+        let more = |c: &Counted| matches!(item, Item::Goal(g) if self.search.covers[g].as_ref().is_some_and(|g| *g != c.cover && c.cover.implies(g)));
+        self.covers.iter().find(|c| fresh(c) && (ruled(c) || more(c))).map(|c| c.cover.clone())
     }
 
     /// Cheap clauses that are false at `point` and true at every reached state.
@@ -1134,7 +1282,20 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             }
         };
         shown.retain(|t| self.search.terms.as_bool(*t) != Some(true));
-        (!shown.is_empty()).then(|| Query { case, given: self.cases[case].given.clone(), assumed: self.assumed(case), shown })
+        if shown.is_empty() {
+            return None;
+        }
+        let mut assumed = self.assumed(case);
+        if let Item::Goal(g) = item {
+            let told = self.cases[case].tallies[g].is_none();
+            assumed.extend(self.cases[case].tallies.iter().enumerate().filter(|(g, _)| told && self.proving[*g]).filter_map(|(g, t)| Some((Item::Goal(g), (*t)?))));
+            let (search, view, implied) = (&mut *self.search, &self.stages[case].post, &self.cases[case].implied);
+            for (k, clause) in self.clauses.iter().enumerate().filter(|(_, c)| c.alive) {
+                let count = Cover::of(&clause.fact).and_then(|c| search.count(c, view, implied));
+                assumed.extend(count.filter(|t| search.terms.as_bool(*t) != Some(true)).map(|t| (Item::Clause(k), t)));
+            }
+        }
+        Some(Query { case, given: self.cases[case].given.clone(), assumed, shown })
     }
 
     /// Whether an earlier answer shows that `item` holds after `case`, from what is still assumed.
@@ -1327,6 +1488,13 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
                     Answer::Holds(used) => drop(self.shown.insert((item, case), used.map_or(assumed, |u| u.into_iter().collect()))),
                     Answer::Unknown => self.give_up(item, None),
                     Answer::Breaks(step) => {
+                        if let Some(cover) = self.cover(item, &step).filter(|_| case > 0) {
+                            let depth = if let Item::Clause(k) = item { self.clauses[k].depth } else { 0 } + 1;
+                            self.clauses.push(Clause { family: usize::MAX, cube: Cube::new(), fact: cover.fact(), alive: true, parent: item, depth, failed: 0 });
+                            self.pending.push((item, case));
+                            self.ask(Item::Clause(self.clauses.len() - 1));
+                            continue;
+                        }
                         let Break { before, after, cause } = *step;
                         if case > 0 {
                             self.steps.push((before.clone(), after.clone()));

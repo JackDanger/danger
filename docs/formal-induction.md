@@ -186,6 +186,19 @@ over, it searches from the failure: it takes the state before the step that
 breaks the claim, tries the simplest fact that excludes that state and holds
 in every small run, and proves that fact the same way. Facts range over
 processes and array cells. Z3 proves the final set again at full word width.
+Where bits stall it, it reads the words as integers below their modulus, and a
+model of the integers counts only once the words agree to it.
+
+Some bounds follow only from counting. If every number from `serving` to
+`next` is held by some worker, then `next` is at most `serving + N`. The search
+finds such facts, and a claim, `lemma` or fact may state one:
+
+```rust
+invariant held: forall j in serving..next { exists a in 0..N { !worker[a].at(idle) && worker[a].mine == j } };
+```
+
+The bounds are sums of shared words, params and numbers of 64 bits. Besides the
+number that it holds, a member may only be told apart by its position.
 
 When a claim is still left over, the report shows the step that breaks it and
 the least that must be true before that step. The step may start from an unreachable state. Rule it out
@@ -193,9 +206,10 @@ with a [fact](#saved-facts). `transition` obligations are proved
 over each step.
 
 It refuses these by line: mailboxes, `if let`, arrays of locks, dormant
-processes, unwinding, contracts, a claim over more than two processes of a
-set of unknown size, and an existential claim over a range whose bounds are
-not literals. A refusal proves nothing.
+processes, unwinding, contracts and a claim over more than two processes of a
+set of unknown size. A refusal proves nothing. For an `exists` over a range
+whose bounds are not literals, the proof tries the cells that the step and the
+state before it name.
 
 The search has a limit of work, which Z3 counts alike on every machine, so
 the same source gets the same verdict on a slow or busy one. A report of `undecided: time ran out on this
@@ -295,13 +309,15 @@ unconstrained or equal to the built value.
 ## Holding the engines to real runs
 
 `formal::soundness` proves random programs and runs every interleaving of
-each accepted one, also when the proof starts from false facts.
+each accepted one, also when the proof starts from false facts or has to count
+processes. Another test holds the integers against the words on random formulas.
 `tests/soundness.rs` compares those runs with the
 checker. Both need Z3. After changing an engine, search further.
 
 ```sh
 DANGER_SOUNDNESS_SEED=1 DANGER_SOUNDNESS_PROGRAMS=100000 DANGER_SOUNDNESS_CONTROL=1000 DANGER_SOUNDNESS_FACTS=1000 \
-  cargo test --release -p dangerc soundness -- --nocapture
+  DANGER_SOUNDNESS_COUNTS=1000 DANGER_SOUNDNESS_WORDS=20000 \
+  cargo test --release -p dangerc -- soundness the_integers --nocapture
 ```
 
 ## Checking the same model with AnTT

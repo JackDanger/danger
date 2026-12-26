@@ -2,6 +2,7 @@
 
 #[path = "../../tests/support/programs.rs"]
 mod programs;
+mod counting;
 
 use super::{Severity, claims, control, inductive, unbounded};
 use crate::{lexer, parser};
@@ -133,4 +134,30 @@ fn facts_of_unknown_worth_prove_nothing_false() {
     }
     println!("facts: {count} programs, {claims} claims and {facts} facts proved, {lies} false facts turned down");
     assert!(claims * 20 > count && facts > 0 && lies > 0, "too few to mean anything: {claims}, {facts}, {lies} of {count}");
+}
+
+/// Protocols that hand out numbers, whose claims need facts that count. What is proved must hold
+/// for every number of processes that the proof covers.
+#[test]
+fn counts_hold_for_every_number_of_processes() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_COUNTS", 40);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let (mut proved, mut false_claims) = (0, 0);
+    for seed in first..first + count {
+        let protocol = counting::Protocol::random(&mut Rng::new(seed));
+        let source = protocol.source();
+        let texts: Vec<String> = protocol.claims.iter().map(|c| c.0.clone()).collect();
+        let Some(pinned) = control::covers(&parse(&source), 20_000_000, &texts, seed % 2 == 0) else { continue };
+        for ((text, claim), pinned) in protocol.claims.iter().zip(pinned) {
+            let broken = |sizes: std::ops::RangeInclusive<usize>| sizes.into_iter().find(|n| !protocol.holds(*claim, *n, 20_000));
+            false_claims += u64::from(broken(1..=3).is_some());
+            let Some(pinned) = pinned else { continue };
+            proved += 1;
+            let run = if pinned { broken(2..=2) } else { broken(1..=4) };
+            assert!(run.is_none(), "seed {seed}: `{text}` is proved, and a run of {run:?} processes breaks it\n{source}");
+        }
+    }
+    println!("counts: {count} programs, {proved} claims proved, {false_claims} are false");
+    assert!(proved * 20 > count && false_claims > 0, "too few to mean anything: {proved}, {false_claims} of {count}");
 }

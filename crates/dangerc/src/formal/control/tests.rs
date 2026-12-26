@@ -277,3 +277,98 @@ fn a_busy_machine_reaches_the_same_proofs() {
     });
     assert_eq!(quiet, busy.unwrap());
 }
+
+const TICKETS: &str = "param N: usize = 2;
+shared next: u64 = 0;
+shared done: u64 = 0;
+proc p[w in 0..N] {
+    loop {
+        label idle;
+        let t = fetch next += 1;
+        loop { let d = load done; if d == t { break; } }
+        store done = t + 1;
+    }
+}
+";
+
+/// No process sees more than its own number, so only counting them bounds the numbers given out.
+#[test]
+fn a_count_of_the_processes_that_hold_numbers_bounds_a_range() {
+    if !live_z3() {
+        return;
+    }
+    let certificate = proof(&format!("{TICKETS}invariant few: next <= done + N as u64;"));
+    assert_eq!(certificate.params, [("N".to_owned(), ParamScope::Every)]);
+    for wrong in ["next < done + N as u64", "next + 1 <= done + N as u64"] {
+        let report = attempt(&format!("{TICKETS}invariant few: {wrong};"), &[]).unwrap();
+        assert!(!report.proved, "{wrong}: {:?}", report.findings);
+    }
+}
+
+/// The program may state the fact itself.
+#[test]
+fn a_claim_that_every_number_of_a_range_is_held_is_proved_and_bounds_it() {
+    if !live_z3() {
+        return;
+    }
+    let held = "invariant held: forall j in done..next { exists w in 0..N { !p[w].at(idle) && p[w].t == j } };";
+    let source = format!("{TICKETS}{held}\ninvariant few: next <= done + N as u64;");
+    assert_eq!(proof(&source).params, [("N".to_owned(), ParamScope::Every)]);
+    let one_less = held.replace("done..next", "done..next + 1");
+    let report = attempt(&format!("{TICKETS}{one_less}"), &[]).unwrap();
+    assert!(!report.proved, "{:?}", report.findings);
+}
+
+/// Two literals that a condition tells apart have the type of what they are compared with.
+#[test]
+fn a_sum_of_untyped_literals_takes_the_type_of_its_use() {
+    if !live_z3() {
+        return;
+    }
+    let program = "shared a: u8 = 0;\nshared b: bool = false;\nproc p[i in 0..2] { fetch a |= 1; store b = true; fetch a |= 2; }\n";
+    let count = "((if a & 1 != 0 { 1 } else { 0 }) + (if a & 2 != 0 { 1 } else { 0 }))";
+    let ok = format!("{program}invariant low: a <= 3;\ninvariant bits: {count} <= a && {count} <= 2 && {count} == {count};");
+    proof(&ok);
+    let report = attempt(&format!("{program}invariant bits: {count} <= 1;"), &[]).unwrap();
+    assert!(!report.proved, "{:?}", report.findings);
+    refused(&format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 > a;"), 4, "integer type is not written");
+}
+
+/// The process that sets the flag names the cell, and later the claim itself says that there is one.
+#[test]
+fn a_claim_that_some_cell_exists_in_a_range_of_any_size_is_proved() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!(
+            "param N: usize = 2;\nparam K: usize = 3;\nshared flag: [bool; K] = |_| false;\nshared any: bool = false;
+            proc p[w in 0..N] {{ let k: usize = choose(0..K); store flag[k] = true; store any = true; }}
+            invariant some: {claim};"
+        )
+    };
+    let scope = |claim: &str| {
+        let program = model(&source(claim));
+        let _alone = alone();
+        let report = prove(&Job { reduce: true, ..Job::new("test", &program, &[], BUDGET) }).unwrap();
+        report.proved.then(|| report.findings.into_iter().find_map(|f| f.certificate).unwrap().params)
+    };
+    let every = |name: &str| (name.to_owned(), ParamScope::Every);
+    assert_eq!(scope("!any || exists k in 0..K { flag[k] }"), Some(vec![every("N"), every("K")]));
+    for wrong in ["any || exists k in 0..K { flag[k] }", "!any || exists k in 1..K { flag[k] }", "!any || !exists k in 0..K { flag[k] }"] {
+        let report = attempt(&source(wrong), &[]).unwrap();
+        assert!(!report.proved && report.broken, "{wrong}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn a_ring_whose_length_only_the_number_of_workers_bounds_is_proved() {
+    if !live_z3() {
+        return;
+    }
+    let source = include_str!("../../../../../examples/gzippy_ring.dg");
+    let certificate = proof(source);
+    assert!(certificate.params.iter().all(|(_, scope)| *scope == ParamScope::Every), "{:?}", certificate.params);
+    let short = source.replace("blocks_written + SLOTS as u64 + WORKERS as u64", "blocks_written + SLOTS as u64");
+    assert!(short != source && !proves(&short, &[]));
+}

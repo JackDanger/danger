@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::cover::Cover;
 use super::eval::{State, Ty, Val};
 use super::steps::{tally, System};
 use super::term::{signed, Terms, T};
@@ -95,6 +96,8 @@ pub enum Atom {
     Compare(Order, Word, Word),
     /// The word is its first value plus what each process added.
     Total(String),
+    /// Processes hold every number of a range. As a hypothesis it bounds the length of the range.
+    Cover(Cover),
 }
 
 impl Word {
@@ -141,7 +144,7 @@ impl Atom {
                 a.renumber(role);
                 b.renumber(role);
             }
-            Atom::Total(_) => {}
+            Atom::Total(_) | Atom::Cover(_) => {}
         }
     }
 }
@@ -314,7 +317,7 @@ pub struct Reader<'r> {
 }
 
 impl Reader<'_> {
-    fn word(&self, terms: &mut Terms, w: &Word, wanted: Option<Shape>) -> Option<(T, Shape)> {
+    pub fn word(&self, terms: &mut Terms, w: &Word, wanted: Option<Shape>) -> Option<(T, Shape)> {
         Some(match w {
             Word::Global(name) => *self.view.globals.get(name)?,
             Word::Local(role, name) => *self.view.slots[*self.picked.get(*role)?].locals.get(name)?,
@@ -407,6 +410,7 @@ impl Reader<'_> {
                 }
                 terms.eq(now, sum)
             }
+            Atom::Cover(cover) => cover.bound(terms, self.system, self.view)?,
         })
     }
 

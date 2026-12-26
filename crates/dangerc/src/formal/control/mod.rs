@@ -4,6 +4,7 @@
 //! model is a transition system ([`steps`]) and the solver certifies an inductive strengthening of
 //! the claims ([`infer`]). A construct without an exact meaning is refused by line.
 
+mod cover;
 mod eval;
 mod facts;
 mod infer;
@@ -637,7 +638,8 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
         attempts.push((&pins, plan(Source::Plain)));
     }
     if job.search == Effort::Full {
-        attempts.push((no_pins, plan(Source::Search)));
+        let at = if job.reduce { 1 } else { attempts.len() };
+        attempts.insert(at, (no_pins, plan(Source::Search)));
         if !pins.is_empty() {
             attempts.push((&pins, plan(Source::Search)));
         }
@@ -821,6 +823,25 @@ pub(super) fn helped(program: &Program, budget: u64, facts: &[String], search: b
         facts: facts.iter().map(|f| proved(&Fact::parse(f).unwrap().text)).collect(),
         saved: report.facts.iter().flat_map(|all| all.values().flatten()).map(|f| f.text.clone()).collect(),
     })
+}
+
+/// For each invariant of `program`, stated by one of `texts`, whether it is proved, and then
+/// whether only with the params held at the model's values. With `given`, the same texts are also
+/// facts to start from.
+#[cfg(test)]
+pub(super) fn covers(program: &Program, budget: u64, texts: &[String], given: bool) -> Option<Vec<Option<bool>>> {
+    let mut seeds = Seeds::default();
+    seeds.add(&texts.iter().map(|t| Fact::parse(t).unwrap()).collect::<Vec<_>>());
+    let report = prove(&Job { seeds: given.then_some(&seeds), ..Job::new("test", program, &[], budget) }).ok()?;
+    let proved = |(inv, text): (&crate::ast::Invariant, &String)| {
+        let claim = report.findings.iter().filter_map(|f| f.certificate.as_ref()).find(|c| c.invariant == inv.name);
+        let fact = || report.fates.iter().any(|(f, fate)| f.text == Fact::parse(text).unwrap().text && matches!(fate, Fate::Proved));
+        match claim {
+            Some(proof) => Some(proof.params.iter().any(|(_, scope)| matches!(scope, ParamScope::Only(_)))),
+            None => fact().then_some(!report.held.is_empty()),
+        }
+    };
+    Some(program.invariants.iter().zip(texts).map(proved).collect())
 }
 
 fn listed(lines: &BTreeSet<u32>) -> String {

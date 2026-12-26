@@ -24,6 +24,10 @@ pub enum Ty {
     Unknown(String),
 }
 
+/// How many values of a range a claim about a reached state is tried at.
+const SEEN: u64 = 8;
+const UNWRITTEN: &str = "a value whose integer type is not written: annotate its `let`";
+
 #[derive(Clone, Debug)]
 pub enum Val {
     Unit,
@@ -32,6 +36,9 @@ pub enum Val {
     Int { signed: bool, t: T },
     /// An integer literal whose type its use decides.
     Lit(i128),
+    /// One of a few such literals, each under a condition that excludes the others. All of them fit
+    /// every integer type.
+    Lits(Vec<(T, i128)>),
     Struct(String, BTreeMap<String, Val>),
     Array(Vec<Val>),
     /// A scalar array as one SMT array.
@@ -43,6 +50,18 @@ pub enum Val {
     Procs(usize),
     Proc(usize),
     Opaque(String),
+}
+
+/// Whether `v` holds one of several literals: an expression may, a variable may not.
+fn vague(v: &Val) -> bool {
+    match v {
+        Val::Lits(_) => true,
+        Val::Struct(_, fields) => fields.values().any(vague),
+        Val::Array(parts) | Val::Tuple(parts) => parts.iter().any(vague),
+        Val::Option { inner, .. } => vague(inner),
+        Val::Result { good, bad, .. } => vague(good) || vague(bad),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -123,7 +142,10 @@ pub struct Site {
 /// which its quantifiers are instantiated.
 #[derive(Clone, Debug)]
 pub enum Reading {
-    Claim,
+    /// To prove, with the index terms among which it may find what an `exists` asks for.
+    Claim(Vec<T>),
+    /// Of a state that a run reaches, where a false claim is a bug: what is too large to try holds.
+    Seen,
     Assume(Vec<T>),
 }
 
@@ -139,6 +161,13 @@ pub struct Eval<'w> {
     /// Constraints on the fresh constants an evaluation introduced.
     pub facts: Vec<T>,
     pub reading: Reading,
+    /// The arbitrary members that a claim's `forall`s speak of, in order. A second reading of the
+    /// same claim takes them from `again`.
+    pub members: Vec<T>,
+    pub again: std::collections::VecDeque<T>,
+    /// Whether an `exists` had to be looked for, and in how many the evaluation is.
+    pub sought: bool,
+    seeking: usize,
     scopes: Vec<BTreeMap<String, Val>>,
     in_function: usize,
     results: Vec<Ty>,
@@ -219,7 +248,11 @@ impl<'w> Eval<'w> {
             path: Vec::new(),
             sites: Vec::new(),
             facts: Vec::new(),
-            reading: Reading::Claim,
+            reading: Reading::Claim(Vec::new()),
+            members: Vec::new(),
+            again: std::collections::VecDeque::new(),
+            sought: false,
+            seeking: 0,
             scopes: Vec::new(),
             in_function: 0,
             results: Vec::new(),
@@ -329,6 +362,7 @@ impl<'w> Eval<'w> {
     pub fn int(&mut self, v: Val, width: u32, line: u32) -> Result<T> {
         match v {
             Val::Lit(n) => Ok(self.terms.bv(width, n as u64)),
+            Val::Lits(all) => Ok(self.chosen(&all, width)),
             Val::Int { t, .. } if self.terms.width(t) == width => Ok(t),
             Val::Never => Ok(self.terms.bv(width, 0)),
             Val::Opaque(what) => refuse(line, what),
@@ -339,6 +373,7 @@ impl<'w> Eval<'w> {
     pub fn coerce(&mut self, v: Val, ty: &Ty, line: u32) -> Result<Val> {
         match (v, ty) {
             (Val::Lit(n), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.terms.bv(*w, n as u64) }),
+            (Val::Lits(all), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, *w) }),
             (Val::Array(parts), Ty::Array(elem, len)) => {
                 let shape = self.array_len(len)?;
                 let parts: Vec<Val> = parts.into_iter().map(|p| self.coerce(p, elem, line)).collect::<Result<_>>()?;
@@ -393,6 +428,10 @@ impl<'w> Eval<'w> {
                 let w = self.terms.width(*t);
                 Val::Int { signed: *signed, t: self.terms.bv(w, n as u64) }
             }
+            (Val::Int { signed, t }, Val::Lits(all)) => {
+                let w = self.terms.width(*t);
+                Val::Int { signed: *signed, t: self.chosen(&all, w) }
+            }
             (Val::Option { inner: old, .. }, Val::Option { some, inner }) => {
                 let inner = match *inner {
                     Val::Never => (**old).clone(),
@@ -407,6 +446,44 @@ impl<'w> Eval<'w> {
         }
     }
 
+    /// The literals that `v` may be, and when.
+    fn options(&mut self, v: Val) -> Vec<(T, i128)> {
+        match v {
+            Val::Lit(n) => vec![(self.terms.bool(true), n)],
+            Val::Lits(all) => all,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The literal whose conditions hold, as long as each fits every integer type: then no use can
+    /// give it a type in which it differs.
+    fn few(&mut self, all: Vec<(Vec<T>, i128)>, line: u32) -> Result<Val> {
+        let mut by: BTreeMap<i128, Vec<T>> = BTreeMap::new();
+        for (when, n) in all {
+            let when = self.terms.and(&when);
+            if self.terms.as_bool(when) != Some(false) {
+                by.entry(n).or_default().push(when);
+            }
+        }
+        if by.keys().any(|n| !(0..=i128::from(i8::MAX)).contains(n)) {
+            return refuse(line, UNWRITTEN);
+        }
+        let all: Vec<(T, i128)> = by.into_iter().map(|(n, when)| (self.terms.or(&when), n)).collect();
+        Ok(match all[..] {
+            [(_, n)] => Val::Lit(n),
+            _ => Val::Lits(all),
+        })
+    }
+
+    fn chosen(&mut self, all: &[(T, i128)], width: u32) -> T {
+        let mut out = self.terms.bv(width, all.last().map_or(0, |a| a.1 as u64));
+        for (when, n) in all.iter().rev().skip(1) {
+            let n = self.terms.bv(width, *n as u64);
+            out = self.terms.ite(*when, n, out);
+        }
+        out
+    }
+
     pub fn merge(&mut self, c: T, a: Val, b: Val, line: u32) -> Result<Val> {
         if let Some(c) = self.terms.as_bool(c) {
             return Ok(if c { a } else { b });
@@ -417,7 +494,22 @@ impl<'w> Eval<'w> {
             (Val::Opaque(what), _) | (_, Val::Opaque(what)) => Val::Opaque(what),
             (Val::Bool(a), Val::Bool(b)) => Val::Bool(self.terms.ite(c, a, b)),
             (Val::Lit(a), Val::Lit(b)) if a == b => Val::Lit(a),
-            (Val::Lit(_), Val::Lit(_)) => return refuse(line, "a value whose integer type is not written: annotate its `let`"),
+            (a @ (Val::Lit(_) | Val::Lits(_)), b @ (Val::Lit(_) | Val::Lits(_))) => {
+                let other = self.terms.not(c);
+                let (a, b) = (self.options(a), self.options(b));
+                let under = |c: T, all: Vec<(T, i128)>| all.into_iter().map(move |(when, n)| (vec![c, when], n));
+                self.few(under(c, a).chain(under(other, b)).collect(), line)?
+            }
+            (Val::Int { signed, t }, Val::Lits(all)) => {
+                let w = self.terms.width(t);
+                let u = self.chosen(&all, w);
+                Val::Int { signed, t: self.terms.ite(c, t, u) }
+            }
+            (Val::Lits(all), Val::Int { signed, t }) => {
+                let w = self.terms.width(t);
+                let u = self.chosen(&all, w);
+                Val::Int { signed, t: self.terms.ite(c, u, t) }
+            }
             (Val::Int { signed, t }, Val::Int { t: u, .. }) => Val::Int { signed, t: self.terms.ite(c, t, u) },
             (Val::Int { signed, t }, Val::Lit(n)) => {
                 let w = self.terms.width(t);
@@ -462,7 +554,13 @@ impl<'w> Eval<'w> {
         let mut out = BTreeMap::new();
         for (name, v) in a {
             let v = match b.remove(&name) {
-                Some(w) => self.merge(c, v, w, line)?,
+                Some(w) => {
+                    let v = self.merge(c, v, w, line)?;
+                    if vague(&v) {
+                        return refuse(line, UNWRITTEN);
+                    }
+                    v
+                }
                 None => v,
             };
             out.insert(name, v);
@@ -515,6 +613,9 @@ impl<'w> Eval<'w> {
     }
 
     fn write(&mut self, name: &str, v: Val, line: u32) -> Result<()> {
+        if vague(&v) {
+            return refuse(line, UNWRITTEN);
+        }
         if let Some(scope) = self.scopes.iter_mut().rev().find(|s| s.contains_key(name)) {
             scope.insert(name.to_owned(), v);
             return Ok(());
@@ -669,6 +770,15 @@ impl<'w> Eval<'w> {
             (Val::Never, _) | (_, Val::Never) => return Ok(Val::Never),
             (Val::Opaque(what), _) | (_, Val::Opaque(what)) => return refuse(line, what),
             (Val::Lit(x), Val::Lit(y)) => return self.literals(op, x, y, line),
+            (a @ (Val::Lit(_) | Val::Lits(_)), b @ (Val::Lit(_) | Val::Lits(_))) => return self.each(op, a, b, line),
+            (Val::Lits(all), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
+                let w = self.terms.width(t);
+                (Val::Int { signed, t: self.chosen(&all, w) }, Val::Int { signed, t })
+            }
+            (Val::Int { signed, t }, Val::Lits(all)) => {
+                let w = self.terms.width(t);
+                (Val::Int { signed, t }, Val::Int { signed, t: self.chosen(&all, w) })
+            }
             (Val::Lit(n), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
                 let w = self.terms.width(t);
                 (Val::Int { signed, t: self.terms.bv(w, n as u64) }, Val::Int { signed, t })
@@ -696,6 +806,22 @@ impl<'w> Eval<'w> {
             }
             _ => refuse(line, format!("`{op}` on these values")),
         }
+    }
+
+    /// `op` on every pair of the literals that the operands may be.
+    fn each(&mut self, op: &str, a: Val, b: Val, line: u32) -> Result<Val> {
+        let (a, b) = (self.options(a), self.options(b));
+        let (mut holds, mut numbers) = (Vec::new(), Vec::new());
+        for (p, x) in &a {
+            for (q, y) in &b {
+                match self.literals(op, *x, *y, line)? {
+                    Val::Bool(t) => holds.push(self.terms.and(&[*p, *q, t])),
+                    Val::Lit(n) => numbers.push((vec![*p, *q], n)),
+                    _ => return refuse(line, UNWRITTEN),
+                }
+            }
+        }
+        if numbers.is_empty() { Ok(Val::Bool(self.terms.or(&holds))) } else { self.few(numbers, line) }
     }
 
     fn literals(&mut self, op: &str, x: i128, y: i128, line: u32) -> Result<Val> {
@@ -834,6 +960,18 @@ impl<'w> Eval<'w> {
         Ok(match (a, b) {
             (Val::Bool(a), Val::Bool(b)) => self.terms.eq(a, b),
             (Val::Lit(a), Val::Lit(b)) => self.terms.bool(a == b),
+            (Val::Lits(all), v) | (v, Val::Lits(all)) => {
+                let v = match v {
+                    v @ (Val::Lit(_) | Val::Lits(_)) => self.each("==", Val::Lits(all), v, line)?,
+                    Val::Int { signed, t } => {
+                        let w = self.terms.width(t);
+                        let u = self.chosen(&all, w);
+                        return self.equal(Val::Int { signed, t }, Val::Int { signed, t: u }, line);
+                    }
+                    _ => return refuse(line, UNWRITTEN),
+                };
+                return self.truth(v, line);
+            }
             (Val::Int { t, .. }, Val::Lit(n)) | (Val::Lit(n), Val::Int { t, .. }) => {
                 let w = self.terms.width(t);
                 let n = self.terms.bv(w, n as u64);
@@ -1071,7 +1209,7 @@ impl<'w> Eval<'w> {
                 let v = self.expr(e)?;
                 let to = parse_ty(ty);
                 match (v, &to) {
-                    (Val::Lit(n), Ty::Int(..)) => self.coerce(Val::Lit(n), &to, line),
+                    (v @ (Val::Lit(_) | Val::Lits(_)), Ty::Int(..)) => self.coerce(v, &to, line),
                     (Val::Int { signed, t }, Ty::Int(w, s)) => Ok(Val::Int { signed: *s, t: self.terms.resize(t, *w, signed) }),
                     (Val::Bool(t), Ty::Int(w, s)) => {
                         let (one, zero) = (self.terms.bv(*w, 1), self.terms.bv(*w, 0));
@@ -1695,7 +1833,7 @@ impl<'w> Eval<'w> {
                 parts.push(if all { self.terms.implies(exists, v) } else { self.terms.and(&[exists, v]) });
             }
             self.depth = before + inner + usize::from(symbolic);
-            if self.depth > 2 && matches!(self.reading, Reading::Claim) {
+            if self.depth > 2 && !matches!(self.reading, Reading::Assume(_)) {
                 return refuse(line, "a claim that relates more than two processes of sets with a symbolic size");
             }
             return Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }));
@@ -1716,18 +1854,36 @@ impl<'w> Eval<'w> {
         }
         let Some(positive) = self.positive else { return refuse(line, "a quantifier whose polarity is unclear") };
         let skolem = match self.reading {
-            Reading::Claim => all == positive,
+            Reading::Claim(_) | Reading::Seen => all == positive,
             Reading::Assume(_) => all != positive,
         };
         let at: Vec<T> = if skolem {
-            vec![self.terms.fresh(var, Sort::Scalar(Scalar::Bv(w)))]
+            let kept = if self.seeking == 0 { self.again.pop_front() } else { None };
+            let member = kept.unwrap_or_else(|| self.terms.fresh(var, Sort::Scalar(Scalar::Bv(w))));
+            if self.seeking == 0 && !matches!(self.reading, Reading::Assume(_)) {
+                self.members.push(member);
+            }
+            vec![member]
         } else {
-            let Reading::Assume(known) = self.reading.clone() else {
-                return refuse(line, "an existential claim over a range whose bounds are not literal");
+            let known = match self.reading.clone() {
+                Reading::Assume(known) => known,
+                Reading::Claim(known) => {
+                    self.sought = true;
+                    known
+                }
+                Reading::Seen => (0..SEEN).map(|n| self.terms.bv(w, n)).collect(),
             };
             known.into_iter().map(|t| self.terms.resize(t, w, false)).collect()
         };
+        self.seeking += usize::from(!skolem);
         let (lt, le) = if signed { ("bvslt", "bvsle") } else { ("bvult", "bvule") };
+        if !skolem && matches!(self.reading, Reading::Seen) {
+            let most = self.terms.bv(w, SEEN);
+            let zero = self.terms.bv(w, 0);
+            let (low, high) = (self.terms.cmp(le, zero, lo), self.terms.cmp(lt, hi, most));
+            let all_tried = self.terms.and(&[low, high]);
+            parts.push(if all { all_tried } else { self.terms.not(all_tried) });
+        }
         for t in at {
             let above = self.terms.cmp(le, lo, t);
             let below = self.terms.cmp(if inclusive { le } else { lt }, t, hi);
@@ -1735,10 +1891,14 @@ impl<'w> Eval<'w> {
             self.path.push(inside);
             let v = self.applied(var, Val::Int { signed, t }, body, None);
             self.path.pop();
+            if v.is_err() {
+                self.seeking -= usize::from(!skolem);
+            }
             let v = v?;
             let v = self.truth(v, line)?;
             parts.push(if all { self.terms.implies(inside, v) } else { self.terms.and(&[inside, v]) });
         }
+        self.seeking -= usize::from(!skolem);
         Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
     }
 
@@ -1796,6 +1956,7 @@ impl<'w> Eval<'w> {
     }
 
     fn put_local(&mut self, name: &str, v: Val) {
+        let v = if vague(&v) { Val::Opaque(UNWRITTEN.into()) } else { v };
         if let Some(scope) = self.scopes.iter_mut().rev().find(|s| s.contains_key(name)) {
             scope.insert(name.to_owned(), v);
         } else if let Some(me) = self.me {

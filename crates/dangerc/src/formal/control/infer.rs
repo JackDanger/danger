@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
+use super::cover::Cover;
 use super::eval::{Eval, Kind, Reading, Site, State};
 use super::facts::{cell_choices, choices, view, Atom, Cells, Fact, Order, Reader, Row, View, Word};
 use super::saved::reduce::{self, Kept, Written};
@@ -23,7 +24,7 @@ use super::saved::written::{self, Names};
 use super::saved;
 use super::solver::{Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
-use super::syntax::Result as Parsed;
+use super::syntax::{expression, Result as Parsed};
 use super::term::{Env, Known, Memo, Scalar, Sort, Terms, Value, T};
 use crate::ast::Tokens;
 
@@ -59,6 +60,15 @@ fn all_instances(terms: &mut Terms, system: &System<'_>, view: &View, fact: &Fac
         }
     }
     Some(out)
+}
+
+/// What `fact` must show after a step, or of the initial state if nothing is `before`.
+fn shown(terms: &mut Terms, system: &System<'_>, before: Option<&View>, after: &View, fact: &Fact, fresh: &[T]) -> Option<Vec<T>> {
+    match (Cover::of(fact), before) {
+        (None, _) => all_instances(terms, system, after, fact, fresh),
+        (Some(cover), None) => Some(vec![cover.at(terms, system, after, fresh[0])?]),
+        (Some(cover), Some(before)) => Some(vec![cover.kept(terms, system, before, after, fresh[0])?]),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +112,11 @@ pub struct Case {
     pub before: Vec<Option<Vec<T>>>,
     pub after: Vec<Option<Vec<T>>>,
     pub claims: Vec<Option<T>>,
+    /// What a fact, or a goal, that counts says of the state after once it is shown.
+    pub counts: Vec<Option<T>>,
+    pub tallies: Vec<Option<T>>,
+    /// For each goal that counts, what stands for a fact that says more than it does.
+    pub implied: Vec<Option<T>>,
     /// The claims at the state before, as hypotheses.
     pub known: Vec<Option<T>>,
     /// The overflows inside the claims themselves that the case assumes away.
@@ -114,12 +129,16 @@ pub struct Case {
 struct Claim {
     holds: T,
     overflows: Vec<Site>,
+    /// The arbitrary members it speaks of, and whether it says that something exists in a range.
+    members: Vec<T>,
+    sought: bool,
 }
 
-fn claim(system: &System<'_>, terms: &mut Terms, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading) -> Parsed<Claim> {
+fn claim(system: &System<'_>, terms: &mut Terms, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, again: Vec<T>) -> Parsed<Claim> {
     let mut e = Eval::new(&system.world, terms, state.clone());
     e.old = old.cloned();
     e.reading = reading;
+    e.again = again.into();
     let v = e.tokens(goal.expr, goal.line)?;
     let holds = e.truth(v, goal.line)?;
     let (overflows, panics): (Vec<Site>, Vec<Site>) =
@@ -128,22 +147,33 @@ fn claim(system: &System<'_>, terms: &mut Terms, state: &State, old: Option<&Sta
     for s in panics {
         all.push(e.terms.not(s.when));
     }
-    Ok(Claim { holds: e.terms.and(&all), overflows })
+    let (members, sought) = (std::mem::take(&mut e.members), e.sought);
+    Ok(Claim { holds: e.terms.and(&all), overflows, members, sought })
 }
 
 /// Why `goal` says nothing about the states of `system`.
 pub fn meaning(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Result<(), String> {
     for state in [&system.state, &system.init] {
-        claim(system, terms, state, None, goal, Reading::Claim).map_err(|r| r.what)?;
+        claim(system, terms, state, None, goal, Reading::Claim(Vec::new()), Vec::new()).map_err(|r| r.what)?;
     }
-    claim(system, terms, &system.state, None, goal, Reading::Assume(Vec::new())).map(drop).map_err(|r| r.what)
+    claim(system, terms, &system.state, None, goal, Reading::Assume(Vec::new()), Vec::new()).map(drop).map_err(|r| r.what)
 }
 
 /// A real run to a state that contradicts `goal`, if a small one does.
 pub fn contradicted(system: &System<'_>, terms: &mut Terms, goal: &Goal<'_>) -> Option<Run> {
-    let says = claim(system, terms, &system.state, None, goal, Reading::Claim).ok()?;
+    let says = claim(system, terms, &system.state, None, goal, Reading::Seen, Vec::new()).ok()?;
     let bad = terms.not(says.holds);
     run::reach(terms, system, &Names::new(system), bad)
+}
+
+impl Case {
+    /// What fact `k` says of the state after, once it is shown.
+    pub fn says(&self, k: usize) -> &[T] {
+        match &self.counts[k] {
+            Some(count) => std::slice::from_ref(count),
+            None => self.after[k].as_deref().unwrap_or_default(),
+        }
+    }
 }
 
 pub struct Search<'s, 'a> {
@@ -153,6 +183,11 @@ pub struct Search<'s, 'a> {
     pub meter: &'s Meter,
     names: Names,
     pub solvers: Mutex<Vec<Solver>>,
+    /// The goals that say processes hold every number of a range.
+    covers: Vec<Option<Cover>>,
+    /// Whether a claim says that something exists in a range, so that the locals that name cells
+    /// matter even where the program no longer reads them.
+    seeks: bool,
     /// States of small real runs.
     reached: Vec<Env>,
 }
@@ -204,7 +239,13 @@ pub fn run(
     meter: &Meter,
 ) -> Result<(Outcome, Terms), Halt> {
     let names = Names::new(system);
-    let mut search = Search { system, terms, goals, meter, names, solvers: Mutex::new(Vec::new()), reached: Vec::new() };
+    let mut terms = terms;
+    let now = view(&terms, &system.state);
+    let covers = goals
+        .iter()
+        .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step).and_then(|e| Cover::stated(&mut terms, system, &now, &e)))
+        .collect();
+    let mut search = Search { system, terms, goals, meter, names, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new() };
     let outcome = search.go(overflow, plan, refuted.clone())?;
     Ok((outcome, search.terms))
 }
@@ -421,42 +462,70 @@ impl Search<'_, '_> {
                     given.push(self.terms.not(site.when));
                 }
             }
-            let (mut claims, mut spilled) = (Vec::new(), Vec::new());
-            for goal in self.goals {
+            let (before, after) = (view(&self.terms, &pre), view(&self.terms, &step.next));
+            let fresh = self.cells();
+            let implied = self.implied();
+            let mut stated = Vec::new();
+            for (g, goal) in self.goals.iter().enumerate() {
                 let old = (!goal.helper).then_some(&pre);
-                let c = self.stated_by(&step.next, old, goal)?;
-                claims.push(Some(self.exact(c, overflow, goal.helper, &mut given, &mut spilled)));
+                let mut c = self.stated_by(&step.next, old, goal, Reading::Claim(Vec::new()), Vec::new())?;
+                if let Some(kept) = self.covers[g].as_ref().and_then(|c| c.kept(&mut self.terms, system, &before, &after, fresh[0])) {
+                    c.holds = implied[g].map_or(kept, |implied| self.terms.or(&[kept, implied]));
+                }
+                stated.push(c);
             }
-            let mut roots: Vec<T> = claims.iter().flatten().copied().collect();
+            let mut roots: Vec<T> = stated.iter().map(|c| c.holds).collect();
+            roots.extend(stated.iter().flat_map(|c| &c.members));
             roots.extend(&given);
             for v in view(&self.terms, &step.next).arrays.values() {
                 roots.extend(words(v));
             }
             let mut at: Vec<T> = self.terms.indexes(&roots).into_iter().filter(|t| self.terms.width(*t) == 64).collect();
             at.extend(system.state.slots.iter().map(|s| s.index));
+            if stated.iter().any(|c| c.sought) {
+                at.extend(before.slots[step.slot].locals.values().filter(|(_, shape)| *shape == super::cover::LONG).map(|l| l.0));
+            }
             at.sort_unstable();
             at.dedup();
             at.truncate(40);
-            let fresh = self.cells();
             at.extend(&fresh);
             let mut known = Vec::new();
-            for goal in self.goals {
+            for (g, goal) in self.goals.iter().enumerate() {
+                let count = self.covers[g].as_ref().and_then(|c| c.bound(&mut self.terms, system, &before));
                 known.push(if goal.step {
                     None
                 } else {
-                    match claim(system, &mut self.terms, &pre, None, goal, Reading::Assume(at.clone())) {
-                        Ok(c) => Some(c.holds),
+                    match claim(system, &mut self.terms, &pre, None, goal, Reading::Assume(at.clone()), Vec::new()) {
+                        Ok(c) => Some(count.map_or(c.holds, |count| self.terms.and(&[c.holds, count]))),
                         Err(_) if goal.helper => None,
                         Err(refusal) => return Err(refusal.into()),
                     }
                 });
             }
-            let (before, after) = (view(&self.terms, &pre), view(&self.terms, &step.next));
+            if stated.iter().any(|c| c.sought) {
+                self.seeks = true;
+                let mut among: Vec<T> = self.terms.indexes(&known.iter().flatten().copied().collect::<Vec<T>>());
+                among.extend(&at);
+                among.sort_unstable();
+                among.dedup();
+                for (c, goal) in stated.iter_mut().zip(self.goals).filter(|(c, _)| c.sought) {
+                    let old = (!goal.helper).then_some(&pre);
+                    *c = self.stated_by(&step.next, old, goal, Reading::Claim(among.clone()), std::mem::take(&mut c.members))?;
+                }
+            }
+            let (mut claims, mut spilled) = (Vec::new(), Vec::new());
+            for (c, goal) in stated.into_iter().zip(self.goals) {
+                claims.push(Some(self.exact(c, overflow, goal.helper, &mut given, &mut spilled)));
+            }
+            let (counts, tallies) = self.counted(pool, &after, &implied);
             let terms = &mut self.terms;
             out.push(Case {
                 given,
                 before: pool.iter().map(|g| all_instances(terms, system, &before, g, &at)).collect(),
-                after: pool.iter().map(|g| all_instances(terms, system, &after, g, &fresh)).collect(),
+                after: pool.iter().map(|g| shown(terms, system, Some(&before), &after, g, &fresh)).collect(),
+                counts,
+                tallies,
+                implied,
                 claims,
                 known,
                 spilled,
@@ -467,11 +536,29 @@ impl Search<'_, '_> {
         Ok(out)
     }
 
+    fn implied(&mut self) -> Vec<Option<T>> {
+        let terms = &mut self.terms;
+        self.covers.iter().map(|c| c.as_ref().map(|_| terms.fresh("implied", super::term::BOOL))).collect()
+    }
+
+    /// What `cover` says after a step once it is shown: its count, and each goal that follows.
+    fn count(&mut self, cover: &Cover, after: &View, implied: &[Option<T>]) -> Option<T> {
+        let mut all = vec![cover.bound(&mut self.terms, self.system, after)?];
+        all.extend(self.covers.iter().zip(implied).filter(|(c, _)| c.as_ref().is_some_and(|c| cover.implies(c))).filter_map(|(_, t)| *t));
+        Some(self.terms.and(&all))
+    }
+
+    fn counted(&mut self, pool: &[Fact], after: &View, implied: &[Option<T>]) -> (Vec<Option<T>>, Vec<Option<T>>) {
+        let counts = pool.iter().map(|f| Cover::of(f).and_then(|c| self.count(c, after, implied))).collect();
+        let (terms, system) = (&mut self.terms, self.system);
+        (counts, self.covers.iter().map(|c| c.as_ref().and_then(|c| c.bound(terms, system, after))).collect())
+    }
+
     /// What `goal` says of `state`. A helper fact without a meaning there does not hold.
-    fn stated_by(&mut self, state: &State, old: Option<&State>, goal: &Goal<'_>) -> Result<Claim, Halt> {
-        match claim(self.system, &mut self.terms, state, old, goal, Reading::Claim) {
+    fn stated_by(&mut self, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, again: Vec<T>) -> Result<Claim, Halt> {
+        match claim(self.system, &mut self.terms, state, old, goal, reading, again) {
             Ok(c) => Ok(c),
-            Err(_) if goal.helper => Ok(Claim { holds: self.terms.bool(false), overflows: Vec::new() }),
+            Err(_) if goal.helper => Ok(Claim { holds: self.terms.bool(false), overflows: Vec::new(), members: Vec::new(), sought: false }),
             Err(refusal) => Err(refusal.into()),
         }
     }
@@ -504,17 +591,28 @@ impl Search<'_, '_> {
             claims.push(if goal.step {
                 None
             } else {
-                let c = self.stated_by(&system.init, None, goal)?;
+                let mut c = self.stated_by(&system.init, None, goal, Reading::Claim(Vec::new()), Vec::new())?;
+                if c.sought {
+                    let mut among = self.terms.indexes(&[c.holds]);
+                    among.extend(&c.members);
+                    among.extend([self.terms.bv(64, 0), self.terms.bv(64, 1)]);
+                    c = self.stated_by(&system.init, None, goal, Reading::Claim(among), c.members)?;
+                }
                 Some(self.exact(c, overflow, goal.helper, &mut given, &mut spilled))
             });
         }
         let after = view(&self.terms, &system.init);
         let fresh = self.cells();
+        let implied = vec![None; self.goals.len()];
+        let (counts, tallies) = self.counted(pool, &after, &implied);
         let terms = &mut self.terms;
         Ok(Case {
             given,
             before: vec![None; pool.len()],
-            after: pool.iter().map(|g| all_instances(terms, system, &after, g, &fresh)).collect(),
+            after: pool.iter().map(|g| shown(terms, system, None, &after, g, &fresh)).collect(),
+            counts,
+            tallies,
+            implied,
             claims,
             known: vec![None; self.goals.len()],
             spilled,
@@ -543,6 +641,14 @@ impl Search<'_, '_> {
         out.dedup();
         out.retain(|t| self.terms.as_bool(*t) != Some(true));
         out
+    }
+
+    /// What the facts that stand say of the state after, and with `all` the goals that count too.
+    /// No goal that counts may rest on those.
+    fn after(&self, case: &Case, alive: &[bool], proving: &[bool], all: bool) -> Vec<T> {
+        let facts = (0..alive.len()).filter(|k| alive[*k]).flat_map(|k| case.says(k).iter().copied());
+        let goals = case.tallies.iter().zip(proving).filter(|(_, proving)| all && **proving).filter_map(|(t, _)| *t);
+        facts.chain(goals).filter(|t| self.terms.as_bool(*t) != Some(true)).collect()
     }
 
     fn assume(&self, z3: &mut Solver, all: &[T], declared: &mut HashSet<T>) -> Result<(), Halt> {
@@ -692,12 +798,21 @@ impl Search<'_, '_> {
         for (n, case) in [start].into_iter().chain(cases).enumerate() {
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
             let mut hypotheses = self.hypotheses(case, case.given.clone(), alive, proving);
-            hypotheses.extend(self.wanted(case, alive).into_iter().map(|(_, t)| t));
+            hypotheses.extend(self.after(case, alive, proving, false));
+            let settled = self.after(case, alive, proving, true);
             z3.reset()?;
             let mut declared = HashSet::new();
             self.assume(&mut z3, &hypotheses, &mut declared)?;
-            for (g, goal) in self.goals.iter().enumerate() {
+            let mut order: Vec<usize> = (0..self.goals.len()).collect();
+            order.sort_by_key(|g| self.covers[*g].is_none());
+            let mut told = false;
+            for g in order {
+                let goal = &self.goals[g];
                 let Some(t) = case.claims[g] else { continue };
+                if !told && self.covers[g].is_none() {
+                    self.assume(&mut z3, &settled, &mut declared)?;
+                    told = true;
+                }
                 if !proving[g] || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
                 }
@@ -735,7 +850,7 @@ impl Search<'_, '_> {
                 };
                 let step = at[g].checked_sub(1).map(|k| &self.system.transitions[k]);
                 let mut hypotheses = self.hypotheses(case, case.given.clone(), alive, proving);
-                hypotheses.extend(self.wanted(case, alive).into_iter().map(|(_, t)| t));
+                hypotheses.extend(self.after(case, alive, proving, self.covers[*g].is_none()));
                 let system = self.system;
                 failure.stuck = stuck::explain(&mut z3, &mut self.terms, system, names, self.meter, &hypotheses, &case.given, claim, step)?;
                 failure.example = failure.stuck.as_ref().map(Stuck::text);

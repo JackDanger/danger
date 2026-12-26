@@ -202,15 +202,20 @@ fn grown<'k>(search: &Search<'_, '_>, z3: &mut Solver, kept: &'k Kept<'k>, from:
 fn assumed(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>) -> Vec<(Item, T)> {
     let case = need.case;
     let mut out: Vec<(Item, T)> = Vec::new();
+    let claim = matches!(need.owner, Some(Item::Goal(_)));
+    let told = matches!(need.owner, Some(Item::Goal(g)) if case.tallies[g].is_none());
     for item in from {
         match item {
             Item::Fact(k) => {
                 out.extend(case.before[*k].iter().flatten().map(|t| (*item, *t)));
-                if matches!(need.owner, Some(Item::Goal(_))) {
-                    out.extend(case.after[*k].iter().flatten().map(|t| (*item, *t)));
+                if claim {
+                    out.extend(case.says(*k).iter().map(|t| (*item, *t)));
                 }
             }
-            Item::Goal(g) => out.extend(case.known[*g].map(|t| (*item, t))),
+            Item::Goal(g) => {
+                out.extend(case.known[*g].map(|t| (*item, t)));
+                out.extend(case.tallies[*g].filter(|_| told).map(|t| (*item, t)));
+            }
         }
     }
     out.retain(|(_, t)| search.terms.as_bool(*t) != Some(true));

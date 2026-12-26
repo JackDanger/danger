@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use super::super::eval::{Kind, State};
+use super::super::eval::{Kind, Reading, State};
 use super::super::facts::{view, Row, View};
 use super::super::solver::Halt;
 use super::super::steps::Transition;
@@ -70,7 +70,7 @@ impl Search<'_, '_> {
         let system = self.system;
         let mut claims = Vec::new();
         for (g, goal) in self.goals.iter().enumerate().filter(|(_, g)| !g.step) {
-            let c = self.stated_by(&system.state, None, goal)?;
+            let c = self.stated_by(&system.state, None, goal, Reading::Seen, Vec::new())?;
             let mut either: Vec<T> = if goal.helper { Vec::new() } else { c.overflows.iter().map(|s| s.when).collect() };
             either.push(c.holds);
             claims.push((g, self.terms.or(&either)));

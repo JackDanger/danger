@@ -218,6 +218,11 @@ impl Kinds {
         self.arrays.get(&words).map(|k| self.top(k.0))
     }
 
+    /// The kind of the words that index an array.
+    pub fn index(&self, words: T) -> Option<usize> {
+        self.arrays.get(&words).map(|k| self.top(k.1))
+    }
+
     pub fn numbers(&self, kind: Option<usize>) -> Option<&BTreeSet<u64>> {
         kind.map(|k| &self.numbers[self.top(k)])
     }
@@ -286,6 +291,11 @@ impl Live {
                 return live;
             }
         }
+    }
+
+    /// Has `name` count as read wherever the process is.
+    pub fn keep(&mut self, slot: usize, name: &str) {
+        self.always[slot].insert(name.to_owned());
     }
 
     pub fn reads(&self, slot: usize, at: u64, name: &str) -> bool {
