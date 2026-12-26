@@ -78,7 +78,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("rand_chacha", &["0.9.0"]),
     ("rand_distr", &["0.6.0"]),
     ("rayon", &["1.12.0"]),
-    ("rayon-core", &["1.13.0"]),
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
     ("refinery-core", &["0.9.2"]),
     ("reqwest", &["0.12.28", "0.13.2", "0.13.3", "0.13.5"]),
@@ -4169,14 +4168,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "pub struct f16(u16);\nunsafe impl zerocopy::KnownLayout for f16 {}\nunsafe impl zerocopy::Immutable for f16 {}\nunsafe impl zerocopy::TryFromBytes for f16 {}\nunsafe impl zerocopy::FromZeros for f16 {}\nunsafe impl zerocopy::FromBytes for f16 {}\nunsafe impl zerocopy::IntoBytes for f16 {}",
             ),
         ],
-    },
-    CrateRewrite {
-        package: "rayon-core",
-        markers: &["let _: Box<Box<_>> = ManuallyDrop::into_inner(err);"],
-        replacements: &[(
-            "let _: Box<Box<_>> = ManuallyDrop::into_inner(err);",
-            "let _ = ManuallyDrop::into_inner(err);",
-        )],
     },
     CrateRewrite {
         package: "rand_distr",

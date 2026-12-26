@@ -15,6 +15,7 @@ use crate::checker::patterns::has_ref;
 use crate::checker::slices::Operand;
 use crate::checker::steps::{Rest, Step};
 use crate::{Error, Expr, ExprKind, PatternKind, Statement};
+use base::SmallVec;
 use syntax::Block;
 use types::{Head, Ty};
 
@@ -71,7 +72,7 @@ impl<'src> Checker<'src> {
     {
         match (source.written, source.pattern.kind()) {
             // A `ref` has to borrow the place itself, and not a coerced copy.
-            (Some(ty), _) if has_ref(source.pattern) => self.expr(
+            (Some(ty), _) if has_ref(source.pattern) || self.has_open_wide_origin(ty) => self.expr(
                 initial,
                 None,
                 Rest::LetPlace(begun, source, ty),
@@ -105,8 +106,77 @@ impl<'src> Checker<'src> {
         }
         ensures { Continues self.old.cx self.new.cx result }
     {
-        self.expect(self.cx.span(place), self.cx.ty(place), ty);
+        let found = self.cx.ty(place);
+        let ty = self.specialize_wide_origins(ty, found);
+        self.expect(self.cx.span(place), found, ty);
         self.let_after_value(begun, source, ty, Operand::sized(place))
+    }
+
+    fn has_open_wide_origin(&mut self, ty: Ty) -> bool
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let head = self.head(ty);
+        if let Head::Named(id) = head
+            && !self.cx.scope().forms_of(id).is_empty()
+            && let Some(&first) = self.cx.children(ty).first()
+            && matches!(self.head(first), Head::Unknown(_))
+        {
+            return true;
+        }
+        let children: SmallVec<Ty> = SmallVec::from_slice(self.cx.children(ty));
+        for &child in children.as_slice() {
+            if self.has_open_wide_origin(child) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn specialize_wide_origins(&mut self, expected: Ty, found: Ty) -> Ty
+        requires { HasTy self.old.cx expected × HasTy self.old.cx found }
+        ensures { Grows self.old.cx self.new.cx × HasTy self.new.cx result }
+    {
+        let exp_head = self.head(expected);
+        let fnd_head = self.head(found);
+        if let (Head::Named(exp_id), Head::Named(fnd_id)) = (exp_head, fnd_head) {
+            if exp_id != fnd_id
+                && self.cx.scope().origin_of(fnd_id) == exp_id
+                && let Some(&first) = self.cx.children(expected).first()
+                && matches!(self.head(first), Head::Unknown(_))
+            {
+                let unit = self.cx.tuple(&[]);
+                self.cx.unify(first, unit);
+                return found;
+            }
+            if exp_id == fnd_id {
+                let exp_children: SmallVec<Ty> = SmallVec::from_slice(self.cx.children(expected));
+                let fnd_children: SmallVec<Ty> = SmallVec::from_slice(self.cx.children(found));
+                if exp_children.len() == fnd_children.len() {
+                    let mut changed = false;
+                    let mut new_children: SmallVec<Ty> = SmallVec::new();
+                    let exp_slice = exp_children.as_slice();
+                    let fnd_slice = fnd_children.as_slice();
+                    for i in 0..exp_slice.len() {
+                        let next = self.specialize_wide_origins(exp_slice[i], fnd_slice[i]);
+                        if next != exp_slice[i] {
+                            changed = true;
+                        }
+                        new_children.push(next);
+                    }
+                    if changed {
+                        let lifetimes: SmallVec<types::Lifetime> =
+                            SmallVec::from_slice(self.cx.lifetimes(expected));
+                        return self.cx.make(
+                            exp_head,
+                            lifetimes.as_slice(),
+                            new_children.as_slice(),
+                        );
+                    }
+                }
+            }
+        }
+        expected
     }
 
     /// A shared reference is reborrowed unless its annotation names every lifetime.
