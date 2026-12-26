@@ -4337,7 +4337,11 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer<Item: Clone + Send>,",
-                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer<Item: Clone + Send>,\n    P::IntoIter: DoubleEndedIterator<Item = P::Item> + ExactSizeIterator,",
+                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer,\n    P::Item: Clone + Send,\n    P::IntoIter: DoubleEndedIterator<Item = P::Item> + ExactSizeIterator,",
+            ),
+            (
+                "    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,",
+                "    I: DoubleEndedIterator + ExactSizeIterator,\n    I::Item: Clone,",
             ),
         ],
     },
@@ -4358,12 +4362,16 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ("trait SseArray<S: SseNum>: Deref {", "trait SseArray<S: SseNum> {"),
             ("trait SseArrayMut<S: SseNum>: SseArray<S> + DerefMut {", "trait SseArrayMut<S: SseNum>: SseArray<S> {"),
             (
-                "AvxVector128::gather64_complex_avx2(",
-                "<A::VectorType as AvxVector256>::HalfVector::gather64_complex_avx2(",
+                "AvxVector128::gather64_complex_avx2(\n                input.as_ptr(),",
+                "<A::VectorType as AvxVector256>::HalfVector::gather64_complex_avx2(\n                input.as_ptr().cast(),",
             ),
             (
-                "AvxVector128::gather32_complex_avx2(",
-                "<A::VectorType as AvxVector256>::HalfVector::gather32_complex_avx2(",
+                "AvxVector128::gather64_complex_avx2(\r\n                input.as_ptr(),",
+                "<A::VectorType as AvxVector256>::HalfVector::gather64_complex_avx2(\r\n                input.as_ptr().cast(),",
+            ),
+            (
+                "AvxVector128::gather32_complex_avx2(input.as_ptr(),",
+                "<A::VectorType as AvxVector256>::HalfVector::gather32_complex_avx2(input.as_ptr().cast(),",
             ),
             (
                 "    fn construct_plan(",
@@ -4389,7 +4397,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "dyn_hash::hash_trait_object!(ExoticFact);",
-                "dyn_hash::hash_trait_object!(ExoticFact);\nimpl std::hash::Hash for Box<dyn ExoticFact> {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        dyn_hash::DynHash::dyn_hash(&**self, state);\n    }\n}",
+                "dyn_hash::hash_trait_object!(ExoticFact);\nimpl std::hash::Hash for Box<dyn ExoticFact> {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        dyn_hash::DynHash::dyn_hash(&**self, state);\n    }\n}\nimpl PartialEq for Box<dyn ExoticFact> {\n    fn eq(&self, other: &Self) -> bool {\n        crate::dyn_eq::DynEq::dyn_eq(&**self, crate::dyn_eq::DynEq::as_any(&**other))\n    }\n}\nimpl Eq for Box<dyn ExoticFact> {}",
             ),
         ],
     },
