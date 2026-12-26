@@ -1108,7 +1108,17 @@ impl Rewriter<'_> {
         self.expansions += 1;
         Ok(expander
             .expand(kind, &found.definition.name, self.expansions, attribute, item)?
-            .map(|text| if text.contains('\u{1e95}') { text.replace('\u{1e95}', "__zc_") } else { text }))
+            .map(|mut text| {
+                if text.contains('\u{1e95}') {
+                    text = text.replace('\u{1e95}', "__zc_");
+                }
+                if text.contains(":: zerocopy :: ident_id !") {
+                    text = text
+                        .replace(":: zerocopy :: ident_id ! ( 0 )", "0")
+                        .replace(":: zerocopy :: ident_id !", "zerocopy :: ident_id !");
+                }
+                text
+            }))
     }
 
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {

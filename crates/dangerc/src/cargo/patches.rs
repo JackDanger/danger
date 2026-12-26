@@ -4125,11 +4125,21 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "string-interner",
-        markers: &["ptr: NonNull<str>,"],
-        replacements: &[(
-            "#[derive(Debug)]\n#[repr(transparent)]\npub struct InternedStr {\n    ptr: NonNull<str>,\n}\n\nimpl InternedStr {\n    /// Creates a new interned string from the given `str`.\n    #[inline]\n    pub fn new(val: &str) -> Self {\n        InternedStr {\n            ptr: NonNull::from(val),\n        }\n    }\n\n    /// Returns a shared reference to the underlying string.\n    ///\n    /// # Safety\n    ///\n    /// The user has to make sure that no lifetime guarantees are invalidated.\n    #[inline]\n    pub(super) fn as_str(&self) -> &str {\n        // SAFETY: This is safe since we only ever operate on interned `str`\n        //         that are never moved around in memory to avoid danling\n        //         references.\n        unsafe { self.ptr.as_ref() }\n    }\n}",
-            "#[derive(Debug)]\npub struct InternedStr {\n    ptr: NonNull<u8>,\n    len: usize,\n}\n\nimpl InternedStr {\n    #[inline]\n    pub fn new(val: &str) -> Self {\n        InternedStr {\n            ptr: NonNull::new(val.as_ptr() as *mut u8).unwrap(),\n            len: val.len(),\n        }\n    }\n\n    #[inline]\n    pub(super) fn as_str(&self) -> &str {\n        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.ptr.as_ptr(), self.len)) }\n    }\n}",
-        )],
+        markers: &["ptr: NonNull<str>,", "T: Copy + Hash + AsRef<str> + for<'a> PartialEq<&'a str>,"],
+        replacements: &[
+            (
+                "#[derive(Debug)]\n#[repr(transparent)]\npub struct InternedStr {\n    ptr: NonNull<str>,\n}\n\nimpl InternedStr {\n    /// Creates a new interned string from the given `str`.\n    #[inline]\n    pub fn new(val: &str) -> Self {\n        InternedStr {\n            ptr: NonNull::from(val),\n        }\n    }\n\n    /// Returns a shared reference to the underlying string.\n    ///\n    /// # Safety\n    ///\n    /// The user has to make sure that no lifetime guarantees are invalidated.\n    #[inline]\n    pub(super) fn as_str(&self) -> &str {\n        // SAFETY: This is safe since we only ever operate on interned `str`\n        //         that are never moved around in memory to avoid danling\n        //         references.\n        unsafe { self.ptr.as_ref() }\n    }\n}",
+                "#[derive(Debug)]\npub struct InternedStr {\n    ptr: NonNull<u8>,\n    len: usize,\n}\n\nimpl InternedStr {\n    #[inline]\n    pub fn new(val: &str) -> Self {\n        InternedStr {\n            ptr: NonNull::new(val.as_ptr() as *mut u8).unwrap(),\n            len: val.len(),\n        }\n    }\n\n    #[inline]\n    pub(super) fn as_str(&self) -> &str {\n        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.ptr.as_ptr(), self.len)) }\n    }\n}",
+            ),
+            (
+                "T: Copy + Hash + AsRef<str> + for<'a> PartialEq<&'a str>,",
+                "T: Copy + Hash + AsRef<str>,",
+            ),
+            (
+                "string == unsafe { backend.resolve_unchecked(*symbol) }",
+                "string.as_ref() == unsafe { backend.resolve_unchecked(*symbol) }",
+            ),
+        ],
     },
     CrateRewrite {
         package: "tract-core",
