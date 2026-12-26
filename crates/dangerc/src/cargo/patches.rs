@@ -3457,8 +3457,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "output.slice_mut(slice_info.as_ref()).assign(&input);",
             "pub struct BaseDataShape<D, S>",
             "std::mem::transmute(Cow::Borrowed(c))",
-            "n.name != *prefix",
-            "n.name == *name",
             "<Graph<F, O>>::is_source(",
             "dyn_clone::clone_box(",
             "clone_box(*p)",
@@ -3528,8 +3526,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "std::mem::transmute(Cow::Borrowed(c))",
                 "std::mem::transmute::<Cow<'_, TVec<usize>>, Cow<'_, TVec<isize>>>(Cow::Borrowed(c))",
             ),
-            ("n.name != *prefix", "n.name.as_str() != prefix"),
-            ("n.name == *name", "n.name.as_str() == name"),
             (
                 "<Graph<F, O>>::is_source(",
                 "<Graph<F, O> as SpecialOps<F, O>>::is_source(",
