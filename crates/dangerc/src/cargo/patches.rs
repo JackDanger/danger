@@ -1174,6 +1174,19 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "icu_normalizer" => {
+            if out.contains("impl Uts46MapperBorrowed<'_> {")
+                && out.contains("pub fn map_normalize<'delegate, I: Iterator<Item = char> + 'delegate>(") {
+                out = out
+                    .replace("impl Uts46MapperBorrowed<'_> {", "impl<'a> Uts46MapperBorrowed<'a> {")
+                    .replace(
+                        "    pub fn map_normalize<'delegate, I: Iterator<Item = char> + 'delegate>(\n        &'delegate self,\n        iter: I,\n    ) -> impl Iterator<Item = char> + 'delegate {",
+                        "    pub fn map_normalize<'delegate, I: Iterator<Item = char> + 'delegate>(\n        &'delegate self,\n        iter: I,\n    ) -> crate::Composition<'a, I> {",
+                    )
+                    .replace(
+                        "    pub fn normalize_validate<'delegate, I: Iterator<Item = char> + 'delegate>(\n        &'delegate self,\n        iter: I,\n    ) -> impl Iterator<Item = char> + 'delegate {",
+                        "    pub fn normalize_validate<'delegate, I: Iterator<Item = char> + 'delegate>(\n        &'delegate self,\n        iter: I,\n    ) -> crate::Composition<'a, I> {",
+                    );
+            }
             if out.contains("const EMPTY_U16: &ZeroSlice<u16> = zeroslice![];") {
                 out = out
                     .replace(
