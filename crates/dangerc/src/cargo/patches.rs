@@ -34,6 +34,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("der", &["0.7.10"]),
     ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.10.7", "0.11.3"]),
+    ("dyn-clone", &["1.0.20"]),
     ("either", &["1.16.0", "1.19.0"]),
     ("erased-serde", &["0.4.10"]),
     ("flagset", &["0.4.7"]),
@@ -3888,6 +3889,14 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "core::mem::transmute::<*mut dyn CloneAny, *mut ($t)>(raw)",
             ),
         ],
+    },
+    CrateRewrite {
+        package: "dyn-clone",
+        markers: &["pub type Box<T> = alloc::boxed::Box<T>;"],
+        replacements: &[(
+            "pub type Box<T> = alloc::boxed::Box<T>;",
+            "pub use alloc::boxed::Box;",
+        )],
     },
     CrateRewrite {
         package: "tract-core",
