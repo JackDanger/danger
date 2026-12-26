@@ -8,7 +8,10 @@
 //! The matches here have no `..` and no `_`, so that a new construct does not compile until somebody
 //! decides. Add one to the list only with the random programs that have it.
 
-use crate::ast::{AuxGlobal, Mailbox, Op, Ordering, Place, Proc, Program, ReceiveArm, Rhs, RustItem, Shared, SharedKind, Stmt, StmtKind, Timeout, Tokens};
+use crate::ast::{
+    Action, AuxGlobal, Mailbox, Op, Ordering, Place, Proc, Program, Property, ReceiveArm, Refines, Rhs, RustItem, Shared, SharedKind, Spec, Stmt, StmtKind, Temporal, Timeout,
+    Tokens, Var,
+};
 use crate::backend::ExploreOutput;
 use crate::lexer::{lex, Kind, Token};
 use crate::Invocation;
@@ -114,10 +117,9 @@ fn uncovered(program: &Program) -> Option<String> {
         .or_else(|| variants.first().map(|v| format!("`variant {}`", v.name)))
         .or_else(|| transitions.first().map(|t| format!("`transition {}`", t.name)))
         .or_else(|| lemmas.first().map(|l| format!("`lemma {}`", l.name)))
-        .or_else(|| properties.first().map(|p| format!("the liveness property `{}`", p.name)))
-        .or_else(|| fairness.first().map(|f| format!("the `fair` at line {}", f.line)))
-        .or_else(|| specs.first().map(|s| format!("`spec {}`", s.name)))
-        .or_else(|| refinements.first().map(|r| format!("`refines {}`", r.spec)))
+        .or_else(|| fairness.iter().find(|f| f.member.is_some()).map(|f| format!("the `fair` at line {} for one member", f.line)))
+        .or_else(|| specs.iter().find_map(spec))
+        .or_else(|| together(&program.for_model()))
         .or_else(|| monitors.first().map(|m| format!("`monitor {}`", m.name)))
         .or_else(|| named(!models.is_empty(), "a `model` block"))
         .or_else(|| contracts.first().map(|c| format!("the contract `{}`", c.name)))
@@ -139,12 +141,86 @@ fn uncovered(program: &Program) -> Option<String> {
                 }
                 all.extend(own.iter());
             }
-            invariants.iter().find_map(|i| {
+            let claim = |name: &str, claimed: &Tokens| {
                 let mut names = all.clone();
-                names.extend(i.expr.windows(3).filter(|w| w[0].is("|") && w[2].is("|")).map(|w| &w[1].text));
-                stray(&i.expr, &names).map(|found| format!("{found} in `{}`", i.name))
-            })
+                names.extend(claimed.windows(3).filter(|w| w[0].is("|") && w[2].is("|")).map(|w| &w[1].text));
+                stray(claimed, &names).map(|found| format!("{found} in `{name}`"))
+            };
+            let live = |p: &Property| {
+                let Property { name, forall, formula } = p;
+                let one = |t: &Tokens| claim(name, t);
+                named(forall.is_some(), &format!("the `for` of `{name}`")).or_else(|| match formula {
+                    Temporal::LeadsTo { p, q } => one(p).or_else(|| one(q)),
+                    Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => one(p),
+                })
+            };
+            let maps = |r: &Refines| {
+                let Refines { spec, fields, line: _ } = r;
+                let whole = |to: &Tokens| matches!(to.as_slice(), [one] if one.is_ident());
+                named(!fields.iter().all(|(_, to)| whole(to)), &format!("what `refines {spec}` maps")).or_else(|| fields.iter().find_map(|(_, to)| claim(spec, to)))
+            };
+            invariants.iter().find_map(|i| claim(&i.name, &i.expr)).or_else(|| properties.iter().find_map(live)).or_else(|| refinements.iter().find_map(maps))
         })
+}
+
+/// A spec of one number, whose actions neither promise to happen nor claim anything.
+fn spec(spec: &Spec) -> Option<String> {
+    let Spec { name, vars, actions, invariants, properties } = spec;
+    let said = |what: &str| Some(format!("{what} `spec {name}`"));
+    let mut names = Names::default();
+    names.extend(vars.iter().map(|v| &v.name));
+    if !matches!(vars.as_slice(), [Var { name: _, ty, init }] if scalar(ty, init)) {
+        return said("the state of");
+    }
+    if !invariants.is_empty() || !properties.is_empty() {
+        return said("a claim in");
+    }
+    actions.iter().find_map(|Action { name, fair, params, guard, body }| {
+        if fair.is_some() {
+            return Some(format!("the `fair` of `{name}`"));
+        }
+        let mut names = names.clone();
+        let found = params.iter().find_map(|(_, among)| stray(among, &names));
+        names.extend(params.iter().map(|(param, _)| param));
+        found.or_else(|| stray(guard.as_ref()?, &names)).or_else(|| stray(body, &names)).map(|found| format!("{found} in `{name}`"))
+    })
+}
+
+/// What no random program has together: a lock or a mailbox beside anything that the programs of
+/// plain operations are for, and an ordering beside another strength or a claim about whole runs.
+fn together(program: &Program) -> Option<String> {
+    let (mut blocks, mut weak, mut strong, mut more) = (program.procs.iter().any(|p| p.mailbox.is_some()), None, false, None);
+    for p in &program.procs {
+        crate::ast::walk(&p.body, &mut |s| {
+            blocks |= matches!(s.kind, StmtKind::Lock { .. } | StmtKind::Receive { .. });
+            let Some(op) = s.op() else { return };
+            let said = |word: &str| format!("a `{word}` at line {}", s.line);
+            match op {
+                Op::Load { order: Ordering::SeqCst, until: None, .. } | Op::Store { order: Ordering::SeqCst, .. } => strong = true,
+                Op::Load { order: Ordering::SeqCst, until: Some(_), .. } => {
+                    strong = true;
+                    more.get_or_insert_with(|| said("load .. until"));
+                }
+                Op::Swap { order: Ordering::SeqCst, .. } | Op::Fetch { order: Ordering::SeqCst, .. } | Op::Cas { success: Ordering::SeqCst, .. } => {
+                    strong = true;
+                    more.get_or_insert_with(|| said("read-modify-write"));
+                }
+                Op::Load { order, .. } | Op::Store { order, .. } | Op::Swap { order, .. } | Op::Fetch { order, .. } | Op::Cas { success: order, .. } => {
+                    weak.get_or_insert_with(|| said(&format!("@{}", order.word())));
+                }
+                Op::Fence | Op::Choose(_) => {}
+            }
+        });
+    }
+    let runs = program.properties.first().map(|p| format!("the liveness property `{}`", p.name)).or_else(|| program.refinements.first().map(|r| format!("`refines {}`", r.spec)));
+    let unfair = program.procs.iter().find(|p| p.unfair).map(|p| format!("`unfair` of `{}`", p.name)).or_else(|| program.fairness.first().map(|f| format!("the `fair` at line {}", f.line)));
+    let whole = runs.or(unfair);
+    let beside = |what: Option<String>, other: &str| what.map(|what| format!("{what} beside {other}"));
+    if blocks {
+        return beside(weak.or(more).or(whole), "a lock or a mailbox");
+    }
+    weak.as_ref()?;
+    beside(whole, "a weak ordering").or_else(|| beside(weak.filter(|_| strong), "a sequentially consistent operation"))
 }
 
 /// The names that an expression may use, as it can neither call nor borrow them.
@@ -198,8 +274,8 @@ fn word(shared: &Shared) -> Option<String> {
 }
 
 fn process(p: &Proc, names: &mut Names) -> Option<String> {
-    let Proc { name, index, daemon: _, unfair, dormant, total, may_panic, mailbox, only: _, body, hot_states, line: _ } = p;
-    for (is, what) in [(*unfair, "unfair"), (*dormant, "dormant"), (*total, "total"), (*may_panic, "may_panic"), (!hot_states.is_empty(), "hot")] {
+    let Proc { name, index, daemon: _, unfair: _, dormant, total, may_panic, mailbox, only: _, body, hot_states, line: _ } = p;
+    for (is, what) in [(*dormant, "dormant"), (*total, "total"), (*may_panic, "may_panic"), (!hot_states.is_empty(), "hot")] {
         if is {
             return Some(format!("`{what}` of `{name}`"));
         }
@@ -242,13 +318,25 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
         StmtKind::Let { name, ty: _, mutable: _, aux: _, rhs: _ } => at(&format!("this `let {name}`")),
         StmtKind::Assign { name: _, op: Op::Choose(range) } => plain(range),
         StmtKind::Assign { name: _, op } | StmtKind::OpStmt(op) => match op {
-            Op::Load { place: Place { name: _, index: None }, order: Ordering::SeqCst, until: None } => None,
-            Op::Store { place: Place { name: _, index: None }, order: Ordering::SeqCst, value } => plain(value),
+            Op::Load { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::Acquire, until: None } => None,
+            Op::Load { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::Acquire, until: Some((name, cond)) } => {
+                let mut names = names.clone();
+                names.extend([name]);
+                stray(cond, &names).and_then(|found| at(&found))
+            }
+            Op::Store { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::Release, value } => plain(value),
+            Op::Swap { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::AcqRel, value }
+            | Op::Fetch { place: Place { name: _, index: None }, order: Ordering::SeqCst | Ordering::AcqRel, kind: _, value } => plain(value),
+            Op::Cas { place: Place { name: _, index: None }, success, failure, weak: false, old, new }
+                if matches!((success, failure), (Ordering::SeqCst, Ordering::SeqCst) | (Ordering::AcqRel, Ordering::Acquire)) =>
+            {
+                plain(old).or_else(|| plain(new))
+            }
             Op::Load { place, order, until } => at(&access("load", place, *order, if until.is_some() { " until" } else { "" })),
             Op::Store { place, order, value: _ } => at(&access("store", place, *order, "")),
             Op::Swap { place, order, value: _ } => at(&access("swap", place, *order, "")),
             Op::Fetch { place, order, kind: _, value: _ } => at(&access("fetch", place, *order, "")),
-            Op::Cas { place, success, failure: _, weak: _, old: _, new: _ } => at(&access("cas", place, *success, "")),
+            Op::Cas { place, success, failure: _, weak, old: _, new: _ } => at(&access(if *weak { "cas_weak" } else { "cas" }, place, *success, "")),
             Op::Fence => at("a `fence`"),
             Op::Choose(_) => at("a `choose` whose value nothing takes"),
         },
@@ -278,7 +366,8 @@ fn statement(s: &Stmt, names: &mut Names) -> Option<String> {
             if duration.is_some() { at("the duration of an `else`") } else { block(body, names) }
         }
         StmtKind::Aux(tokens) | StmtKind::Rust(tokens) => plain(tokens),
-        StmtKind::Label(_) | StmtKind::Pause | StmtKind::Break | StmtKind::Continue => None,
+        StmtKind::Pause => at("a `pause`"),
+        StmtKind::Label(_) | StmtKind::Break | StmtKind::Continue => None,
         StmtKind::If { cond, then, otherwise } => plain(cond).or_else(|| block(then, names)).or_else(|| block(otherwise.as_ref()?, names)),
         StmtKind::Loop { body } => block(body, names),
         StmtKind::Goto(_) => at("a `goto`"),
@@ -371,13 +460,42 @@ mod tests {
     }
 
     #[test]
+    fn plain_operations_are_covered_apart_from_locks_and_mailboxes() {
+        let plain = |modifier: &str, body: &str, more: &str| first_uncovered(&format!("shared x: u8 = 0;\naux g: u8 = 0;\nproc p {modifier} {{\n    let mut a: u8 = 0;\n    {body}\n}}\n{more}\n"));
+        let every = "a = load x until |v| v == 0; a = swap x = 1; a = fetch x += 1; cas x: 0 => a; store x = 2;";
+        let ordered = "a = load@acquire x until |v| v == 0; a = swap@acqrel x = 1; a = fetch@acqrel x += 1; cas@acqrel x: 0 => a; store@release x = 2;";
+        for (body, more) in [
+            (every, "property c: x == 0 leads_to p[0].done();\nfair strong p;"),
+            (every, "property c: eventually always (x == 0 || g == 1);"),
+            (every, "spec S { var v: u8 = 0; action s(w in 0..3) when v <= 1 { v = w; } }\nrefines S { v: x }"),
+            (ordered, "invariant c: x != 3;"),
+        ] {
+            assert_eq!(plain("", body, more), None, "{body}{more}");
+        }
+        assert_eq!(plain("unfair", every, "property c: always eventually x == 1;"), None);
+        for (modifier, body, more, what) in [
+            ("", ordered, "property c: eventually x == 1;", "the liveness property `c` beside a weak ordering"),
+            ("unfair", ordered, "", "`unfair` of `p` beside a weak ordering"),
+            ("", "store@release x = 1; a = load x;", "", "a `@release` at line 5 beside a sequentially consistent operation"),
+            ("", "a = load@relaxed x;", "", "`load@relaxed x`"),
+            ("", "cas_weak x: 0 => 1;", "", "`cas_weak x`"),
+            ("", "a = fetch@release x += 1;", "", "`fetch@release x`"),
+            ("", "a = 1;", "property c for i in 0..1: eventually p[i].done();", "the `for` of `c`"),
+            ("", "a = 1;", "spec S { var v: u8 = 0; action go() { v = 1; } }\nrefines S { v: x + 1 }", "what `refines S` maps"),
+        ] {
+            let found = plain(modifier, body, more).unwrap_or_else(|| panic!("{body}{more}"));
+            assert!(found.contains(what), "{body}{more}: {found}");
+        }
+    }
+
+    #[test]
     fn everything_else_is_refused_by_name() {
         for (body, more, what) in [
-            ("fetch x += 1;", "", "`fetch x` at line 9"),
-            ("cas x: 0 => 1;", "", "`cas x`"),
-            ("store@release x = 1;", "", "`store@release x`"),
-            ("a = load@relaxed x;", "", "`load@relaxed x`"),
-            ("load x until |n| n == 1;", "", "`load x until`"),
+            ("fetch x += 1;", "", "a `read-modify-write` at line 9 beside a lock or a mailbox"),
+            ("cas x: 0 => 1;", "", "a `read-modify-write`"),
+            ("store@release x = 1;", "", "a `@release` at line 9 beside a lock or a mailbox"),
+            ("a = load@relaxed x;", "", "`@relaxed`"),
+            ("load x until |n| n == 1;", "", "a `load .. until`"),
             ("let b: u8 = a;", "", "this `let b`"),
             ("a = a * 2;", "", "`*`"),
             ("a = a.max(1);", "", "`max`"),
@@ -402,18 +520,18 @@ mod tests {
             ("", "transition t: x <= next(x);", "`transition t`"),
             ("", "property live: x == 0 leads_to x == 1;", "`live`"),
             ("", "fair strong p;", "the `fair`"),
+            ("", "spec S { var v: u8 = 0; action go() { v = 1; } }\nrefines S { v: x }", "`refines S` beside a lock or a mailbox"),
+            ("", "spec S { var v: u8 = 0; fair action go() { v = 1; } }", "the `fair` of `go`"),
+            ("", "spec S { var v: u8 = 0; action go() { v = 0; } invariant i: v == 0; }", "a claim in `spec S`"),
+            ("", "spec S { var v: bool = false; action go() { v = true; } }", "the state of `spec S`"),
             ("", "invariant c: !sent(Msg::B);", "what was sent, received or waits in `c`"),
-            ("", "spec S { var v: u8 = 0; action go() { v = 1; } }", "`spec S`"),
         ] {
             let source = model(body, more);
             let Ok(program) = crate::parser::parse(lex(&source).unwrap()) else { panic!("{body}{more}: {:?}", crate::parser::parse(lex(&source).unwrap()).err()) };
             let found = uncovered(&program).unwrap_or_else(|| panic!("{body}{more}"));
             assert!(found.contains(what), "{body}{more}: {found}");
         }
-        for kind in ["unfair", "dormant"] {
-            let source = format!("{PLAIN}proc p {kind} {{ store x = 1; }}\n");
-            assert!(first_uncovered(&source).unwrap().contains(kind));
-        }
+        assert!(first_uncovered(&format!("{PLAIN}proc p dormant {{ store x = 1; }}\n")).unwrap().contains("dormant"));
     }
 
     #[test]

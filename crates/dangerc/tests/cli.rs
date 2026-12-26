@@ -2816,9 +2816,9 @@ fn a_mir_pass_does_not_stand_on_relaxed_accesses_that_race() {
     assert!(json.contains(r#""outcome":"refused","verdict":null,"states":99"#), "{json}");
     p.file("mixed.dg", &model("@release", "@relaxed"));
     assert_eq!(run("mixed.dg", &[]).0, Some(3));
-    p.file("release.dg", "shared x: u8 = 0; proc w { store@release x = 1; }");
+    p.file("release.dg", "shared x: u8 = 0; shared y: u8 = 0; proc w { store@release x = 1; store y = 1; }");
     let (code, text) = run("release.dg", &[]);
-    assert!(code == Some(3) && text.contains("`store@release x`"), "{text}");
+    assert!(code == Some(3) && text.contains("a `@release` at line 1 beside a sequentially consistent operation"), "{text}");
     p.file("plain.dg", "shared x: u8 = 0; proc w { store x = 1; }");
     let (code, text) = run("plain.dg", &[]);
     assert!(code == Some(0) && text.contains("RESULT: PASS"), "{text}");

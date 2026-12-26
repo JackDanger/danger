@@ -353,8 +353,8 @@ fn a_pass_of_the_mir_explorer_stands_only_for_what_was_compared() {
     let (pass, fail) = (host(&["RESULT: PASS, 6 states"], 0), host(&["INVARIANT VIOLATED: `c`", "RESULT: FAIL, 6 states"], 1));
     let compared = host(&[COMPARED, "RESULT: PASS, 6 states"], 0);
     let plain = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant c: x < 2;\n";
-    let adds = "shared x: u8 = 0;\nproc p { fetch x += 1; }\ninvariant c: x < 2;\n";
-    for (source, said, why) in [(plain, &pass, "has not passed the comparison"), (adds, &pass, "has not passed the comparison"), (adds, &compared, "`fetch x` at line 2 is not among")] {
+    let pauses = "shared x: u8 = 0;\nproc p { pause; store x = 1; }\ninvariant c: x < 2;\n";
+    for (source, said, why) in [(plain, &pass, "has not passed the comparison"), (pauses, &pass, "has not passed the comparison"), (pauses, &compared, "`pause` at line 2 is not among")] {
         for args in [&["check", "--explorer", "mir"][..], &["check", "--explorer", "mir", "--fine"]] {
             let run = p.with(source, args, &[("DANGER_BUILD_HOST", said)]);
             assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && !run.text.contains("RESULT: PASS") && run.text.contains(why), "{}", run.text);

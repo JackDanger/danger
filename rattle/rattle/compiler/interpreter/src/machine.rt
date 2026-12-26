@@ -128,8 +128,8 @@ pub(crate) enum Kind {
     /// A left mover, which joins the step before it, and after which the step takes no
     /// operation: an unlock.
     Moves,
-    /// `model::note` and `Word::word`, which record a local that a predicate reads: part of the step around it, under
-    /// every reduction.
+    /// `model::note` and `Word::word`, which record a local that a predicate reads, and `model::not_yet`: part of
+    /// the step around it, under every reduction.
     Notes,
     /// Nothing another process sees, such as `Pid::new`, `choose` or a held lock's data.
     Local,
@@ -143,7 +143,7 @@ impl Reduction {
             "operation" | "send" | "receive" | "lock" | "wait" | "open" | "is_open" | "finish"
             | "is_at" | "is_done" | "variable" => Kind::Operation,
             "leave" => Kind::Opens,
-            "note" | "word" => Kind::Notes,
+            "note" | "word" | "not_yet" => Kind::Notes,
             "drop" if self == Reduction::LeftMoversButUnlocks => Kind::Operation,
             "drop" => Kind::Moves,
             _ => Kind::Local,
@@ -550,6 +550,8 @@ impl<'a> Machine<'a> {
         world.me = me;
         world.sleepers.retain(|sleeper| sleeper.thread != me);
         world.received = None;
+        world.is_held = false;
+        world.ran = None;
         world.step_reads.clear();
         world.step_writes.clear();
         world.step_dirty = false;
@@ -621,6 +623,7 @@ impl<'a> Machine<'a> {
         let mut has_shown =
             is_in_danger_aux || is_in_danger && Reduction::LeftMovers.kind(self.danger_call(me)) == Kind::Notes;
         let mut has_run = false;
+        self.evaluator.world.ran = self.proc_name(me);
         loop {
             let Some(thread) = self.threads.get_mut(me) else {
                 return Ok(());
@@ -650,6 +653,9 @@ impl<'a> Machine<'a> {
             self.evaluator.world.choices.is_opaque_step =
                 is_in_opaque || is_in_danger_aux || is_in_danger_opaque || is_main || is_finishing;
             thread.step(self.program, &mut self.evaluator, self.max_call_depth)?;
+            if self.evaluator.world.is_held {
+                return Ok(());
+            }
             if let Some(spawned) = self.evaluator.types.take_spawned() {
                 self.evaluator.world.step_dirty = true;
                 self.start_spawned(spawned)?;
@@ -664,13 +670,16 @@ impl<'a> Machine<'a> {
             let was_in_danger = is_in_danger;
             let was_in_danger_aux = is_in_danger_aux;
             if frames_changed {
+                if self.evaluator.world.ran.is_none() {
+                    self.evaluator.world.ran = self.threads.get(me).and_then(|found| found.frames.last()).and_then(|frame| proc_in(frame.name()));
+                }
                 is_in_danger = self.is_in_danger(me);
                 is_in_danger_opaque = self.is_in_danger_opaque(me);
                 is_in_danger_aux = self.is_in_danger_aux(me);
                 is_in_opaque = self.is_inside(me, opaque);
                 is_in_splitting = self.is_inside(me, splitting);
                 is_main = ignores_main && me == 0 && !self.is_in_wait_for(me);
-                if ignores_main && me != 0 && is_in_danger && !has_acted && self.danger_call(me).ends_with("::finish") {
+                if ignores_main && me != 0 && is_in_danger && self.danger_call(me).ends_with("::finish") {
                     is_finishing = true;
                 }
             }
@@ -1096,12 +1105,12 @@ impl<'a> Machine<'a> {
 
     pub(crate) fn proc_name(&self, thread: ThreadId) -> Option<String> {
         let found = self.thread_ref(thread)?;
-        found.frames.iter().find_map(|frame| {
-            let name = frame.name();
-            let last = name.rsplit("::").next()?;
-            let proc = last.strip_prefix("proc_")?;
-            Some(String::from(proc.split('#').next().unwrap_or(proc)))
-        })
+        found.frames.iter().find_map(|frame| proc_in(frame.name()))
+    }
+
+    /// The proc whose code the last step ran, even if the step left it.
+    pub(crate) fn ran(&self) -> Option<&String> {
+        self.evaluator.world.ran.as_ref()
     }
 
     /// A thread as a report shows it: its number, and its proc's name if it runs one.
@@ -1300,6 +1309,11 @@ impl<'a> Machine<'a> {
         self.evaluator.world.received
     }
 
+    /// Whether the last step was a wait for what does not hold yet, which is no step at all.
+    pub(crate) fn is_held(&self) -> bool {
+        self.evaluator.world.is_held
+    }
+
     pub(crate) fn missed_boundaries(&self) -> u64 {
         self.missed_boundaries
     }
@@ -1394,6 +1408,23 @@ fn returned(value: &Value, choices: &mut Choices) -> Outcome {
             None => Outcome::ReturnedNonScalar,
         },
     }
+}
+
+/// How many values Danger's `model::choose` offers for a pick, where this is the call that asks.
+fn offered_by(function: &str, value: &Value) -> Option<usize> {
+    if function.split('#').next()? != "std::danger::model::offered" {
+        return None;
+    }
+    let Value::Int(IntTy::U64, count) = value else {
+        return None;
+    };
+    Some(count.clone().to_u64()? as usize)
+}
+
+/// The proc that the function with this path is the body of.
+fn proc_in(function: &str) -> Option<String> {
+    let proc = function.rsplit("::").next()?.strip_prefix("proc_")?;
+    Some(String::from(proc.split('#').next().unwrap_or(proc)))
 }
 
 /// The sender in what a call of Danger's `Mailboxes::receive` returned, `Some((sender, message))`.
@@ -1592,7 +1623,17 @@ impl<'a> Thread<'a> {
                 if let Some(sender) = self.frames.last().and_then(|returning| received_from(returning.name(), &value)) {
                     evaluator.world.received = Some(sender);
                 }
-                self.return_value(evaluator, value)
+                if self.frames.last().is_some_and(|returning| returning.name().split('#').next() == Some("std::danger::model::not_yet")) {
+                    evaluator.world.is_held = true;
+                }
+                let offered = self.frames.last().and_then(|returning| offered_by(returning.name(), &value));
+                match offered {
+                    Some(count) if 0 < count => {
+                        let picked = evaluator.world.choices.pick(count);
+                        self.return_value(evaluator, Value::usize(picked as u64))
+                    }
+                    _ => self.return_value(evaluator, value),
+                }
             }
         }
     }

@@ -268,9 +268,122 @@ pub fn label(name: &str) {
 }
 
 pub mod model {
+    use core::ops::Range;
     use core::sync::atomic::{AtomicU64, Ordering};
-    use crate::sync::OnceLock;
+    use crate::sync::{OnceLock, futex};
     use crate::vec::Vec;
+    use super::Mailboxes;
+
+    /// A model build's `choose`. Whoever runs the model picks: an exploration tries every value.
+    #[partial]
+    #[unconfined]
+    pub fn choose<T: TryFrom<u128> + TryInto<u128> + Copy>(range: Range<T>) -> T {
+        let mut low: u128 = range.start.try_into().ok().expect("choose: range start out of bounds");
+        let mut high: u128 = range.end.try_into().ok().expect("choose: range end out of bounds");
+        assert!(high > low, "choose over an empty range");
+        while high - low > 1024 {
+            let middle = low + (high - low) / 2;
+            if pick(2) == 0 {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        T::try_from(low + u128::from(pick((high - low) as u64))).ok().expect("choose: value out of bounds")
+    }
+
+    #[partial]
+    fn pick(count: u64) -> u64 {
+        if count == 1 { 0 } else { offered(count) % count }
+    }
+
+    /// The interpreter answers a call of this with a number below `count` in place of `count`.
+    fn offered(count: u64) -> u64 {
+        count
+    }
+
+    /// A wait calls this when what it waits for does not hold. The interpreter then takes back the
+    /// step, as one that the process cannot take yet.
+    pub fn not_yet() {}
+
+    /// What a process's mailbox allows beside keeping each sender's messages in order.
+    pub const UNORDERED: u8 = 1;
+    pub const LOSSY: u8 = 2;
+    pub const DUPLICATING: u8 = 4;
+
+    /// A model build's send: a `lossy` mailbox may drop the message. The queue lists the senders in
+    /// their order, so that two runs that differ only in who sent first reach one state.
+    #[partial]
+    #[unconfined]
+    pub fn send<M>(boxes: &Mailboxes<M>, network: u8, to: usize, from: usize, message: M) {
+        if network & LOSSY != 0 && choose(0u8..2) == 1 {
+            return;
+        }
+        deliver(boxes, to, from, message);
+    }
+
+    /// The sends of a model with a `duplicating` mailbox, which may keep two copies.
+    pub mod repeating {
+        use super::{DUPLICATING, LOSSY, Mailboxes, choose, deliver};
+
+        #[partial]
+        #[unconfined]
+        pub fn send<M: Clone>(boxes: &Mailboxes<M>, network: u8, to: usize, from: usize, message: M) {
+            let least: u8 = if network & LOSSY != 0 { 0 } else { 1 };
+            let most: u8 = if network & DUPLICATING != 0 { 2 } else { 1 };
+            let copies = if least == most { 1 } else { choose(least..most + 1) };
+            if copies == 2 {
+                deliver(boxes, to, from, message.clone());
+            }
+            if copies > 0 {
+                deliver(boxes, to, from, message);
+            }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn deliver<M>(boxes: &Mailboxes<M>, to: usize, from: usize, message: M) {
+        let (queue, sends) = &boxes.boxes[to];
+        {
+            let mut queue = queue.lock().unwrap();
+            let at = queue.iter().position(|(sender, _)| *sender > from).unwrap_or(queue.len());
+            queue.insert(at, (from, message));
+        }
+        sends.fetch_add(1, Ordering::Release);
+        futex::wake_all(sends);
+    }
+
+    /// A model build's receive: it takes any sender's first message that `wanted` accepts, or any
+    /// such message of an `unordered` mailbox. With `gives_up`, taking none is always possible.
+    #[partial]
+    #[unconfined]
+    pub fn receive<M, F: Fn(&M) -> bool>(boxes: &Mailboxes<M>, network: u8, me: usize, wanted: F, gives_up: bool) -> Option<(usize, M)> {
+        let (queue, sends) = &boxes.boxes[me];
+        loop {
+            let seen = sends.load(Ordering::Acquire);
+            {
+                let mut queue = queue.lock().unwrap();
+                let mut found: Vec<usize> = Vec::new();
+                let mut last: Option<usize> = None;
+                for (at, (sender, message)) in queue.iter().enumerate() {
+                    if (network & UNORDERED != 0 || last != Some(*sender)) && wanted(message) {
+                        found.push(at);
+                        last = Some(*sender);
+                    }
+                }
+                let ways = found.len() + if gives_up { 1 } else { 0 };
+                if ways > 0 {
+                    let pick = if ways == 1 { 0 } else { choose(0usize..ways) };
+                    return match found.get(pick) {
+                        Some(at) => queue.remove(*at),
+                        None => None,
+                    };
+                }
+            }
+            futex::wait(sends, seen);
+        }
+    }
 
     static CHECKER: OnceLock<fn() -> Option<&'static str>> = OnceLock::new();
 

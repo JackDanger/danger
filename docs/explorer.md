@@ -646,10 +646,15 @@ A failure that the MIR explorer reports is a real run. A pass is only as good as
 - **The toolchain passed a comparison.** `crates/dangerc/tests/mir_agrees.rs` runs random programs through
   the explorer and through a plain search of every run. An explorer that agreed on all of them names the
   version of its rules in its report. No released toolchain does, so none of their passes stand.
-- **The comparison covers the model.** Its programs have `u8` words, `Mutex<u8>` locks with `until`, `aux`
-  code, plain `load` and `store`, `choose(0..n)`, every kind of mailbox and invariants. Everything else,
-  such as `fetch`, `cas`, a weak ordering, a `fn`, a `spec`, a `lemma`, liveness or an explorer option other
-  than `--fine` and `--max-states`, is refused by name. `crates/dangerc/src/covered.rs` has the list.
+- **The comparison covers the model.** Every one of its programs has `u8` words, `aux` code and
+  `choose(0..n)`. Beside those, a program has one of these:
+  - `Mutex<u8>` locks with `until`, every kind of mailbox, `load`, `store` and invariants;
+  - `load`, `load .. until`, `store`, `swap`, `fetch` and `cas`, with an invariant, a liveness property under
+    each kind of fairness, or a `refines` of a one-number `spec`;
+  - the same operations with acquire and release alone, and an invariant.
+
+  A mixture of these, a `fn`, another type, a `lemma`, a `monitor` or an explorer option other than `--fine`
+  and `--max-states` is refused by name. `crates/dangerc/src/covered.rs` has the list.
 
 The `next:` line names the way to a verdict. That is `--explorer local` for a model that calls nothing
 outside its file. Otherwise, move what the claims are about into such a model.

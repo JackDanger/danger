@@ -10,6 +10,9 @@ mod faults;
 
 #[path = "../../tests/support/messages.rs"]
 mod messages;
+#[path = "../../tests/support/orders.rs"]
+#[allow(dead_code)]
+mod orders;
 #[path = "../../tests/support/telling.rs"]
 mod telling;
 #[path = "../../tests/support/regions.rs"]
@@ -586,9 +589,11 @@ fn no_builtin_claim_is_proved_beside_a_mailbox() {
 /// The programs that `mir_agrees` runs are what `covered` lists, except for claims about messages.
 #[test]
 fn a_pass_of_the_mir_explorer_can_stand_for_what_is_compared() {
-    let mut covered = [0; 2];
+    let mut covered = [0; 3];
     for seed in 0..400 {
-        let sources = [regions::Program::random(&mut Rng::new(seed)).source(), messages::Program::random(&mut Rng::new(seed), false).source()];
+        let mut rng = Rng::new(seed);
+        let orders = (0..50).find_map(|_| orders::Program::random(&mut rng, 1_500)).unwrap().0;
+        let sources = [regions::Program::random(&mut Rng::new(seed)).source(), messages::Program::random(&mut Rng::new(seed), false).source(), orders.source()];
         for (source, covered) in sources.iter().zip(&mut covered) {
             match crate::covered::first_uncovered(source) {
                 None => *covered += 1,

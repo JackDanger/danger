@@ -833,16 +833,16 @@ impl<'p> Explorer<'p> {
         Ok((truths, persists))
     }
 
-    /// Notes the proc the thread runs, if any, and whether `fair` names it.
+    /// Notes the proc that the thread's last step ran, if any, and whether `fair` names it.
     fn note_proc(&mut self, machine: &Machine<'p>, thread: ThreadId) {
         if thread >= 64 {
             return;
         }
-        let Some(name) = machine.proc_name(thread) else {
+        let Some(name) = machine.ran() else {
             return;
         };
         self.in_procs |= 1u64 << thread;
-        if self.exploration.fair.as_ref().is_none_or(|names| names.contains(&name)) {
+        if self.exploration.fair.as_ref().is_none_or(|names| names.contains(name)) {
             self.in_fair_procs |= 1u64 << thread;
         }
     }
@@ -902,10 +902,10 @@ impl<'p> Explorer<'p> {
             })
     }
 
-    /// Whether the thread runs a proc that `strong` names.
-    fn is_strong(&self, machine: &Machine<'p>, thread: ThreadId) -> bool {
+    /// Whether the last step ran a proc that `strong` names.
+    fn is_strong(&self, machine: &Machine<'p>) -> bool {
         !self.exploration.strong.is_empty()
-            && machine.proc_name(thread).is_some_and(|name| self.exploration.strong.contains(&name))
+            && machine.ran().is_some_and(|name| self.exploration.strong.contains(name))
     }
 
     /// The threads that wait with no timeout and run no daemon proc.
@@ -1022,7 +1022,7 @@ impl<'p> Explorer<'p> {
             ));
         }
         if exploration.ignores_main || self.reduction != Reduction::None {
-            lines.push(String::from("claims see what a process does between its operations"));
+            lines.push(String::from("this explorer runs models by version 1 of Danger's rules"));
         }
         if self.por_pruned > 0 {
             lines.push(format!(
@@ -1109,6 +1109,7 @@ impl<'p> Explorer<'p> {
                 _ => Vec::new(),
             };
             let mut explored_here: Vec<(ThreadId, Footprint)> = Vec::new();
+            let mut can_move = false;
             let mut extension: Vec<u32> = Vec::new();
             loop {
                 if use_por && extension.len() <= 1 && !runnable_here.is_empty() {
@@ -1117,6 +1118,7 @@ impl<'p> Explorer<'p> {
                         && parent_sleep.iter().any(|(s, _)| *s == tid)
                     {
                         self.por_pruned += 1;
+                        can_move = true;
                         if t_idx + 1 < runnable_here.len() {
                             extension = vec![(t_idx + 1) as u32];
                             continue;
@@ -1132,26 +1134,25 @@ impl<'p> Explorer<'p> {
                         self.replay(script, length, 1, None)
                     }
                 };
-                if reached.is_stuck && self.only_daemons_left(&reached.machine) {
-                    let mut machine = reached.machine;
-                    let script = if entry.is_some() { self.path(current) } else { prefix.clone() };
-                    if let Some(failure) = self.judge_end(&mut machine, current, script, Outcome::Exited(0)) {
+                if reached.is_stuck {
+                    can_move = true;
+                    if let Some(failure) = self.judge_stuck(reached, current) {
                         return failure;
                     }
-                    self.endings += 1;
-                    self.keep(machine, reached.is_shared);
                     break;
                 }
-                if reached.is_stuck {
-                    let why = if reached.machine.alive_count() > 0 {
-                        String::from("DEADLOCK: no thread can take a step")
-                    } else {
-                        String::from("every thread has ended")
-                    };
-                    let script = if entry.is_some() { self.path(current) } else { prefix };
-                    return (Verdict::Fail, self.counterexample(&why, script, Expect::Deadlock));
-                }
                 let next = next_extension(&reached.picks, &reached.counts, length);
+                if reached.machine.is_held() && reached.ending.is_none() {
+                    self.keep(reached.machine, reached.is_shared);
+                    match next {
+                        Some(more) => {
+                            extension = more;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                can_move = true;
                 self.transitions += 1;
                 let stepped = reached.machine.last_thread();
                 let mut child_sleep = Vec::new();
@@ -1202,7 +1203,7 @@ impl<'p> Explorer<'p> {
                     is_stale = reached.last_stale.is_some_and(|at| at >= length);
                     step_action = match (stepped, reached.machine.received()) {
                         (Some(thread), Some(sender)) => action(thread as u32, sender),
-                        (Some(thread), None) if self.is_strong(&reached.machine, thread) => {
+                        (Some(thread), None) if self.is_strong(&reached.machine) => {
                             action(thread as u32, WHOLE_THREAD)
                         }
                         _ => NO_ACTION,
@@ -1261,6 +1262,14 @@ impl<'p> Explorer<'p> {
                     None => break,
                 }
             }
+            if !can_move {
+                let script = self.path(current);
+                let length = script.len();
+                let reached = self.replay(script, length, 0, None);
+                if let Some(failure) = self.judge_stuck(reached, current) {
+                    return failure;
+                }
+            }
             if let Some(state) = entry {
                 let is_branch = self.nodes.len() >= before + 2 && !self.has_pinned_branch;
                 self.has_pinned_branch |= is_branch;
@@ -1300,6 +1309,53 @@ impl<'p> Explorer<'p> {
         (Verdict::Pass, report)
     }
 
+    /// Judges a state in which no thread can take a step: a run may end there if only daemons are left.
+    fn judge_stuck(&mut self, reached: Replayed<'p>, current: usize) -> Option<(Verdict, String)> {
+        let mut machine = reached.machine;
+        let script = self.path(current);
+        if self.only_daemons_left(&machine) {
+            let failure = self.judge_end(&mut machine, current, script, Outcome::Exited(0));
+            if failure.is_none() {
+                self.endings += 1;
+                self.keep(machine, reached.is_shared);
+            }
+            return failure;
+        }
+        let why = if machine.alive_count() > 0 {
+            String::from("DEADLOCK: no thread can take a step")
+        } else {
+            String::from("every thread has ended")
+        };
+        Some((Verdict::Fail, self.counterexample(&why, script, Expect::Deadlock)))
+    }
+
+    /// Whether some thread can take a step from where the machine is, which it leaves there.
+    fn can_move(&self, machine: &mut Machine<'p>) -> bool {
+        if machine.runnable().is_empty() {
+            return false;
+        }
+        let Ok(snapshot) = machine.snapshot() else {
+            return true;
+        };
+        let mut extension = Vec::new();
+        let mut found = false;
+        loop {
+            if machine.restore(&snapshot).is_err() {
+                return true;
+            }
+            machine.follow(extension, self.exploration.is_sequential);
+            let (ending, _) = run(machine, self.exploration, &self.splitting, self.reduction, 0, 1, None);
+            found |= ending.is_some() || !machine.is_held();
+            let next = machine.take_script().and_then(|script| next_extension(&script.picks, &script.counts, 0));
+            match next {
+                Some(more) if !found => extension = more,
+                _ => break,
+            }
+        }
+        let _ = machine.restore(&snapshot);
+        found
+    }
+
     /// Replays the script, judging the invariants after every step as the search does, and says
     /// how it ends. A script that doesn't fit the program says so.
     fn replay_only(&mut self, script: Vec<u32>) -> (Verdict, String) {
@@ -1336,13 +1392,13 @@ impl<'p> Explorer<'p> {
             ending = step.0;
             stuck = step.1;
         }
-        let reached = self.finish(machine, ending, stuck, steps, false);
+        let mut reached = self.finish(machine, ending, stuck, steps, false);
         if reached.has_diverged {
             text.push_str("  REPLAY DIVERGED: a pick in the script is out of range for this program\n");
             return (Verdict::Incomplete, text);
         }
         let blocked = self.blocked_at_end(&reached.machine);
-        let is_stuck = reached.machine.runnable().is_empty() && reached.machine.alive_count() > 0;
+        let is_stuck = reached.ending.is_none() && reached.machine.alive_count() > 0 && !self.can_move(&mut reached.machine);
         let ending = match (reached.ending, &violation) {
             (_, Some(why)) => why.clone(),
             (Some(outcome), _) if ends_well(outcome) && !blocked.is_empty() => format!(
@@ -1426,8 +1482,8 @@ impl<'p> Explorer<'p> {
             }
             Expect::Deadlock => {
                 reached.ending.is_none()
-                    && reached.machine.runnable().is_empty()
                     && reached.machine.alive_count() > 0
+                    && !self.can_move(&mut reached.machine)
             }
             Expect::Invariant(name) => {
                 reached.ending.is_none() && self.violates(&mut reached.machine, &name)

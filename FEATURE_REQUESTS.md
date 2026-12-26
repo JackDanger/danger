@@ -102,9 +102,13 @@ Where one does not hold yet, the gap is a request below.
   the test `mir_agrees` has no program without an answer for that reason.
 - **Let more passes of the MIR explorer stand.** `danger` refuses each one, as no released toolchain has
   passed the comparison in `crates/dangerc/tests/mir_agrees.rs`. After that, `crates/dangerc/src/covered.rs`
-  lists what stands: not `fetch`, `cas`, weak orderings, functions, `spec`, monitors, `lemma`, liveness, other
-  types than `u8`, or unwinding, which has no other checker. Done when the random programs have each of
-  them, 2,000 fresh ones end without a wrong pass, and the list names them.
+  lists what stands: not functions, monitors, `lemma`, other types than `u8`, liveness or `fetch` beside a lock
+  or a mailbox, orderings of mixed strength, or unwinding, which has no other checker. Done when the random
+  programs have each of them, 2,000 fresh ones end without a wrong pass, and the list names them.
+- **Read shared words in `aux` code in the MIR explorer.** `aux { assert!(x != 2); }` over `shared x: u8`
+  ends in ``nothing named `x` is in scope`` with `--explorer mir`, and the local checker runs it. The lowering
+  (`rattle/rattle/compiler/syntax/expand/src/danger/body.rt`) reads shared words only in claims. Done when the
+  comparison no longer refuses such programs, about one in nine of those with locks.
 - **Read claims about messages in the MIR explorer.** `sent(..)`, `received(..)`, `waiting(..)` and
   `forall M in sent` stop the lowering with "expected another token", so `examples/two_phase_commit.dg`
   and `examples/termination.dg` get no verdict from `--explorer mir`. Done when both do.
@@ -239,9 +243,10 @@ Where one does not hold yet, the gap is a request below.
 - **Read `server.seen` alike everywhere.** `danger prove` takes `server.seen` as the local of a set with
   one process, and `danger check` refuses it and asks for `server[0].seen`.
 - **Prove Paxos.** `examples/paxos.dg` with 23 lemmas about its messages spends the work limit at
-  three acceptors and two proposers. Every question the prover got to was settled. The steps of the
-  acceptor alone took more than half the limit. Done when agreement is proved for every number of
-  ballots, and the example has the lemmas.
+  three acceptors and two proposers. It is stuck at the acceptor's handlers: the solver does not settle
+  that `votes.iter().all(|(b, _, a)| *b <= acceptor[*a].promised)`, and that another value voted for at a
+  lower ballot can no longer win, survive them, and spends two thirds of the limit there. Done when
+  agreement is proved for every number of ballots, and the example has the lemmas.
 - **Prove what depends on the order of messages.** A proof lets messages in an ordered mailbox
   overtake each other. After `send A; send B` to a default mailbox, `check` settles that B is not
   received first, and `--prove` does not. Done when a proof knows which of two messages from one
