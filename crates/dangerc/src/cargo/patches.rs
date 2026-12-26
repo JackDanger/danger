@@ -43,7 +43,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("icu_normalizer", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_provider", &["2.1.1", "2.2.0", "2.3.1", "2.4.0"]),
-    ("image", &["0.25.10", "0.25.9"]),
     ("indexmap", &["1.9.3", "2.13.0", "2.14.0", "2.14.2"]),
     ("inventory", &["0.3.25"]),
     ("iri-string", &["0.7.10"]),
@@ -1366,14 +1365,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "unsafe { &*(\"\" as *const str as *const Self) }",
                         "__DgRef_DataMarkerAttributes { value: \"\" }",
                     );
-            }
-        }
-        "image" => {
-            if out.contains("let old_pixel = $image[($x, $y)];") {
-                out = out.replace(
-                    "let old_pixel = $image[($x, $y)];",
-                    "let old_pixel = *$image.get_pixel($x, $y);",
-                );
             }
         }
         "inventory" => {
