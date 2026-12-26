@@ -16,7 +16,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("anymap3", &["1.1.0"]),
     ("arrayvec", &["0.7.6", "0.7.8"]),
     ("axum", &["0.8.9"]),
-    ("axum-core", &["0.5.6"]),
     ("block-buffer", &["0.10.4"]),
     ("bstr", &["1.12.1", "1.13.1"]),
     ("bytemuck", &["1.25.2"]),
@@ -986,43 +985,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 out = out.replace(
                     "    let tower_service = make_service\n        .call(IncomingStream {\n            io: &io,\n            remote_addr,\n        })\n        .await",
                     "    let call_fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<S, Infallible>> + Send + '_>> = Box::pin(make_service.call(IncomingStream {\n        io: &io,\n        remote_addr,\n    }));\n    let tower_service = call_fut.await",
-                );
-            }
-        }
-        "axum-core" => {
-            if out.contains("all_the_tuples!(impl_from_request);") {
-                out = out.replace(
-                    "            fn from_request(req: Request, state: &S) -> impl Future<Output = Result<Self, Self::Rejection>> {\n                let (mut parts, body) = req.into_parts();\n\n                async move {\n                    $(\n                        let $ty = $ty::from_request_parts(&mut parts, state).await.map_err(|err| err.into_response())?;\n                    )*\n\n                    let req = Request::from_parts(parts, body);\n\n                    let $last = $last::from_request(req, state).await.map_err(|err| err.into_response())?;\n\n                    Ok(($($ty,)* $last,))\n                }\n            }",
-                    "            async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {\n                let (mut parts, body) = req.into_parts();\n                $(\n                    let $ty = $ty::from_request_parts(&mut parts, state).await.map_err(|err| err.into_response())?;\n                )*\n                let req = Request::from_parts(parts, body);\n                let $last = $last::from_request(req, state).await.map_err(|err| err.into_response())?;\n                Ok(($($ty,)* $last,))\n            }",
-                );
-            }
-            if out.contains("async move { Self::from_request_parts(&mut parts, state).await }") {
-                out = out.replace(
-                    "    fn from_request(\n        req: Request,\n        state: &S,\n    ) -> impl Future<Output = Result<Self, Self::Rejection>> {\n        let (mut parts, _) = req.into_parts();\n        async move { Self::from_request_parts(&mut parts, state).await }\n    }",
-                    "    async fn from_request(\n        req: Request,\n        state: &S,\n    ) -> Result<Self, Self::Rejection> {\n        let (mut parts, _) = req.into_parts();\n        Self::from_request_parts(&mut parts, state).await\n    }",
-                );
-            }
-            if out.contains("E::from_request(self, state)") && out.contains("extract_with_state") {
-                out = out
-                    .replace(
-                        "    fn extract_with_state<E, S, M>(\n        self,\n        state: &S,\n    ) -> impl Future<Output = Result<E, E::Rejection>> + Send\n    where\n        E: FromRequest<S, M> + 'static,\n        S: Send + Sync,\n    {\n        E::from_request(self, state)\n    }",
-                        "    async fn extract_with_state<E, S, M>(\n        self,\n        state: &S,\n    ) -> Result<E, E::Rejection>\n    where\n        E: FromRequest<S, M> + 'static,\n        S: Send + Sync,\n    {\n        E::from_request(self, state).await\n    }",
-                    )
-                    .replace(
-                        "    fn extract_parts<E>(&mut self) -> impl Future<Output = Result<E, E::Rejection>> + Send\n    where\n        E: FromRequestParts<()> + 'static,\n    {\n        self.extract_parts_with_state(&())\n    }",
-                        "    async fn extract_parts<E>(&mut self) -> Result<E, E::Rejection>\n    where\n        E: FromRequestParts<()> + 'static,\n    {\n        self.extract_parts_with_state(&()).await\n    }",
-                    );
-            }
-            if out.contains("impl RequestPartsExt for Parts {") {
-                out = out.replace(
-                    "    fn extract<E>(&mut self) -> impl Future<Output = Result<E, E::Rejection>> + Send\n    where\n        E: FromRequestParts<()> + 'static,\n    {\n        self.extract_with_state(&())\n    }",
-                    "    async fn extract<E>(&mut self) -> Result<E, E::Rejection>\n    where\n        E: FromRequestParts<()> + 'static,\n    {\n        self.extract_with_state(&()).await\n    }",
-                );
-            }
-            if out.contains("impl<S, T> FromRequestParts<S> for Option<T>") {
-                out = out.replace(
-                    "    fn from_request_parts(\n        parts: &mut Parts,\n        state: &S,\n    ) -> impl Future<Output = Result<Option<T>, Self::Rejection>> {\n        T::from_request_parts(parts, state)\n    }",
-                    "    async fn from_request_parts(\n        parts: &mut Parts,\n        state: &S,\n    ) -> Result<Option<T>, Self::Rejection> {\n        T::from_request_parts(parts, state).await\n    }",
                 );
             }
         }
@@ -3513,14 +3475,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         ],
     },
     CrateRewrite {
-        package: "tokio",
-        markers: &["let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();"],
-        replacements: &[(
-            "let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();",
-            "let levels = (0..NUM_LEVELS).map(Level::new).collect::<std::vec::Vec<_>>().into_boxed_slice();",
-        )],
-    },
-    CrateRewrite {
         package: "arrayvec",
         markers: &[
             "impl<T, const CAP: usize> PartialOrd for ArrayVec<T, CAP>",
@@ -4564,10 +4518,6 @@ fn nonstatic_typeid<T: ?Sized>() -> TypeId {
         assert!(libm_out.contains("type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>"));
         assert!(libm_out.contains("Self::SignedInt::from_unsigned(self.to_bits())"));
         assert_eq!(patch_table("libm", libm_out.clone()), libm_out);
-
-        let tokio = "let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();";
-        let tokio_out = patch_table("tokio", tokio.to_string());
-        assert!(tokio_out.contains("collect::<std::vec::Vec<_>>().into_boxed_slice()"));
 
         let redb = "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
         let redb_out = patch_table("redb", redb.to_string());
