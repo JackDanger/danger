@@ -3892,11 +3892,15 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "dyn-clone",
-        markers: &["pub type Box<T> = alloc::boxed::Box<T>;"],
+        markers: &["pub type Box<T> = alloc::boxed::Box<T>;", "$crate::clone_box(&**self)"],
         replacements: &[
             (
                 "pub type Box<T> = alloc::boxed::Box<T>;",
-                "pub use alloc::boxed::Box;",
+                "pub use alloc::boxed::Box;\n    #[doc(hidden)]\n    pub use crate::sealed::Private;",
+            ),
+            (
+                "$crate::clone_box(&**self)",
+                "{\n                    let mut fat_ptr = (&**self) as *const _;\n                    unsafe {\n                        let data_ptr = core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ();\n                        *data_ptr = $crate::DynClone::__clone_box(&**self, $crate::__private::Private);\n                        $crate::__private::Box::from_raw(fat_ptr as *mut _)\n                    }\n                }",
             ),
             (
                 "    impl Sealed for str {}\n    impl<T: Clone> Sealed for [T] {}",
