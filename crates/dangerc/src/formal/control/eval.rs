@@ -31,6 +31,7 @@ pub enum Ty {
 /// How many values of a range a claim about a reached state is tried at.
 const SEEN: u64 = 8;
 const INEXACT: &str = "a quantifier over a range whose bounds are not literals, or over a set with a symbolic size, where its value has to be exact";
+const MISTYPED: &str = "a value whose integer type is not the one declared for where it goes: annotate its `let`";
 pub const UNWRITTEN: &str = "a value whose integer type is not written: annotate its `let`";
 
 #[derive(Clone, Debug)]
@@ -273,6 +274,8 @@ pub struct Eval<'w> {
 }
 
 const UNROLL: usize = 512;
+/// How many values a choice may have whose integer type is not written.
+const UNTYPED: i128 = 32;
 
 pub fn parse_ty(text: &str) -> Ty {
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -580,6 +583,7 @@ impl<'w> Eval<'w> {
         match (v, ty) {
             (Val::Lit(n), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.terms.bv(*w, n as u64) }),
             (Val::Lits(all), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, *w) }),
+            (Val::Int { signed, t }, Ty::Int(w, declared)) if signed != *declared || self.terms.width(t) != *w => refuse(line, MISTYPED),
             (Val::Array(parts), Ty::Array(elem, len)) => {
                 let shape = self.array_len(len)?;
                 let parts: Vec<Val> = parts.into_iter().map(|p| self.coerce(p, elem, line)).collect::<Result<_>>()?;
@@ -616,6 +620,14 @@ impl<'w> Eval<'w> {
                 Ok(Val::Tuple(parts.into_iter().zip(tys).map(|(p, ty)| self.coerce(p, ty, line)).collect::<Result<_>>()?))
             }
             (v, _) => Ok(v),
+        }
+    }
+
+    /// Whether `v` is an integer of another type than `like`, which the program cannot mean.
+    fn mistyped(&self, like: &Val, v: &Val) -> bool {
+        match (like, v) {
+            (Val::Int { signed, t }, Val::Int { signed: other, t: u }) => signed != other || self.terms.width(*t) != self.terms.width(*u),
+            _ => false,
         }
     }
 
@@ -721,6 +733,7 @@ impl<'w> Eval<'w> {
                 let u = self.chosen(&all, w);
                 Val::Int { signed, t: self.terms.ite(c, u, t) }
             }
+            (a, b) if self.mistyped(&a, &b) => return refuse(line, MISTYPED),
             (Val::Int { signed, t }, Val::Int { t: u, .. }) => Val::Int { signed, t: self.terms.ite(c, t, u) },
             (Val::Int { signed, t }, Val::Lit(n)) => {
                 let w = self.terms.width(t);
@@ -904,7 +917,9 @@ impl<'w> Eval<'w> {
     }
 
     fn updated(&mut self, base: Val, steps: &[Step], v: Val, line: u32) -> Result<Val> {
-        let Some(step) = steps.first() else { return Ok(self.shaped(&base, v)) };
+        let Some(step) = steps.first() else {
+            return if self.mistyped(&base, &v) { refuse(line, MISTYPED) } else { Ok(self.shaped(&base, v)) };
+        };
         match (step, base) {
             (_, Val::Opaque(what)) => Ok(Val::Opaque(what)),
             (Step::Field(f), Val::Struct(name, mut fields)) => {
@@ -962,6 +977,9 @@ impl<'w> Eval<'w> {
             return Ok(());
         }
         let old = self.lookup(name, line)?;
+        if self.mistyped(&old, &v) {
+            return refuse(line, MISTYPED);
+        }
         let v = self.shaped(&old, v);
         self.write(name, v, line)
     }
@@ -1306,8 +1324,32 @@ impl<'w> Eval<'w> {
         })
     }
 
-    pub fn choose(&mut self, range: Val, line: u32) -> Result<Val> {
-        let Val::Range(lo, hi, inclusive) = range else { return refuse(line, "`choose` over something other than a range") };
+    /// Any value of `range`, of the type that is written for it. Rust takes the type of a range of
+    /// literals from where its value goes, so without one the value stays a choice of literals.
+    pub fn choose(&mut self, range: Val, ty: Option<&Ty>, line: u32) -> Result<Val> {
+        let Val::Range(mut lo, mut hi, inclusive) = range else { return refuse(line, "`choose` over something other than a range") };
+        if let (Val::Lit(a), Val::Lit(b)) = (&*lo, &*hi) {
+            let (a, b) = (*a, *b + i128::from(inclusive));
+            match ty {
+                Some(ty @ Ty::Int(..)) => (*lo, *hi) = (self.coerce(Val::Lit(a), ty, line)?, self.coerce(Val::Lit(b - i128::from(inclusive)), ty, line)?),
+                _ if a < 0 || b <= a || b - a > UNTYPED => {
+                    return refuse(line, "`choose` over literals whose integer type is not written: annotate its `let`");
+                }
+                _ => {
+                    let picked = self.terms.fresh("choice", Sort::Scalar(Scalar::Bv(64)));
+                    let all: Vec<(Vec<T>, i128)> = (a..b)
+                        .map(|n| {
+                            let at = self.terms.bv(64, n as u64);
+                            (vec![self.terms.eq(picked, at)], n)
+                        })
+                        .collect();
+                    let any: Vec<T> = all.iter().map(|(when, _)| when[0]).collect();
+                    let fact = self.terms.or(&any);
+                    self.facts.push(fact);
+                    return self.few(all, line);
+                }
+            }
+        }
         let (ty, lo, hi) = self.range(*lo, *hi, line)?;
         let picked = self.fresh(&ty, "choice");
         let Val::Int { signed, t } = picked else { unreachable!() };
@@ -1403,6 +1445,10 @@ impl<'w> Eval<'w> {
                     self.under(inside, true, |s| s.applied(var, Val::Int { signed: false, t: k }, body, Some(elem)))?;
                 }
                 Ok(Val::Words { elem: (**elem).clone(), len, words: self.terms.lambda(bound, item) })
+            }
+            (ExprKind::Call(name, args), Ty::Int(..)) if name == "__dg_choose" && args.len() == 1 => {
+                let range = self.expr(&args[0])?;
+                self.choose(range, Some(ty), e.line)
             }
             (ExprKind::If(cond, then, otherwise), _) => self.conditional(cond, then, otherwise.as_ref(), Some(ty), e.line),
             (ExprKind::Match(on, arms), _) => {
@@ -1657,7 +1703,7 @@ impl<'w> Eval<'w> {
             }
             ExprKind::Index(base, index) => {
                 let base = self.used(base)?;
-                let index = self.unsigned(|s| s.expr(index))?;
+                let index = self.unsigned(|s| s.typed(index, &Ty::Int(64, false)))?;
                 self.index(base, index, line)
             }
             ExprKind::If(cond, then, otherwise) => self.conditional(cond, then, otherwise.as_ref(), None, line),
@@ -2069,7 +2115,7 @@ impl<'w> Eval<'w> {
             }
             ("__dg_choose", [e]) => {
                 let range = self.expr(e)?;
-                return self.choose(range, line);
+                return self.choose(range, None, line);
             }
             _ => {}
         }
@@ -2383,8 +2429,9 @@ impl<'w> Eval<'w> {
             let b = b + u64::from(inclusive);
             if b.saturating_sub(a) <= 256 {
                 let (path, sure) = (self.path.len(), self.sure.len());
+                let untyped = matches!(&domain, Val::Range(lo, hi, _) if matches!((&**lo, &**hi), (Val::Lit(_), Val::Lit(_))));
                 for n in a..b {
-                    let v = Val::Int { signed, t: self.terms.bv(w, n) };
+                    let v = if untyped { Val::Lit(i128::from(n)) } else { Val::Int { signed, t: self.terms.bv(w, n) } };
                     let hazy = self.hazy;
                     let v = self.through(all, true, |s| s.applied(var, v, body, None)).and_then(|v| self.truth(v, line));
                     let Ok(v) = v else {
@@ -2554,7 +2601,7 @@ impl<'w> Eval<'w> {
                     (Rhs::Expr(e), None) => self.tokens(e, line)?,
                     (Rhs::Op(Op::Choose(range)), ty) => {
                         let range = self.tokens(range, line)?;
-                        let v = self.choose(range, line)?;
+                        let v = self.choose(range, ty.as_ref(), line)?;
                         match ty {
                             Some(ty) => self.coerce(v, ty, line)?,
                             None => v,
@@ -2574,7 +2621,11 @@ impl<'w> Eval<'w> {
             }
             StmtKind::Assign { name, op: Op::Choose(range) } => {
                 let range = self.tokens(range, line)?;
-                let v = self.choose(range, line)?;
+                let ty = match self.lookup(name, line)? {
+                    Val::Int { signed, t } => Some(Ty::Int(self.terms.width(t), signed)),
+                    _ => None,
+                };
+                let v = self.choose(range, ty.as_ref(), line)?;
                 self.set_local(name, v, line)
             }
             StmtKind::Aux(tokens) => self.ghost(self.world.sets.strip(tokens), None, line),

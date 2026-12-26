@@ -1318,3 +1318,30 @@ fn a_long_array_of_a_process_keeps_what_it_holds() {
         assert!(!proves(&source(body, claim), &[]), "{body}");
     }
 }
+
+#[test]
+fn a_choice_has_the_type_that_its_let_declares() {
+    if !live_z3() {
+        return;
+    }
+    let source = |body: &str| format!("shared a: i64 = 0; proc p {{ {body} }} invariant c: a == 0;");
+    for body in [
+        "let k: i64 = choose(0..3); if k - 1 < 0 { store a = 1; }",
+        "let k: i32 = choose(0..3); let j: i32 = 0 - k; if j < 0 { store a = 1; }",
+        "let k: i64 = choose(0..3); let m: i64 = !k; if m < 0 { store a = 1; }",
+        "let k: u8 = choose(0..3); let m: u64 = (!k) as u64; if m < 256 { store a = 1; }",
+        "let k: u8 = choose(1..3); if (k << 7) == 0 { store a = 1; }",
+        "let mut k: i64 = 5; k = choose(0..3); if k - 1 < 0 { store a = 1; }",
+        "let j = choose(0..3); if j - 1 < 0 { store a = 1; }",
+        "if choose(0..3) - 1 < 0 { store a = 1; }",
+    ] {
+        assert!(!proves(&source(body), &[]), "{body}");
+    }
+    for body in [
+        "let k: i64 = choose(0..3); if k - 1 > 1 { store a = 1; }",
+        "let k: i64 = choose(1..4); let m: i64 = load a; if m >= k { store a = 1; }",
+        "let k: u8 = choose(0..3); let v: [u8; 3] = [0, 0, 0]; if v[choose(0..3)] > k { store a = 1; }",
+    ] {
+        assert!(proves(&source(body), &[]), "{body}");
+    }
+}
