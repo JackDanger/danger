@@ -140,6 +140,7 @@ pub fn llvm_names(target: Target, rust: &str) -> Option<&'static [&'static str]>
         (Target::X86_64, "cmpxchg16b") => &["cx16"],
         (Target::X86_64, "lahfsahf") => &["sahf"],
         (Target::X86_64, "abm") => &["lzcnt", "popcnt"],
+        (Target::X86_64, "avx512f") => &["avx512f", "evex512"],
         (Target::X86_64, name) => X86_NAMES.iter().find(|known| **known == name).map(std::slice::from_ref)?,
         (Target::Aarch64, "fp16") => &["fullfp16"],
         (Target::Aarch64, "rcpc2") => &["rcpc-immo"],
