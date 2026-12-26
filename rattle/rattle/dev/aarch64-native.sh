@@ -23,7 +23,7 @@ qemu-x86_64 by a wrapper script.
 2. Cargo builds antt, its facade and those shims natively as libantt_facade.so: the image of the
    x86-64 bootstrap, as a shared library that libc loads.
 3. COMPILER's ARM64 back end links the MIR into a dynamic-PIE ELF that binds the shims from
-   libantt_facade.so, found through DT_RUNPATH $ORIGIN.
+   libantt_facade.so, found through DT_RUNPATH $ORIGIN, or on macOS from @loader_path/libantt_facade.dylib.
 
 With --link-for, COMPILER is a compiler of this checkout for any machine, and the script does only
 steps 1 and 3, for TARGET (aarch64-linux or arm64-macos). It writes build/aarch64-TARGET/rattle and
@@ -103,10 +103,12 @@ case "${link_for:-$host_os_arch}" in
   Linux-aarch64 | aarch64-linux)
     rattle_target=aarch64-linux
     facade_lib=libantt_facade.so
+    image=$facade_lib
     ;;
   Darwin-arm64 | arm64-macos)
     rattle_target=arm64-macos
     facade_lib=libantt_facade.dylib
+    image=@loader_path/$facade_lib
     ;;
   *)
     [ -z "$link_for" ] || { echo "error: --link-for takes aarch64-linux or arm64-macos (got $link_for)" >&2; exit 2; }
@@ -255,7 +257,7 @@ link_compiler() {
   mirs=$(for crate in $all; do echo "$out/$(name "$crate").mir"; done)
   ${RUN_UNDER:-} "$given" arm64-link --library-crates core,os,access,heap,global,alloc,std \
     --crate-name rattle --output "$out/rattle.link" --unproved "${target[@]}" \
-    --image "$out/$facade_lib" $mirs
+    --image "$image" $mirs
   require_plain_files "$out/rattle.link"
   chmod +x "$out/rattle.link"
   echo "Link took $((SECONDS - phase)) seconds"
