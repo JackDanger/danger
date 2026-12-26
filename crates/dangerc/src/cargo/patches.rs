@@ -3718,11 +3718,24 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "dyn-hash",
-        markers: &["$crate::__private::Send + $crate::__private::Sync + 'hash"],
-        replacements: &[(
-            "        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }",
-            "        impl<'hash, $($generics)*> $crate::__private::Hash for ::alloc::boxed::Box<dyn $($path)* + 'hash> where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(&**self, state);\n            }\n        }",
-        )],
+        markers: &[
+            "$crate::DynHash::dyn_hash(self, state);",
+            "pub use core::marker::{Send, Sync};",
+        ],
+        replacements: &[
+            (
+                "    pub use core::marker::{Send, Sync};",
+                "    pub use core::marker::{Send, Sync};\n    pub struct FnvHasher(u64);\n    impl FnvHasher {\n        pub fn new() -> Self { Self(0xcbf29ce484222325) }\n    }\n    impl core::hash::Hasher for FnvHasher {\n        fn finish(&self) -> u64 { self.0 }\n        fn write(&mut self, bytes: &[u8]) {\n            for &b in bytes { self.0 ^= b as u64; self.0 = self.0.wrapping_mul(0x100000001b3); }\n        }\n    }",
+            ),
+            (
+                "$crate::DynHash::dyn_hash(self, state);",
+                "let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));",
+            ),
+            (
+                "        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                let mut h = $crate::__private::FnvHasher::new(); $crate::DynHash::dyn_hash(self, &mut h); state.write_u64($crate::__private::Hasher::finish(&h));\n            }\n        }",
+                "",
+            ),
+        ],
     },
     CrateRewrite {
         package: "half",
@@ -3861,10 +3874,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "tract-data",
-        markers: &["impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}"],
+        markers: &["$crate::dyn_eq::DynEq::as_any(other)"],
         replacements: &[(
-            "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}",
-            "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}\n        impl<'a, 'eq> ::core::cmp::PartialEq for &'a (dyn $trait $($auto)* + 'eq) {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(*self, $crate::dyn_eq::DynEq::as_any(*other))\n            }\n        }\n        impl<'eq> ::core::cmp::PartialEq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(&**self, $crate::dyn_eq::DynEq::as_any(&**other))\n            }\n        }\n        impl<'eq> ::core::cmp::Eq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {}",
+            "$crate::dyn_eq::DynEq::as_any(other)",
+            "$crate::dyn_eq::DynEq::as_any(*other)",
         )],
     },
     CrateRewrite {
@@ -3879,13 +3892,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
             "dyn_clone::clone_box(&*self.format)",
             "dyn_clone::clone_box(self.values[0].exotic_fact())",
-            "impl Eq for dyn Lut {}",
         ],
         replacements: &[
-            (
-                "impl Eq for dyn Lut {}",
-                "impl Eq for dyn Lut {}\nimpl PartialEq for Box<dyn Lut> { fn eq(&self, other: &Self) -> bool { self.table() == other.table() } }",
-            ),
             (
                 "pub struct ScratchSpaceImpl<TI: LADatum> {",
                 "pub struct ScratchSpaceImpl<TI> {",
