@@ -462,6 +462,7 @@ impl Graph {
                 }
             }
         }
+        let asked = std::time::SystemTime::now();
         let mut command = Command::new("cargo");
         command
             .args(["metadata", "--format-version", "1", "--filter-platform", platform.triple, "--manifest-path"])
@@ -473,7 +474,7 @@ impl Graph {
         let text = run(&mut command, "cargo metadata")?;
         let metadata = Json::parse(&text).map_err(|e| format!("cannot read cargo metadata's output: {e}"))?;
         let graph = Graph::read(&metadata, manifest.clone(), platform)?;
-        write_cached_metadata(&cache_dir, &json_path, &stamp_path, &manifest, &metadata, &text);
+        write_cached_metadata(&cache_dir, &json_path, &stamp_path, &manifest, &metadata, &text, asked);
         Ok(graph)
     }
 
@@ -639,7 +640,15 @@ fn read_package(package: &Json) -> Result<Package, String> {
 }
 
 fn metadata_cache_id(manifest: &Path, selection: &Selection, platform: TargetPlatform) -> String {
-    let mut key = format!("meta-v1\n{}\n{}\n", manifest.display(), platform.triple);
+    let mut key = format!("meta-v2\n{}\n{}\n", manifest.display(), platform.triple);
+    let mut settings: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.starts_with("CARGO_") || name.starts_with("RUSTC") || matches!(&*name, "RUSTFLAGS" | "RUSTUP_TOOLCHAIN")
+        })
+        .collect();
+    settings.sort();
+    key.push_str(&format!("{settings:?}\n"));
     for arg in selection.arguments() {
         key.push_str(&arg);
         key.push('\n');
@@ -664,34 +673,53 @@ fn metadata_watched_files(manifest: &Path, metadata: Option<&Json>) -> Vec<PathB
             files.push(ws_root.join("Cargo.toml"));
             files.push(ws_root.join("Cargo.lock"));
         }
-        let members: std::collections::HashSet<&str> = meta
-            .get("workspace_members")
-            .array()
-            .iter()
-            .filter_map(|v| v.str())
-            .collect();
-        for pkg in meta.get("packages").array() {
-            if pkg.get("id").str().is_some_and(|id| members.contains(id)) {
-                let mp = pkg.get("manifest_path").text();
-                if !mp.is_empty() {
-                    files.push(PathBuf::from(mp));
-                }
-            }
-        }
+        files.extend(local_packages(meta).map(|dir| dir.join("Cargo.toml")));
     }
     files.sort();
     files.dedup();
     files
 }
 
+/// The directories of the packages whose sources can change: those that come from a path.
+fn local_packages(metadata: &Json) -> impl Iterator<Item = PathBuf> + '_ {
+    metadata
+        .get("packages")
+        .array()
+        .iter()
+        .filter(|package| package.get("source").str().is_none())
+        .filter_map(|package| Path::new(package.get("manifest_path").text()).parent().map(Path::to_path_buf))
+}
+
+/// The files of a package that Cargo makes targets of without being told.
+fn discovered_targets(package: &Path) -> String {
+    let mut found: Vec<String> =
+        ["build.rs", "src/lib.rs", "src/main.rs"].into_iter().filter(|f| package.join(f).is_file()).map(str::to_owned).collect();
+    for dir in ["src/bin", "examples", "tests", "benches"] {
+        for entry in std::fs::read_dir(package.join(dir)).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "rs") || path.join("main.rs").is_file() {
+                found.push(format!("{dir}/{}", entry.file_name().to_string_lossy()));
+            }
+        }
+    }
+    found.sort();
+    crate::cli::toolchain::sha256_bytes(found.join("\n").as_bytes())
+}
+
 fn read_cached_metadata(json_path: &Path, stamp_path: &Path) -> Option<String> {
     let stamp_text = std::fs::read_to_string(stamp_path).ok()?;
     let mut lines = stamp_text.lines();
-    if lines.next() != Some("meta-stamp-v1") {
+    if lines.next() != Some("meta-stamp-v2") {
         return None;
     }
     for line in lines {
         let (expected, path) = line.split_once('\t')?;
+        if let Some(expected) = expected.strip_prefix("targets ") {
+            if discovered_targets(Path::new(path)) != expected {
+                return None;
+            }
+            continue;
+        }
         let actual = crate::daemon::FileStamp::of(Path::new(path))
             .map(crate::daemon::FileStamp::encode)
             .unwrap_or_else(|| "-".into());
@@ -702,6 +730,7 @@ fn read_cached_metadata(json_path: &Path, stamp_path: &Path) -> Option<String> {
     std::fs::read_to_string(json_path).ok()
 }
 
+/// Keeps Cargo's answer, unless a file it read changed since it was asked.
 fn write_cached_metadata(
     cache_dir: &Path,
     json_path: &Path,
@@ -709,12 +738,19 @@ fn write_cached_metadata(
     manifest: &Path,
     metadata: &Json,
     text: &str,
+    asked: std::time::SystemTime,
 ) {
     if std::fs::create_dir_all(cache_dir).is_err() {
         return;
     }
-    let mut stamp = String::from("meta-stamp-v1\n");
+    let mut stamp = String::from("meta-stamp-v2\n");
+    for package in local_packages(metadata) {
+        stamp.push_str(&format!("targets {}\t{}\n", discovered_targets(&package), package.display()));
+    }
     for path in metadata_watched_files(manifest, Some(metadata)) {
+        if std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|changed| changed >= asked) {
+            return;
+        }
         let encoded = crate::daemon::FileStamp::of(&path)
             .map(crate::daemon::FileStamp::encode)
             .unwrap_or_else(|| "-".into());
@@ -733,9 +769,59 @@ fn write_cached_metadata(
 
 #[cfg(test)]
 mod tests {
-    use super::{has_lockfile, target_directory, Graph, TargetPlatform};
+    use super::{has_lockfile, metadata_cache_id, read_cached_metadata, target_directory, Graph, Selection, TargetPlatform};
     use crate::cargo::json::Json;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_metadata_cache_notices_whatever_changes_cargos_answer() {
+        let root = std::env::temp_dir().join(format!("danger-metadata-cache-{}", std::process::id()));
+        let write = |file: &str, text: &str| {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("app/Cargo.toml", "[workspace]\n[package]\nname='app'\nversion='0.1.0'\n[dependencies]\ndep={path='../dep'}\n");
+        write("app/src/main.rs", "fn main() {}");
+        write("app/build.rs", "fn main() {}");
+        write("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\n");
+        write("dep/src/lib.rs", "");
+        let manifest = root.join("app/Cargo.toml").canonicalize().unwrap();
+        let selection = Selection { offline: true, ..Selection::default() };
+        let platform = TargetPlatform::X86_64_LINUX;
+        let load = || Graph::load(&manifest, &root.join("work"), &selection, platform).unwrap();
+        let id = metadata_cache_id(&manifest, &selection, platform);
+        let kept = || {
+            let file = |kind: &str| root.join("work/metadata-cache").join(format!("{id}.{kind}"));
+            read_cached_metadata(&file("json"), &file("stamp")).is_some()
+        };
+        let package = |graph: &Graph, name: &str| graph.packages.values().find(|p| p.name == name).unwrap().clone();
+        let settle = || {
+            load();
+            load();
+            assert!(kept());
+        };
+        settle();
+        assert!(package(&load(), "app").has_build_script);
+        std::fs::remove_file(root.join("app/build.rs")).unwrap();
+        assert!(!kept() && !package(&load(), "app").has_build_script);
+        settle();
+        write("app/src/bin/other.rs", "fn main() {}");
+        assert!(!kept());
+        assert_eq!(package(&load(), "app").bins.len(), 2);
+        settle();
+        write("app/src/bin/third/main.rs", "fn main() {}");
+        assert!(!kept());
+        assert_eq!(package(&load(), "app").bins.len(), 3);
+        settle();
+        write("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.2.0'\n");
+        assert!(!kept());
+        assert_eq!(package(&load(), "dep").version, "0.2.0");
+        settle();
+        write("app/src/main.rs", "fn main() { println!(); }");
+        assert!(kept(), "an edit to a body changes nothing that Cargo reports");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn selects_platform_for_target_and_handles_lockfile_free_libs() {
