@@ -56,7 +56,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
     ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
-    ("phf_shared", &["0.11.3", "0.12.1", "0.13.1"]),
     ("ppv-lite86", &["0.2.21"]),
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rand_chacha", &["0.9.0"]),
@@ -1017,21 +1016,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("\n        + Index<Range<usize>>", "")
                     .replace("\n        + IndexMut<Range<usize>>", "");
             }
-            if out.contains("Self::cast_from_core(core::array::from_ref(r))") {
-                out = out
-                    .replace(
-                        "let len = slice\n            .len()\n            .checked_mul(U::USIZE)\n            .expect(\"slice len overflow\");",
-                        "let len = match slice.len().checked_mul(U::USIZE) {\n            Some(n) => n,\n            None => panic!(\"slice len overflow\"),\n        };",
-                    )
-                    .replace(
-                        "Self::cast_from_core(core::array::from_ref(r))",
-                        "unsafe { &*(r as *const T as *const Self) }",
-                    )
-                    .replace(
-                        "Self::cast_from_core_mut(core::array::from_mut(r))",
-                        "unsafe { &mut *(r as *mut T as *mut Self) }",
-                    );
-            }
             if out.contains("U: ArraySize<ArrayType<T> = [T; N]>") {
                 out = out
                     .replace(
@@ -1810,14 +1794,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("for callback in builder.callbacks {", "for callback in std::mem::take(&mut builder.callbacks) {");
             }
         }
-        "phf_shared" => {
-            if out.contains("impl_reflexive!(\n    str,\n    char,") {
-                out = out.replace(
-                    "impl_reflexive!(\n    str,\n    char,",
-                    "impl<'a> PhfBorrow<&'a str> for &'a str {\n    fn borrow(&self) -> &&'a str {\n        self\n    }\n}\n\nimpl_reflexive!(\n    str,\n    char,",
-                );
-            }
-        }
         "ppv-lite86" => {
             if out.contains("pub mod x86_64;") && out.contains("use self::generic as arch;") {
                 out = "#![no_std]\nmod soft;\nmod types;\npub use self::types::*;\npub mod generic;\nuse self::generic as arch;\npub use self::arch::{vec128_storage, vec256_storage, vec512_storage};\n".to_string();
@@ -2049,37 +2025,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "pub type DoNotRelyOnWhatThisIs = u128;",
                     "pub type DoNotRelyOnWhatThisIs = u64;",
                 );
-            }
-            if out.contains("pub const MINUTE: Self = Self::minutes(1);") {
-                out = out
-                    .replace("pub const MINUTE: Self = Self::minutes(1);", "pub const MINUTE: Self = Self::seconds(60);")
-                    .replace("pub const HOUR: Self = Self::hours(1);", "pub const HOUR: Self = Self::seconds(3_600);")
-                    .replace("pub const DAY: Self = Self::days(1);", "pub const DAY: Self = Self::seconds(86_400);")
-                    .replace("pub const WEEK: Self = Self::weeks(1);", "pub const WEEK: Self = Self::seconds(604_800);")
-                    .replace("pub const fn new(mut seconds: i64, mut nanoseconds: i32) -> Self {", "pub fn new(mut seconds: i64, mut nanoseconds: i32) -> Self {")
-                    .replace("pub const fn weeks(weeks: i64) -> Self {", "pub fn weeks(weeks: i64) -> Self {")
-                    .replace("pub const fn days(days: i64) -> Self {", "pub fn days(days: i64) -> Self {")
-                    .replace("pub const fn hours(hours: i64) -> Self {", "pub fn hours(hours: i64) -> Self {")
-                    .replace("pub const fn minutes(minutes: i64) -> Self {", "pub fn minutes(minutes: i64) -> Self {");
-            }
-            if out.contains("pub const fn to_offset(self, offset: UtcOffset) -> Self {") {
-                out = out
-                    .replace("pub const fn to_offset(self, offset: UtcOffset) -> Self {", "pub fn to_offset(self, offset: UtcOffset) -> Self {")
-                    .replace("pub const fn to_utc(self) -> UtcDateTime {", "pub fn to_utc(self) -> UtcDateTime {");
-            }
-            if out.contains("pub const fn to_offset(self, offset: UtcOffset) -> OffsetDateTime {") {
-                out = out.replace("pub const fn to_offset(self, offset: UtcOffset) -> OffsetDateTime {", "pub fn to_offset(self, offset: UtcOffset) -> OffsetDateTime {");
-            }
-            if out.contains("pub const fn next_occurrence(self, weekday: Weekday) -> Self {") {
-                out = out
-                    .replace("pub const fn next_occurrence(self, weekday: Weekday) -> Self {", "pub fn next_occurrence(self, weekday: Weekday) -> Self {")
-                    .replace("pub const fn prev_occurrence(self, weekday: Weekday) -> Self {", "pub fn prev_occurrence(self, weekday: Weekday) -> Self {")
-                    .replace("pub const fn nth_next_occurrence(self, weekday: Weekday, n: u8) -> Self {", "pub fn nth_next_occurrence(self, weekday: Weekday, n: u8) -> Self {")
-                    .replace("pub const fn nth_prev_occurrence(self, weekday: Weekday, n: u8) -> Self {", "pub fn nth_prev_occurrence(self, weekday: Weekday, n: u8) -> Self {")
-                    .replace("pub(crate) const fn checked_next_occurrence(", "pub(crate) fn checked_next_occurrence(")
-                    .replace("pub(crate) const fn checked_prev_occurrence(", "pub(crate) fn checked_prev_occurrence(")
-                    .replace("pub(crate) const fn checked_nth_next_occurrence(", "pub(crate) fn checked_nth_next_occurrence(")
-                    .replace("pub(crate) const fn checked_nth_prev_occurrence(", "pub(crate) fn checked_nth_prev_occurrence(");
             }
             if out.contains("validate_version!(VERSION);") {
                 out = out.replace("validate_version!(VERSION);", "debug_assert!(VERSION <= 2);");
@@ -3441,13 +3386,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "C: Consumer<I::Item>,",
             "impl<'r, I, OP, CA> ParallelIterator for UnzipB<'r, I, OP, CA>",
             "fn cool<'a, T>(fuse: &'a Fuse<'_>) -> impl Fn(&T) -> bool + 'a",
-            "let mut indices: Vec<_> = slice\n                    .par_iter_mut()",
         ],
         replacements: &[
-            (
-                "let mut indices: Vec<_> = slice\n                    .par_iter_mut()",
-                "let mut indices: Vec<_> = IterMut { slice }",
-            ),
             (
                 "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: Consumer<Vec<I::Item>>,",
                 "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: UnindexedConsumer<Self::Item>,",
