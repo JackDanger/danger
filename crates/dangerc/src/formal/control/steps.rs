@@ -133,7 +133,7 @@ impl<'a> Builder<'a> {
                     cur = self.step(cur, s, Head::None);
                     self.at[cur].label = Some(name.clone());
                 }
-                StmtKind::Lock { index: Some(_), .. } => return refuse(s.line, "an array of locks"),
+                StmtKind::Lock { index: Some(_), .. } => return refuse(s.line, "an array of locks, for which it needs a name for each lock"),
                 StmtKind::Lock { guard, lock, until, body, .. } => {
                     let head = Head::Lock { lock: lock.clone(), until: until.as_ref() };
                     self.guards.push((guard.clone(), lock.clone()));
@@ -891,7 +891,7 @@ fn initial(
     let mut e = Eval::new(world, terms, State { globals: BTreeMap::new(), slots });
     for s in &program.shared {
         let ty = match &s.kind {
-            SharedKind::Mutex { len: Some(_), .. } => return refuse(s.line, "an array of locks"),
+            SharedKind::Mutex { len: Some(_), .. } => return refuse(s.line, "an array of locks, for which it needs a name for each lock"),
             SharedKind::Mutex { inner, len: None } => parse_ty(&render(inner)),
             SharedKind::Atomic { prim } => parse_ty(prim),
             SharedKind::AtomicArray { prim, len } => Ty::Array(Box::new(parse_ty(prim)), render(len)),

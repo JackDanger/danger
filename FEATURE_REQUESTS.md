@@ -75,6 +75,9 @@ Where one does not hold yet, the gap is a request below.
   the memory model defines it.
 - **Try weaker orderings in `danger audit`.** It breaks everything except memory orderings, and only
   says that it skipped them.
+- **Change comparisons in `danger audit`.** A bank that refuses a transfer the account just covers (`>` for
+  `>=`) is still STRONG. Leaving out the outer of two nested locks can be called no difference, because
+  the inner block runs as one step.
 - **Audit large models.** 52 of 62 breaks in `postgres_lmgr` and 50 of 62 in `postgres_group` stay
   undecided within the memory bound. `postgres_releaseprocess` leaves 3 unless it gets
   `--max-states 1600000`. Done when plain `danger audit` decides every example.
@@ -215,6 +218,11 @@ Where one does not hold yet, the gap is a request below.
 - **Notice that a loop runs at least once.** `moments.rs` follows a `while` as if its condition could
   fail at once, so `examples/paxos.dg` gets steps it does not need: 6,855,668 states, not 4,725,817.
   Done when the count is back.
+- **Generate typed Rust in the nightly soundness runs.** Their random programs have no signed or narrow
+  integers from `choose`, no casts and no `&mut` parameters. Both false proofs found by hand on
+  2026-12-26 needed one of these. Compare `danger prove` and `danger check` claim by claim.
+- **Prove programs with an array of locks.** `bank: [Mutex<i64>; 3]` is refused, and the same bank with
+  three named locks is proved.
 - **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or
   a `&mut` parameter, is refused by name. So is `let (from, to) = if down { (high, low) } else { (low, high) };`,
   the natural way to write a transfer between two locks.

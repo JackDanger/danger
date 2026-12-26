@@ -43,7 +43,8 @@ The answer is in `claims[]`. Each claim has an `outcome`, a `reason` and what to
 - **Declare all shared data `shared`.** Files, the environment and a dependency's globals are invisible
   to the checker.
 - **Add a `variant` with a bug in it,** and `expect [bug] => violates CLAIM;`. A claim that has never
-  failed may be saying nothing.
+  failed may be saying nothing. `danger audit` doesn't change comparisons, so write a variant for each
+  decision that matters.
 - **Never weaken a claim to get a pass.** To leave a gap on purpose, write `accept CLAIM: "REASON";` and
   tell your user.
 - **Report the scope.** `the model's values` means only the sizes you checked. `given overflow` means

@@ -849,7 +849,11 @@ fn goals_alone(job: &Job<'_>, goals: &[Goal<'_>]) -> bool {
 /// What to say of a claim for which every attempt ended early.
 fn unsettled(job: &Job<'_>, goal: &Goal<'_>, reason: &str) -> Finding {
     let (analysis, kind) = if goal.step { ("transition", claims::Kind::Transition) } else { ("unbounded", claims::Kind::Invariant) };
-    let next = format!("find a fact that it needs and try it: {}", command::try_line(job.path, job.selected, job.model, &["FACT"]));
+    let next = if reason.starts_with("line ") {
+        "the prover cannot read that line, and no fact helps. Write it another way for the proof, or rely on `danger check`".to_owned()
+    } else {
+        format!("find a fact that it needs and try it: {}", command::try_line(job.path, job.selected, job.model, &["FACT"]))
+    };
     let finding = Finding::error(job.module, analysis, Some(goal.line), format!("`{}` is not proved: {reason}\n    next: {next}", goal.name));
     if job.program.lemmas.iter().any(|l| l.name == goal.name) {
         return finding;
