@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::ast::{walk, Program, RustItem};
 use crate::diag::{Error, Result};
-use crate::lexer::Token;
+use crate::lexer::{lex, Token};
 
 /// Types that nobody can change through a shared reference, if that holds for their arguments.
 const FIXED: &[&str] = &[
@@ -18,6 +18,11 @@ const FIXED: &[&str] = &[
 pub fn refuse(program: &Program) -> Result<()> {
     for item in &program.rust_items {
         scan(program, &item.body)?;
+        if let Some(source) = &item.module_source {
+            let line = item.body.first().map_or(0, |t| t.line);
+            let here = |e: Error| Error::at(line, format!("in `mod {}`: {}", item.name.as_deref().unwrap_or("_"), e.message));
+            scan(program, &lex(source).map_err(here)?).map_err(here)?;
+        }
     }
     let mut found = Ok(());
     for p in &program.procs {
@@ -35,19 +40,23 @@ pub fn refuse(program: &Program) -> Result<()> {
 fn scan(program: &Program, tokens: &[Token]) -> Result<()> {
     for (k, t) in tokens.iter().enumerate() {
         let next = |n: usize| tokens.get(k + n);
-        let changes = if t.is("thread_local") && next(1).is_some_and(|n| n.is("!")) {
+        let changes = if t.is("thread_local") {
             Some("a thread-local value")
+        } else if t.is("include") && next(1).is_some_and(|n| n.is("!")) {
+            Some("what `include!` brings in")
         } else if t.is("static") && next(1).is_some_and(|n| n.is("mut")) {
             Some("a `static mut`")
         } else if t.is("static") && next(2).is_some_and(|n| n.is(":")) {
             let ty = &tokens[k + 3..];
             let end = ty.iter().position(|t| t.is("=")).unwrap_or(ty.len());
             (!is_fixed(program, &ty[..end], &mut BTreeSet::new())).then_some("a `static` that can change")
+        } else if t.is("static") {
+            Some("a `static` that a macro writes")
         } else {
             None
         };
         if let Some(what) = changes {
-            return Err(Error::at(t.line, format!("{what} is state that this check cannot see: declare it `shared`")));
+            return Err(Error::at(t.line, format!("{what} may be state that this check cannot see: declare it `shared`")));
         }
     }
     Ok(())
@@ -110,12 +119,28 @@ mod tests {
             "struct Wrap<T>(T);\nstatic G: Wrap<Cell<u8>> = Wrap(Cell::new(0));",
             "static G: Unknown = Unknown;",
             "fn next() -> u8 { static N: AtomicU8 = AtomicU8::new(0); N.fetch_add(1, SeqCst) }",
+            "mod k { macro_rules! mk { ($n:ident) => { static $n: AtomicU8 = AtomicU8::new(0); } } mk!(M); }",
+            "fn cell() -> u8 { macro_rules! mk { ($n:ident) => { static $n: AtomicU8 = AtomicU8::new(0); } } mk!(M); 0 }",
+            "mod k { macro_rules! mk { ($($t:tt)*) => { $($t)* } } mk!(static M: AtomicU8 = AtomicU8::new(0);); }",
+            "mod k { macro_rules! mk { ($s:tt $n:ident) => { $s $n: AtomicU8 = AtomicU8::new(0); } } mk!(static M); }",
+            "mod k { macro_rules! mk { ($t:ty) => { static M: $t = <$t>::new(0); } } mk!(AtomicU8); }",
+            "mod k { include!(\"k.rs\"); }",
             "fn next() -> u8 { thread_local! { static N: Cell<u8> = Cell::new(0); } 0 }",
         ] {
             let why = refused(items, "").unwrap_or_else(|| panic!("{items}"));
             assert!(why.ends_with("declare it `shared`"), "{why}");
         }
         assert!(refused("", "{ static mut N: u8 = 0; }").is_some());
+    }
+
+    #[test]
+    fn a_module_in_a_file_of_its_own_is_read_too() {
+        let source = "mod gate;\nshared x: u8 = 0;\nproc p { store x = gate::get(); }\ninvariant c: x < 2;\n";
+        let mut program = crate::parser::parse(lex(source).unwrap()).unwrap();
+        for (text, fine) in [("static A: AtomicU8 = AtomicU8::new(0);", false), ("static T: [u8; 2] = [1, 2];", true), ("pub fn get() -> u8 { 1 }", true)] {
+            program.rust_items[0].module_source = Some(text.to_owned());
+            assert_eq!(refuse(&program).is_ok(), fine, "{text}");
+        }
     }
 
     #[test]

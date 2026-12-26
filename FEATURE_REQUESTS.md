@@ -95,6 +95,10 @@ Where one does not hold yet, the gap is a request below.
   it, and only `--explorer mir --fine` gives a verdict. An atomic `static` could count as `shared` state.
   Done when the local checker finds the failure in the test
   `state_that_only_rust_code_knows_is_never_passed_over` in place of refusing the program.
+- **Find hidden state while checking.** `hidden.rs` refuses a changeable `static` by its words, but files,
+  the environment, a dependency's statics and leaked pointers go unnoticed. Running the same step twice
+  from the same state and comparing the results would show them. The cost is not measured. Done when a
+  model whose step reads a counter in a file is refused, and small models check as fast as today.
 - **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
   and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
   run per bug there.
