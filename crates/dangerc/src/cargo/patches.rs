@@ -4318,16 +4318,16 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         markers: &["$crate::Downcast::into_any(self)"],
         replacements: &[
             (
-                "$crate::Downcast::into_any(self)",
-                "<Self as $crate::Downcast>::into_any(self)",
+                "Ok($crate::Downcast::into_any(self).downcast::<__T>().unwrap())",
+                "{ let ptr = (&*self as *const Self as *const ()) as *mut __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::boxed::Box::from_raw(ptr) }) }",
             ),
             (
-                "$crate::Downcast::into_any_rc(self)",
-                "<Self as $crate::Downcast>::into_any_rc(self)",
+                "Ok($crate::Downcast::into_any_rc(self).downcast::<__T>().unwrap())",
+                "{ let ptr = (&*self as *const Self as *const ()) as *const __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::rc::Rc::from_raw(ptr) }) }",
             ),
             (
-                "$crate::DowncastSync::into_any_arc(self)",
-                "<Self as $crate::DowncastSync>::into_any_arc(self)",
+                "Ok($crate::DowncastSync::into_any_arc(self).downcast::<__T>().unwrap())",
+                "{ let ptr = (&*self as *const Self as *const ()) as *const __T; ::core::mem::forget(self); Ok(unsafe { $crate::__alloc::sync::Arc::from_raw(ptr) }) }",
             ),
         ],
     },
@@ -4353,6 +4353,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "            folder = folder.consume_iter(slice.chunk_by(pred));",
                 "            folder = slice.consume_chunk_by(pred, folder);",
+            ),
+            (
+                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer<Item: Clone + Send>,",
+                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer,\n    P::Item: Clone + Send,",
             ),
             (
                 "    type IntoIter = IntersperseIter<P::IntoIter>;",
@@ -4433,11 +4437,11 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "dyn_hash::hash_trait_object!(ExoticFact);",
-                "dyn_hash::hash_trait_object!(ExoticFact);\nstruct ExoticHasher<'a, H>(&'a mut H);\nimpl<H: std::hash::Hasher> std::hash::Hasher for ExoticHasher<'_, H> {\n    fn finish(&self) -> u64 { self.0.finish() }\n    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n}\nimpl std::hash::Hash for Box<dyn ExoticFact> {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        dyn_hash::DynHash::dyn_hash(&**self, &mut ExoticHasher(state));\n    }\n}",
+                "dyn_hash::hash_trait_object!(ExoticFact);\nimpl std::hash::Hash for Box<dyn ExoticFact> {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        use std::hash::Hasher;\n        let mut h = std::collections::hash_map::DefaultHasher::new();\n        dyn_hash::DynHash::dyn_hash(&**self, &mut h);\n        state.write_u64(h.finish());\n    }\n}",
             ),
             (
                 "self.storage.dyn_hash(state);",
-                "struct StorageHasher<'a, H>(&'a mut H);\n            impl<H: std::hash::Hasher> std::hash::Hasher for StorageHasher<'_, H> {\n                fn finish(&self) -> u64 { self.0.finish() }\n                fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n            }\n            self.storage.dyn_hash(&mut StorageHasher(state));",
+                "let mut h = std::collections::hash_map::DefaultHasher::new();\n            self.storage.dyn_hash(&mut h);\n            state.write_u64(h.finish());",
             ),
         ],
     },
