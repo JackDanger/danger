@@ -19,8 +19,22 @@ echo stale > "$bazel_library/core/core.rti"
 echo stale > "$bazel_library/std/std.rti"
 cat > "$rattle" <<'SH'
 #!/usr/bin/env bash
-[[ $1 == --help ]] || exit 2
-echo '--library-crates --target TARGET'
+set -eu
+if [[ $1 == --help ]]; then
+  echo '--library-crates --target TARGET'
+  exit 0
+fi
+step=$1
+shift
+echo "$step $*" >> "$0.steps"
+while (( $# )); do
+  case "$1" in
+    --output|--codegen-output) echo "$step" > "$2"; shift ;;
+    --interface|--codegen-interface) [[ -s $2 ]] || exit 7; shift ;;
+    *.rtb|*.rtg) [[ -s $1 ]] || exit 7 ;;
+  esac
+  shift
+done
 SH
 cat > "$mir_llvm/library.sh" <<'SH'
 #!/usr/bin/env bash
@@ -38,9 +52,18 @@ chmod +x "$rattle" "$mir_llvm/library.sh"
   backend=rattle-o3
   build_mode=release
   source "$helper"
-  [[ ${named[0]} == "core=$sources/library/core/src/lib.rt" ]]
-  [[ ${#lib_flags[@]} == 14 && ! -d $MIR_CACHE ]]
-  [[ ${#target_flags[@]} == 0 ]]
+  # The back end's library is built once, and never taken from an unrelated Bazel build.
+  [[ $rattle_lib == "$MIR_CACHE"/*/release-rattle-o3-x86_64 ]]
+  [[ ${named[0]} == "core=$rattle_lib/core/core.rti" ]]
+  for crate in core std; do
+    for ext in rti rtc rtg rts; do [[ -s $rattle_lib/$crate/$crate.$ext ]]; done
+  done
+  [[ $(grep -c '^object -O3 .*--no-debug-assertions' "$rattle.steps") == 7 ]]
+  [[ ${#lib_flags[@]} == 14 && ${#target_flags[@]} == 0 ]]
+  built=$(wc -l < "$rattle.steps")
+  source "$helper"
+  [[ $(wc -l < "$rattle.steps") == "$built" ]]
+  [[ -z $(find "$MIR_CACHE" -name '*.lock' -print -quit) ]]
 )
 (
   backend=rattle
@@ -48,6 +71,7 @@ chmod +x "$rattle" "$mir_llvm/library.sh"
   uname() { echo Darwin; }
   source "$helper"
   [[ ${target_flags[*]} == '--target arm64-macos' ]]
+  [[ $rattle_lib == "$MIR_CACHE"/*/debug-rattle-aarch64 ]]
   backend=llvm
   source "$helper"
   [[ ${target_flags[*]} == '--target aarch64-linux' ]]
