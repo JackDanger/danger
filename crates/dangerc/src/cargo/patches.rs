@@ -4241,6 +4241,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         markers: &[
             "fn dyn_hash(&self, mut state: &mut dyn Hasher)",
             "$crate::__private::Send + $crate::__private::Sync + 'hash",
+            "pub use core::marker::{Send, Sync};",
         ],
         replacements: &[
             (
@@ -4248,8 +4249,12 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "struct DynHasher<'a>(&'a mut dyn Hasher);\nimpl Hasher for DynHasher<'_> {\n    fn finish(&self) -> u64 { self.0.finish() }\n    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n}\nimpl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, state: &mut dyn Hasher) {\n        Hash::hash(self, &mut DynHasher(state));\n    }\n}",
             ),
             (
+                "    pub use core::marker::{Send, Sync};",
+                "    pub use core::marker::{Send, Sync};\n    pub struct FnvHasher(u64);\n    impl FnvHasher {\n        pub fn new() -> Self { Self(0xcbf29ce484222325) }\n    }\n    impl core::hash::Hasher for FnvHasher {\n        fn finish(&self) -> u64 { self.0 }\n        fn write(&mut self, bytes: &[u8]) {\n            for &b in bytes { self.0 ^= b as u64; self.0 = self.0.wrapping_mul(0x100000001b3); }\n        }\n    }",
+            ),
+            (
                 "        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }",
-                "",
+                "        impl<'hash, $($generics)*> $crate::__private::Hash for ::alloc::boxed::Box<dyn $($path)* + 'hash> where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                let mut h = $crate::__private::FnvHasher::new();\n                $crate::DynHash::dyn_hash(&**self, &mut h);\n                state.write_u64($crate::__private::Hasher::finish(&h));\n            }\n        }",
             ),
         ],
     },
@@ -4481,7 +4486,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "tract-data",
         markers: &[
             "$crate::__eq_trait_object!($trait, + ::core::marker::Send);",
-            "dyn_hash::hash_trait_object!(ExoticFact);",
             "self.storage.dyn_hash(state);",
         ],
         replacements: &[
@@ -4492,10 +4496,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}",
                 "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}\n        impl<'a, 'eq> ::core::cmp::PartialEq for &'a (dyn $trait $($auto)* + 'eq) {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(*self, $crate::dyn_eq::DynEq::as_any(*other))\n            }\n        }\n        impl<'eq> ::core::cmp::PartialEq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(&**self, $crate::dyn_eq::DynEq::as_any(&**other))\n            }\n        }\n        impl<'eq> ::core::cmp::Eq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {}",
-            ),
-            (
-                "dyn_hash::hash_trait_object!(ExoticFact);",
-                "dyn_hash::hash_trait_object!(ExoticFact);\nimpl std::hash::Hash for Box<dyn ExoticFact> {\n    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {\n        use std::hash::Hasher;\n        let mut h = std::collections::hash_map::DefaultHasher::new();\n        dyn_hash::DynHash::dyn_hash(&**self, &mut h);\n        state.write_u64(h.finish());\n    }\n}",
             ),
             (
                 "self.storage.dyn_hash(state);",
@@ -4509,6 +4509,12 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "pub struct ScratchSpaceImpl<TI: LADatum> {",
             "pub enum FusedKerSpec<TI: Copy> {",
             "inventory::iter::<",
+            "pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {",
+            "    T: LADatum,",
+            "PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end }",
+            "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
+            "dyn_clone::clone_box(&*self.format)",
+            "dyn_clone::clone_box(self.values[0].exotic_fact())",
         ],
         replacements: &[
             (
@@ -4519,11 +4525,36 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "pub enum FusedKerSpec<TI: Copy> {",
                 "pub enum FusedKerSpec<TI> {",
             ),
+            (
+                "pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {",
+                "pub struct DynKernel<const MR: usize, const NR: usize, Acc> {",
+            ),
+            ("    T: LADatum,", "    T: LADatum + 'static,"),
             ("inventory::iter::<Routine>()", "inventory::iter::<Routine>.into_iter()"),
             ("inventory::iter::<Settled>()", "inventory::iter::<Settled>.into_iter()"),
             ("inventory::iter::<MmmExtractor>()", "inventory::iter::<MmmExtractor>.into_iter()"),
             ("inventory::iter::<MmmRoutine>()", "inventory::iter::<MmmRoutine>.into_iter()"),
             ("inventory::iter::<MmmTier>()", "inventory::iter::<MmmTier>.into_iter()"),
+            (
+                "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
+                "WeightType::BlockQuant(pbqf.bq.clone())",
+            ),
+            (
+                "dyn_clone::clone_box(&*self.format)",
+                "self.format.clone()",
+            ),
+            (
+                "PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end }",
+                "let mut fat_ptr: *mut (dyn BlockQuant + 'static) = bq as *const dyn BlockQuant as *mut (dyn BlockQuant + 'static); let bq = unsafe { *(core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(bq, dyn_clone::__private::Private); Box::from_raw(fat_ptr) }; PackedBlockQuantFormat { bq, r, zip, scales_at_end }",
+            ),
+            (
+                "dyn_clone::clone_box(self.values[0].exotic_fact())",
+                "{ let ef = self.values[0].exotic_fact(); let mut fat_ptr: *mut (dyn ExoticFact + 'static) = ef as *const dyn ExoticFact as *mut (dyn ExoticFact + 'static); unsafe { *(core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(ef, dyn_clone::__private::Private); Box::from_raw(fat_ptr) } }",
+            ),
+            (
+                "dyn_clone::clone_box(v.exotic_fact())",
+                "{ let ef = v.exotic_fact(); let mut fat_ptr: *mut (dyn ExoticFact + 'static) = ef as *const dyn ExoticFact as *mut (dyn ExoticFact + 'static); unsafe { *(core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(ef, dyn_clone::__private::Private); Box::from_raw(fat_ptr) } }",
+            ),
         ],
     },
     CrateRewrite {
