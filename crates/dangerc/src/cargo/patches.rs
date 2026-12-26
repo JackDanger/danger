@@ -2293,11 +2293,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tracing-subscriber" => {
-            if out.contains("macro_rules! filter_impl_body") || out.contains("macro_rules! layer_impl_body") {
-                out = out
-                    .replace("self.deref().", "(**self).")
-                    .replace("self.deref_mut().", "(**self).");
-            }
             if out.contains("impl<N, E, F, W> tracing_core::Subscriber for Subscriber<N, E, F, W>") {
                 out = out
                     .replace(
