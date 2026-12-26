@@ -2276,12 +2276,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "opentelemetry_sdk" => {
-            if out.contains("Arc::new(move |kv: &KeyValue| allowed.contains(&kv.key)) as Arc<_>") {
-                out = out.replace(
-                    "Arc::new(move |kv: &KeyValue| allowed.contains(&kv.key)) as Arc<_>",
-                    "Arc::new(move |kv: &KeyValue| allowed.contains(&kv.key)) as Arc<dyn Fn(&KeyValue) -> bool + Send + Sync>",
-                );
-            }
             if out.contains("builder.description,") && out.contains("builder.unit,") && out.contains("InstrumentKind::") {
                 out = out
                     .replace("\n        builder:", "\n        mut builder:")
