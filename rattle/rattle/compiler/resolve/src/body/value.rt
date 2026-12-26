@@ -233,7 +233,8 @@ impl<'a> BodyScope<'a> {
         ensures has { IfOk result (Has types.new.table) }
     {
         let end = path.segments().len().saturating_sub(1);
-        self.scope.type_path(types, path, end, Omitted::Inferred)
+        let resolved = self.scope.type_path(types, path, end, Omitted::Inferred)?;
+        Ok(self.wrap_unsized_owner(types, resolved))
     }
 
     fn last_member(
@@ -416,37 +417,72 @@ impl<'a> BodyScope<'a> {
             no_arguments(segment)?;
             return at(segment.name().span(), reference);
         }
-        if self.scope.settings().unsized_syntax
-            && let ItemKind::Type(def) = item.kind()
-            && !def.is_enum()
-            && def.is_transparent()
-            && let Some(variant) = def.variants().first()
-        {
-            let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
-            let ref_id = ItemId::root("core").child("slice").child("CustomDstRef");
-            if self.scope.items().find_known(ref_id).is_some() {
-                for field in variant.fields() {
-                    let fty = field.ty();
-                    if item.own_table().has(fty)
-                        && item.own_table().head_at(fty) == Head::Named(marker)
-                        && let Some(&elem_in_item) = item.own_table().children_at(fty).first()
-                    {
-                        let dst = self
-                            .scope
-                            .named_type(types, item, segment, Omitted::Inferred)?;
-                        let args = Arguments::of(types, dst);
-                        let elem = args.apply(types, item.own_table(), elem_in_item);
-                        return Ok(types.make(
-                            Head::Named(ref_id),
-                            &[Lifetime::Inferred],
-                            &[dst, elem],
-                        ));
+        let resolved = self
+            .scope
+            .named_type(types, item, segment, Omitted::Inferred)?;
+        Ok(self.wrap_unsized_owner(types, resolved))
+    }
+
+    fn wrap_unsized_owner(&mut self, types: &mut Inference, resolved: Ty) -> Ty
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table resolved }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { Has types.new.table result }
+    {
+        if let Head::Named(target_id) = types.head(resolved) {
+            if self.scope.definitions().forms.is_unsized(target_id)
+                && let Some(ref_id) = self
+                    .scope
+                    .definitions()
+                    .forms
+                    .find(target_id, crate::resolver::Shape::Reference)
+                && let Ok(ref_item) = self.scope.item(ref_id)
+            {
+                let mut lifetimes = SmallVec::new();
+                lifetimes.push(Lifetime::Inferred);
+                lifetimes.extend_from_slice(types.lifetimes(resolved));
+                let children = SmallVec::from_slice(types.children(resolved));
+                if ref_item.generics().lifetimes().len() == lifetimes.len()
+                    && ref_item.generics().parameters().len() == children.len()
+                {
+                    return types.make(
+                        Head::Named(ref_item.id()),
+                        lifetimes.as_slice(),
+                        children.as_slice(),
+                    );
+                }
+            }
+            if self.scope.settings().unsized_syntax
+                && let Some(target_item) = self.scope.items().find(target_id)
+                && let ItemKind::Type(def) = target_item.kind()
+                && !def.is_enum()
+                && def.is_transparent()
+                && let Some(variant) = def.variants().first()
+            {
+                let marker = ItemId::root("core").child("slice").child("__UnsizedSlice");
+                let ref_id = ItemId::root("core").child("slice").child("CustomDstRef");
+                if self.scope.items().find_known(ref_id).is_some() {
+                    for field in variant.fields() {
+                        let fty = field.ty();
+                        if target_item.own_table().has(fty)
+                            && target_item.own_table().head_at(fty) == Head::Named(marker)
+                            && let Some(&elem_in_item) =
+                                target_item.own_table().children_at(fty).first()
+                        {
+                            let args = Arguments::of(types, resolved);
+                            let elem =
+                                args.apply(types, target_item.own_table(), elem_in_item);
+                            return types.make(
+                                Head::Named(ref_id),
+                                &[Lifetime::Inferred],
+                                &[resolved, elem],
+                            );
+                        }
                     }
                 }
             }
         }
-        self.scope
-            .named_type(types, item, segment, Omitted::Inferred)
+        resolved
     }
 
     /// `Origin::name`, as if it were written with this form's name.

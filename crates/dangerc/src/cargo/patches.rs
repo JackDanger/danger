@@ -88,7 +88,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tokio-tungstenite", &["0.26.2"]),
     ("tokio-util", &["0.7.18", "0.7.20"]),
     ("toml", &["0.9.12+spec-1.1.0", "1.0.3+spec-1.1.0", "1.1.2+spec-1.1.0", "1.1.8+spec-1.1.0"]),
-    ("tower-http", &["0.6.10", "0.6.11", "0.6.8"]),
     ("tract-core", &["0.23.8"]),
     ("tract-data", &["0.23.8"]),
     ("tract-hir", &["0.23.8"]),
@@ -2598,14 +2597,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "    let f = handshake::server_handshake(stream, move |allow_std| {\n        tungstenite::accept_hdr_with_config(allow_std, callback, config)\n    });\n    f.await.map_err(|e| match e {\n        HandshakeError::Failure(e) => e,\n        e => WsError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),\n    })",
                         "    handshake::server_handshake_direct(stream, callback, config).await",
                     );
-            }
-        }
-        "tower-http" => {
-            if out.contains("let relative = UriReferenceStr::new(relative).ok()?;") {
-                out = out.replace(
-                    "let relative = UriReferenceStr::new(relative).ok()?;",
-                    "let relative: &UriReferenceStr = core::convert::TryFrom::try_from(relative).ok()?;",
-                );
             }
         }
         "tracing" => {
