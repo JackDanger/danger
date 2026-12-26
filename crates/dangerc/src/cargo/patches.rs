@@ -25,7 +25,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("clap_builder", &["4.5.60", "4.6.0", "4.6.7"]),
     ("cmov", &["0.5.4"]),
     ("ctutils", &["0.4.2", "0.4.3"]),
-    ("deadpool-postgres", &["0.14.2"]),
     ("der", &["0.7.10"]),
     ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.10.7", "0.11.3"]),
@@ -1050,23 +1049,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "self.as_slice().ct_eq(other.as_slice())",
                     "self.as_slice().ct_eq(&other.as_slice())",
                 );
-            }
-        }
-        "deadpool-postgres" => {
-            if out.contains("tracing::warn!(target: \"deadpool.postgres\", \"Connection could not be recycled: Connection closed\");") {
-                out = out
-                    .replace(
-                        "tracing::warn!(target: \"deadpool.postgres\", \"Connection could not be recycled: Connection closed\");",
-                        "let _ = ();",
-                    )
-                    .replace(
-                        "tracing::warn!(target: \"deadpool.postgres\", \"Connection could not be recycled: {}\", e);",
-                        "let _ = &e;",
-                    )
-                    .replace(
-                        "tracing::warn!(target: \"deadpool.postgres\", \"Connection error: {}\", e);",
-                        "let _ = e;",
-                    );
             }
         }
         "der" => {
