@@ -1128,15 +1128,6 @@ fn patch_blocks(package: &str, text: &str) -> String {
                 "impl<T: CmovEq, const N: usize> CmovEq for [T; N] {\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        let mut i = 0;\n        while i < N {\n            self[i].cmovne(&rhs[i], input, output);\n            i += 1;\n        }\n    }\n}",
             );
     }
-    if matches!(package, "cmov") && out.contains("const {\n        assert!(size_of::<T>() == size_of::<U>(), \"T/U size differs\");") {
-        out = out
-            .replace(
-                "const {\n        assert!(size_of::<T>() == size_of::<U>(), \"T/U size differs\");\n        assert!(align_of::<T>() == align_of::<U>(), \"T/U alignment differs\");\n    }",
-                "assert!(size_of::<T>() == size_of::<U>(), \"T/U size differs\");\n    assert!(align_of::<T>() == align_of::<U>(), \"T/U alignment differs\");",
-            )
-            .replace("(const { size_of::<T>() * 8 })", "(size_of::<T>() * 8)")
-            .replace("const { debug_assert!(N != 0) };", "debug_assert!(N != 0);");
-    }
     if matches!(package, "ctutils") && out.contains("self.as_slice().ct_eq(other.as_slice())") {
         out = out.replace(
             "self.as_slice().ct_eq(other.as_slice())",
@@ -2665,9 +2656,6 @@ fn patch_blocks(package: &str, text: &str) -> String {
             );
     }
     if matches!(package, "deranged") && out.contains("RangedU128") && out.contains("impl_ranged!") {
-        out = out
-            .replace("const { assert!(MIN <= MAX); }", "")
-            .replace("const {", "{");
         let mut kept = Vec::new();
         let mut skip_depth: usize = 0;
         for line in out.lines() {
@@ -4353,8 +4341,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "fn cool<'a, T>(fuse: &'a Fuse<'_>) -> impl Fn(&T) -> bool + 'a",
             "let mut indices: Vec<_> = slice\n                    .par_iter_mut()",
             "ptr::drop_in_place::<[T]>(slice_ptr)",
-            "extend_reserved!(self, par_iter, osstring_len);",
-            "self.slice.len().saturating_sub(const { N - 1 })",
         ],
         replacements: &[
             (
@@ -4368,22 +4354,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "        let slice_ptr: *mut [T] = mem::replace(&mut self.iter, [].iter_mut()).into_slice();\n        unsafe { ptr::drop_in_place::<[T]>(slice_ptr) };",
                 "        let s = mem::replace(&mut self.iter, [].iter_mut()).into_slice(); let n = s.len(); let p = s.as_mut_ptr(); for i in 0..n { unsafe { ptr::drop_in_place(p.add(i)) }; }",
-            ),
-            (
-                "impl<'a, T> ParallelExtend<&'a T> for BTreeSet<T>\nwhere\n    T: 'a + Copy + Ord + Send + Sync,\n{\n    fn par_extend<I>(&mut self, par_iter: I)\n    where\n        I: IntoParallelIterator<Item = &'a T>,\n    {\n        extend!(self, par_iter);\n    }\n}",
-                "impl<'a, T> ParallelExtend<&'a T> for BTreeSet<T>\nwhere\n    T: 'a + Copy + Ord + Send + Sync,\n{\n    fn par_extend<I>(&mut self, par_iter: I)\n    where\n        I: IntoParallelIterator<Item = &'a T>,\n    {\n        self.par_extend(par_iter.into_par_iter().copied());\n    }\n}",
-            ),
-            (
-                "extend_reserved!(self, par_iter, osstring_len);",
-                "let vecs = fast_collect(par_iter); self.reserve(osstring_len(&vecs)); match vecs { Either::Left(vec) => { for s in vec { self.push(s); } }, Either::Right(list) => { for vec in list { for s in vec { self.push(s); } } } }",
-            ),
-            (
-                "impl ParallelExtend<Box<str>> for String {\n    fn par_extend<I>(&mut self, par_iter: I)\n    where\n        I: IntoParallelIterator<Item = Box<str>>,\n    {\n        extend_reserved!(self, par_iter, string_len);\n    }\n}",
-                "impl ParallelExtend<Box<str>> for String {\n    fn par_extend<I>(&mut self, par_iter: I)\n    where\n        I: IntoParallelIterator<Item = Box<str>>,\n    {\n        self.par_extend(par_iter.into_par_iter().map(String::from));\n    }\n}",
-            ),
-            (
-                "self.slice.len().saturating_sub(const { N - 1 })",
-                "self.slice.len().saturating_sub(N - 1)",
             ),
             (
                 "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: Consumer<Vec<I::Item>>,",
@@ -4489,14 +4459,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
         package: "tract-data",
         markers: &[
-            "$crate::__eq_trait_object!($trait, + ::core::marker::Send);",
+            "impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}",
             "self.storage.dyn_hash(state);",
         ],
         replacements: &[
-            (
-                "        $crate::__eq_trait_object!($trait, + ::core::marker::Send);\n        $crate::__eq_trait_object!($trait, + ::core::marker::Sync);\n        $crate::__eq_trait_object!($trait, + ::core::marker::Send + ::core::marker::Sync);",
-                "",
-            ),
             (
                 "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}",
                 "        impl<'eq> ::core::cmp::Eq for dyn $trait $($auto)* + 'eq {}\n        impl<'a, 'eq> ::core::cmp::PartialEq for &'a (dyn $trait $($auto)* + 'eq) {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(*self, $crate::dyn_eq::DynEq::as_any(*other))\n            }\n        }\n        impl<'eq> ::core::cmp::PartialEq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {\n            fn eq(&self, other: &Self) -> bool {\n                $crate::dyn_eq::DynEq::dyn_eq(&**self, $crate::dyn_eq::DynEq::as_any(&**other))\n            }\n        }\n        impl<'eq> ::core::cmp::Eq for ::std::boxed::Box<dyn $trait $($auto)* + 'eq> {}",
@@ -4733,17 +4699,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "tract-hir",
-        markers: &[
-            "tract_core::dyn_clone::clone_box(it.as_ref())",
-            "let cache = &mut *self.0.as_ptr();",
-        ],
-        replacements: &[
-            ("tract_core::dyn_clone::clone_box(it.as_ref())", "it.clone()"),
-            (
-                "            let cache = &mut *self.0.as_ptr();\n            cache.entry(index).or_insert_with(|| Box::new(default()))",
-                "            let mut guard = self.0.borrow_mut();\n            let ptr: *const V = &**guard.entry(index).or_insert_with(|| Box::new(default()));\n            drop(guard);\n            &*ptr",
-            ),
-        ],
+        markers: &["tract_core::dyn_clone::clone_box(it.as_ref())"],
+        replacements: &[("tract_core::dyn_clone::clone_box(it.as_ref())", "it.clone()")],
     },
     CrateRewrite {
         package: "tract-onnx-opl",
