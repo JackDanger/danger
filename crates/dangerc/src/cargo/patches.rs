@@ -28,7 +28,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("clap_builder", &["4.5.60", "4.6.0", "4.6.7"]),
     ("cmov", &["0.5.4"]),
     ("cron", &["0.12.1"]),
-    ("crossbeam-deque", &["0.8.6", "0.8.8"]),
     ("ctutils", &["0.4.2", "0.4.3"]),
     ("deadpool-postgres", &["0.14.2"]),
     ("der", &["0.7.10"]),
@@ -195,9 +194,7 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = if matches!(package, "hcl-edit" | "indexmap") { rewrite_hcl_edit(&text) } else { text };
     let text = patch_table(package, text);
     let text = if matches!(package, "block-buffer" | "digest") { rewrite_block_buffer_struct_bounds(&text) } else { text };
-    let text = if matches!(package, "crossbeam-deque") { rewrite_crossbeam_deque_dealloc(&text) } else { text };
     let text = if matches!(package, "either") { rewrite_either_hrtb_iters(&text) } else { text };
-    let text = if matches!(package, "aho-corasick") { rewrite_aho_corasick_teddy(&text) } else { text };
     let text = if matches!(package, "aho-corasick") { rewrite_aho_corasick_transitions(&text) } else { text };
     let text = if matches!(package, "regex") { rewrite_regex_arc_from(&text) } else { text };
     let text = if matches!(package, "generic-array") { rewrite_generic_array_functional(&text) } else { text };
@@ -826,18 +823,6 @@ where
     out
 }
 
-fn rewrite_crossbeam_deque_dealloc(text: &str) -> String {
-    let needle = "drop(Box::from_raw(ptr::slice_from_raw_parts_mut(\n            self.ptr.cast::<MaybeUninit<T>>(),\n            self.cap,\n        )));";
-    if text.contains(needle) {
-        text.replace(
-            needle,
-            "drop(alloc::vec::Vec::from_raw_parts(\n            self.ptr.cast::<MaybeUninit<T>>(),\n            self.cap,\n            self.cap,\n        ));",
-        )
-    } else {
-        text.to_string()
-    }
-}
-
 fn rewrite_either_hrtb_iters(text: &str) -> String {
     if !text.contains("pub enum Either<L, R>")
         || !text.contains("pub fn factor_iter_mut(")
@@ -854,15 +839,6 @@ fn rewrite_either_hrtb_iters(text: &str) -> String {
         out = out.replace(sig, "");
     }
     out
-}
-
-fn rewrite_aho_corasick_teddy(text: &str) -> String {
-    let needle = "<[Vec<PatternID>; BUCKETS]>::try_from(vec![vec![]; BUCKETS])\n                .unwrap()";
-    if text.contains(needle) {
-        text.replace(needle, "core::array::from_fn::<Vec<PatternID>, BUCKETS, _>(|_| Vec::new())")
-    } else {
-        text.to_string()
-    }
 }
 
 fn rewrite_aho_corasick_transitions(text: &str) -> String {
