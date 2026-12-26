@@ -88,6 +88,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rand_chacha", &["0.9.0"]),
     ("rand_distr", &["0.6.0"]),
+    ("rayon", &["1.12.0"]),
     ("rayon-core", &["1.13.0"]),
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
     ("refinery-core", &["0.9.2"]),
@@ -96,6 +97,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("ring", &["0.17.14"]),
     ("roxmltree", &["0.21.1"]),
     ("rusqlite", &["0.31.0", "0.32.1", "0.41.1"]),
+    ("rustfft", &["6.4.1"]),
     ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
     ("sha1", &["0.10.6", "0.10.7"]),
     ("sha2", &["0.11.0", "0.11.1"]),
@@ -114,6 +116,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("toml_parser", &["1.0.9+spec-1.1.0", "1.1.2+spec-1.1.0", "1.1.5+spec-1.1.0"]),
     ("tower-http", &["0.6.10", "0.6.11", "0.6.8"]),
     ("tract-core", &["0.23.8"]),
+    ("tract-data", &["0.23.8"]),
     ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tungstenite", &["0.26.2"]),
@@ -4233,11 +4236,20 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "dyn-hash",
-        markers: &["fn dyn_hash(&self, mut state: &mut dyn Hasher)"],
-        replacements: &[(
-            "impl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, mut state: &mut dyn Hasher) {\n        Hash::hash(self, &mut state);\n    }\n}",
-            "struct DynHasher<'a>(&'a mut dyn Hasher);\nimpl Hasher for DynHasher<'_> {\n    fn finish(&self) -> u64 { self.0.finish() }\n    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n}\nimpl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, state: &mut dyn Hasher) {\n        Hash::hash(self, &mut DynHasher(state));\n    }\n}",
-        )],
+        markers: &[
+            "fn dyn_hash(&self, mut state: &mut dyn Hasher)",
+            "$crate::__private::Send + $crate::__private::Sync + 'hash",
+        ],
+        replacements: &[
+            (
+                "impl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, mut state: &mut dyn Hasher) {\n        Hash::hash(self, &mut state);\n    }\n}",
+                "struct DynHasher<'a>(&'a mut dyn Hasher);\nimpl Hasher for DynHasher<'_> {\n    fn finish(&self) -> u64 { self.0.finish() }\n    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n}\nimpl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, state: &mut dyn Hasher) {\n        Hash::hash(self, &mut DynHasher(state));\n    }\n}",
+            ),
+            (
+                "        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }\n        impl<'hash, $($generics)*> $crate::__private::Hash for dyn $($path)* + $crate::__private::Send + $crate::__private::Sync + 'hash where $($bound)* {\n            fn hash<H: $crate::__private::Hasher>(&self, state: &mut H) {\n                $crate::DynHash::dyn_hash(self, state);\n            }\n        }",
+                "",
+            ),
+        ],
     },
     CrateRewrite {
         package: "string-interner",
@@ -4298,6 +4310,52 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         replacements: &[(
             "let u = rng.sample(OpenClosed01);",
             "let u: F = rng.sample(OpenClosed01);",
+        )],
+    },
+    CrateRewrite {
+        package: "rayon",
+        markers: &["fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;"],
+        replacements: &[
+            (
+                "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
+                "    fn consume_chunk_by<F: Folder<Self>>(self, pred: &impl Fn(&T, &T) -> bool, folder: F) -> F;",
+            ),
+            (
+                "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self> {\n        self.chunk_by(pred)\n    }",
+                "    fn consume_chunk_by<F: Folder<Self>>(self, pred: &impl Fn(&T, &T) -> bool, folder: F) -> F {\n        folder.consume_iter(self.chunk_by(pred))\n    }",
+            ),
+            (
+                "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self> {\n        self.chunk_by_mut(pred)\n    }",
+                "    fn consume_chunk_by<F: Folder<Self>>(self, pred: &impl Fn(&T, &T) -> bool, folder: F) -> F {\n        folder.consume_iter(self.chunk_by_mut(pred))\n    }",
+            ),
+            (
+                "            folder = folder.consume_iter(slice.chunk_by(pred));",
+                "            folder = slice.consume_chunk_by(pred, folder);",
+            ),
+        ],
+    },
+    CrateRewrite {
+        package: "rustfft",
+        markers: &[
+            "trait LoadStore<T: FftNum>: DerefMut {",
+            "trait AvxArray<T: AvxNum>: Deref {",
+            "trait SseArray<S: SseNum>: Deref {",
+        ],
+        replacements: &[
+            ("trait LoadStore<T: FftNum>: DerefMut {", "trait LoadStore<T: FftNum> {"),
+            ("trait Load<T: FftNum>: Deref {", "trait Load<T: FftNum> {"),
+            ("trait AvxArray<T: AvxNum>: Deref {", "trait AvxArray<T: AvxNum> {"),
+            ("trait AvxArrayMut<T: AvxNum>: AvxArray<T> + DerefMut {", "trait AvxArrayMut<T: AvxNum>: AvxArray<T> {"),
+            ("trait SseArray<S: SseNum>: Deref {", "trait SseArray<S: SseNum> {"),
+            ("trait SseArrayMut<S: SseNum>: SseArray<S> + DerefMut {", "trait SseArrayMut<S: SseNum>: SseArray<S> {"),
+        ],
+    },
+    CrateRewrite {
+        package: "tract-data",
+        markers: &["$crate::__eq_trait_object!($trait, + ::core::marker::Send);"],
+        replacements: &[(
+            "        $crate::__eq_trait_object!($trait, + ::core::marker::Send);\n        $crate::__eq_trait_object!($trait, + ::core::marker::Sync);\n        $crate::__eq_trait_object!($trait, + ::core::marker::Send + ::core::marker::Sync);",
+            "",
         )],
     },
     CrateRewrite {
