@@ -67,7 +67,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("num-bigint", &["0.4.8"]),
     ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
     ("phf_shared", &["0.11.3", "0.12.1", "0.13.1"]),
-    ("potential_utf", &["0.1.4", "0.1.5", "0.1.6"]),
     ("ppv-lite86", &["0.2.21"]),
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rand_chacha", &["0.9.0"]),
@@ -2188,16 +2187,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "impl_reflexive!(\n    str,\n    char,",
                     "impl<'a> PhfBorrow<&'a str> for &'a str {\n    fn borrow(&self) -> &&'a str {\n        self\n    }\n}\n\nimpl_reflexive!(\n    str,\n    char,",
                 );
-            }
-        }
-        "potential_utf" => {
-            if out.contains("self.eq(Self::from_str(other))")
-                && out.contains("PotentialUtf8::from_str(self).eq(other)") {
-                out = out
-                    .replace("self.eq(Self::from_str(other))", "self.as_bytes().eq(other.as_bytes())")
-                    .replace("self.partial_cmp(Self::from_str(other))", "self.as_bytes().partial_cmp(other.as_bytes())")
-                    .replace("PotentialUtf8::from_str(self).eq(other)", "self.as_bytes().eq(other.as_bytes())")
-                    .replace("PotentialUtf8::from_str(self).partial_cmp(other)", "self.as_bytes().partial_cmp(other.as_bytes())");
             }
         }
         "ppv-lite86" => {
