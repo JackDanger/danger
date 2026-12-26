@@ -30,7 +30,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z
 ```
 That single push automatically:
 1. Builds, smoke-tests, and publishes all **5 CLI archives** + `SHA256SUMS` to `vX.Y.Z`.
-2. Chains [`release-toolchain.yml`](../.github/workflows/release-toolchain.yml) with `seed_release: auto` to auto-select the latest prior release holding each target's seed binary, build and smoke-test all **3 supported Rattle + `mir-llvm` toolchains**, and attach them + `TOOLCHAIN_SHA256SUMS` to `vX.Y.Z`.
+2. Chains [`release-toolchain.yml`](../.github/workflows/release-toolchain.yml) with `seed_release: auto` to auto-select the latest prior release holding each target's seed binary, unless the workflow's matrix pins a `seed`, build and smoke-test all **3 supported Rattle + `mir-llvm` toolchains**, and attach them + `TOOLCHAIN_SHA256SUMS` to `vX.Y.Z`.
 
 Verify that `vX.Y.Z` contains:
 - `danger-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz`

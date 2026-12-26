@@ -688,7 +688,7 @@ fn run_install(args: &[OsString]) -> Result<ExitCode, String> {
         let archive_path = dl.path.join(filename);
         let sha_path = dl.path.join(format!("{filename}.sha256"));
         eprintln!("Downloading {archive_url}...");
-        download_file(&archive_url, &archive_path)?;
+        download_file(&archive_url, &archive_path).map_err(|e| missing(&e, version, &target))?;
         let expected_sha = match opts.sha256 {
             Some(sha) => sha,
             None => {
@@ -741,6 +741,18 @@ fn run_install(args: &[OsString]) -> Result<ExitCode, String> {
         println!("\nDanger discovers this toolchain automatically. Verify with:\n  danger doctor --probe");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What to do about a release without an archive for this platform: archives take longer to build
+/// than the command line, and a platform's can fail.
+fn missing(error: &str, version: &str, target: &str) -> String {
+    if !error.contains("404") {
+        return error.to_owned();
+    }
+    format!(
+        "release {version} has no toolchain for {target}. One may still be building: try again in two hours. \
+         An earlier one from https://github.com/JackDanger/danger/releases works too: danger toolchain install --version X.Y.Z\n  {error}"
+    )
 }
 
 fn download_file(url: &str, dest: &Path) -> Result<(), String> {
@@ -1302,6 +1314,9 @@ mod tests {
             "0.1.21"
         );
         assert!(parse_latest_tag_url("https://github.com/JackDanger/danger/releases").is_err());
+        let told = missing("curl failed: The requested URL returned error: 404", "0.1.29", "aarch64-apple-darwin");
+        assert!(told.starts_with("release 0.1.29 has no toolchain for aarch64-apple-darwin"), "{told}");
+        assert_eq!(missing("no network", "0.1.29", "aarch64-apple-darwin"), "no network");
     }
 
     #[test]
