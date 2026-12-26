@@ -97,6 +97,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("sha1", &["0.10.6", "0.10.7"]),
     ("sha2", &["0.11.0", "0.11.1"]),
     ("string_cache", &["0.8.9", "0.9.0"]),
+    ("string-interner", &["0.20.0"]),
     ("stringprep", &["0.1.5"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
@@ -4120,6 +4121,14 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         replacements: &[(
             "impl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, mut state: &mut dyn Hasher) {\n        Hash::hash(self, &mut state);\n    }\n}",
             "struct DynHasher<'a>(&'a mut dyn Hasher);\nimpl Hasher for DynHasher<'_> {\n    fn finish(&self) -> u64 { self.0.finish() }\n    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }\n}\nimpl<T: Hash + ?Sized> DynHash for T {\n    fn dyn_hash(&self, state: &mut dyn Hasher) {\n        Hash::hash(self, &mut DynHasher(state));\n    }\n}",
+        )],
+    },
+    CrateRewrite {
+        package: "string-interner",
+        markers: &["ptr: NonNull<str>,"],
+        replacements: &[(
+            "#[derive(Debug)]\n#[repr(transparent)]\npub struct InternedStr {\n    ptr: NonNull<str>,\n}\n\nimpl InternedStr {\n    /// Creates a new interned string from the given `str`.\n    #[inline]\n    pub fn new(val: &str) -> Self {\n        InternedStr {\n            ptr: NonNull::from(val),\n        }\n    }\n\n    /// Returns a shared reference to the underlying string.\n    ///\n    /// # Safety\n    ///\n    /// The user has to make sure that no lifetime guarantees are invalidated.\n    #[inline]\n    pub(super) fn as_str(&self) -> &str {\n        // SAFETY: This is safe since we only ever operate on interned `str`\n        //         that are never moved around in memory to avoid danling\n        //         references.\n        unsafe { self.ptr.as_ref() }\n    }\n}",
+            "#[derive(Debug)]\npub struct InternedStr {\n    ptr: NonNull<u8>,\n    len: usize,\n}\n\nimpl InternedStr {\n    #[inline]\n    pub fn new(val: &str) -> Self {\n        InternedStr {\n            ptr: NonNull::new(val.as_ptr() as *mut u8).unwrap(),\n            len: val.len(),\n        }\n    }\n\n    #[inline]\n    pub(super) fn as_str(&self) -> &str {\n        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.ptr.as_ptr(), self.len)) }\n    }\n}",
         )],
     },
     CrateRewrite {

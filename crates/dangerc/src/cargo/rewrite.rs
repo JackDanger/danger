@@ -1106,7 +1106,9 @@ impl Rewriter<'_> {
             expander.set_env("OUT_DIR", &out_dir.display().to_string())?;
         }
         self.expansions += 1;
-        expander.expand(kind, &found.definition.name, self.expansions, attribute, item)
+        Ok(expander
+            .expand(kind, &found.definition.name, self.expansions, attribute, item)?
+            .map(|text| if text.contains('\u{1e95}') { text.replace('\u{1e95}', "__zc_") } else { text }))
     }
 
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {
