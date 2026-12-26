@@ -13,6 +13,7 @@ use super::tokens::{Kind, Tokens};
 const PATCHED: &[(&str, &[&str])] = &[
     ("aes", &["0.8.4"]),
     ("aho-corasick", &["1.1.4", "1.1.5"]),
+    ("anymap3", &["1.1.0"]),
     ("arrayvec", &["0.7.6", "0.7.8"]),
     ("axum", &["0.8.9"]),
     ("axum-core", &["0.5.6"]),
@@ -105,6 +106,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("toml", &["0.9.12+spec-1.1.0", "1.0.3+spec-1.1.0", "1.1.2+spec-1.1.0", "1.1.8+spec-1.1.0"]),
     ("toml_parser", &["1.0.9+spec-1.1.0", "1.1.2+spec-1.1.0", "1.1.5+spec-1.1.0"]),
     ("tower-http", &["0.6.10", "0.6.11", "0.6.8"]),
+    ("tract-core", &["0.23.8"]),
     ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tungstenite", &["0.26.2"]),
@@ -3858,13 +3860,42 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ("Data(io::Take<&'a ArchiveInner<dyn Read + 'a>>),", "Data(io::Take<ArchiveInnerRef<'a>>),"),
             (
                 "io::copy(&mut file.take(entry.num_bytes), dst)?;",
-                "{ let mut d = dst; io::copy(&mut file.take(entry.num_bytes), &mut d)?; }",
+                "{ let mut d = &mut *dst; io::copy(&mut file.take(entry.num_bytes), &mut d)?; }",
             ),
             (
                 "let len = io::copy(file, dst)?;",
-                "let len = { let mut d = dst; io::copy(file, &mut d)? };",
+                "let len = { let mut d = &mut *dst; io::copy(file, &mut d)? };",
             ),
         ],
+    },
+    CrateRewrite {
+        package: "anymap3",
+        markers: &["A: ?Sized + Downcast", "trait IntoBox<A: ?Sized + Downcast>"],
+        replacements: &[
+            ("A: ?Sized + Downcast = dyn Any", "A: Downcast = Box<dyn Any>"),
+            ("A: ?Sized + Downcast", "A: Downcast"),
+            ("pub type AnyMap = Map<dyn Any>;", "pub type AnyMap = Map<Box<dyn Any>>;"),
+            ("Box<A>", "A"),
+            ("IntoA", "IntoBox<A>"),
+            ("fn downcast_unchecked<T: 'static>(self: Box<Self>) -> Box<T>;", "fn downcast_unchecked<T: 'static>(self) -> Box<T>;"),
+            (
+                "        impl Downcast for dyn $any_trait $(+ $auto_traits)* {\n            #[inline]\n            fn type_id(&self) -> TypeId {\n                self.type_id()\n            }\n\n            #[inline]\n            unsafe fn downcast_ref_unchecked<T: 'static>(&self) -> &T {\n                &*(self as *const Self as *const T)\n            }\n\n            #[inline]\n            unsafe fn downcast_mut_unchecked<T: 'static>(&mut self) -> &mut T {\n                &mut *(self as *mut Self as *mut T)\n            }\n\n            #[inline]\n            unsafe fn downcast_unchecked<T: 'static>(self: Box<Self>) -> Box<T> {\n                Box::from_raw(Box::into_raw(self) as *mut T)\n            }\n        }\n\n        impl<T: $any_trait $(+ $auto_traits)*> IntoBox<dyn $any_trait $(+ $auto_traits)*> for T {\n            #[inline]\n            fn into_box(self) -> Box<dyn $any_trait $(+ $auto_traits)*> {\n                Box::new(self)\n            }\n        }",
+                "        impl Downcast for Box<dyn $any_trait $(+ $auto_traits)*> {\n            #[inline]\n            fn type_id(&self) -> TypeId {\n                (**self).type_id()\n            }\n\n            #[inline]\n            unsafe fn downcast_ref_unchecked<T: 'static>(&self) -> &T {\n                &*(&**self as *const (dyn $any_trait $(+ $auto_traits)*) as *const T)\n            }\n\n            #[inline]\n            unsafe fn downcast_mut_unchecked<T: 'static>(&mut self) -> &mut T {\n                &mut *(&mut **self as *mut (dyn $any_trait $(+ $auto_traits)*) as *mut T)\n            }\n\n            #[inline]\n            unsafe fn downcast_unchecked<T: 'static>(self) -> Box<T> {\n                Box::from_raw(Box::into_raw(self) as *mut T)\n            }\n        }\n\n        impl<T: $any_trait $(+ $auto_traits)*> IntoBox<Box<dyn $any_trait $(+ $auto_traits)*>> for T {\n            #[inline]\n            fn into_box(self) -> Box<dyn $any_trait $(+ $auto_traits)*> {\n                Box::new(self)\n            }\n        }",
+            ),
+            ("Downcast::type_id(&*item)", "Downcast::type_id(&item)"),
+            (
+                "core::mem::transmute::<*mut dyn CloneAny, *mut _>(raw)",
+                "core::mem::transmute::<*mut dyn CloneAny, *mut ($t)>(raw)",
+            ),
+        ],
+    },
+    CrateRewrite {
+        package: "tract-core",
+        markers: &["anymap3::Map<dyn std::any::Any + Send>"],
+        replacements: &[(
+            "anymap3::Map<dyn std::any::Any + Send>",
+            "anymap3::Map<Box<dyn std::any::Any + Send>>",
+        )],
     },
 ];
 
