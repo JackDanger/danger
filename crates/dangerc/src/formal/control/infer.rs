@@ -705,6 +705,7 @@ impl Search<'_, '_> {
             for choice in step.arrival.iter().flat_map(|a| &a.choices) {
                 keys.entry(group(choice.family)).or_default().push(choice.key.clone());
             }
+            let kept = self.working_on(&pre, step.slot, &mut keys)?;
             named(&self.terms, &groups, &given, &mut keys);
             let mail = !system.world.mail.families.is_empty();
             let own = given.len();
@@ -741,11 +742,12 @@ impl Search<'_, '_> {
             }
             let mut at = self.places(&roots, &held);
             at.extend(&fresh);
-            let Assumed { known, members, network, spilled: presumable } = if alone {
+            let Assumed { known, members, mut network, spilled: presumable } = if alone {
                 Assumed { known: vec![None; self.goals.len()], members: Vec::new(), network: self.network(&pre, &keys)?, spilled: Vec::new() }
             } else {
                 self.assumed(&pre, &roots, &mut keys, &at, overflow)?
             };
+            network.extend(kept);
             if sought {
                 self.seeks = true;
                 let mut among: Vec<T> = self.terms.indexes(&known.iter().flatten().copied().collect::<Vec<T>>());
@@ -897,6 +899,7 @@ impl Search<'_, '_> {
                 for choice in step.arrival.iter().flat_map(|a| &a.choices) {
                     keys.entry(group(choice.family)).or_default().push(choice.key.clone());
                 }
+                let kept = self.working_on(&pre, step.slot, &mut keys)?;
                 let mut roots = vec![says];
                 roots.extend(&step.when);
                 named(&self.terms, &groups, &roots, &mut keys);
@@ -904,6 +907,7 @@ impl Search<'_, '_> {
                 let asked = keys.clone();
                 let at = self.places(&roots, &skolems);
                 let Assumed { known, members, mut network, spilled } = self.assumed(&pre, &roots, &mut keys, &at, overflow)?;
+                network.extend(kept);
                 if overflow == Overflow::Excluded {
                     network.extend(spilled.iter().filter(|(_, s)| s.reached == Reached::Always).map(|(_, s)| self.terms.not(s.when)));
                     let partial = |g: &usize| case.chosen[*g].partial;
@@ -971,6 +975,21 @@ impl Search<'_, '_> {
             Err(_) if goal.helper => Ok(Claim { holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), panics: Vec::new(), skolems: Vec::new(), sought: false, partial: false }),
             Err(refusal) => Err(refusal.into()),
         }
+    }
+
+    /// Adds the messages that the process in `slot` works on in `state` to `keys`, and says that it
+    /// received them.
+    fn working_on(&mut self, state: &State, slot: usize, keys: &mut Keys) -> Result<Vec<T>, Halt> {
+        if self.system.world.mail.families.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = Eval::new(&self.system.world, &mut self.terms, state.clone()).working_on(slot)?;
+        let mut out = Vec::new();
+        for (family, key, received) in all {
+            keys.entry(group(family)).or_default().push(key);
+            out.push(received);
+        }
+        Ok(out)
     }
 
     /// What holds of the network of `state` by construction, at the messages in `keys`.

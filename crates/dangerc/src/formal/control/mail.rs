@@ -23,6 +23,10 @@ pub use crate::messages::{Seen, MACRO};
 /// The messages of one kind that a step may speak of before no more are named.
 const MOST_KNOWN: usize = 24;
 
+/// What the local that holds a received message for the rest of its arm is called, before the
+/// number of the `receive`.
+pub const KEPT: &str = "__dg_received_";
+
 /// The receiver's index, the sender's set and the sender's index come before a message's fields.
 pub const HEADER: usize = 3;
 
@@ -899,20 +903,8 @@ impl Eval<'_> {
         let mut choices = Vec::new();
         for &k in &families {
             let f = &world.mail.families[k];
-            let (here, values) = match (f.variant, &message) {
-                (Some(n), Val::Enum { tag, cases, .. }) => {
-                    let number = self.terms.bv(8, n as u64);
-                    let Val::Tuple(values) = &cases[n] else { unreachable!("a fresh message has every case") };
-                    (self.terms.eq(*tag, number), values.clone())
-                }
-                (None, Val::Struct(_, values)) => (self.terms.bool(true), f.fields.iter().map(|(n, _)| values[n].clone()).collect()),
-                (_, v) => (self.terms.bool(true), vec![v.clone()]),
-            };
             let Val::Pid { set, index } = from else { unreachable!("a sender is a pid") };
-            let mut key = vec![my_index, set, index];
-            for (v, (_, ty)) in values.iter().zip(&f.fields) {
-                self.flatten(v, ty, &mut key, line)?;
-            }
+            let (here, values, key) = self.keyed(k, [my_index, set, index], &message, line)?;
             let waiting = world.mail.map(&self.state, Seen::Waiting, k);
             let count = self.terms.get(waiting, &key);
             let zero = self.terms.bv(64, 0);
@@ -956,6 +948,49 @@ impl Eval<'_> {
         }
         self.incoming = Some(Incoming { took, from, message });
         Ok(Arrival { took, to: my_index, choices })
+    }
+
+    /// Whether `message` is of the kind `family`, with its fields and its key there.
+    fn keyed(&mut self, family: usize, ends: [T; HEADER], message: &Val, line: u32) -> Result<(T, Vec<Val>, Vec<T>)> {
+        let f = &self.world.mail.families[family];
+        let (here, values) = match (f.variant, message) {
+            (Some(n), Val::Enum { tag, cases, .. }) => {
+                let number = self.terms.bv(8, n as u64);
+                let Val::Tuple(values) = &cases[n] else { unreachable!("a received message has every case") };
+                (self.terms.eq(*tag, number), values.clone())
+            }
+            (None, Val::Struct(_, values)) => (self.terms.bool(true), f.fields.iter().map(|(n, _)| values[n].clone()).collect()),
+            (_, v) => (self.terms.bool(true), vec![v.clone()]),
+        };
+        let mut key = ends.to_vec();
+        for (v, (_, ty)) in values.iter().zip(&f.fields) {
+            self.flatten(v, ty, &mut key, line)?;
+        }
+        Ok((here, values, key))
+    }
+
+    /// Each message that the process in `slot` may still work on, by kind and key, with the fact that
+    /// it was received if it is that one. A step that keeps a message has just received it, and
+    /// nothing else writes what it keeps, so this needs no proof by the solver.
+    pub fn working_on(&mut self, slot: usize) -> Result<Vec<(usize, Vec<T>, T)>> {
+        let world = self.world;
+        let me = self.state.slots[slot].clone();
+        let mut out = Vec::new();
+        for (_, kept) in me.locals.iter().filter(|(name, _)| name.starts_with(KEPT)) {
+            let Val::Option { some, inner } = kept else { continue };
+            let Val::Tuple(parts) = &**inner else { continue };
+            let [Val::Pid { set, index }, message] = parts.as_slice() else { continue };
+            for family in (0..world.mail.families.len()).filter(|k| world.mail.families[*k].to == me.set) {
+                let (here, _, key) = self.keyed(family, [me.index, *set, *index], message, 0)?;
+                let when = self.terms.and(&[*some, here]);
+                if self.terms.as_bool(when) == Some(false) {
+                    continue;
+                }
+                let received = self.terms.get(world.mail.map(&self.state, Seen::Received, family), &key);
+                out.push((family, key, self.terms.implies(when, received)));
+            }
+        }
+        Ok(out)
     }
 
     fn consume(&mut self, family: usize, key: &[T], when: T) {

@@ -453,7 +453,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     }
     let typed = |(k, info): (usize, &crate::sema::ProcInfo)| {
         let message = program.procs[k].mailbox.as_ref().map(|m| parse_ty(&render(&m.message)));
-        let received = |name: &str| name.starts_with("__dg_received_").then(|| message.clone()).flatten();
+        let received = |name: &str| name.starts_with(super::mail::KEPT).then(|| message.clone()).flatten();
         let ty = |h: &crate::sema::Hoisted| match received(&h.name) {
             Some(message) => Ty::Option(Box::new(Ty::Tuple(vec![Ty::Pid, message]))),
             None => parse_ty(&h.ty),
@@ -1161,7 +1161,7 @@ impl Run<'_, '_> {
 
     /// The message that a `receive` with interleaving points in its arms holds.
     fn kept(&self, e: &Eval<'_>, id: usize) -> Option<(Val, Val)> {
-        let v = e.state.slots[self.slot].locals.get(&format!("__dg_received_{id}"))?;
+        let v = e.state.slots[self.slot].locals.get(&format!("{}{id}", super::mail::KEPT))?;
         let Val::Option { inner, .. } = v else { return None };
         let Val::Tuple(parts) = &**inner else { return None };
         Some((parts[0].clone(), parts[1].clone()))
@@ -1357,10 +1357,10 @@ impl Run<'_, '_> {
                 e.require(handled, *line);
                 e.set_local(&format!("__dg_arm_{id}"), Val::Int { signed: false, t: arm }, *line)?;
                 let held = Val::Option { some: incoming.took, inner: Box::new(Val::Tuple(vec![incoming.from, incoming.message])) };
-                e.set_local(&format!("__dg_received_{id}"), held, *line)
+                e.set_local(&format!("{}{id}", super::mail::KEPT), held, *line)
             }
             Code::Forget(id) => {
-                let name = format!("__dg_received_{id}");
+                let name = format!("{}{id}", super::mail::KEPT);
                 let empty = e.zero(&self.types[&name], &name);
                 e.set_local(&name, empty, 0)
             }
