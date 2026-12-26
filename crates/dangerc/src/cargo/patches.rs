@@ -87,7 +87,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("refinery-core", &["0.9.2"]),
     ("reqwest", &["0.12.28", "0.13.2", "0.13.3", "0.13.5"]),
     ("ring", &["0.17.14"]),
-    ("roxmltree", &["0.21.1"]),
     ("rusqlite", &["0.31.0", "0.32.1", "0.41.1"]),
     ("rustfft", &["6.4.1"]),
     ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
@@ -98,7 +97,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("time", &["0.3.45", "0.3.47", "0.3.55"]),
-    ("tinyvec", &["1.10.0", "1.11.0", "1.13.3"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
     ("tokio-postgres", &["0.7.18"]),
     ("tokio-tungstenite", &["0.26.2"]),
@@ -122,7 +120,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("x509-cert", &["0.2.5"]),
     ("xml5ever", &["0.35.0", "0.38.0"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
-    ("yoke-derive", &["0.8.1"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
     ("zerotrie", &["0.2.3", "0.2.4", "0.2.5"]),
     ("zerovec", &["0.11.5", "0.11.6", "0.11.8", "0.11.9"]),
@@ -970,21 +967,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             "let old_pixel = *$image.get_pixel($x, $y);",
         );
     }
-    if matches!(package, "tinyvec") && out.contains("pub enum TinyVecDrain<'p, A: Array> {") {
-        out = out
-            .replace(
-                "pub enum TinyVecDrain<'p, A: Array> {",
-                "pub enum TinyVecDrain<'p, A: Array> where A::Item: 'p {",
-            )
-            .replace(
-                "impl<'p, A: Array> Iterator for TinyVecDrain<'p, A> {",
-                "impl<'p, A: Array> Iterator for TinyVecDrain<'p, A> where A::Item: 'p {",
-            )
-            .replace(
-                "impl<'p, A: Array> DoubleEndedIterator for TinyVecDrain<'p, A> {",
-                "impl<'p, A: Array> DoubleEndedIterator for TinyVecDrain<'p, A> where A::Item: 'p {",
-            );
-    }
     if matches!(package, "cmov") && out.contains("self.as_mut_slice().cmovnz(value, condition);") {
         out = out
             .replace(
@@ -1220,12 +1202,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 "        let bytesvec = self.as_bytes().to_owned().into_boxed_slice();\n        let bytesvec = mem::ManuallyDrop::new(bytesvec);\n        unsafe {\n            // Get the pointer representation\n            let ptr: *mut Self = Self::from_bytes_unchecked(&bytesvec) as *const Self as *mut Self;\n            assert_eq!(Layout::for_value(&*ptr), Layout::for_value(&**bytesvec));\n            // Transmute the pointer to an owned pointer\n            Box::from_raw(ptr)\n        }",
                 "        unreachable!(\"VarULE::to_boxed\")",
             );
-    }
-    if matches!(package, "yoke" | "yoke-derive" | "zerovec") && out.contains("debug_assert!(mem::size_of::<Self::Output>() == mem::size_of::<Self>());") {
-        out = out.replace(
-            "debug_assert!(mem::size_of::<Self::Output>() == mem::size_of::<Self>());",
-            "debug_assert!(true);",
-        );
     }
     if matches!(package, "zerovec") && out.contains("self.as_zerovec().eq(&other.as_zerovec())") {
         out = out
@@ -3093,12 +3069,6 @@ macro_rules! cryptocorrosion_derive_traits {
     }
     if matches!(package, "tendril") && out.contains("push_utf8(Tendril::from_slice(") {
         out = out.replace("Tendril::from_slice(", "Tendril::<fmt::UTF8, A>::from_slice(");
-    }
-    if matches!(package, "roxmltree") && out.contains("pub fn uri(&self) -> &str {\n        self.uri.as_ref()\n    }") {
-        out = out
-            .replace("    pub fn uri(&self) -> &str {\n        self.uri.as_ref()\n    }", "    pub fn uri(&self) -> &str {\n        self.uri.as_str()\n    }")
-            .replace("(value.name, value.uri.as_ref()).cmp(&(name, uri.as_str()))", "(value.name, value.uri.as_str()).cmp(&(name, uri.as_str()))")
-            .replace(".map(|v| v.uri.as_ref())", ".map(|v| v.uri.as_str())");
     }
     if matches!(package, "block-padding") && out.contains("let bs = BlockSize::USIZE;") && out.contains("PadType::NoPadding") {
         out = out.replace("let bs = BlockSize::USIZE;", "let bs = core::mem::size_of::<Block<BlockSize>>();");
