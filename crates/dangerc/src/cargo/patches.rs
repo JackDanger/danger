@@ -2124,9 +2124,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tokio" => {
-            if out.contains("#[repr(C)] // https://github.com/rust-lang/miri/issues/3780") {
-                out = out.replace("#[repr(C)] // https://github.com/rust-lang/miri/issues/3780", "");
-            }
             if out.contains("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}") {
                 out = out
                     .replace("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}", "impl<T: ToSocketAddrs> ToSocketAddrs for &T {}")
@@ -2141,18 +2138,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tokio-postgres" => {
-            if out.contains("this.sink.send(this.buf.split().freeze()).await?;") {
-                out = out.replace(
-                    "this.sink.send(this.buf.split().freeze()).await?;",
-                    "SinkExt::send(&mut this.sink, this.buf.split().freeze()).await?;",
-                );
-            }
-            if out.contains("while let Some(row) = stream.try_next().await? {") {
-                out = out.replace(
-                    "stream.try_next().await?",
-                    "TryStreamExt::try_next(&mut stream).await?",
-                );
-            }
             if out.contains("pub trait ToStatement: Sealed {")
                 && !out.contains("impl ToStatement for &str") {
                 out.push_str(
