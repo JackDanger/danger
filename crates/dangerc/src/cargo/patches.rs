@@ -42,7 +42,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("futures-core", &["0.3.32", "0.3.34"]),
     ("futures-sink", &["0.3.32", "0.3.34"]),
     ("generic-array", &["0.14.7"]),
-    ("getrandom", &["0.2.17", "0.3.4"]),
     ("half", &["2.7.1"]),
     ("hashlink", &["0.12.2", "0.9.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
@@ -80,7 +79,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("opentelemetry-http", &["0.32.0"]),
     ("opentelemetry-proto", &["0.32.0", "0.33.1"]),
     ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
-    ("option-ext", &["0.2.0"]),
     ("phf_shared", &["0.11.3", "0.12.1", "0.13.1"]),
     ("potential_utf", &["0.1.4", "0.1.5", "0.1.6"]),
     ("powerfmt", &["0.2.0", "0.2.1"]),
@@ -92,7 +90,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("rayon-core", &["1.13.0"]),
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
     ("refinery-core", &["0.9.2"]),
-    ("regex", &["1.12.3", "1.12.4", "1.13.0", "1.13.1"]),
     ("reqwest", &["0.12.28", "0.13.2", "0.13.3", "0.13.5"]),
     ("ring", &["0.17.14"]),
     ("roxmltree", &["0.21.1"]),
@@ -113,7 +110,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tokio-tungstenite", &["0.26.2"]),
     ("tokio-util", &["0.7.18", "0.7.20"]),
     ("toml", &["0.9.12+spec-1.1.0", "1.0.3+spec-1.1.0", "1.1.2+spec-1.1.0", "1.1.8+spec-1.1.0"]),
-    ("toml_parser", &["1.0.9+spec-1.1.0", "1.1.2+spec-1.1.0", "1.1.5+spec-1.1.0"]),
     ("tower-http", &["0.6.10", "0.6.11", "0.6.8"]),
     ("tract-core", &["0.23.8"]),
     ("tract-data", &["0.23.8"]),
@@ -196,11 +192,9 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = if matches!(package, "block-buffer" | "digest") { rewrite_block_buffer_struct_bounds(&text) } else { text };
     let text = if matches!(package, "either") { rewrite_either_hrtb_iters(&text) } else { text };
     let text = if matches!(package, "aho-corasick") { rewrite_aho_corasick_transitions(&text) } else { text };
-    let text = if matches!(package, "regex") { rewrite_regex_arc_from(&text) } else { text };
     let text = if matches!(package, "generic-array") { rewrite_generic_array_functional(&text) } else { text };
     let text = if matches!(package, "chacha20") { rewrite_chacha20_compile_error(&text) } else { text };
-    let text = if matches!(package, "markup5ever" | "markup5ever_rcdom" | "option-ext" | "tendril") { rewrite_option_ext_use(&text) } else { text };
-    let text = if matches!(package, "toml" | "getrandom") { patch_toml_and_getrandom(package, &text) } else { text };
+    let text = if matches!(package, "toml") { patch_toml(&text) } else { text };
     let text = if matches!(package, "ndarray") { rewrite_ndarray_parts_ptr(&text) } else { text };
     let text = if matches!(package, "half") { rewrite_half_zerocopy(&text) } else { text };
     patch_blocks(package, text)
@@ -312,7 +306,6 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
     if !text.contains("PartialEq::eq(")
             && !text.contains("Self::from_static_ref(")
             && !text.contains("(**self).as_ref()")
-            && !text.contains("std::any::type_name::<A>()")
             && !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
             && !text.contains("#[unsafe_target_feature(")
@@ -342,7 +335,6 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         ("Self::from_static_ref(name.as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(name))"),
         ("Self::from_static_ref((*name).as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(*name))"),
         ("        (**self).as_ref()\n", "        std::ffi::OsStr::new(self.as_str())\n"),
-        ("            type_name: std::any::type_name::<A>(),\n", "            type_name: \"\",\n"),
         (
             "    pub(crate) fn get<K: ?Sized>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
             "    pub(crate) fn get<K>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
@@ -908,20 +900,6 @@ fn rewrite_aho_corasick_transitions(text: &str) -> String {
     text.to_string()
 }
 
-fn rewrite_regex_arc_from(text: &str) -> String {
-    if !text.contains("Error::from_meta_build_error") {
-        return text.to_string();
-    }
-    text.replace(
-        "let pattern = Arc::from(self.pats[0].as_str());",
-        "let pattern: Arc<str> = Arc::from(self.pats[0].as_str());",
-    )
-    .replace(
-        "let patterns = Arc::from(self.pats.as_slice());",
-        "let patterns: Arc<[String]> = Arc::from(self.pats.as_slice());",
-    )
-}
-
 fn rewrite_generic_array_functional(text: &str) -> String {
     if text.contains("unsafe trait MappedGenericSequence<T, U>") {
         return text
@@ -966,58 +944,13 @@ fn rewrite_chacha20_compile_error(text: &str) -> String {
     )
 }
 
-fn rewrite_option_ext_use(text: &str) -> String {
+fn patch_toml(text: &str) -> String {
     let mut out = text.to_string();
-    if out.starts_with("use OptionExt;\n") {
-        out = out.replacen("use OptionExt;\n", "use crate::OptionExt;\n", 1);
-    }
-    if out.contains("use tendril::")
-        || out.contains("use buf32::")
-        || out.contains("use OFLOW;")
-        || (out.contains("use fmt;") && out.contains("Tendril"))
-    {
-        for (from, to) in [
-            ("\nuse fmt;\n", "\nuse crate::fmt;\n"),
-            ("\nuse fmt::", "\nuse crate::fmt::"),
-            ("\nuse tendril::", "\nuse crate::tendril::"),
-            ("\nuse utf8;\n", "\nuse crate::utf8;\n"),
-            ("\nuse OFLOW;\n", "\nuse crate::OFLOW;\n"),
-            ("\nuse buf32::", "\nuse crate::buf32::"),
-            ("\nuse util::", "\nuse crate::util::"),
-        ] {
-            if out.contains(from) {
-                out = out.replace(from, to);
-            }
-        }
-    }
-    out
-}
-
-fn patch_toml_and_getrandom(package: &str, text: &str) -> String {
-    let mut out = text.to_string();
-    if matches!(package, "toml_parser") && out.contains("impl core::ops::Add<usize> for Span") && out.contains("Self::Output {") {
-        out = out.replace("Self::Output {", "Span {");
-    }
-    if matches!(package, "toml") && out.contains("impl<'i, I: core::slice::SliceIndex<[Spanned<DeValue<'i>>]>> core::ops::Index<I> for DeArray<'i>") {
+    if out.contains("impl<'i, I: core::slice::SliceIndex<[Spanned<DeValue<'i>>]>> core::ops::Index<I> for DeArray<'i>") {
         out = out.replace(
             "fn index(&self, index: I) -> &Self::Output {\n        self.items.index(index)\n    }",
             "fn index(&self, index: I) -> &Self::Output {\n        index.index(self.items.as_slice())\n    }",
         );
-    }
-    if matches!(package, "getrandom") && out.contains("pub unsafe fn slice_assume_init_mut<T>(slice: &mut [MaybeUninit<T>]) -> &mut [T]") {
-        out = out
-            .replace(
-                "let ptr = ptr_from_mut::<[MaybeUninit<T>]>(slice) as *mut [T];\n    // SAFETY: `MaybeUninit<T>` is guaranteed to be layout-compatible with `T`.\n    unsafe { &mut *ptr }",
-                "unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<T>(), slice.len()) }",
-            )
-            .replace(
-                "let ptr = ptr_from_ref::<[T]>(slice) as *const [MaybeUninit<T>];\n    // SAFETY: `MaybeUninit<T>` is guaranteed to be layout-compatible with `T`.\n    unsafe { &*ptr }",
-                "unsafe { slice::from_raw_parts(slice.as_ptr().cast::<MaybeUninit<T>>(), slice.len()) }",
-            )
-            .replace(
-                "let ptr = ptr_from_mut::<[T]>(slice) as *mut [MaybeUninit<T>];\n    // SAFETY: `MaybeUninit<T>` is guaranteed to be layout-compatible with `T`.\n    unsafe { &mut *ptr }",
-                "unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<MaybeUninit<T>>(), slice.len()) }",
-            );
     }
     out
 }
