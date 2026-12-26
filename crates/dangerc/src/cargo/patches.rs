@@ -2315,22 +2315,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "reqwest" => {
-            if out.contains("pub(crate) struct RequestConfig<T: RequestConfigValue>(Option<T::Value>);")
-                && !out.contains("struct __DgConfigSlot") {
-                out = out
-                    .replace(
-                        "pub(crate) struct RequestConfig<T: RequestConfigValue>(Option<T::Value>);",
-                        "pub(crate) struct RequestConfig<T: RequestConfigValue>(Option<T::Value>);\nstruct __DgConfigSlot<K, V>(Option<V>, std::marker::PhantomData<fn() -> K>);\nimpl<K, V> Default for __DgConfigSlot<K, V> {\n    fn default() -> Self { Self(None, std::marker::PhantomData) }\n}\nimpl<K, V: Clone> Clone for __DgConfigSlot<K, V> {\n    fn clone(&self) -> Self { Self(self.0.clone(), std::marker::PhantomData) }\n}",
-                    )
-                    .replace(
-                        "ext.get::<RequestConfig<T>>()",
-                        "ext.get::<__DgConfigSlot<T, T::Value>>()",
-                    )
-                    .replace(
-                        "ext.get_or_insert_default::<RequestConfig<T>>()",
-                        "ext.get_or_insert_default::<__DgConfigSlot<T, T::Value>>()",
-                    );
-            }
             if out.contains("impl Read for Conn {\n        fn poll_read(")
                 && out.contains("Read::poll_read(this.inner, cx, buf)") {
                 let target = "    impl Read for Conn {\n        fn poll_read(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: ReadBufCursor<'_>,\n        ) -> Poll<io::Result<()>> {\n            let this = self.project();\n            Read::poll_read(this.inner, cx, buf)\n        }\n    }\n\n    impl Write for Conn {\n        fn poll_write(\n            self: Pin<&mut Self>,\n            cx: &mut Context,\n            buf: &[u8],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            Write::poll_write(this.inner, cx, buf)\n        }\n\n        fn poll_write_vectored(\n            self: Pin<&mut Self>,\n            cx: &mut Context<'_>,\n            bufs: &[IoSlice<'_>],\n        ) -> Poll<Result<usize, io::Error>> {\n            let this = self.project();\n            Write::poll_write_vectored(this.inner, cx, bufs)\n        }\n\n        fn is_write_vectored(&self) -> bool {\n            self.inner.is_write_vectored()\n        }\n\n        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            Write::poll_flush(this.inner, cx)\n        }\n\n        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Result<(), io::Error>> {\n            let this = self.project();\n            Write::poll_shutdown(this.inner, cx)\n        }\n    }";
