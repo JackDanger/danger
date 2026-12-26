@@ -1068,7 +1068,14 @@ impl Rewriter<'_> {
         }
         if tokens.is_ident(at, "extern") && tokens.is_ident(at + 1, "crate") && tokens.kind(at + 2) == Some(Kind::Ident) {
             let name = tokens.spelling(at + 2).trim_start_matches("r#");
-            return self.is_direct_proc_macro(name).then(|| end_of(tokens, at, true)).flatten().map(|last| (last, String::new()));
+            return self.is_direct_proc_macro(name).then(|| end_of(tokens, at, true)).flatten().map(|last| {
+                let text = if matches!(name, "paste" | "pastey") {
+                    "macro_rules! paste { ($($t:tt)*) => { ::core::paste!($($t)*) }; }".to_string()
+                } else {
+                    String::new()
+                };
+                (last, text)
+            });
         }
         if tokens.is_ident(at, "use") {
             let mut root = at + 1;
@@ -1140,8 +1147,8 @@ impl Rewriter<'_> {
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {
         let after_run = run_end(tokens, index);
         if let Some((last, replacement)) = self.proc_macro_item_end(tokens, after_run) {
-            let text = if replacement.is_empty() {
-                String::new()
+            let text = if replacement.is_empty() || replacement.starts_with("macro_rules!") {
+                replacement
             } else {
                 format!("{}{}", &tokens.text[tokens.list[index].start..tokens.list[after_run].start], replacement)
             };
