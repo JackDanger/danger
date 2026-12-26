@@ -85,6 +85,8 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tokio-tungstenite", &["0.26.2"]),
     ("tokio-util", &["0.7.18", "0.7.20"]),
     ("toml", &["0.9.12+spec-1.1.0", "1.0.3+spec-1.1.0", "1.1.2+spec-1.1.0", "1.1.8+spec-1.1.0"]),
+    ("tracing", &["0.1.44"]),
+    ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
     ("tract-data", &["0.23.8"]),
     ("tract-hir", &["0.23.8"]),
@@ -92,8 +94,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tract-nnef", &["0.23.8"]),
     ("tract-onnx", &["0.23.8"]),
     ("tract-onnx-opl", &["0.23.8"]),
-    ("tracing", &["0.1.44"]),
-    ("tracing-subscriber", &["0.3.23"]),
     ("typeid", &["1.0.3"]),
     ("unicode-bidi", &["0.3.18"]),
     ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
@@ -117,7 +117,8 @@ pub enum Coverage {
 /// Whether `package` is patched. A published package is recognized by name. A package on disk
 /// must also have a version that was checked, which a local copy of a published crate has.
 pub fn coverage(package: &Package, published: bool) -> Option<Coverage> {
-    let (_, versions) = PATCHED.iter().find(|(name, _)| *name == package.name)?;
+    let idx = PATCHED.binary_search_by_key(&package.name.as_str(), |(name, _)| *name).ok()?;
+    let (_, versions) = PATCHED[idx];
     if versions.contains(&package.version.as_str()) {
         Some(Coverage::Checked)
     } else {
@@ -151,24 +152,30 @@ pub fn apply(package: &str, text: &str) -> String {
 
 /// `text`, one file of `package`, with that package's patches applied in place where possible.
 pub fn apply_owned(package: &str, text: String) -> String {
-    let text = if matches!(package, "tokio" | "tokio-util") { rewrite_nonstatic_try_transmute(&text) } else { text };
-    let text = if matches!(package, "iced-x86") { rewrite_iced_decoder(&text) } else { text };
-    let text = if matches!(package, "clap_builder") { rewrite_clap_flatten(&text) } else { text };
-    let text = if matches!(package, "clap_builder" | "winnow") { rewrite_clap_partial_eq(&text) } else { text };
-    let text = if matches!(package, "bstr" | "winnow") { rewrite_winnow_bits_trace(&text) } else { text };
-    let text = if matches!(package, "hcl-edit" | "indexmap") { rewrite_hcl_edit(&text) } else { text };
+    if PATCHED.binary_search_by_key(&package, |(name, _)| *name).is_err() {
+        return text;
+    }
+    let text = match package {
+        "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
+        "iced-x86" => rewrite_iced_decoder(text),
+        "clap_builder" => rewrite_clap_partial_eq(rewrite_clap_flatten(text)),
+        "winnow" => rewrite_winnow_bits_trace(rewrite_clap_partial_eq(text)),
+        "bstr" => rewrite_winnow_bits_trace(text),
+        "hcl-edit" | "indexmap" => rewrite_hcl_edit(text),
+        "generic-array" => rewrite_generic_array_functional(text),
+        "chacha20" => rewrite_chacha20_compile_error(text),
+        "toml" => patch_toml(text),
+        "ndarray" => rewrite_ndarray_parts_ptr(text),
+        "half" => rewrite_half_zerocopy(text),
+        _ => text,
+    };
     let text = patch_table(package, text);
-    let text = if matches!(package, "generic-array") { rewrite_generic_array_functional(&text) } else { text };
-    let text = if matches!(package, "chacha20") { rewrite_chacha20_compile_error(&text) } else { text };
-    let text = if matches!(package, "toml") { patch_toml(&text) } else { text };
-    let text = if matches!(package, "ndarray") { rewrite_ndarray_parts_ptr(&text) } else { text };
-    let text = if matches!(package, "half") { rewrite_half_zerocopy(&text) } else { text };
     patch_blocks(package, text)
 }
 
-fn rewrite_half_zerocopy(text: &str) -> String {
+fn rewrite_half_zerocopy(text: String) -> String {
     if !text.contains("only_derive_is_allowed_to_implement_this_trait") {
-        return text.to_string();
+        return text;
     }
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -180,9 +187,9 @@ fn rewrite_half_zerocopy(text: &str) -> String {
     out
 }
 
-fn rewrite_ndarray_parts_ptr(text: &str) -> String {
+fn rewrite_ndarray_parts_ptr(text: String) -> String {
     if !text.contains(".parts.ptr") {
-        return text.to_string();
+        return text;
     }
     let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
@@ -200,7 +207,7 @@ fn rewrite_ndarray_parts_ptr(text: &str) -> String {
     out
 }
 
-fn rewrite_nonstatic_try_transmute(text: &str) -> String {
+fn rewrite_nonstatic_try_transmute(text: String) -> String {
     if text.contains("fn nonstatic_typeid")
         && text.contains("trait NonStaticAny")
         && text.contains("pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src>")
@@ -218,10 +225,10 @@ fn rewrite_nonstatic_try_transmute(text: &str) -> String {
             .replace("Layout::for_value::<T>(&*boxed)", "Layout::for_value(&*boxed)")
             .replace("let raw: *mut T = ", "let raw = ");
     }
-    text.to_string()
+    text
 }
 
-fn rewrite_iced_decoder(text: &str) -> String {
+fn rewrite_iced_decoder(text: String) -> String {
     if text.contains("read_op_mem_fns: [fn(&mut Instruction, &mut Decoder<'a>) -> bool; 0x18]")
         && text.contains("let read_op_mem_fns = [")
     {
@@ -230,12 +237,12 @@ fn rewrite_iced_decoder(text: &str) -> String {
             "let read_op_mem_fns: [fn(&mut Instruction, &mut Decoder<'a>) -> bool; 0x18] = [",
         );
     }
-    text.to_string()
+    text
 }
 
-fn rewrite_clap_flatten(text: &str) -> String {
+fn rewrite_clap_flatten(mut text: String) -> String {
     if !text.contains("Flatten<") {
-        return text.to_string();
+        return text;
     }
     let replacements = [
         (
@@ -259,16 +266,15 @@ fn rewrite_clap_flatten(text: &str) -> String {
             "Flatten<Iter<'_, Vec<OsString>>, Iter<'_, OsString>>",
         ),
     ];
-    let mut out = text.to_string();
     for (from, to) in replacements {
-        if out.contains(from) {
-            out = out.replace(from, to);
+        if text.contains(from) {
+            text = text.replace(from, to);
         }
     }
-    out
+    text
 }
 
-fn rewrite_clap_partial_eq(text: &str) -> String {
+fn rewrite_clap_partial_eq(text: String) -> String {
     if !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
             && !text.contains("pub(crate) fn contains_key<Q: ?Sized>(&self, key: &Q)")
@@ -277,7 +283,7 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
             && !text.contains("any.verify(move |t: &<Input as Stream>::Token| !set.contains_token(t.clone())),")
             && !text.contains("any.verify(move |t: &<Input as Stream>::Token| set.contains_token(t.clone())),")
     {
-        return text.to_string();
+        return text;
     }
     let replacements = [
         (
@@ -330,7 +336,7 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
     out
 }
 
-fn rewrite_winnow_bits_trace(text: &str) -> String {
+fn rewrite_winnow_bits_trace(text: String) -> String {
     if !text.contains("Bits<Input>")
             && !text.contains("impl_partial_eq!(Bytes,")
             && !text.contains("impl_partial_eq!(BStr,")
@@ -338,7 +344,7 @@ fn rewrite_winnow_bits_trace(text: &str) -> String {
             && !text.contains("let e = e.into_inner().unwrap_or_else(|_err| {")
             && !text.contains("alt(((one_of('1'..='9'), digit0).void(), one_of('0').void()))")
     {
-        return text.to_string();
+        return text;
     }
     if text.contains("alt(((one_of('1'..='9'), digit0).void(), one_of('0').void()))") {
         return text
@@ -431,10 +437,10 @@ impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: 
         && !text.contains("trace(\"pattern\",")
         && !text.contains("trace(\"bool\",")
     {
-        return text.to_string();
+        return text;
     }
-    let Ok(tokens) = Tokens::lex(text) else {
-        return text.to_string();
+    let Ok(tokens) = Tokens::lex(&text) else {
+        return text;
     };
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0;
@@ -479,7 +485,7 @@ impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: 
     out
 }
 
-fn rewrite_hcl_edit(text: &str) -> String {
+fn rewrite_hcl_edit(text: String) -> String {
     if !text.contains("StrContext::Label(\"expression\")")
             && !text.contains("pub(super) fn prefix_decorated")
             && !text.contains("unique attribute key; found redefined attribute")
@@ -492,7 +498,7 @@ fn rewrite_hcl_edit(text: &str) -> String {
             && !text.contains("pub(super) fn from_boxed(entries: Box<[Bucket<")
             && !text.contains("EscapedMarker::Interpolation")
     {
-        return text.to_string();
+        return text;
     }
     text.replace(
         "            _ => cut_err(fail)\n                .context(StrContext::Label(\"expression\"))",
@@ -720,7 +726,7 @@ fn rewrite_hcl_edit(text: &str) -> String {
     )
 }
 
-fn rewrite_generic_array_functional(text: &str) -> String {
+fn rewrite_generic_array_functional(text: String) -> String {
     if text.contains("unsafe trait MappedGenericSequence<T, U>") {
         return text
             .replace(
@@ -742,13 +748,13 @@ fn rewrite_generic_array_functional(text: &str) -> String {
             "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(Self::Item) -> U,",
         );
     }
-    text.to_string()
+    text
 }
 
-fn rewrite_chacha20_compile_error(text: &str) -> String {
+fn rewrite_chacha20_compile_error(text: String) -> String {
     if !text.contains("chacha20_backend = \"avx512\"`")
     {
-        return text.to_string();
+        return text;
     }
     text.replace(
         "`chacha20_backend = \"avx512\"`",
@@ -764,15 +770,14 @@ fn rewrite_chacha20_compile_error(text: &str) -> String {
     )
 }
 
-fn patch_toml(text: &str) -> String {
-    let mut out = text.to_string();
-    if out.contains("impl<'i, I: core::slice::SliceIndex<[Spanned<DeValue<'i>>]>> core::ops::Index<I> for DeArray<'i>") {
-        out = out.replace(
+fn patch_toml(mut text: String) -> String {
+    if text.contains("impl<'i, I: core::slice::SliceIndex<[Spanned<DeValue<'i>>]>> core::ops::Index<I> for DeArray<'i>") {
+        text = text.replace(
             "fn index(&self, index: I) -> &Self::Output {\n        self.items.index(index)\n    }",
             "fn index(&self, index: I) -> &Self::Output {\n        index.index(self.items.as_slice())\n    }",
         );
     }
-    out
+    text
 }
 
 fn patch_blocks(package: &str, mut out: String) -> String {
@@ -4269,9 +4274,16 @@ fn nonstatic_typeid<T: ?Sized>() -> TypeId {
     todo!()
 }
 "#;
-        let out = rewrite_nonstatic_try_transmute(input);
+        let out = rewrite_nonstatic_try_transmute(input.to_string());
         assert!(out.contains("Err(x)"));
         assert!(!out.contains("NonStaticAny"));
+    }
+
+    #[test]
+    fn patched_table_is_sorted() {
+        for pair in PATCHED.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "PATCHED out of order: {} >= {}", pair[0].0, pair[1].0);
+        }
     }
 
     #[test]
