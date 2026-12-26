@@ -3993,8 +3993,27 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "where P: IntoNdProducer<Dim=D>,",
             "Some(sum / aview0(&axis_length))",
             "fn into_ptr(self) -> Self::Ptr",
+            "self.parts\n            .ptr",
+            "S: DataOwned<Elem=A> + DataMut,",
+            "pub fn assign_to<P>(&self, to: P)",
         ],
         replacements: &[
+            (
+                "self.parts\n            .ptr",
+                "self.parts.ptr.cast()",
+            ),
+            (
+                "    S: DataOwned<Elem=A> + DataMut,",
+                "    S: DataOwned<Elem=A> + DataMut,\n    S::MaybeUninit: crate::RawDataSubst<A, Elem = std::mem::MaybeUninit<A>, Output = S>,",
+            ),
+            (
+                "    S2: DataOwned<Elem=B> + DataMut,",
+                "    S2: DataOwned<Elem=B> + DataMut,\n    S2::MaybeUninit: crate::RawDataSubst<B, Elem = std::mem::MaybeUninit<B>, Output = S2>,",
+            ),
+            (
+                "    pub fn assign_to<P>(&self, to: P)\n    where\n        P: IntoNdProducer<Dim = D>,\n        P::Item: AssignElem<A>,",
+                "    pub fn assign_to<P>(&self, to: P)\n    where\n        P: IntoNdProducer<Dim = D>,\n        P::Output: crate::NdProducer<Dim = D, Item = P::Item>,\n        P::Item: AssignElem<A>,",
+            ),
             (
                 "unsafe { NonNull::new_unchecked(x as *const A as *mut A) }",
                 "unsafe { NonNull::new_unchecked(x as *const A as *mut ()) }",
@@ -4017,11 +4036,11 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "res_dim.set_axis(axis, arrays.len());",
-                "Dimension::set_axis(&mut res_dim, axis, arrays.len());",
+                "res_dim[axis.index()] = arrays.len();",
             ),
             (
                 "res_dim.set_axis(axis, 0);",
-                "Dimension::set_axis(&mut res_dim, axis, 0);",
+                "res_dim[axis.index()] = 0;",
             ),
             (
                 "ArrayView::from(&[])",
@@ -4045,7 +4064,7 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             ),
             (
                 "Some(sum / aview0(&axis_length))",
-                "Some(sum / axis_length)",
+                "Some(sum.mapv_into(|v| v / axis_length))",
             ),
             (
                 "        self.parts\n    }\n\n    fn layout(&self) -> Layout",
