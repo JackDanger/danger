@@ -31,14 +31,26 @@ pub enum Status {
     Noticed,
     /// The checker gives it no pass, though no claim fails.
     Refused,
-    /// No process can tell it from the original.
+    /// No process, end or claim can tell it from the original.
     Same,
-    /// It reaches new shared state that no process looks at.
-    Unobserved,
+    /// It shows nothing new, and can no longer end in every way the original can.
+    Fewer,
+    /// Only messages that nobody receives differ.
+    Unreceived,
+    /// No claim notices it. It gives shared state new values, and no process reads them.
+    Unread,
+    /// No claim notices it, though a process, the end or the progress of the program differs.
     Unnoticed,
     Undecided,
     /// The model never runs the statement.
     Unreached,
+}
+
+impl Status {
+    /// Whether no claim notices the break, and it is not one that makes no difference.
+    fn is_gap(&self) -> bool {
+        matches!(self, Status::Unnoticed | Status::Unread | Status::Fewer | Status::Unreceived)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +59,8 @@ pub struct Finding {
     pub status: Status,
     pub detail: String,
     pub run: Vec<Taken>,
+    /// What to do about a gap for which no claim could be worked out.
+    pub hint: String,
     pub accepted: Option<String>,
 }
 
@@ -79,6 +93,8 @@ pub struct Audit {
     pub orderings: usize,
     pub findings: Vec<Finding>,
     pub suggestions: Vec<Suggestion>,
+    /// Claims to try for a break whose suggestion does not stand.
+    spares: Vec<Suggestion>,
     pub remarks: Vec<Remark>,
     /// Why the original itself could not be audited: `broken`, `refused`, `vacuous` or `undecided`, the
     /// claim, and the reason.
@@ -111,6 +127,9 @@ pub struct Request {
 
 /// The runtime library keeps the settings it has in every other checker, so it is built once.
 const QUICK_PROFILE: &str = "[profile.release]\ndebug = 0\nopt-level = 0\npanic = \"unwind\"\noverflow-checks = true\n\n[profile.release.package.danger-rt]\ndebug = 1\nopt-level = 3\noverflow-checks = false\n";
+
+/// How the name of every suggested claim starts.
+const SUGGESTED: &str = "suggested_";
 
 const USAGE: &str = "See `danger help audit`.";
 
@@ -210,8 +229,17 @@ pub fn audit(source: &Source, request: &Request) -> Result<Audit, String> {
     audit.accept(&source.program, request);
     if request.quick {
         audit.suggestions.clear();
+        audit.spares.clear();
     }
-    confirm(source, &mut audit, &options, build);
+    audit.name_apart(&source.text);
+    let first = std::mem::take(&mut audit.suggestions);
+    confirm(source, &mut audit, first, &options, build);
+    let mut spares = std::mem::take(&mut audit.spares);
+    for spare in &mut spares {
+        spare.breaks.retain(|k| !audit.suggestions.iter().any(|s| s.breaks.contains(k)));
+    }
+    spares.retain(|s| !s.breaks.is_empty());
+    confirm(source, &mut audit, spares, &options, build);
     Ok(audit)
 }
 
@@ -237,14 +265,14 @@ impl Audit {
         for accept in program.acceptances.iter().filter(|a| a.claim.starts_with("break_")) {
             let finding = self.findings.iter_mut().find(|f| f.made.id == accept.claim);
             let instead = match finding {
-                Some(finding) if matches!(finding.status, Status::Unnoticed | Status::Undecided) => {
+                Some(finding) if finding.status.is_gap() || finding.status == Status::Undecided => {
                     finding.accepted = Some(accept.reason.clone());
                     continue;
                 }
                 Some(finding) if finding.status == Status::Noticed => format!("`{}` notices it", finding.detail),
                 Some(finding) if finding.status == Status::Refused => "the checker refuses that program".to_string(),
                 Some(finding) if finding.status == Status::Unreached => "the model never runs that line".to_string(),
-                Some(_) => "it changes nothing a process can see".to_string(),
+                Some(_) => "it shows nothing that the original does not".to_string(),
                 None => "no break has that name".to_string(),
             };
             if default && self.cut.is_none() {
@@ -258,10 +286,22 @@ impl Audit {
             }
         }
         let open = |k: &usize| self.findings[*k].accepted.is_none();
-        for suggestion in &mut self.suggestions {
+        for suggestion in self.suggestions.iter_mut().chain(&mut self.spares) {
             suggestion.breaks.retain(open);
         }
+        self.spares.retain(|s| !s.breaks.is_empty());
         self.suggestions.retain(|s| !s.breaks.is_empty());
+    }
+
+    /// Gives the suggested claims names that the file does not use yet.
+    fn name_apart(&mut self, text: &str) {
+        let number = |rest: &str| rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<usize>().ok());
+        let taken = text.split(SUGGESTED).skip(1).filter_map(number).max().unwrap_or(0);
+        for suggestion in self.suggestions.iter_mut().chain(&mut self.spares) {
+            let Some((before, rest)) = suggestion.line.split_once(SUGGESTED) else { continue };
+            let Some(k) = number(rest) else { continue };
+            suggestion.line = format!("{before}{SUGGESTED}{}{}", k + taken, &rest[k.to_string().len()..]);
+        }
     }
 
     /// Whether a larger bound could not decide more.
@@ -272,8 +312,10 @@ impl Audit {
 
 /// Checks the suggested claims as the source would state them, and keeps those that the original
 /// keeps and that a break they are meant for fails.
-fn confirm(source: &Source, audit: &mut Audit, options: &[String], build: Build) {
-    let mut waiting = vec![std::mem::take(&mut audit.suggestions)];
+fn confirm(source: &Source, audit: &mut Audit, mut claims: Vec<Suggestion>, options: &[String], build: Build) {
+    let starts = |line: u32| source.text.lines().nth(line as usize - 1).unwrap_or_default().split_whitespace().next();
+    claims.retain(|s| s.before.is_none_or(|line| !matches!(starts(line), Some("proc" | "machine" | "daemon" | "unfair" | "fn"))));
+    let mut waiting = vec![claims];
     while let Some(mut claims) = waiting.pop() {
         if claims.is_empty() {
             continue;
@@ -338,7 +380,7 @@ fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<
     audit.findings = broken
         .breaks
         .iter()
-        .map(|made| Finding { made: made.clone(), status: Status::Undecided, detail: String::new(), run: Vec::new(), accepted: None })
+        .map(|made| Finding { made: made.clone(), status: Status::Undecided, detail: String::new(), run: Vec::new(), hint: String::new(), accepted: None })
         .collect();
     let words = lexer::lex(&source.text).map_err(at)?.into_iter().map(|t| t.text).collect();
     let code = gen::code(&program, &infos, broken.breaks.len(), &words);
@@ -420,7 +462,9 @@ fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
                     "noticed" => Status::Noticed,
                     "refused" => Status::Refused,
                     "same" => Status::Same,
-                    "unobserved" => Status::Unobserved,
+                    "fewer" => Status::Fewer,
+                    "unreceived" => Status::Unreceived,
+                    "unread" => Status::Unread,
                     "unnoticed" => Status::Unnoticed,
                     "unreached" => Status::Unreached,
                     _ => Status::Undecided,
@@ -430,9 +474,11 @@ fn read(output: &str, audit: &mut Audit) -> Result<(), String> {
                 let k = number(k)?;
                 audit.findings[k].run.push(Taken { who: who.into(), from: from.into(), changes: changes.into() });
             }
-            ["claim", kind, numbers, name, expr] => {
+            ["hint", k, hint] => audit.findings[number(k)?].hint = hint.to_string(),
+            [list @ ("claim" | "spare"), kind, numbers, name, expr] => {
                 let breaks = numbers.split(',').map(number).collect::<Result<_, _>>()?;
-                audit.suggestions.push(match (kind, name.parse()) {
+                let list = if list == "claim" { &mut audit.suggestions } else { &mut audit.spares };
+                list.push(match (kind, name.parse()) {
                     ("assert", Ok(line)) => Suggestion { line: format!("aux {{ assert!({expr}); }}"), before: Some(line), breaks },
                     _ => Suggestion { line: format!("{kind} {name}: {expr};"), before: None, breaks },
                 });

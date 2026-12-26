@@ -43,7 +43,7 @@ Usage: danger audit FILE.dg [OPTIONS]
 
 Each break mirrors a real concurrency bug: an atomic update split in two,
 a lock left out, two operations swapped, a missing store, wait or check,
-a bound off by one. A break that changes nothing any process can see is
+a bound off by one. A break that shows nothing the model does not is
 left out. For the rest a claim of the model has to fail on a real run.
 
 For each break that no claim notices, the report gives a run, the value

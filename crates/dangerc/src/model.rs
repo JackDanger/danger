@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -25,6 +26,7 @@ struct Block {
     label: Option<String>,
     /// Whether only a broken program of an audit runs it.
     broken: bool,
+    retry: Option<Retry>,
     guards: Vec<Guard>,
     code: Vec<String>,
     term: Term,
@@ -52,6 +54,13 @@ enum Hold {
     Forever,
 }
 
+/// For an audit, the outermost loop around a block that only tries again, and the locals it sets.
+#[derive(Clone)]
+struct Retry {
+    number: usize,
+    sets: BTreeSet<String>,
+}
+
 /// A loop being lowered: where `break` and `continue` go, and how many locks were held outside it.
 struct Loop {
     exit: usize,
@@ -72,6 +81,9 @@ struct Lowerer<'a> {
     matches: Vec<String>,
     /// How many broken statements of an audit surround the one being lowered.
     broken: usize,
+    /// Whether the program tells an audit what its processes read.
+    audit: bool,
+    retry: Option<Retry>,
 }
 
 /// Each atomic location and each lock gets a number, for the happens-before tracker.
@@ -285,7 +297,7 @@ pub fn generated(
 
 fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Result<String> {
     let mut lowerer =
-        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0 };
+        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0, audit, retry: None };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
     let end = lowerer.lower(&proc.body, entry)?;
     lowerer.blocks[end].term = Term::Done;
@@ -339,6 +351,12 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Resu
     if audit {
         let broken: Vec<String> = lowerer.blocks.iter().enumerate().filter(|(_, b)| b.broken).map(|(id, _)| format!("{id} | ")).collect();
         writeln!(out, "fn broken_{n}(pc: u32) -> bool {{ matches!(pc, {}4294967294) }}\n", broken.concat()).unwrap();
+        let retry = |answer: &dyn Fn(&Retry) -> String| -> String {
+            lowerer.blocks.iter().enumerate().filter_map(|(id, b)| Some(format!("{id} => {}, ", answer(b.retry.as_ref()?)))).collect()
+        };
+        writeln!(out, "fn retry_{n}(pc: u32) -> u32 {{ match pc {{ {}_ => 0 }} }}\n", retry(&|r| r.number.to_string())).unwrap();
+        let sets = |r: &Retry| format!("matches!(name, {})", r.sets.iter().map(|s| format!("\"{s}\"")).chain(["\"\"".into()]).collect::<Vec<_>>().join(" | "));
+        writeln!(out, "fn retried_{n}(pc: u32, name: &str) -> bool {{ let _ = name; match pc {{ {}_ => false }} }}\n", retry(&sets)).unwrap();
     }
     writeln!(out, "fn location_{n}(pc: u32) -> &'static str {{\n    match pc {{").unwrap();
     for (id, b) in lowerer.blocks.iter().enumerate() {
@@ -456,6 +474,7 @@ impl Lowerer<'_> {
             head: String::new(),
             label: None,
             broken: self.broken > 0,
+            retry: self.retry.clone(),
             guards: self.guards.clone(),
             code: Vec::new(),
             term: Term::Open,
@@ -574,7 +593,20 @@ impl Lowerer<'_> {
         }
     }
 
-    fn head_for(&self, op: &Op, target: Option<&str>) -> String {
+    /// Tells an audit what a process read, for a claim to be held against.
+    fn saw(&self, line: u32, what: &str, target: &str, value: &str) -> String {
+        if !self.audit || target.starts_with("__danger_") {
+            return String::new();
+        }
+        let site = format!("{line} {what} {target}").bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        format!(" danger_rt::audit::saw({site}, \"line {line} {}\", {value});", escape_str(what))
+    }
+
+    fn head_for(&self, line: u32, op: &Op, target: Option<&str>) -> String {
+        let read = |target: &str, value: &str| match op.place() {
+            Some(place) => self.saw(line, &format!("reads `{}`", place.name), target, value),
+            None => String::new(),
+        };
         match (op, target) {
             (Op::Load { place, order, until: Some((name, cond)) }, target) => {
                 let assign = target.map(|t| format!("{t} = __seen;")).unwrap_or_default();
@@ -586,12 +618,13 @@ impl Lowerer<'_> {
                 };
                 let waited = if access.is_empty() { "" } else { "L.__waited = false; " };
                 format!(
-                    "let __seen = {}; if !{{ let {name} = __seen; {} }} {{ {first_failure}break 'run Status::Blocked; }} {waited}{access}{assign}",
+                    "let __seen = {}; if !{{ let {name} = __seen; {} }} {{ {first_failure}break 'run Status::Blocked; }} {waited}{access}{assign}{}",
                     self.loaded(place),
                     render(cond),
+                    read(target.unwrap_or_default(), "&__seen"),
                 )
             }
-            (_, Some(name)) => format!("{name} = {};", self.op_expr(op)),
+            (_, Some(name)) => format!("{name} = {};{}", self.op_expr(op), read(name, &format!("&{name}"))),
             (_, None) => format!("let _ = {};", self.op_expr(op)),
         }
     }
@@ -602,7 +635,7 @@ impl Lowerer<'_> {
 
     /// Takes a message into `target`, an `Option<(sender, __Message)>`: `None` is the timeout.
     /// Without a timeout arm the process is disabled until a message is eligible.
-    fn receive_head(&self, defers: &[Tokens], timeout: bool, target: &str) -> String {
+    fn receive_head(&self, line: u32, defers: &[Tokens], timeout: bool, target: &str) -> String {
         let deferred: String = defers.iter().map(|d| format!("{} => false, ", render(d))).collect();
         let wanted = format!(
             "|__m: &__Message| -> bool {{ match <{} as __Envelope>::peek(__m).clone() {{ {deferred}_ => true }} }}",
@@ -613,7 +646,9 @@ impl Lowerer<'_> {
         } else {
             format!("if !__net.has_eligible(__me, {wanted}) {{ break 'run Status::Blocked; }} ")
         };
-        format!("{block}{target} = __net.receive(__me, {wanted}, {timeout}, __o);")
+        let saw = self.saw(line, "receives", "", "__m");
+        let saw = if saw.is_empty() { saw } else { format!(" if let Some((_, __m)) = &{target} {{{saw} }}") };
+        format!("{block}{target} = __net.receive(__me, {wanted}, {timeout}, __o);{saw}")
     }
 
     fn arm_head(&self, arm: &ReceiveArm) -> String {
@@ -707,13 +742,13 @@ impl Lowerer<'_> {
             }
             match &s.kind {
                 StmtKind::Let { name, rhs: Rhs::Op(op), .. } | StmtKind::Assign { name, op } => {
-                    let head = self.head_for(op, Some(name));
+                    let head = self.head_for(s.line, op, Some(name));
                     cur = self.boundary(cur, s, head);
                     let resets = self.reset_temporaries(&self.op_expr(op), Some(name));
                     self.blocks[cur].code.push(resets);
                 }
                 StmtKind::OpStmt(op) => {
-                    let head = self.head_for(op, None);
+                    let head = self.head_for(s.line, op, None);
                     cur = self.boundary(cur, s, head);
                     let resets = self.reset_temporaries(&self.op_expr(op), None);
                     self.blocks[cur].code.push(resets);
@@ -742,8 +777,16 @@ impl Lowerer<'_> {
                     let head = if free { condition } else { format!(
                         "if __g.{lock}__owner{at}.is_some() {{ break 'run Status::BlockedOnLock; }} {condition}__g.{lock}__owner{at} = Some(__me);{hb}{noted}"
                     ) };
+                    let looks: String = crate::audit::breaks::looked_at(guard, body)
+                        .iter()
+                        .map(|field| {
+                            let (dot, of) = if field.is_empty() { ("", String::new()) } else { (".", format!("{lock}.{field}")) };
+                            self.saw(s.line, &format!("finds `{}`", if of.is_empty() { lock } else { &of }), "", &format!("&__g.{lock}{at}{dot}{field}"))
+                        })
+                        .collect();
+                    let head = format!("{head}{looks}");
                     let acquired = if let Hold::Torn(copy, before) = &hold {
-                        let read = self.boundary(cur, s, format!("{head}{copy} = __g.{lock}{at}.clone();"));
+                        let read = self.boundary(cur, s, format!("{head} {copy} = __g.{lock}{at}.clone();"));
                         self.guards.push(held.clone());
                         self.boundary(read, s, format!("{before} = {copy}.clone();"))
                     } else {
@@ -770,6 +813,15 @@ impl Lowerer<'_> {
                     let e_end = self.lower(otherwise.as_deref().unwrap_or(&[]), e)?;
                     self.goto(e_end, join);
                     cur = join;
+                }
+                StmtKind::While { .. } | StmtKind::Loop { .. } if self.audit && self.retry.is_none() && crate::audit::breaks::retries(s).is_some() => {
+                    let sets = crate::audit::breaks::retries(s).expect("the guard asked");
+                    let after = self.plain(s.line);
+                    self.retry = Some(Retry { number: self.blocks.len(), sets });
+                    let end = self.lower(std::slice::from_ref(s), cur)?;
+                    self.retry = None;
+                    self.goto(end, after);
+                    cur = after;
                 }
                 StmtKind::While { cond, body } => {
                     let (head, inside, exit) = (self.plain(s.line), self.plain(s.line), self.plain(s.line));
@@ -813,7 +865,7 @@ impl Lowerer<'_> {
                 StmtKind::Receive { id, arms, defers, timeout } if s.receive_needs_arm_lowering() => {
                     let received = format!("__dg_received_{id}");
                     let arm = format!("__dg_arm_{id}");
-                    let head = self.receive_head(defers, timeout.is_some(), &received);
+                    let head = self.receive_head(s.line, defers, timeout.is_some(), &received);
                     cur = self.boundary(cur, s, head);
                     let message = self.message_type();
                     let heads: String = arms.iter().enumerate().map(|(k, a)| format!("{} => {k}, ", self.arm_head(a))).collect();
@@ -850,7 +902,7 @@ impl Lowerer<'_> {
                     cur = join;
                 }
                 StmtKind::Receive { arms, defers, timeout, .. } => {
-                    let head = format!("let __got: Option<(usize, __Message)>; {}", self.receive_head(defers, timeout.is_some(), "__got"));
+                    let head = format!("let __got: Option<(usize, __Message)>; {}", self.receive_head(s.line, defers, timeout.is_some(), "__got"));
                     cur = self.boundary(cur, s, head);
                     let handled: Vec<String> = arms
                         .iter()

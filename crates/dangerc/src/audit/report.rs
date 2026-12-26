@@ -5,6 +5,11 @@ use std::process::ExitCode;
 use super::{Audit, Finding, Request, Status, Suggestion, Taken};
 use crate::cli::quoted;
 
+/// Whether no claim notices a break that something could notice, and nobody accepted it.
+fn is_gap(finding: &Finding) -> bool {
+    finding.status.is_gap() && finding.accepted.is_none()
+}
+
 /// The exit codes of docs/claims.md: a gap is something left to do, as an undecided claim is.
 fn verdict(audit: &Audit) -> (&'static str, u8) {
     match audit.stopped.as_ref().map(|(how, _, _)| how.as_str()) {
@@ -16,7 +21,7 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
     let open = |status: Status| audit.findings.iter().any(|f| f.status == status && f.accepted.is_none());
     if !audit.stale.is_empty() {
         ("stale_acceptance", 4)
-    } else if open(Status::Unnoticed) || audit.remarks.iter().any(|r| r.accepted.is_none()) {
+    } else if audit.findings.iter().any(is_gap) || audit.remarks.iter().any(|r| r.accepted.is_none()) {
         ("weak", 2)
     } else if open(Status::Undecided) {
         ("undecided", 2)
@@ -62,8 +67,12 @@ fn next(request: &Request, audit: &Audit, k: usize) -> String {
         let bound = audit.states.max(400_000).saturating_mul(4);
         return format!("add a `model audit {{ .. }}` block with smaller values, which audits then use, or run `{} --max-states {bound}`", command(request, audit, "audit"));
     }
+    if matches!(finding.status, Status::Fewer | Status::Unreceived) {
+        return format!("no claim about every run can notice this: make what is lost certain and state it as a `property`, or write `accept {}: \"REASON\";`", finding.made.id);
+    }
     match audit.suggestions.iter().find(|s| s.breaks.contains(&k)) {
         Some(suggestion) => format!("add `{}`{}, which holds here and fails with this break", suggestion.line, place(suggestion)),
+        None if !finding.hint.is_empty() => finding.hint.clone(),
         None => "add an `assert!` or an `invariant` that is false in the last state of this run".into(),
     }
 }
@@ -109,7 +118,8 @@ pub fn short(request: &Request, audited: Result<Audit, String>) -> Short {
         return said("not_audited", format!("claims not audited: {why}\n  next: run `{next}`"), String::new());
     }
     let ids = |status: Status| -> Vec<&Finding> { audit.findings.iter().filter(|f| f.status == status && f.accepted.is_none()).collect() };
-    let (gaps, undecided) = (ids(Status::Unnoticed), ids(Status::Undecided));
+    let gaps: Vec<&Finding> = audit.findings.iter().filter(|f| is_gap(f)).collect();
+    let undecided = ids(Status::Undecided);
     let remarks: Vec<_> = audit.remarks.iter().filter(|r| r.accepted.is_none()).collect();
     let mut lines = Vec::new();
     if !gaps.is_empty() {
@@ -156,7 +166,7 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
         };
         println!("{what}\n  next: run `{}` and fix that first", command(request, audit, "check"));
     }
-    let gaps: Vec<usize> = (0..audit.findings.len()).filter(|&k| audit.findings[k].status == Status::Unnoticed && audit.findings[k].accepted.is_none()).collect();
+    let gaps: Vec<usize> = (0..audit.findings.len()).filter(|&k| is_gap(&audit.findings[k])).collect();
     let mut told = Vec::new();
     for suggestion in &audit.suggestions {
         let its: Vec<usize> = gaps.iter().copied().filter(|k| suggestion.breaks.contains(k) && !told.contains(k)).collect();
@@ -168,6 +178,18 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
         run(&audit.findings[its[0]], its.len() > 1);
         println!("  next: add `{}`{}\n        It holds here and fails with {}.", suggestion.line, place(suggestion), if its.len() == 1 { "this break" } else { "each of them" });
         told.extend(its);
+    }
+    for (status, how) in [
+        (Status::Fewer, "Some ends of the program are lost with these, and nothing new happens. No claim about every run can notice that:"),
+        (Status::Unreceived, "Only messages that nobody receives differ with these. No claim can name them:"),
+    ] {
+        let its: Vec<usize> = gaps.iter().copied().filter(|&k| audit.findings[k].status == status).collect();
+        if !its.is_empty() {
+            println!("\n{how}");
+            its.iter().for_each(|&k| println!("  {}  {file}:{}: {}", audit.findings[k].made.id, audit.findings[k].made.line, audit.findings[k].made.what));
+            println!("  next: make what is lost certain and state it as a `property`, or accept each with a line like\n        `accept {}: \"REASON\";`", audit.findings[its[0]].made.id);
+            told.extend(its);
+        }
     }
     for &k in gaps.iter().filter(|k| !told.contains(k)) {
         println!("\nNo claim notices this break:");
@@ -214,15 +236,17 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     if audit.stopped.is_none() {
         let accepted = audit.findings.iter().filter(|f| f.accepted.is_some()).count();
         println!(
-            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} undecided, {}{} refused by the checker, {} change nothing a process can see, {} never run",
+            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} unnoticed that no process reads, {} that only lose ends or messages, {} undecided, {}{} refused by the checker, {} make no difference, {} never run",
             audit.findings.len(),
             audit.states,
             count(audit, Status::Noticed),
             count(audit, Status::Unnoticed),
+            count(audit, Status::Unread),
+            count(audit, Status::Fewer) + count(audit, Status::Unreceived),
             count(audit, Status::Undecided),
             if accepted > 0 { format!("{accepted} accepted, ") } else { String::new() },
             count(audit, Status::Refused),
-            count(audit, Status::Same) + count(audit, Status::Unobserved),
+            count(audit, Status::Same),
             count(audit, Status::Unreached),
         );
         if audit.orderings > 0 {
@@ -261,18 +285,20 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
     let findings = (0..audit.findings.len())
         .map(|k| {
             let f = &audit.findings[k];
-            let open = matches!(f.status, Status::Unnoticed | Status::Undecided) && f.accepted.is_none();
+            let open = is_gap(f) || f.status == Status::Undecided && f.accepted.is_none();
             let status = match f.status {
                 Status::Noticed => "noticed",
                 Status::Refused => "refused",
                 Status::Same => "same",
-                Status::Unobserved => "unobserved",
+                Status::Fewer => "fewer",
+                Status::Unreceived => "unreceived",
+                Status::Unread => "unread",
                 Status::Unnoticed => "unnoticed",
                 Status::Undecided => "undecided",
                 Status::Unreached => "unreached",
             };
             let claim = audit.suggestions.iter().find(|s| s.breaks.contains(&k)).map(|s| format!("{}{}", s.line, place(s)));
-            let run = if f.status == Status::Unnoticed { f.run.iter().map(|t| quoted(&step(t))).collect() } else { Vec::new() };
+            let run = if f.status.is_gap() { f.run.iter().map(|t| quoted(&step(t))).collect() } else { Vec::new() };
             format!(
                 "{{\"id\":{},\"file\":{},\"line\":{},\"break\":{},\"status\":\"{status}\",\"detail\":{},\"run\":{},\"claim\":{},\"accepted\":{},\"next\":{}}}",
                 quoted(&f.made.id),

@@ -9,11 +9,15 @@ fn source(dir: &Path, name: &str, text: &str) -> Source {
     Source::load(&file).unwrap()
 }
 
+/// A directory of its own for each run of each test: tests run in parallel, and two may use the
+/// same name.
 struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("danger-audit-{name}-{}", std::process::id()));
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("danger-audit-{name}-{}-{number}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -26,7 +30,7 @@ impl Drop for Dir {
 }
 
 fn breaks_of(text: &str) -> Vec<String> {
-    let dir = Dir::new(&format!("breaks-{:x}", text.len() * 31 + text.bytes().map(usize::from).sum::<usize>()));
+    let dir = Dir::new("breaks");
     let source = source(&dir.0, "m", text);
     let mut audit = Audit::default();
     lowered(&source, &mut audit, &[]).unwrap();
@@ -76,7 +80,7 @@ fn agrees(name: &str, text: &str) -> Vec<Finding> {
         let expected: &[&str] = match finding.status {
             Status::Noticed => &["fail", "refused"],
             Status::Refused => &["refused", "fail", "pass"],
-            Status::Same | Status::Unobserved | Status::Unnoticed | Status::Unreached => &["pass"],
+            Status::Same | Status::Fewer | Status::Unreceived | Status::Unread | Status::Unnoticed | Status::Unreached => &["pass"],
             Status::Undecided => continue,
         };
         let verdict = verdict_of(&binary, number);

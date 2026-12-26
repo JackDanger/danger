@@ -7,7 +7,9 @@ struct Suite(PathBuf);
 
 impl Suite {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("danger-audit-cli-{label}-{}", std::process::id()));
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("danger-audit-cli-{label}-{}-{number}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -113,7 +115,7 @@ fn a_break_that_no_process_can_see_is_left_out_and_an_open_one_is_not_called_not
     let unread = "shared turn: u8 = 0;\nproc only { store turn = 0; }\nexpect [] => pass;\n";
     let (code, text) = suite.audit(unread, &[]);
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("0 noticed, 0 unnoticed, 0 undecided") && text.contains("1 change nothing a process can see"), "{text}");
+    assert!(text.contains("0 noticed, 0 unnoticed, ") && text.contains("1 make no difference"), "{text}");
     let endless = "shared n: u64 = 0;\nproc p { loop { if load n >= 9 { break; } fetch n += 1; } }\nproc q { cas n: 3 => 3; }\ninvariant small: n <= 9;\nexpect [] => pass;\n";
     let (code, text) = suite.audit(endless, &["--max-states", "5"]);
     assert_eq!(code, 2, "{text}");
@@ -181,7 +183,101 @@ fn a_run_past_the_bound_can_notice_a_break_but_never_clears_one() {
     let model = "shared count: u64 = 0;\nshared hint: u64 = 0;\nproc worker[i in 0..3] {\n    for k in 0u64..12 { fetch count += 1; }\n    fetch hint += 1;\n}\ninvariant exact: !(forall p in worker { p.done() }) || count == 36;\nexpect [] => pass;\n";
     let (code, text) = suite.audit(model, &["--max-states", "200", "--json"]);
     assert_eq!(code, 2, "{text}");
-    let status = |id: &str| text.split(&format!("\"id\":\"{id}\"")).nth(1).and_then(|t| t.split("\"status\":\"").nth(1)).and_then(|t| t.split('"').next()).map(str::to_string);
-    assert_eq!(status("break_worker_drop_count").as_deref(), Some("noticed"), "{text}");
-    assert_eq!(status("break_worker_drop_hint").as_deref(), Some("undecided"), "{text}");
+
+    assert_eq!(status(&text, "break_worker_drop_count"), "noticed", "{text}");
+    assert_eq!(status(&text, "break_worker_drop_hint"), "undecided", "{text}");
+}
+
+/// The status that `--json` gives a break.
+fn status(text: &str, id: &str) -> String {
+    let found = text.split(&format!("\"id\":\"{id}\"")).nth(1).and_then(|t| t.split("\"status\":\"").nth(1)).and_then(|t| t.split('"').next());
+    found.unwrap_or_else(|| panic!("{id} is not in {text}")).to_string()
+}
+
+/// A process publishes a value under a flag, and another reads it once the flag is up.
+fn published(reader: &str) -> String {
+    format!("shared data: u8 = 0;\nshared ready: bool = false;\nproc p {{ store data = 7; store ready = true; }}\nproc c {{\n    load ready until |r| r;\n    {reader}\n}}\ninvariant kept: data <= 7 && (!p[0].done() || data >= 7);\nexpect [] => pass;\n")
+}
+
+#[test]
+fn a_value_that_is_read_and_never_used_shows_the_break() {
+    let suite = Suite::new("publish");
+    for reader in ["let d: u8 = load data;", "let d: u8 = load data;\n    label got;\n    let e: bool = load ready;"] {
+        let model = published(reader);
+        let (code, text) = suite.audit(&model, &["--json"]);
+        assert_eq!(code, 2, "{text}");
+        for id in ["break_p_reorder_data_ready", "break_c_nowait_ready", "break_c_reorder_ready_data"] {
+            assert_eq!(status(&text, id), "unnoticed", "{id}: {text}");
+        }
+        assert!(text.contains("d = 0, which was only ever 7") && text.contains("reads `data` as 0, where it only ever was 7"), "{text}");
+        let (_, text) = suite.audit(&model, &[]);
+        let line = text.split("next: add `").nth(1).and_then(|t| t.split('`').next()).unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains("d == 7"), "{line}");
+        let place = text.split("next: add `").nth(1).and_then(|t| t.split("` before line ").nth(1)).filter(|_| line.starts_with("aux"));
+        let closed = match place.and_then(|t| t.split_whitespace().next()).and_then(|n| n.parse::<usize>().ok()) {
+            Some(n) => model.lines().enumerate().map(|(k, l)| if k + 1 == n { format!("{line}\n{l}\n") } else { format!("{l}\n") }).collect(),
+            None => format!("{model}{line}\n"),
+        };
+        let (code, text) = suite.audit(&closed, &[]);
+        assert_eq!(code, 0, "{line} leaves {text}");
+    }
+}
+
+#[test]
+fn every_kind_of_read_shows_the_break() {
+    let suite = Suite::new("reads");
+    let readers = [
+        "let r: Result<u8, u8> = cas data: 9 => 8;",
+        "let r: u8 = swap data = 7;",
+        "let r: u8 = fetch data += 0;",
+        "while (load data) > 9 { }",
+        "if (load data) > 9 { label never; }",
+    ];
+    for reader in readers {
+        let (code, text) = suite.audit(&published(reader), &["--json"]);
+        assert_eq!(code, 2, "{reader}: {text}");
+        assert_eq!(status(&text, "break_c_nowait_ready"), "unnoticed", "{reader}: {text}");
+    }
+    let locked = "struct Pair { a: u8, b: u8 }\nshared m: Mutex<Pair> = Pair { a: 0, b: 0 };\nshared go: bool = false;\nproc p { lock g = m { g.a = 1; } store go = true; }\nproc c { load go until |r| r; lock g = m { if g.a > 5 { g.b = 1; } } }\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(locked, &["--json"]);
+    assert_eq!(status(&text, "break_c_nowait_go"), "unnoticed", "{text}");
+    assert!(text.contains("finds `m.a` as 0, where it only ever was 1"), "{text}");
+    let received = "#[derive(Clone, Copy)]\nenum Note { Is(u8) }\nshared x: u8 = 0;\nshared go: bool = false;\nproc w { store x = 1; store go = true; }\nproc p { load go until |g| g; send to c: Note::Is(load x); }\nproc c mailbox<Note> { receive { Note::Is(_) => {} } }\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(received, &["--json"]);
+    assert_eq!(status(&text, "break_p_nowait_go"), "unnoticed", "{text}");
+}
+
+#[test]
+fn a_failed_round_of_a_retry_loop_shows_nothing() {
+    let suite = Suite::new("retry");
+    let model = "shared x: u8 = 0;\nproc p { fetch x += 1; fetch x += 2; store x = 9; }\nproc c { loop { let r: u8 = load x; if r == 9 { break; } } }\ninvariant ends: !p[0].done() || x == 9;\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(model, &["--json"]);
+    assert_eq!(status(&text, "break_p_drop_x"), "unread", "{text}");
+    let stale = "shared x: u8 = 0;\nproc p { store x = 1; store x = 2; }\nproc c { loop { let r: u8 = load x; if r == 2 { break; } } }\ninvariant ends: !p[0].done() || x == 2;\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(stale, &["--json"]);
+    assert_eq!(status(&text, "break_c_nowait_x"), "unnoticed", "{text}");
+}
+
+#[test]
+fn what_no_process_reads_and_what_no_claim_can_notice_are_told_apart_and_are_not_strong() {
+    let suite = Suite::new("unread");
+    let model = "shared x: u8 = 0;\nshared y: u8 = 0;\nproc p { store x = 1; store y = 1; }\ninvariant ends: !p[0].done() || (x == 1 && y == 1);\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(model, &["--json"]);
+    assert_eq!((code, status(&text, "break_p_reorder_x_y").as_str()), (2, "unread"), "{text}");
+    let (_, text) = suite.audit(model, &[]);
+    assert!(text.contains("no process reads it") && text.contains("1 unnoticed that no process reads") && text.contains("RESULT: WEAK"), "{text}");
+    let (code, text) = suite.audit(&format!("{model}accept break_p_reorder_x_y: \"nobody reads either\";\n"), &[]);
+    assert_eq!(code, 0, "{text}");
+
+    let lossy = "#[derive(Clone, Copy)]\nenum Note { Hi }\nshared heard: bool = false;\nproc p { send to c: Note::Hi; }\nproc c mailbox<Note>(lossy) { receive { Note::Hi => { store heard = true; } else => {} } }\ninvariant kept: heard || !heard;\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(lossy, &["--json"]);
+    assert_eq!((code, status(&text, "break_p_unsent_c").as_str()), (2, "fewer"), "{text}");
+    assert!(text.contains("accept break_p_unsent_c"), "{text}");
+}
+
+#[test]
+fn a_suggested_claim_never_takes_a_name_that_the_file_uses() {
+    let suite = Suite::new("names");
+    let (_, text) = suite.audit(&format!("{COUNTER}invariant suggested_1: count <= 2;\nexpect [] => pass;\n"), &[]);
+    assert!(text.contains("add `invariant suggested_2: "), "{text}");
 }

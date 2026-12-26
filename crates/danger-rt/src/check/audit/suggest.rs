@@ -11,6 +11,8 @@ pub(super) struct Claim {
     pub name: String,
     pub expr: String,
     pub breaks: Vec<u32>,
+    /// For when the first claim about its breaks does not stand as the source would state it.
+    pub spare: bool,
 }
 
 /// Values the table of the original's states holds at most, and the states kept of each gap.
@@ -24,8 +26,13 @@ const KEPT: usize = 16;
 const TARGETS: usize = 6;
 /// What an assertion at one line costs, against the cost of a rule about every state.
 const HERE: i64 = 6;
+/// What a rule worked out from one state costs, and the facts it may have.
+const PINNED: i64 = 40;
+const PINNED_FACTS: usize = 6;
 /// How much a rule gains by naming a value that the difference was explained with.
 const NAMED: i64 = 4;
+/// How much more it gains by saying what that value is, which rules out more than what it is not.
+const EXACT: i64 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Atom {
@@ -165,10 +172,14 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
         (0..table.width()).filter(|&c| odd.contains(&table.cells[c].expr)).collect::<Vec<_>>()
     };
     let named: Vec<Vec<usize>> = broken.iter().map(|(number, _)| named(*number)).collect();
-    let rules = super::in_parallel(broken.len(), || (), |(), k| table.rules(&broken[k].1, &named[k]));
+    let rules = super::in_parallel(broken.len(), || (), |(), k| {
+        let rules = table.rules(&broken[k].1, &named[k]);
+        if rules.is_empty() { table.pinned(&broken[k].1[..width.min(broken[k].1.len())], &named[k]).map(|rule| (PINNED, rule)).into_iter().collect() } else { rules }
+    });
     let catches = |rule: &Rule, rows: &[i64]| rows.chunks(width).any(|row| !rule.holds(row));
     let mut covered: HashSet<u32> = HashSet::new();
     let mut picked: Vec<(Rule, Vec<u32>)> = Vec::new();
+    let mut spares: Vec<(Rule, Vec<u32>)> = Vec::new();
     for ((number, _), rules) in broken.iter().zip(&rules) {
         if covered.contains(number) {
             continue;
@@ -183,7 +194,8 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
         let here = gaps.iter().find(|(n, _)| n == number).and_then(|(_, gap)| gap.here.clone());
         if let (Some((line, holds)), true) = (here, best.as_ref().is_none_or(|(cost, _, _)| *cost > HERE)) {
             covered.insert(*number);
-            found.push(Claim { kind: "assert", name: line.to_string(), expr: holds, breaks: vec![*number] });
+            found.push(Claim { kind: "assert", name: line.to_string(), expr: holds, breaks: vec![*number], spare: false });
+            spares.extend(best.map(|(_, rule, _)| (rule.clone(), vec![*number])));
             continue;
         }
         if let Some((_, rule, breaks)) = best {
@@ -191,9 +203,10 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
             picked.push((rule.clone(), breaks));
         }
     }
-    for (rule, breaks) in picked {
+    let first = picked.len();
+    for (k, (rule, breaks)) in picked.into_iter().chain(spares).enumerate() {
         let expr = table.expr(&rule);
-        found.push(Claim { kind: "invariant", name: format!("suggested_{}", found.len() + 1), expr, breaks });
+        found.push(Claim { kind: "invariant", name: format!("suggested_{}", found.len() + 1), expr, breaks, spare: k >= first });
     }
     found
 }
@@ -220,7 +233,7 @@ fn progress<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::Stat
                 (true, Some((_, rest))) => (format!("suggested_{} for i in 0..{}", k + 1, members.len()), format!("{}[i]{rest}", set(goal.pid))),
                 _ => (format!("suggested_{}", k + 1), expr),
             };
-            Claim { kind: "property", name, expr: format!("always eventually {expr}"), breaks }
+            Claim { kind: "property", name, expr: format!("always eventually {expr}"), breaks, spare: false }
         })
         .collect()
 }
@@ -252,6 +265,7 @@ impl Table {
             let mut rules = self.against(&broken[t * width..(t + 1) * width]);
             for (cost, rule) in &mut rules {
                 *cost -= if rule.cells().iter().any(|c| named.contains(c)) { NAMED } else { 0 };
+                *cost -= if matches!(rule.then, Some(Atom::Is(c, _)) if named.contains(&c)) { EXACT } else { 0 };
             }
             rules.sort_by_key(|(cost, _)| *cost);
             rules.truncate(KEPT);
@@ -263,6 +277,40 @@ impl Table {
         wider.retain(|(_, rule)| seen.insert(rule.clone()));
         wider.truncate(KEPT);
         wider
+    }
+
+    /// The fewest facts of one broken state that the original never has together, or what the last
+    /// of them always is there when the others hold.
+    fn pinned(&self, target: &[i64], named: &[usize]) -> Option<Rule> {
+        let holds = |c: usize| target.get(c).is_some_and(|&v| v != OPAQUE && (v == 1 || matches!(self.cells[c].what, What::Shared | What::Aux | What::Local)));
+        let mut when: Vec<(usize, i64)> = (0..self.width()).filter(|&c| holds(c)).map(|c| (c, target[c])).collect();
+        if !self.everywhere(&Rule { when: when.clone(), then: None }) {
+            return None;
+        }
+        when.sort_by_key(|&(c, _)| (named.contains(&c), -self.cost(c), c));
+        let mut at = 0;
+        while at < when.len() {
+            let fact = when.remove(at);
+            if !self.everywhere(&Rule { when: when.clone(), then: None }) {
+                when.insert(at, fact);
+                at += 1;
+            }
+        }
+        if when.len() > PINNED_FACTS {
+            return None;
+        }
+        let numeric = |&(c, _): &(usize, i64)| matches!(self.cells[c].what, What::Shared | What::Aux | What::Local);
+        let Some(last) = when.iter().rposition(numeric) else { return Some(Rule { when, then: None }) };
+        let (c, v) = when.remove(last);
+        let mut only: Option<i64> = None;
+        for k in 0..self.count {
+            let row = self.row(k);
+            if when.iter().all(|&(c, v)| row[c] == v) && *only.get_or_insert(row[c]) != row[c] {
+                when.push((c, v));
+                return Some(Rule { when, then: None });
+            }
+        }
+        only.map(|v| Rule { when, then: Some(Atom::Is(c, v)) })
     }
 
     fn cost(&self, c: usize) -> i64 {

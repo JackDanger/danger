@@ -56,32 +56,46 @@ line number, so it survives edits elsewhere in the file.
 ## What each answer means
 
 - **noticed**: a claim fails on a real run of the broken program.
-- **unnoticed**: a process or the end of the run shows a difference, and no claim fails. This is a
-  gap.
+- **unnoticed**: a process, the end or the progress of the program shows a difference, and no claim
+  fails. This is a gap.
+- **unread**: shared state gets values it never had, or a process stands at a label or finishes with
+  shared state it never had there. No process reads the difference, but a claim can. This is a gap.
+- **fewer**: nothing new happens, but some ends of the program are out of reach, as when a message is
+  not sent and the program may lose it anyway. No claim about every run can notice this. Make the end
+  certain and claim it with a `property`, or accept the break.
+- **unreceived**: only messages that nobody receives differ. No claim can name them.
 - **undecided**: the search stopped at its bound. The break is never counted as noticed.
 - **refused**: the checker gives the broken program no pass, because its weak accesses race or a
   `leads_to` is never triggered.
-- **change nothing**: no process can tell the broken program from the original.
+- **same**: the broken program shows nothing that the original does not.
 - **never run**: the model never reaches the statement, so no claim is tested on it.
 
-A break changes something only if the broken program does at least one of these:
+The result is STRONG only if every break is noticed, refused, never run, the same or accepted.
 
-- A process reaches a position with a value in a local that something reads, or a combination of
-  such values, that it never had there.
+A break is unnoticed only if the broken program does at least one of these:
+
+- A process reads a value that it never read at that statement: with a `load`, a kept result of a
+  `cas`, `fetch` or `swap`, a wait, the condition of an `if` or a loop, a `receive`, or on entry to a
+  `lock` region that looks at it. It does not matter whether the program goes on to use the value.
+- A process reaches a position with a value in a local, or a combination of values, that it never had
+  there.
 - Two processes are at a label of the same name at once, and never were before. Name the label of a
   region that excludes others the same in every process.
 - The run ends with shared or `aux` state it never ended with.
 - A process can stay unfinished, or away from a label, forever, where every fair run used to bring
   it there.
 
-Shared state that differs for a while and that nothing reads is not reported. Neither is a break
-that only takes behavior away without losing progress. Both are counted under "change nothing".
+A failed round of a loop that only looks, or tries a compare-and-swap, until one works does not
+count: what it read is thrown away. Its last round does. The result of a `fetch` or a `swap` that the
+program does not keep does not count either.
 
 The comparison is approximate in these ways:
 
 - It holds for the values of the `model` block. A difference that needs a larger model is not seen.
 - States are compared by 64-bit hashes. A collision could hide a difference. It cannot invent one.
-- Messages left in a mailbox at the end are not part of the end.
+- A break that only changes the order of steps, with every value, label and end as before, is the
+  same.
+- A lost end is found only in a program that ends.
 
 ## Memory orderings
 
@@ -102,15 +116,15 @@ a `variant` that no `expect` line runs.
 accept break_worker_drop_hint: "the hint only saves a retry";
 ```
 
-The reason is shown in every audit. An acceptance of a break that a claim notices, that changes
-nothing or that does not exist is an error, so it goes away once it has done its job. `accept` with
+The reason is shown in every audit. An acceptance of a break that a claim notices, that is the
+same or that does not exist is an error, so it goes away once it has done its job. `accept` with
 the name of a variant accepts that no `expect` line runs it.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | Every break is noticed, changes nothing or is accepted |
+| 0 | Every break is noticed, the same, refused, never run or accepted |
 | 1 | The program itself breaks a claim |
 | 2 | A gap or an undecided break is left |
 | 3 | The checker refuses the program |

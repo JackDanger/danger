@@ -156,6 +156,52 @@ fn waits(s: &Stmt) -> Option<&Vec<Stmt>> {
     (loads && !acts).then_some(body)
 }
 
+/// The locals set by a loop that only looks, or tries a compare-and-swap, until one works. What a
+/// failed round reads is thrown away.
+pub fn retries(s: &Stmt) -> Option<BTreeSet<String>> {
+    let (StmtKind::Loop { body } | StmtKind::While { body, .. }) = &s.kind else { return None };
+    let (mut tries, mut acts, mut leaves) = (false, false, matches!(s.kind, StmtKind::While { .. }));
+    let mut sets = BTreeSet::new();
+    walk(body, &mut |inner| {
+        match &inner.kind {
+            StmtKind::Break | StmtKind::Return => leaves = true,
+            StmtKind::Block(_) | StmtKind::If { .. } | StmtKind::Match { .. } | StmtKind::While { .. } | StmtKind::Loop { .. } | StmtKind::Continue => {}
+            StmtKind::Let { rhs: Rhs::Expr(_), aux: false, .. } => {}
+            StmtKind::Rust(tokens) => sets.extend(tokens.first().filter(|t| t.is_ident()).map(|t| t.text.clone())),
+            _ => match inner.op() {
+                Some(Op::Load { .. } | Op::Cas { .. }) => tries = true,
+                _ => acts = true,
+            },
+        }
+        if let StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } = &inner.kind {
+            sets.insert(name.clone());
+        }
+    });
+    (tries && leaves && !acts).then_some(sets)
+}
+
+/// The fields of a lock's value that a region reads, or one empty name for the whole value. What
+/// it only writes is left out.
+pub fn looked_at(guard: &str, body: &[Stmt]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    walk(body, &mut |s| {
+        for tokens in s.tokens().into_iter().filter(|_| !matches!(s.kind, StmtKind::Aux(_))) {
+            for (i, _) in tokens.iter().enumerate().filter(|(_, t)| t.is(guard)) {
+                let next = |k: usize| tokens.get(i + k);
+                let field = next(1).is_some_and(|t| t.is(".")) && next(2).is_some_and(Token::is_ident) && next(3).is_none_or(|t| !t.is("("));
+                let after = if field { 3 } else { 1 };
+                let starts = i == 0 || i == 1 && tokens[0].is("*");
+                let set = |t: &Token| matches!(t.text.as_str(), "=" | "+=" | "-=" | "|=" | "&=" | "^=");
+                let end = if next(after).is_some_and(|t| t.is("[")) { crate::rename::group_end(tokens, i + after) } else { i + after };
+                if !(starts && tokens.get(end).is_some_and(set)) {
+                    found.insert(if field { tokens[i + 2].text.clone() } else { String::new() });
+                }
+            }
+        }
+    });
+    if found.contains("") { BTreeSet::from([String::new()]) } else { found }
+}
+
 /// The tokens with one comparison moved by one, for each comparison there is.
 fn off_by_one(tokens: &[Token]) -> Vec<(Tokens, String)> {
     let mut all = Vec::new();
@@ -496,44 +542,4 @@ impl Cutter<'_> {
             *tokens = toks(&format!("({text})"), line);
         }
     }
-}
-
-/// The locals of a process whose value something reads: a statement, or a claim.
-pub fn read_locals(program: &Program, proc: &Proc) -> BTreeSet<String> {
-    let mut read = BTreeSet::new();
-    let mut note = |tokens: &[Token], own: Option<&str>| {
-        let mut skip = 0;
-        for (i, t) in tokens.iter().enumerate() {
-            if i < skip {
-                continue;
-            }
-            if t.is("log") && tokens.get(i + 1).is_some_and(|n| n.is("!")) {
-                skip = crate::rename::group_end(tokens, i + 2);
-                continue;
-            }
-            if (t.is_ident() || t.kind == crate::lexer::Kind::Literal && t.text.contains('{')) && own != Some(t.text.as_str()) {
-                if t.is_ident() {
-                    read.insert(t.text.clone());
-                } else {
-                    read.extend(t.text.split(|c: char| !c.is_alphanumeric() && c != '_').map(str::to_string));
-                }
-            }
-        }
-    };
-    walk(&proc.body, &mut |s| {
-        let own = match &s.kind {
-            StmtKind::Rust(tokens) => match &tokens[..] {
-                [name, sign, ..] if name.is_ident() && sign.text.ends_with('=') && !sign.is("==") => Some(name.text.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
-        for tokens in s.tokens() {
-            note(tokens, own.as_deref());
-        }
-    });
-    for claim in crate::sema::predicates(program) {
-        note(claim, None);
-    }
-    read
 }

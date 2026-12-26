@@ -6,9 +6,12 @@
 //! the original's graph as numbers and runs code only where the break matters and in states the
 //! original never reaches. Every claim already holds in the original's states.
 //!
-//! A break that no claim notices is a gap only if something in the program can tell: a process
-//! that reaches a position with values it never had there, two processes at one label that never
-//! were, a different end, or progress that is lost.
+//! A break that no claim notices is a gap if something in the program can tell: a process that
+//! reads what it never read at that step or has values it never had there, two processes at one
+//! label that never were, a different end, or progress that is lost. A load counts whether or not
+//! the program goes on to use its value, because a claim can. Told apart from these are new shared
+//! values that no process ever reads, and breaks that only take ends away or leave other messages
+//! waiting.
 
 use std::cell::{Cell as Slot, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +26,48 @@ mod suggest;
 thread_local! {
     static ON: Slot<u32> = const { Slot::new(0) };
     static ASKED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static SAW: RefCell<Vec<Saw>> = const { RefCell::new(Vec::new()) };
+    /// The text of each value read on this thread, by its site and hash.
+    static TEXTS: RefCell<HashMap<(u64, u64), String>> = RefCell::new(HashMap::new());
+}
+
+/// A value that a step read from shared state.
+#[derive(Clone, Copy)]
+struct Saw {
+    site: u64,
+    value: u64,
+    what: &'static str,
+}
+
+/// Characters that a report shows of a value that was read.
+const LONGEST_TEXT: usize = 80;
+
+/// Tells the audit that the running step read `value` at the statement `site`.
+pub fn saw<T: Hash + std::fmt::Debug>(site: u64, what: &'static str, value: &T) {
+    let hash = hash_of(value);
+    TEXTS.with(|texts| {
+        texts.borrow_mut().entry((site, hash)).or_insert_with(|| {
+            let text = format!("{value:?}");
+            if text.chars().count() <= LONGEST_TEXT { text } else { text.chars().take(LONGEST_TEXT).chain(" ..".chars()).collect() }
+        });
+    });
+    SAW.with(|saw| saw.borrow_mut().push(Saw { site, value: hash, what }));
+}
+
+fn text_of(saw: Saw) -> String {
+    TEXTS.with(|texts| texts.borrow().get(&(saw.site, saw.value)).cloned().unwrap_or_default())
+}
+
+fn forget() {
+    SAW.with(|saw| saw.borrow_mut().clear());
+}
+
+/// What the last step read. A failed round of a loop that only tries again read nothing that
+/// counts.
+fn taken<M: Audited>(before: &M::State, after: &M::State, pid: usize) -> Vec<Saw> {
+    let saw = SAW.with(|saw| std::mem::take(&mut *saw.borrow_mut()));
+    let round = M::retry(before, pid);
+    if round != 0 && round == M::retry(after, pid) { Vec::new() } else { saw }
 }
 
 /// Whether the break `number` is on. Every break has a number above zero.
@@ -104,11 +149,16 @@ impl Number for Look<'_, bool> {
 pub trait Audited: Model {
     /// How many breaks the checker holds.
     const BREAKS: u32;
-    /// Everything the process can see of itself: where it stands and the locals something reads.
+    /// Everything the process can see of itself: where it stands and its locals, but for those that
+    /// a loop it is still in will set again.
     /// `None` inside a broken statement, where the original has no such position.
     fn view<H: Hasher>(s: &Self::State, pid: usize, h: &mut H) -> Option<()>;
+    /// The loop that only tries again around the process, or zero.
+    fn retry(s: &Self::State, pid: usize) -> u32;
     /// The shared and aux state.
     fn memory<H: Hasher>(s: &Self::State, h: &mut H);
+    /// The messages that wait.
+    fn mail<H: Hasher>(s: &Self::State, h: &mut H);
     /// The labels the process is at, one bit each.
     fn labels(s: &Self::State, pid: usize) -> u64;
     /// What one state takes in memory.
@@ -154,6 +204,12 @@ struct Seen {
     together: HashSet<Together>,
     ends: HashSet<u64>,
     memories: HashSet<u64>,
+    /// Each process at a label or finished, with its locals and the shared state then.
+    beside: HashSet<u64>,
+    /// The ends with the messages that wait there.
+    mail: HashSet<u64>,
+    /// What each process reads at each statement: the hash of each value, and its text.
+    reads: HashMap<(usize, u64), std::collections::BTreeMap<u64, String>>,
     /// Goals that every fair run of the original reaches again and again.
     progress: Vec<Goal>,
 }
@@ -284,6 +340,26 @@ fn end_hash<M: Audited>(s: &M::State, processes: usize) -> u64 {
     })
 }
 
+fn mail_hash<M: Audited>(s: &M::State, processes: usize) -> u64 {
+    hash_with(5, |h| {
+        h.write_u64(end_hash::<M>(s, processes));
+        M::mail(s, h);
+    })
+}
+
+/// Each process that is at a label or finished, with a hash of what it sees and the shared state.
+fn beside<M: Audited>(s: &M::State, processes: usize, memory: u64) -> impl Iterator<Item = (usize, Option<u8>, u64)> + '_ {
+    (0..processes).filter_map(move |pid| {
+        let bits = M::labels(s, pid);
+        let label = (bits != 0).then(|| bits.trailing_zeros() as u8);
+        if label.is_none() && !M::is_done(s, pid) {
+            return None;
+        }
+        let view = view_hash::<M>(s, pid)?;
+        Some((pid, label, hash_with(6, |h| (view, memory).hash(h))))
+    })
+}
+
 /// What a state in which no process can move breaks, if anything.
 fn stopped<M: Model>(s: &M::State, processes: usize) -> Option<(&'static str, String)> {
     let stuck: Vec<String> = (0..processes)
@@ -350,15 +426,22 @@ impl<S: Clone + Eq + Hash> Original<S> {
             let first = all.links.len();
             for pid in 0..processes {
                 ASKED.with(|a| a.borrow_mut().clear());
+                forget();
                 if !outside {
                     for stepped in successors::<M>(&state, pid) {
                         race = race.or(crate::hb::take());
                         let next = match stepped {
                             Ok(Step::Ran(next)) => next,
-                            Ok(Step::Stopped(_)) => continue,
+                            Ok(Step::Stopped(_)) => {
+                                forget();
+                                continue;
+                            }
                             Err(StepError::StepLimit) => return Err(Failure::Unfinished("one step runs too long".into())),
                             Err(StepError::Panic { message, .. }) => return Err(fail(panic_claim(&message), message)),
                         };
+                        for saw in taken::<M>(&state, &next.state, pid) {
+                            all.seen.reads.entry((pid, saw.site)).or_default().entry(saw.value).or_insert_with(|| text_of(saw));
+                        }
                         let to = match all.find(&next.state) {
                             Some(id) => id,
                             None => {
@@ -393,6 +476,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
                     return Err(fail(claim, why));
                 }
                 all.seen.ends.insert(end_hash::<M>(&state, processes));
+                all.seen.mail.insert(mail_hash::<M>(&state, processes));
             }
             all.expanded += 1;
         }
@@ -405,7 +489,9 @@ impl<S: Clone + Eq + Hash> Original<S> {
             if all.seen.labels.insert(labels_hash::<M>(state, processes)) {
                 all.seen.together.extend(together::<M>(state, &names));
             }
-            all.seen.memories.insert(memory_hash::<M>(state));
+            let memory = memory_hash::<M>(state);
+            all.seen.memories.insert(memory);
+            all.seen.beside.extend(beside::<M>(state, processes, memory).map(|(_, _, hash)| hash));
         }
         Ok(all)
     }
@@ -445,8 +531,14 @@ enum Answer<S> {
     /// The checker gives no pass, though no claim fails.
     Refused(String),
     /// Nothing in the program can tell.
-    Same { memory: bool, fewer: bool },
+    Same,
+    /// The program shows nothing new, and some of its ends are out of reach.
+    Fewer,
+    /// Only messages that nobody receives differ.
+    Unreceived,
     Unnoticed(Gap<S>),
+    /// Shared state has values it never had, and no process reads them.
+    Unread(Gap<S>),
     Undecided(String),
     Unreached,
 }
@@ -461,6 +553,8 @@ struct Gap<S> {
     odd: Vec<String>,
     /// A condition that held at a line whenever the original stood there, and does not now.
     here: Option<(u32, String)>,
+    /// What to do when no claim about the states can tell.
+    hint: String,
 }
 
 /// A difference in words, and the values those words name.
@@ -481,6 +575,9 @@ const DIVE_WAYS: usize = 64;
 /// Broken programs searched at the same time, at most.
 const THREADS: usize = 8;
 
+/// Values that a report lists before it says there are others.
+const KNOWN: usize = 4;
+
 const TOO_MANY: &str = "the original program has more states than the audit explores";
 
 /// The search of one broken program.
@@ -500,10 +597,19 @@ struct Search<'a, M: Audited> {
 struct Difference {
     at: usize,
     shows: Shows,
+    /// The step that shows it, when the state after it does not.
+    last: Option<Shown>,
 }
 
 /// What a new state shows, before it is put in words.
 enum Shows {
+    /// A process reads what it never read at that statement.
+    Read(usize, Saw),
+    /// Shared state has values it never had.
+    Memory,
+    /// Shared state has values it never had while the process was at this label, or finished, with
+    /// the locals it has.
+    Beside(usize, Option<u8>),
     /// A process has values it never had at that position.
     View(usize),
     /// Two processes are at one label that never were.
@@ -586,6 +692,7 @@ impl<'a, M: Audited> Search<'a, M> {
                 for pid in (0..processes).map(|k| (first + k) % processes) {
                     let mut ways = Vec::new();
                     for step in successors::<M>(&state, pid).take(DIVE_WAYS) {
+                        forget();
                         match step {
                             Ok(Step::Ran(after)) => ways.push(after.state),
                             Ok(Step::Stopped(_)) => {}
@@ -635,7 +742,9 @@ impl<'a, M: Audited> Search<'a, M> {
         let mut difference: Option<Difference> = None;
         let mut undecided = None;
         let mut race = None;
-        let mut memory = false;
+        let mut unread: Option<Difference> = None;
+        let mut ends: HashSet<u64> = HashSet::new();
+        let mut unreceived = false;
         let mut reached = false;
         let mut at = 0;
         while at < self.order.len() {
@@ -669,11 +778,15 @@ impl<'a, M: Audited> Search<'a, M> {
                 ran = true;
                 reached |= own;
                 let state = self.state(id).clone();
+                forget();
                 for stepped in successors::<M>(&state, pid) {
                     race = race.or(crate::hb::take());
                     let next = match stepped {
                         Ok(Step::Ran(next)) => next,
-                        Ok(Step::Stopped(_)) => continue,
+                        Ok(Step::Stopped(_)) => {
+                            forget();
+                            continue;
+                        }
                         Err(StepError::StepLimit) => return Answer::Undecided("one step runs too long".into()),
                         Err(StepError::Panic { message, .. }) => {
                             let mut run = self.run(at);
@@ -681,6 +794,7 @@ impl<'a, M: Audited> Search<'a, M> {
                             return Answer::Noticed { claim: panic_claim(&message).to_string(), run };
                         }
                     };
+                    let read = taken::<M>(&state, &next.state, pid);
                     let to = match self.original.find(&next.state).or_else(|| self.find_fresh(&next.state)) {
                         Some(id) => self.visit(id, at, pid),
                         None => {
@@ -696,13 +810,21 @@ impl<'a, M: Audited> Search<'a, M> {
                                     return Answer::Noticed { claim: i.name.clone(), run: self.run(to) };
                                 }
                             }
-                            memory |= !self.original.seen.memories.contains(&memory_hash::<M>(&next.state));
+                            if unread.is_none() {
+                                unread = self.unread(&next.state).map(|shows| Difference { at: to, shows, last: None });
+                            }
                             if difference.is_none() {
-                                difference = self.differs(&next.state).map(|shows| Difference { at: to, shows });
+                                difference = self.differs(&next.state).map(|shows| Difference { at: to, shows, last: None });
                             }
                             to
                         }
                     };
+                    if difference.is_none() {
+                        let known = |saw: &Saw| self.original.seen.reads.get(&(pid, saw.site)).is_some_and(|all| all.contains_key(&saw.value));
+                        if let Some(&saw) = read.iter().find(|saw| !known(saw)) {
+                            difference = Some(Difference { at, shows: Shows::Read(pid, saw), last: Some(shown::<M>(&state, &next.state, pid)) });
+                        }
+                    }
                     for step in &self.claims.steps {
                         if !matches!(quietly(|| step.check_step(&state, &next.state)), Ok(Ok(()))) {
                             let mut run = self.run(at);
@@ -713,13 +835,19 @@ impl<'a, M: Audited> Search<'a, M> {
                     row.push(Edge { to, pid: pid as u16, sender: next.sender, spurious: next.spurious });
                 }
             }
+            if row.is_empty() && !ran {
+                ends.insert(end_hash::<M>(self.state(id), processes));
+            }
             if ran && row.is_empty() {
                 let state = self.state(id);
                 if let Some((claim, _)) = stopped::<M>(state, processes) {
                     return Answer::Noticed { claim: claim.to_string(), run: self.run(at) };
                 }
-                if difference.is_none() && !self.original.seen.ends.contains(&end_hash::<M>(state, processes)) {
-                    difference = Some(Difference { at, shows: Shows::End });
+                let end = end_hash::<M>(state, processes);
+                ends.insert(end);
+                unreceived |= !self.original.seen.mail.contains(&mail_hash::<M>(state, processes));
+                if difference.is_none() && !self.original.seen.ends.contains(&end) {
+                    difference = Some(Difference { at, shows: Shows::End, last: None });
                 }
             }
             rows.push(if liveness { row } else { Vec::new() });
@@ -750,19 +878,25 @@ impl<'a, M: Audited> Search<'a, M> {
                     Ok(None) => {}
                     Ok(Some(at)) => {
                         lost = Some(goal);
-                        difference = Some(Difference { at, shows: Shows::Lost(goal) });
+                        difference = Some(Difference { at, shows: Shows::Lost(goal), last: None });
                         break;
                     }
                 }
             }
         }
-        let Some(Difference { at, shows }) = difference else {
-            return Answer::Same { memory, fewer: self.order.len() < base as usize + self.fresh.len() };
+        let nobody = difference.is_none();
+        let Some(Difference { at, shows, last }) = difference.or(unread) else {
+            return match () {
+                () if ends.len() < self.original.seen.ends.len() => Answer::Fewer,
+                () if unreceived => Answer::Unreceived,
+                () => Answer::Same,
+            };
         };
         if !self.original.complete() {
             return Answer::Undecided(TOO_MANY.into());
         }
-        let run = self.run(at);
+        let mut run = self.run(at);
+        run.extend(last);
         let witness = self.order[at].0;
         let (what, odd) = self.words(self.state(witness), &shows);
         let here = match shows {
@@ -775,7 +909,17 @@ impl<'a, M: Audited> Search<'a, M> {
         }
         self.fresh.truncate(suggest::GAP_STATES);
         states.append(&mut self.fresh);
-        Answer::Unnoticed(Gap { differs: what, run, states, lost, odd, here })
+        let hint = match shows {
+            Shows::Read(pid, saw) => match &self.known(pid, saw)[..] {
+                known @ [_, ..] if known.len() <= KNOWN => {
+                    format!("say in an `assert!` that what {} is {}, as it always is here and is not with this break", saw.what, known.join(" or "))
+                }
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        let gap = Gap { differs: what, run, states, lost, odd, here, hint };
+        if nobody { Answer::Unread(gap) } else { Answer::Unnoticed(gap) }
     }
 
     fn find_fresh(&self, s: &M::State) -> Option<u32> {
@@ -789,6 +933,16 @@ impl<'a, M: Audited> Search<'a, M> {
             self.order.push((id, from as u32, pid as u8));
         }
         place as usize
+    }
+
+    /// What a state that the original never reaches shows only to a claim.
+    fn unread(&self, s: &M::State) -> Option<Shows> {
+        let (seen, memory) = (&self.original.seen, memory_hash::<M>(s));
+        if !seen.memories.contains(&memory) {
+            return Some(Shows::Memory);
+        }
+        let mut new = beside::<M>(s, self.original.processes, memory).filter(|(_, _, hash)| !seen.beside.contains(hash));
+        new.next().map(|(pid, label, _)| Shows::Beside(pid, label))
     }
 
     /// What a state that the original never reaches shows to the processes of the program.
@@ -806,6 +960,11 @@ impl<'a, M: Audited> Search<'a, M> {
         new.map(Shows::Labels)
     }
 
+    /// What the original reads there, and one value too many when there are more than `KNOWN`.
+    fn known(&self, pid: usize, saw: Saw) -> Vec<String> {
+        self.original.seen.reads.get(&(pid, saw.site)).into_iter().flat_map(|all| all.values()).take(KNOWN + 1).cloned().collect()
+    }
+
     fn words(&self, s: &M::State, shows: &Shows) -> Told {
         let processes = self.original.processes;
         match shows {
@@ -814,6 +973,23 @@ impl<'a, M: Audited> Search<'a, M> {
                 let goals = pair.map(|(pid, label)| Goal { pid: pid as usize, label: Some(u32::from(label)) }.expr::<M>());
                 let at = pair.map(|(pid, label)| format!("{} at {}", M::process_name(pid as usize), M::label_names(pid as usize)[label as usize]));
                 (format!("{} at once, which never happened before", at.join(" and ")), goals.to_vec())
+            }
+            &Shows::Read(pid, saw) => {
+                let known = self.known(pid, saw);
+                let ever = match known.len() {
+                    0 => "in a step it never took before".to_string(),
+                    1..=KNOWN => format!("where it only ever was {}", known.join(", ")),
+                    _ => format!("where it only ever was {} or others", known[..KNOWN].join(", ")),
+                };
+                (format!("{} at {} as {}, {ever}", M::process_name(pid), saw.what, text_of(saw)), Vec::new())
+            }
+            Shows::Memory => self.odd(s, self.original.states.iter(), "no process reads it, but the program goes on", |cell| matches!(cell.what, What::Shared | What::Aux)),
+            &Shows::Beside(pid, label) => {
+                let view = view_hash::<M>(s, pid);
+                let there = self.original.states.iter().filter(|other| view_hash::<M>(other, pid) == view);
+                let at = label.map_or("done", |label| M::label_names(pid)[label as usize]);
+                let place = format!("no process reads it, but {} with locals it also had before is at {at}", M::process_name(pid));
+                self.odd(s, there, &place, |cell| matches!(cell.what, What::Shared | What::Aux))
             }
             Shows::End => {
                 let ends = (0..self.original.expanded as u32)
@@ -1153,20 +1329,28 @@ where
         match answer {
             Answer::Noticed { claim, run } => say("noticed", &claim, &run),
             Answer::Refused(why) => say("refused", &why, &[]),
-            Answer::Same { memory: true, .. } => say("unobserved", "", &[]),
-            Answer::Same { fewer, .. } => say("same", if fewer { "fewer" } else { "" }, &[]),
+            Answer::Same => say("same", "", &[]),
+            Answer::Fewer => say("fewer", "it shows nothing new, but some ends of the program are out of its reach", &[]),
+            Answer::Unreceived => say("unreceived", "it ends with other messages waiting, and nobody receives them", &[]),
             Answer::Undecided(why) => say("undecided", &why, &[]),
             Answer::Unreached => say("unreached", "", &[]),
             Answer::Unnoticed(gap) => {
                 say("unnoticed", &gap.differs, &gap.run);
                 gaps.push((number, gap));
             }
+            Answer::Unread(gap) => {
+                say("unread", &gap.differs, &gap.run);
+                gaps.push((number, gap));
+            }
         }
+    }
+    for (number, gap) in gaps.iter().filter(|(_, gap)| !gap.hint.is_empty()) {
+        println!("hint\t{number}\t{}", field(&gap.hint));
     }
     if options.suggest && !gaps.is_empty() {
         for claim in suggest::claims::<M>(&original, &gaps) {
             let numbers: Vec<String> = claim.breaks.iter().map(u32::to_string).collect();
-            println!("claim\t{}\t{}\t{}\t{}", claim.kind, numbers.join(","), field(&claim.name), field(&claim.expr));
+            println!("{}\t{}\t{}\t{}\t{}", if claim.spare { "spare" } else { "claim" }, claim.kind, numbers.join(","), field(&claim.name), field(&claim.expr));
         }
     }
 }

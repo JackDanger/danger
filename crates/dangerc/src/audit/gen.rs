@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use super::breaks::{read_locals, ASK};
+use super::breaks::{retries, ASK};
 use crate::ast::*;
 use crate::lexer::render;
 use crate::sema::ProcInfo;
@@ -84,10 +84,9 @@ fn each_value(program: &Program, infos: &[ProcInfo], words: &HashSet<String>) ->
     }
     for (set, (proc, info)) in program.procs.iter().zip(infos).enumerate() {
         let n = &proc.name;
-        let read = read_locals(program, proc);
         writeln!(out, "        for (k, l) in s.{n}.iter().enumerate() {{").unwrap();
         for h in info.hoisted.iter().filter(|h| !h.name.starts_with("__")) {
-            if !read.contains(&h.name) || proc.index.as_ref().is_some_and(|(v, _, _)| *v == h.name) {
+            if proc.index.as_ref().is_some_and(|(v, _, _)| *v == h.name) {
                 continue;
             }
             writeln!(out, "            emit!({1}, format!(\"{n}[{{k}}].{0}\"), &l.{0}, Some(({set}, k)), None, What::Local);", h.name, nameable(&h.name)).unwrap();
@@ -133,20 +132,23 @@ pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSe
     out.push_str("    fn view<H: std::hash::Hasher>(s: &State, pid: usize, h: &mut H) -> Option<()> {\n        use std::hash::Hash;\n");
     out.push_str(&per_process("None", &|k| {
         let proc = &program.procs[k];
-        let read = read_locals(program, proc);
+        let mut set = std::collections::BTreeSet::new();
+        walk(&proc.body, &mut |s| set.extend(retries(s).into_iter().flatten()));
         let hashes: String = infos[k]
             .hoisted
             .iter()
-            .filter(|h| !h.name.starts_with("__danger_") && !h.name.starts_with("__end_") && (h.name.starts_with("__") || read.contains(&h.name)))
-            .map(|h| format!(" l.{}.hash(h);", h.name))
+            .filter(|h| !h.name.starts_with("__danger_") && !h.name.starts_with("__end_"))
+            .map(|h| if set.contains(&h.name) { format!(" if !retried_{0}(l.pc, \"{1}\") {{ l.{1}.hash(h); }}", proc.name, h.name) } else { format!(" l.{}.hash(h);", h.name) })
             .collect();
         format!("{} if broken_{}(l.pc) {{ return None; }} l.pc.hash(h); l.__pending.hash(h);{hashes} return Some(());", local(k), proc.name)
     }));
+    out.push_str("    fn retry(s: &State, pid: usize) -> u32 {\n");
+    out.push_str(&per_process("0", &|k| format!("{} return retry_{}(l.pc);", local(k), program.procs[k].name)));
     out.push_str("    fn memory<H: std::hash::Hasher>(s: &State, h: &mut H) {\n        use std::hash::Hash;\n");
     for name in program.shared.iter().map(|s| &s.name).chain(program.auxes.iter().map(|a| &a.name)) {
         writeln!(out, "        s.g.{name}.hash(h);").unwrap();
     }
-    out.push_str("    }\n\n    fn labels(s: &State, pid: usize) -> u64 {\n");
+    out.push_str("    }\n\n    fn mail<H: std::hash::Hasher>(s: &State, h: &mut H) {\n        use std::hash::Hash;\n        s.net.hash(h);\n    }\n\n    fn labels(s: &State, pid: usize) -> u64 {\n");
     out.push_str(&per_process("0", &|k| {
         let bits: String = labels(&program.procs[k]).iter().enumerate().map(|(b, l)| format!(" | (u64::from(l.at_{l}()) << {b})")).collect();
         format!("{} return 0{bits};", local(k))
