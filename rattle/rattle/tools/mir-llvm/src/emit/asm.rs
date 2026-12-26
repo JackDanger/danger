@@ -114,10 +114,11 @@ fn narrow_vector_constraint(class: &str, carried: Carried) -> String {
                     return format!("{{ymm{idx}}}");
                 }
             }
-        } else if let Some(idx) = inner.strip_prefix("ymm") {
-            if idx.chars().all(|c| c.is_ascii_digit()) && bytes <= 16 {
-                return format!("{{xmm{idx}}}");
-            }
+        } else if let Some(idx) = inner.strip_prefix("ymm")
+            && idx.chars().all(|c| c.is_ascii_digit())
+            && bytes <= 16
+        {
+            return format!("{{xmm{idx}}}");
         }
     }
     class.to_string()
