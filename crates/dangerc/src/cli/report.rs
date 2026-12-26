@@ -611,6 +611,8 @@ impl Drop for Progress {
 pub(crate) struct Report<'a> {
     inv: &'a Invocation,
     explorer: &'static str,
+    /// The models that the MIR explorer runs where others run locally.
+    in_package: Vec<String>,
     color: bool,
     results: Vec<String>,
     total: usize,
@@ -632,6 +634,8 @@ impl<'a> Report<'a> {
         if !inv.json {
             let engine = if explorer == "mir" {
                 "MIR explorer"
+            } else if explorer == "mixed" {
+                "local checker, and the MIR explorer for models that need their package"
             } else if crate::cargo::manifest_of(&inv.file).is_some() {
                 "standalone .dg files, without Cargo dependencies"
             } else {
@@ -645,6 +649,7 @@ impl<'a> Report<'a> {
         Self {
             inv,
             explorer,
+            in_package: Vec::new(),
             color,
             results: Vec::new(),
             total: 0,
@@ -657,6 +662,19 @@ impl<'a> Report<'a> {
         }
     }
 
+    /// Names the models that the MIR explorer runs, where a package has both kinds.
+    pub fn in_package(&mut self, modules: &[(String, std::path::PathBuf)]) {
+        self.in_package = modules.iter().map(|(name, _)| crate::cargo::models::label(name).to_owned()).collect();
+    }
+
+    fn explorer_of(&self, module: Option<&str>) -> &'static str {
+        match self.explorer {
+            "mixed" if module.is_some_and(|m| self.in_package.iter().any(|p| p == m)) => "mir",
+            "mixed" => "local",
+            one => one,
+        }
+    }
+
     // Assemble argv directly, without flattening paths and options into a shell string.
     fn replay(&self, module: Option<&str>, case: &Case) -> Vec<String> {
         let inv = self.inv;
@@ -665,7 +683,7 @@ impl<'a> Report<'a> {
             "check".into(),
             inv.file.to_string_lossy().into_owned(),
         ];
-        if self.explorer == "mir" {
+        if self.explorer_of(module) == "mir" {
             args.extend(["--explorer".into(), "mir".into()]);
         } else if module.is_some() {
             args.extend(["--explorer".into(), "local".into()]);
@@ -708,14 +726,13 @@ impl<'a> Report<'a> {
     /// setup errors, without losing counterexamples from earlier modules.
     pub fn begin_defaults(&self, total: usize) {
         let inv = self.inv;
-        let local = self.explorer == "local";
         let mode = if inv.fine { "fine" } else { "coarse" };
         if !inv.json {
             println!("Checking {total} models  ·  default variants  ·  {mode} steps");
-            if local {
-                println!("Running each model locally. This checks its schedules in isolation.\n");
-            } else {
-                println!("Running each model in its Cargo package with the MIR explorer.\n");
+            match self.explorer {
+                "local" => println!("Running each model locally. This checks its schedules in isolation.\n"),
+                "mir" => println!("Running each model in its Cargo package with the MIR explorer.\n"),
+                _ => println!("Running each model locally, except those that need their package: the MIR explorer runs {}.\n", self.in_package.join(", ")),
             }
         }
     }
@@ -764,7 +781,7 @@ impl<'a> Report<'a> {
             });
             let elapsed = started.elapsed();
             drop(progress);
-            let mut outcome = Outcome::for_run(inv, self.explorer, &mut output);
+            let mut outcome = Outcome::for_run(inv, self.explorer_of(Some(name)), &mut output);
             let ok = outcome.verdict == Some(Verdict::Pass);
             passed += usize::from(ok);
             complete &= outcome.verdict.is_some();
@@ -937,7 +954,7 @@ impl<'a> Report<'a> {
         mut output: ExploreOutput,
         elapsed: Duration,
     ) {
-        let outcome = Outcome::for_run(self.inv, self.explorer, &mut output);
+        let outcome = Outcome::for_run(self.inv, self.explorer_of(module), &mut output);
         let mut outcome = outcome;
         if let (Verdict::Proved { claim, given }, Some(report)) = (&case.expected, &output.report) {
             // The search may still be open, but it must not have found a failure.

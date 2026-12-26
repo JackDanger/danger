@@ -90,6 +90,11 @@ Where one does not hold yet, the gap is a request below.
 - **Read `shared` state in a macro of `aux` code with the MIR explorer.** `aux { assert!(x == 1); }` on a
   `shared x` stops it with "nothing named `x` is in scope", but the local checker accepts it. Done when
   the test `mir_agrees` has no program without an answer for that reason.
+- **Let more passes of the MIR explorer stand.** `danger` refuses each one, as no released toolchain has
+  passed the comparison in `crates/dangerc/tests/mir_agrees.rs`. After that, `crates/dangerc/src/covered.rs`
+  lists what stands: not `fetch`, `cas`, weak orderings, functions, `spec`, monitors, `lemma`, liveness, other
+  types than `u8`, or unwinding, which has no other checker. Done when the random programs have each of
+  them, 2,000 fresh ones end without a wrong pass, and the list names them.
 - **Read claims about messages in the MIR explorer.** `sent(..)`, `received(..)`, `waiting(..)` and
   `forall M in sent` stop the lowering with "expected another token", so `examples/two_phase_commit.dg`
   and `examples/termination.dg` get no verdict from `--explorer mir`. Done when both do.

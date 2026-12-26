@@ -10,7 +10,7 @@
 use crate::ast::{walk, Op, Ordering, Program, Tokens};
 use crate::backend::ExploreOutput;
 use crate::cli::report::{Case, Outcome};
-use crate::unseen::Withheld;
+use crate::covered::Withheld;
 use crate::{cargo, search, Invocation, Source};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -102,16 +102,13 @@ fn passed(inv: &Invocation, output: &ExploreOutput) -> bool {
     !inv.scripted_replay() && Outcome::read(output).status == "pass"
 }
 
-/// Keeps a model's pass only if the explorer saw all that its claims speak of, and the local checker
-/// shows that its weak accesses make no difference. `package` is the folder of the model's package.
-pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Source, case: &Case, package: Option<&Path>) {
+/// Keeps a model's pass only if the explorer was compared on everything in the model, and the local
+/// checker shows that its weak accesses make no difference.
+pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Source, case: &Case) {
     if !passed(inv, output) {
         return;
     }
-    let mode = if inv.fine || inv.passthrough.iter().any(|a| a == "--fine") { "fine" } else { case.mode };
-    let own = source.file.canonicalize().ok();
-    let others: Vec<PathBuf> = package.map(|p| files(&p.join("src"), &["rs", "rt", "dg"])).unwrap_or_default().into_iter().filter(|p| p.canonicalize().ok() != own).collect();
-    if let Some(withheld) = crate::unseen::withheld(output, &source.program, &source.text, case.spec.is_some(), mode, &others) {
+    if let Some(withheld) = crate::covered::withheld(output, &source.program, &source.file, &source.text, case.spec.is_some(), inv) {
         return withhold(output, &withheld);
     }
     if case.spec.is_some() {
@@ -160,7 +157,15 @@ pub(crate) fn judge_sources(output: &mut ExploreOutput, inv: &Invocation, source
         return;
     }
     if let Some(path) = weak_source(sources) {
-        refuse(output, &format!("{} uses relaxed orderings", path.display()));
+        return refuse(output, &format!("{} uses relaxed orderings", path.display()));
+    }
+    let chooses = |path: &&PathBuf| std::fs::read_to_string(path).is_ok_and(|text| crate::lexer::lex(&text).is_ok_and(|tokens| crate::covered::chooses(&tokens)));
+    if let Some(path) = sources.iter().find(chooses) {
+        withhold(output, &Withheld {
+            why: format!("{} has a `choose`, and the installed explorer may try only one of its values", path.display()),
+            how: "A failure that it finds is real.",
+            next: "write the choice in a .dg model, and check that with --explorer local".to_owned(),
+        });
     }
 }
 
@@ -205,32 +210,4 @@ fn files(folder: &Path, kinds: &[&str]) -> Vec<PathBuf> {
     }
     found.sort();
     found
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ast::Verdict;
-
-    #[test]
-    fn an_old_toolchain_passes_neither_a_spec_nor_state_behind_a_release() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/mixed_cargo/src/work_queue.dg");
-        let source = Source::load(&file).unwrap();
-        let sees = "- claims see what a process does between its operations\n";
-        let tries = "- every value that a `choose` allows is tried\n";
-        for (said, fine, model, spec) in [
-            (String::new(), false, "refused", "refused"),
-            (String::new(), true, "pass", "refused"),
-            (sees.to_owned(), false, "pass", "refused"),
-            (format!("{sees}{tries}"), false, "pass", "pass"),
-            (format!("{sees}{tries}"), true, "pass", "pass"),
-        ] {
-            for (name, status) in [(None, model), (Some("WorkAccounting".to_owned()), spec)] {
-                let case = Case { mode: "coarse", variants: Vec::new(), model: None, spec: name, expected: Verdict::Pass };
-                let mut output = ExploreOutput { exit_code: 0, stdout: format!("{said}RESULT: PASS, 4 states\n"), stderr: String::new(), report: None };
-                judge(&mut output, &Invocation { fine, ..Invocation::default() }, &source, &case, None);
-                assert_eq!(Outcome::read(&output).status, status, "{:?}, fine: {fine}: {}", case.spec, output.stdout);
-            }
-        }
-    }
 }

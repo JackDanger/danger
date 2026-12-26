@@ -640,42 +640,37 @@ FOREVER`.
 
 ## Passes the MIR explorer cannot give
 
-A failure that the MIR explorer reports is a real run. `danger` changes its `PASS` to `REFUSED`, with
-exit 3, where it does not see every state that a claim speaks of:
+A failure that the MIR explorer reports is a real run. A pass is only as good as the runs behind it, so
+`danger` changes a `PASS` to `REFUSED`, with exit 3, unless both of these hold:
 
-- **A `choose`, or a `spec` checked by itself.** The toolchain picks the same value in every run, unless its
-  report says ``every value that a `choose` allows is tried``.
-- **A mailbox whose messages can arrive in more than one way.** The toolchain delivers each message once,
-  in the order of all sends, unless its report says `messages arrive in every way that their mailboxes
-  allow`. It does not run what `unordered`, `lossy` and `duplicating` allow, the
-  orders in which several senders' messages can arrive, or an `else` arm while a message waits. It keeps
-  a pass only for plain mailboxes with one sender each and no `else`.
-- **A claim that reads a process's local.** The explorer records a local together with the process's
-  next operation, in coarse and fine steps alike. After `store x = 1; a = 2; store x = 0;` it never
-  sees `a == 2` with `x == 1`.
-- **`aux` code before a process's first operation, or behind the release of a lock, in coarse steps.**
-  Another process may run before or after that code, which runs in one step with the operation beside it.
-- **A `Mutex` or another lock of the standard library that Rust code takes, in coarse steps.** It can be
-  in the model, in another file of its package or in a dependency that the model calls. Everything around
-  it runs in one step, up to the next operation of the model itself.
+- **The toolchain passed a comparison.** `crates/dangerc/tests/mir_agrees.rs` runs random programs through
+  the explorer and through a plain search of every run. An explorer that agreed on all of them names the
+  version of its rules in its report. No released toolchain does, so none of their passes stand.
+- **The comparison covers the model.** Its programs have `u8` words, `Mutex<u8>` locks with `until`, `aux`
+  code, plain `load` and `store`, `choose(0..n)`, every kind of mailbox and invariants. Everything else,
+  such as `fetch`, `cas`, a weak ordering, a `fn`, a `spec`, a `lemma`, liveness or an explorer option other
+  than `--fine` and `--max-states`, is refused by name. `crates/dangerc/src/covered.rs` has the list.
 
-A toolchain whose report says `claims see what a process does between its operations` has none of the gaps
-about locals, `aux` code and locks. It follows a local that one `let` at the top of the process declares and plain
-assignments change. A claim on a local that changes in another way, such as through `&mut`, is refused.
+The `next:` line names the way to a verdict. That is `--explorer local` for a model that calls nothing
+outside its file. Otherwise, move what the claims are about into such a model.
 
-Other toolchains also look between an operation and the `aux` code behind it with `--fine`, where no run
-of the model stops. If a check fails with `--fine` alone, confirm the failure with `--explorer local`.
+In a Cargo package, `danger` checks such a model locally even if a toolchain is configured, and says so.
+Only a model that names its crate or a dependency, or that the local checker cannot run, goes to the MIR
+explorer. The local checker is the weaker one in one way: it runs the Rust code that a model calls as
+native code, so it does not see undefined behavior or a heap leak in it. Ask for that with `--explorer mir`.
 
-The gaps are the same for the models of a Cargo package, which go to the MIR explorer by default once a toolchain
-or a build host is configured. The `next:` line names the way to a verdict: `--explorer local`, or, for
-a model that needs its package, `--fine` for the lock and `aux` state in place of the local.
+The rule is for models. An ordinary Rust or Rattle program has no claims or `aux` code, and its pass stands
+if its sources use neither a relaxed ordering nor `std::danger::choose`.
+
+If a check fails with `--fine` alone, confirm the failure with `--explorer local`: released toolchains can
+separate `aux` code from the operation that it belongs to.
 
 ## Relaxed accesses
 
 Rattle's machine has no relaxed mode. It runs `relaxed` as acquire or release, and does the same
 for the weaker half of `fetch@acquire` or `cas@release`. A failure it finds is real, but hardware
 may allow failures it cannot see. `danger` therefore changes a `PASS` over such accesses to
-`REFUSED`, with exit 3, unless the local checker shows the model robust. A robust model behaves
+`REFUSED`, with exit 3, unless the local checker shows the model robust and the comparison above covers it. A robust model behaves
 the same under every ordering.
 
 The rule covers the whole model, even if only its release and acquire accesses race. Those races

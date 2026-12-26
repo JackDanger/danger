@@ -62,19 +62,11 @@ if $parallel && selected paxos.dg && [[ -f $root/examples/paxos.dg ]]; then
     pid=$!
 fi
 failed=
-# mixed_cargo is a Cargo project whose work_queue model needs the MIR
-# explorer. Today only the coarse pass carries a same-verdict guarantee:
-# under --fine the monitor can end a run while still hot (`violates
-# DrainCheck`) where coarse passes it, and the fine step semantics that
-# would prove that sound are unproved, so the fine pass waits for that
-# work (docs/explorer.md, "Liveness over coarse steps").
+# mixed_cargo is a Cargo project. Its models call nothing outside their files, so the local checker
+# judges them.
 if selected mixed_cargo && [[ -d $root/examples/mixed_cargo ]]; then
-    if "$root/danger" doctor --backend rattle --probe > /dev/null 2>&1; then
-        if ! check_example "$root/examples/mixed_cargo" --explorer mir; then
-            failed+=" mixed_cargo/mir"
-        fi
-    else
-        echo "skipped examples/mixed_cargo: no Rattle toolchain (see danger doctor)"
+    if ! check_example "$root/examples/mixed_cargo"; then
+        failed+=" mixed_cargo"
     fi
 fi
 for example in "$root"/examples/*.dg; do

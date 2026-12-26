@@ -199,11 +199,11 @@ fn a_failed_induction_leaves_the_claim_to_the_search() {
             printf 'unsat\ndone\n'
         fi"#,
     );
-    for engine in ["local", "mir"] {
-        let args = ["check", "--prove", "even.dg", "--json", "--explorer", engine];
-        let out = only_checked(p.cmd().args(args).output().unwrap());
-        assert!(out.contains("induction step"), "{out}");
-    }
+    let out = only_checked(p.cmd().args(["check", "--prove", "even.dg", "--json", "--explorer=local"]).output().unwrap());
+    assert!(out.contains("induction step"), "{out}");
+    let refused = p.cmd().args(["check", "--prove", "even.dg", "--json", "--explorer=mir"]).output().unwrap();
+    let text = String::from_utf8(refused.stdout).unwrap();
+    assert!(refused.status.code() == Some(3) && text.contains("induction step") && !text.contains(r#""outcome":"settled""#), "{text}");
     let bare = p.cmd().env("PATH", "").args(["check", "--prove", "even.dg", "--json", "--explorer=mir"]).output().unwrap();
     assert!(result(bare, false).contains("--prove needs z3 on PATH"));
 }
@@ -222,7 +222,7 @@ fn a_clean_base_case_cannot_cover_a_missing_or_invalid_step() {
             "z3",
             &format!("if grep -Fq '(assert (inv x))'; then {step}; else printf 'unsat\\ndone\\n'; fi"),
         );
-        let out = p.cmd().args(["check", "even.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
+        let out = p.cmd().args(["check", "even.dg", "--prove", "--explorer=local", "--json"]).output().unwrap();
         assert!(only_checked(out).contains("z3"));
         let undecided = p.cmd().env("DANGER_BUILD_HOST", "cat >/dev/null; echo 'RESULT: INCOMPLETE, 10 states'")
             .args(["check", "even.dg", "--prove", "--explorer=mir", "--json"]).output().unwrap();
@@ -236,8 +236,10 @@ fn a_clean_base_case_cannot_cover_a_missing_or_invalid_step() {
 fn mir_proof_is_visible_and_cannot_outlive_the_input() {
     let p = Project::new("mir");
     let args = ["check", "--prove", "even.dg", "--explorer=mir"];
-    let ok = p.json(&args, true);
-    assert!(ok.contains(r#""explorer":"mir""#));
+    let out = p.cmd().args(args).arg("--json").output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3), "a proof of one claim does not answer for the search: {text}");
+    assert!(text.contains(r#""explorer":"mir""#) && text.contains(r#""status":"proved","scope":"every""#), "{text}");
     assert!(p.0.join("host-input").exists());
     let out = p
         .cmd()

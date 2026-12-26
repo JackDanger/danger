@@ -65,7 +65,8 @@ pub(crate) fn check(
             return Err(format!("ambiguous model module `{label}`"));
         }
     }
-    let single = modules.len() == 1 && request.prove && models::explorer(request) == Explorer::Prototype;
+    let chosen: Vec<Explorer> = modules.iter().map(|(_, path)| models::explorer_for(request, path)).collect();
+    let single = modules.len() == 1 && request.prove && chosen == [Explorer::Prototype];
     // A single local model is searched for a bug first, and proved after that.
     let analysis = if single { None } else { crate::formal::Analysis::check(request, loaded.iter().map(|(&name, source)| (name, source)))? };
     if let Some(code) = crate::cli::report::start_analysis(request, analysis.as_ref(), modules.len() > 1) {
@@ -75,12 +76,14 @@ pub(crate) fn check(
         Some(source) => Ok(source),
         None => crate::Source::load(path),
     };
-    let explorer = models::explorer(request);
-    let local = explorer == Explorer::Prototype;
-    if let [(name, path)] = modules.as_slice() {
+    if let ([(name, path)], [explorer]) = (modules.as_slice(), chosen.as_slice()) {
+        let local = *explorer == Explorer::Prototype;
         let mut selected = request.clone();
         selected.module = Some(models::label(name).into());
-        selected.explorer = Some(explorer);
+        selected.explorer = Some(*explorer);
+        if local && models::explorer(request) == Explorer::Mir && !request.json {
+            println!("{}", models::LOCAL_FIRST);
+        }
         if local {
             let source = load(name, path)?;
             if let Some(reason) = models::reason(&source.program) {
@@ -102,38 +105,33 @@ pub(crate) fn check(
         )?;
         let source = load(name, path)?;
         let case = Case::selected(&selected);
-        crate::relaxed::judge(&mut output, &selected, &source, &case, manifest.parent());
+        crate::relaxed::judge(&mut output, &selected, &source, &case);
         crate::relaxed::judge_package(&mut output, &selected, &source, &package_sources(manifest));
         crate::search::mir(&mut output, &selected, Some((&source, &case)));
         crate::prove_into(&mut output, analysis.as_ref());
         return Ok(crate::cli::report::checked_model(&selected, "mir", output, analysis.as_ref()));
     }
 
-    if !local {
+    let (mut standalone, mut in_package) = (Vec::new(), Vec::new());
+    for (module, explorer) in modules.iter().zip(&chosen) {
+        if *explorer == Explorer::Prototype { standalone.push(module) } else { in_package.push(module.clone()) }
+    }
+    if !in_package.is_empty() {
         // Without a toolchain there is no value in repeating this setup
         // error once for every module in the package.
         backend::BuildHost::choose()?;
     }
-    let engine = if local { "local" } else { "mir" };
-    let report = crate::cli::report::Report::start(request, engine);
+    let engine = match (standalone.is_empty(), in_package.is_empty()) {
+        (true, _) => "mir",
+        (_, true) => "local",
+        _ => "mixed",
+    };
+    let mut report = crate::cli::report::Report::start(request, engine);
+    report.in_package(&in_package);
     report.begin_defaults(modules.len());
-    if !local {
-        return Ok(report.defaults(&modules, analysis.as_ref(), |name, path| {
-            let mut output = prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)?;
-            let (source, case) = (load(name, path)?, Case::selected(request));
-            crate::relaxed::judge(&mut output, request, &source, &case, manifest.parent());
-            crate::relaxed::judge_package(&mut output, request, &source, &package_sources(manifest));
-            crate::search::mir(&mut output, request, Some((&source, &case)));
-            if let (Some(report), Some(proof)) = (&mut output.report, analysis.as_ref().filter(|a| a.proves())) {
-                report.proved(&proof.answers(Some(models::label(name))));
-            }
-            Ok(output)
-        }));
-    }
-
     let mut batch = super::checkers::Batch::new(manifest)?;
     let mut plans = std::collections::HashMap::new();
-    for (name, path) in &modules {
+    for (name, path) in standalone {
         // A bad model must not suppress results for independent modules.
         let plan = (|| {
             let mut source = load(name, path)?;
@@ -146,9 +144,22 @@ pub(crate) fn check(
         })();
         plans.insert(name.as_str(), plan);
     }
-    batch.build(request)?;
-    Ok(report.defaults(&modules, analysis.as_ref(), |name, _| {
-        let (source, id) = plans[name].as_ref().map_err(Clone::clone)?;
+    if !plans.is_empty() {
+        batch.build(request)?;
+    }
+    Ok(report.defaults(&modules, analysis.as_ref(), |name, path| {
+        let Some(plan) = plans.get(name) else {
+            let mut output = prepare_check(request, manifest, Some(name), false)?.run(&[], None, None)?;
+            let (source, case) = (load(name, path)?, Case::selected(request));
+            crate::relaxed::judge(&mut output, request, &source, &case);
+            crate::relaxed::judge_package(&mut output, request, &source, &package_sources(manifest));
+            crate::search::mir(&mut output, request, Some((&source, &case)));
+            if let (Some(report), Some(proof)) = (&mut output.report, analysis.as_ref().filter(|a| a.proves())) {
+                report.proved(&proof.answers(Some(models::label(name))));
+            }
+            return Ok(output);
+        };
+        let (source, id) = plan.as_ref().map_err(Clone::clone)?;
         let (binary, _) = batch.binary(id, source)?;
         let (case, show) = (Case::selected(request), crate::search::Show::Nothing);
         match analysis.as_ref().filter(|a| a.proves()) {

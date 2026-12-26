@@ -32,25 +32,35 @@ fn checked(file: &Path, target: &Path, mode: &[&str]) -> (Option<i32>, String) {
     (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
-/// A program for this seed, and whether some run of it fails. Nothing where the run is too long, or the claim
-/// asks what was sent, received or is waiting, which the MIR explorer refuses.
-fn chosen(seed: u64) -> Option<(String, bool)> {
+/// A program for this seed, whether some run of it fails, and what such a run needs. Nothing where the run is
+/// too long, or the claim asks what was sent, received or is waiting, which the MIR explorer refuses. One in
+/// four programs fails only because a mailbox loses or repeats messages.
+fn chosen(seed: u64) -> Option<(String, bool, String)> {
     let mut rng = programs::Rng::new(seed);
-    let (source, fails) = if seed.is_multiple_of(2) {
+    let (source, fails, needs) = if seed.is_multiple_of(2) {
         let program = regions::Program::random(&mut rng);
         let seen = program.run(true, 1_000)?;
-        (program.source(), seen.panic || seen.deadlock || seen.broken.contains(&true))
+        (program.source(), seen.panic || seen.deadlock || seen.broken.contains(&true), "no message".to_owned())
     } else {
-        let program = messages::Program::random(&mut rng, seed % 4 == 1);
-        let fails = match program.run(1_000) {
-            messages::Outcome::Unfinished => return None,
-            messages::Outcome::Broken => true,
-            messages::Outcome::Holds { stopped } => stopped,
+        let fails = |program: &messages::Program| match program.run(1_000) {
+            messages::Outcome::Unfinished => None,
+            messages::Outcome::Broken => Some(true),
+            messages::Outcome::Holds { stopped } => Some(stopped),
         };
-        (program.source(), fails)
+        if seed % 4 == 1 {
+            let only_by_network = |p: &messages::Program| !asks(&p.source()) && fails(p) == Some(true) && fails(&p.delivered()) == Some(false);
+            let program = (0..200).map(|_| messages::Program::random(&mut rng, true)).find(only_by_network)?;
+            return Some((program.source(), true, program.needs()));
+        }
+        let program = messages::Program::random(&mut rng, false);
+        (program.source(), fails(&program)?, program.needs())
     };
-    let asks = ["sent", "received", "waiting"].iter().any(|word| source.lines().any(|l| l.starts_with("invariant") && l.contains(word)));
-    (!asks).then_some((source, fails))
+    (!asks(&source)).then_some((source, fails, needs))
+}
+
+/// Whether the claim asks about messages.
+fn asks(source: &str) -> bool {
+    ["sent", "received", "waiting"].iter().any(|word| source.lines().any(|l| l.starts_with("invariant") && l.contains(word)))
 }
 
 /// The comparisons of one kind of program in one mode, by how they ended.
@@ -71,24 +81,22 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
     let first = setting("DANGER_SOUNDNESS_SEED", 1);
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mir_agrees");
     std::fs::create_dir_all(&folder).unwrap();
-    let next = AtomicU64::new(first);
+    let named: Option<Vec<u64>> = std::env::var("DANGER_MIR_SEEDS").ok().map(|s| s.split(',').map(|s| s.trim().parse().unwrap()).collect());
+    let seeds = named.unwrap_or_else(|| (first..first + count).collect());
+    let next = AtomicU64::new(0);
     let tallies: [[Tally; 2]; 2] = Default::default();
     let (wrong, refusals) = (std::sync::Mutex::new(Vec::new()), std::sync::Mutex::new(std::collections::BTreeMap::new()));
     std::thread::scope(|scope| {
         for _ in 0..3 {
-            scope.spawn(|| loop {
-                let seed = next.fetch_add(1, Ordering::Relaxed);
-                if seed >= first + count {
-                    break;
-                }
-                let Some((source, fails)) = chosen(seed) else { continue };
+            scope.spawn(|| while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
+                let Some((source, fails, needs)) = chosen(seed) else { continue };
                 let file = folder.join(format!("m{seed}.dg"));
                 std::fs::write(&file, &source).unwrap();
                 for (mode, tally) in [&[][..], &["--fine"]].iter().zip(&tallies[(seed % 2) as usize]) {
                     let (code, text) = checked(&file, &folder.join("cache"), mode);
                     let ended = if text.contains("RESULT: FAIL") && code != Some(0) {
                         if fails { &tally.found } else { &tally.invented }
-                    } else if text.contains("RESULT: PASS") && code == Some(0) {
+                    } else if text.contains("No failure was found, but") || text.contains("RESULT: PASS") && code == Some(0) {
                         &tally.passed
                     } else if text.contains("RESULT: INCOMPLETE") {
                         &tally.cut_short
@@ -99,7 +107,7 @@ fn the_mir_explorer_sees_every_moment_that_a_claim_speaks_of() {
                     };
                     ended.fetch_add(1, Ordering::Relaxed);
                     if fails && std::ptr::eq(ended, &tally.passed) || std::ptr::eq(ended, &tally.invented) {
-                        wrong.lock().unwrap().push(format!("seed {seed} {mode:?}: a run {} it\n{source}", if fails { "breaks" } else { "never breaks" }));
+                        wrong.lock().unwrap().push(format!("seed {seed} {mode:?}: {}\n{source}", if fails { format!("a run breaks it, which needs {needs}") } else { "no run breaks it".to_owned() }));
                     }
                 }
             });

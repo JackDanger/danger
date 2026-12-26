@@ -69,23 +69,28 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
     let modules = cargo::models::select(inv, modules)?;
     // A preview of a MIR-only project remains useful before setup. No
     // connection is made and the replay commands explicitly select MIR.
-    let mir_plan = inv.list
-        && inv.explorer.is_none()
-        && modules.iter().any(|(_, path)| {
-            Source::load(path).is_ok_and(|s| cargo::models::reason(&s.program).is_some())
-        });
-    let local = !mir_plan && cargo::models::explorer(inv) == Explorer::Prototype;
-    if local && inv.fine {
+    let mir_plan = inv.list && inv.explorer.is_none();
+    let (modules, in_package): (Vec<_>, Vec<_>) = modules.into_iter().partition(|(_, path)| {
+        let planned = mir_plan && Source::load(path).is_ok_and(|s| cargo::models::reason(&s.program).is_some());
+        !planned && cargo::models::explorer_for(inv, path) == Explorer::Prototype
+    });
+    if !modules.is_empty() && inv.fine {
         return Err(
             "local tests already run both atomicity modes. Omit --fine or use --explorer mir."
                 .into(),
         );
     }
-    let mut report = Report::start(inv, if local { "local" } else { "mir" });
-    if local {
-        return local_package(inv, &manifest, modules, report);
+    let engine = match (modules.is_empty(), in_package.is_empty()) {
+        (true, _) => "mir",
+        (_, true) => "local",
+        _ => "mixed",
+    };
+    let mut report = Report::start(inv, engine);
+    report.in_package(&in_package);
+    if !modules.is_empty() {
+        local_package(inv, &manifest, modules, &mut report)?;
     }
-    for (module, path) in modules {
+    for (module, path) in in_package {
         let source = Source::load(&path)?;
         let label = cargo::models::label(&module);
         let mut cases = cases(&source, &mut report, inv, false);
@@ -111,7 +116,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
             continue;
         }
         let program = cargo::prepare_check(inv, &manifest, Some(&module), false)?;
-        report.batch(Some(label), &cases, || judged(program.run_cases(&cases)?, inv, &source, &cases, manifest.parent()))?;
+        report.batch(Some(label), &cases, || judged(program.run_cases(&cases)?, inv, &source, &cases))?;
     }
     Ok(report.finish())
 }
@@ -120,8 +125,8 @@ fn local_package(
     inv: &Invocation,
     manifest: &Path,
     modules: Vec<(String, PathBuf)>,
-    mut report: Report<'_>,
-) -> Result<ExitCode, String> {
+    report: &mut Report<'_>,
+) -> Result<(), String> {
     // Planning is read-only, even on machines without Cargo.
     let mut batch = (!inv.list)
         .then(|| cargo::checkers::Batch::new(manifest))
@@ -135,7 +140,7 @@ fn local_package(
             return Err(cargo::models::need_mir(label, &format!("line {}: {}", e.line, e.message)));
         }
         let mut checks = Vec::new();
-        for case in file_plan(inv, &source, &mut report, Some(label))? {
+        for case in file_plan(inv, &source, report, Some(label))? {
             if let Some(batch) = &mut batch {
                 let id = batch.add(&source, case.model.as_deref(), &case.variants)?;
                 checks.push((case, id));
@@ -160,7 +165,7 @@ fn local_package(
             weak_note(weak, inv);
         }
     }
-    Ok(report.finish())
+    Ok(())
 }
 
 pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String> {
@@ -219,7 +224,7 @@ fn file_cases(
             passthrough: &inv.passthrough,
             stream: false,
         };
-        return report.batch(module, &cases, || judged(program.run_cases(&cases)?, inv, source, &cases, None));
+        return report.batch(module, &cases, || judged(program.run_cases(&cases)?, inv, source, &cases));
     }
     let mut weak = false;
     let mut previous: Option<&Case> = None;
@@ -253,10 +258,10 @@ fn judged(
     inv: &Invocation,
     source: &Source,
     cases: &[Case],
-    package: Option<&Path>,
+
 ) -> Result<crate::backend::CheckResults, String> {
     for ((output, _), case) in results.iter_mut().zip(cases) {
-        relaxed::judge(output, inv, source, case, package);
+        relaxed::judge(output, inv, source, case);
         search::mir(output, inv, Some((source, case)));
         if let (Some(report), Verdict::Proved { .. }) = (&mut output.report, &case.expected) {
             report.proved(&proofs(source, inv, case)?);

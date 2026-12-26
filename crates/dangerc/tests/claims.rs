@@ -85,6 +85,8 @@ proc w[i in 0..2] { fetch x += 1; }
 invariant small: x <= 2;
 ";
 
+const PLAIN: &str = "shared x: u8 = 0;\nproc w[i in 0..2] { store x = 1; }\ninvariant small: x <= 2;\n";
+
 const TICKET: &str = "param N: usize = 8;
 model { N = 2; }
 shared next: u32 = 0;
@@ -317,9 +319,9 @@ fn a_proof_of_coarse_steps_does_not_count_for_fine_ones() {
 fn the_other_explorers_prose_settles_no_more_than_it_says() {
     let p = Project::new("mir");
     let answer = |said: &str, code: i32, args: &[&str]| {
-        let host = format!("cat > /dev/null; printf '{said}\\n'; exit {code}");
+        let host = format!("cat > /dev/null; echo \"{COMPARED}\"; printf '{said}\\n'; exit {code}");
         let args: Vec<&str> = ["check", "--json", "--explorer", "mir"].iter().chain(args).copied().collect();
-        p.with(COUNTER, &args, &[("DANGER_BUILD_HOST", &host)])
+        p.with(PLAIN, &args, &[("DANGER_BUILD_HOST", &host)])
     };
     let pass = answer("RESULT: PASS, 6 states", 0, &[]);
     assert_eq!((pass.code, pass.claim("small").as_str()), (0, "settled checked"), "{}", pass.text);
@@ -337,38 +339,34 @@ fn the_other_explorers_prose_settles_no_more_than_it_says() {
     assert_eq!((killed.code, killed.claim("small").as_str()), (2, "undecided unchecked"), "{}", killed.text);
 }
 
-/// The installed MIR explorer may join what follows a release to it, and it records locals late.
+/// What a toolchain prints whose explorer passed the comparison.
+const COMPARED: &str = "  - this explorer runs models by version 1 of Danger\u{27}s rules";
+
+/// A build host that answers every check with these lines.
+fn host(lines: &[&str], code: i32) -> String {
+    format!("cat > /dev/null; printf '%s\\n' {}; exit {code}", lines.iter().map(|l| format!("'{}'", l.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" "))
+}
+
 #[test]
-fn a_pass_of_the_mir_explorer_stands_only_for_what_it_sees() {
-    let p = Project::new("unseen");
-    let said = |source: &str, said: &str, code: i32, args: &[&str]| {
-        let host = format!("cat > /dev/null; printf '{said}\\n'; exit {code}");
-        let args: Vec<&str> = ["check", "--explorer", "mir"].iter().chain(args).copied().collect();
-        p.with(source, &args, &[("DANGER_BUILD_HOST", &host)])
-    };
-    let shared = "shared m: Mutex<u8> = 0;\naux flag: bool = false;\n";
-    let after = format!("{shared}proc p {{ lock v = m {{ aux {{ flag = true; }} }} aux {{ flag = false; }} }}\ninvariant c: !flag;\n");
-    let inside = format!("{shared}proc p {{ lock v = m {{ aux {{ flag = true; }} aux {{ flag = false; }} }} }}\ninvariant c: !flag;\n");
-    let local = "shared x: u8 = 0;\nproc p { let a: u8 = 3; store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\n";
-    let lent = "fn set(n: &mut u8) { *n = 3; }\nshared x: u8 = 0;\nproc p { let mut a: u8 = 0; set(&mut a); store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\n";
-    let (pass, separate) = ("RESULT: PASS, 6 states", "  - claims see what a process does between its operations\\nRESULT: PASS, 6 states");
-    for (source, text, args) in [(after.as_str(), pass, &[][..]), (local, pass, &[]), (local, pass, &["--fine"]), (lent, separate, &["--fine"])] {
-        let run = said(source, text, 0, &[args, &["--json"]].concat());
-        assert_eq!((run.code, run.claim("c").as_str()), (3, "undecided unchecked"), "{source}{}", run.text);
-        assert!(run.text.contains(r#""outcome":"refused""#) && run.text.contains(r#""next":"check again with --explorer local""#), "{}", run.text);
-        let run = said(source, text, 0, args);
-        assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && !run.text.contains("RESULT: PASS"), "{}", run.text);
-        let broken = said(source, "INVARIANT VIOLATED: `c`\\nRESULT: FAIL, 6 states", 1, &[args, &["--json"]].concat());
-        assert_eq!((broken.code, broken.claim("c").as_str()), (1, "broken broken"), "{}", broken.text);
+fn a_pass_of_the_mir_explorer_stands_only_for_what_was_compared() {
+    let p = Project::new("covered");
+    let (pass, fail) = (host(&["RESULT: PASS, 6 states"], 0), host(&["INVARIANT VIOLATED: `c`", "RESULT: FAIL, 6 states"], 1));
+    let compared = host(&[COMPARED, "RESULT: PASS, 6 states"], 0);
+    let plain = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant c: x < 2;\n";
+    let adds = "shared x: u8 = 0;\nproc p { fetch x += 1; }\ninvariant c: x < 2;\n";
+    for (source, said, why) in [(plain, &pass, "has not passed the comparison"), (adds, &pass, "has not passed the comparison"), (adds, &compared, "`fetch x` at line 2 is not among")] {
+        for args in [&["check", "--explorer", "mir"][..], &["check", "--explorer", "mir", "--fine"]] {
+            let run = p.with(source, args, &[("DANGER_BUILD_HOST", said)]);
+            assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && !run.text.contains("RESULT: PASS") && run.text.contains(why), "{}", run.text);
+            let run = p.with(source, &[args, &["--json"]].concat(), &[("DANGER_BUILD_HOST", said)]);
+            assert_eq!((run.code, run.claim("c").as_str()), (3, "undecided unchecked"), "{}", run.text);
+            assert!(run.text.contains(r#""outcome":"refused""#) && run.text.contains(why) && run.text.contains(r#""next":"check again with --explorer local""#), "{}", run.text);
+            let broken = p.with(source, &[args, &["--json"]].concat(), &[("DANGER_BUILD_HOST", &fail)]);
+            assert_eq!((broken.code, broken.claim("c").as_str()), (1, "broken broken"), "{}", broken.text);
+        }
     }
-    for (source, text, args) in [(inside.as_str(), pass, &["--json"][..]), (&after, separate, &["--json"]), (local, separate, &["--json"]), (&after, pass, &["--json", "--fine"])] {
-        let run = said(source, text, 0, args);
-        assert_eq!((run.code, run.claim("c").as_str()), (0, "settled checked"), "{source}{}", run.text);
-    }
-    for source in [local, lent] {
-        let real = p.run(source, &["check", "--json"]);
-        assert_eq!(real.claim("c"), "broken broken", "{}", real.text);
-    }
+    let run = p.with(plain, &["check", "--explorer", "mir", "--json"], &[("DANGER_BUILD_HOST", &compared)]);
+    assert_eq!((run.code, run.claim("c").as_str()), (0, "settled checked"), "{}", run.text);
 }
 
 /// Two stores to `M` run in one step here, so no engine but the MIR explorer may judge the claim.
@@ -382,40 +380,44 @@ fn state_that_only_rust_code_knows_is_never_passed_over() {
     }
 }
 
-/// A package goes to the MIR explorer without being asked once a build host is configured.
+/// Only a model that needs its package goes to a configured MIR explorer without being asked.
 #[test]
-fn a_package_never_passes_over_what_the_default_explorer_does_not_see() {
-    const AFTER: &str = "shared m: Mutex<u8> = 0;\naux flag: bool = false;\nproc p { lock v = m { aux { flag = true; } } aux { flag = false; } }\ninvariant c: !flag;\nexpect [] => pass;\n";
-    const LOCAL: &str = "shared x: u8 = 0;\nproc p { let a: u8 = 3; store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\nexpect [] => pass;\n";
+fn a_package_checks_each_model_where_it_can_be_judged() {
+    const PLAIN: &str = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant c: x < 2;\nexpect [] => pass;\n";
+    const LATE: &str = "shared x: u8 = 0;\nproc p { let a: u8 = 3; store x = 1; }\ninvariant c: !(p[0].a == 3 && x == 0);\nexpect [] => pass;\n";
     const GATE: &str = "shared m: Mutex<u8> = 0;\npub fn put(n: u8) { lock v = m { *v = n; } }\n";
     const CALLS: &str = "aux last: u8 = 0;\nproc p { crate::gate::put(1); aux { last = 1; } }\ninvariant c: true;\nexpect [] => pass;\n";
-    const RUST: &str = "static M: std::sync::Mutex<u8> = std::sync::Mutex::new(0);\nshared x: u8 = 0;\nproc p { *M.lock().unwrap() = 1; *M.lock().unwrap() = 2; }\nproc q { let n: u8 = *M.lock().unwrap(); store x = n; }\ninvariant c: x != 1;\nexpect [] => pass;\n";
-    const PLAIN: &str = "shared x: u8 = 0;\nproc p { store x = 1; }\ninvariant c: x < 2;\nexpect [] => pass;\n";
-    let pass = "cat > /dev/null; printf 'RESULT: PASS, 6 states\\n'";
-    let framed = "cat > /dev/null; printf 'danger-mir-v1 0 0 5 23 0\\nRESULT: PASS, 6 states\\n'";
-    let separate = "cat > /dev/null; printf '  - claims see what a process does between its operations\\nRESULT: PASS, 6 states\\n'";
-    for (label, files, next) in [
-        ("after", &[("model", AFTER)][..], "--explorer local"),
-        ("late", &[("model", LOCAL)], "--explorer local"),
-        ("far", &[("gate", GATE), ("model", CALLS)], "--fine"),
-        ("rust", &[("model", RUST)], "--fine"),
-    ] {
-        let p = Project::new(&format!("package-{label}"));
-        p.package(files);
-        let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", pass)]);
-        assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && run.text.contains(&format!("next: check again with {next}")), "{label}: {}", run.text);
-        let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", framed)]);
-        assert!(run.code != 0 && run.text.contains("expected pass, got refused"), "{label}: {}", run.text);
-        let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", separate)]);
-        assert_eq!(run.code, 0, "{label}: {}", run.text);
+    let framed = |line: &str| format!("cat > /dev/null; printf 'danger-mir-v1 0 0 5 23 0\\n%s\\n' '{line}'");
+    let (pass, fail) = (host(&["RESULT: PASS, 6 states"], 0), host(&["INVARIANT VIOLATED: `c`", "RESULT: FAIL, 6 states"], 1));
+
+    let p = Project::new("package-alone");
+    p.package(&[("model", PLAIN)]);
+    for said in [&pass, &fail] {
+        let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", said)]);
+        assert!(run.code == 0 && run.text.contains("local checker, as this model calls nothing outside its file") && run.text.contains("RESULT: PASS, 3 states"), "{}", run.text);
+        let run = p.execute(&["check", "--json"], &[("DANGER_BUILD_HOST", said)]);
+        assert!(run.code == 0 && run.text.contains(r#""explorer":"local""#), "{}", run.text);
     }
+    assert_eq!(p.execute(&["check", "--explorer", "mir"], &[("DANGER_BUILD_HOST", &pass)]).code, 3);
+    assert_eq!(p.execute(&["check"], &[]).code, 0);
+
+    let p = Project::new("package-far");
+    p.package(&[("gate", GATE), ("model", CALLS)]);
+    let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", &pass)]);
+    assert!(run.code == 3 && run.text.contains("RESULT: REFUSED") && run.text.contains("next: move what the claims are about into a model"), "{}", run.text);
+    let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", &framed("RESULT: PASS, 6 states"))]);
+    assert!(run.code != 0 && run.text.contains("expected pass, got refused"), "{}", run.text);
+    assert_eq!(p.execute(&["check"], &[("DANGER_BUILD_HOST", &fail)]).code, 1);
+
     let p = Project::new("package-many");
-    p.package(&[("after", AFTER), ("late", LOCAL), ("plain", PLAIN)]);
-    let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", pass)]);
-    assert!(run.code != 0 && run.text.matches("RESULT: REFUSED").count() == 2, "{}", run.text);
-    assert!(run.text.contains("PASS  plain") && !run.text.contains("PASS  after") && !run.text.contains("PASS  late"), "{}", run.text);
-    let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", framed)]);
-    assert!(run.code != 0 && run.text.contains("1 matched, 2 failed"), "{}", run.text);
+    p.package(&[("gate", GATE), ("far", CALLS), ("late", LATE), ("plain", PLAIN)]);
+    let run = p.execute(&["check"], &[("DANGER_BUILD_HOST", &pass)]);
+    assert!(run.code == 1 && run.text.contains("the MIR explorer runs far"), "{}", run.text);
+    assert!(run.text.contains("PASS  plain") && run.text.contains("FAIL  late") && run.text.contains("REFUSED  far"), "{}", run.text);
+    let run = p.execute(&["check", "--json"], &[("DANGER_BUILD_HOST", &pass)]);
+    assert!(run.text.contains(r#""explorer":"mixed""#) && run.text.contains(r#""--explorer","mir","--module","far""#) && run.text.contains(r#""--explorer","local","--module","plain""#), "{}", run.text);
+    let run = p.execute(&["test"], &[("DANGER_BUILD_HOST", &framed("RESULT: PASS, 6 states"))]);
+    assert!(run.code != 0 && run.text.contains("2 matched, 3 failed"), "{}", run.text);
 }
 
 /// Each program is in a state for one moment that its claim excludes: before a `send` that follows

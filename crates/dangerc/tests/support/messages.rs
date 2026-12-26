@@ -612,6 +612,34 @@ impl Program {
         }
     }
 
+    /// The same program with mailboxes that lose and repeat nothing.
+    #[allow(dead_code)]
+    pub fn delivered(&self) -> Program {
+        let mut program = self.clone();
+        for p in &mut program.procs {
+            (p.lossy, p.duplicating) = (false, false);
+        }
+        program
+    }
+
+    /// What the network must do in every run that breaks the claim: with this taken away, none does.
+    #[allow(dead_code)]
+    pub fn needs(&self) -> String {
+        type Keep = fn(&mut Proc);
+        let kinds: [(&str, Keep); 3] = [("loss", |p| p.lossy = false), ("a repeat", |p| p.duplicating = false), ("another order", |p| p.unordered = false)];
+        let holds = |kept: &[Keep]| {
+            let mut program = self.clone();
+            program.procs.iter_mut().for_each(|p| kept.iter().for_each(|keep| keep(p)));
+            matches!(program.run(1_000), Outcome::Holds { stopped: false })
+        };
+        let needed: Vec<&str> = kinds.iter().filter(|(_, keep)| holds(&[*keep])).map(|(name, _)| *name).collect();
+        match needed.is_empty() {
+            false => needed.join(" and "),
+            true if holds(&[kinds[0].1, kinds[1].1]) => "loss or a repeat".to_owned(),
+            true => "nothing of the network's kind".to_owned(),
+        }
+    }
+
     /// Runs every interleaving and says what became of the claim.
     pub fn run(&self, limit: usize) -> Outcome {
         let codes = self.codes();

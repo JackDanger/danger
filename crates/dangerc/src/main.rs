@@ -38,7 +38,7 @@ mod sema;
 mod sugar;
 mod suite;
 mod symmetry;
-mod unseen;
+mod covered;
 #[cfg(test)]
 mod tests;
 
@@ -988,7 +988,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         if invocation.verbose { eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64()); }
         let mut output = output;
         let case = cli::report::Case::selected(invocation);
-        relaxed::judge(&mut output, invocation, &source, &case, None);
+        relaxed::judge(&mut output, invocation, &source, &case);
         search::mir(&mut output, invocation, Some((&source, &case)));
         prove_into(&mut output, analysis);
         return Ok(cli::report::checked_model(invocation, "mir", output, analysis));

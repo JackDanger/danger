@@ -16,6 +16,9 @@ fn cli() -> Command {
     }
     c
 }
+/// What a toolchain prints whose explorer passed the comparison.
+const RULES: &str = "- this explorer runs models by version 1 of Danger's rules";
+
 struct Project(PathBuf);
 impl Project {
     fn new(label: &str) -> Self {
@@ -736,7 +739,7 @@ fn list_models_without_a_compiler_host_or_cache() {
     let human = plan(&["my counter.dg"]);
     assert!(human.contains("danger check 'my counter.dg' --fine --variant racy"));
     assert!(human.contains("4 planned") && human.contains("No checks were run"));
-    let json = plan(&["--json", "--module", "model", "--fine", "--max-states=3"]);
+    let json = plan(&["--json", "--explorer", "mir", "--module", "model", "--fine", "--max-states=3"]);
     assert_eq!(json.lines().count(), 1);
     assert!(
         json.contains("\"planned\":2") && !json.contains("\"passed\""),
@@ -848,7 +851,7 @@ fn mir_script_success_is_a_replay_even_with_an_older_toolchain() {
     let p = Project::new("script-replay");
     p.file("model.dg", "proc worker {} expect [] => pass;");
     let run = |text: &str, code: i32, args: &[&str]| {
-        p.file("response", text);
+        p.file("response", &format!("{RULES}\n{text}"));
         let output = p.cmd()
             .env("DANGER_BUILD_HOST", "cat > request; cat response; exit \"$code\"")
             .env("code", code.to_string())
@@ -868,7 +871,7 @@ fn mir_script_success_is_a_replay_even_with_an_older_toolchain() {
         let human = run(&response, 0, &["--", "--replay", "0"]);
         assert!(human.contains("RESULT: REPLAYED, 0 states") && !human.contains("RESULT: PASS"), "{human}");
     }
-    let full = run("Replay:\nRESULT: PASS, 7 states", 0, &["--json", "--", "--by-replay"]);
+    let full = run("Replay:\nRESULT: PASS, 7 states", 0, &["--json"]);
     assert!(full.contains(r#""outcome":"pass","verdict":"pass","states":7"#), "{full}");
     let fail = run("Replay:\n  INVARIANT VIOLATED: `safe`\nRESULT: FAIL, 0 states", 1,
         &["--json", "--", "--replay", "0"]);
@@ -913,7 +916,8 @@ fn mir_script_selects_one_module_and_never_certifies_a_package() {
         p.file(&format!("src/{module}.dg"), "proc worker {} expect [] => pass;");
     }
     let run = |extra: &[&str]| p.cmd()
-        .env("DANGER_BUILD_HOST", "cat > request; echo 'Replay:'; echo 'RESULT: PASS, 0 states, 0 transitions'")
+        .env("DANGER_BUILD_HOST", "cat > request; echo 'Replay:'; echo \"$rules\"; echo 'RESULT: PASS, 0 states, 0 transitions'")
+        .env("rules", RULES)
         .args(["check", "--explorer", "mir", "--json"]).args(extra).output().unwrap();
     let ambiguous = run(&["--", "--replay", "0"]);
     assert_eq!(ambiguous.status.code(), Some(4));
@@ -987,11 +991,11 @@ source "$capture"
         .env("calls", p.0.join("calls"))
         .env("capture", p.0.join("capture"))
         .env("DANGER_BUILD_HOST", "bash host")
-        .args(["test", "--json"])
+        .args(["test", "--explorer", "mir", "--json"])
         .output()
         .unwrap();
-    let json = stdout(result);
-    assert!(json.contains("\"passed\":2,\"failed\":0"), "{json}");
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert!(json.contains("\"passed\":1,\"failed\":1") && json.contains(r#""verdict":"violates nothing_lost""#) && json.contains(r#""outcome":"refused""#), "{json}");
     assert_eq!(
         fs::read_to_string(p.0.join("connections")).unwrap(),
         "connected\n"
@@ -1961,6 +1965,7 @@ fn check_and_test_discover_models_in_the_selected_workspace_member() {
             .cmd()
             .env("DANGER_TOOLCHAIN", p.0.join("missing"))
             .args(args)
+            .args(["--explorer", "mir"])
             .output()
             .unwrap();
         assert!(error(out).contains("DANGER_TOOLCHAIN"));
@@ -2340,10 +2345,8 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
             .unwrap(),
     );
     for part in [
-        "in the Cargo package with Rattle",
-        "in isolation",
-        "danger check --explorer local",
-        "danger test --explorer local",
+        "Explore all models locally",
+        "No Rattle setup needed",
     ] {
         assert!(configured.contains(part), "{configured}");
     }
@@ -2471,7 +2474,7 @@ fn users_can_preview_a_mir_only_model_before_setting_up_the_host() {
     p.file("src/main.rs", RUST);
     p.file(
         "src/work_queue.dg",
-        include_str!("../../../examples/mixed_cargo/src/work_queue.dg"),
+        "shared x: u8 = 0;\nfn submit(n: u8) -> u8 { if n == 0 { return 0; } store x = n; submit(n - 1) }\nproc p { let k: u8 = submit(2); }\ninvariant c: x < 3;\nexpect [] => pass;\n",
     );
     let show = stdout(p.cmd().env("PATH", "").output().unwrap());
     assert!(
@@ -2486,7 +2489,7 @@ fn users_can_preview_a_mir_only_model_before_setting_up_the_host() {
             .unwrap(),
     );
     assert!(
-        configured.contains("with Rattle") && !configured.contains("--explorer local"),
+        configured.contains("with Rattle where one needs its package") && !configured.contains("--explorer local"),
         "{configured}"
     );
     let plan = stdout(
@@ -2777,7 +2780,7 @@ fn a_new_rust_user_can_follow_the_suggested_commands_through_an_expected_failure
 #[test]
 fn a_mir_pass_does_not_stand_on_relaxed_accesses_that_race() {
     let p = Project::new("relaxed-mir");
-    p.file("response", "RESULT: PASS, 99 states, 245 transitions\n");
+    p.file("response", &format!("{RULES}\nRESULT: PASS, 99 states, 245 transitions\n"));
     let model = |flag: &str, data: &str| format!(
         "shared data: u64 = 0; shared flag: bool = false;\n\
          proc w {{ store{data} data = 42; store{flag} flag = true; }}\n\
@@ -2793,22 +2796,23 @@ fn a_mir_pass_does_not_stand_on_relaxed_accesses_that_race() {
     p.file("relaxed.dg", &model("@relaxed", "@relaxed"));
     let (code, text) = run("relaxed.dg", &[]);
     assert_eq!(code, Some(3), "{text}");
-    assert!(text.contains("RESULT: REFUSED, 99 states") && text.contains("`data`, `flag`") && !text.contains("RESULT: PASS"), "{text}");
+    assert!(text.contains("RESULT: REFUSED, 99 states") && text.contains("`shared data`") && !text.contains("RESULT: PASS"), "{text}");
     let (_, json) = run("relaxed.dg", &["--json"]);
     assert!(json.contains(r#""outcome":"refused","verdict":null,"states":99"#), "{json}");
     p.file("mixed.dg", &model("@release", "@relaxed"));
     assert_eq!(run("mixed.dg", &[]).0, Some(3));
-    p.file("release.dg", &model("@release", ""));
+    p.file("release.dg", "shared x: u8 = 0; proc w { store@release x = 1; }");
     let (code, text) = run("release.dg", &[]);
+    assert!(code == Some(3) && text.contains("`store@release x`"), "{text}");
+    p.file("plain.dg", "shared x: u8 = 0; proc w { store x = 1; }");
+    let (code, text) = run("plain.dg", &[]);
     assert!(code == Some(0) && text.contains("RESULT: PASS"), "{text}");
-    p.file("robust.dg", "shared data: u64 = 0; proc w { store@relaxed data = 42; let d = load@relaxed data; assert!(d == 42); }");
-    let (code, text) = run("robust.dg", &[]);
-    assert!(code == Some(0) && text.contains("finds the program robust"), "{text}");
     for (name, body, wanted) in [
         ("loose.rs", "x.store(1, Relaxed)", 3),
         ("spin.rs", "x.swap(1, Ordering::Acquire)", 3),
         ("exchange.rs", "x.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)", 0),
         ("ordered.rs", "x.store(1, Ordering::Release)", 0),
+        ("chooses.rs", "std::danger::choose(0..3)", 3),
     ] {
         p.file(name, &format!("fn main() {{ let _ = {body}; }}"));
         let (code, text) = run(name, &[]);

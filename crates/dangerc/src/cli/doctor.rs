@@ -140,7 +140,7 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         .map(super::CargoGuide::inspect);
     let mixed = cargo.as_ref().is_some_and(super::CargoGuide::mixed);
     let needs_mir = mixed && cargo.as_ref().is_some_and(super::CargoGuide::needs_mir);
-    let local = mixed && crate::cargo::models::default_explorer() == crate::Explorer::Prototype;
+    let local = mixed && cargo.as_ref().is_some_and(super::CargoGuide::runs_locally);
     let go_selected = backend == Some(Backend::Go) || (backend.is_none() && go_project);
     let rust = backend.map_or(!rattle_project && !go_project, |b| b == Backend::Rustc);
     let needs_cargo = rust || cargo.is_some() || go_guide.as_ref().is_some_and(|g| g.mixed());
@@ -198,8 +198,7 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
             } else if local {
                 "Check and test run each .dg model locally without Cargo dependencies.".into()
             } else {
-                "Check and test use the MIR explorer in the configured Danger fork of Rattle."
-                    .into()
+                "Check and test run each .dg model locally, or with the MIR explorer if it needs its package.".into()
             },
         });
     }

@@ -74,7 +74,7 @@ impl Project {
         let path = env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(self.0.clone()).chain(env::split_paths(&path));
         cmd.current_dir(&self.0)
-            .args(["check", "model.dg", "--json", "--explorer=mir"])
+            .args(["check", "model.dg", "--json", "--explorer=local"])
             .env("PATH", env::join_paths(paths).unwrap())
             .env("DANGER_HOME", home())
             .env("DANGER_BUILD_HOST", HOST)

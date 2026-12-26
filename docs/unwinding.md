@@ -49,10 +49,13 @@ danger check examples/unwind_worker.dg --explorer mir --variant torn
 ```
 
 The last command prints the schedule that violates `balanced` and exits
-with status 1. The tests pass when the expected violations occur. Add
-`--fine` to explore the second atomicity mode. From the repository root,
+with status 1. A case that expects a violation matches when it occurs. A
+case that expects `pass` ends `REFUSED`, as [no pass of the MIR explorer
+stands for unwinding yet](explorer.md#passes-the-mir-explorer-cannot-give).
+Add `--fine` to explore the second atomicity mode. From the repository root,
 `scripts/verify.sh --mir-unwind` runs the full suite with both modes for
-the two unwind files. Without that option the local checker defers them.
+the two unwind files, and so reports those cases as failed. Without that
+option the local checker defers them.
 
 Compiler paths are relative to [`rattle/rattle/`](../rattle/rattle/).
 Paths beginning with `docs/`, `proofs/`, `examples/`, `crates/` or `bench/`

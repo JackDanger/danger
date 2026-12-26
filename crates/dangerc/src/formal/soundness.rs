@@ -582,3 +582,19 @@ fn no_builtin_claim_is_proved_beside_a_mailbox() {
         open(name, source);
     }
 }
+
+/// The programs that `mir_agrees` runs are what `covered` lists, except for claims about messages.
+#[test]
+fn a_pass_of_the_mir_explorer_can_stand_for_what_is_compared() {
+    let mut covered = [0; 2];
+    for seed in 0..400 {
+        let sources = [regions::Program::random(&mut Rng::new(seed)).source(), messages::Program::random(&mut Rng::new(seed), false).source()];
+        for (source, covered) in sources.iter().zip(&mut covered) {
+            match crate::covered::first_uncovered(source) {
+                None => *covered += 1,
+                Some(what) => assert!(what.starts_with("what was sent"), "seed {seed}: {what}\n{source}"),
+            }
+        }
+    }
+    assert!(covered.iter().all(|n| *n > 100), "{covered:?}");
+}

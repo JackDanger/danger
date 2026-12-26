@@ -166,6 +166,10 @@ impl CargoGuide {
             .any(|(_, path)| Source::load(path).is_ok_and(|s| models::reason(&s.program).is_some()))
     }
 
+    pub(super) fn runs_locally(&self) -> bool {
+        models::default_for(self.models.iter().flatten().map(|(_, path)| path)) == Explorer::Prototype
+    }
+
     /// Offer a runnable example in the package, even from a subdirectory.
     /// Existing Rust modules and symlinks must not become ambiguous.
     fn starter(&self, manifest: &Path) -> Option<String> {
@@ -254,11 +258,10 @@ impl CargoGuide {
     }
 
     fn models_guide(&self, entries: &[(String, PathBuf)]) {
-        let local = models::default_explorer() == Explorer::Prototype;
+        let local = models::default_for(entries.iter().map(|(_, path)| path)) == Explorer::Prototype;
         let count = entries.len();
         let noun = if count == 1 { "model" } else { "models" };
         let mut blocked = 0;
-        let mut all_standalone = true;
         let mut ready = true;
         let mut trials = 0;
         let mut fault = None;
@@ -280,7 +283,6 @@ impl CargoGuide {
                     trials += checks;
                     ready &= !program.expectations.is_empty();
                     let needs_mir = models::reason(program).is_some();
-                    all_standalone &= !needs_mir;
                     if local && needs_mir {
                         blocked += 1;
                         "needs Rattle".into()
@@ -307,7 +309,6 @@ impl CargoGuide {
                 }
                 Err(_) => {
                     ready = false;
-                    all_standalone = false;
                     "check source".into()
                 }
             };
@@ -332,7 +333,7 @@ impl CargoGuide {
             let action = if local {
                 "Explore all models locally"
             } else {
-                "Explore models in the Cargo package with Rattle"
+                "Explore models locally, or with Rattle where one needs its package"
             };
             if blocked == 0 {
                 hint("danger check", action);
@@ -370,14 +371,6 @@ impl CargoGuide {
         hint("danger test --cargo", "Run Rust tests");
         if local && blocked == 0 {
             println!("\nLocal checks explore each model separately. No Rattle setup needed.");
-        } else if !local && all_standalone {
-            println!(
-                "\nThese commands explore each model in isolation without building the package."
-            );
-            hint("danger check --explorer local", "Check default schedules");
-            if ready {
-                hint("danger test --explorer local", "Check expected outcomes");
-            }
         }
     }
 
