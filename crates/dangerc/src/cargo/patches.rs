@@ -913,12 +913,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     )
                     .replace("AnchorElementHandler::LINKS", "__DG_ANCHOR_LINKS");
             }
-            if out.contains("BLOCK_ELEMENTS.contains(tag)") {
-                out = out.replace(
-                    "BLOCK_ELEMENTS.contains(tag)",
-                    "BLOCK_ELEMENTS.into_iter().any(|&b| b == tag)",
-                );
-            }
         }
         "html5ever" => {
             if out.contains("\"\\u{fffd}\" . to_tendril ( )") {
