@@ -141,11 +141,23 @@ struct Reader {
     /// index would tell apart what words do not, so a query may not do both.
     compared: bool,
     even: bool,
+    /// For each divisor that is not a number, the multiples of it that a remainder leaves out.
+    multiples: HashMap<String, Vec<String>>,
+    /// Arrays given by what each index holds: its name and that, which a read of one looks up.
+    given: HashMap<String, (String, Node)>,
+    /// The one name that stands for an index while what it holds is read.
+    bound: Option<(String, Read)>,
+    divides: bool,
 }
+
+/// Each multiple of one divisor is compared with every other, so there is a limit to them.
+const MULTIPLES: usize = 16;
 
 pub struct Whole {
     pub script: String,
     pub words: Vec<Word>,
+    /// It divides long words by one that is not a number, which takes far too many bits to try.
+    pub divides: bool,
 }
 
 /// `script`, which holds every command since the last reset, over integers. None if it uses a
@@ -171,7 +183,7 @@ pub fn read(script: &str) -> Option<Whole> {
     for command in scopes.iter().flatten() {
         r.command(command.list())?;
     }
-    (!(r.compared && r.even)).then_some(Whole { script: r.out, words: r.words })
+    (!(r.compared && r.even)).then_some(Whole { script: r.out, words: r.words, divides: r.divides })
 }
 
 impl Reader {
@@ -190,6 +202,11 @@ impl Reader {
             }
             ("define-fun", [_, name, _, s, body]) => {
                 let (name, s) = (name.atom().to_owned(), sort(s)?);
+                if let [lambda, over, holds] = body.list() {
+                    if let ("lambda", [over]) = (lambda.atom(), over.list()) {
+                        self.given.insert(name.clone(), (over.list().first()?.atom().to_owned(), holds.clone()));
+                    }
+                }
                 match self.expr(body) {
                     Some((text, is)) if is == s => writeln!(self.out, "(define-fun {name} () {} {text})", written(s)).ok()?,
                     Some(_) => return None,
@@ -246,7 +263,7 @@ impl Reader {
         }
         let l = match e {
             Node::Atom(a) if a == "true" || a == "false" => return Some((a.clone(), Sort::Bool)),
-            Node::Atom(a) => return self.sorts.get(a).map(|s| (a.clone(), *s)),
+            Node::Atom(a) => return self.bound.iter().find(|b| b.0 == *a).map(|b| b.1.clone()).or_else(|| self.sorts.get(a).map(|s| (a.clone(), *s))),
             Node::List(l) => l,
         };
         let (op, rest) = l.split_first()?;
@@ -261,6 +278,15 @@ impl Reader {
         }
         if op.atom() == "lambda" {
             return None;
+        }
+        if let ("select", [Node::Atom(array), index]) = (op.atom(), rest) {
+            if let Some((name, holds)) = self.given.get(array).cloned() {
+                let index = self.expr(index)?;
+                let outer = self.bound.replace((name, index));
+                let read = self.expr(&holds);
+                self.bound = outer;
+                return read;
+            }
         }
         let args: Vec<Read> = rest.iter().map(|a| self.expr(a)).collect::<Option<_>>()?;
         self.apply(op, &args)
@@ -277,7 +303,7 @@ impl Reader {
                     let gap = range(w + more) - range(*w);
                     Some((format!("(ite (< {x} {}) {x} (+ {x} {gap}))", range(w - 1)), Sort::Word(w + more)))
                 }
-                ("extract", [high, 0]) if high + 1 <= *w => Some((format!("(mod {x} {})", range(high + 1)), Sort::Word(high + 1))),
+                ("extract", [high, 0]) if high < w => Some((format!("(mod {x} {})", range(high + 1)), Sort::Word(high + 1))),
                 _ => None,
             };
         }
@@ -318,10 +344,10 @@ impl Reader {
             ("bvudiv", _, Some(n)) if n > 0 => format!("(div {a} {n})"),
             ("bvurem", _, Some(n)) if n > 0 => format!("(mod {a} {n})"),
             ("bvand", _, Some(n)) if (n + 1).is_power_of_two() => format!("(mod {a} {})", n + 1),
+            ("bvurem", ..) => self.remainder(a, b, w),
             _ => {
                 let out = self.unknown(Sort::Word(w));
                 let said = match op {
-                    "bvurem" => format!("(and (<= {out} {a}) (=> (< 0 {b}) (< {out} {b})) (=> (< {a} {b}) (= {out} {a})) (=> (= {b} 0) (= {out} {a})))"),
                     "bvand" => format!("(and (<= {out} {a}) (<= {out} {b}))"),
                     "bvor" => format!("(and (<= {a} {out}) (<= {b} {out}) (<= {out} (+ {a} {b})))"),
                     _ => "true".to_owned(),
@@ -331,6 +357,25 @@ impl Reader {
             }
         };
         Some((text, Sort::Word(w)))
+    }
+
+    /// The remainder of a division by something that is not a number. What it takes from `a` is a
+    /// multiple of `b`, and two of those are equal, or `b` apart, or at least twice that. This is
+    /// linear, and enough for neighbours in a ring of any size.
+    fn remainder(&mut self, a: &str, b: &str, w: u32) -> String {
+        self.divides |= w > 16;
+        let out = self.unknown(Sort::Word(w));
+        let rest = self.unknown(Sort::Word(w));
+        writeln!(self.out, "(assert (and (= {a} (+ {rest} {out})) (=> (< 0 {b}) (< {out} {b})) (=> (= {b} 0) (= {out} {a}))))").unwrap();
+        let known = self.multiples.entry(b.to_owned()).or_insert_with(|| vec!["0".to_owned()]);
+        for other in known.iter() {
+            let apart = |x: &str, y: &str| format!("(= {x} (+ {y} {b})) (<= (+ {y} {b} {b}) {x})");
+            writeln!(self.out, "(assert (or (= {rest} {other}) {} {}))", apart(&rest, other), apart(other, &rest)).unwrap();
+        }
+        if known.len() < MULTIPLES {
+            known.push(rest);
+        }
+        out
     }
 }
 
@@ -356,5 +401,9 @@ mod tests {
         assert!(read(arrays).is_none());
         let xor = read("(declare-const a (_ BitVec 8))\n(assert (= (bvxor a a) #x01))\n").unwrap();
         assert!(xor.script.contains("unknown!0"), "{}", xor.script);
+        let each = read("(define-fun m () (Array (_ BitVec 8) (_ BitVec 8)) (lambda ((k (_ BitVec 8))) (bvadd k #x01)))\n(declare-const a (_ BitVec 8))\n(assert (= (select m a) #x00))\n").unwrap();
+        assert!(each.script.contains("(+ a 1)") && !each.script.contains("(select"), "{}", each.script);
+        let ring = read("(declare-const a (_ BitVec 8))\n(declare-const n (_ BitVec 8))\n(assert (= (bvurem a n) (bvurem (bvadd a #x01) n)))\n").unwrap();
+        assert!(ring.script.contains("(<= (+ unknown!1 n n) unknown!3)"), "{}", ring.script);
     }
 }

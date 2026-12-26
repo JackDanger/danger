@@ -331,12 +331,20 @@ impl Search<'_, '_> {
             Source::Plain => {
                 let mut pool = plain::guesses(&self.terms, system);
                 self.walk(FEW, &mut failures)?;
+                #[cfg(test)]
+                if super::BLIND.load(std::sync::atomic::Ordering::Relaxed) {
+                    failures.clear();
+                }
                 self.unrefuted(&mut pool)?;
                 pool
             }
             Source::Given(facts) => facts.clone(),
             Source::Search => {
                 self.walk(MANY, &mut failures)?;
+                #[cfg(test)]
+                if super::BLIND.load(std::sync::atomic::Ordering::Relaxed) {
+                    failures.clear();
+                }
                 if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures)? } else { Vec::new() }
             }
         };
@@ -480,6 +488,8 @@ impl Search<'_, '_> {
             for v in view(&self.terms, &step.next).arrays.values() {
                 roots.extend(words(v));
             }
+            roots.push(after.slots[step.slot].pc);
+            roots.extend(after.slots[step.slot].locals.values().map(|l| l.0));
             let mut at: Vec<T> = self.terms.indexes(&roots).into_iter().filter(|t| self.terms.width(*t) == 64).collect();
             at.extend(system.state.slots.iter().map(|s| s.index));
             if stated.iter().any(|c| c.sought) {

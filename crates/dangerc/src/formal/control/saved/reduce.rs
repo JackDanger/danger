@@ -46,6 +46,8 @@ pub struct Written {
     pub few: Option<BTreeMap<usize, Vec<String>>>,
     /// Every one, the shortest first.
     pub all: Vec<String>,
+    /// Those of the search that all claims need together.
+    pub chosen: Vec<Fact>,
 }
 
 impl Kept<'_> {
@@ -72,7 +74,7 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     let mut needs = match grown(search, &mut z3, kept, &every, &wanted, &text) {
         Ok(needs) => needs,
         Err(Halt::Clock) => return Err(Halt::Clock),
-        Err(_) => return Ok(Written { few: None, all }),
+        Err(_) => return Ok(Written { all, ..Written::default() }),
     };
     let whole = |needs: &[Need<'_>]| {
         let places = needs.iter().filter(|n| n.owner.is_none()).flat_map(|n| &n.used);
@@ -109,7 +111,8 @@ pub fn facts(search: &mut Search<'_, '_>, names: &Names, kept: &Kept<'_>) -> Res
     if let Some(first) = out.values_mut().next() {
         first.extend(loose);
     }
-    Ok(Written { few: Some(out.into_iter().map(|(g, facts)| (g, merged(facts))).collect()), all })
+    let chosen = few.iter().filter_map(|i| if let Item::Fact(k) = i { Some(kept.pool[*k].clone()) } else { None }).collect();
+    Ok(Written { few: Some(out.into_iter().map(|(g, facts)| (g, merged(facts))).collect()), all, chosen })
 }
 
 /// What each step rests on once `item` is gone, and with it every fact that cannot stand without

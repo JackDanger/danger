@@ -143,21 +143,25 @@ fn counts_hold_for_every_number_of_processes() {
     let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_COUNTS", 40);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
-    let (mut proved, mut false_claims) = (0, 0);
+    let (mut proved, mut false_claims, mut near) = (0, 0, 0);
     for seed in first..first + count {
         let protocol = counting::Protocol::random(&mut Rng::new(seed));
         let source = protocol.source();
         let texts: Vec<String> = protocol.claims.iter().map(|c| c.0.clone()).collect();
-        let Some(pinned) = control::covers(&parse(&source), 20_000_000, &texts, seed % 2 == 0) else { continue };
+        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let pinned = control::covers(&parse(&source), 20_000_000, &texts, seed % 2 == 0);
+        control::BLIND.store(false, Ordering::Relaxed);
+        let Some(pinned) = pinned else { continue };
         for ((text, claim), pinned) in protocol.claims.iter().zip(pinned) {
             let broken = |sizes: std::ops::RangeInclusive<usize>| sizes.into_iter().find(|n| !protocol.holds(*claim, *n, 20_000));
             false_claims += u64::from(broken(1..=3).is_some());
             let Some(pinned) = pinned else { continue };
             proved += 1;
+            near += u64::from(protocol.near_the_end());
             let run = if pinned { broken(2..=2) } else { broken(1..=4) };
             assert!(run.is_none(), "seed {seed}: `{text}` is proved, and a run of {run:?} processes breaks it\n{source}");
         }
     }
-    println!("counts: {count} programs, {proved} claims proved, {false_claims} are false");
+    println!("counts: {count} programs, {proved} claims proved, {near} of them near the end of a word, {false_claims} are false");
     assert!(proved * 20 > count && false_claims > 0, "too few to mean anything: {proved}, {false_claims} of {count}");
 }

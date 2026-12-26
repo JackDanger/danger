@@ -9,6 +9,7 @@ mod eval;
 mod facts;
 mod infer;
 mod saved;
+mod sizes;
 mod solver;
 mod steps;
 mod syntax;
@@ -217,6 +218,10 @@ struct Found {
     few: Option<ByClaim>,
     /// As many as a file may hold.
     all: Vec<Fact>,
+    /// Those that all claims need together, as the search found them.
+    chosen: Vec<facts::Fact>,
+    /// What each held param was held at.
+    held: Vec<(String, u64)>,
 }
 
 struct Tried {
@@ -330,6 +335,11 @@ impl Attempts<'_, '_> {
         let Job { program, selected, .. } = *self.job;
         let mut terms = Terms::default();
         let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets }, &mut terms)?;
+        let value = |name: &String| match system.world.constants.get(name)? {
+            eval::Val::Int { t, .. } => terms.as_bv(*t).map(|n| (name.clone(), n)),
+            _ => None,
+        };
+        let held = pinned.iter().filter_map(value).collect();
         let (goals, places) = posed(&self.goals, &system, &mut terms, seeds);
         let (mut outcome, mut terms) = infer::run(&system, terms, &goals, overflow, plan, &self.refuted, meter)?;
         for (g, failure) in outcome.failures.iter_mut().filter(|(g, f)| self.job.reduce.is_some() && f.real && **g < self.goals.len() && !self.refuted.contains_key(g)) {
@@ -360,6 +370,8 @@ impl Attempts<'_, '_> {
         let facts = Found {
             few: written.few.map(|few| few.iter().map(|(g, facts)| (goals[*g].name.to_owned(), read(facts))).collect()),
             all: read(&written.all),
+            chosen: written.chosen,
+            held,
         };
         Ok(Tried {
             missed: outcome.failures.len(),
@@ -638,7 +650,7 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
         attempts.push((&pins, plan(Source::Plain)));
     }
     if job.search == Effort::Full {
-        let at = if job.reduce { 1 } else { attempts.len() };
+        let at = if job.reduce.is_some() { 1 } else { attempts.len() };
         attempts.insert(at, (no_pins, plan(Source::Search)));
         if !pins.is_empty() {
             attempts.push((&pins, plan(Source::Search)));
@@ -674,6 +686,17 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
         }
         if done {
             break;
+        }
+    }
+    if let Some((tried, pinned)) = &best {
+        if tried.missed == 0 && !pinned.is_empty() && !tried.facts.chosen.is_empty() {
+            let wide = sizes::every(&tried.facts.chosen, &tried.facts.held);
+            all.left = job.budget;
+            match all.attempt(no_pins, &plan(Source::Given(wide)), seeds, job.budget / 2) {
+                Ok(tried) if tried.missed == 0 => best = Some((tried, no_pins)),
+                Err(Halt::Clock) => return Err(Halt::Clock),
+                _ => {}
+            }
         }
     }
     if best.is_none() && job.search == Effort::Full {
@@ -824,6 +847,11 @@ pub(super) fn helped(program: &Program, budget: u64, facts: &[String], search: b
         saved: report.facts.iter().flat_map(|all| all.values().flatten()).map(|f| f.text.clone()).collect(),
     })
 }
+
+/// Whether to go on with claims that a run breaks. Runs would hide a wrong proof of one, so a test
+/// of the proofs alone sets it, while it holds [`alone`].
+#[cfg(test)]
+pub(super) static BLIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// For each invariant of `program`, stated by one of `texts`, whether it is proved, and then
 /// whether only with the params held at the model's values. With `given`, the same texts are also

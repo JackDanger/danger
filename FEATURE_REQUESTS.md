@@ -101,10 +101,22 @@ Where one does not hold yet, the gap is a request below.
 
 ### Prover
 
-- **Prove `mpmc_queue` for every size, and that it delivers.** Its saved proof covers the order of
-  its positions, for a capacity of 2, up to the first integer overflow. It says nothing yet about
-  each value arriving once.
-- **Prove `gzippy_ring` and `postgres_fastpath`.** Neither has a proof.
+- **Prove that `mpmc_queue` delivers.** Its saved proof covers the order of its positions for every
+  size, up to the first integer overflow. It says nothing yet about each value arriving once.
+- **Prove `postgres_fastpath` for every size.** `danger prove --fresh` on it runs into the 15-minute
+  guard, because one try costs about 4M units of Z3's work, a third of a second. Done when a
+  search encodes only the state that a claim depends on, and the example has a saved proof.
+- **Settle one claim before the next, and use it.** All claims and facts of a file are proved in one
+  set, so a large file pays for all of them in each query. Done when each `lemma` is proved in the
+  order of its dependencies, later ones assume it, and `given` names it.
+- **Find proofs in seconds.** On a busy machine `danger prove --fresh` took 12 s for `gzippy_ring`
+  and 160 s for `mpmc_queue`, and `--check` of the queue took 18 s of processor time. It took 4 s
+  when the proof covered one size. Done when finding takes under 10 s and checking under 1 s.
+- **Count over words of any width.** A fact that counts processes needs `u64` words, `==` and
+  conditions on positions alone, so a `u32` ticket lock gets none. Done when any width and any
+  condition on the process that holds the number works.
+- **Look further for a witness.** For `exists` over a range that is not literal, a proof tries only
+  the cells that the step names. It says so when it fails, but not which cell it lacked.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
   for them, because a proof joins an unlock or a send to the step before it. No claim can read a
   lock's owner or a mailbox, so the joining may never matter. Done when that is proved, or the

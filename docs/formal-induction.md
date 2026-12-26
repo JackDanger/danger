@@ -170,6 +170,8 @@ Read the scope in the message before relying on a proof.
 - `every N` covers every value that the type and the constraints allow.
   `only with CAP = 2` covers the model's value alone. Params that size an
   array or divide are held at the model's value when no proof covers all.
+  `danger prove` then reads the numbers in the facts it found as those params
+  and keeps what holds for every size.
 - `up to the first integer overflow` leaves overflow unproved at the lines
   it lists. `up to the first panic` does the same for panics.
 - An access weaker than `seqcst` outside a mutex returns an arbitrary value.
@@ -187,7 +189,9 @@ breaks the claim, tries the simplest fact that excludes that state and holds
 in every small run, and proves that fact the same way. Facts range over
 processes and array cells. Z3 proves the final set again at full word width.
 Where bits stall it, it reads the words as integers below their modulus, and a
-model of the integers counts only once the words agree to it.
+model of the integers counts only once the words agree to it. Of `a % CAP`, with
+`CAP` free, the integers know that two multiples of `CAP` are equal, `CAP`
+apart, or at least twice that. This settles neighbouring slots of a ring.
 
 Some bounds follow only from counting. If every number from `serving` to
 `next` is held by some worker, then `next` is at most `serving + N`. The search

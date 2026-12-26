@@ -132,7 +132,7 @@ impl Atom {
             Atom::Here(k, ..) => *k == role,
             Atom::Is(w, _) => w.reads(role),
             Atom::Compare(_, a, b) => a.reads(role) || b.reads(role),
-            Atom::Total(_) => false,
+            Atom::Total(_) | Atom::Cover(_) => false,
         }
     }
 

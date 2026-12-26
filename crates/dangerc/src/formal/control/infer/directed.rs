@@ -742,7 +742,8 @@ struct Counted {
 }
 
 /// The covers over the program's positions that some run needs and none contradicts, first those
-/// that say the most.
+/// that say the most. Each is also tried without the positions where a run has seen a process with
+/// a number outside the range: there it may have read the number and not yet have taken it.
 fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word], live: &Live, linked: &dyn Fn(usize, &str) -> bool) -> Vec<Counted> {
     let system = search.system;
     let long: Vec<(&String, Option<usize>)> =
@@ -791,19 +792,29 @@ fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word]
             .filter(|k| system.state.slots[*k].set == cover.set)
             .map(|k| (now.slots[k].exists, now.slots[k].pc, now.slots[k].locals[&cover.local].0))
             .collect();
-        let mut said = 0;
-        let mut reached = std::mem::take(&mut search.reached);
-        let true_there = reached.iter_mut().all(|env| {
-            let mut value = |t: T| search.terms.value(t, env, &mut pick).word();
-            let (from, to) = (value(from), value(to));
-            let held: Vec<u64> = holders.iter().filter_map(|(e, pc, l)| (value(*e) == 1 && !cover.away.contains(&value(*pc))).then(|| value(*l))).collect();
-            said += to.saturating_sub(from);
-            to <= from || (to - from <= held.len() as u64 && (from..to).all(|n| held.contains(&n)))
-        });
-        search.reached = reached;
-        if true_there && said > 0 {
-            out.push((std::cmp::Reverse(said), Counted { cover, set }));
+        let mut seen = |search: &mut Search<'_, '_>, away: &[u64]| {
+            let (mut said, mut outside) = (0, BTreeSet::new());
+            let mut reached = std::mem::take(&mut search.reached);
+            let true_there = reached.iter_mut().all(|env| {
+                let mut value = |t: T| search.terms.value(t, env, &mut pick).word();
+                let (from, to) = (value(from), value(to));
+                let mine = holders.iter().map(|(e, pc, l)| (value(*e), value(*pc), value(*l))).filter(|(e, pc, _)| *e == 1 && !away.contains(pc));
+                let (held, other): (Vec<_>, Vec<_>) = mine.partition(|h| (from..to).contains(&h.2));
+                outside.extend(other.iter().map(|h| h.1));
+                said += to.saturating_sub(from);
+                (from..to).all(|n| held.iter().any(|h| h.2 == n))
+            });
+            search.reached = reached;
+            (true_there && said > 0).then_some((said, outside))
+        };
+        let Some((said, outside)) = seen(search, &cover.away) else { continue };
+        let mut away: Vec<u64> = cover.away.iter().copied().chain(outside).collect();
+        away.sort_unstable();
+        away.dedup();
+        if away.len() > cover.away.len() && seen(search, &away).is_some() {
+            out.push((std::cmp::Reverse(said), Counted { cover: Cover { away, ..cover.clone() }, set: set.clone() }));
         }
+        out.push((std::cmp::Reverse(said), Counted { cover, set }));
     }
     out.sort_by_key(|c| c.0);
     out.into_iter().map(|c| c.1).collect()

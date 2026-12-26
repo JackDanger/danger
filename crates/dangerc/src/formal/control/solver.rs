@@ -20,6 +20,9 @@ const LADDER: [(&str, u64); 5] = [
     ("(check-sat-using smt)", 3_000_000),
     (BIT_BLAST, 12_000_000),
 ];
+/// The same for a division of long words by one that is not a number, which has too many bits to
+/// blast.
+const DIVIDING: [(&str, u64); 3] = [(INTEGERS, 1_000_000), ("(check-sat-using smt)", 3_000_000), ("(check-sat)", 1_000_000)];
 const BIT_BLAST: &str = "(check-sat-using (then simplify propagate-values solve-eqs simplify bit-blast sat))";
 const INTEGERS: &str = "integers";
 /// What it may take to try a model of the integers on the words.
@@ -222,7 +225,8 @@ impl Solver {
 
     pub fn check(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
         meter.charge(std::mem::take(&mut self.written))?;
-        for (command, most) in LADDER {
+        let divides = self.script.contains("(bvurem ") && whole::read(&self.script).is_some_and(|w| w.divides);
+        for &(command, most) in if divides { &DIVIDING[..] } else { &LADDER[..] } {
             let verdict = if command == INTEGERS { self.integers(meter, most)? } else { self.ask(meter, command, most)? };
             if verdict != Verdict::Unknown {
                 self.answered = command;
@@ -411,7 +415,7 @@ mod tests {
                     let n = [0, 1, 2, 3, most, most / 2, most / 2 + 1, any][self.roll(8) as usize] & most;
                     format!("(_ bv{n} {w})")
                 }
-                1 if !half => format!("(select {} {})", self.of(&["m", "k"]), self.of(&["a", "b"])),
+                1 if !half => format!("(select {} {})", self.of(&["m", "k", "g"]), self.of(&["a", "b"])),
                 1..=3 if half => self.of(&["e", "f"]).to_owned(),
                 1..=3 => self.of(&["a", "b", "c", "d"]).to_owned(),
                 4..=13 => {
@@ -450,11 +454,15 @@ mod tests {
     fn the_integers_never_rule_out_what_the_words_allow() {
         let setting = |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
         let _alone = super::super::alone();
-        let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
+        let mut meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
         let Ok(mut z3) = Solver::start(meter.guard()) else { return };
         let count = setting("DANGER_SOUNDNESS_WORDS", 300);
         let (mut sat, mut unsat) = (0, 0);
         for seed in setting("DANGER_SOUNDNESS_SEED", 4000)..setting("DANGER_SOUNDNESS_SEED", 4000) + count {
+            if seed % 200 == 0 {
+                meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
+                z3 = Solver::start(meter.guard()).unwrap();
+            }
             let mut make = Maker { dice: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, width: 0 };
             make.width = [4, 6, 8, 16, 64][make.roll(5) as usize];
             let (w, half) = (make.width, make.width / 2);
@@ -466,6 +474,7 @@ mod tests {
             for name in ["m", "k"] {
                 text.push_str(&format!("(declare-const {name} (Array (_ BitVec {w}) (_ BitVec {w})))\n"));
             }
+            text.push_str(&format!("(define-fun g () (Array (_ BitVec {w}) (_ BitVec {w})) (lambda ((b (_ BitVec {w}))) {}))\n", make.word(false, 1).replace("(select g ", "(select m ")));
             for _ in 0..2 + make.roll(7) {
                 let deep = 1 + make.roll(2) as u32;
                 text.push_str(&format!("(assert {})\n", make.truth(deep)));

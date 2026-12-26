@@ -350,7 +350,7 @@ fn a_claim_that_some_cell_exists_in_a_range_of_any_size_is_proved() {
     let scope = |claim: &str| {
         let program = model(&source(claim));
         let _alone = alone();
-        let report = prove(&Job { reduce: true, ..Job::new("test", &program, &[], BUDGET) }).unwrap();
+        let report = prove(&Job { reduce: Some(super::REDUCING), ..Job::new("test", &program, &[], BUDGET) }).unwrap();
         report.proved.then(|| report.findings.into_iter().find_map(|f| f.certificate).unwrap().params)
     };
     let every = |name: &str| (name.to_owned(), ParamScope::Every);
@@ -371,4 +371,40 @@ fn a_ring_whose_length_only_the_number_of_workers_bounds_is_proved() {
     assert!(certificate.params.iter().all(|(_, scope)| *scope == ParamScope::Every), "{:?}", certificate.params);
     let short = source.replace("blocks_written + SLOTS as u64 + WORKERS as u64", "blocks_written + SLOTS as u64");
     assert!(short != source && !proves(&short, &[]));
+}
+
+/// Near the end of a word the sum in a count wraps, and then the count says nothing. A step that
+/// took it to say something would pass for the state that breaks this claim. Every other fact that
+/// the proof would need is given.
+#[test]
+fn a_count_says_nothing_once_its_sum_wraps() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!(
+            "param N: usize = 2;\nmodel {{ constraint N <= 4; }}\nshared x: u64 = 0;\nshared y: u64 = 0;\n\
+            proc p[w in 0..N] {{\n    let mut t: u64 = 0;\n    loop {{\n        t = load x;\n        if t == 18446744073709551615 {{ break; }}\n\
+            if (cas x: t => t + 1).is_ok() {{\n            loop {{ let d = load y; if d == t {{ break; }} }}\n            store y = t + 1;\n        }}\n    }}\n}}\n\
+            invariant few: {claim};\n"
+        )
+    };
+    let idle = |p: &str| format!("({p}.at(\"start\") || {p}.at(\"t = load x\") || {p}.at(\"cas x : t => t + 1\") || {p}.done())");
+    let facts = [
+        "y <= x".to_owned(),
+        "forall j in y..x { exists w in 0..N { !p[w].at(\"start\") && !p[w].at(\"t = load x\") && !p[w].at(\"cas x : t => t + 1\") && !p[w].done() && p[w].t == j } }".to_owned(),
+        "forall a in 0..N { !p[a].at(\"store y = t + 1\") || p[a].t == y }".to_owned(),
+        "forall a in 0..N { !p[a].at(\"cas x : t => t + 1\") || p[a].t < 18446744073709551615 }".to_owned(),
+        format!("forall a in 0..N {{ {} || y <= p[a].t && p[a].t < x }}", idle("p[a]")),
+        format!("forall a in 0..N {{ forall b in 0..N {{ a == b || {} || {} || p[a].t != p[b].t }} }}", idle("p[a]"), idle("p[b]")),
+    ];
+    let _alone = super::alone();
+    super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let few = ["x.wrapping_sub(y) <= N as u64", "x == y || x <= y.wrapping_add(N as u64)"].map(|claim| {
+        let program = crate::parser::parse(crate::lexer::lex(&source(claim)).unwrap()).unwrap();
+        let texts: Vec<String> = [claim.to_owned()].into_iter().chain(facts.iter().cloned()).collect();
+        super::covers(&program, 200_000_000, &texts, true).and_then(|proved| proved[0])
+    });
+    super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(few, [Some(false), None]);
 }
