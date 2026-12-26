@@ -641,7 +641,7 @@ fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &
     }
 }
 
-fn shell_quote(word: &str) -> String {
+pub(crate) fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\"'\"'"))
 }
 

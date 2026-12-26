@@ -1545,6 +1545,7 @@ fn archive(prepared: &Prepared) -> Result<String, String> {
     let mut tar = Command::new("tar");
     #[cfg(target_os = "macos")]
     tar.env("COPYFILE_DISABLE", "1");
+    tar.env("GZIP", "-1");
     let mut members = vec!["units", "crates.tsv", "options.txt"];
     if prepared.dir.join("native-links.txt").is_file() {
         members.push("native-links.txt");
@@ -1584,15 +1585,31 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
     } else {
         ("cargo-build.sh", BUILD_SCRIPT)
     };
+    let direct_local = backend::BuildHost::is_local() && !request.verdict && panics != panic::Panics::UnwindAll;
+    let stage_block = if direct_local {
+        let src = backend::shell_quote(&prepared.dir.to_string_lossy());
+        format!(
+            "trap 'rm -f \"$dir/units\" \"$dir/crates.tsv\" \"$dir/options.txt\" \"$dir/native\" \"$dir/native-links.txt\"; find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+             ln -s {src}/units \"$dir/units\"\n\
+             ln -s {src}/crates.tsv \"$dir/crates.tsv\"\n\
+             ln -s {src}/options.txt \"$dir/options.txt\"\n\
+             [ ! -f {src}/native-links.txt ] || ln -s {src}/native-links.txt \"$dir/native-links.txt\"\n\
+             [ ! -d {src}/native ] || ln -s {src}/native \"$dir/native\"\n"
+        )
+    } else {
+        format!(
+            "trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+             base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
+             tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n",
+            archive(prepared)?
+        )
+    };
     let script = format!(
         "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"$builds/cargo-{program}.XXXXXX\")\n\
-         trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
-         base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
-         tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
+         {stage_block}\
          cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
          cat > \"$dir/{runner_name}\" <<'{END_OF_TEXT}'\n{runner_body}{END_OF_TEXT}\n\
-         bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n",
-        archive(prepared)?
+         bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n"
     );
     Ok(backend::RemoteBuild {
         host: host.with_packages(&format!("cargo-{program}"), prepared.transformed.then(|| prepared.dir.clone()), prepared.origins.clone()),

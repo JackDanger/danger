@@ -94,6 +94,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("sha2", &["0.11.0", "0.11.1"]),
     ("string_cache", &["0.8.9", "0.9.0"]),
     ("stringprep", &["0.1.5"]),
+    ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("time", &["0.3.45", "0.3.47", "0.3.55"]),
     ("tinyvec", &["1.10.0", "1.11.0", "1.13.3"]),
@@ -3802,6 +3803,60 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "        let for_expr = value.for_expr;\n        let endfor_expr = value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.map(Into::into),\n            value_var: for_expr.value_var.into(),\n            collection_expr: for_expr.collection_expr.into(),\n            template: for_expr.template.into(),",
                 "        let for_expr = &value.for_expr;\n        let endfor_expr = &value.endfor_expr;\n\n        ForDirective {\n            key_var: for_expr.key_var.clone().map(Into::into),\n            value_var: for_expr.value_var.clone().into(),\n            collection_expr: for_expr.collection_expr.clone().into(),\n            template: for_expr.template.clone().into(),",
             ),
+        ],
+    },
+    CrateRewrite {
+        package: "tar",
+        markers: &["Archive<dyn Read", "ArchiveInner<dyn Read"],
+        replacements: &[
+            (
+                "pub struct Archive<R: ?Sized + Read> {\n    inner: ArchiveInner<R>,\n}\n\npub struct ArchiveInner<R: ?Sized> {",
+                "pub(crate) trait ReadCell {\n    fn read_cell(&self, buf: &mut [u8]) -> io::Result<usize>;\n}\nimpl<R: Read> ReadCell for RefCell<R> {\n    fn read_cell(&self, buf: &mut [u8]) -> io::Result<usize> {\n        self.borrow_mut().read(buf)\n    }\n}\npub(crate) trait SeekCell {\n    fn seek_cell(&self, pos: SeekFrom) -> io::Result<u64>;\n}\nimpl<R: Seek> SeekCell for RefCell<R> {\n    fn seek_cell(&self, pos: SeekFrom) -> io::Result<u64> {\n        self.borrow_mut().seek(pos)\n    }\n}\n\npub struct ArchiveInnerRef<'a> {\n    pos: &'a Cell<u64>,\n    mask: u32,\n    unpack_xattrs: bool,\n    preserve_permissions: bool,\n    preserve_ownerships: bool,\n    preserve_mtime: bool,\n    overwrite: bool,\n    ignore_zeros: bool,\n    obj: &'a (dyn ReadCell + 'a),\n}\nimpl<'a> Copy for ArchiveInnerRef<'a> {}\nimpl<'a> Clone for ArchiveInnerRef<'a> {\n    fn clone(&self) -> Self { *self }\n}\nimpl<'a> Read for ArchiveInnerRef<'a> {\n    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {\n        let i = self.obj.read_cell(into)?;\n        self.pos.set(self.pos.get() + i as u64);\n        Ok(i)\n    }\n}\n\npub struct Archive<R: Read> {\n    inner: ArchiveInner<R>,\n}\n\npub struct ArchiveInner<R> {",
+            ),
+            (
+                "trait SeekRead: Read + Seek {}\nimpl<R: Read + Seek> SeekRead for R {}\n\nstruct EntriesFields<'a> {\n    archive: &'a Archive<dyn Read + 'a>,\n    seekable_archive: Option<&'a Archive<dyn SeekRead + 'a>>,",
+                "struct EntriesFields<'a> {\n    archive: ArchiveInnerRef<'a>,\n    seekable_archive: Option<(&'a Cell<u64>, &'a (dyn SeekCell + 'a))>,",
+            ),
+            (
+                "    pub fn entries(&mut self) -> io::Result<Entries<'_, R>> {\n        let me: &mut Archive<dyn Read> = self;\n        me._entries(None).map(|fields| Entries {\n            fields,\n            _ignored: marker::PhantomData,\n        })\n    }",
+                "    fn inner_ref(&self) -> ArchiveInnerRef<'_> {\n        ArchiveInnerRef {\n            pos: &self.inner.pos,\n            mask: self.inner.mask,\n            unpack_xattrs: self.inner.unpack_xattrs,\n            preserve_permissions: self.inner.preserve_permissions,\n            preserve_ownerships: self.inner.preserve_ownerships,\n            preserve_mtime: self.inner.preserve_mtime,\n            overwrite: self.inner.overwrite,\n            ignore_zeros: self.inner.ignore_zeros,\n            obj: &self.inner.obj,\n        }\n    }\n\n    pub fn entries(&mut self) -> io::Result<Entries<'_, R>> {\n        self.inner_ref()._entries(None).map(|fields| Entries {\n            fields,\n            _ignored: marker::PhantomData,\n        })\n    }",
+            ),
+            (
+                "    pub fn unpack<P: AsRef<Path>>(&mut self, dst: P) -> io::Result<()> {\n        let me: &mut Archive<dyn Read> = self;\n        me._unpack(dst.as_ref())\n    }",
+                "    pub fn unpack<P: AsRef<Path>>(&mut self, dst: P) -> io::Result<()> {\n        self.inner_ref()._unpack(dst.as_ref())\n    }",
+            ),
+            (
+                "    pub fn entries_with_seek(&mut self) -> io::Result<Entries<'_, R>> {\n        let me: &Archive<dyn Read> = self;\n        let me_seekable: &Archive<dyn SeekRead> = self;\n        me._entries(Some(me_seekable)).map(|fields| Entries {\n            fields,\n            _ignored: marker::PhantomData,\n        })\n    }",
+                "    pub fn entries_with_seek(&mut self) -> io::Result<Entries<'_, R>> {\n        let me = self.inner_ref();\n        let me_seekable: (&Cell<u64>, &dyn SeekCell) = (&self.inner.pos, &self.inner.obj);\n        me._entries(Some(me_seekable)).map(|fields| Entries {\n            fields,\n            _ignored: marker::PhantomData,\n        })\n    }",
+            ),
+            (
+                "impl Archive<dyn Read + '_> {\n    fn _entries<'a>(\n        &'a self,\n        seekable_archive: Option<&'a Archive<dyn SeekRead + 'a>>,\n    ) -> io::Result<EntriesFields<'a>> {\n        if self.inner.pos.get() != 0 {",
+                "impl<'a> ArchiveInnerRef<'a> {\n    fn _entries(\n        self,\n        seekable_archive: Option<(&'a Cell<u64>, &'a (dyn SeekCell + 'a))>,\n    ) -> io::Result<EntriesFields<'a>> {\n        if self.pos.get() != 0 {",
+            ),
+            (
+                "    fn _unpack(&mut self, dst: &Path) -> io::Result<()> {",
+                "    fn _unpack(self, dst: &Path) -> io::Result<()> {",
+            ),
+            ("self.archive.inner.pos.get()", "self.archive.pos.get()"),
+            ("try_read_all(&mut &self.archive.inner,", "try_read_all(&mut self.archive,"),
+            ("self.archive.inner.ignore_zeros", "self.archive.ignore_zeros"),
+            ("(&self.archive.inner).take(size)", "self.archive.take(size)"),
+            ("self.archive.inner.mask", "self.archive.mask"),
+            ("self.archive.inner.unpack_xattrs", "self.archive.unpack_xattrs"),
+            ("self.archive.inner.preserve_permissions", "self.archive.preserve_permissions"),
+            ("self.archive.inner.preserve_mtime", "self.archive.preserve_mtime"),
+            ("self.archive.inner.overwrite", "self.archive.overwrite"),
+            ("self.archive.inner.preserve_ownerships", "self.archive.preserve_ownerships"),
+            ("let reader = &self.archive.inner;", "let mut reader = self.archive;"),
+            ("reader.take(", "(&mut reader).take("),
+            (
+                "        if let Some(seekable_archive) = self.seekable_archive {\n            let pos = io::SeekFrom::Current(\n                i64::try_from(amt).map_err(|_| other(\"seek position out of bounds\"))?,\n            );\n            (&seekable_archive.inner).seek(pos)?;\n        } else {\n            let mut buf = [0u8; 4096 * 8];\n            while amt > 0 {\n                let n = cmp::min(amt, buf.len() as u64);\n                let n = (&self.archive.inner).read(&mut buf[..n as usize])?;",
+                "        if let Some((pos_cell, seek_obj)) = self.seekable_archive {\n            let pos = io::SeekFrom::Current(\n                i64::try_from(amt).map_err(|_| other(\"seek position out of bounds\"))?,\n            );\n            let new_pos = seek_obj.seek_cell(pos)?;\n            pos_cell.set(new_pos);\n        } else {\n            let mut buf = [0u8; 4096 * 8];\n            while amt > 0 {\n                let n = cmp::min(amt, buf.len() as u64);\n                let n = self.archive.read(&mut buf[..n as usize])?;",
+            ),
+            ("impl<R: ?Sized + Read> Read for &ArchiveInner<R>", "impl<R: Read> Read for &ArchiveInner<R>"),
+            ("impl<R: ?Sized + Seek> Seek for &ArchiveInner<R>", "impl<R: Seek> Seek for &ArchiveInner<R>"),
+            ("use crate::archive::ArchiveInner;", "use crate::archive::ArchiveInnerRef;"),
+            ("Data(io::Take<&'a ArchiveInner<dyn Read + 'a>>),", "Data(io::Take<ArchiveInnerRef<'a>>),"),
         ],
     },
 ];
