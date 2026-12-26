@@ -67,8 +67,11 @@ Where one does not hold yet, the gap is a request below.
   each local variable its own slot, so frames of the compiler average 2.5 KB and reach 377 KB. A
   recursive program runs out of stack far sooner than on x86-64. Done when `tools/stack-depth` bounds
   the ARM64 compiler too.
-- **Say why an ARM64 program stopped.** Running out of stack, an overflow and a panic all end in a bare
-  `Trace/breakpoint trap`. Done when each prints its reason, as on x86-64.
+- **Print panics on ARM64.** A `.rs` program built with `--backend rattle --target aarch64` ends in a bare
+  `Trace/breakpoint trap` for a `panic!`, an overflow and an index out of bounds. On x86-64 each prints
+  its file, line and reason. Done when ARM64 prints the same.
+- **Say when the stack ran out.** Endless recursion ends with exit code 1 and no message on x86-64, and
+  a bare trap on ARM64.
 - **Run on real ARM hardware.** AArch64 output has run only under `qemu`, which orders memory as
   x86-64 does, so no test has seen ARM's weaker ordering (`docs/power.md`).
 - **More targets.** Only x86-64 and AArch64 are supported. Name what a new target must supply, then
