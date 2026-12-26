@@ -142,6 +142,20 @@ pub struct World {
     pub weak: Vec<String>,
     /// The first value of each shared word whose changes every process counts.
     pub tallied: BTreeMap<String, T>,
+    /// Counts over every process of a set that claims and facts ask for.
+    pub counted: Vec<Kept>,
+    /// Why there is no such word for another filter.
+    pub uncounted: BTreeMap<String, String>,
+}
+
+/// A count of the processes of `set` that pass a filter.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub set: usize,
+    pub filter: String,
+    /// The word that has the count, and the expression that a fact writes for it.
+    pub word: String,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1548,6 +1562,7 @@ impl<'w> Eval<'w> {
             }
             ExprKind::Cast(e, ty) => {
                 let v = self.expr(e)?;
+                let v = self.number(v, line)?;
                 let to = parse_ty(ty);
                 match (v, &to) {
                     (v @ (Val::Lit(_) | Val::Lits(_)), Ty::Int(..)) => self.coerce(v, &to, line),
@@ -2151,7 +2166,8 @@ impl<'w> Eval<'w> {
         Ok(Val::Int { signed: of_sign, t: sum })
     }
 
-    /// `p.at("STATEMENT")`, `p.at("STATEMENT", NTH)` and `p.added(WORD)`, which only facts use.
+    /// `p.at("STATEMENT")`, `p.at("STATEMENT", NTH)` and `p.added(WORD)`, which only facts use. An
+    /// access also stands for the statements that keep what it returns.
     fn stands(&mut self, on: &Val, name: &str, args: &[Expr], line: u32) -> Result<Val> {
         let k = match on {
             Val::Proc(k) => *k,
@@ -2178,7 +2194,10 @@ impl<'w> Eval<'w> {
             _ => return refuse(line, format!("`.{name}(..)` with these arguments")),
         };
         let wanted = crate::lexer::lex(statement).map_or_else(|_| statement.clone(), |t| crate::lexer::pretty(&t));
-        let same = shape.places.iter().filter(|p| p.statement == wanted);
+        let whole = shape.places.iter().any(|p| p.statement == wanted);
+        let access = ["fetch ", "load ", "swap ", "cas "].iter().any(|op| wanted.starts_with(op));
+        let read = |p: &Place| !whole && access && p.statement.strip_suffix(wanted.as_str()).is_some_and(|before| before.ends_with("= "));
+        let same = shape.places.iter().filter(|p| p.statement == wanted || read(p));
         let at: Vec<u64> = same.filter(|p| nth.is_none() || p.nth == nth || (p.nth.is_none() && nth == Some(1))).map(|p| p.at).collect();
         if at.is_empty() {
             let known: Vec<String> = shape.places.iter().map(|p| format!("`{}`", p.statement)).collect();

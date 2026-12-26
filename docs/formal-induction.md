@@ -210,6 +210,17 @@ invariant held: forall j in serving..next { exists a in 0..N { !worker[a].at(idl
 The bounds are sums of shared words, params and numbers of 64 bits. Besides the
 number that it holds, a member may only be told apart by its position.
 
+A claim or a fact may also count the processes at some positions, over the whole range of the
+process set, and compare the number with anything. With `u64` counters in the lock above, this
+holds for every `N`:
+
+```rust
+invariant served: (0..N).filter(|i| worker[*i].done()).count() as u64 == serving;
+```
+
+The filter may only ask where a process is. A filter that reads a local is proved only for a range
+with literal bounds. `count()` is a `usize` of 64 bits, so `as u64` keeps every value.
+
 When a claim is still left over, the report shows the step that breaks it and
 the least that must be true before that step. The step may start from an unreachable state. Rule it out
 with a [fact](#saved-facts). `transition` obligations are proved
@@ -225,7 +236,8 @@ What stays open is named in the `given` of the rest.
   range, in processes, in claims and in the initial state.
 - `overflow` covers the same places. When it is open, the engine lets the arithmetic wrap and proves
   what survives. The ticket lock above keeps `exclusion` and `deadlock` for `N <= 4294967296`,
-  because more waiting processes than tickets would share one.
+  because more waiting processes than tickets would share one. When each process takes one `u64`
+  ticket, no counter passes `N`, and every claim holds for every `N`.
 - Both also cover what runs outside a step: the ends of a process range, each index of an array
   initializer, limits on params, the start of a weakly ordered word, and the values that a failed
   assertion or a `log!` prints. Only a build evaluates the arguments of `log!`, so the exploration
@@ -236,9 +248,9 @@ What stays open is named in the `given` of the rest.
   Bound the counter, or write `accept overflow: "REASON";`.
 - `deadlock` holds when each state has a process that can step, or nobody waits. For any number of
   processes the engine names the one that a waiter needs: the holder of the lock, the last process
-  to change the word, or the one that took the awaited value from a counter. It also counts the
-  processes past a `fetch`. A wait on a word that some access reaches with an ordering weaker than
-  `seqcst` is never taken to end.
+  to change the word, or the one that took the awaited value from a counter, whether a `fetch` or a
+  `store` of the next ticket serves it. It also counts the processes past a `fetch`. A wait on a
+  word that some access reaches with an ordering weaker than `seqcst` is never taken to end.
 - `leak` concerns linear messages, so a program without mailboxes proves it at once.
 
 State the missing fact as a `lemma` when one of these stays open. A deadlock report shows the state
@@ -315,7 +327,7 @@ calls that choose. It can also say:
 
 | Form | Meaning |
 |---|---|
-| `w[a].at("store x = 1")` | `w[a]` is about to run that statement. Add `, 2` for the second of several alike |
+| `w[a].at("store x = 1")` | `w[a]` is about to run that statement. Add `, 2` for the second of several alike. `fetch x += 1` also names `let t = fetch x += 1` |
 | `locked(pool)` | Some process holds the lock |
 | `w[a].added(x)` | How much `w[a]` has added to `x`, where the engine counts it |
 | `total(x)` | The sum of `added(x)` over all processes |

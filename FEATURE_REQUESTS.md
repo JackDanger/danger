@@ -119,9 +119,21 @@ Where one does not hold yet, the gap is a request below.
   them. One that needed facts is not carried. Done when it is, with its facts, and `given` names it.
 - **Guess cells of short arrays at a local index.** The search does not try `flag[p[a].k]` when
   `flag` has a literal length, so such a proof stays at one size unless the fact is given.
-- **Count over words of any width.** A fact that counts processes needs `u64` words, `==` and
-  conditions on positions alone, so a `u32` ticket lock gets none. Done when any width and any
+- **Count over words of any width.** `forall j in A..B { exists a in 0..N { .. } }` needs `u64` words,
+  `==` and conditions on positions alone, so a `u32` ticket lock gets none. Done when any width and any
   condition on the process that holds the number works.
+- **Count the processes that a filter on locals picks.** `(0..N).filter(|i| p[*i].t == 1).count()` is
+  proved only at the model's `N`, because the engine keeps a count of positions and nothing else. Keep
+  one for a filter that reads the locals of its own process.
+- **Let `danger prove` think of counts itself.** The built-in claims are tried with a count of the
+  processes between two counters. The search for the declared claims uses only the counts that a claim
+  or a fact names, so another waits for
+  `--try '(0..N).filter(|i| p[*i].at("STATEMENT")).count() as u64 == WORD'`.
+- **Refute a fact that names a position.** A run that breaks `p[a].at("STATEMENT")` is reported as
+  `not_confirmed`, because the explorer reads labels only. Done when the replay reads both.
+- **Find the helper facts of a ticket lock faster.** `check --prove` on a `u64` ticket lock with any
+  number of processes takes 6.5 s without a saved proof and 1.8 s with one. The search for the facts
+  of `mutex` is 4.4 s of it. Done when the first run takes 2 s.
 - **Prove programs that search a range they load.** `(0..v).any(..)` in a step, or in a claim under
   `==`, a cast or a `let`, is refused, and with it every claim of the file. In the soundness fuzzer
   that stops 80 of 900 programs. Done when a step takes both outcomes, each with what it implies.

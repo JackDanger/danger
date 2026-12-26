@@ -294,7 +294,7 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
     let mut parsed = parse(&source);
     parsed.apply_model(None).unwrap();
     let findings = control::findings(&parsed, 60_000_000);
-    let runs = |wraps: bool| (0..4).map(|n| (n, program.run(n, wraps, 20_000))).collect::<Vec<_>>();
+    let runs = |wraps: bool| (0..4).map(|n| (n, program.run(n, wraps, false, 20_000))).collect::<Vec<_>>();
     let (wrapping, stopping) = (runs(true), runs(false));
     let certificates: Vec<&Certificate> = findings.iter().filter_map(|f| f.certificate.as_ref()).collect();
     for proof in certificates {
@@ -345,7 +345,7 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
         };
         let mut small = wrapping.iter().zip(&stopping).filter(|((n, _), _)| about.elsewhere || *n == faults::MODEL);
         let shown = small.any(|((_, wraps), (_, stops))| shows(wraps, stops));
-        let larger = |n: u8| shows(&program.run(n, true, 200_000), &program.run(n, false, 200_000));
+        let larger = |n: u8| shows(&program.run(n, true, false, 200_000), &program.run(n, false, false, 200_000));
         let shown = shown || (about.elsewhere && (4..=size.max(5) as u8).any(larger));
         assert!(shown || cut.get(), "seed {seed}: no run shows {about:?}\n{source}");
         tally[5].fetch_add(u64::from(shown), Ordering::Relaxed);

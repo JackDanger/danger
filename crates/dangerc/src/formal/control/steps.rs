@@ -8,8 +8,9 @@ pub(super) mod witness;
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::witness::{Graph, Witnesses};
-use super::eval::{parse_ty, vague, Eval, Function, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, UNWRITTEN};
+use super::eval::{parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, UNWRITTEN};
 use super::mail::{Arrival, Mail};
+use super::saved::written::standing;
 use super::sets::Sets;
 use super::syntax::{refuse, Refusal, Result};
 use super::term::{Env, Scalar, Sort, Terms, Value, T};
@@ -342,6 +343,8 @@ pub struct Setup<'a> {
     pub offsets: &'a [String],
     /// Track who holds, wrote or took each word that some process waits on, and count processes.
     pub witnesses: bool,
+    /// Claims and facts whose counts of processes the steps are to keep.
+    pub asked: &'a [&'a [Token]],
     /// Assume at most this many processes in each set of symbolic size.
     pub most: Option<u64>,
 }
@@ -497,7 +500,26 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         }
     }
     let graphs: Vec<Graph> = locations.iter().map(|all| witness::graph(&world, terms, all)).collect();
-    let witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms) } else { Witnesses::default() };
+    let mut witnesses = if setup.witnesses { Witnesses::plan(program, &world, &locations, &graphs, &init, terms) } else { Witnesses::default() };
+    if setup.asked.iter().any(|t| t.iter().any(|t| t.is("count"))) {
+        let any = arbitrary(program, &world, terms, &types, &tallied, &init)?;
+        let places: Vec<Vec<u64>> = locations
+            .iter()
+            .map(|all| all.iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64).chain([all.len() as u64]).collect())
+            .collect();
+        let (kept, refused) = super::sets::placed(&world, terms, &any, &places, setup.asked);
+        world.uncounted = refused;
+        for (set, within, filter) in kept {
+            let shape = &world.procs[set];
+            let away: BTreeSet<u64> = places[set].iter().copied().filter(|at| !within.contains(at)).collect();
+            let (few, not) = if away.len() < within.len() { (&away, "!") } else { (&within, "") };
+            let there: Vec<String> = few.iter().map(|at| standing(shape, &format!("{}[*i]", shape.name), *at)).collect();
+            let there = if there.len() == 1 { there.concat() } else { format!("({})", there.join(" || ")) };
+            let text = format!("(({}).filter(|i| {not}{there}).count() as u64)", shape.domain.as_deref().unwrap_or("0..1"));
+            let word = witnesses.keep(set, within);
+            world.counted.push(Kept { set, filter, word, text });
+        }
+    }
     witnesses.begin(&world, terms, &mut init);
     let state = arbitrary(program, &world, terms, &types, &tallied, &init)?;
     shape.extend(witnesses.counted(&world, terms, &state));

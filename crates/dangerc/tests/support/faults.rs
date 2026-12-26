@@ -84,6 +84,10 @@ enum Claim {
     Next(usize, u8),
     /// At most one process of the first set is at the label.
     Apart,
+    /// How many processes of the first set are at the label, against a number.
+    Few(&'static str, u8),
+    /// How many are not, against a word.
+    Rest(&'static str, usize),
 }
 
 /// Arithmetic outside the steps, which can overflow before the first one.
@@ -120,6 +124,8 @@ pub struct Program {
     sets: Vec<Set>,
     claims: [Claim; 2],
     opening: Option<Opening>,
+    /// Any number of processes raise a word of 64 bits that nothing else reads.
+    wide: bool,
 }
 
 /// What some run does.
@@ -139,7 +145,7 @@ pub struct Seen {
 fn protocol(rng: &mut Rng) -> Vec<Vec<Stmt>> {
     use Stmt::*;
     let is = |v| ("==", v);
-    match rng.below(9) {
+    match rng.below(11) {
         0 => vec![vec![Loop(vec![Fetch(Some(0), 0, '+', 1), Until(1, is(Val::Local(0))), Here, Fetch(None, 1, '+', 1)])]],
         1 => vec![vec![Fetch(Some(0), 0, '+', 1), Until(1, is(Val::Local(0))), Here, Fetch(None, 1, '+', 1)]],
         2 => vec![vec![Loop(vec![
@@ -167,6 +173,10 @@ fn protocol(rng: &mut Rng) -> Vec<Vec<Stmt>> {
             vec![Loop(vec![Until(0, is(Val::Num(0))), Store(0, Val::Num(1))])],
             vec![Loop(vec![Until(0, is(Val::Num(1))), Here, Store(0, Val::Num(0))])],
         ],
+        8 | 9 => {
+            let turn = vec![Fetch(Some(0), 0, '+', 1), Until(1, is(Val::Local(0))), Fetch(None, 2, '+', 1), Here, Fetch(None, 2, '-', 1), Store(1, Val::Next(0))];
+            vec![if rng.chance(50) { vec![Loop(turn)] } else { turn }]
+        }
         _ => vec![vec![
             Loop(vec![Load(0, 0), Break(0, (">", Val::Num(1))), Lock(0, vec![Fetch(Some(1), 0, '+', 1)])]),
             Load(1, 0),
@@ -500,13 +510,15 @@ impl Program {
             }
             sets.push(Set { symbolic: if n == 0 { rng.chance(75) } else { rng.chance(25) }, daemon: rng.chance(15), body });
         }
-        let claims = [0, 1].map(|_| match rng.below(12) {
+        let claims = [0, 1].map(|_| match rng.below(15) {
             0 | 1 => Claim::Next(rng.below(3), 9),
             2 => Claim::Rise(rng.below(3), rng.pick(&[1, 253, 254, 255])),
             3 => Claim::Find(rng.below(3), Search::random(rng)),
             4 if sets[0].symbolic => Claim::Among(rng.below(3), Search::random(rng)),
             5 => Claim::Check(rng.below(3), rng.pick(&[1, 2, 100])),
             6..=8 if label => Claim::Apart,
+            9 | 10 if label && sets[0].symbolic => Claim::Few(rng.pick(&["<=", "<", "!="]), rng.pick(&[1, 2, 3])),
+            11 | 12 if label && sets[0].symbolic => Claim::Rest(rng.pick(&["==", "<=", ">="]), rng.below(3)),
             _ => Claim::Word(rng.below(3), rng.pick(&["<=", "!="]), rng.pick(&[2, 3, 100])),
         });
         let init = if rng.chance(80) { [0; 3] } else { [number(rng), number(rng), number(rng)] };
@@ -515,24 +527,29 @@ impl Program {
             2 => Opening::Range(rng.pick(&[0, 1, 2])),
             _ => Opening::Constraint(rng.pick(&[1, 253])),
         });
-        Program { init, sets, claims, opening }
+        Program { init, sets, claims, opening, wide: rng.chance(20) }
     }
 
-    /// Runs every interleaving with `count` as `N`. An overflow wraps, or ends the run as a panic does.
-    pub fn run(&self, count: u8, wraps: bool, limit: usize) -> Seen {
+    /// Runs every interleaving with `count` as `N`. A process starts before its first label. An
+    /// overflow wraps, or ends the run as a panic does.
+    /// With `past_claims`, a run goes on when only a claim overflows in it, as the checker does.
+    pub fn run(&self, count: u8, wraps: bool, past_claims: bool, limit: usize) -> Seen {
         if self.opening.is_some_and(|o| o.overflows(count)) {
             return Seen { overflow: true, ..Seen::default() };
         }
         let mut codes = Vec::new();
         for (n, set) in self.sets.iter().enumerate() {
             for _ in 0..if set.symbolic { count } else { 1 } {
-                let (mut code, mut here) = (Vec::new(), None);
+                let (mut code, mut here) = (vec![Code::Jump(1)], None);
                 compile(&set.body, &mut code, &mut Vec::new(), &mut here);
                 codes.push((code, here.filter(|_| n == 0), set.daemon));
             }
         }
         if let Some(Opening::Range(less)) = self.opening {
             codes.extend((less..count).map(|_| (vec![Code::Do(Stmt::Load(0, 0))], None, false)));
+        }
+        if self.wide {
+            codes.extend((0..count).map(|_| (vec![Code::Do(Stmt::Load(0, 0))], None, false)));
         }
         let first = State { words: self.init, holders: [None; 2], procs: vec![(0, [0; 2]); codes.len()] };
         let mut machine = Machine { wraps, count, overflowed: false, unseen: false };
@@ -541,10 +558,11 @@ impl Program {
         let mut open = vec![first];
         while let Some(state) = open.pop() {
             let [one, other] = self.claims.map(|c| self.claimed(c, &mut machine, &state, &codes));
-            if matches!((&one, &other), (Err(Fault::Overflow), _) | (_, Err(Fault::Overflow))) {
+            let over = |holds: &Result<bool, Fault>| matches!(holds, Err(Fault::Overflow));
+            if !past_claims && (over(&one) || over(&other)) {
                 continue;
             }
-            for (k, holds) in [one, other].into_iter().enumerate() {
+            for (k, holds) in [one, other].into_iter().enumerate().filter(|(_, holds)| !over(holds)) {
                 out.panic |= holds.is_err();
                 out.broken[k] |= !holds.unwrap_or(false);
             }
@@ -575,6 +593,7 @@ impl Program {
     }
 
     fn claimed(&self, claim: Claim, machine: &mut Machine, state: &State, codes: &[(Vec<Code>, Option<usize>, bool)]) -> Result<bool, Fault> {
+        let here = || state.procs.iter().zip(codes).filter(|((pc, _), (_, here, _))| *here == Some(*pc)).count() as u8;
         Ok(match claim {
             Claim::Rise(w, by) => machine.sum(state.words[w], '+', by)? > state.words[w],
             Claim::Find(w, on) => machine.find(on, state.words[w], 3)?,
@@ -583,7 +602,13 @@ impl Program {
             Claim::Word(w, "<=", n) => state.words[w] <= n,
             Claim::Word(w, _, n) => state.words[w] != n,
             Claim::Next(w, n) => machine.sum(state.words[w], '+', 1)? != n,
-            Claim::Apart => state.procs.iter().zip(codes).filter(|((pc, _), (_, here, _))| *here == Some(*pc)).count() <= 1,
+            Claim::Apart => here() <= 1,
+            Claim::Few("<=", n) => here() <= n,
+            Claim::Few("<", n) => here() < n,
+            Claim::Few(_, n) => here() != n,
+            Claim::Rest("==", w) => machine.count - here() == state.words[w],
+            Claim::Rest("<=", w) => machine.count - here() <= state.words[w],
+            Claim::Rest(_, w) => machine.count - here() >= state.words[w],
         })
     }
 
@@ -601,6 +626,9 @@ impl Program {
             Some(Opening::Array(len, by)) => writeln!(out, "shared long: [u8; {len}] = |k| (k / {}) as u8 + {by};", len / 5).unwrap(),
             Some(Opening::Range(less)) => writeln!(out, "proc some[i in 0..N - {less}] {{ let _w = load x; }}").unwrap(),
             _ => {}
+        }
+        if self.wide {
+            writeln!(out, "shared far: u64 = 0;\nproc more[i in 0..N] {{ fetch far += 1; }}").unwrap();
         }
         for (n, set) in self.sets.iter().enumerate() {
             let many = if set.symbolic { "[i in 0..N]" } else { "" };
@@ -622,6 +650,8 @@ impl Program {
                     "forall a in 0..N { forall b in 0..N { a == b || !(p0[a].at(here) && p0[b].at(here)) } }".into()
                 }
                 Claim::Apart => "x <= 255".into(),
+                Claim::Few(op, n) => format!("(0..N).filter(|i| p0[*i].at(here)).count() {op} {n}"),
+                Claim::Rest(op, w) => format!("(0..N).filter(|i| !p0[*i].at(here)).count() as u8 {op} {}", WORDS[w]),
             };
             writeln!(out, "invariant {name}: {text};").unwrap();
         }

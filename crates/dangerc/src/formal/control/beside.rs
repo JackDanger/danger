@@ -146,8 +146,9 @@ pub(super) fn answers(program: &Program, goals: usize, system: &steps::System<'_
 
 /// Proves the built-in claims, with witnesses that say which process another waits for.
 ///
-/// Wrapping comes first: such a proof rests on nothing. Where an overflow is reachable, a proof
-/// up to it could never be settled, so none is tried.
+/// Wrapping comes first: such a proof rests on nothing. With narrow counters it covers only so many
+/// processes, so there a proof that nothing overflows comes before it. Where an overflow is
+/// reachable, a proof up to it could never be settled, so none is tried.
 fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, Halt> {
     let mut found = Answers::default();
     let Job { program, selected, budget, .. } = *all.job;
@@ -156,7 +157,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     if program.procs.iter().any(|p| p.mailbox.is_some()) {
         return Err(partial());
     }
-    let build = |witnesses: bool, terms: &mut Terms| steps::build(&Setup { program, selected, pinned: &[], offsets: &all.offsets, witnesses, most: None }, terms);
+    let build = |witnesses: bool, terms: &mut Terms| steps::build(&Setup { program, selected, pinned: &[], offsets: &all.offsets, witnesses, asked: &[], most: None }, terms);
     let meter = Meter::new(all.left / 4, all.guard);
     let mut terms = Terms::default();
     let system = build(false, &mut terms)?;
@@ -178,12 +179,15 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     let pins = all.pins.params.clone();
     let none: &[String] = &[];
     let mut plan = vec![(none, Overflow::Wraps), (none, Overflow::Excluded)];
+    if narrow.is_some() {
+        plan.reverse();
+    }
     if !pins.is_empty() {
         plan.extend([(pins.as_slice(), Overflow::Wraps), (&pins, Overflow::Excluded)]);
     }
     let mut last = Err(Halt::Failed(SPENT.into()));
-    for (pinned, overflow) in plan {
-        if found.finished(narrow.is_some()) || (overflow == Overflow::Excluded && found.overflows()) {
+    for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
+        if found.finished(narrow.is_some() && turn > 1) || (overflow == Overflow::Excluded && found.overflows()) {
             continue;
         }
         let meter = Meter::new(all.left / 2, all.guard);

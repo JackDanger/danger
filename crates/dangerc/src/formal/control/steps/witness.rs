@@ -19,6 +19,7 @@ pub const INDEX: &str = "~index";
 const LITERALS: usize = 8;
 const POINTERS: usize = 8;
 const COUNTS: usize = 6;
+const LINES: usize = 2;
 
 pub fn ghostly(name: &str) -> bool {
     name.starts_with(MARK)
@@ -69,6 +70,9 @@ pub struct Witnesses {
     pub literals: Vec<u64>,
     pub counts: Vec<Count>,
     pub pointers: Vec<Pointer>,
+    /// A word that steps only raise by one, and one that is waited for and moves in another way. The
+    /// values from the second up to the first belong to processes that may still wait.
+    pub lines: Vec<(String, String)>,
     /// The local in which each set keeps a value it took from a word.
     pub takes: Vec<(usize, String, String)>,
     sets: usize,
@@ -177,15 +181,9 @@ impl Witnesses {
 
     pub fn plan(program: &Program, world: &World, locations: &[Vec<Location<'_>>], graphs: &[Graph], init: &State, terms: &mut Terms) -> Self {
         let mut out = Witnesses { sets: world.procs.len(), literals: literals(program), ..Witnesses::default() };
-        out.count(program, world, locations, graphs, terms);
-        let taken: BTreeSet<String> = out.counts.iter().filter(|c| c.down.is_some()).filter_map(|c| c.up.clone()).collect();
+        out.count(program, world, locations, graphs, init, terms);
         let mut waited: BTreeSet<String> = BTreeSet::new();
-        for (set, l) in locations.iter().enumerate().flat_map(|(set, all)| all.iter().map(move |l| (set, l))) {
-            if let Head::Op(Op::Fetch { place, .. }, Some(local)) = &l.head {
-                if taken.contains(&place.name) && !out.takes.iter().any(|t| (t.0, &t.1, &t.2) == (set, &place.name, local)) {
-                    out.takes.push((set, place.name.clone(), local.clone()));
-                }
-            }
+        for l in locations.iter().flatten() {
             match &l.head {
                 Head::Lock { lock, .. } => drop(waited.insert(held(lock))),
                 Head::Op(Op::Load { place, until: Some(_), .. }, _) if place.index.is_none() => drop(waited.insert(place.name.clone())),
@@ -193,13 +191,32 @@ impl Witnesses {
             }
         }
         waited.retain(|w| matches!(init.globals.get(w), Some(Val::Int { .. } | Val::Bool(_))));
+        let kind = |w: &String| match init.globals.get(w) {
+            Some(Val::Int { signed: false, t }) => Some(terms.width(*t)),
+            _ => None,
+        };
+        for up in out.counts.iter().filter(|c| c.down.is_none() && c.scale == 1).filter_map(|c| c.up.as_ref()) {
+            let paired = |w: &String| out.counts.iter().any(|c| c.up.as_ref() == Some(up) && c.down.as_ref() == Some(w));
+            let moves = waited.iter().filter(|w| *w != up && kind(w).is_some() && kind(w) == kind(up) && !paired(w));
+            out.lines.extend(moves.map(|w| (up.clone(), w.clone())));
+        }
+        out.lines.truncate(LINES);
+        let paired = out.counts.iter().filter(|c| c.down.is_some()).filter_map(|c| c.up.clone());
+        let taken: BTreeSet<String> = paired.chain(out.lines.iter().map(|(up, _)| up.clone())).collect();
+        for (set, l) in locations.iter().enumerate().flat_map(|(set, all)| all.iter().map(move |l| (set, l))) {
+            if let Head::Op(Op::Fetch { place, .. }, Some(local)) = &l.head {
+                if taken.contains(&place.name) && !out.takes.iter().any(|t| (t.0, &t.1, &t.2) == (set, &place.name, local)) {
+                    out.takes.push((set, place.name.clone(), local.clone()));
+                }
+            }
+        }
         out.pointers.extend(taken.into_iter().map(|word| Pointer { word, took: true }));
         out.pointers.extend(waited.into_iter().map(|word| Pointer { word, took: false }));
         out.pointers.truncate(POINTERS);
         out
     }
 
-    fn count(&mut self, program: &Program, world: &World, locations: &[Vec<Location<'_>>], graphs: &[Graph], terms: &mut Terms) {
+    fn count(&mut self, program: &Program, world: &World, locations: &[Vec<Location<'_>>], graphs: &[Graph], init: &State, terms: &mut Terms) {
         let mut words: BTreeSet<&str> = program
             .shared
             .iter()
@@ -222,10 +239,17 @@ impl Witnesses {
             all.insert(set, effects(world, terms, &locations[set], &graphs[set], &mut words));
         }
         let changed: BTreeSet<&str> = all.values().flat_map(|e| e.values().map(|(w, _)| w.as_str())).filter(|w| words.contains(w)).collect();
+        let kinds: BTreeMap<&str, _> = changed
+            .iter()
+            .filter_map(|w| match init.globals.get(*w) {
+                Some(Val::Int { signed, t }) => Some((*w, (*signed, terms.width(*t)))),
+                _ => None,
+            })
+            .collect();
         let mut pairs: Vec<(Option<&str>, Option<&str>)> = Vec::new();
         for a in &changed {
             pairs.extend([(Some(*a), None), (None, Some(*a))]);
-            pairs.extend(changed.iter().filter(|b| b != &a).map(|b| (Some(*a), Some(*b))));
+            pairs.extend(changed.iter().filter(|b| b != &a && kinds.get(*a) == kinds.get(*b)).map(|b| (Some(*a), Some(*b))));
         }
         for (up, down) in pairs {
             let sign = |w: &str| i64::from(up == Some(w)) - i64::from(down == Some(w));
@@ -244,6 +268,16 @@ impl Witnesses {
         self.counts.truncate(COUNTS);
     }
 
+    /// Keeps a count of the processes of `set` at the places `within`, and names the word that has it.
+    pub fn keep(&mut self, set: usize, within: BTreeSet<u64>) -> String {
+        let known = self.counts.iter().position(|c| c.within.get(&set) == Some(&within));
+        let k = known.unwrap_or_else(|| {
+            self.counts.push(Count { up: None, down: None, scale: 1, within: BTreeMap::from([(set, within)]) });
+            self.counts.len() - 1
+        });
+        count_name(k, set)
+    }
+
     /// Gives the first state its witnesses: nobody has done anything yet.
     pub fn begin(&self, world: &World, terms: &mut Terms, init: &mut State) {
         let (none, zero) = (terms.bool(false), terms.bv(64, 0));
@@ -259,8 +293,9 @@ impl Witnesses {
             }
         }
         for (k, count) in self.counts.iter().enumerate() {
-            for set in count.within.keys() {
-                init.globals.insert(count_name(k, *set), Val::Int { signed: false, t: zero });
+            for (set, within) in &count.within {
+                let t = if within.contains(&0) { size(world, terms, *set) } else { zero };
+                init.globals.insert(count_name(k, *set), Val::Int { signed: false, t });
             }
         }
     }

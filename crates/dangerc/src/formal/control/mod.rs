@@ -89,8 +89,7 @@ pub(super) fn settle(
     } else {
         (scalar, false)
     };
-    let more: Vec<Finding> = beside::settle(&mut all, job.seeds).into_iter().filter(|f| news(&findings, f)).collect();
-    findings.extend(more);
+    join(program, &mut findings, beside::settle(&mut all, job.seeds));
     let problems = book.iter().flat_map(|b| &b.problems);
     findings.extend(problems.map(|(line, why)| {
         let file = saved::beside(path);
@@ -99,14 +98,41 @@ pub(super) fn settle(
     (findings, by_control)
 }
 
-/// Whether `found` proves something of a declared claim that `known` does not.
-fn news(known: &[Finding], found: &Finding) -> bool {
-    let Some(new) = &found.certificate else { return true };
-    let whole = |c: &Certificate| c.arithmetic == Arithmetic::Wraps && c.outlives_panics && c.params.iter().all(|(_, s)| *s == ParamScope::Every);
-    let same = |c: &Certificate| {
-        (&c.params, &c.assumptions, &c.bounds, c.arithmetic, c.outlives_panics) == (&new.params, &new.assumptions, &new.bounds, new.arithmetic, new.outlives_panics)
-    };
-    !known.iter().filter_map(|f| f.certificate.as_ref()).any(|c| (c.kind, &c.invariant) == (new.kind, &new.invariant) && (same(c) || (whole(c) && c.assumptions.is_empty())))
+/// Whether the proof covers every run of the program.
+fn whole(c: &Certificate) -> bool {
+    let free = c.params.iter().all(|(_, s)| *s == ParamScope::Every) && c.assumptions.is_empty() && c.bounds.is_empty();
+    free && c.arithmetic == Arithmetic::Wraps && c.outlives_panics && c.given.is_empty()
+}
+
+/// Adds what `more` proves beyond `known`. A proof up to an overflow or a panic covers every run
+/// once no run has one, and a proof that covers every run replaces one that does not.
+fn join(program: &Program, known: &mut Vec<Finding>, more: Vec<Finding>) {
+    let never = |kind| more.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.kind == kind && whole(c));
+    let (overflows, panics) = (!never(claims::Kind::Overflow), !never(claims::Kind::Panic));
+    for found in std::mem::take(known).into_iter().chain(more) {
+        let mut found = found;
+        if let Some(new) = &mut found.certificate {
+            let before = (new.arithmetic, new.outlives_panics);
+            if !overflows {
+                new.arithmetic = Arithmetic::Wraps;
+            }
+            new.outlives_panics |= !panics;
+            if before != (Arithmetic::Wraps, true) && (new.arithmetic, new.outlives_panics) == (Arithmetic::Wraps, true) {
+                found.message = format!("`{}`: {}", new.invariant, super::claims::covers(new, program));
+            }
+            let about = |c: &Certificate| (c.kind, &c.invariant) == (new.kind, &new.invariant);
+            let same = |c: &Certificate| {
+                (&c.params, &c.assumptions, &c.bounds, c.arithmetic, c.outlives_panics) == (&new.params, &new.assumptions, &new.bounds, new.arithmetic, new.outlives_panics)
+            };
+            if known.iter().filter_map(|f| f.certificate.as_ref()).any(|c| about(c) && (same(c) || whole(c))) {
+                continue;
+            }
+            if whole(new) {
+                known.retain(|f| f.certificate.as_ref().is_none_or(|c| !about(c)));
+            }
+        }
+        known.push(found);
+    }
 }
 
 fn settled(job: &Job<'_>, report: Result<Report, Halt>, scalar: Vec<Finding>, lowered: bool, failed: bool, ordered: bool) -> (Vec<Finding>, bool) {
@@ -387,11 +413,21 @@ impl<'t, 'j> Attempts<'t, 'j> {
         Ok(Attempts { job, goals: stated(program), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new() })
     }
 
+    /// What the claims and `seeds` say.
+    fn asked<'e>(&self, seeds: Option<&'e Seeds>) -> Vec<&'e [Token]>
+    where
+        'j: 'e,
+    {
+        let facts = seeds.into_iter().flat_map(|s| &s.facts).map(|f| f.expr.as_slice());
+        self.goals.iter().map(|g| g.expr.as_slice()).chain(facts).collect()
+    }
+
     fn once(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
         let Job { program, selected, .. } = *self.job;
         let mut terms = Terms::default();
         let (witnesses, most) = if let Source::Witnessed(_, most) = plan.source { (true, most) } else { (false, None) };
-        let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses, most }, &mut terms)?;
+        let asked = self.asked(seeds);
+        let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses, asked: &asked, most }, &mut terms)?;
         let value = |name: &String| match system.world.constants.get(name)? {
             eval::Val::Int { t, .. } => terms.as_bv(*t).map(|n| (name.clone(), n)),
             _ => None,
@@ -457,7 +493,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         if tried.missed == 0 && tried.overflows {
             let found = Source::Given(tried.helpers.clone());
             let mut sources = vec![(found, meter.spent())];
-            if matches!(plan.source, Source::Search) {
+            if matches!(plan.source, Source::Search) && (self.job.reduce.is_some() || self.job.program.procs.iter().any(|p| p.mailbox.is_some())) {
                 sources.push((Source::Search, UPGRADE));
             }
             for (source, share) in sources {
@@ -478,7 +514,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// part of a merged fact stands on its own.
     fn adapted(&self, seeds: &Seeds) -> Option<Seeds> {
         let Job { program, selected, .. } = *self.job;
-        let system = steps::build(&Setup { program, selected, pinned: &[], offsets: &self.offsets, witnesses: false, most: None }, &mut Terms::default()).ok()?;
+        let system = steps::build(&Setup { program, selected, pinned: &[], offsets: &self.offsets, witnesses: false, asked: &[], most: None }, &mut Terms::default()).ok()?;
         let places = system.world.procs.iter().map(|p| (p.name.clone(), p.places.iter().filter(|p| p.label.is_none()).map(|p| p.statement.clone()).collect()));
         let followed = seeds.follow(&places.collect());
         let split = followed.as_ref().unwrap_or(seeds).split();
@@ -521,7 +557,8 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let Job { program, selected, .. } = *self.job;
         let started = seeds.map_or(&[][..], |s| &s.facts);
         let mut terms = Terms::default();
-        let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses: false, most: None }, &mut terms)?;
+        let asked = self.asked(seeds);
+        let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses: false, asked: &asked, most: None }, &mut terms)?;
         let (goals, places) = posed(&self.goals, &system, &mut terms, seeds);
         let suggested: Vec<usize> = started.iter().zip(&places).filter(|(f, _)| f.tried).filter_map(|(_, p)| p.as_ref().ok().copied()).collect();
         let stuck = |g: usize| tried.failed.get(&g).filter(|f| !f.real && f.stuck.is_some()).map(|f| (f.round, g));
@@ -810,8 +847,7 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
         if kept.is_some() {
             all.helpers.clear();
         }
-        let more = beside::settle(&mut all, kept.as_ref().or(job.seeds)).into_iter().filter(|f| news(&report.findings, f)).collect::<Vec<_>>();
-        report.findings.extend(more);
+        join(job.program, &mut report.findings, beside::settle(&mut all, kept.as_ref().or(job.seeds)));
     }
     Ok(report)
 }
@@ -1120,7 +1156,7 @@ pub(super) fn findings(program: &Program, budget: u64) -> Vec<Finding> {
     let job = Job::new("test", program, &[], budget);
     let mut all = Attempts::new(&job).unwrap();
     let mut out = search(&mut all).map_or_else(|_| Vec::new(), |r| r.findings);
-    out.extend(beside::settle(&mut all, None));
+    join(program, &mut out, beside::settle(&mut all, None));
     out
 }
 

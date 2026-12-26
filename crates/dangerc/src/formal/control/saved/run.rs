@@ -123,7 +123,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         let mut memo = fixed.clone();
         memo.extend(system.state.slots.iter().map(|s| (s.pc, Value::Word(0))));
         large |= system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut pick).word() == 1);
-        if large || system.shape.iter().any(|t| terms.value(*t, &mut memo, &mut pick).word() == 0) {
+        if large {
             continue;
         }
         let mut drew = false;
@@ -133,6 +133,11 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         };
         let start: Vec<Option<Value>> = first.iter().map(|t| t.map(|t| terms.value(t, &mut memo, &mut started))).collect();
         if drew && first.iter().flatten().any(|t| terms.constants(&[*t]).iter().any(|c| !fixed.contains_key(c) && !absent(terms, *c))) {
+            continue;
+        }
+        let mut here = fixed.clone();
+        here.extend(vars.iter().zip(&start).filter_map(|(var, v)| Some(((*var)?, v.clone()?))));
+        if system.shape.iter().any(|t| terms.value(*t, &mut here, &mut pick).word() == 0) {
             continue;
         }
         let mut seen: HashSet<String> = HashSet::from([format!("{start:?}")]);

@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use super::super::cover::LONG;
+use super::super::eval::ProcShape;
 use super::super::facts::{choices, view, Arith, Atom, Fact, Order, Shape, View, Who, Word};
+use super::super::steps::witness::ghostly;
 use super::super::steps::System;
 use super::super::term::{signed, Terms};
 
@@ -49,8 +51,7 @@ pub fn text_of(literal: &str) -> String {
 }
 
 /// `who` standing at position `at` of the set `set`.
-pub fn standing(system: &System<'_>, set: usize, who: &str, at: u64) -> String {
-    let shape = &system.world.procs[set];
+pub fn standing(shape: &ProcShape, who: &str, at: u64) -> String {
     match shape.places.iter().find(|p| p.at == at) {
         None => format!("{who}.done()"),
         Some(p) => match (&p.label, p.nth) {
@@ -77,7 +78,15 @@ pub fn guards(name: &str, whole: impl Fn(&str) -> String, known: impl Fn(&str) -
     out
 }
 
-pub fn global(name: &str) -> String {
+/// Whether only the engine knows the word `name`, and no fact can write it.
+pub fn hidden(system: &System<'_>, name: &str) -> bool {
+    ghostly(name) && !system.world.counted.iter().any(|k| k.word == name)
+}
+
+pub fn global(system: &System<'_>, name: &str) -> String {
+    if let Some(kept) = system.world.counted.iter().find(|k| k.word == name) {
+        return kept.text.clone();
+    }
     match name.strip_suffix(" is locked") {
         Some(lock) => format!("locked({lock})"),
         None => name.to_owned(),
@@ -172,7 +181,7 @@ impl Writer<'_, '_> {
         Some(match w {
             Word::Global(name) => {
                 self.when.extend(guards(name, str::to_owned, |n| self.view.globals.contains_key(n)));
-                global(name)
+                global(self.system, name)
             }
             Word::Local(role, name) => {
                 let slot = self.picked[*role];
@@ -246,7 +255,7 @@ pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> O
         match atom {
             Atom::Here(role, at, here) => {
                 let slot = w.picked[*role];
-                let place = standing(system, system.state.slots[slot].set, &names.process(terms, system, slot, *role), *at);
+                let place = standing(&system.world.procs[system.state.slots[slot].set], &names.process(terms, system, slot, *role), *at);
                 if *here { any.push(place) } else { w.when.push(place) }
             }
             Atom::Is(word, wanted) => {
@@ -264,7 +273,7 @@ pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> O
                 let (from, to) = (w.word(&cover.from, Some(LONG))?, w.word(&cover.to, Some(LONG))?);
                 let shape = &system.world.procs[cover.set];
                 let who = format!("{}[{}]", shape.name, names.role(1));
-                let away: String = cover.away.iter().map(|at| format!("!{} && ", standing(system, cover.set, &who, *at))).collect();
+                let away: String = cover.away.iter().map(|at| format!("!{} && ", standing(&system.world.procs[cover.set], &who, *at))).collect();
                 let held = local(&who, &cover.local);
                 let (number, member, domain) = (names.role(0), names.role(1), shape.domain.as_ref()?);
                 w.view.slots[slot].locals.get(&cover.local)?;

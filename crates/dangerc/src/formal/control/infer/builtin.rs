@@ -151,6 +151,26 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
             }
         }
     }
+    for (up, down) in &system.witnesses.lines {
+        let Some(pointer) = system.witnesses.pointers.iter().find(|p| p.took && p.word == *up) else { continue };
+        let pick = global(&pointer.pick());
+        let outside = [Atom::Compare(Order::Lt, pick.clone(), global(down)), Atom::Compare(Order::Ge, pick.clone(), global(up))];
+        let mut known = outside.to_vec();
+        known.extend((0..sets).map(|set| Atom::Is(global(&pointer.of(set)), true)));
+        put(&[], &[], &known);
+        for (set, who) in &whos {
+            let mut unless = outside.to_vec();
+            unless.extend(absent(pointer, *set));
+            for at in places(*set) {
+                put(std::slice::from_ref(who), &[at], &unless);
+                for (_, _, x) in system.witnesses.takes.iter().filter(|(s, w, _)| s == set && w == up) {
+                    let mut held = unless.clone();
+                    held.push(Atom::Compare(Order::Eq, Word::Local(0, x.clone()), pick.clone()));
+                    put(std::slice::from_ref(who), &[at], &held);
+                }
+            }
+        }
+    }
     for pointer in system.witnesses.pointers.iter().filter(|p| !p.took) {
         let name = global(&pointer.word);
         let mut guards: Vec<Atom> = Vec::new();
@@ -254,9 +274,10 @@ pub(super) fn telling(system: &System<'_>, guess: &Fact, overflow: Overflow) -> 
     if away {
         return guess.who.len() == 1 && guess.any.len() == 1;
     }
+    let paired = |name: &String| system.witnesses.counts.iter().any(|c| c.down.is_some() && c.up.as_ref() == Some(name));
     let counts = |w: &Word| match w {
-        Word::Global(name) => system.witnesses.counts.iter().any(|c| c.up.is_some() && c.down.is_some() && c.up.as_ref() == Some(name)),
-        Word::Local(_, name) => system.witnesses.takes.iter().any(|(_, _, x)| x == name),
+        Word::Global(name) => paired(name),
+        Word::Local(_, name) => system.witnesses.takes.iter().any(|(_, w, x)| x == name && paired(w)),
         _ => false,
     };
     let ordered = |a: &Atom| matches!(a, Atom::Compare(Order::Lt | Order::Le | Order::Gt | Order::Ge, a, b) if counts(a) || counts(b));
@@ -553,8 +574,9 @@ impl Search<'_, '_> {
         let mut asked: Vec<Vec<T>> = vec![Vec::new()];
         for pointer in pointers.iter().filter(|p| p.took) {
             let Some(Val::Int { t: pick, .. }) = state.globals.get(&pointer.pick()) else { continue };
-            let downs: BTreeSet<&String> =
+            let mut downs: BTreeSet<&String> =
                 system.witnesses.counts.iter().filter(|c| c.up.as_ref() == Some(&pointer.word)).filter_map(|c| c.down.as_ref()).collect();
+            downs.extend(system.witnesses.lines.iter().filter(|(up, _)| *up == pointer.word).map(|(_, down)| down));
             let mut next = Vec::new();
             for down in downs {
                 let Some(Val::Int { t, .. }) = state.globals.get(down) else { continue };

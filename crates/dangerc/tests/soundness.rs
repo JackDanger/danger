@@ -180,7 +180,7 @@ fn the_checker_finds_the_faults_that_a_plain_run_finds() {
             break;
         }
         let program = faults::Program::random(&mut Rng::new(seed));
-        let seen = program.run(faults::MODEL, false, 5_000);
+        let seen = program.run(faults::MODEL, false, true, 5_000);
         if seen.cut {
             continue;
         }

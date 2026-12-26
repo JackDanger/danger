@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::eval::{names, parse_ty, visit, Eval, Kind, Reached, Reading, Site, Ty, Val, World};
+use super::eval::{names, parse_ty, visit, Eval, Kind, Reached, Reading, Site, State, Ty, Val, World};
 use super::syntax::{refuse, Expr, ExprKind, Pattern, Result};
 use super::term::{Terms, T};
 use crate::ast::{Program, StmtKind, Tokens};
@@ -226,6 +226,121 @@ struct Elements {
 }
 
 const MANY: u64 = 64;
+
+impl Captured {
+    /// Whether `body` may read a name bound around the closure, or one that its parameter hides.
+    fn told(&self, body: &Expr) -> bool {
+        let bound = |n: &str| self.scopes.iter().any(|s| s.contains_key(n));
+        let mut out = false;
+        visit(body, &mut |e| out |= matches!(&*e.kind, ExprKind::Name(n) if bound(n)) || matches!(&*e.kind, ExprKind::Macro(..)));
+        out
+    }
+}
+
+/// What tells one filter from another.
+fn filter_key(pattern: &Pattern, body: &Expr) -> String {
+    format!("{pattern:?} {body:?}")
+}
+
+/// The filters in `e` whose elements are counted, and whether they are only told from none or one.
+fn filters(e: &Expr) -> Vec<(Pattern, Expr, bool)> {
+    let mut out = Vec::new();
+    let mut counted = |e: &Expr, few: bool| {
+        let ExprKind::Method(on, name, none) = &*e.kind else { return };
+        let ExprKind::Method(_, filter, args) = &*on.kind else { return };
+        if name == "count" && none.is_empty() && filter == "filter" {
+            match args.first().map(|a| &*a.kind) {
+                Some(ExprKind::Closure(var, body)) => out.push((Pattern::Bind(var.clone()), body.clone(), few)),
+                Some(ExprKind::Lambda(pattern, body)) => out.push((pattern.clone(), body.clone(), few)),
+                _ => {}
+            }
+        }
+    };
+    let number = |e: &Expr| match &*e.kind {
+        ExprKind::Int(n, _) => Some(*n),
+        _ => None,
+    };
+    visit(e, &mut |e| match &*e.kind {
+        ExprKind::Cast(a, _) => counted(a, false),
+        ExprKind::Binary(op, a, b) => {
+            counted(a, few(op, number(b)).is_some());
+            counted(b, few(mirrored(op), number(a)).is_some());
+        }
+        _ => {}
+    });
+    out
+}
+
+/// The comparison that says of `b` and `a` what `op` says of `a` and `b`.
+fn mirrored(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        op => op,
+    }
+}
+
+/// The most that a count is said to be by `op` and `n`, and whether that is denied, where a
+/// statement about each element or each pair says it.
+fn few(op: &str, n: Option<i128>) -> Option<(u64, bool)> {
+    match (op, n) {
+        ("==" | "<=", Some(0)) | ("<", Some(1)) => Some((0, false)),
+        ("!=" | ">", Some(0)) | (">=", Some(1)) => Some((0, true)),
+        ("<=", Some(1)) | ("<", Some(2)) => Some((1, false)),
+        (">", Some(1)) | (">=", Some(2)) => Some((1, true)),
+        _ => None,
+    }
+}
+
+/// A count of the processes of a set at some of its places: the set, the places and the filter.
+type Placed = (usize, BTreeSet<u64>, String);
+
+/// Those counts in `asked`, and why the other filters are not such. `state` is arbitrary, so what
+/// does not depend on it depends on the place alone.
+pub fn placed(world: &World, terms: &mut Terms, state: &State, locations: &[Vec<u64>], asked: &[&[Token]]) -> (Vec<Placed>, BTreeMap<String, String>) {
+    let (mut out, mut refused): (Vec<Placed>, _) = (Vec::new(), BTreeMap::new());
+    for tokens in asked.iter().filter(|t| t.iter().any(|t| t.is("count"))) {
+        let Ok(e) = super::syntax::expression(tokens, tokens[0].line) else { continue };
+        for (pattern, body, few) in filters(&e) {
+            let key = filter_key(&pattern, &body);
+            for set in (0..world.procs.len()).filter(|set| world.procs[*set].symbolic) {
+                let ends = [world.procs[set].lo, world.procs[set].hi];
+                if few && ends.iter().all(|t| terms.as_bv(*t).is_some()) {
+                    continue;
+                }
+                if out.iter().any(|(s, _, k)| (*s, k) == (set, &key)) {
+                    continue;
+                }
+                let Some(slot) = state.slots.iter().position(|s| s.set == set) else { continue };
+                let inside = |at: u64, terms: &mut Terms| -> Result<bool> {
+                    let mut state = state.clone();
+                    state.slots[slot].pc = terms.bv(16, at);
+                    let who = Val::Int { signed: false, t: state.slots[slot].index };
+                    let exists = state.slots[slot].exists;
+                    let mut e = Eval::new(world, terms, state);
+                    e.path.push(exists);
+                    let mut bound = BTreeMap::new();
+                    let fits = e.fits(&pattern, &who, &mut bound, body.line)?;
+                    e.scopes.push(bound);
+                    let v = e.expr(&body)?;
+                    let t = e.truth(v, body.line)?;
+                    match e.terms.as_bool(t) {
+                        Some(is) if e.sites.is_empty() && e.terms.as_bool(fits) == Some(true) => Ok(is),
+                        _ => refuse(body.line, "a count over a set of any size that asks for more than where each process is"),
+                    }
+                };
+                let every: Result<Vec<(u64, bool)>> = locations[set].iter().map(|at| Ok((*at, inside(*at, terms)?))).collect();
+                match every {
+                    Ok(every) => out.push((set, every.into_iter().filter(|(_, is)| *is).map(|(at, _)| at).collect(), key.clone())),
+                    Err(why) => drop(refused.insert(key.clone(), why.what)),
+                }
+            }
+        }
+    }
+    (out, refused)
+}
 
 impl Eval<'_> {
     fn captured(&self) -> Captured {
@@ -573,6 +688,34 @@ impl Eval<'_> {
         Ok(Val::Seq(Arc::new(Seq::Count(of))))
     }
 
+    /// Whether `v` filters a range with an end that is not known.
+    fn open(&self, v: &Val) -> bool {
+        let Val::Seq(seq) = v else { return false };
+        let Seq::Filter(Val::Range(lo, hi, _), ..) = &**seq else { return false };
+        [lo, hi].iter().any(|end| matches!(&***end, Val::Int { t, .. } if self.terms.as_bv(*t).is_none()))
+    }
+
+    /// The number that `v` is, if it is a count: the word in which the steps keep it.
+    pub fn number(&mut self, v: Val, line: u32) -> Result<Val> {
+        let Val::Seq(seq) = &v else { return Ok(v) };
+        let Seq::Count(of) = &**seq else { return Ok(v) };
+        let unknown = "a count of unknown candidates compared with something other than zero or one";
+        let Val::Seq(seq) = of else { return refuse(line, unknown) };
+        let Seq::Filter(Val::Range(lo, hi, false), pattern, body, captured) = &**seq else { return refuse(line, unknown) };
+        if captured.in_function != 0 || captured.told(body) {
+            return refuse(line, unknown);
+        }
+        let (_, lo, hi) = self.range((**lo).clone(), (**hi).clone(), line)?;
+        let key = filter_key(pattern, body);
+        let world = self.world;
+        let same = |set: usize| (world.procs[set].lo, world.procs[set].hi) == (lo, hi);
+        let kept = world.counted.iter().find(|k| k.filter == key && same(k.set));
+        match kept.and_then(|k| self.state.globals.get(&k.word)) {
+            Some(n) => Ok(n.clone()),
+            None => refuse(line, world.uncounted.get(&key).map_or(unknown, String::as_str)),
+        }
+    }
+
     /// The number of true conditions, as a `usize`.
     pub fn sum(&mut self, of: &[T]) -> Val {
         let w = if of.len() < 256 { 8 } else { 64 };
@@ -707,33 +850,19 @@ impl Eval<'_> {
 
     /// Compares a count of unknown candidates with zero or one.
     pub fn counted(&mut self, op: &str, a: Val, b: Val, line: u32) -> Result<Val> {
-        let (op, of, bound) = match (&a, &b) {
-            (Val::Seq(_), _) => (op, a, b),
-            _ => (
-                match op {
-                    "<" => ">",
-                    "<=" => ">=",
-                    ">" => "<",
-                    ">=" => "<=",
-                    op => op,
-                },
-                b,
-                a,
-            ),
-        };
-        let Val::Seq(seq) = &of else { unreachable!() };
+        let left = matches!(a, Val::Seq(_));
+        let (of, bound) = if left { (&a, &b) } else { (&b, &a) };
+        let Val::Seq(seq) = of else { unreachable!() };
         let Seq::Count(of) = &**seq else { return refuse(line, format!("`{op}` on a chain")) };
         let n = match bound {
-            Val::Lit(n) => Some(n),
-            Val::Int { t, .. } => self.terms.as_bv(t).map(i128::from),
+            Val::Lit(n) => Some(*n),
+            Val::Int { t, .. } => self.terms.as_bv(*t).map(i128::from),
             _ => None,
         };
-        let (most, negated) = match (op, n) {
-            ("==" | "<=", Some(0)) | ("<", Some(1)) => (0, false),
-            ("!=" | ">", Some(0)) | (">=", Some(1)) => (0, true),
-            ("<=", Some(1)) | ("<", Some(2)) => (1, false),
-            (">", Some(1)) | (">=", Some(2)) => (1, true),
-            _ => return refuse(line, "a count of unknown candidates compared with something other than zero or one"),
+        let told = few(if left { op } else { mirrored(op) }, n).filter(|_| !self.open(of));
+        let Some((most, negated)) = told else {
+            let (a, b) = (self.number(a.clone(), line)?, self.number(b.clone(), line)?);
+            return self.binary(op, a, b, line);
         };
         if negated {
             self.positive = self.positive.map(|p| !p);

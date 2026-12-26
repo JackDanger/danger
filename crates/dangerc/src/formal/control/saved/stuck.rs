@@ -7,7 +7,7 @@ use super::super::solver::{number, Halt, Meter, Solver, Verdict};
 use super::super::steps::witness::ghostly;
 use super::super::steps::{System, Transition};
 use super::super::term::{Terms, BOOL, T};
-use super::written::{global, guards, local, number as spelled, standing, Names};
+use super::written::{global, guards, hidden, local, number as spelled, standing, Names};
 
 /// Pairs of words compared with each other. Beyond it each word is only compared with constants.
 const RELATED: usize = 40;
@@ -94,7 +94,7 @@ impl Reader<'_, '_> {
             Name::Param(name) => name.clone(),
             Name::Global(name) => {
                 when.extend(guards(name, str::to_owned, |n| now.globals.contains_key(n)));
-                global(name)
+                global(self.system, name)
             }
             Name::Local(slot, name) => {
                 let who = self.process(terms, *slot);
@@ -118,7 +118,7 @@ impl Reader<'_, '_> {
         let mut when = Vec::new();
         let text = match part {
             Part::Exists(_) => return when,
-            Part::At(slot, at) => standing(self.system, self.system.state.slots[*slot].set, &self.process(terms, *slot), *at),
+            Part::At(slot, at) => standing(&self.system.world.procs[self.system.state.slots[*slot].set], &self.process(terms, *slot), *at),
             Part::Is(leaf, v) => {
                 let name = self.name(terms, now, &leaf.name, &mut when);
                 match (leaf.shape, v) {
@@ -165,7 +165,7 @@ fn scalars(system: &System<'_>, now: &View) -> Vec<Leaf> {
         let signed = matches!(system.world.constants.get(name), Some(super::super::eval::Val::Int { signed: true, .. }));
         out.push(Leaf { name: Name::Param(name.clone()), t: *t, shape: Shape::Int(0, signed) });
     }
-    for (name, (t, shape)) in now.globals.iter().filter(|(n, _)| !ghostly(n)) {
+    for (name, (t, shape)) in now.globals.iter().filter(|(n, _)| !hidden(system, n)) {
         out.push(Leaf { name: Name::Global(name.clone()), t: *t, shape: *shape });
     }
     for (k, slot) in now.slots.iter().enumerate() {
@@ -216,7 +216,7 @@ fn whole(reader: &Reader<'_, '_>, terms: &Terms, seen: &Seen<'_>) -> Vec<String>
     }
     for (k, slot) in reader.system.state.slots.iter().enumerate() {
         if seen.exists[k] {
-            let mut all = vec![standing(reader.system, slot.set, &reader.process(terms, k), seen.at[k])];
+            let mut all = vec![standing(&reader.system.world.procs[slot.set], &reader.process(terms, k), seen.at[k])];
             all.extend(of(Some(k)));
             lines.push(all.join(" && "));
         }
@@ -408,7 +408,7 @@ pub fn explain(
         text.push_str(&format!("(assert {})\n", terms.text(*t)));
     }
     z3.send(&text)?;
-    let after: Vec<(Leaf, T)> = next.as_ref().map_or_else(Vec::new, |next| changed(&now, next));
+    let after: Vec<(Leaf, T)> = next.as_ref().map_or_else(Vec::new, |next| changed(system, &now, next));
     let mut asked: Vec<T> = leaves.iter().map(|l| l.t).collect();
     asked.extend(state_now.slots.iter().flat_map(|s| [s.exists, s.pc]));
     asked.extend(step.iter().flat_map(|s| s.next.slots.iter().map(|s| s.pc)));
@@ -538,7 +538,7 @@ pub fn explain(
     let mut left = Vec::new();
     let to = values[&step.next.slots[step.slot].pc];
     if to != values[&mover.pc] {
-        left.push(standing(system, mover.set, &who, to));
+        left.push(standing(&system.world.procs[mover.set], &who, to));
     }
     for (leaf, t) in after.iter().filter(|(l, t)| values.get(&l.t) != values.get(t)) {
         if !matches!(&leaf.name, Name::Local(_, n) if n.starts_with("__")) {
@@ -556,9 +556,9 @@ pub fn explain(
 }
 
 /// The leaves whose value a step may change, with their next value.
-fn changed(now: &View, next: &View) -> Vec<(Leaf, T)> {
+fn changed(system: &System<'_>, now: &View, next: &View) -> Vec<(Leaf, T)> {
     let mut out = Vec::new();
-    for (name, (t, shape)) in &now.globals {
+    for (name, (t, shape)) in now.globals.iter().filter(|(n, _)| !hidden(system, n)) {
         if let Some((new, _)) = next.globals.get(name).filter(|n| n.0 != *t) {
             out.push((Leaf { name: Name::Global(name.clone()), t: *t, shape: *shape }, *new));
         }

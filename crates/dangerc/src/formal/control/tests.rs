@@ -960,6 +960,84 @@ fn a_ticket_lock_keeps_its_claims_while_its_counters_wrap() {
     assert_eq!(claims, [&format!("{most}; given overflow"), "whole", long, most]);
 }
 
+const TAKEN: &str = "param N: usize = 8; model { N = 2; }
+shared next: u64 = 0;
+shared serving: u64 = 0;
+shared inside: u8 = 0;
+proc p[i in 0..N] {
+    let t: u64 = fetch next += 1;
+    let s: u64 = load serving until |v| v == t;
+    fetch inside += 1;
+    fetch inside -= 1;
+    store serving = t + 1;
+}
+invariant mutex: inside <= 1;";
+
+#[test]
+fn a_ticket_that_each_process_takes_once_proves_every_claim_for_any_number() {
+    if !live_z3() {
+        return;
+    }
+    let every = |source: &str| {
+        let found = found(source);
+        ["mutex", "panic", "overflow", "deadlock"].map(|id| claimed(&found, id))
+    };
+    assert_eq!(every(TAKEN), ["whole"; 4]);
+    for (line, why) in [("store serving = t", "nobody serves the second ticket"), ("store serving = t + 2", "the second ticket is passed over"), ("fetch inside -= 0", "the first process keeps its turn")] {
+        let [.., deadlock] = every(&TAKEN.replace("store serving = t + 1", line));
+        assert!(deadlock.starts_with("open") || deadlock.contains("a run reaches"), "{why}: {deadlock}");
+    }
+}
+
+#[test]
+fn counters_of_two_widths_leave_the_builtin_claims_provable() {
+    if !live_z3() {
+        return;
+    }
+    let source = format!("{FREE} shared a: u8 = 0; shared b: u64 = 0; proc p {{ fetch a += 1; fetch a -= 1; }} proc q[i in 0..N] {{ fetch b += 1; fetch b -= 1; }}");
+    assert_eq!(every_builtin(&source), ["whole"; 3]);
+}
+
+/// `label` stands before the read, so the processes past the `fetch` are those not at `start`.
+#[test]
+fn a_claim_may_count_the_processes_at_a_position() {
+    if !live_z3() {
+        return;
+    }
+    let source = |n: &str, step: &str, claim: &str| {
+        format!("param N: usize = {n}; model {{ N = {n}; }} shared x: u64 = 0; proc p[i in 0..N] {{ let t: u64 = fetch x += 1; label past; {step} }} invariant claim: {claim};")
+    };
+    let past = |op: &str| format!("(0..N).filter(|i| p[*i].at(past)).count() as u64 {op} x");
+    let stays = "let _w: u64 = load x;";
+    assert_eq!(settled(&source("3", stays, &past("<=")), "claim"), "whole");
+    assert!(!proves(&source("3", stays, &past("==")), &[]), "a process goes on");
+    assert!(!proves(&source("3", stays, &past("<")), &[]));
+    let count = |filter: &str| format!("(0..N).filter(|i| {filter}).count() as u64");
+    let facts = [
+        format!("{} == {}", count("p[*i].at(\"fetch x += 1\")"), count("p[*i].at(\"let t: u64 = fetch x += 1\")")),
+        format!("{} == x", count("!p[*i].at(\"start\") && !p[*i].at(\"fetch x += 1\")")),
+        format!("{} == x", count("!p[*i].at(\"fetch x += 1\")")),
+    ];
+    let program = model(&source("9", stays, "x <= N as u64"));
+    let held = alone();
+    let helped = super::helped(&program, BUDGET, &facts, true).unwrap();
+    assert_eq!((helped.proved, helped.facts), (true, vec![true, true, false]), "an access names the statement that keeps its result");
+    drop(held);
+    let few = |n: u8| format!("(0..N).filter(|i| p[*i].at(past)).count() <= {n}");
+    for n in [1, 2] {
+        assert!(!proves(&source("9", stays, &few(n)), &[]), "{n}");
+    }
+    let turned = "x >= (0..N).filter(|i| p[*i].at(past)).count() as u64";
+    assert!(proves(&source("3", stays, turned), &[]));
+    let beside = |claim: &str| source("9", stays, &format!("forall a in 0..N {{ {claim} }}"));
+    assert!(proves(&beside("!p[a].at(past) || (0..N).filter(|i| p[*i].at(past)).count() >= 1"), &[]));
+    assert!(!proves(&beside("!p[a].at(past) || (0..N).filter(|i| p[*i].at(past)).count() == 1"), &[]));
+    assert!(!proves(&beside("(0..N).filter(|i| p[a].at(past)).count() == 0"), &[]), "the filter asks about `a`");
+    assert!(!proves(&beside("(0..N).filter(|a| p[*a].at(past)).count() == 0"), &[]), "the filter hides `a`");
+    let told = settled(&source("3", stays, "(0..N).filter(|i| p[*i].t == 1).count() as u64 <= x"), "claim");
+    assert!(told.contains("only the model's N"), "a kept count knows where processes are and no more: {told}");
+}
+
 #[test]
 fn a_wait_that_some_process_ends_is_no_deadlock() {
     if !live_z3() {
