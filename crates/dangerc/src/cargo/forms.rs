@@ -237,6 +237,11 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     let has_box_self = text.contains("Box<Self>");
     let has_pin_box_dyn = text.contains("Box<dyn ") && text.contains("Pin<");
     let has_box_dyn_trait = text.contains("Box<dyn ") && text.contains("trait ");
+    let has_box_unsized_impl = has_sized && text.contains("for Box<");
+    let has_cow_unsized_from = has_sized
+        && text.contains("Cow<")
+        && text.contains("ToOwned")
+        && text.contains("From<");
     let has_unsized_trait = has_sized && text.contains("trait ");
     let has_fmt_args = text.contains("Arguments<");
     if !(has_range
@@ -247,6 +252,8 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
         || has_box_self
         || has_pin_box_dyn
         || has_box_dyn_trait
+        || has_box_unsized_impl
+        || has_cow_unsized_from
         || has_unsized_trait
         || has_fmt_args)
     {
@@ -286,6 +293,12 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     }
     if has_box_dyn_trait {
         scan_box_dyn_subtrait_impls(&tokens, &text, &mut edits);
+    }
+    if has_box_unsized_impl {
+        scan_box_dyn_forwarding_impls(&tokens, &text, &mut edits);
+    }
+    if has_cow_unsized_from {
+        scan_cow_unsized_from_impls(&tokens, &text, &mut edits);
     }
     if has_unsized_trait {
         scan_unsized_param_traits(&tokens, &text, &mut edits);
@@ -2685,6 +2698,209 @@ fn scan_box_self_disjoint_borrows(tokens: &Tokens, edits: &mut Vec<(usize, usize
     }
 }
 
+/// When a crate writes `impl<T: ?Sized + Trait> Trait for Box<T> { ... }` (or `T: Trait + ?Sized`),
+/// emit a companion `impl<'__dg> Trait for Box<dyn Trait + '__dg>` since Rattle represents
+/// `Box<dyn Trait>` as `BoxDyn<D>` rather than `Box<T>`.
+fn scan_box_dyn_forwarding_impls(
+    tokens: &Tokens,
+    text: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut i = 0;
+    while i + 14 < tokens.len() {
+        if !tokens.is_ident(i, "impl") || !tokens.is_punct(i + 1, b'<') {
+            i += 1;
+            continue;
+        }
+        let Some(gen_close) = find_angle_close(tokens, i + 1, tokens.len()) else {
+            i += 1;
+            continue;
+        };
+        if tokens.kind(i + 2) != Some(Kind::Ident) || !tokens.is_punct(i + 3, b':') {
+            i += 1;
+            continue;
+        }
+        let param = tokens.slice(i + 2, i + 2);
+        let trait_pos = gen_close + 1;
+        if trait_pos + 6 >= tokens.len()
+            || tokens.kind(trait_pos) != Some(Kind::Ident)
+            || !tokens.is_ident(trait_pos + 1, "for")
+            || !tokens.is_ident(trait_pos + 2, "Box")
+            || !tokens.is_punct(trait_pos + 3, b'<')
+            || !tokens.is_ident(trait_pos + 4, param)
+            || !tokens.is_punct(trait_pos + 5, b'>')
+            || tokens.kind(trait_pos + 6) != Some(Kind::Open(b'{'))
+        {
+            i += 1;
+            continue;
+        }
+        let trait_name = tokens.slice(trait_pos, trait_pos);
+        let bounds_text = tokens.text[tokens.list[i + 4].start..tokens.list[gen_close].start].trim();
+        let matches_bounds = bounds_text == format!("?Sized + {trait_name}")
+            || bounds_text == format!("{trait_name} + ?Sized");
+        let body_open = trait_pos + 6;
+        let body_close = tokens.partner[body_open];
+        if !matches_bounds || text.contains(&format!("for Box<dyn {trait_name}")) {
+            i = body_close + 1;
+            continue;
+        }
+        let raw_body = &tokens.text[tokens.list[body_open].end..tokens.list[body_close].start];
+        let rewritten_body = rewrite_box_dyn_forwarding_body(raw_body, param, trait_name);
+        let param_remains = Tokens::lex(&rewritten_body)
+            .map(|body_tokens| (0..body_tokens.len()).any(|k| body_tokens.is_ident(k, param)))
+            .unwrap_or(true);
+        if !param_remains {
+            let companion = format!(
+                "\n\nimpl<'__dg> {trait_name} for Box<dyn {trait_name} + '__dg> {{{rewritten_body}}}"
+            );
+            let insert_at = tokens.list[body_close].end;
+            edits.push((insert_at, insert_at, companion));
+        }
+        i = body_close + 1;
+    }
+}
+
+/// Rewrite `T::method(self, args)` -> `self.method(args)`, `T::method(*self, args)` ->
+/// `(*self).method(args)`, and remaining `T::` -> `Trait::` for `Box<dyn Trait>` forwarding.
+fn rewrite_box_dyn_forwarding_body(body: &str, param: &str, trait_name: &str) -> String {
+    let prefix = format!("{param}::");
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(pos) = rest.find(&prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let name_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let method = &after[..name_len];
+        let tail = &after[name_len..];
+        if !method.is_empty() && tail.starts_with("(*self") {
+            let after_recv = &tail["(*self".len()..];
+            if let Some(after_comma) = after_recv.strip_prefix(',') {
+                out.push_str(&format!("(*self).{method}("));
+                rest = after_comma.trim_start();
+                continue;
+            } else if after_recv.starts_with(')') {
+                out.push_str(&format!("(*self).{method}("));
+                rest = after_recv;
+                continue;
+            }
+        } else if !method.is_empty() && tail.starts_with("(self") {
+            let after_recv = &tail["(self".len()..];
+            if let Some(after_comma) = after_recv.strip_prefix(',') {
+                out.push_str(&format!("self.{method}("));
+                rest = after_comma.trim_start();
+                continue;
+            } else if after_recv.starts_with(')') {
+                out.push_str(&format!("self.{method}("));
+                rest = after_recv;
+                continue;
+            }
+        }
+        out.push_str(&format!("{trait_name}::"));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// When a crate writes `impl<D, B> From<Cow<'lt, B>> for Target where ..., B: ToOwned + ?Sized`,
+/// emit companion impls for `Cow<'lt, str>` and `Cow<'lt, [u8]>` since Rattle represents those as
+/// `CowStr` / `CowSlice` rather than `Cow<&B, B::Owned>`.
+fn scan_cow_unsized_from_impls(
+    tokens: &Tokens,
+    text: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut i = 0;
+    while i + 16 < tokens.len() {
+        if !tokens.is_ident(i, "impl") || !tokens.is_punct(i + 1, b'<') {
+            i += 1;
+            continue;
+        }
+        let Some(gen_close) = find_angle_close(tokens, i + 1, tokens.len()) else {
+            i += 1;
+            continue;
+        };
+        if gen_close != i + 5
+            || tokens.kind(i + 2) != Some(Kind::Ident)
+            || !tokens.is_punct(i + 3, b',')
+            || tokens.kind(i + 4) != Some(Kind::Ident)
+        {
+            i += 1;
+            continue;
+        }
+        let d_param = tokens.slice(i + 2, i + 2);
+        let b_param = tokens.slice(i + 4, i + 4);
+        let p = gen_close + 1;
+        if p + 10 >= tokens.len()
+            || !tokens.is_ident(p, "From")
+            || !tokens.is_punct(p + 1, b'<')
+            || !tokens.is_ident(p + 2, "Cow")
+            || !tokens.is_punct(p + 3, b'<')
+            || tokens.kind(p + 4) != Some(Kind::Lifetime)
+            || !tokens.is_punct(p + 5, b',')
+            || !tokens.is_ident(p + 6, b_param)
+            || !tokens.is_punct(p + 7, b'>')
+            || !tokens.is_punct(p + 8, b'>')
+            || !tokens.is_ident(p + 9, "for")
+        {
+            i += 1;
+            continue;
+        }
+        let lt = tokens.slice(p + 4, p + 4);
+        let target_start = p + 10;
+        let Some(where_kw) = (target_start..tokens.len().min(target_start + 16))
+            .find(|&k| tokens.is_ident(k, "where"))
+        else {
+            i += 1;
+            continue;
+        };
+        let Some(body_open) = (where_kw + 1..tokens.len().min(where_kw + 48))
+            .find(|&k| tokens.kind(k) == Some(Kind::Open(b'{')))
+        else {
+            i += 1;
+            continue;
+        };
+        let body_close = tokens.partner[body_open];
+        let target_ty = tokens.text[tokens.list[target_start].start..tokens.list[where_kw].start].trim();
+        let where_text = tokens.text[tokens.list[where_kw + 1].start..tokens.list[body_open].start].trim();
+        let b_clause_a = format!("{b_param}: ToOwned + ?Sized");
+        let b_clause_b = format!("{b_param}: ?Sized + ToOwned");
+        if (!where_text.contains(&b_clause_a) && !where_text.contains(&b_clause_b))
+            || text.contains(&format!("From<Cow<{lt}, str>> for {target_ty}"))
+            || text.contains(&format!("From<Cow<{lt}, [u8]>> for {target_ty}"))
+        {
+            i = body_close + 1;
+            continue;
+        }
+        let cleaned_where = where_text
+            .replace(&format!("{b_clause_a},"), "")
+            .replace(&format!("{b_clause_b},"), "")
+            .replace(&b_clause_a, "")
+            .replace(&b_clause_b, "");
+        let cleaned_where = cleaned_where.trim().trim_end_matches(',').trim();
+        let raw_body = &tokens.text[tokens.list[body_open].end..tokens.list[body_close].start];
+        let mut companion = String::new();
+        for (unsized_ty, owned_ty) in [("str", "String"), ("[u8]", "Vec<u8>")] {
+            let w = cleaned_where
+                .replace(&format!("&{lt} {b_param}"), &format!("&{lt} {unsized_ty}"))
+                .replace(&format!("{b_param}::Owned"), owned_ty);
+            let b = raw_body.replace(
+                &format!("Cow<{lt}, {b_param}>"),
+                &format!("Cow<{lt}, {unsized_ty}>"),
+            );
+            companion.push_str(&format!(
+                "\n\nimpl<{d_param}> From<Cow<{lt}, {unsized_ty}>> for {target_ty}\nwhere\n    {w},\n{{{b}}}"
+            ));
+        }
+        let insert_at = tokens.list[body_close].end;
+        edits.push((insert_at, insert_at, companion));
+        i = body_close + 1;
+    }
+}
+
 /// When a crate writes `impl<P> Trait for Pin<P> where P: DerefMut + Unpin, P::Target: Trait`
 /// in a file that also defines `Pin<...Box<dyn Trait...>>`, emit companion impls for
 /// `Pin<Box<dyn Trait + '__dg>>` and `Pin<Box<dyn Trait + Send + '__dg>>` since Rattle
@@ -3882,5 +4098,42 @@ unsafe impl<T: ?Sized> Cast<T, [u8]> for AsBytesCast {}
 "#;
         let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
         assert!(!out.contains("__DgSlice_Cast"), "multi-type-param trait should be skipped:\n{out}");
+    }
+
+    #[test]
+    fn emits_box_dyn_forwarding_and_cow_unsized_from_companions() {
+        let box_input = r#"
+impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {
+    fn dimensions(&self) -> (u32, u32) {
+        (**self).dimensions()
+    }
+    fn read_image(self, buf: &mut [u8]) -> Result<(), ()> where Self: Sized {
+        T::read_image_boxed(self, buf)
+    }
+}
+"#;
+        let box_out = rewrite_unsized_ref_wrappers(box_input.to_string()).unwrap();
+        assert!(box_out.contains("impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg>"), "{box_out}");
+        assert!(box_out.contains("self.read_image_boxed(buf)"), "{box_out}");
+
+        let cow_input = r#"
+impl<D, B> From<Cow<'static, B>> for Full<D>
+where
+    D: Buf + From<&'static B> + From<B::Owned>,
+    B: ToOwned + ?Sized,
+{
+    fn from(cow: Cow<'static, B>) -> Self {
+        match cow {
+            Cow::Borrowed(b) => Full::new(D::from(b)),
+            Cow::Owned(o) => Full::new(D::from(o)),
+        }
+    }
+}
+"#;
+        let cow_out = rewrite_unsized_ref_wrappers(cow_input.to_string()).unwrap();
+        assert!(cow_out.contains("impl<D> From<Cow<'static, str>> for Full<D>"), "{cow_out}");
+        assert!(cow_out.contains("D: Buf + From<&'static str> + From<String>"), "{cow_out}");
+        assert!(cow_out.contains("impl<D> From<Cow<'static, [u8]>> for Full<D>"), "{cow_out}");
+        assert!(cow_out.contains("D: Buf + From<&'static [u8]> + From<Vec<u8>>"), "{cow_out}");
     }
 }

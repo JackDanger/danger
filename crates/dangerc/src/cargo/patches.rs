@@ -14,7 +14,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("aes", &["0.8.4"]),
     ("anymap3", &["1.1.0"]),
     ("axum", &["0.8.9"]),
-    ("axum-core", &["0.5.6"]),
     ("bytemuck", &["1.25.2"]),
     ("cbc", &["0.1.2"]),
     ("chacha20", &["0.10.0", "0.10.2"]),
@@ -1375,53 +1374,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "let old_pixel = $image[($x, $y)];",
                     "let old_pixel = *$image.get_pixel($x, $y);",
                 );
-            }
-            let decoder_box_marker = "impl<T: ?Sized + ImageDecoder> ImageDecoder for Box<T> {";
-            if out.contains(decoder_box_marker) && !out.contains("impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg>") {
-                let companion = r#"impl<'__dg> ImageDecoder for Box<dyn ImageDecoder + '__dg> {
-            fn dimensions(&self) -> (u32, u32) {
-                (**self).dimensions()
-            }
-            fn color_type(&self) -> ColorType {
-                (**self).color_type()
-            }
-            fn original_color_type(&self) -> ExtendedColorType {
-                (**self).original_color_type()
-            }
-            fn icc_profile(&mut self) -> ImageResult<Option<Vec<u8>>> {
-                (**self).icc_profile()
-            }
-            fn exif_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-                (**self).exif_metadata()
-            }
-            fn xmp_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-                (**self).xmp_metadata()
-            }
-            fn iptc_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
-                (**self).iptc_metadata()
-            }
-            fn orientation(&mut self) -> ImageResult<Orientation> {
-                (**self).orientation()
-            }
-            fn total_bytes(&self) -> u64 {
-                (**self).total_bytes()
-            }
-            fn read_image(self, buf: &mut [u8]) -> ImageResult<()>
-            where
-                Self: Sized,
-            {
-                self.read_image_boxed(buf)
-            }
-            fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
-                (*self).read_image_boxed(buf)
-            }
-            fn set_limits(&mut self, limits: crate::Limits) -> ImageResult<()> {
-                (**self).set_limits(limits)
-            }
-        }
-
-        "#;
-                out = out.replace(decoder_box_marker, &format!("{companion}{decoder_box_marker}"));
             }
         }
         "inventory" => {
@@ -2942,17 +2894,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         _ => {}
-    }
-    if package == "axum-core" && out.contains("body_from_impl!(std::borrow::Cow<'static, [u8]>);") {
-        out = out
-            .replace(
-                "body_from_impl!(std::borrow::Cow<'static, [u8]>);",
-                "impl From<std::borrow::Cow<'static, [u8]>> for Body {\n    fn from(buf: std::borrow::Cow<'static, [u8]>) -> Self {\n        match buf {\n            std::borrow::Cow::Borrowed(b) => Self::new(http_body_util::Full::from(b)),\n            std::borrow::Cow::Owned(o) => Self::new(http_body_util::Full::from(o)),\n        }\n    }\n}",
-            )
-            .replace(
-                "body_from_impl!(std::borrow::Cow<'static, str>);",
-                "impl From<std::borrow::Cow<'static, str>> for Body {\n    fn from(buf: std::borrow::Cow<'static, str>) -> Self {\n        match buf {\n            std::borrow::Cow::Borrowed(b) => Self::new(http_body_util::Full::from(b)),\n            std::borrow::Cow::Owned(o) => Self::new(http_body_util::Full::from(o)),\n        }\n    }\n}",
-            );
     }
     if matches!(package, "deadpool-postgres" | "tokio-postgres") && out.contains("T: ?Sized + ToStatement") {
         out = out
