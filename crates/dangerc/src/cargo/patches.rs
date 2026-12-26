@@ -3932,6 +3932,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "pub struct ArrayBase<S, D>\nwhere S: RawData\n{\n    data: S,\n    parts: ArrayPartsSized<S::Elem, D>,\n}",
             ),
             (
+                "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
+                "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize; 0]>;",
+            ),
+            (
                 "type Output = <IxDynImpl as Index<usize>>::Output;",
                 "type Output = Ix;",
             ),
