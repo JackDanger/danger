@@ -63,7 +63,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("rustfft", &["6.4.1"]),
     ("serde_with", &["3.17.0", "3.20.0", "3.24.0"]),
     ("sha1", &["0.10.6", "0.10.7"]),
-    ("string_cache", &["0.8.9", "0.9.0"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("time", &["0.3.45", "0.3.47", "0.3.55"]),
@@ -1780,27 +1779,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
         }
-        "string_cache" => {
-            if out.contains("let hash = phf_shared::hash(&*string_to_add, &static_set.key);") {
-                out = out
-                    .replace(
-                        "let hash = phf_shared::hash(&*string_to_add, &static_set.key);",
-                        "let hash = phf_shared::hash(&string_to_add.to_owned(), &static_set.key);",
-                    )
-                    .replace(
-                        "    fn from_mutated_str<F: FnOnce(&mut str)>(s: &str, f: F) -> Self {\n        let mut buffer = mem::MaybeUninit::<[u8; 64]>::uninit();\n        let buffer = unsafe { &mut *buffer.as_mut_ptr() };\n\n        if let Some(buffer_prefix) = buffer.get_mut(..s.len()) {\n            buffer_prefix.copy_from_slice(s.as_bytes());\n            let as_str = unsafe { ::std::str::from_utf8_unchecked_mut(buffer_prefix) };\n            f(as_str);\n            Atom::from(&*as_str)\n        } else {\n            let mut string = s.to_owned();\n            f(&mut string);\n            Atom::from(string)\n        }\n    }",
-                        "    fn from_mutated_str<F: FnOnce(&mut str)>(s: &str, f: F) -> Self {\n        let mut string = s.to_owned();\n        f(&mut string);\n        Atom::from(string)\n    }",
-                    )
-                    .replace(
-                        "s[i..].make_ascii_uppercase()",
-                        "unsafe { s.as_bytes_mut()[i..].make_ascii_uppercase() }",
-                    )
-                    .replace(
-                        "s[i..].make_ascii_lowercase()",
-                        "unsafe { s.as_bytes_mut()[i..].make_ascii_lowercase() }",
-                    );
-            }
-        }
         "tendril" => {
             if out.contains("F: fmt::SliceFormat<Slice = [u8]>,") {
                 out = out.replace(
@@ -1910,14 +1888,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "tokio" => {
-            if out.contains("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}") {
-                out = out
-                    .replace("impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {}", "impl<T: ToSocketAddrs> ToSocketAddrs for &T {}")
-                    .replace("    T: sealed::ToSocketAddrsPriv + ?Sized,", "    T: sealed::ToSocketAddrsPriv,")
-                    .replace("    impl ToSocketAddrs for str {}", "    impl ToSocketAddrs for &str {}")
-                    .replace("    impl sealed::ToSocketAddrsPriv for str {", "    impl sealed::ToSocketAddrsPriv for &str {")
-                    .replace("            let s = self.to_owned();", "            let s = (*self).to_owned();");
-            }
             if out.contains("macro_rules! select_variant {")
                 && !out.contains("macro_rules! select_priv_declare_output_enum") {
                 out.push_str("\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_clean_pattern {\n    ($p:pat) => { $p };\n}\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_declare_output_enum {\n    ((_)) => { pub(super) type Mask = u8; pub(super) enum Out<_0> { _0(_0), Disabled } };\n    ((_ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1> { _0(_0), _1(_1), Disabled } };\n    ((_ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2> { _0(_0), _1(_1), _2(_2), Disabled } };\n    ((_ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3> { _0(_0), _1(_1), _2(_2), _3(_3), Disabled } };\n    ((_ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), Disabled } };\n    ((_ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), Disabled } };\n    ((_ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), Disabled } };\n    ((_ _ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), Disabled } };\n    ((_ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), _11(_11), Disabled } };\n}\n");
