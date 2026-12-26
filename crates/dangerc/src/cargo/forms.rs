@@ -235,7 +235,7 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     let has_borrow = text.contains("Borrow");
     let has_ellipsis = text.contains("...");
     let has_box_self = text.contains("Box<Self>");
-    let has_pin_box_dyn = text.contains("Box<dyn ") && text.contains("Pin<");
+    let has_pin_box_dyn = text.contains("for Pin<") && text.contains("DerefMut");
     let has_box_dyn_trait = text.contains("Box<dyn ") && text.contains("trait ");
     let has_box_unsized_impl = has_sized && text.contains("for Box<");
     let has_cow_unsized_from = has_sized
@@ -2940,10 +2940,7 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
             continue;
         }
         let trait_name = tokens.slice(trait_start, trait_start);
-        if !text.contains(&format!("Box<dyn {trait_name}")) {
-            i += 1;
-            continue;
-        }
+        let has_box_dyn = text.contains(&format!("Box<dyn {trait_name}"));
         // Expect `for Pin<P>`
         let self_start = for_kw + 1;
         if !tokens.is_ident(self_start, "Pin")
@@ -3009,9 +3006,16 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
             }
             dyn_args.push('>');
         }
-        let companion = format!(
-            "\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + Sync + '__dg>> {{{body}}}"
-        );
+        let mut companion = String::new();
+        if has_box_dyn {
+            companion.push_str(&format!(
+                "\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + Sync + '__dg>> {{{body}}}"
+            ));
+        }
+        let ref_gen_params = format!("'__dg_ref, {gen_params}");
+        companion.push_str(&format!(
+            "\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + '__dg)> {{{body}}}\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + Send + '__dg)> {{{body}}}\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + Send + Sync + '__dg)> {{{body}}}"
+        ));
         let insert_at = tokens.list[body_close].end;
         edits.push((insert_at, insert_at, companion));
         i = body_close + 1;
@@ -4132,5 +4136,26 @@ where
         assert!(cow_out.contains("D: Buf + From<&'static str> + From<String>"), "{cow_out}");
         assert!(cow_out.contains("impl<D> From<Cow<'static, [u8]>> for Full<D>"), "{cow_out}");
         assert!(cow_out.contains("D: Buf + From<&'static [u8]> + From<Vec<u8>>"), "{cow_out}");
+
+        let pin_input = r#"
+impl<P> AsyncRead for Pin<P>
+where
+    P: DerefMut + Unpin,
+    P::Target: AsyncRead,
+{
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<Result<usize>> {
+        self.get_mut().as_mut().poll_read(cx, buf)
+    }
+}
+"#;
+        let pin_out = rewrite_unsized_ref_wrappers(pin_input.to_string()).unwrap();
+        assert!(
+            pin_out.contains("impl<'__dg_ref, '__dg> AsyncRead for Pin<&'__dg_ref mut (dyn AsyncRead + '__dg)>"),
+            "{pin_out}"
+        );
+        assert!(
+            pin_out.contains("impl<'__dg_ref, '__dg> AsyncRead for Pin<&'__dg_ref mut (dyn AsyncRead + Send + '__dg)>"),
+            "{pin_out}"
+        );
     }
 }

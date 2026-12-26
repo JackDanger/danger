@@ -1863,12 +1863,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "self.with_inner(|inner| inner.dns_resolver(resolver as Arc<dyn Resolve>))",
                 );
             }
-            if out.contains("wait::timeout(self.body_mut().read(buf), timeout)") {
-                out = out.replace(
-                    "wait::timeout(self.body_mut().read(buf), timeout)",
-                    "wait::timeout(futures_util::future::poll_fn(|cx| futures_util::io::AsyncRead::poll_read(self.body_mut(), cx, buf)), timeout)",
-                );
-            }
             if out.contains("impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}") {
                 out = out.replace(
                     "impl<R> IntoResolve for Arc<R>\nwhere\n    R: Resolve + 'static,\n{\n    fn into_resolve(self) -> Arc<dyn Resolve> {\n        self\n    }\n}",
