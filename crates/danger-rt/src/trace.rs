@@ -168,20 +168,8 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
                 Some("This trace is inconclusive, not a pass: the observed run stepped outside the model's declared bounds.".into()),
             );
         }
-        println!(
-            "  {:>3}. {:<14} {}\n         {:<14} -> {}",
-            reported,
-            M::process_name(pid),
-            from_here,
-            "",
-            M::location(&next.state, pid)
-        );
         let after = M::describe(&next.state);
-        for ((key, old), (_, now)) in before.iter().zip(after.iter()) {
-            if old != now && !key.ends_with(".pc") {
-                println!("         {key}: {old} -> {now}");
-            }
-        }
+        crate::check::words::moved(reported, &M::process_name(pid), &from_here, &M::location(&next.state, pid), &before, &after);
         for refinement in M::refinements() {
             if let Err(why) = refinement.check_step(&state, &next.state) {
                 println!(
@@ -203,8 +191,8 @@ pub(super) fn replay_trace<M: Model>(name: &str, path: &Path, _: &Options) -> (V
         let names = unfinished
             .iter()
             .map(|&pid| M::process_name(pid))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>();
+        let names = crate::check::words::listed(&names);
         println!("\nINCONCLUSIVE: the observation ends before the model does");
         println!("  {names} still have steps they have not taken at the end of the trace.");
         println!("  A replay of a partial observation is inconclusive, not a pass.");

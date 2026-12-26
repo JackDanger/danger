@@ -189,7 +189,11 @@ claims
 exclusion  ticket.dg:20
   why: proved for runs of every length, given `overflow`, but `overflow` is not settled
   next: settle `overflow`
+
+RESULT: INCOMPLETE, 1000000 states, 0 of 2 claims settled; `exclusion` proved given `overflow`
 ```
+
+One run goes on [past the first failure](claims.md#after-a-failure), so it can print several traces.
 
 With `--json` the same facts are in `overall` (`settled`, `accepted`, `undecided`, `refused`,
 `broken` or `stale_acceptance`) and `claims[]`:

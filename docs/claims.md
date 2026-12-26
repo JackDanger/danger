@@ -24,9 +24,33 @@ the built-in ones that no declaration asks for: no `panic`, no `overflow`, no `d
 - Proofs that rest on each other settle nothing until something else settles one of them.
 
 The scope of a settled claim is `every` for every value of the params, `model` for the model's
-values, or `constrained` for the states that the model's `constraint`s allow. A proof takes an unlock
-or a send as part of the step before it, so with `--fine` it does not count for a model with locks
-or mailboxes.
+values, or `constrained` for the states that the model's `constraint`s allow. A proof joins an unlock
+or a send to the step before it. `--fine` is there to test that joining, so with it a proof does not count
+for a model with locks or mailboxes: the search has to settle the claim, and otherwise `next` says to check
+again without `--fine`.
+
+## After a failure
+
+The local search does not stop at the first failure. It prints that trace at once and goes on, so that one
+run gives each broken claim its own shortest trace. It ends at twice the states it had at the first failure,
+or at 20,000 if that is more.
+
+- A state that breaks an invariant, or a step that breaks a transition, is an ordinary part of the run. If
+  the search sees every state, the claims that nothing broke are `checked`.
+- A panic or an overflow ends its run. What the program would do next is unknown, so nothing else is
+  settled until it is fixed.
+- An invariant that panics is not asked again. It stays undecided, as does whichever of `panic` and
+  `overflow` is not broken yet.
+- `danger test` stops at the first failure of a case that expects one, and compares that one. The MIR
+  explorer always stops there.
+
+## A search that cannot end
+
+A counter that never stops makes a model endless, and a larger `--max-states` only moves the point where
+the search is cut. A cut search looks at the run to one of its last states. When the search does not get
+wider and a word grows at every point of that run, or a word grows by 256 or more, the claim's reason names
+it, and `next` is a step that ends: `--prove`, then a `constraint` on that word. This is a hint and
+settles nothing.
 
 ## Exit codes
 

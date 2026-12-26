@@ -105,7 +105,7 @@ fn a_full_search_settles_each_claim_and_a_bound_settles_none() {
 }
 
 #[test]
-fn a_failure_leaves_the_other_claims_open() {
+fn a_lost_update_breaks_its_claim_and_no_other() {
     let p = Project::new("failure");
     let source = "shared x: u8 = 0;
 proc w[i in 0..2] { let t: u8 = load x; store x = t + 1; }
@@ -113,9 +113,36 @@ invariant small: x <= 2;
 invariant sum: !(w[0].done() && w[1].done()) || x == 2;
 ";
     let run = p.run(source, &["check", "--json"]);
-    assert_eq!((run.code, run.claim("sum").as_str(), run.claim("small").as_str()), (1, "broken broken", "undecided unchecked"));
+    assert_eq!((run.code, run.claim("sum").as_str(), run.claim("small").as_str()), (1, "broken broken", "settled checked"));
     let accepted = p.run(&format!("{source}accept sum: \"a lost update is fine\";"), &["check", "--json"]);
     assert_eq!((accepted.code, accepted.claim("sum").as_str()), (1, "broken broken"));
+}
+
+#[test]
+fn one_run_finds_every_broken_claim_and_settles_the_rest() {
+    let p = Project::new("several");
+    let source = "shared x: u8 = 0;\nproc w[i in 0..2] { fetch x += 1; }\ninvariant bad: x <= 1;\ninvariant good: x <= 2;\ninvariant later: x != 2;\n";
+    let run = p.run(source, &["check", "--json"]);
+    let claims = ["bad", "good", "later", "panic"].map(|id| run.claim(id));
+    assert_eq!((run.code, claims.each_ref().map(String::as_str)), (1, ["broken broken", "settled checked", "broken broken", "settled checked"]), "{}", run.text);
+    let text = p.run(source, &["check"]);
+    assert_eq!(text.text.matches("Counterexample, 4 steps").count(), 2, "{}", text.text);
+    assert!(text.text.contains("trace: above, from the line \"INVARIANT VIOLATED: `later`\""), "{}", text.text);
+
+    // The failure that an `expect` line names is the first one, as it always was.
+    assert_eq!(p.run(&format!("{source}expect [] => violates bad;"), &["test"]).code, 0);
+    assert_eq!(p.run(&format!("{source}expect [] => violates later;"), &["test"]).code, 1);
+}
+
+#[test]
+fn nothing_is_settled_past_a_step_that_panics() {
+    let p = Project::new("crash");
+    let source = "shared x: u8 = 0;\nproc a { store x = 1; assert!(false); store x = 9; }\ninvariant small: x <= 1;\ninvariant none: x == 0;\nproperty ends: eventually (x == 9);\n";
+    let run = p.run(source, &["check", "--json"]);
+    let claims = ["panic", "small", "none", "ends", "deadlock"].map(|id| run.claim(id));
+    let open = "undecided unchecked";
+    assert_eq!((run.code, claims.each_ref().map(String::as_str)), (1, ["broken broken", open, open, open, open]), "{}", run.text);
+    assert!(run.text.contains("no run was followed past a step that breaks `panic`"), "{}", run.text);
 }
 
 #[test]
@@ -173,6 +200,9 @@ fn a_proof_past_an_endless_search_names_what_is_still_open() {
     assert_eq!((run.claim("exclusion").as_str(), run.claim("overflow").as_str()), ("undecided proved", "undecided unchecked"), "{}", run.text);
     assert!(run.text.contains(r#""given":["overflow"]"#) && run.text.contains(r#""next":"settle `overflow`""#), "{}", run.text);
 
+    let text = p.run(TICKET, &["check", "--prove", "--max-states", "2000"]);
+    assert!(text.text.contains("0 of 5 claims settled; `exclusion` proved given `overflow`"), "{}", text.text);
+
     // An accepted overflow settles nothing that rests on it.
     let accepted = p.run(&format!("{TICKET}accept overflow: \"2^32 tickets\";"), &args);
     assert_eq!((accepted.code, accepted.claim("exclusion").as_str()), (2, "undecided proved"), "{}", accepted.text);
@@ -184,6 +214,29 @@ fn a_proof_past_an_endless_search_names_what_is_still_open() {
         let run = test(&format!("expect [] => {wrong};"));
         assert_eq!(run.code, 2, "{wrong}: {}", run.text);
     }
+}
+
+#[test]
+fn an_endless_search_names_the_word_that_grows_and_a_step_that_ends_it() {
+    let p = Project::new("endless");
+    let cut = p.run(TICKET, &["check", "--json", "--max-states", "2000"]);
+    assert_eq!(cut.code, 2, "{}", cut.text);
+    assert!(cut.text.contains("`next` kept growing, to ") && cut.text.contains(r#""next":"check again with --prove, "#), "{}", cut.text);
+    assert!(!cut.text.contains(r#""next":"check again with --max-states"#), "{}", cut.text);
+    if !live_z3() {
+        return;
+    }
+    let proved = p.run(TICKET, &["check", "--json", "--prove", "--max-states", "2000"]);
+    let constraint = proved.text.split(r#""next":"add `"#).nth(1).unwrap_or_else(|| panic!("{}", proved.text)).split('`').next().unwrap();
+    let bounded = TICKET.replace("N = 2;", &format!("N = 2; {constraint}"));
+    let ended = p.run(&bounded, &["check", "--json", "--prove"]);
+    assert_eq!((ended.code, ended.claim("exclusion").as_str()), (0, "settled proved"), "{constraint}: {}", ended.text);
+    assert!(ended.text.contains(r#""scope":"constrained""#) && !ended.text.contains(r#""scope":"every""#), "{}", ended.text);
+
+    // The prover's stuck step says more than the search that was cut short.
+    let false_claim = TICKET.replace("invariant exclusion", "invariant close: next <= serving + 1;\ninvariant exclusion").replace("N = 2;", "N = 1;");
+    let stuck = p.run(&false_claim, &["check", "--json", "--prove", "--max-states", "2000"]);
+    assert_eq!(stuck.claim("close"), "undecided unproved", "{}", stuck.text);
 }
 
 #[test]
@@ -210,7 +263,9 @@ fn a_proof_of_coarse_steps_does_not_count_for_fine_ones() {
     let source = "shared m: Mutex<u32> = 0;\nshared busy: u32 = 0;\nproc w[i in 0..2] { loop { lock g = m { store busy = 1; store busy = 0; } } }\ninvariant ok: busy <= 1;\n";
     assert_eq!(p.run(source, &["check", "--json", "--prove"]).claim("ok"), "settled proved");
     assert_eq!(p.run(source, &["check", "--json", "--prove", "--fine"]).claim("ok"), "settled checked");
-    assert_eq!(p.run(source, &["check", "--json", "--prove", "--fine", "--max-states", "2"]).claim("ok"), "undecided unchecked");
+    let cut = p.run(source, &["check", "--json", "--prove", "--fine", "--max-states", "2"]);
+    assert_eq!(cut.claim("ok"), "undecided unchecked");
+    assert!(cut.text.contains("--fine tests that joining") && cut.text.contains(r#""next":"check again with --prove but without --fine, "#), "{}", cut.text);
 }
 
 #[test]

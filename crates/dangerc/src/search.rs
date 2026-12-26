@@ -114,6 +114,10 @@ pub(crate) fn local(
     if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
         cmd.arg("--fine");
     }
+    // An expected failure is one failure, so there is nothing to find past it.
+    if !matches!(case.expected, Verdict::Pass | Verdict::Proved { .. }) && inv.trace.is_none() {
+        cmd.arg("--first-failure");
+    }
     if let Some(spec) = &case.spec {
         cmd.env("DANGER_SPEC", spec);
     }

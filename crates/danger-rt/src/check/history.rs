@@ -267,6 +267,20 @@ impl History {
         Ok(())
     }
 
+    /// The process and choice of each step from the initial state to a kept one.
+    #[inline(never)]
+    pub fn moves(&self, mut at: usize) -> io::Result<Vec<(usize, usize)>> {
+        let mut path = Vec::new();
+        while at != 0 {
+            let record = self.record(at)?;
+            path.try_reserve(1).map_err(io::Error::other)?;
+            path.push((record.pid as usize, record.choice));
+            at = record.parent;
+        }
+        path.reverse();
+        Ok(path)
+    }
+
     pub fn push(&mut self, hash: u64, hash2: u64, parent: usize, pid: usize, choice: usize) -> io::Result<usize> {
         let id = self.len();
         if id == ROOT {

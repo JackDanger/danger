@@ -48,8 +48,10 @@ In a Rust checkout, run `danger` to see the available checks. A bare `danger che
 danger check src/queue.dg --json | jq '.claims[] | select(.outcome != "settled") | {id, outcome, file, line, reason, next}'
 ```
 
-- If the search does not end, make the `model` smaller or use `--prove`, which can settle a claim for every
-  number of steps. Never read `undecided` as a pass.
+- One run lists every broken claim it can find, each with its own trace. Fix `panic` and `overflow` first:
+  nothing else is settled while a run ends in one.
+- If the search does not end, use `--prove`, which can settle a claim for every number of steps. When the
+  reason says that a word `kept growing`, do not raise `--max-states`. Never read `undecided` as a pass.
 - `stuck` is a step that a proof could not rule out. The program may never take it, so do not "fix" it.
   State the fact that rules it out as `lemma NAME: ..;`. If you believe that a run does reach it, shrink the
   model until the search finds the run.

@@ -226,12 +226,24 @@ pub struct Answers {
     pub cut: u64,
     /// The search ended at a bound on its states, so a longer one could say more.
     pub stopped: bool,
+    /// Why a longer search may never end either.
+    pub growing: Option<Growing>,
+}
+
+/// A word of the state that kept growing for as long as the search ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Growing {
+    pub word: String,
+    /// How far it came, for a number.
+    pub to: String,
+    /// What a `constraint` can say to stop it.
+    pub constraint: Option<String>,
 }
 
 /// The variable that names the file in which a checker process leaves its [`Answers`].
 pub const ANSWERS: &str = "DANGER_CLAIMS";
 const ELSEWHERE: &str = "elsewhere";
-const HEADER: &str = "danger claims 1";
+const HEADER: &str = "danger claims 2";
 
 impl Kind {
     pub const ALL: [Kind; 8] = [
@@ -289,7 +301,17 @@ impl Answers {
     /// whole one.
     pub fn encode(&self) -> String {
         let states = self.states.map_or_else(|| "-".to_owned(), |n| n.to_string());
-        let mut out = format!("{HEADER}\n{states}\t{}\t{}\t{}\n", self.cut, self.stopped, optional(self.refused.as_deref()));
+        let growing = self.growing.as_ref();
+        let run = [
+            states,
+            self.cut.to_string(),
+            self.stopped.to_string(),
+            optional(self.refused.as_deref()),
+            optional(growing.map(|g| g.word.as_str())),
+            escape(growing.map_or("", |g| &g.to)),
+            optional(growing.and_then(|g| g.constraint.as_deref())),
+        ];
+        let mut out = format!("{HEADER}\n{}\n", run.join("\t"));
         for c in &self.claims {
             let (scope, given, evidence) = match &c.status {
                 Status::Proved { scope, given } => {
@@ -327,13 +349,15 @@ impl Answers {
             return None;
         }
         let run: Vec<&str> = lines.next()?.split('\t').collect();
-        let [states, cut, stopped, refused] = run[..] else { return None };
+        let [states, cut, stopped, refused, word, to, constraint] = run[..] else { return None };
+        let (to, constraint) = (unescape(to)?, read_optional(constraint)?);
         let mut out = Answers {
             claims: Vec::new(),
             refused: read_optional(refused)?,
             states: if states == "-" { None } else { Some(states.parse().ok()?) },
             cut: cut.parse().ok()?,
             stopped: stopped.parse().ok()?,
+            growing: read_optional(word)?.map(|word| Growing { word, to, constraint }),
         };
         for line in lines.by_ref() {
             if let Some(count) = line.strip_prefix("end ") {
@@ -391,6 +415,7 @@ mod tests {
             states: Some(12),
             cut: 3,
             stopped: true,
+            growing: Some(Growing { word: "a\tb".into(), to: "7".into(), constraint: Some("x < 7".into()) }),
         };
         let text = whole.encode();
         assert_eq!(Answers::decode(&text), Some(whole));

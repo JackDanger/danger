@@ -203,7 +203,7 @@ impl Outcome {
         let Some(report) = &output.report else { return outcome };
         let overall = report.overall();
         outcome.code = overall.code();
-        outcome.states = outcome.states.or(report.states());
+        outcome.states = report.states().or(outcome.states);
         outcome.claims = Some(report.json());
         (outcome.status, outcome.verdict) = match overall {
             Overall::Settled | Overall::Accepted => ("pass", Some(Verdict::Pass)),

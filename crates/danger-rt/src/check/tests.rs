@@ -407,3 +407,283 @@ fn relabelings_are_distinct_and_unlike_starts_are_left_alone() {
     }
     assert!(Symmetry::of::<Slots<true>>().is_none());
 }
+
+/// What a process may do at a node, for each choice it has there.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    To(usize),
+    Panics,
+    Overflows,
+    Waits,
+}
+
+const NODES: usize = 9;
+
+/// Two processes that share one place in a random graph.
+#[derive(Clone, Default)]
+struct Maze {
+    ways: Vec<[Vec<Way>; 2]>,
+    /// Where each of two invariants is false, and where each panics.
+    wrong: [Vec<usize>; 2],
+    raises: [Vec<usize>; 2],
+    /// The steps that a transition predicate rejects.
+    rejects: Vec<(usize, usize)>,
+    leaks: Vec<usize>,
+}
+
+thread_local! {
+    static MAZE: RefCell<Maze> = RefCell::default();
+}
+
+impl Maze {
+    fn random(seed: u64) -> Self {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        let mut maze = Maze::default();
+        for _ in 0..NODES {
+            maze.ways.push([0, 1].map(|_| {
+                (0..1 + below(3))
+                    .map(|_| match below(24) {
+                        0 => Way::Panics,
+                        1 => Way::Overflows,
+                        2..=9 => Way::Waits,
+                        _ => Way::To(below(NODES)),
+                    })
+                    .collect()
+            }));
+        }
+        for k in 0..2 {
+            maze.wrong[k] = (0..below(3)).map(|_| below(NODES)).collect();
+            maze.raises[k] = (0..below(8) / 6).map(|_| below(NODES)).collect();
+        }
+        maze.rejects = (0..below(4)).map(|_| (below(NODES), below(NODES))).collect();
+        maze.leaks = (0..below(3)).map(|_| below(NODES)).collect();
+        maze
+    }
+
+    fn holds(&self, k: usize, at: usize) -> bool {
+        assert!(!self.raises[k].contains(&at), "raised");
+        !self.wrong[k].contains(&at)
+    }
+
+    /// The fewest steps after which each claim breaks, found by asking about every node and step.
+    fn breaks(&self) -> HashMap<&'static str, usize> {
+        let mut far = HashMap::from([(0, 0)]);
+        let mut queue = VecDeque::from([0]);
+        let mut out = HashMap::new();
+        let mut note = |id, steps: usize| {
+            let least = out.entry(id).or_insert(steps);
+            *least = steps.min(*least);
+        };
+        while let Some(at) = queue.pop_front() {
+            let steps = far[&at];
+            for (k, id) in ["first", "second"].into_iter().enumerate() {
+                if self.raises[k].contains(&at) {
+                    note("panic", steps);
+                } else if self.wrong[k].contains(&at) {
+                    note(id, steps);
+                }
+            }
+            let ways: Vec<Way> = self.ways[at].iter().flatten().copied().collect();
+            for way in &ways {
+                match way {
+                    Way::To(next) => {
+                        if self.rejects.contains(&(at, *next)) {
+                            note("moves", steps + 1);
+                        }
+                        far.entry(*next).or_insert_with(|| {
+                            queue.push_back(*next);
+                            steps + 1
+                        });
+                    }
+                    Way::Panics => note("panic", steps + 1),
+                    Way::Overflows => note("overflow", steps + 1),
+                    Way::Waits => {}
+                }
+            }
+            if ways.iter().all(|w| *w == Way::Waits) {
+                note("deadlock", steps);
+                if self.leaks.contains(&at) {
+                    note("leak", steps);
+                }
+            }
+        }
+        out
+    }
+}
+
+struct Lost;
+impl Model for Lost {
+    type State = usize;
+    fn init() -> usize { 0 }
+    fn processes(_: &usize) -> usize { 2 }
+    fn process_name(pid: usize) -> String { format!("p{pid}") }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_done(_: &usize, _: usize) -> bool { false }
+    fn step(s: &mut usize, pid: usize, oracle: &mut Oracle) -> Status {
+        let way = MAZE.with_borrow(|m| m.ways[*s][pid][oracle.choose(m.ways[*s][pid].len())]);
+        match way {
+            Way::To(next) => *s = next,
+            Way::Panics => panic!("lost"),
+            Way::Overflows => panic!("attempt to add with overflow"),
+            Way::Waits => return Status::Blocked,
+        }
+        Status::Ran
+    }
+    fn location(_: &usize, _: usize) -> String { "line 3: go".into() }
+    fn describe(s: &usize) -> Vec<(String, String)> { vec![("at".into(), s.to_string())] }
+    fn invariants() -> Vec<Invariant<usize>> {
+        let ask = |k: usize| move |s: &usize| MAZE.with_borrow(|m| m.holds(k, *s));
+        vec![Invariant { name: "first".into(), holds: Box::new(ask(0)) }, Invariant { name: "second".into(), holds: Box::new(ask(1)) }]
+    }
+    fn properties() -> Vec<LeadsTo<usize>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<usize>>> {
+        let holds = |a: &usize, b: &usize| MAZE.with_borrow(|m| !m.rejects.contains(&(*a, *b)));
+        vec![Box::new(Transition { name: "moves".into(), holds: Box::new(holds) })]
+    }
+    fn leaked(s: &usize) -> Option<String> { MAZE.with_borrow(|m| m.leaks.contains(s)).then(|| "a message".into()) }
+}
+
+fn lost(options: &Options) -> (Verdict, Answers) {
+    let history = History::with_settings(8, std::path::PathBuf::new(), 0);
+    let mut ex = Explorer::<Lost>::new("lost", options, history);
+    let verdict = ex.run(options).unwrap();
+    let answers = answers::<Lost>(&verdict, ex.found.take(), ex.history.len(), options);
+    (verdict, answers)
+}
+
+/// Runs an assertion whose failure the checker's own panic hook would keep quiet.
+fn aloud(body: impl FnOnce()) {
+    silence_panics();
+    if catch_unwind(AssertUnwindSafe(body)).is_err() {
+        println!("FAILED: {}", PANIC_MESSAGE.take().unwrap_or_default());
+        panic!("see the line that starts with FAILED");
+    }
+}
+
+#[test]
+fn one_search_finds_every_broken_claim_with_its_shortest_run_and_settles_no_other() {
+    aloud(|| {
+        let (mut several, mut checked) = (0, 0);
+        for seed in 1..=3000 {
+            let maze = Maze::random(seed);
+            let breaks = maze.breaks();
+            let crashes = maze.ways.iter().flatten().flatten().any(|w| matches!(w, Way::Panics | Way::Overflows));
+            let raises = maze.raises.iter().any(|r| !r.is_empty());
+            MAZE.set(maze);
+            let (verdict, all) = lost(&Options::default());
+            assert_eq!(matches!(verdict, Verdict::Fail), !breaks.is_empty(), "{seed}");
+            several += usize::from(breaks.len() > 1);
+            for claim in &all.claims {
+                match (&claim.status, breaks.get(claim.id.as_str())) {
+                    (Answer::Broken { trace: Some(trace) }, Some(steps)) => {
+                        // The step that panics is told apart from the ones that lead to it.
+                        let shown = steps - usize::from(trace.contains(" panics in its next step"));
+                        assert!(trace.contains(&format!("Counterexample, {shown} step")), "{seed} {} {steps}: {trace}", claim.id);
+                    }
+                    (Answer::Checked { .. }, None) => checked += usize::from(!breaks.is_empty()),
+                    // Nothing is known past a panic.
+                    (Answer::Unchecked, None) => assert!(crashes || raises, "{seed} {}: {}", claim.id, claim.reason),
+                    // An invariant that panicked is asked nothing more, so its other failures wait.
+                    (Answer::Unchecked, Some(_)) => assert!(raises && claim.reason.contains("not asked again"), "{seed} {}", claim.id),
+                    (status, known) => panic!("{seed} {}: {status:?}, {known:?}", claim.id),
+                }
+            }
+        }
+        assert!(several > 300 && checked > 300, "{several} {checked}");
+    });
+}
+
+#[test]
+fn a_search_for_the_first_failure_says_nothing_of_the_other_claims() {
+    aloud(|| {
+        for seed in 1..=300 {
+            let maze = Maze::random(seed);
+            let least = maze.breaks().into_values().min();
+            MAZE.set(maze);
+            let (_, all) = lost(&Options { first_failure: true, ..Options::default() });
+            if least.is_some() {
+                let broken = all.claims.iter().filter(|c| matches!(c.status, Answer::Broken { .. })).count();
+                assert!(broken >= 1 && all.claims.iter().all(|c| !matches!(c.status, Answer::Checked { .. })), "{seed}");
+            }
+        }
+    });
+}
+
+/// Counts up for ever, or to `END`, with a failure at 5.
+struct Climb<const END: usize>;
+impl<const END: usize> Model for Climb<END> {
+    type State = usize;
+    fn init() -> usize { 0 }
+    fn processes(_: &usize) -> usize { 1 }
+    fn process_name(_: usize) -> String { "p".into() }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_done(s: &usize, _: usize) -> bool { *s == END }
+    fn step(s: &mut usize, _: usize, _: &mut Oracle) -> Status {
+        if *s == END { return Status::Done; }
+        *s += 1;
+        Status::Ran
+    }
+    fn location(_: &usize, _: usize) -> String { "line 1: go".into() }
+    fn describe(s: &usize) -> Vec<(String, String)> { vec![("p.k".into(), s.to_string()), ("n".into(), s.to_string())] }
+    fn invariants() -> Vec<Invariant<usize>> { vec![Invariant { name: "low".into(), holds: Box::new(|s| *s != 5) }] }
+    fn properties() -> Vec<LeadsTo<usize>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<usize>>> { Vec::new() }
+}
+
+fn climb<const END: usize>(max_states: usize, fails: bool) -> Answers {
+    let options = Options { max_states, ..Options::default() };
+    let mut ex = Explorer::<Climb<END>>::new("climb", &options, History::new().unwrap());
+    if !fails {
+        ex.invariants.clear();
+    }
+    let verdict = ex.run(&options).unwrap();
+    answers::<Climb<END>>(&verdict, ex.found.take(), ex.history.len(), &options)
+}
+
+#[test]
+fn the_search_past_a_failure_is_bounded_and_then_settles_nothing_else() {
+    let ended = climb::<{ usize::MAX }>(usize::MAX, true);
+    assert_eq!(ended.states, Some(PAST_FAILURE as u64));
+    assert!(matches!(ended.claims[0].status, Answer::Broken { .. }) && ended.growing.is_none());
+    assert!(ended.claims[1..].iter().all(|c| c.status == Answer::Unchecked && c.next == "fix `low`, then check again"));
+    assert_eq!(climb::<{ usize::MAX }>(50, true).states, Some(50));
+    let whole = climb::<100>(usize::MAX, true);
+    assert!(whole.claims[1..].iter().all(|c| matches!(c.status, Answer::Checked { .. })));
+}
+
+#[test]
+fn a_cut_search_names_the_word_that_kept_growing() {
+    let endless = climb::<{ usize::MAX }>(2000, false);
+    let named = Growing { word: "n".into(), to: "1999".into(), constraint: Some("n < 100".into()) };
+    assert_eq!(endless.growing, Some(named));
+    assert!(endless.claims.iter().all(|c| c.status == Answer::Unchecked && c.next.is_empty() && c.reason.contains("`n` kept growing, to 1999")));
+    let short = climb::<{ usize::MAX }>(20, false);
+    assert!(short.growing.is_none() && short.claims[0].next == "check again with --max-states 80");
+}
+
+#[test]
+fn only_a_word_that_moves_one_way_at_every_point_counts() {
+    let run = |words: &[[i64; 5]], steady: bool| {
+        let names = ["a", "w[0].k", "aux c"];
+        let points: Vec<_> = (0..5).map(|at| words.iter().zip(names).map(|(w, n)| (n.to_owned(), w[at].to_string())).collect()).collect();
+        growing(&points, steady).map(|g| (g.word, g.constraint))
+    };
+    assert_eq!(run(&[[0, 9, 3, 12, 20]], true), None);
+    assert_eq!(run(&[[0, 1, 2, 3, 3]], true), None);
+    assert_eq!(run(&[[0, 5, 10, 15, 20]], false), None, "a wide search and a short way");
+    for far in [[0, 500, 900, 1300, 2000], [0, 0, 0, 300, 700], [0, 400, 700, 700, 700]] {
+        assert_eq!(run(&[far], false), Some(("a".into(), Some("a < 100".into()))));
+    }
+    assert_eq!(run(&[[0, 400, 300, 700, 700]], false), None);
+    assert_eq!(run(&[[0, -5, -10, -15, -20]], true), Some(("a".into(), Some("a > -5".into()))));
+    assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20]], true), Some(("w[0].k".into(), None)));
+    assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20], [1, 2, 3, 4, 5]], true), Some(("c".into(), Some("c < 2".into()))));
+}

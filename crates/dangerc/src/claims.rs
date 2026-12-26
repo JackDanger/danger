@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use danger_rt::claims::{Answers, Claim, Claims, Kind, Outcome, Scope, Status};
+use danger_rt::claims::{Answers, Claim, Claims, Growing, Kind, Outcome, Scope, Status};
 
 use crate::ast::{Program, Temporal, Verdict};
 use crate::cli::quoted;
@@ -198,6 +198,9 @@ pub(crate) struct Report {
     proving: bool,
     cut_short: bool,
     states: Option<u64>,
+    growing: Option<Growing>,
+    /// These are a specification's claims, which `--prove` and `accept` do not cover.
+    spec: bool,
 }
 
 /// A claim as a reader sees it: one status, one reason, one thing to do.
@@ -213,7 +216,7 @@ fn listed(ids: &[&str]) -> String {
 impl Report {
     /// The claims of a `.dg` program under one selection, all still open.
     pub(crate) fn of(program: &Program, file: &str, spec: Option<&str>, default: bool) -> Self {
-        let mut report = Report { file: file.to_owned(), default: default && spec.is_none(), ..Report::default() };
+        let mut report = Report { file: file.to_owned(), default: default && spec.is_none(), spec: spec.is_some(), ..Report::default() };
         for mut claim in declared(program, spec) {
             if spec.is_none() {
                 claim.accepted = program.acceptances.iter().find(|a| a.claim == claim.id).map(|a| a.reason.clone());
@@ -241,6 +244,7 @@ impl Report {
         self.refused.clone_from(&answers.refused);
         self.cut_short = answers.stopped;
         self.states = answers.states;
+        self.growing.clone_from(&answers.growing);
         answers.claims.iter().cloned().for_each(|c| self.add(c));
     }
 
@@ -366,10 +370,10 @@ impl Report {
                 if !undecided.is_empty() {
                     claim.reason = undecided.iter().map(|c| c.reason.as_str()).collect::<Vec<_>>().join("; ");
                 }
-                claim.next = undecided.iter().map(|c| c.next.as_str()).find(|n| !n.is_empty()).unwrap_or_default().to_owned();
+                // The prover answers last, and knows better than a search that was cut short.
+                claim.next = undecided.iter().rev().map(|c| c.next.as_str()).find(|n| !n.is_empty()).unwrap_or_default().to_owned();
                 if claim.next.is_empty() {
-                    let retry = if self.proving { "give the params small values in a `model { .. }` block, and check again" } else { "check again with --prove" };
-                    claim.next = retry.into();
+                    claim.next = self.beyond_search();
                 }
             }
             _ => claim.next.clear(),
@@ -378,6 +382,20 @@ impl Report {
             claim.next.clear();
         }
         Row { claim, outcome }
+    }
+
+    /// What to do for a claim that a longer search is no help with.
+    fn beyond_search(&self) -> String {
+        let bound = |g: &Growing| match &g.constraint {
+            Some(c) => format!("add `constraint {c};` to the `model {{ .. }}` block, so that the search ends and settles this within it"),
+            None => format!("give what makes `{}` grow a bound in the `model {{ .. }}` block, and check again", g.word),
+        };
+        match &self.growing {
+            _ if !self.proving && !self.spec => "check again with --prove, which covers runs of every length".into(),
+            Some(g) if self.spec => bound(g),
+            Some(g) => format!("{}, or write `accept CLAIM: \"REASON\";` for a gap that is acceptable", bound(g)),
+            None => "give the params small values in a `model { .. }` block, and check again".into(),
+        }
     }
 
     fn place(&self, line: Option<u32>) -> String {
@@ -420,6 +438,7 @@ impl Report {
                 None => told.push((vec![&row.claim.id], row)),
             }
         }
+        let several = rows.iter().filter(|r| r.outcome == Outcome::Broken).count() > 1;
         for (ids, Row { claim, .. }) in told {
             out.push_str(&format!("\n{}{}\n", ids.join(", "), if ids.len() == 1 { self.place(claim.line) } else { String::new() }));
             out.push_str(&format!("  why: {}\n", claim.reason));
@@ -432,6 +451,9 @@ impl Report {
                 }
                 Status::Unproved { stuck: Some(stuck), .. } => {
                     out.push_str(&format!("  stuck step, which the program may never take, so it is no evidence of a bug:\n{}\n", indented(stuck)));
+                }
+                Status::Broken { trace: Some(trace) } if several => {
+                    out.push_str(&format!("  trace: above, from the line \"{}\"\n", trace.lines().next().unwrap_or_default()));
                 }
                 Status::Broken { trace: Some(_) } => out.push_str("  trace: the counterexample above\n"),
                 _ => {}
@@ -449,13 +471,25 @@ impl Report {
         out
     }
 
-    /// `2 of 5 claims settled`, with the accepted ones.
+    /// `2 of 5 claims settled`, with the accepted ones, and those that wait only for another claim.
     pub(crate) fn tally(&self) -> String {
         let outcomes: Vec<Outcome> = self.order.iter().map(|id| self.claims.outcome(id)).collect();
         let count = |o: Outcome| outcomes.iter().filter(|x| **x == o).count();
         let mut out = format!("{} of {} claims settled", count(Outcome::Settled), outcomes.len());
         if count(Outcome::Accepted) > 0 {
             out.push_str(&format!(", {} accepted", count(Outcome::Accepted)));
+        }
+        let mut waiting: BTreeMap<BTreeSet<String>, Vec<String>> = BTreeMap::new();
+        for Row { claim, .. } in self.rows().into_iter().filter(|r| r.outcome == Outcome::Undecided) {
+            if let Status::Proved { given, .. } = claim.status {
+                waiting.entry(given).or_default().push(claim.id);
+            }
+        }
+        for (given, ids) in waiting {
+            let given: Vec<&str> = given.iter().map(String::as_str).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let what = if ids.len() > 3 { format!("{} claims", ids.len()) } else { listed(&ids) };
+            out.push_str(&format!("; {what} proved given {}", listed(&given)));
         }
         out
     }
