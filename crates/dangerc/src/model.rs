@@ -733,6 +733,7 @@ impl Lowerer<'_> {
                 let code = self.structured(s, true);
                 let assigned = match &s.kind {
                     StmtKind::Let { name, .. } => Some(name.as_str()),
+                    StmtKind::Rust(tokens) if tokens.get(1).is_some_and(|t| t.is("=")) => Some(tokens[0].text.as_str()),
                     _ => None,
                 };
                 let resets = self.reset_temporaries(&code, assigned);

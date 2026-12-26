@@ -281,3 +281,79 @@ fn a_suggested_claim_never_takes_a_name_that_the_file_uses() {
     let (_, text) = suite.audit(&format!("{COUNTER}invariant suggested_1: count <= 2;\nexpect [] => pass;\n"), &[]);
     assert!(text.contains("add `invariant suggested_2: "), "{text}");
 }
+
+/// Adds the first line that an audit suggests, where it says to, and audits again.
+fn closed(suite: &Suite, model: &str) -> (i32, String, String) {
+    let (_, text) = suite.audit(model, &[]);
+    let line = text.split("next: add `").nth(1).and_then(|t| t.split('`').next()).unwrap_or_else(|| panic!("{text}")).to_string();
+    assert!(line.starts_with("invariant "), "{line}");
+    let (code, text) = suite.audit(&format!("{model}{line}\n"), &[]);
+    (code, line, text)
+}
+
+#[test]
+fn two_processes_that_never_knew_this_together_show_the_break() {
+    let suite = Suite::new("together");
+    let twice = "shared x: u8 = 0;\nproc a[i in 0..2] { let r = cas x: 0 => 1; }\ninvariant n: x <= 1;\ninvariant e: !(a[0].done() && a[1].done()) || x == 1;\nexpect [] => pass;\n";
+    let tickets = "shared next: u8 = 0;\nproc a[i in 0..2] { let t: u8 = fetch next += 1; }\ninvariant e: next <= 2;\nexpect [] => pass;\n";
+    let slots = "shared head: u8 = 0;\nshared slot: [u8; 3] = [5, 6, 7];\nproc a[i in 0..2] {\n    let mut got: Option<u8> = None;\n    let h: u8 = load head;\n    let won = cas head: h => h + 1;\n    if won.is_ok() { got = Some(load slot[h as usize]); }\n}\nexpect [] => pass;\n";
+    let leaders = "#[derive(Clone, Copy)]\nenum Role { Candidate, Leader, Follower }\nshared term: u8 = 0;\nproc a[i in 0..3] {\n    let mut role: Role = Role::Candidate;\n    if (cas term: 0 => i as u8 + 1).is_ok() { role = Role::Leader; } else { role = Role::Follower; }\n    label settled;\n}\nexpect [] => pass;\n";
+    let cases = [
+        (twice, "break_a_split_x", "a[0].r = Ok(0) and a[1].r = Ok(0), never seen together", "!(a[0].r.is_ok() && a[1].r.is_ok())"),
+        (tickets, "break_a_split_next", "a[0].t = 0 and a[1].t = 0, never seen together", "a[0].t != a[1].t"),
+        (slots, "break_a_split_head", "a[0].h = 0 and a[1].h = 0, never seen together", "a[0].got != a[1].got"),
+        (leaders, "break_a_split_term", "role = Leader, never seen together", "i == j || !(matches!(a[i].role, Role::Leader) && matches!(a[j].role, Role::Leader))"),
+    ];
+    for (model, id, differs, claim) in cases {
+        let (code, text) = suite.audit(model, &["--json"]);
+        assert_eq!((code, status(&text, id).as_str()), (2, "unnoticed"), "{text}");
+        assert!(text.contains(differs), "{differs} is not in {text}");
+        let (_, line, text) = closed(&suite, model);
+        assert!(line.contains(claim), "{line}");
+        assert!(!text.contains(&format!("  {id} ")), "{line} leaves {text}");
+    }
+    let (code, _, text) = closed(&suite, twice);
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn a_group_of_three_is_compared_as_a_whole() {
+    let suite = Suite::new("three");
+    let model = "shared turn: u8 = 0;\nproc a[i in 0..3] { let w: u8 = swap turn = 1; }\ninvariant ends: !a[0].done() || turn == 1;\ninvariant two: forall i in 0..3 { forall j in 0..3 { i == j || !a[i].done() || !a[j].done() || a[i].w + a[j].w >= 1 } };\ninvariant more: forall i in 0..3 { !a[i].done() || turn == 1 };\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(model, &["--json"]);
+    assert_eq!(status(&text, "break_a_split_turn"), "noticed", "{text}");
+    let lost = "shared turn: u8 = 0;\nproc a[i in 0..3] { let won: bool = (cas turn: 0 => 1).is_ok(); }\ninvariant one: forall i in 0..3 { forall j in 0..3 { i == j || !(a[i].won && a[j].won) } };\nproc b { cas turn: 5 => 1; }\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(lost, &["--json"]);
+    assert_eq!(status(&text, "break_b_split_turn"), "same", "{text}");
+    assert_eq!(status(&text, "break_b_unchecked_turn"), "unnoticed", "{text}");
+    assert!(text.contains("!(a[1].won) && !(a[2].won)") && text.contains("a[0].won"), "{text}");
+}
+
+#[test]
+fn processes_that_never_end_and_have_no_label_are_compared_too() {
+    let suite = Suite::new("endless");
+    let model = "shared m: u8 = 0;\nproc a[i in 0..2] daemon { loop { let t: u8 = swap m = 1; load m; if t == 0 { store m = 0; } } }\ninvariant n: m <= 1;\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(model, &["--json"]);
+    assert_eq!((code, status(&text, "break_a_split_m").as_str()), (2, "unnoticed"), "{text}");
+    assert!(text.contains("a[0].t = 0 and a[1].t = 0, never seen together"), "{text}");
+}
+
+#[test]
+fn a_new_combination_of_positions_alone_shows_nothing() {
+    let suite = Suite::new("positions");
+    let model = "shared x: u8 = 0;\nshared y: u8 = 0;\nproc a { let one: u8 = 1; store x = 1; label half; store y = 1; label whole; }\nproc b { let two: u8 = 2; load y until |v| v == 1; label seen; }\ninvariant order: y <= x;\ninvariant waits: !b[0].at(seen) || y == 1;\ninvariant ends: !a[0].done() || (x == 1 && y == 1);\ninvariant late: !b[0].done() || y == 1;\ninvariant half: !a[0].at(half) || x == 1;\ninvariant whole: !a[0].at(whole) || y == 1;\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(model, &["--json"]);
+    assert!(!text.contains("never seen together"), "{text}");
+    let swapped = "shared x: u8 = 0;\nshared y: u8 = 0;\nproc a { let r: u8 = 3; load x; load y; label mid; }\nproc b { let q: u8 = 4; label mid; }\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(swapped, &["--json"]);
+    assert_eq!(code, 0, "{text}");
+}
+
+#[test]
+fn half_a_step_inside_an_expression_keeps_its_answer() {
+    let suite = Suite::new("half");
+    let model = "shared x: u8 = 0;\naux wins: u8 = 0;\nproc a[i in 0..2] { if (cas x: 0 => 1).is_ok() { aux { wins += 1; } } }\ninvariant ends: !(a[0].done() && a[1].done()) || wins >= 1;\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(model, &["--json"]);
+    assert_eq!(status(&text, "break_a_split_x"), "unnoticed", "{text}");
+    assert!(text.contains("wins = 2"), "{text}");
+}

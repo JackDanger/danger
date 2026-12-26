@@ -79,9 +79,13 @@ A break is unnoticed only if the broken program does at least one of these:
   `lock` region that looks at it. It does not matter whether the program goes on to use the value.
 - A process reaches a position with a value in a local, or a combination of values, that it never had
   there.
+- Two processes, or all of them, have values in their locals that they never had at the same time
+  where they stand. Two takers of one slot, two leaders and two equal tickets are found this way,
+  though each process alone looks as it did before. If the processes never stood at those places
+  together, this is not counted.
 - Two processes are at a label of the same name at once, and never were before. Name the label of a
   region that excludes others the same in every process.
-- The run ends with shared or `aux` state it never ended with.
+- The run ends with shared or `aux` state, or with locals, that it never ended with.
 - A process can stay unfinished, or away from a label, forever, where every fair run used to bring
   it there.
 
@@ -95,7 +99,9 @@ The comparison is approximate in these ways:
 - States are compared by 64-bit hashes. A collision could hide a difference. It cannot invent one.
 - A break that only changes the order of steps, with every value, label and end as before, is the
   same.
-- A lost end is found only in a program that ends.
+- A lost end is found only in a program that ends, and only by its shared state.
+- With four or more processes, two of them and all of them are compared, but not groups of three.
+- An unlock that a process has yet to do is not among the values it has.
 
 ## Memory orderings
 

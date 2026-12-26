@@ -31,6 +31,10 @@ const PINNED: i64 = 40;
 const PINNED_FACTS: usize = 6;
 /// How much a rule gains by naming a value that the difference was explained with.
 const NAMED: i64 = 4;
+/// How much more it gains by naming such values of two processes, when the difference lies between
+/// them, and what it pays for saying only that two answers or choices are not the same.
+const BETWEEN: i64 = 6;
+const VAGUE: i64 = 6;
 /// How much more it gains by saying what that value is, which rules out more than what it is not.
 const EXACT: i64 = 2;
 
@@ -41,6 +45,7 @@ enum Atom {
     AtLeast(usize, i64),
     Same(usize, usize),
     Below(usize, usize),
+    Apart(usize, usize),
 }
 
 /// Whenever every fact of `when` holds, so does `then`. Without a `then` they never all hold.
@@ -58,6 +63,7 @@ impl Atom {
             Atom::AtLeast(c, v) => row[c] >= v,
             Atom::Same(c, d) => row[c] == row[d],
             Atom::Below(c, d) => row[c] <= row[d],
+            Atom::Apart(c, d) => row[c] != row[d],
         }
     }
 
@@ -68,13 +74,14 @@ impl Atom {
             Atom::AtLeast(c, v) => Atom::AtLeast(to(c)?, v),
             Atom::Same(c, d) => Atom::Same(to(c)?, to(d)?),
             Atom::Below(c, d) => Atom::Below(to(c)?, to(d)?),
+            Atom::Apart(c, d) => Atom::Apart(to(c)?, to(d)?),
         })
     }
 
     fn cells(self) -> Vec<usize> {
         match self {
             Atom::Is(c, _) | Atom::AtMost(c, _) | Atom::AtLeast(c, _) => vec![c],
-            Atom::Same(c, d) | Atom::Below(c, d) => vec![c, d],
+            Atom::Same(c, d) | Atom::Below(c, d) | Atom::Apart(c, d) => vec![c, d],
         }
     }
 }
@@ -137,7 +144,7 @@ pub(super) fn claims<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Ga
     let kept: Vec<usize> = (0..all).filter(|&k| buffer[k] != OPAQUE && every[k].nameable).collect();
     let mut cells: Vec<Cell> = kept.iter().map(|&k| every[k].clone()).collect();
     let finished = cells.len();
-    cells.push(Cell { nameable: true, expr: finished_expr::<M>(original.processes), ty: "bool", member: None, element: None, what: What::Done });
+    cells.push(Cell { nameable: true, expr: finished_expr::<M>(original.processes), ty: "bool", of: String::new(), coded: false, member: None, element: None, what: What::Done });
     let stride = (original.states.len() * cells.len()).div_ceil(TABLE).max(1);
     let mut rows = Vec::new();
     for s in original.states.iter().step_by(stride) {
@@ -265,6 +272,8 @@ impl Table {
             let mut rules = self.against(&broken[t * width..(t + 1) * width]);
             for (cost, rule) in &mut rules {
                 *cost -= if rule.cells().iter().any(|c| named.contains(c)) { NAMED } else { 0 };
+                let owners: HashSet<_> = rule.cells().iter().filter(|c| named.contains(c)).filter_map(|&c| self.cells[c].member).collect();
+                *cost -= if owners.len() > 1 { BETWEEN } else { 0 };
                 *cost -= if matches!(rule.then, Some(Atom::Is(c, _)) if named.contains(&c)) { EXACT } else { 0 };
             }
             rules.sort_by_key(|(cost, _)| *cost);
@@ -282,7 +291,7 @@ impl Table {
     /// The fewest facts of one broken state that the original never has together, or what the last
     /// of them always is there when the others hold.
     fn pinned(&self, target: &[i64], named: &[usize]) -> Option<Rule> {
-        let holds = |c: usize| target.get(c).is_some_and(|&v| v != OPAQUE && (v == 1 || matches!(self.cells[c].what, What::Shared | What::Aux | What::Local)));
+        let holds = |c: usize| target.get(c).is_some_and(|&v| v != OPAQUE && !self.cells[c].coded && (v == 1 || matches!(self.cells[c].what, What::Shared | What::Aux | What::Local)));
         let mut when: Vec<(usize, i64)> = (0..self.width()).filter(|&c| holds(c)).map(|c| (c, target[c])).collect();
         if !self.everywhere(&Rule { when: when.clone(), then: None }) {
             return None;
@@ -329,7 +338,7 @@ impl Table {
         let mut found = Vec::new();
         let numeric = |c: usize| matches!(self.cells[c].what, What::Shared | What::Aux | What::Local);
         let mut facts: Vec<(usize, i64)> = (0..self.width())
-            .filter(|&c| target[c] != OPAQUE && if numeric(c) { self.few[c] } else { target[c] == 1 })
+            .filter(|&c| target[c] != OPAQUE && !self.cells[c].coded && if numeric(c) { self.few[c] } else { target[c] == 1 })
             .map(|c| (c, target[c]))
             .collect();
         facts.sort_by_key(|&(c, v)| (if c == self.finished { -1 } else { self.cost(c) + Self::constant(v) }, c));
@@ -360,6 +369,7 @@ impl Table {
         }
 
         let values: Vec<usize> = (0..self.width()).filter(|&c| numeric(c) && target[c] != OPAQUE).collect();
+        let whole = |c: usize| self.cells[c].expr == self.cells[c].of;
         let mut pairs: Vec<Atom> = Vec::new();
         for &c in &values {
             for &d in &values {
@@ -367,22 +377,30 @@ impl Table {
                 if alike && target[c] != target[d] && c < d {
                     pairs.push(Atom::Same(c, d));
                 }
-                if alike && target[c] > target[d] {
+                if alike && !self.cells[c].coded && target[c] > target[d] {
                     pairs.push(Atom::Below(c, d));
+                }
+                let others = self.cells[c].member.zip(self.cells[d].member).is_some_and(|(a, b)| a != b);
+                if alike && c < d && others && whole(c) && whole(d) && target[c] == target[d] {
+                    pairs.push(Atom::Apart(c, d));
                 }
             }
         }
         pairs.sort_by_key(|a| a.cells().iter().map(|&c| self.cost(c)).sum::<i64>());
         pairs.truncate(PAIRS);
-        let guards = std::iter::once(None).chain((0..facts.len().min(GUARDS)).map(Some));
+        let stands = |g: usize| self.cells[facts[g].0].member.filter(|_| !numeric(facts[g].0));
+        let singles = facts.len().min(GUARDS);
+        let two = (0..facts.len()).flat_map(|a| (a + 1..facts.len()).map(move |b| [a, b]));
+        let two = two.filter(|[a, b]| stands(*a).zip(stands(*b)).is_some_and(|(a, b)| a != b)).take(GUARDS);
+        let guards = std::iter::once(Vec::new()).chain((0..singles).map(|g| vec![g])).chain(two.map(|pair| pair.to_vec()));
         for guard in guards {
-            let when: Vec<(usize, i64)> = guard.map(|g| facts[g]).into_iter().collect();
+            let when: Vec<(usize, i64)> = guard.iter().map(|&g| facts[g]).collect();
             let paid = when.iter().map(|&f| 1 + price(f)).sum::<i64>();
             let mut range: Vec<(i64, i64)> = vec![(i64::MAX, i64::MIN); values.len()];
             let mut alive = pairs.clone();
             let mut any = false;
             for k in 0..self.count {
-                if guard.is_some_and(|g| sets[g][k / 64] & (1 << (k % 64)) == 0) {
+                if guard.iter().any(|&g| sets[g][k / 64] & (1 << (k % 64)) == 0) {
                     continue;
                 }
                 any = true;
@@ -395,7 +413,7 @@ impl Table {
             if !any {
                 continue;
             }
-            for (&(low, high), &c) in range.iter().zip(&values) {
+            for (&(low, high), &c) in range.iter().zip(&values).filter(|(_, &c)| !self.cells[c].coded) {
                 let v = target[c];
                 let (atom, constant) = if low == high && v != low {
                     (Atom::Is(c, low), 1 + Self::constant(low))
@@ -412,7 +430,9 @@ impl Table {
                 let cells = atom.cells();
                 let array = |c: usize| self.cells[c].element.and(self.cells[c].expr.split_once('[')).map(|(name, _)| name);
                 let elements = array(cells[0]).is_some_and(|a| array(cells[1]) == Some(a));
-                let cost = cells.iter().map(|&c| self.cost(c)).sum::<i64>() + if elements { 4 } else { 0 };
+                let twins = self.cells[cells[0]].member.is_some_and(|(_, m)| self.sibling(cells[1], m) == Some(cells[0]));
+                let asked = self.cells[cells[0]].coded && self.cells.iter().any(|c| c.of == self.cells[cells[0]].of && !c.coded);
+                let cost = if asked { VAGUE } else { 0 } + cells.iter().map(|&c| self.cost(c)).sum::<i64>() + if elements || matches!(atom, Atom::Apart(..)) && !twins { 4 } else { 0 };
                 found.push((2 + paid + cost, Rule { when: when.clone(), then: Some(atom) }));
             }
         }
@@ -440,6 +460,33 @@ impl Table {
         (count > 1 && holds).then_some((member, count))
     }
 
+    /// The two members of one process set that the rule speaks of, and how many there are, when it
+    /// holds for each two of more than two.
+    fn for_pairs(&self, rule: &Rule) -> Option<(usize, usize, usize)> {
+        let cells = rule.cells();
+        let mut members: Vec<(usize, usize)> = cells.iter().filter_map(|&c| self.cells[c].member).collect();
+        members.sort_unstable();
+        members.dedup();
+        let [(set, a), (other, b)] = members[..] else { return None };
+        if set != other || cells.iter().any(|&c| self.cells[c].element.is_some()) {
+            return None;
+        }
+        let count = self.cells.iter().filter_map(|c| c.member).filter(|m| m.0 == set).map(|m| m.1 + 1).max()?;
+        let holds = (0..count * count).filter(|k| k / count != k % count).all(|k| {
+            let to = |c: usize| match self.cells[c].member {
+                Some((_, m)) => self.sibling(c, if m == a { k / count } else { k % count }),
+                None => Some(c),
+            };
+            let when: Option<Vec<(usize, i64)>> = rule.when.iter().map(|&(c, v)| Some((to(c)?, v))).collect();
+            let then = match rule.then {
+                Some(atom) => atom.moved(&to).map(Some),
+                None => Some(None),
+            };
+            when.zip(then).is_some_and(|(when, then)| self.everywhere(&Rule { when, then }))
+        });
+        (count > 2 && holds).then_some((a, b, count))
+    }
+
     /// The same local, label or element for member `k`.
     fn sibling(&self, c: usize, k: usize) -> Option<usize> {
         let cell = &self.cells[c];
@@ -452,9 +499,18 @@ impl Table {
     }
 
     fn expr(&self, rule: &Rule) -> String {
+        if let Rule { when, then: Some(Atom::Is(c, 0)) } = rule {
+            if self.cells[*c].ty == "bool" && !when.is_empty() {
+                return self.expr(&Rule { when: when.iter().copied().chain([(*c, 1)]).collect(), then: None });
+            }
+        }
         let all = self.for_all(rule);
+        let pairs = self.for_pairs(rule);
         let name = |c: usize| {
             let cell = &self.cells[c];
+            if let (Some((a, _, _)), Some((_, m))) = (pairs, cell.member) {
+                return cell.expr.replacen(&format!("[{m}]"), if m == a { "[i]" } else { "[j]" }, 1);
+            }
             match all {
                 Some((member, _)) if cell.member.is_some() || cell.element.is_some() => {
                     cell.expr.replacen(&format!("[{member}]"), "[i]", 1)
@@ -483,6 +539,7 @@ impl Table {
             Atom::AtLeast(c, v) => format!("{} >= {}", name(c), value(c, v)),
             Atom::Same(c, d) => format!("{} == {}", name(c), name(d)),
             Atom::Below(c, d) => format!("{} <= {}", name(c), name(d)),
+            Atom::Apart(c, d) => format!("{} != {}", name(c), name(d)),
         });
         let text = match (when.is_empty(), then) {
             (true, Some(then)) => then,
@@ -492,6 +549,9 @@ impl Table {
                 _ => format!("!({})", when.join(" && ")),
             },
         };
+        if let Some((_, _, count)) = pairs {
+            return format!("forall i in 0..{count} {{ forall j in 0..{count} {{ i == j || {text} }} }}");
+        }
         match all {
             Some((_, count)) => format!("forall i in 0..{count} {{ {text} }}"),
             None => text,

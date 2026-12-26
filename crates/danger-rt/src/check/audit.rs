@@ -8,7 +8,8 @@
 //!
 //! A break that no claim notices is a gap if something in the program can tell: a process that
 //! reads what it never read at that step or has values it never had there, two processes at one
-//! label that never were, a different end, or progress that is lost. A load counts whether or not
+//! label that never were or that have values they never had together where they stand, a different end, or progress
+//! that is lost. A load counts whether or not
 //! the program goes on to use its value, because a claim can. Told apart from these are new shared
 //! values that no process ever reads, and breaks that only take ends away or leave other messages
 //! waiting.
@@ -42,14 +43,15 @@ struct Saw {
 /// Characters that a report shows of a value that was read.
 const LONGEST_TEXT: usize = 80;
 
+fn short(text: &str) -> String {
+    if text.chars().count() <= LONGEST_TEXT { text.to_string() } else { text.chars().take(LONGEST_TEXT).chain(" ..".chars()).collect() }
+}
+
 /// Tells the audit that the running step read `value` at the statement `site`.
 pub fn saw<T: Hash + std::fmt::Debug>(site: u64, what: &'static str, value: &T) {
     let hash = hash_of(value);
     TEXTS.with(|texts| {
-        texts.borrow_mut().entry((site, hash)).or_insert_with(|| {
-            let text = format!("{value:?}");
-            if text.chars().count() <= LONGEST_TEXT { text } else { text.chars().take(LONGEST_TEXT).chain(" ..".chars()).collect() }
-        });
+        texts.borrow_mut().entry((site, hash)).or_insert_with(|| short(&format!("{value:?}")));
     });
     SAW.with(|saw| saw.borrow_mut().push(Saw { site, value: hash, what }));
 }
@@ -86,6 +88,10 @@ pub struct Cell {
     pub nameable: bool,
     pub expr: String,
     pub ty: &'static str,
+    /// The whole value this is a part or a question of, and `expr` itself for a whole one.
+    pub of: String,
+    /// Two of these can be compared for equality only, and `values` holds a code for each value.
+    pub coded: bool,
     /// The process set and member whose local, label or end this is.
     pub member: Option<(usize, usize)>,
     /// The element of an array this is.
@@ -102,7 +108,7 @@ pub enum What {
     Done,
 }
 
-/// Stands for a value no claim here can compare.
+/// Stands for a value that a state does not have.
 pub const OPAQUE: i64 = i64::MIN;
 
 pub struct Look<'a, T>(pub &'a T);
@@ -110,19 +116,26 @@ pub struct Look<'a, T>(pub &'a T);
 pub trait Number {
     fn look(&self) -> i64;
     fn ty(&self) -> &'static str;
+    fn coded(&self) -> bool {
+        false
+    }
 }
 
+/// A value that is no number has a code, which is never `OPAQUE`.
 pub trait Anything {
     fn look(&self) -> i64;
     fn ty(&self) -> &'static str;
+    fn coded(&self) -> bool {
+        true
+    }
 }
 
-impl<T> Anything for &Look<'_, T> {
+impl<T: Hash> Anything for &Look<'_, T> {
     fn look(&self) -> i64 {
-        OPAQUE
+        (hash_of(self.0) >> 1) as i64
     }
     fn ty(&self) -> &'static str {
-        ""
+        std::any::type_name::<T>()
     }
 }
 
@@ -153,6 +166,8 @@ pub trait Audited: Model {
     /// a loop it is still in will set again.
     /// `None` inside a broken statement, where the original has no such position.
     fn view<H: Hasher>(s: &Self::State, pid: usize, h: &mut H) -> Option<()>;
+    /// Where the process stands.
+    fn place<H: Hasher>(s: &Self::State, pid: usize, h: &mut H);
     /// The loop that only tries again around the process, or zero.
     fn retry(s: &Self::State, pid: usize) -> u32;
     /// The shared and aux state.
@@ -202,7 +217,13 @@ struct Seen {
     views: HashSet<u64>,
     labels: HashSet<u64>,
     together: HashSet<Together>,
+    /// Where processes stand at once, and what they know there. For two at a time and for all.
+    places: HashSet<u64>,
+    joint: HashSet<u64>,
     ends: HashSet<u64>,
+    /// What all processes know at an end, and the same with the shared state.
+    last: HashSet<u64>,
+    whole: HashSet<u64>,
     memories: HashSet<u64>,
     /// Each process at a label or finished, with its locals and the shared state then.
     beside: HashSet<u64>,
@@ -347,6 +368,36 @@ fn mail_hash<M: Audited>(s: &M::State, processes: usize) -> u64 {
     })
 }
 
+/// What the processes know at an end, alone and with the shared state.
+fn last_hashes<M: Audited>(s: &M::State, processes: usize) -> (u64, u64) {
+    let last = hash_with(7, |h| (0..processes).for_each(|pid| view_hash::<M>(s, pid).hash(h)));
+    (last, hash_with(8, |h| (last, memory_hash::<M>(s)).hash(h)))
+}
+
+/// Where a process stands, and what it knows there.
+#[derive(Clone, Copy)]
+struct Standing {
+    pid: usize,
+    place: u64,
+    view: u64,
+}
+
+fn standing<M: Audited>(s: &M::State, processes: usize) -> Vec<Standing> {
+    let of = |pid| Some(Standing { pid, place: hash_with(9 + pid as u64, |h| M::place(s, pid, h)), view: view_hash::<M>(s, pid)? });
+    (0..processes).filter_map(of).collect()
+}
+
+/// Each two of them, and all of them when there are more. A group that never stood where it stands
+/// now says nothing about what its processes know, because any reordering can bring that about.
+fn groups(all: &[Standing]) -> impl Iterator<Item = (Vec<Standing>, u64, u64)> + '_ {
+    let pairs = (0..all.len()).flat_map(move |a| (a + 1..all.len()).map(move |b| vec![all[a], all[b]]));
+    pairs.chain((all.len() > 2).then(|| all.to_vec())).map(|group| {
+        let hash = |part: fn(&Standing) -> u64| hash_with(group.len() as u64, |h| group.iter().for_each(|one| h.write_u64(part(one))));
+        let (places, joint) = (hash(|one| one.place), hash(|one| one.view));
+        (group, places, joint)
+    })
+}
+
 /// Each process that is at a label or finished, with a hash of what it sees and the shared state.
 fn beside<M: Audited>(s: &M::State, processes: usize, memory: u64) -> impl Iterator<Item = (usize, Option<u8>, u64)> + '_ {
     (0..processes).filter_map(move |pid| {
@@ -477,6 +528,9 @@ impl<S: Clone + Eq + Hash> Original<S> {
                 }
                 all.seen.ends.insert(end_hash::<M>(&state, processes));
                 all.seen.mail.insert(mail_hash::<M>(&state, processes));
+                let (last, whole) = last_hashes::<M>(&state, processes);
+                all.seen.last.insert(last);
+                all.seen.whole.insert(whole);
             }
             all.expanded += 1;
         }
@@ -488,6 +542,10 @@ impl<S: Clone + Eq + Hash> Original<S> {
             all.seen.views.extend((0..processes).filter_map(|pid| view_hash::<M>(state, pid)));
             if all.seen.labels.insert(labels_hash::<M>(state, processes)) {
                 all.seen.together.extend(together::<M>(state, &names));
+            }
+            for (_, places, joint) in groups(&standing::<M>(state, processes)) {
+                all.seen.places.insert(places);
+                all.seen.joint.insert(joint);
             }
             let memory = memory_hash::<M>(state);
             all.seen.memories.insert(memory);
@@ -578,6 +636,11 @@ const THREADS: usize = 8;
 /// Values that a report lists before it says there are others.
 const KNOWN: usize = 4;
 
+/// Ways in which the original's states differ from a new one that are compared to find the values
+/// that tell it apart, and the most values that a report lists for that.
+const COMPARED: usize = 100_000;
+const TOLD: usize = 4;
+
 const TOO_MANY: &str = "the original program has more states than the audit explores";
 
 /// The search of one broken program.
@@ -614,8 +677,15 @@ enum Shows {
     View(usize),
     /// Two processes are at one label that never were.
     Labels(Together),
+    /// These processes know what they never knew together where they stand.
+    Joint(Vec<usize>),
+    /// The processes end with what they never knew together at an end.
+    Last,
     /// The program ends as it never ended.
     End,
+    /// The program ends with values the processes had before, and with shared state it had before,
+    /// but never with both.
+    Whole,
     /// A goal that every fair run reached can be missed forever.
     Lost(Goal),
 }
@@ -849,6 +919,13 @@ impl<'a, M: Audited> Search<'a, M> {
                 if difference.is_none() && !self.original.seen.ends.contains(&end) {
                     difference = Some(Difference { at, shows: Shows::End, last: None });
                 }
+                let (last, whole) = last_hashes::<M>(state, processes);
+                if difference.is_none() && !self.original.seen.last.contains(&last) {
+                    difference = Some(Difference { at, shows: Shows::Last, last: None });
+                }
+                if unread.is_none() && !self.original.seen.whole.contains(&whole) {
+                    unread = Some(Difference { at, shows: Shows::Whole, last: None });
+                }
             }
             rows.push(if liveness { row } else { Vec::new() });
             at += 1;
@@ -953,11 +1030,16 @@ impl<'a, M: Audited> Search<'a, M> {
                 return Some(Shows::View(pid));
             }
         }
-        if self.original.seen.labels.contains(&labels_hash::<M>(s, processes)) {
-            return None;
+        let seen = &self.original.seen;
+        if !seen.labels.contains(&labels_hash::<M>(s, processes)) {
+            let new = together::<M>(s, &label_names::<M>(processes)).into_iter().find(|t| !seen.together.contains(t));
+            if new.is_some() {
+                return new.map(Shows::Labels);
+            }
         }
-        let new = together::<M>(s, &label_names::<M>(processes)).into_iter().find(|t| !self.original.seen.together.contains(t));
-        new.map(Shows::Labels)
+        let all = standing::<M>(s, processes);
+        let new = groups(&all).find(|(_, places, joint)| seen.places.contains(places) && !seen.joint.contains(joint));
+        new.map(|(group, _, _)| Shows::Joint(group.iter().map(|one| one.pid).collect()))
     }
 
     /// What the original reads there, and one value too many when there are more than `KNOWN`.
@@ -966,7 +1048,6 @@ impl<'a, M: Audited> Search<'a, M> {
     }
 
     fn words(&self, s: &M::State, shows: &Shows) -> Told {
-        let processes = self.original.processes;
         match shows {
             Shows::Lost(goal) => (format!("`{}` can stay false forever, which it never did before", goal.expr::<M>()), Vec::new()),
             Shows::Labels(pair) => {
@@ -991,22 +1072,43 @@ impl<'a, M: Audited> Search<'a, M> {
                 let place = format!("no process reads it, but {} with locals it also had before is at {at}", M::process_name(pid));
                 self.odd(s, there, &place, |cell| matches!(cell.what, What::Shared | What::Aux))
             }
-            Shows::End => {
-                let ends = (0..self.original.expanded as u32)
-                    .filter(|&id| !self.original.outside[id as usize] && (0..processes).all(|pid| self.original.links(id, pid).is_empty()))
-                    .map(|id| self.state(id));
-                self.odd(s, ends, "the program ends", |cell| matches!(cell.what, What::Shared | What::Aux))
+            Shows::Joint(pids) => {
+                let place = |s: &M::State| -> Vec<u64> { pids.iter().map(|&pid| hash_with(0, |h| M::place(s, pid, h))).collect() };
+                let here = place(s);
+                let there = self.original.states.iter().filter(|other| place(other) == here);
+                let own: Vec<String> = pids.iter().map(|&pid| owner::<M>(pid)).collect();
+                let stand = |pid: usize| {
+                    let label = M::labels(s, pid);
+                    let at = if label == 0 { M::location(s, pid) } else { M::label_names(pid)[label.trailing_zeros() as usize].to_string() };
+                    format!("{} is at {at}", M::process_name(pid))
+                };
+                let stands: Vec<String> = pids.iter().map(|&pid| stand(pid)).collect();
+                self.odd(s, there, &stands.join(" and "), |cell| cell.what == What::Local && own.iter().any(|o| cell.of.starts_with(o)))
+            }
+            Shows::End => self.odd(s, self.ends(), "the program ends", |cell| matches!(cell.what, What::Shared | What::Aux)),
+            Shows::Last => self.odd(s, self.ends(), "the program ends", |cell| cell.what == What::Local),
+            Shows::Whole => {
+                let place = "no process reads it, but the program ends";
+                self.odd(s, self.ends(), place, |cell| matches!(cell.what, What::Shared | What::Aux | What::Local))
             }
             &Shows::View(pid) => {
                 let (name, at) = (M::process_name(pid), M::location(s, pid));
-                let own = if name.ends_with(']') { format!("{name}.") } else { format!("{name}[0].") };
+                let own = owner::<M>(pid);
                 let there = self.original.states.iter().filter(|other| M::location(other, pid) == at);
-                self.odd(s, there, &format!("{name} is at {at}"), |cell| cell.what == What::Local && cell.expr.starts_with(&own))
+                self.odd(s, there, &format!("{name} is at {at}"), |cell| cell.what == What::Local && cell.of.starts_with(&own))
             }
         }
     }
 
-    /// Says which value a state has that none of the `others` has.
+    /// The states in which the original ends.
+    fn ends(&self) -> impl Iterator<Item = &M::State> {
+        (0..self.original.expanded as u32)
+            .filter(|&id| !self.original.outside[id as usize] && (0..self.original.processes).all(|pid| self.original.links(id, pid).is_empty()))
+            .map(|id| self.state(id))
+    }
+
+    /// Says which value a state has that none of the `others` has, or else which few values none of
+    /// them has together.
     fn odd<'s>(&self, s: &M::State, others: impl Iterator<Item = &'s M::State>, place: &str, about: impl Fn(&Cell) -> bool) -> Told
     where
         M::State: 's,
@@ -1016,10 +1118,19 @@ impl<'a, M: Audited> Search<'a, M> {
         M::values(s, &mut mine);
         let chosen: Vec<usize> = (0..cells.len().min(mine.len())).filter(|&c| mine[c] != OPAQUE && about(&cells[c])).collect();
         let mut had: Vec<std::collections::BTreeSet<i64>> = vec![Default::default(); chosen.len()];
+        let whole: Vec<usize> = chosen.iter().copied().filter(|&c| cells[c].expr == cells[c].of).collect();
+        let mut apart: HashSet<Vec<u64>> = HashSet::new();
         let mut row = Vec::new();
         for other in others {
             row.clear();
             M::values(other, &mut row);
+            let mut set = vec![0u64; whole.len().div_ceil(64)];
+            for (k, _) in whole.iter().enumerate().filter(|(_, &c)| row.get(c) != Some(&mine[c])) {
+                set[k / 64] |= 1 << (k % 64);
+            }
+            if apart.len() < COMPARED {
+                apart.insert(set);
+            }
             for (set, &c) in had.iter_mut().zip(&chosen) {
                 if set.len() < 64 {
                     set.extend(row.get(c));
@@ -1030,6 +1141,7 @@ impl<'a, M: Audited> Search<'a, M> {
         let (new, odd): (Vec<String>, Vec<String>) = chosen
             .iter()
             .zip(&had)
+            .filter(|(&c, _)| !cells[c].coded)
             .filter(|(&c, set)| set.len() < 64 && !set.contains(&mine[c]))
             .map(|(&c, set)| {
                 let before: Vec<String> = set.iter().take(4).map(|&v| say(c, v)).collect();
@@ -1038,10 +1150,36 @@ impl<'a, M: Audited> Search<'a, M> {
             })
             .take(3)
             .unzip();
-        if new.is_empty() {
-            (format!("{place} with values it never had together there"), odd)
+        if !new.is_empty() {
+            return (format!("{place} with {}", new.join("; ")), odd);
+        }
+        let texts: HashMap<String, String> = M::describe(s).into_iter().map(|(key, text)| (key.trim_start_matches("aux ").to_string(), text)).collect();
+        let few = if apart.len() < COMPARED { telling(&apart, whole.len()) } else { Vec::new() };
+        let of: Vec<&str> = few.iter().map(|&k| cells[whole[k]].of.as_str()).collect();
+        let mut said: Vec<String> = few
+            .iter()
+            .map(|&k| {
+                let cell = &cells[whole[k]];
+                if !cell.coded {
+                    return format!("{} = {}", cell.of, say(whole[k], mine[whole[k]]));
+                }
+                let root = cell.of.trim_start_matches('*').split(['.', '[']).next().unwrap_or_default();
+                let names = [cell.of.clone(), cell.of.replacen("[0]", "", 1), root.to_string()];
+                match names.iter().find_map(|name| Some((name, texts.get(name)?))) {
+                    Some((name, text)) if name == root => format!("{root} = {}", short(text)),
+                    Some((_, text)) => format!("{} = {}", cell.of, short(text)),
+                    None => cell.of.clone(),
+                }
+            })
+            .collect();
+        said.dedup();
+        let odd = cells.iter().filter(|cell| of.contains(&cell.of.as_str())).map(|cell| cell.expr.clone()).collect();
+        if said.is_empty() {
+            (format!("{place} with values never seen together there"), odd)
+        } else if said.len() > TOLD {
+            (format!("{place} with {} and others, never seen together there", said[..TOLD].join(" and ")), odd)
         } else {
-            (format!("{place} with {}", new.join("; ")), odd)
+            (format!("{place} with {}, never seen together there", said.join(" and ")), odd)
         }
     }
 
@@ -1051,13 +1189,15 @@ impl<'a, M: Audited> Search<'a, M> {
         let at = M::location(s, pid);
         let line = at.strip_prefix("line ")?.split(':').next()?.parse().ok()?;
         let (_, local) = cell.split_once("].")?;
+        if M::cells(s).iter().any(|c| c.expr == cell && c.coded) {
+            return None;
+        }
         let kind = |p: usize| set_of(&M::process_name(p)).to_string();
         let cells = M::cells(s);
         let own: Vec<(usize, usize)> = (0..self.original.processes)
             .filter(|&p| kind(p) == kind(pid))
             .filter_map(|p| {
-                let name = M::process_name(p);
-                let wanted = if name.ends_with(']') { format!("{name}.{local}") } else { format!("{name}[0].{local}") };
+                let wanted = format!("{}{local}", owner::<M>(p));
                 Some((p, cells.iter().position(|c| c.expr == wanted && c.nameable)?))
             })
             .collect();
@@ -1096,6 +1236,28 @@ impl<'a, M: Audited> Search<'a, M> {
         };
         Some((line, holds))
     }
+}
+
+/// How a claim starts the name of a local of this process.
+fn owner<M: Model>(pid: usize) -> String {
+    let name = M::process_name(pid);
+    if name.ends_with(']') { format!("{name}.") } else { format!("{name}[0].") }
+}
+
+/// A few of the `count` values, such that every one of the `apart` sets of values that differ
+/// contains one of them. There are none if one of the sets is empty.
+fn telling(apart: &HashSet<Vec<u64>>, count: usize) -> Vec<usize> {
+    if apart.is_empty() || apart.iter().any(|set| set.iter().all(|&bits| bits == 0)) {
+        return Vec::new();
+    }
+    let mut kept: Vec<usize> = (0..count).collect();
+    for k in (0..count).rev() {
+        let others = |set: &Vec<u64>| kept.iter().any(|&o| o != k && set[o / 64] & (1 << (o % 64)) != 0);
+        if apart.iter().all(others) {
+            kept.retain(|&o| o != k);
+        }
+    }
+    kept
 }
 
 /// A finished search of a broken program that broke no claim about single states or steps.
