@@ -3384,14 +3384,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 "impl From<std::borrow::Cow<'static, str>> for Body {\n    fn from(buf: std::borrow::Cow<'static, str>) -> Self {\n        match buf {\n            std::borrow::Cow::Borrowed(b) => Self::new(http_body_util::Full::from(b)),\n            std::borrow::Cow::Owned(o) => Self::new(http_body_util::Full::from(o)),\n        }\n    }\n}",
             );
     }
-    if matches!(package, "nom" | "winnow") && out.contains("self.map_input(ToOwned::to_owned)") {
-        out = out.replace("self.map_input(ToOwned::to_owned)", "self.map_input(|i| i.to_owned())");
-    }
-    if matches!(package, "inventory" | "zerovec") && (out.contains("pub struct OptionULE<U>(bool, MaybeUninit<U>);")
-        || out.contains("macro_rules! tuple_ule")
-        || out.contains("pub struct Iter<T>([*const T; 0], Void);")) {
-        out = out.replace("#[repr(C, packed)]", "#[repr(C)]");
-    }
     if matches!(package, "deadpool-postgres" | "tokio-postgres") && out.contains("T: ?Sized + ToStatement") {
         out = out
             .replace("statement: &T,", "statement: T,")
