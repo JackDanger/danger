@@ -117,7 +117,8 @@ impl<'a> Builder<'a> {
     }
 
     fn lower(&mut self, stmts: &'a [Stmt], mut cur: usize) -> Result<usize> {
-        for s in stmts {
+        let mut stmts = stmts.iter().peekable();
+        while let Some(s) = stmts.next() {
             if !(s.is_interleaving_point() || s.needs_lowering()) {
                 self.at[cur].code.push(Code::Stmt(s));
                 continue;
@@ -198,6 +199,9 @@ impl<'a> Builder<'a> {
                     let keep = target.guards;
                     if matches!(self.at[cur].term, Term::Open) {
                         self.unlock_beyond(cur, keep);
+                    }
+                    if let Some(pause) = stmts.next_if(|s| matches!(s.kind, StmtKind::Pause)) {
+                        cur = self.step(cur, pause, Head::None);
                     }
                     self.goto(cur, to);
                     cur = self.plain(s.line);

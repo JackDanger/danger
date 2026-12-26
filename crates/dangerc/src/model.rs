@@ -742,7 +742,8 @@ impl Lowerer<'_> {
     }
 
     fn lower(&mut self, stmts: &[Stmt], mut cur: usize) -> Result<usize> {
-        for s in stmts {
+        let mut stmts = stmts.iter().peekable();
+        while let Some(s) = stmts.next() {
             if !(s.is_interleaving_point() || s.needs_lowering()) {
                 let code = self.structured(s, true);
                 let assigned = match &s.kind {
@@ -989,6 +990,9 @@ impl Lowerer<'_> {
                     let forget = self.matches[target.matches_outside..].join(" ");
                     self.unlock_beyond(cur, keep);
                     self.blocks[cur].code.push(forget);
+                    if let Some(pause) = stmts.next_if(|s| matches!(s.kind, StmtKind::Pause)) {
+                        cur = self.boundary(cur, pause, String::new());
+                    }
                     self.goto(cur, to);
                     cur = self.plain(s.line);
                 }

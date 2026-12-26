@@ -436,7 +436,7 @@ fn states(run: &Run) -> u64 {
 fn a_send_is_a_step_only_where_a_claim_speaks_of_messages() {
     let project = Project::new("apart");
     let plain = states(&project.run(STORES_THEN_SENDS, &["check"]));
-    let quiet = STORES_THEN_SENDS.replace("send to s: M::B;", "let unread: u64 = 1; send to s: M::B; aux { assert!(unread == 1); }");
+    let quiet = STORES_THEN_SENDS.replace("send to s: M::B;", "let unread: u64 = 1; send to s: M::B; let other: u64 = unread;");
     assert_eq!(states(&project.run(&quiet, &["check"])), plain, "code of its own does not make a step");
     for claim in ["invariant c: waiting(M::A) <= 1;", "lemma c: waiting(M::A) <= 1;", "property c: always eventually waiting(M::A) <= 1;"] {
         let run = project.run(&format!("{STORES_THEN_SENDS}{claim}"), &["check"]);
@@ -472,4 +472,70 @@ fn a_trace_from_before_a_claim_about_messages_says_why_it_no_longer_fits() {
     steps(&[("w", "line 3: start"), ("w", "line 3: store x = 1;"), ("s", "line 4: start"), ("s", "line 4: receive"), ("s", "line 4: receive")]);
     let run = project.run(&told, &["check", "--trace", "t.json"]);
     assert!(run.code != 0 && run.text.contains("record it again"), "{}", run.text);
+    let locks = "use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\naux n: u8 = 0;\nproc p { lock v = m { } aux { n = 1; } lock v = m { } }\ninvariant c: n <= 1;\n";
+    steps(&[("p", "line 4: start"), ("p", "line 4: lock v = m { }"), ("p", "line 4: lock v = m { }")]);
+    let run = project.run(locks, &["check", "--trace", "t.json"]);
+    assert!(run.code != 0 && run.text.contains("record it again"), "{}", run.text);
+}
+
+/// Each program releases `m` while `flag` is set and clears it right after, so another process can
+/// take the lock and see it.
+const RELEASES: &[(&str, &str)] = &[
+    ("the end of a region", "proc p { lock v = m { aux { flag = true; } } aux { flag = false; } }"),
+    ("a region that waits", "proc p { lock v = m until *v == 0 { aux { flag = true; } } aux { flag = false; } }"),
+    ("the inner of two regions", "proc p { lock w = k { lock v = m { aux { flag = true; } } aux { flag = false; } } }"),
+    ("the end of two regions", "proc p { lock w = k { lock v = m { aux { flag = true; } } } aux { flag = false; } }"),
+    ("a region with work in it", "proc p { lock v = m { store x = 1; aux { flag = true; } } aux { flag = false; } }"),
+    ("a region in a loop", "proc p { for i in 0..2u8 { aux { flag = false; } lock v = m { aux { flag = true; } } } aux { flag = false; } }"),
+    ("a region at the end of a branch", "proc p { if true { lock v = m { aux { flag = true; } } } aux { flag = false; } }"),
+    ("a `break` out of a region", "proc p { loop { lock v = m { aux { flag = true; } break; } } aux { flag = false; } }"),
+    ("a `break` out of two regions", "proc p { loop { lock w = k { lock v = m { aux { flag = true; } break; } } } aux { flag = false; } }"),
+    ("a `continue` out of a region", "proc p { let mut n: u8 = 0; while n < 2 { aux { flag = false; } n = n + 1; lock v = m { aux { flag = true; } if n < 2 { continue; } } } aux { flag = false; } }"),
+    ("a region in a function", "fn work(n: u8) -> Result<u8, u8> { lock v = m { aux { flag = true; } } Ok(n) }
+proc p { let r: Result<u8, u8> = work(1); aux { flag = false; } }"),
+    ("a `return` out of a region in a function", "fn work(n: u8) -> u8 { lock v = m { aux { flag = true; } if n == 1 { return 2; } } 3 }
+proc p { let r: u8 = work(1); aux { flag = false; } }"),
+    ("a `?` out of a region", "fn odd(n: u8) -> Result<u8, u8> { if n == 1 { return Err(n); } Ok(n) }
+fn work(n: u8) -> Result<u8, u8> { lock v = m { aux { flag = true; } let a: u8 = odd(n)?; *v = a; } Ok(n) }
+proc p { let r: Result<u8, u8> = work(1); aux { flag = false; } }"),
+    ("a `return` that ends the process", "proc p { lock v = m { aux { flag = true; } return; } }"),
+    ("a region, then a send", "proc p { lock v = m { aux { flag = true; } } send to s: 1; aux { flag = false; } }
+proc s daemon mailbox<u8> { loop { receive { _ => { } } } }"),
+];
+
+#[test]
+fn another_process_can_take_a_lock_as_soon_as_it_is_released() {
+    let project = Project::new("released");
+    for (what, body) in RELEASES {
+        let shared = "use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nshared k: Mutex<u8> = 0;\nshared x: u8 = 0;\naux flag: bool = false;\n";
+        let watched = format!("{shared}{body}\nproc q {{ lock v = m {{ aux {{ assert!(!flag, \"seen\"); }} }} }}\ninvariant c: true;\n");
+        let claimed = format!("{shared}{body}\nproc q {{ }}\ninvariant c: !flag;\n");
+        for args in [&["check", "--json"][..], &["check", "--fine", "--json"]] {
+            let run = project.run(&watched, args);
+            assert!(run.claim("panic").starts_with("broken") && run.text.contains("seen"), "{what}, {args:?}: {}", run.text);
+            let run = project.run(&claimed, args);
+            assert!(run.claim("c").starts_with("broken"), "{what}, {args:?}: {}", run.text);
+        }
+        if live_z3() {
+            let run = project.run(&claimed, &["prove", "--fresh"]);
+            assert!(run.code != 0 && !run.text.contains("invariant `c`: proved"), "{what}: {}", run.text);
+            let run = project.run(&watched, &["check", "--prove", "--json"]);
+            assert!(run.claim("panic").starts_with("broken"), "{what}: {}", run.text);
+        }
+    }
+}
+
+#[test]
+fn a_release_ends_a_step_only_where_somebody_can_tell() {
+    let project = Project::new("quiet");
+    let of = |behind: &str, claim: &str| {
+        let source = format!("use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nproc p[i in 0..2] {{ let mut a: u8 = 0; lock v = m {{ *v = 1; }} {behind} lock v = m {{ *v = a; }} }}\ninvariant c: {claim};\n");
+        let run = project.run(&source, &["check"]);
+        assert_eq!(run.code, 0, "{}", run.text);
+        states(&run)
+    };
+    let plain = of("a = 1;", "*m <= 1");
+    assert_eq!(of("a = 0 + 1; let b: u8 = a;", "*m <= 1"), plain, "nobody reads `a` or `b`");
+    assert!(of("a = 1;", "p[0].a <= 1") > plain, "a claim reads `a`");
+    assert!(of("a = 1; assert!(a == 1);", "*m <= 1") > plain, "the assertion can fail");
 }

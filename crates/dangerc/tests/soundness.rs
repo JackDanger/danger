@@ -14,6 +14,9 @@ mod messages;
 #[path = "support/telling.rs"]
 mod telling;
 
+#[path = "support/regions.rs"]
+mod regions;
+
 use programs::{Outcome, Program, Rng};
 use std::process::Command;
 
@@ -159,6 +162,39 @@ fn claims_about_sets_and_messages_agree_with_the_checker() {
     for name in ["random.dg", "Cargo.toml"] {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
+}
+
+/// The moment after a release is one where another process can act, however the checker joins steps.
+#[test]
+fn the_checker_sees_the_moment_after_a_release() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("regions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let path = dir.join("random.dg");
+    let wanted = setting("DANGER_SOUNDNESS_CHECKS", 3);
+    let mut kinds = [0; 3];
+    for seed in setting("DANGER_SOUNDNESS_SEED", 1).. {
+        if kinds.iter().all(|n| *n >= wanted) {
+            break;
+        }
+        let program = regions::Program::random(&mut Rng::new(seed));
+        let (Some(seen), Some(coarse)) = (program.run(true, 5_000), program.run(false, 5_000)) else { continue };
+        let fails = |s: &regions::Seen| s.panic || s.deadlock || s.broken.contains(&true);
+        let kind = usize::from(fails(&seen)) + usize::from(fails(&seen) && !fails(&coarse));
+        if kinds[kind] >= wanted {
+            continue;
+        }
+        kinds[kind] += 1;
+        let source = program.source();
+        std::fs::write(&path, &source).unwrap();
+        for fine in [false, true] {
+            let out = Command::new(env!("CARGO_BIN_EXE_danger")).arg("check").arg(&path).args(fine.then_some("--fine")).output().unwrap();
+            let report = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(report.contains("RESULT:"), "seed {seed}: the checker did not run\n{report}\n{source}");
+            assert_eq!(out.status.success(), !fails(&seen), "seed {seed}, fine {fine}: {seen:?}\n{report}\n{source}");
+        }
+    }
+    println!("{} programs that pass, {} that fail, {} that fail only right after a release", kinds[0], kinds[1], kinds[2]);
 }
 
 /// What the report says of a claim, as `outcome`.

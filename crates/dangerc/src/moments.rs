@@ -1,10 +1,16 @@
-//! Which `send` and `start` statements begin a step.
+//! Which `send` and `start` statements begin a step, and which releases of a lock end one.
 //!
 //! One joins the step before it where nobody can tell: a message that arrives early only adds to
 //! what others can do, because a receive may take any sender's message or time out, so the moment
 //! before a `send` matters only to a claim about messages, and the moment after it only if the code
-//! up to the sender's next step changes or reads something that is not its own. `place` decides this
-//! once, on the program that the explorer, the audit, a replayed trace and the prover all run.
+//! up to the sender's next step changes or reads something that is not its own.
+//!
+//! A release ends its step, since another process may take the lock at once. What the region did stays
+//! with the release, because nobody could look at the data before, and the code behind it stays too
+//! where nobody can tell: it cannot stop, and touches only locals that nobody else reads. Two releases
+//! in a row are one, since a lock that is free early only lets others do more.
+//!
+//! `place` decides this once, on the program that the explorer, the audit, a replayed trace and the prover all run.
 use std::collections::BTreeSet;
 
 use crate::ast::{Program, Rhs, Stmt, StmtKind, Temporal};
@@ -38,6 +44,8 @@ struct Rest {
     joins: bool,
     /// What comes after that code can stop the process.
     later: bool,
+    /// A `break` or `continue` here releases a lock.
+    held: bool,
 }
 
 struct Placer {
@@ -111,11 +119,27 @@ impl Placer {
         let mut from: Vec<Doing> = Vec::with_capacity(body.len());
         let mut left = std::mem::take(body).into_iter().rev().peekable();
         while let Some(mut s) = left.next() {
-            let joined = placed.iter().rev().take_while(|s| joins_a_send(s)).count();
+            let joined = placed.iter().rev().take_while(|s| self.joins_a_send(s)).count();
             let (joins, later) = match (placed.len() - joined).checked_sub(1) {
                 Some(next) => (joined > 0, from[next].stops),
                 None => (joined > 0 || rest.joins, if rest.joins { rest.later } else { rest.does.stops }),
             };
+            let releases = match s.kind {
+                StmtKind::Lock { .. } => Some(does),
+                StmtKind::Break if rest.held => Some(rest.out.0),
+                StmtKind::Continue if rest.held => Some(rest.out.1),
+                _ => None,
+            };
+            if releases.is_some_and(|next| next.shows || next.stops) {
+                let source = s.source.split(" {").next().unwrap_or_default().trim().trim_end_matches(';');
+                placed.push(Stmt { line: s.line, source: format!("after `{source}`"), kind: StmtKind::Pause });
+                from.push(Doing::default());
+                does = Doing::default();
+                self.statement(&mut s, Rest { does, joins: false, later: false, ..rest });
+                placed.push(s);
+                from.push(does);
+                continue;
+            }
             let every = match s.kind {
                 StmtKind::Send { .. } => Some(self.messages),
                 StmtKind::Start { .. } => Some(self.started),
@@ -168,13 +192,13 @@ impl Placer {
     /// Places the steps inside one statement, and returns what `block` does.
     fn statement(&self, s: &mut Stmt, rest: Rest) -> (Doing, Option<Stmt>) {
         let own = self.own(s);
-        let inner = Rest { joins: false, later: rest.does.stops, ..rest };
+        let inner = Rest { joins: false, later: rest.does.stops, held: true, ..rest };
         match &mut s.kind {
             StmtKind::While { body, .. } | StmtKind::Loop { body } | StmtKind::For { body, .. } => {
                 let past = own.or(rest.does);
-                let once = Rest { does: past, out: (rest.does, past), joins: false, later: past.stops };
+                let once = Rest { does: past, out: (rest.does, past), joins: false, later: past.stops, held: false };
                 let again = past.or(self.block(&mut body.clone(), once).0);
-                self.block(body, Rest { does: again, out: (rest.does, again), joins: false, later: again.stops });
+                self.block(body, Rest { does: again, out: (rest.does, again), joins: false, later: again.stops, held: false });
                 (again, None)
             }
             StmtKind::Break => (rest.out.0, None),
@@ -207,12 +231,41 @@ impl Placer {
             StmtKind::Let { aux: true, name, .. } => Doing { stops: true, shows: self.names.contains(name) || s.tokens().into_iter().flatten().any(read) },
             StmtKind::Goto(_) | StmtKind::Start { .. } => Doing { stops: true, shows: true },
             StmtKind::Rust(tokens) if is_log(tokens) => Doing::default(),
-            StmtKind::Rust(tokens) => Doing { stops: !is_calm(tokens), shows: !tokens.first().is_some_and(Token::is_ident) || tokens.iter().any(read) },
+            StmtKind::Rust(tokens) => Doing { stops: !self.is_calm(tokens), shows: !tokens.first().is_some_and(Token::is_ident) || tokens.iter().any(read) },
             kind => {
-                let shows = matches!(kind, StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } if self.names.contains(name));
-                Doing { stops: !s.tokens().into_iter().all(|t| is_calm(t)), shows }
+                let shows = matches!(kind, StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } | StmtKind::For { var: name, .. } if self.names.contains(name));
+                Doing { stops: !s.tokens().into_iter().all(|t| self.is_calm(t)), shows }
             }
         }
+    }
+
+    /// Whether `s` stays in the step of a `send` before it: `aux` code does, and code that cannot stop.
+    fn joins_a_send(&self, s: &Stmt) -> bool {
+        match &s.kind {
+            StmtKind::Aux(_) | StmtKind::Let { aux: true, .. } => true,
+            StmtKind::Rust(tokens) if is_log(tokens) => true,
+            StmtKind::Let { .. } | StmtKind::Rust(_) | StmtKind::Assign { .. } | StmtKind::If { .. } | StmtKind::Block(_) => {
+                !s.is_interleaving_point() && s.tokens().into_iter().all(|t| self.is_calm(t)) && s.children().into_iter().flatten().all(|s| self.joins_a_send(s))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this can neither panic nor, where that counts, overflow, as far as its words show.
+    ///
+    /// Without a claim about messages a sum does not count: a release build wraps it and goes on, and
+    /// where it overflows it breaks `overflow`, on which every other verdict then rests.
+    fn is_calm(&self, tokens: &[Token]) -> bool {
+        const PLAIN: &[&str] = &["=", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", ".", "..", "::", ",", "(", ")", "{", "}", ":", ";"];
+        const SUMS: &[&str] = &["+", "-", "*", "+=", "-=", "*="];
+        tokens.iter().enumerate().all(|(k, t)| {
+            let next = tokens.get(k + 1);
+            match t.kind {
+                Kind::Punct if t.is("%") || t.is("/") => next.is_some_and(|n| n.text.parse::<u64>().is_ok_and(|n| n > 0)),
+                Kind::Punct => PLAIN.iter().any(|p| t.is(p)) || !self.messages && SUMS.iter().any(|p| t.is(p)),
+                _ => !next.is_some_and(|n| n.is("!") || (n.is("(") && !TOTAL.iter().any(|f| t.is(f)))),
+            }
+        })
     }
 }
 
@@ -221,30 +274,7 @@ fn is_part_of_a_send(s: &Stmt) -> bool {
     matches!(&s.kind, StmtKind::Let { name, .. } if name.starts_with("__dg_op_")) && !s.is_interleaving_point()
 }
 
-/// Whether `s` stays in the step of a `send` before it: `aux` code does, and code that cannot stop.
-fn joins_a_send(s: &Stmt) -> bool {
-    match &s.kind {
-        StmtKind::Aux(_) | StmtKind::Let { aux: true, .. } => true,
-        StmtKind::Rust(tokens) if is_log(tokens) => true,
-        StmtKind::Let { .. } | StmtKind::Rust(_) | StmtKind::Assign { .. } | StmtKind::If { .. } | StmtKind::Block(_) => {
-            !s.is_interleaving_point() && s.tokens().into_iter().all(|t| is_calm(t)) && s.children().into_iter().flatten().all(joins_a_send)
-        }
-        _ => false,
-    }
-}
-
 /// The model erases `log!`.
 fn is_log(tokens: &[Token]) -> bool {
     matches!(tokens, [name, bang, ..] if name.is("log") && bang.is("!"))
-}
-
-/// Whether evaluating this can neither panic nor overflow, as far as its words show.
-fn is_calm(tokens: &[Token]) -> bool {
-    tokens.iter().enumerate().all(|(k, t)| {
-        let next = tokens.get(k + 1);
-        match t.kind {
-            Kind::Punct => ["=", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!", ".", "..", "::", ",", "(", ")", "{", "}", ":", ";"].iter().any(|p| t.is(p)),
-            _ => !next.is_some_and(|n| n.is("!") || (n.is("(") && !TOTAL.iter().any(|f| t.is(f)))),
-        }
-    })
 }

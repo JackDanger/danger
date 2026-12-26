@@ -19,9 +19,10 @@ at the end.
 2. **Interleaving is visible.** A statement that can let another process run is one of: `load`
    (including `load .. until`), `store`, a read-modify-write, `lock`, `receive`, `send`, `start` and
    `label`. Nothing else interleaves. The compiler places step boundaries; nobody writes them.
-3. **Anchoring is positional.** Local code, `ghost` code, `announce` and the end of a
+3. **Anchoring is positional.** Local code, `ghost` code, `announce` and the release at the end of a
    `lock` belong to the step of the nearest interleaving statement before them, so the step's
-   shared effect is a single operation. Where an observation happens is fixed by its place in the
+   shared effect is a single operation. Code behind a release starts a step of its own wherever
+   [somebody can tell](#when-claims-are-judged). Where an observation happens is fixed by its place in the
    source, and an edit elsewhere in the program cannot move it.
 4. **Specifications use the same expressions as code.** An invariant is a `bool` expression over
    the program's state. Temporal operators appear only at the top of a `property`. Abstract
@@ -77,7 +78,7 @@ one build, for helpers that differ in whole. Bug variants are Cargo-style featur
 | `let x: T = load S until \|v\| COND;` | yes | Waits until `COND` holds of the loaded value `v`, which becomes `x`. In the model the process is disabled until then, so a wait adds no states. Natively it spins, then yields, so no wake-up can be lost. |
 | `store S = e;` | yes | |
 | `let ok: bool = cas S, old, new;`, `fetch_add`, `fetch_sub`, `fetch_or`, `fetch_and`, `swap` | yes | |
-| `lock M [until COND] { .. }` | acquire | `M` names the data inside. With `until`, it waits until the lock is free and `COND` holds, which is a condition variable. Natively every unlock wakes the waiters. The body may not `break`, `continue` or `return`. |
+| `lock M [until COND] { .. }` | yes, and its release ends a step unless [nobody can tell](#when-claims-are-judged) | `M` names the data inside. With `until`, it waits until the lock is free and `COND` holds, which is a condition variable. Natively every unlock wakes the waiters. Leaving the body by `break`, `continue`, `return` or `?` releases the lock. |
 | `receive { ARMS }` | yes | A selective receive ([below](#selective-receive)) |
 | `send to TARGET: EXPR;` | yes, unless [nobody can tell](#when-claims-are-judged) | `TARGET` is `node[k]` (a member of a process set), `coordinator` (the only process of an unindexed set), or any `Pid` expression |
 | `let x: T = choose LO..HI;` | no | Every value is explored |
@@ -247,8 +248,12 @@ to the next, so these moments are the ones another process could act in:
   receive may take any sender's message or time out.
 - **Stopping after a send:** where a claim speaks of messages and the code after a `send` could panic or
   overflow, that code is a step too, so a message counts as sent even if its sender stops right after.
-- **The end of a `lock`** belongs to the step before it, together with the code after it. A region with
-  no interleaving statement inside is one step.
+- **The end of a `lock`** ends a step, however the body is left: another process may take the lock at
+  once, before the code behind it runs. What the body did after its last interleaving statement
+  belongs to the step of the release, so a region without one inside is one step. The code behind
+  the release stays in that step only where nobody can tell: it cannot panic, and it
+  touches nothing but locals that no claim reads. Two releases in a row are one.
+- **The end of a process** is no step: `done()` holds once the process's last step is over.
 
 ## Specs and refinement
 

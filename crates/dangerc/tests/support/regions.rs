@@ -1,0 +1,524 @@
+//! Random programs whose processes take locks and go on with `aux` code, their own locals,
+//! assertions and sends, each with its own exhaustive run. The run has the moment right after every
+//! release, whether or not anybody could tell.
+
+use std::collections::{HashSet, VecDeque};
+use std::fmt::Write;
+
+use super::programs::Rng;
+
+const LOCKS: [&str; 2] = ["m", "k"];
+/// How many claims a program picks from, and in how many states.
+const CANDIDATES: usize = 16;
+const CHOSEN_FROM: usize = 20_000;
+const WORDS: [&str; 2] = ["x", "y"];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Name {
+    /// The process's own `a` or `b`.
+    Own(usize),
+    /// The `a` or `b` of a process, which claims read.
+    Of(usize, usize),
+    Word(usize),
+    Ghost,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Expr {
+    Num(u8),
+    Is(Name),
+    /// `(own + 1) % 3`: natively it could overflow, as far as its words show.
+    Next(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cond(Name, &'static str, u8);
+
+#[derive(Clone, Debug)]
+enum Stmt {
+    Set(usize, Expr),
+    Aux(Expr),
+    AuxAssert(Cond),
+    Assert(Cond),
+    Store(usize, Expr),
+    Load(usize, usize),
+    Send,
+    /// The lock, the value to wait for, what the region leaves in the lock, and the rest of it.
+    Lock(usize, Option<u8>, Option<u8>, Vec<Stmt>),
+    If(Cond, Vec<Stmt>, Vec<Stmt>),
+    /// Runs once unless a `continue` starts it again.
+    Loop(Vec<Stmt>),
+    Break,
+    Continue,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Atom {
+    Is(Cond),
+    Sent(bool),
+}
+
+#[derive(Clone, Debug)]
+enum Code {
+    /// The moment before a process has done anything.
+    Start,
+    /// The moment after a release.
+    After,
+    Load(usize, usize),
+    Store(usize, Expr),
+    Send,
+    Receive,
+    Lock(usize, Option<u8>),
+    Unlock(usize),
+    Put(usize, u8),
+    Set(usize, Expr),
+    Aux(Expr),
+    Assert(Cond),
+    Unless(Cond, usize),
+    Jump(usize),
+}
+
+impl Code {
+    fn begins(&self) -> bool {
+        matches!(self, Code::Start | Code::After | Code::Load(..) | Code::Store(..) | Code::Send | Code::Receive | Code::Lock(..) | Code::Unlock(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct State {
+    at: Vec<usize>,
+    own: Vec<[u8; 2]>,
+    words: [u8; 2],
+    data: [u8; 2],
+    held: [bool; 2],
+    ghost: u8,
+    waiting: u8,
+    sent: bool,
+}
+
+/// What some run does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    /// Which claims it breaks.
+    pub broken: Vec<bool>,
+    pub panic: bool,
+    pub deadlock: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    procs: Vec<Vec<Stmt>>,
+    /// What the receiver writes to the ghost and to a word, where there is one.
+    receiver: Option<(u8, Option<u8>)>,
+    claims: Vec<Vec<Atom>>,
+}
+
+#[derive(Clone, Copy)]
+struct Around {
+    depth: usize,
+    /// The first lock that this place may take, so that no two processes wait for each other.
+    free: usize,
+    looped: bool,
+    sends: bool,
+}
+
+struct Maker<'r> {
+    rng: &'r mut Rng,
+}
+
+impl Maker<'_> {
+    fn number(&mut self) -> u8 {
+        self.rng.below(3) as u8
+    }
+
+    /// What a claim reads, or `aux` code.
+    fn seen(&mut self, claim: bool) -> Name {
+        match self.rng.below(6) {
+            0 | 1 if !claim => Name::Own(self.rng.below(2)),
+            0 | 1 => Name::Of(self.rng.below(2), self.rng.below(2)),
+            2 => Name::Word(self.rng.below(2)),
+            _ => Name::Ghost,
+        }
+    }
+
+    fn cond(&mut self, name: Name) -> Cond {
+        Cond(name, self.rng.pick(&["==", "!=", "<=", "!="]), self.number())
+    }
+
+    fn expr(&mut self) -> Expr {
+        match self.rng.below(6) {
+            0..=2 => Expr::Num(self.number()),
+            3 | 4 => Expr::Is(Name::Own(self.rng.below(2))),
+            _ => Expr::Next(self.rng.below(2)),
+        }
+    }
+
+    fn body(&mut self, around: Around, most: usize) -> Vec<Stmt> {
+        (0..1 + self.rng.below(most)).map(|_| self.stmt(around)).collect()
+    }
+
+    fn stmt(&mut self, around: Around) -> Stmt {
+        let inner = Around { depth: around.depth.saturating_sub(1), ..around };
+        let deep = around.depth > 0;
+        match self.rng.below(100) {
+            0..=14 => Stmt::Set(self.rng.below(2), self.expr()),
+            15..=32 => Stmt::Aux(if self.rng.chance(20) { Expr::Is(self.seen(false)) } else { self.expr() }),
+            33..=37 => {
+                let seen = self.seen(false);
+                Stmt::AuxAssert(self.cond(seen))
+            }
+            38..=41 => {
+                let own = Name::Own(self.rng.below(2));
+                Stmt::Assert(self.cond(own))
+            }
+            42..=47 => Stmt::Store(self.rng.below(2), self.expr()),
+            48..=52 => Stmt::Load(self.rng.below(2), self.rng.below(2)),
+            53..=57 if around.sends => Stmt::Send,
+            58..=84 if deep && around.free < 2 => {
+                let lock = around.free + self.rng.below(2 - around.free);
+                let until = self.rng.chance(12).then(|| self.number());
+                let put = self.rng.chance(40).then(|| self.number());
+                let mut body = self.body(Around { free: lock + 1, ..inner }, 3);
+                if around.looped && self.rng.chance(45) {
+                    let own = Name::Own(self.rng.below(2));
+                    let leave = if self.rng.chance(60) { Stmt::Break } else { Stmt::Continue };
+                    body.push(Stmt::If(self.cond(own), vec![leave], Vec::new()));
+                }
+                Stmt::Lock(lock, until, put, body)
+            }
+            85..=91 if deep => {
+                let own = Name::Own(self.rng.below(2));
+                let otherwise = if self.rng.chance(50) { self.body(inner, 2) } else { Vec::new() };
+                Stmt::If(self.cond(own), self.body(inner, 2), otherwise)
+            }
+            92..=99 if deep && !around.looped => Stmt::Loop(self.body(Around { looped: true, sends: false, ..inner }, 3)),
+            _ => Stmt::Aux(Expr::Num(self.number())),
+        }
+    }
+}
+
+/// The code around a statement: the loops, each with where it starts, the jumps out of it and how
+/// many locks were held outside, and the locks held.
+#[derive(Default)]
+struct Outside {
+    loops: Vec<(usize, Vec<usize>, usize)>,
+    held: Vec<usize>,
+}
+
+fn compile(stmts: &[Stmt], code: &mut Vec<Code>, outside: &mut Outside) {
+    for s in stmts {
+        match s {
+            Stmt::Set(k, e) => code.push(Code::Set(*k, *e)),
+            Stmt::Aux(e) => code.push(Code::Aux(*e)),
+            Stmt::AuxAssert(c) | Stmt::Assert(c) => code.push(Code::Assert(*c)),
+            Stmt::Store(w, e) => code.push(Code::Store(*w, *e)),
+            Stmt::Load(k, w) => code.push(Code::Load(*k, *w)),
+            Stmt::Send => code.push(Code::Send),
+            Stmt::Lock(lock, until, put, body) => {
+                code.push(Code::Lock(*lock, *until));
+                code.extend(put.map(|n| Code::Put(*lock, n)));
+                outside.held.push(*lock);
+                compile(body, code, outside);
+                outside.held.pop();
+                code.extend([Code::Unlock(*lock), Code::After]);
+            }
+            Stmt::If(c, then, otherwise) => {
+                let test = code.len();
+                code.push(Code::Unless(*c, 0));
+                compile(then, code, outside);
+                let end = code.len();
+                code.push(Code::Jump(0));
+                code[test] = Code::Unless(*c, code.len());
+                compile(otherwise, code, outside);
+                code[end] = Code::Jump(code.len());
+            }
+            Stmt::Loop(body) => {
+                outside.loops.push((code.len(), Vec::new(), outside.held.len()));
+                compile(body, code, outside);
+                for jump in outside.loops.pop().unwrap().1 {
+                    code[jump] = Code::Jump(code.len());
+                }
+            }
+            Stmt::Break | Stmt::Continue => {
+                let (start, out, held) = outside.loops.last_mut().unwrap();
+                for lock in outside.held[*held..].iter().rev() {
+                    code.extend([Code::Unlock(*lock), Code::After]);
+                }
+                if matches!(s, Stmt::Break) {
+                    out.push(code.len());
+                }
+                code.push(Code::Jump(*start));
+            }
+        }
+    }
+}
+
+impl State {
+    fn read(&self, me: usize, name: Name) -> u8 {
+        match name {
+            Name::Own(k) => self.own[me][k],
+            Name::Of(p, k) => self.own[p][k],
+            Name::Word(w) => self.words[w],
+            Name::Ghost => self.ghost,
+        }
+    }
+
+    fn value(&self, me: usize, e: Expr) -> u8 {
+        match e {
+            Expr::Num(n) => n,
+            Expr::Is(name) => self.read(me, name),
+            Expr::Next(k) => (self.own[me][k] + 1) % 3,
+        }
+    }
+
+    fn holds(&self, me: usize, Cond(name, op, n): Cond) -> bool {
+        let v = self.read(me, name);
+        match op {
+            "==" => v == n,
+            "!=" => v != n,
+            _ => v <= n,
+        }
+    }
+}
+
+impl Program {
+    /// A program with one or two claims that start true: where there is one, a claim that only the
+    /// moment after some release breaks, and often another that a later state breaks.
+    pub fn random(rng: &mut Rng) -> Self {
+        let receiver = rng.chance(45).then(|| (rng.below(3) as u8, rng.chance(40).then(|| rng.below(3) as u8)));
+        let mut maker = Maker { rng };
+        let around = Around { depth: 3, free: 0, looped: false, sends: receiver.is_some() };
+        let procs = (0..2)
+            .map(|_| {
+                let mut body = maker.body(around, 3);
+                if maker.rng.chance(60) {
+                    let says = |maker: &mut Maker<'_>| if maker.rng.chance(70) { Stmt::Aux(maker.expr()) } else { Stmt::Set(maker.rng.below(2), maker.expr()) };
+                    let (inside, behind) = (says(&mut maker), says(&mut maker));
+                    let at = maker.rng.below(body.len() + 1);
+                    body.splice(at..at, [Stmt::Lock(maker.rng.below(2), None, None, vec![inside]), behind]);
+                }
+                body
+            })
+            .collect();
+        let atom = |maker: &mut Maker<'_>| {
+            if receiver.is_some() && maker.rng.chance(25) {
+                return Atom::Sent(maker.rng.chance(50));
+            }
+            let seen = maker.seen(true);
+            Atom::Is(maker.cond(seen))
+        };
+        let claims = (0..CANDIDATES).map(|_| (0..1 + maker.rng.below(3)).map(|_| atom(&mut maker)).collect()).collect();
+        let mut program = Program { procs, receiver, claims };
+        let start = program.first();
+        program.claims.retain(|c| c.iter().any(|a| start.says(a)));
+        if let (Some(all), Some(coarse)) = (program.run(true, CHOSEN_FROM), program.run(false, CHOSEN_FROM)) {
+            let last = 1 + 2 * usize::from(rng.chance(50));
+            let kinds = all.broken.iter().zip(&coarse.broken).map(|(a, b)| match (a, b) {
+                (true, false) => 0,
+                (true, _) => last,
+                _ => 2,
+            });
+            let mut order: Vec<(usize, usize)> = kinds.enumerate().map(|(k, kind)| (kind, k)).collect();
+            order.sort_unstable();
+            let kept: Vec<Vec<Atom>> = order.iter().map(|(_, k)| program.claims[*k].clone()).collect();
+            program.claims = kept;
+        }
+        program.claims.truncate(1 + rng.below(2));
+        program
+    }
+
+    fn first(&self) -> State {
+        let procs = 2 + usize::from(self.receiver.is_some());
+        State { at: vec![0; procs], own: vec![[0; 2]; procs], words: [0; 2], data: [0; 2], held: [false; 2], ghost: 0, waiting: 0, sent: false }
+    }
+
+    fn codes(&self) -> Vec<Vec<Code>> {
+        let mut out: Vec<Vec<Code>> = Vec::new();
+        for body in &self.procs {
+            let mut code = vec![Code::Start];
+            compile(body, &mut code, &mut Outside::default());
+            out.push(code);
+        }
+        if let Some((ghost, word)) = self.receiver {
+            let mut code = vec![Code::Start, Code::Receive, Code::Aux(Expr::Num(ghost))];
+            code.extend(word.map(|n| Code::Store(1, Expr::Num(n))));
+            code.push(Code::Jump(1));
+            out.push(code);
+        }
+        out
+    }
+
+    /// Runs every interleaving. Without `after`, a release and the code behind it join the step before
+    /// them, as nothing may take them to. `None` after `most` states.
+    pub fn run(&self, after: bool, most: usize) -> Option<Seen> {
+        let codes = self.codes();
+        let start = self.first();
+        let mut out = Seen { broken: vec![false; self.claims.len()], ..Seen::default() };
+        let mut seen = HashSet::from([start.clone()]);
+        let mut left = VecDeque::from([start]);
+        while let Some(state) = left.pop_front() {
+            for (claim, broken) in self.claims.iter().zip(&mut out.broken) {
+                *broken |= !claim.iter().any(|a| state.says(a));
+            }
+            let mut moved = false;
+            for (me, code) in codes.iter().enumerate() {
+                let mut next = state.clone();
+                if !next.act(me, code) {
+                    continue;
+                }
+                moved = true;
+                if !next.go_on(me, code, after) {
+                    out.panic = true;
+                } else if seen.insert(next.clone()) {
+                    left.push_back(next);
+                }
+            }
+            out.deadlock |= !moved && (0..2).any(|me| state.at[me] < codes[me].len());
+            if seen.len() > most {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    fn stmts(&self, stmts: &[Stmt], pad: usize, out: &mut String) {
+        let gap = "    ".repeat(pad);
+        for s in stmts {
+            match s {
+                Stmt::Set(k, e) => writeln!(out, "{gap}{} = {};", local(*k), expr(*e)).unwrap(),
+                Stmt::Aux(e) => writeln!(out, "{gap}aux {{ g = {}; }}", expr(*e)).unwrap(),
+                Stmt::AuxAssert(c) => writeln!(out, "{gap}aux {{ assert!({}); }}", cond(*c)).unwrap(),
+                Stmt::Assert(c) => writeln!(out, "{gap}assert!({});", cond(*c)).unwrap(),
+                Stmt::Store(w, e) => writeln!(out, "{gap}store {} = {};", WORDS[*w], expr(*e)).unwrap(),
+                Stmt::Load(k, w) => writeln!(out, "{gap}{} = load {};", local(*k), WORDS[*w]).unwrap(),
+                Stmt::Send => writeln!(out, "{gap}send to r: Msg::Go;").unwrap(),
+                Stmt::Lock(lock, until, put, body) => {
+                    let until = until.map_or(String::new(), |n| format!(" until *v{lock} == {n}"));
+                    writeln!(out, "{gap}lock v{lock} = {}{until} {{", LOCKS[*lock]).unwrap();
+                    if let Some(n) = put {
+                        writeln!(out, "{gap}    *v{lock} = {n};").unwrap();
+                    }
+                    self.stmts(body, pad + 1, out);
+                    writeln!(out, "{gap}}}").unwrap();
+                }
+                Stmt::If(c, then, otherwise) => {
+                    writeln!(out, "{gap}if {} {{", cond(*c)).unwrap();
+                    self.stmts(then, pad + 1, out);
+                    if !otherwise.is_empty() {
+                        writeln!(out, "{gap}}} else {{").unwrap();
+                        self.stmts(otherwise, pad + 1, out);
+                    }
+                    writeln!(out, "{gap}}}").unwrap();
+                }
+                Stmt::Loop(body) => {
+                    writeln!(out, "{gap}loop {{").unwrap();
+                    self.stmts(body, pad + 1, out);
+                    writeln!(out, "{gap}    break;\n{gap}}}").unwrap();
+                }
+                Stmt::Break => writeln!(out, "{gap}break;").unwrap(),
+                Stmt::Continue => writeln!(out, "{gap}continue;").unwrap(),
+            }
+        }
+    }
+
+    pub fn source(&self) -> String {
+        let mut out = String::from("use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nshared k: Mutex<u8> = 0;\nshared x: u8 = 0;\nshared y: u8 = 0;\naux g: u8 = 0;\n");
+        if let Some((ghost, word)) = self.receiver {
+            let store = word.map_or(String::new(), |n| format!(" store y = {n};"));
+            writeln!(out, "#[derive(Clone, Copy)]\nenum Msg {{ Go }}\nproc r daemon mailbox<Msg> {{ loop {{ receive {{ Msg::Go => {{ aux {{ g = {ghost}; }}{store} }} }} }} }}").unwrap();
+        }
+        for (n, body) in self.procs.iter().enumerate() {
+            writeln!(out, "proc p{n} {{\n    let mut a: u8 = 0;\n    let mut b: u8 = 0;").unwrap();
+            self.stmts(body, 1, &mut out);
+            out.push_str("}\n");
+        }
+        for (n, claim) in self.claims.iter().enumerate() {
+            let atoms: Vec<String> = claim.iter().map(|a| match a {
+                Atom::Is(c) => cond(*c),
+                Atom::Sent(said) => format!("{}sent(Msg::Go)", if *said { "" } else { "!" }),
+            }).collect();
+            writeln!(out, "invariant c{n}: {};", atoms.join(" || ")).unwrap();
+        }
+        out
+    }
+}
+
+impl State {
+    fn says(&self, atom: &Atom) -> bool {
+        match atom {
+            Atom::Is(c) => self.holds(0, *c),
+            Atom::Sent(said) => self.sent == *said,
+        }
+    }
+
+    /// Does the one thing at the start of the process's step, if it can.
+    fn act(&mut self, me: usize, code: &[Code]) -> bool {
+        let Some(first) = code.get(self.at[me]) else { return false };
+        match *first {
+            Code::Load(k, w) => self.own[me][k] = self.words[w],
+            Code::Store(w, e) => self.words[w] = self.value(me, e),
+            Code::Send => {
+                self.sent = true;
+                self.waiting += 1;
+            }
+            Code::Receive if self.waiting == 0 => return false,
+            Code::Receive => self.waiting -= 1,
+            Code::Lock(l, until) => {
+                if self.held[l] || until.is_some_and(|n| self.data[l] != n) {
+                    return false;
+                }
+                self.held[l] = true;
+            }
+            Code::Unlock(l) => self.held[l] = false,
+            _ => {}
+        }
+        self.at[me] += 1;
+        true
+    }
+
+    /// Runs up to the next step. Returns whether no assertion failed.
+    fn go_on(&mut self, me: usize, code: &[Code], after: bool) -> bool {
+        while let Some(next) = code.get(self.at[me]) {
+            if next.begins() && (after || !matches!(next, Code::After | Code::Unlock(_))) {
+                break;
+            }
+            self.at[me] += 1;
+            match *next {
+                Code::Put(l, n) => self.data[l] = n,
+                Code::Unlock(l) => self.held[l] = false,
+                Code::Set(k, e) => self.own[me][k] = self.value(me, e),
+                Code::Aux(e) => self.ghost = self.value(me, e),
+                Code::Assert(c) if !self.holds(me, c) => return false,
+                Code::Unless(c, to) if !self.holds(me, c) => self.at[me] = to,
+                Code::Jump(to) => self.at[me] = to,
+                _ => {}
+            }
+        }
+        true
+    }
+}
+
+fn local(k: usize) -> &'static str {
+    ["a", "b"][k]
+}
+
+fn name(of: Name) -> String {
+    match of {
+        Name::Own(k) => local(k).to_owned(),
+        Name::Of(p, k) => format!("p{p}[0].{}", local(k)),
+        Name::Word(w) => WORDS[w].to_owned(),
+        Name::Ghost => "g".to_owned(),
+    }
+}
+
+fn expr(e: Expr) -> String {
+    match e {
+        Expr::Num(n) => n.to_string(),
+        Expr::Is(of) => name(of),
+        Expr::Next(k) => format!("({} + 1) % 3", local(k)),
+    }
+}
+
+fn cond(Cond(of, op, n): Cond) -> String {
+    format!("{} {op} {n}", name(of))
+}

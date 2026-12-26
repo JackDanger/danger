@@ -12,6 +12,8 @@ mod faults;
 mod messages;
 #[path = "../../tests/support/telling.rs"]
 mod telling;
+#[path = "../../tests/support/regions.rs"]
+mod regions;
 
 use super::{Arithmetic, Certificate, ParamScope, Severity, claims, control, inductive, unbounded};
 use crate::{lexer, parser};
@@ -480,6 +482,36 @@ fn sets_and_messages_mean_the_same_in_every_place() {
     println!("sets and messages: {count} programs, {proved} claims proved, {lies} are false, refused: {refused:#?}");
     assert!(wrong.is_empty(), "{} of them are false\n{}", wrong.len(), wrong.join("\n"));
     assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
+}
+
+/// A process may take a lock at once when another releases it, before that one goes on.
+#[test]
+fn proofs_hold_right_after_a_release() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_REGIONS", 80);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let budget = setting("DANGER_SOUNDNESS_BUDGET", 3_000_000);
+    let (mut proved, mut lies, mut hidden) = (0, 0, 0);
+    for seed in first..first + count {
+        let program = regions::Program::random(&mut Rng::new(seed));
+        let source = program.source();
+        let (Some(seen), Some(coarse)) = (program.run(true, 60_000), program.run(false, 60_000)) else { continue };
+        lies += seen.broken.iter().filter(|b| **b).count() as u64;
+        hidden += seen.broken.iter().zip(&coarse.broken).filter(|(fine, coarse)| **fine && !**coarse).count() as u64;
+        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let answers = control::answered(&parse(&source), budget);
+        control::BLIND.store(false, Ordering::Relaxed);
+        let answers = answers.unwrap_or_else(|why| {
+            assert!(why.contains("work limit"), "seed {seed}: {why}\n{source}");
+            Vec::new()
+        });
+        for (k, _) in answers.iter().enumerate().filter(|(_, a)| a.is_some()) {
+            proved += 1;
+            assert!(!seen.broken[k], "seed {seed}: `c{k}` is proved, and a run breaks it\n{source}");
+        }
+    }
+    println!("regions: {count} programs, {proved} claims proved, {lies} are false, {hidden} of them only right after a release");
+    assert!(proved * 10 > count && hidden * 20 > count, "too few to mean anything: {proved}, {hidden} of {count}");
 }
 
 /// A proof knows a network only at the messages that a step names, so a panic, an overflow or a

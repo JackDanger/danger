@@ -95,7 +95,7 @@ replays every state from the start on a fresh machine, which checks the cache.
 |---|---|---|
 | Search | breadth first, equality after hashing | breadth first or depth first, canonical key equality |
 | Counterexamples | replay of the parent chain's choices | the same |
-| Steps | `(R\|N) L*`: sends and unlocks fold into the step before them | `N* V`: plain work folds into the step that ends at a visible operation |
+| Steps | `(R\|N) L*`: an unlock folds into the step before it, and so do a send and the code behind an unlock where [nobody can tell](syntax.md#when-claims-are-judged) | `N* V`: plain work folds into the step that ends at a visible operation |
 | `--fine` | sends and unlocks get their own transitions | plain accesses get their own transitions |
 | Weak memory | release/acquire views per location | the interpreter's: message ages chosen per atomic read, `SeqCst` through a fenced view |
 | Races | a robustness check (`Races.antt`) | the interpreter's happens-before race detector, a fault |
