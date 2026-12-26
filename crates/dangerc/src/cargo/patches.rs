@@ -2506,9 +2506,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("self.deref().", "(**self).")
                     .replace("self.deref_mut().", "(**self).");
             }
-            if out.contains("(boxed as Box<Any + 'static>)") {
-                out = out.replace("Box<Any + 'static>", "Box<dyn Any + 'static>");
-            }
             if out.contains("let raw = self.downcast_raw(TypeId::of::<T>())?;") && out.contains("struct Layered<") {
                 out = out.replace(
                     "let raw = self.downcast_raw(TypeId::of::<T>())?;",
