@@ -2138,7 +2138,10 @@ fn patch_blocks(package: &str, text: &str) -> String {
         );
     }
     if matches!(package, "itertools") && out.contains("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }") {
-        out = out.replace("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }", "");
+        out = out
+            .replace("peeking_next_by_clone! { ['a, T] ::std::result::Iter<'a, T> }", "")
+            .replace("peeking_next_by_clone! { ['a, T] alloc::collections::binary_heap::Iter<'a, T> }", "")
+            .replace("peeking_next_by_clone! { ['a, T] std::collections::hash_set::Iter<'a, T> }", "");
     }
     if matches!(package, "launchdarkly-server-sdk-evaluation" | "serde_with") && out.contains("use serde_with::skip_serializing_none;") {
         out = out.replace("use serde_with::skip_serializing_none;", "");
