@@ -139,7 +139,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
     ("zerotrie", &["0.2.3", "0.2.4", "0.2.5"]),
     ("zerovec", &["0.11.5", "0.11.6", "0.11.8", "0.11.9"]),
-    ("zmij", &["1.0.21", "1.0.23"]),
 ];
 
 /// How a package's source is patched.
@@ -181,15 +180,20 @@ pub fn notice(patched: &BTreeMap<String, Coverage>) -> Option<String> {
 }
 
 /// `text`, one file of `package`, with that package's patches applied.
+#[cfg(test)]
 pub fn apply(package: &str, text: &str) -> String {
-    let text = text.to_string();
+    apply_owned(package, text.to_string())
+}
+
+/// `text`, one file of `package`, with that package's patches applied in place where possible.
+pub fn apply_owned(package: &str, text: String) -> String {
     let text = if matches!(package, "tokio" | "tokio-util") { rewrite_nonstatic_try_transmute(&text) } else { text };
     let text = if matches!(package, "iced-x86") { rewrite_iced_decoder(&text) } else { text };
     let text = if matches!(package, "clap_builder") { rewrite_clap_flatten(&text) } else { text };
     let text = if matches!(package, "clap_builder" | "der" | "kstring" | "objc2-core-foundation" | "winnow") { rewrite_clap_partial_eq(&text) } else { text };
     let text = if matches!(package, "bstr" | "winnow") { rewrite_winnow_bits_trace(&text) } else { text };
     let text = if matches!(package, "hcl-edit" | "indexmap") { rewrite_hcl_edit(&text) } else { text };
-    let text = patch_table(package, &text);
+    let text = patch_table(package, text);
     let text = if matches!(package, "block-buffer" | "digest") { rewrite_block_buffer_struct_bounds(&text) } else { text };
     let text = if matches!(package, "crossbeam-deque") { rewrite_crossbeam_deque_dealloc(&text) } else { text };
     let text = if matches!(package, "either") { rewrite_either_hrtb_iters(&text) } else { text };
@@ -199,10 +203,10 @@ pub fn apply(package: &str, text: &str) -> String {
     let text = if matches!(package, "generic-array") { rewrite_generic_array_functional(&text) } else { text };
     let text = if matches!(package, "chacha20") { rewrite_chacha20_compile_error(&text) } else { text };
     let text = if matches!(package, "markup5ever" | "markup5ever_rcdom" | "option-ext" | "tendril") { rewrite_option_ext_use(&text) } else { text };
-    let text = patch_toml_and_getrandom(package, &text);
+    let text = if matches!(package, "toml" | "getrandom") { patch_toml_and_getrandom(package, &text) } else { text };
     let text = if matches!(package, "ndarray") { rewrite_ndarray_parts_ptr(&text) } else { text };
     let text = if matches!(package, "half") { rewrite_half_zerocopy(&text) } else { text };
-    patch_blocks(package, &text)
+    patch_blocks(package, text)
 }
 
 fn rewrite_half_zerocopy(text: &str) -> String {
@@ -1042,8 +1046,7 @@ fn patch_toml_and_getrandom(package: &str, text: &str) -> String {
     out
 }
 
-fn patch_blocks(package: &str, text: &str) -> String {
-    let mut out = text.to_string();
+fn patch_blocks(package: &str, mut out: String) -> String {
     let needle = ".collect::<String>();\n\n    // B.4. Normalization\n    let normalized = mapped.nfkc().collect::<String>();";
     if matches!(package, "stringprep") && out.contains(needle) {
         out = out.replace(
@@ -1071,12 +1074,6 @@ fn patch_blocks(package: &str, text: &str) -> String {
             "impl<I: ?Sized, T: ?Sized + TransparentWrapper<I>> TransparentWrapperAlloc<I>",
             "impl<I, T: TransparentWrapper<I>> TransparentWrapperAlloc<I>",
         );
-    }
-    if matches!(package, "bytemuck") && out.contains("size_of_val::<[A]>(") {
-        out = out.replace("size_of_val::<[A]>(", "size_of_val(");
-    }
-    if matches!(package, "bytemuck") && out.contains("Layout::for_value::<[T]>(&self)") {
-        out = out.replace("Layout::for_value::<[T]>(&self)", "Layout::for_value(&self)");
     }
     if matches!(package, "bytemuck") && out.contains("self.into_boxed_bytes().box_bytes_of()") {
         out = out.replace(
@@ -4218,17 +4215,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         ],
     },
     CrateRewrite {
-        package: "zmij",
-        markers: &["asm!(\"/*{0}"],
-        replacements: &[
-            ("asm!(\"/*{0}{1}*/\", inout(reg) hi, inout(reg) lo);", "{}"),
-            ("asm!(\"/*{0}*/\", inout(reg) c);", "{}"),
-            ("asm!(\"/*{0}*/\", inout(reg) hundred_million);", "{}"),
-            ("asm!(\"/*{:v}*/\", inout(vreg) ddee_bbcc_hhii_ffgg);", "{}"),
-            ("asm!(\"/*{0}*/\", inout(reg) digit);", "{}"),
-        ],
-    },
-    CrateRewrite {
         package: "dyn-hash",
         markers: &[
             "fn dyn_hash(&self, mut state: &mut dyn Hasher)",
@@ -4252,12 +4238,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "string-interner",
-        markers: &["ptr: NonNull<str>,", "T: Copy + Hash + AsRef<str> + for<'a> PartialEq<&'a str>,"],
+        markers: &["T: Copy + Hash + AsRef<str> + for<'a> PartialEq<&'a str>,"],
         replacements: &[
-            (
-                "#[derive(Debug)]\n#[repr(transparent)]\npub struct InternedStr {\n    ptr: NonNull<str>,\n}\n\nimpl InternedStr {\n    /// Creates a new interned string from the given `str`.\n    #[inline]\n    pub fn new(val: &str) -> Self {\n        InternedStr {\n            ptr: NonNull::from(val),\n        }\n    }\n\n    /// Returns a shared reference to the underlying string.\n    ///\n    /// # Safety\n    ///\n    /// The user has to make sure that no lifetime guarantees are invalidated.\n    #[inline]\n    pub(super) fn as_str(&self) -> &str {\n        // SAFETY: This is safe since we only ever operate on interned `str`\n        //         that are never moved around in memory to avoid danling\n        //         references.\n        unsafe { self.ptr.as_ref() }\n    }\n}",
-                "#[derive(Debug)]\npub struct InternedStr {\n    ptr: NonNull<u8>,\n    len: usize,\n}\n\nimpl InternedStr {\n    #[inline]\n    pub fn new(val: &str) -> Self {\n        InternedStr {\n            ptr: NonNull::new(val.as_ptr() as *mut u8).unwrap(),\n            len: val.len(),\n        }\n    }\n\n    #[inline]\n    pub(super) fn as_str(&self) -> &str {\n        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.ptr.as_ptr(), self.len)) }\n    }\n}",
-            ),
             (
                 "T: Copy + Hash + AsRef<str> + for<'a> PartialEq<&'a str>,",
                 "T: Copy + Hash + AsRef<str>,",
@@ -4340,20 +4322,11 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "impl<'r, I, OP, CA> ParallelIterator for UnzipB<'r, I, OP, CA>",
             "fn cool<'a, T>(fuse: &'a Fuse<'_>) -> impl Fn(&T) -> bool + 'a",
             "let mut indices: Vec<_> = slice\n                    .par_iter_mut()",
-            "ptr::drop_in_place::<[T]>(slice_ptr)",
         ],
         replacements: &[
             (
                 "let mut indices: Vec<_> = slice\n                    .par_iter_mut()",
                 "let mut indices: Vec<_> = IterMut { slice }",
-            ),
-            (
-                "        let slice_ptr: *mut [T] = mem::take::<&'data mut [T]>(&mut self.slice);\n        unsafe { ptr::drop_in_place::<[T]>(slice_ptr) };",
-                "        let s = mem::take::<&'data mut [T]>(&mut self.slice); let n = s.len(); let p = s.as_mut_ptr(); for i in 0..n { unsafe { ptr::drop_in_place(p.add(i)) }; }",
-            ),
-            (
-                "        let slice_ptr: *mut [T] = mem::replace(&mut self.iter, [].iter_mut()).into_slice();\n        unsafe { ptr::drop_in_place::<[T]>(slice_ptr) };",
-                "        let s = mem::replace(&mut self.iter, [].iter_mut()).into_slice(); let n = s.len(); let p = s.as_mut_ptr(); for i in 0..n { unsafe { ptr::drop_in_place(p.add(i)) }; }",
             ),
             (
                 "    fn drive_unindexed<C>(self, consumer: C) -> C::Result\n    where\n        C: Consumer<Vec<I::Item>>,",
@@ -4735,12 +4708,13 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
 ];
 
 /// Applies the table's replacements for `package`.
-fn patch_table(package: &str, text: &str) -> String {
-    let mut text = text.to_string();
+fn patch_table(package: &str, mut text: String) -> String {
     for group in CRATE_REWRITES.iter().filter(|group| group.package == package) {
         if group.markers.iter().any(|marker| text.contains(marker)) {
             for (from, to) in group.replacements {
-                text = text.replace(from, to);
+                if text.contains(from) {
+                    text = text.replace(from, to);
+                }
             }
         }
     }
@@ -4804,20 +4778,20 @@ fn nonstatic_typeid<T: ?Sized>() -> TypeId {
     #[test]
     fn rewrites_libm_tokio_redb_and_unicode_segmentation() {
         let libm = "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;\n        self.to_bits().signed()";
-        let libm_out = patch_table("libm", libm);
+        let libm_out = patch_table("libm", libm.to_string());
         assert!(libm_out.contains("type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>"));
         assert!(libm_out.contains("Self::SignedInt::from_unsigned(self.to_bits())"));
-        assert_eq!(patch_table("libm", &libm_out), libm_out);
+        assert_eq!(patch_table("libm", libm_out.clone()), libm_out);
 
         let tokio = "let levels = (0..NUM_LEVELS).map(Level::new).collect::<Box<_>>();";
-        let tokio_out = patch_table("tokio", tokio);
+        let tokio_out = patch_table("tokio", tokio.to_string());
         assert!(tokio_out.contains("collect::<std::vec::Vec<_>>().into_boxed_slice()"));
 
         let seg = ".map(strip_pos as fn(_) -> _)";
-        assert!(patch_table("unicode-segmentation", seg).contains("fn((usize, &'a str)) -> &'a str"));
+        assert!(patch_table("unicode-segmentation", seg.to_string()).contains("fn((usize, &'a str)) -> &'a str"));
 
         let redb = "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
-        let redb_out = patch_table("redb", redb);
+        let redb_out = patch_table("redb", redb.to_string());
         assert!(redb_out.contains("SAVEPOINT_TABLE.name().to_string()"));
         assert!(redb_out.contains("mem::swap(&mut *freed_pages, &mut old);"));
     }

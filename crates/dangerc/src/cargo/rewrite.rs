@@ -713,14 +713,17 @@ enum Step {
 /// Rewrites the files of one crate.
 /// Evaluate `#[cfg(...)]` attributes immediately preceding a `match` arm (`Pattern => expr`),
 /// because Rattle's parser does not accept `#[cfg]` on match arms in `.dg` files.
-fn eval_match_arm_cfgs(text: &str, cfg: &Cfg) -> String {
-    let Ok(tokens) = Tokens::lex(text) else {
-        return text.to_string();
+fn eval_match_arm_cfgs(text: String, cfg: &Cfg) -> String {
+    if !text.contains("cfg") || !text.contains("match") {
+        return text;
+    }
+    let Ok(tokens) = Tokens::lex(&text) else {
+        return text;
     };
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     scan_match_cfgs(&tokens, 0, tokens.len(), cfg, &mut edits);
     if edits.is_empty() {
-        return text.to_string();
+        return text;
     }
     edits.sort_by_key(|&(start, _, _)| start);
     let mut out = String::with_capacity(text.len());
@@ -891,12 +894,12 @@ fn scan_match_body(
 
 /// Strips `#[cfg(test)] mod <name> { ... }` (and `#[cfg(test)] mod <name>;`) when `test`
 /// is not enabled, so legacy Rust 2015/2018 syntax inside test modules doesn't fail Rattle's parser.
-fn strip_cfg_test_mods(text: &str, cfg: &Cfg) -> String {
+fn strip_cfg_test_mods(text: String, cfg: &Cfg) -> String {
     if !text.contains("cfg") || !text.contains("test") || !text.contains("mod ") {
-        return text.to_string();
+        return text;
     }
-    let Ok(tokens) = Tokens::lex(text) else {
-        return text.to_string();
+    let Ok(tokens) = Tokens::lex(&text) else {
+        return text;
     };
     let mut edits: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
@@ -976,15 +979,19 @@ impl Rewriter<'_> {
         let tokens = Tokens::lex(&inlined)?;
         let imports = Imports::of(&tokens);
         let rewritten = self.text(&inlined, &imports, folder, 0)?;
-        let rewritten = strip_cfg_test_mods(&rewritten, &self.scope.cfg);
-        let rewritten = eval_match_arm_cfgs(&rewritten, &self.scope.cfg);
+        let rewritten = strip_cfg_test_mods(rewritten, &self.scope.cfg);
+        let rewritten = eval_match_arm_cfgs(rewritten, &self.scope.cfg);
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
         let rewritten = normalize_exports(&rewritten)?;
-        let rewritten = rewritten
-            .replace("pastey::paste!", "::core::paste!")
-            .replace("paste::paste!", "::core::paste!");
+        let rewritten = if rewritten.contains("paste!") {
+            rewritten
+                .replace("pastey::paste!", "::core::paste!")
+                .replace("paste::paste!", "::core::paste!")
+        } else {
+            rewritten
+        };
         let rewritten = match &self.scope.patched {
-            Some(package) => super::patches::apply(package, &rewritten),
+            Some(package) => super::patches::apply_owned(package, rewritten),
             None => rewritten,
         };
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
