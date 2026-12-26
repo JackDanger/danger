@@ -109,7 +109,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("unicode-bidi", &["0.3.18"]),
     ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
     ("winnow", &["0.7.14", "0.7.15", "1.0.2", "1.0.4"]),
-    ("x509-cert", &["0.2.5"]),
     ("xml5ever", &["0.35.0", "0.38.0"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
@@ -1328,9 +1327,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "htmd" => {
-            if out.contains("use phf::phf_set;") && !out.contains("phf_set!(") {
-                out = out.replace("use phf::phf_set;", "");
-            }
             if out.contains("impl AnchorElementHandler {\n    thread_local! {") {
                 out = out
                     .replace(
@@ -2886,15 +2882,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "#[derive(Debug, Clone)]\npub struct ManagedAgentGraph",
                     "impl std::fmt::Debug for ManagedAgentGraph {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.debug_struct(\"ManagedAgentGraph\").finish_non_exhaustive()\n    }\n}\n#[derive(Clone)]\npub struct ManagedAgentGraph",
                 );
-            }
-        }
-        "x509-cert" => {
-            if out.contains("use der::") && out.contains("Enumerated") {
-                out = out
-                    .replace("use der::{Choice, Enumerated, Sequence};", "use der::{Choice, Sequence};")
-                    .replace("use der::{Decode, Enumerated, Error, ErrorKind, Sequence, Tag, ValueOrd};", "use der::{Decode, Error, ErrorKind, Sequence, Tag, ValueOrd};")
-                    .replace("    Decode, Enumerated, Sequence,", "    Decode, Sequence,")
-                    .replace("use der::{asn1::Uint, Enumerated};", "use der::asn1::Uint;");
             }
         }
         "yoke" => {

@@ -12,7 +12,7 @@
 //! `include_str!` and `include_bytes!` of an `OUT_DIR` file are pointed at a copy inside the crate,
 //! since the fork reads included files only from inside the crate's folder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use super::cfg::Cfg;
@@ -965,11 +965,23 @@ fn strip_cfg_test_mods(text: String, cfg: &Cfg) -> String {
     out
 }
 
+fn exported_use_name(tokens: &Tokens, start: usize, end: usize) -> Option<String> {
+    if start >= end {
+        return None;
+    }
+    let last = end - 1;
+    if tokens.kind(last) == Some(Kind::Ident) {
+        return Some(tokens.spelling(last).trim_start_matches("r#").to_string());
+    }
+    None
+}
+
 pub struct Rewriter<'a> {
     pub scope: &'a Scope,
     pub macros: &'a HashMap<String, super::host::MacroCrate>,
     pub expanders: &'a mut HashMap<String, Expander>,
     pub expansions: usize,
+    pub emitted_macro_stubs: HashSet<String>,
 }
 
 impl Rewriter<'_> {
@@ -1047,7 +1059,7 @@ impl Rewriter<'_> {
         if is_attribute_start(tokens, index) {
             return self.attributed(tokens, index, imports, folder, depth);
         }
-        if let Some((last, replacement)) = self.proc_macro_item_end(tokens, index) {
+        if let Some((last, replacement)) = self.proc_macro_item_end(tokens, index, true) {
             return Ok(Step::Replace { first: index, last, text: replacement });
         }
         if tokens.kind(index) == Some(Kind::Ident) || tokens.is_path_separator(index) {
@@ -1065,12 +1077,15 @@ impl Rewriter<'_> {
     /// If `index` starts an `extern crate <pm>;` or `[pub] use [::]<pm>(::...)?;` referencing a
     /// direct proc-macro dependency, returns the index of its closing `;` so it can be stripped
     /// after host-side macro expansion.
-    fn proc_macro_item_end(&self, tokens: &Tokens, index: usize) -> Option<(usize, String)> {
+    fn proc_macro_item_end(&mut self, tokens: &Tokens, index: usize, emit_stubs: bool) -> Option<(usize, String)> {
         let mut at = index;
+        let mut is_plain_pub = false;
         if tokens.is_ident(at, "pub") {
             at += 1;
             if tokens.kind(at) == Some(Kind::Open(b'(')) {
                 at = tokens.partner[at] + 1;
+            } else {
+                is_plain_pub = true;
             }
         }
         if tokens.is_ident(at, "extern") && tokens.is_ident(at + 1, "crate") && tokens.kind(at + 2) == Some(Kind::Ident) {
@@ -1104,6 +1119,10 @@ impl Rewriter<'_> {
                         text.push_str("::core");
                         text.push_str(&tokens.text[root_end..end_byte]);
                         return Some((last, text));
+                    }
+                    if is_plain_pub && emit_stubs && !matches!(name, "paste" | "pastey") {
+                        let stubs = self.pub_use_macro_stubs(tokens, name, root + 1, last);
+                        return Some((last, stubs));
                     }
                     return Some((last, String::new()));
                 }
@@ -1190,6 +1209,61 @@ impl Rewriter<'_> {
         Some(format!("{prefix}{{{}}};", kept.join(", ")))
     }
 
+    fn pub_use_macro_stubs(&mut self, tokens: &Tokens, crate_name: &str, after_root: usize, last: usize) -> String {
+        if !tokens.is_path_separator(after_root) {
+            return String::new();
+        }
+        let mut names = Vec::new();
+        let next = after_root + 2;
+        if tokens.is_punct(next, b'*') {
+            if let Some(entries) = self.scope.reach.get(crate_name) {
+                for (distance, package) in entries {
+                    if *distance == 0 {
+                        if let Some(mc) = self.macros.get(package) {
+                            for def in &mc.definitions {
+                                names.push(def.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        } else if tokens.kind(next) == Some(Kind::Open(b'{')) {
+            let close = tokens.partner[next];
+            let mut cursor = next + 1;
+            while cursor < close {
+                let start = cursor;
+                let mut depth = 0usize;
+                while cursor < close {
+                    match tokens.kind(cursor) {
+                        Some(Kind::Open(_)) => depth += 1,
+                        Some(Kind::Close(_)) => depth = depth.saturating_sub(1),
+                        Some(Kind::Punct(b',')) if depth == 0 => break,
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+                if let Some(exported) = exported_use_name(tokens, start, cursor) {
+                    names.push(exported);
+                }
+                if cursor < close {
+                    cursor += 1;
+                }
+            }
+        } else if let Some(exported) = exported_use_name(tokens, next, last) {
+            names.push(exported);
+        }
+        let mut out = String::new();
+        for ident in names {
+            if ident == "_" || ident == "self" || tokens.text.contains(&format!("macro_rules! {ident}")) {
+                continue;
+            }
+            if self.emitted_macro_stubs.insert(ident.clone()) {
+                out.push_str(&format!("#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ () => {{}}; }}\n"));
+            }
+        }
+        out
+    }
+
     fn is_direct_proc_macro(&self, name: &str) -> bool {
         self.scope.reach.get(name).is_some_and(|entries| entries.iter().any(|(distance, _)| *distance == 0))
     }
@@ -1224,8 +1298,27 @@ impl Rewriter<'_> {
 
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {
         let after_run = run_end(tokens, index);
-        if let Some((last, replacement)) = self.proc_macro_item_end(tokens, after_run) {
-            let text = if replacement.is_empty() || replacement.starts_with("macro_rules!") {
+        let scope: &Scope = self.scope;
+        let cfg = &scope.cfg;
+        let run = normalize_run(tokens, index, after_run, cfg)?;
+        let run_tokens = Tokens::lex(&run)?;
+        let attributes = attributes(&run_tokens, 0, run_tokens.len());
+        let mut cfg_holds = true;
+        for attribute in &attributes {
+            if let Some((open, close)) = attribute.arguments.filter(|_| is_named(&attribute.path, "cfg")) {
+                if !cfg.holds(&run_tokens, open + 1, close)? {
+                    cfg_holds = false;
+                    break;
+                }
+            }
+        }
+        if let Some((last, replacement)) = self.proc_macro_item_end(tokens, after_run, cfg_holds) {
+            let text = if !cfg_holds {
+                String::new()
+            } else if replacement.is_empty()
+                || replacement.starts_with("macro_rules!")
+                || replacement.starts_with("#[macro_export]")
+            {
                 replacement
             } else {
                 format!("{}{}", &tokens.text[tokens.list[index].start..tokens.list[after_run].start], replacement)
@@ -1233,22 +1326,13 @@ impl Rewriter<'_> {
             return Ok(Step::Replace { first: index, last, text });
         }
         let Some(last) = item_end(tokens, after_run) else { return Ok(Step::Continue(after_run)) };
-        let scope: &Scope = self.scope;
-        let cfg = &scope.cfg;
-        let run = normalize_run(tokens, index, after_run, cfg)?;
-        let run_tokens = Tokens::lex(&run)?;
-        let attributes = attributes(&run_tokens, 0, run_tokens.len());
-        for attribute in &attributes {
-            if let Some((open, close)) = attribute.arguments.filter(|_| is_named(&attribute.path, "cfg")) {
-                if !cfg.holds(&run_tokens, open + 1, close)? {
-                    if tokens.is_ident(after_run, "mod")
-                        && tokens.kind(last) == Some(Kind::Close(b'}'))
-                    {
-                        return Ok(Step::Replace { first: index, last, text: String::new() });
-                    }
-                    return Ok(Step::Continue(last + 1));
-                }
+        if !cfg_holds {
+            if tokens.is_ident(after_run, "mod")
+                && tokens.kind(last) == Some(Kind::Close(b'}'))
+            {
+                return Ok(Step::Replace { first: index, last, text: String::new() });
             }
+            return Ok(Step::Continue(last + 1));
         }
         let body = &tokens.text[tokens.list[after_run].start..tokens.list[last].end];
         let verbatim = tokens.slice(index, last);
@@ -1702,7 +1786,7 @@ mod tests {
         };
         let macros = HashMap::new();
         let mut expanders = HashMap::new();
-        let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0 };
+        let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
 
         let input = r#"macro_rules! crate_root {
     (include!("extra.rs")) => {
@@ -1745,10 +1829,12 @@ mod tests {
         let mut scope = Scope::default();
         scope.reach.insert("serde_derive".to_string(), vec![(0, "serde_derive-1".to_string())]);
         scope.reach.insert("async_trait".to_string(), vec![(0, "async_trait-0.1".to_string())]);
+        scope.reach.insert("der_derive".to_string(), vec![(0, "der_derive-0.7".to_string())]);
         scope.reach.insert("serde_core".to_string(), vec![(1, "serde_derive-1".to_string())]);
+        scope.cfg.features.push("derive".to_string());
         let macros = HashMap::new();
         let mut expanders = HashMap::new();
-        let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0 };
+        let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
 
         let input = r#"#[cfg(feature = "serde_derive")]
 extern crate serde_derive;
@@ -1757,12 +1843,18 @@ extern crate serde_derive;
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use serde_derive::{Deserialize, Serialize};
 
+#[cfg(feature = "derive")]
+pub use der_derive::{Choice, Enumerated, Sequence};
+
 use ::serde_derive::Serialize as _;
 use super::{async_trait, Bytes, HttpClient};
 pub use serde_core::{Deserialize, Serialize};
 "#;
         let rewritten = rewriter.file(input, Path::new(".")).unwrap();
         assert!(!rewritten.contains("serde_derive"), "proc-macro reference remained:\n{rewritten}");
+        assert!(!rewritten.contains("der_derive"), "proc-macro reference remained:\n{rewritten}");
+        assert!(rewritten.contains("macro_rules! Enumerated"), "active pub use proc-macro stub missing:\n{rewritten}");
+        assert!(!rewritten.contains("macro_rules! Serialize"), "inactive cfg stub should not be emitted:\n{rewritten}");
         assert!(!rewritten.contains("async_trait"), "proc-macro group entry remained:\n{rewritten}");
         assert!(rewritten.contains("use super::{Bytes, HttpClient};"), "sibling imports were lost:\n{rewritten}");
         assert!(rewritten.contains("pub use serde_core::{Deserialize, Serialize};"), "normal crate use was stripped:\n{rewritten}");
@@ -1773,7 +1865,7 @@ pub use serde_core::{Deserialize, Serialize};
         let scope = Scope::default();
         let macros = HashMap::new();
         let mut expanders = HashMap::new();
-        let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0 };
+        let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0, emitted_macro_stubs: HashSet::new() };
         let input = r##"const T: &[&str] = &["impl SmartDisplay for str {", "size_of_val::<[A]>(", "Layout::for_value::<[T]>(&self)", "\nextern {\n", r#"
 extern {
 #[no_mangle]
