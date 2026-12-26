@@ -2,6 +2,9 @@ use crate::decode;
 use crate::mir::*;
 use std::collections::{HashMap, HashSet};
 
+/// A decoded unit, and the units it refers to if a file beside it lists them.
+type Decoded = (Unit, Option<Unit>);
+
 pub struct Program {
     pub functions: HashMap<ItemId, (String, Function)>,
     pub types: HashMap<ItemId, (String, TypeDefinition)>,
@@ -67,10 +70,10 @@ impl Program {
             .unwrap_or(1)
             .min(paths.len());
         let chunk_size = paths.len().div_ceil(workers);
-        let decoded: Vec<Result<Vec<(Unit, Option<Unit>)>, String>> = std::thread::scope(|scope| {
+        let decoded: Vec<Result<Vec<Decoded>, String>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for chunk in paths.chunks(chunk_size) {
-                handles.push(scope.spawn(move || -> Result<Vec<(Unit, Option<Unit>)>, String> {
+                handles.push(scope.spawn(move || -> Result<Vec<Decoded>, String> {
                     let mut out = Vec::with_capacity(chunk.len());
                     for path in chunk {
                         let beside = format!("{path}.references");
