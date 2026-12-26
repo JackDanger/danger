@@ -81,7 +81,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
     ("phf_shared", &["0.11.3", "0.12.1", "0.13.1"]),
     ("potential_utf", &["0.1.4", "0.1.5", "0.1.6"]),
-    ("powerfmt", &["0.2.0", "0.2.1"]),
     ("ppv-lite86", &["0.2.21"]),
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rand_chacha", &["0.9.0"]),
@@ -100,7 +99,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("sha2", &["0.11.0", "0.11.1"]),
     ("string_cache", &["0.8.9", "0.9.0"]),
     ("string-interner", &["0.20.0"]),
-    ("stringprep", &["0.1.5"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("time", &["0.3.45", "0.3.47", "0.3.55"]),
@@ -303,8 +301,7 @@ fn rewrite_clap_flatten(text: &str) -> String {
 }
 
 fn rewrite_clap_partial_eq(text: &str) -> String {
-    if !text.contains("PartialEq::eq(")
-            && !text.contains("Self::from_static_ref(")
+    if !text.contains("Self::from_static_ref(")
             && !text.contains("(**self).as_ref()")
             && !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
             && !text.contains("self.cmd.get_keymap().get(long_arg)")
@@ -320,18 +317,6 @@ fn rewrite_clap_partial_eq(text: &str) -> String {
         return text.to_string();
     }
     let replacements = [
-        ("PartialEq::eq(self.as_str(), other.as_str())", "self.as_str() == other.as_str()"),
-        ("PartialEq::eq(self.as_str(), other.as_os_str())", "self.as_str() == other.as_os_str()"),
-        ("PartialEq::eq(self.as_str(), *other)", "self.as_str() == *other"),
-        ("PartialEq::eq(self.as_str(), other)", "self.as_str() == other"),
-        ("PartialEq::eq(self.as_os_str(), other.as_str())", "self.as_os_str() == other.as_str()"),
-        ("PartialEq::eq(self.as_os_str(), other.as_os_str())", "self.as_os_str() == other.as_os_str()"),
-        ("PartialEq::eq(self.as_os_str(), *other)", "self.as_os_str() == *other"),
-        ("PartialEq::eq(self.as_os_str(), other)", "self.as_os_str() == other"),
-        ("PartialEq::eq(*self, other.as_os_str())", "*self == other.as_os_str()"),
-        ("PartialEq::eq(self, other.as_os_str())", "self == other.as_os_str()"),
-        ("PartialEq::eq(*self, other.as_str())", "*self == other.as_str()"),
-        ("PartialEq::eq(self, other.as_str())", "self == other.as_str()"),
         ("Self::from_static_ref(name.as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(name))"),
         ("Self::from_static_ref((*name).as_ref())", "Self::from_static_ref(std::ffi::OsStr::new(*name))"),
         ("        (**self).as_ref()\n", "        std::ffi::OsStr::new(self.as_str())\n"),
@@ -805,13 +790,6 @@ where
             "    T: VariableOutputCore,\n",
         );
     }
-    if out.contains("XofReaderCoreWrapper<T::ReaderCore>")
-        && out.contains("Self::Reader {")
-    {
-        out = out
-            .replace("        Self::Reader { core, buffer }", "        XofReaderCoreWrapper { core, buffer }")
-            .replace("        Self::Reader {\n", "        XofReaderCoreWrapper {\n");
-    }
     out
 }
 
@@ -956,16 +934,6 @@ fn patch_toml(text: &str) -> String {
 }
 
 fn patch_blocks(package: &str, mut out: String) -> String {
-    let needle = ".collect::<String>();\n\n    // B.4. Normalization\n    let normalized = mapped.nfkc().collect::<String>();";
-    if matches!(package, "stringprep") && out.contains(needle) {
-        out = out.replace(
-            needle,
-            ".collect::<String>();\n\n    // B.4. Normalization\n    let normalized = mapped.as_str().nfkc().collect::<String>();",
-        );
-    }
-    if matches!(package, "powerfmt") && out.contains("impl SmartDisplay for str {") {
-        out = out.replace("impl SmartDisplay for str {", "impl SmartDisplay for &str {");
-    }
     if matches!(package, "bytemuck") && out.contains("pub unsafe trait TransparentWrapper<Inner: ?Sized>") {
         out = out.replace(
             "pub unsafe trait TransparentWrapper<Inner: ?Sized>",
@@ -4305,7 +4273,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "trait LoadStore<T: FftNum>: DerefMut {",
             "trait AvxArray<T: AvxNum>: Deref {",
             "trait SseArray<S: SseNum>: Deref {",
-            "fn construct_plan(",
             "AvxVector128::gather64_complex_avx2(",
         ],
         replacements: &[
@@ -4326,15 +4293,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "AvxVector128::gather32_complex_avx2(input.as_ptr(),",
                 "<A::VectorType as AvxVector256>::HalfVector::gather32_complex_avx2(input.as_ptr().cast(),",
-            ),
-            (
-                "    fn construct_plan(",
-                "}\nmacro_rules! impl_avx_construct_plan { ($A:ty) => {\nimpl<T: FftNum> AvxPlannerInternal<$A, T> {\n    fn construct_plan(",
-            ),
-            ("::<A, T>", "::<$A, T>"),
-            (
-                "    fn plan_bluesteins(",
-                "}\n};\n}\nimpl_avx_construct_plan!(f32);\nimpl_avx_construct_plan!(f64);\nimpl<A: AvxNum, T: FftNum> AvxPlannerInternal<A, T> {\n    fn plan_bluesteins(",
             ),
         ],
     },
@@ -4640,8 +4598,8 @@ mod tests {
 
     #[test]
     fn a_patch_runs_only_on_the_package_it_names() {
-        let text = "impl SmartDisplay for str {";
-        assert_eq!(apply("powerfmt", text), "impl SmartDisplay for &str {");
+        let text = "self.as_slice().ct_eq(other.as_slice())";
+        assert_eq!(apply("ctutils", text), "self.as_slice().ct_eq(&other.as_slice())");
         assert_eq!(apply("serde", text), text);
     }
 
