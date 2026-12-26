@@ -168,10 +168,10 @@ its own to check.
 **What a predicate sees**
 - `invariant` and `property` see every `shared` and `ghost` global by name.
 - They also see each process set as a slice of its processes' locals: `node[0].active`,
-  `worker[1].at(cs)`, `consumer[0].done()`. `at(cs)` is checked at compile time, so a misspelled
+  `worker[1].at(cs)`, `consumer[0].done()`, and `node[1].started()`, which holds once the process has
+  taken its first step. `at(cs)` is checked at compile time, so a misspelled
   label is an error.
-- Mailbox contents are deliberately out of scope. A predicate that read them would observe sends
-  that the reduction moves into the previous step.
+- They can ask [which messages were sent](#claims-about-messages), received or still wait.
 - A `transition` sees only `shared` and `ghost` state, because a process's locals change at a
   granularity that depends on the atomicity mode, and the two modes must agree.
 
@@ -204,6 +204,30 @@ Fairness is part of the program's semantics, not a property.
   can move.
 
 Every liveness verdict prints these assumptions.
+
+### Claims about messages
+
+An invariant, a lemma or a property can speak of the messages of a run.
+
+```danger
+invariant told: forall p in participant { p.state != Phase::Committed || sent(Msg::Commit to participant) };
+invariant own: forall Msg::Vote { from: name, .. } from participant[p] in sent { name == p };
+invariant one: waiting(Msg::Vote { yes: true, .. } to coordinator) <= 1;
+```
+
+- `sent(M)` is true once a `send` of such a message has run, even if the network then lost it.
+- `received(M)` is true once some process has taken such a message.
+- `waiting(M)` is how many such messages sit in mailboxes now. Each copy counts.
+- `M` is a message, then optionally `from PROC` and `to PROC`. Each field is an expression to
+  compare with. `..`, a field `_`, a variant without its fields, a missing `from` or `to`, and a
+  process set without an index each stand for anything.
+- `forall M in sent { BODY }`, and `exists`, or `in received` or `in waiting`, go through every such
+  message. Here `M` is a pattern, as in a `receive` arm, and `from voter[k]` binds `k`.
+- An `unordered` mailbox forgets who sent a message, so `received` and `waiting` refuse `from` for
+  it. `sent` accepts it.
+
+The explorer keeps the messages that `sent` and `received` ask about in each state, which can add
+states. A `waiting` adds none.
 
 ## Specs and refinement
 

@@ -129,8 +129,24 @@ Where one does not hold yet, the gap is a request below.
   the cells that the step names. It says so when it fails, but not which cell it lacked.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
   for them, because a proof joins an unlock or a send to the step before it. No claim can read a
-  lock's owner or a mailbox, so the joining may never matter. Done when that is proved, or the
-  prover takes the unlock and the send as steps of their own, and the proof counts.
+  lock's owner, so that joining may never matter. A claim can read a mailbox, so a send has to be a
+  step of its own. Done when the proof counts.
+- **Prove Paxos.** `examples/paxos.dg` with 23 lemmas about its messages spends the work limit at
+  three acceptors and two proposers. Every question the prover got to was settled. The steps of the
+  acceptor alone took more than half the limit. Done when agreement is proved for every number of
+  ballots, and the example has the lemmas.
+- **Prove `termination.dg`.** Its lemmas about the token add the counters of several nodes. The prover
+  proves six of the nine and then no longer knows that a sum did not overflow before the step.
+  Done when `no_false_alarm` is proved for every `WORK`.
+- **Prove what depends on the order of messages.** A proof lets messages in an ordered mailbox
+  overtake each other, so a claim that needs their order stays undecided. Done when a proof knows
+  which of two messages from one sender waits first.
+- **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
+  the model's value. Done when a claim about a majority holds for every size, from a proved fact
+  that two majorities share a member.
+- **Compute with a set known only in part.** A step or a cast that needs the exact answer of `any`
+  or `len` over an `aux` set is refused, and with it every claim of the file. In the fuzzer for sets
+  and messages that is the most common refusal. Done when a step takes both outcomes.
 - **Write a saved fact once for every process.** With a fixed set such as `w[i in 0..2]`,
   `danger prove` saves `!w[0].at(..) || ..` and the same line for `w[1]`. A suggestion already says
   `forall c in 0..2`. Done when a saved fact does too, wherever the general form also proves.

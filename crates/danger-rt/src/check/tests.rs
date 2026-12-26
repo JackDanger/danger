@@ -206,7 +206,7 @@ fn snapshot(id: usize) -> TestState {
     TestState {
         g: Collision(id % 2),
         workers: vec![Collision(0), Collision(id % 3)],
-        net: crate::Net { boxes: vec![vec![(id % 2, Collision(id % 5))], vec![]] },
+        net: crate::Net { boxes: vec![vec![(id % 2, Collision(id % 5))], vec![]], history: None },
     }
 }
 

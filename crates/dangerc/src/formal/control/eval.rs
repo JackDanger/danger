@@ -3,7 +3,7 @@
 //! Integer arithmetic wraps, and every place it could overflow or panic is recorded as a
 //! [`Site`] with the condition that reaches it. A construct without a meaning here is refused.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::syntax::{expression, refuse, statements, Block, Expr, ExprKind, Item, Pattern, Refusal, Result};
 use super::term::{Scalar, Sort, Terms, BOOL, T};
@@ -21,6 +21,10 @@ pub enum Ty {
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Tuple(Vec<Ty>),
+    /// A `BTreeSet` or `HashSet`.
+    Set(Box<Ty>),
+    /// A `Pid<M>` or a `Sender`.
+    Pid,
     Unknown(String),
 }
 
@@ -50,6 +54,15 @@ pub enum Val {
     Range(Box<Val>, Box<Val>, bool),
     Procs(usize),
     Proc(usize),
+    /// `cases` holds what each variant would carry. Only the one that `tag` numbers means anything.
+    Enum { name: String, tag: T, cases: Vec<Val> },
+    /// A process by its set's number and its index.
+    Pid { set: T, index: T },
+    /// Which messages the network has seen.
+    Map(T),
+    Set { name: String, key: Ty, map: T },
+    /// What an iterator chain yields.
+    Seq(std::sync::Arc<super::sets::Seq>),
     Opaque(String),
 }
 
@@ -110,9 +123,16 @@ pub struct Place {
     pub nth: Option<usize>,
 }
 
+/// A variant of an enum, and its fields.
+pub type Variant = (String, Vec<(String, Ty)>);
+
 #[derive(Default)]
 pub struct World {
     pub structs: BTreeMap<String, Vec<(String, Ty)>>,
+    /// Each variant of each enum, with the names and types of its fields.
+    pub enums: BTreeMap<String, Vec<Variant>>,
+    pub mail: super::mail::Mail,
+    pub sets: super::sets::Sets,
     pub functions: BTreeMap<String, Function>,
     /// Params, variants and constants.
     pub constants: BTreeMap<String, Val>,
@@ -162,15 +182,22 @@ pub struct Eval<'w> {
     /// Constraints on the fresh constants an evaluation introduced.
     pub facts: Vec<T>,
     pub reading: Reading,
-    /// The arbitrary members that a claim's `forall`s speak of, in order. A second reading of the
-    /// same claim takes them from `again`.
-    pub members: Vec<T>,
-    pub again: std::collections::VecDeque<T>,
-    /// Whether an `exists` had to be looked for, and in how many the evaluation is.
+    /// The keys at which a hypothesis about messages or a set is instantiated.
+    pub known: BTreeMap<String, Vec<Vec<T>>>,
+    /// The arbitrary values at which a claim is judged.
+    pub skolems: Vec<T>,
+    /// Those of an earlier reading of the same claim, to be used again in the same order. The values
+    /// under something that had to be looked for are always new.
+    pub again: VecDeque<T>,
+    /// Whether an `exists` over a range had to be looked for, and in how many the evaluation is.
     pub sought: bool,
-    seeking: usize,
-    scopes: Vec<BTreeMap<String, Val>>,
-    in_function: usize,
+    pub(super) seeking: usize,
+    /// A claim was judged at the known messages or elements only, though others may exist.
+    pub partial: bool,
+    /// The message that the step receives.
+    pub incoming: Option<super::mail::Incoming>,
+    pub(super) scopes: Vec<BTreeMap<String, Val>>,
+    pub(super) in_function: usize,
     results: Vec<Ty>,
     ghost: bool,
     stop: T,
@@ -179,7 +206,7 @@ pub struct Eval<'w> {
     value: Val,
     /// Whether what it reads now makes a predicate more true, or less. Nothing says so outside a
     /// predicate: there a value must be exact.
-    positive: Option<bool>,
+    pub(super) positive: Option<bool>,
     /// Whether it reads a predicate, and not what a program does.
     stated: bool,
     /// Whether a part of a claim that overflows makes the claim say nothing, instead of leaving the
@@ -190,13 +217,13 @@ pub struct Eval<'w> {
     /// What may fail in a claim where only an inexact quantifier says that a run does not get there.
     pub risks: Vec<Site>,
     /// The part of `path` that is exact.
-    sure: Vec<T>,
+    pub(super) sure: Vec<T>,
     /// How many quantifiers so far may have missed something.
-    hazy: usize,
+    pub(super) hazy: usize,
     /// Whether only what may fail counts, and the value does not.
-    probing: bool,
+    pub(super) probing: bool,
     /// How many arbitrary processes the predicate read so far relates.
-    depth: usize,
+    pub(super) depth: usize,
 }
 
 const UNROLL: usize = 512;
@@ -231,7 +258,16 @@ pub fn parse_ty(text: &str) -> Ty {
         let parts = split_top(&tokens[1..tokens.len() - 1], ",");
         return Ty::Tuple(parts.iter().filter(|p| !p.is_empty()).map(|p| parse_ty(&render(p))).collect());
     }
+    if tokens.len() == 1 && tokens[0].is("Sender") {
+        return Ty::Pid;
+    }
     if tokens.len() > 3 && tokens[1].is("<") && tokens.last().is_some_and(|t| t.is(">")) {
+        if tokens[0].is("Pid") {
+            return Ty::Pid;
+        }
+        if tokens[0].is("BTreeSet") || tokens[0].is("HashSet") {
+            return Ty::Set(Box::new(parse_ty(&inside(2))));
+        }
         if tokens[0].is("Option") {
             return Ty::Option(Box::new(parse_ty(&inside(2))));
         }
@@ -267,10 +303,13 @@ impl<'w> Eval<'w> {
             sites: Vec::new(),
             facts: Vec::new(),
             reading: Reading::Claim(Vec::new()),
-            members: Vec::new(),
-            again: std::collections::VecDeque::new(),
+            known: BTreeMap::new(),
+            skolems: Vec::new(),
+            again: VecDeque::new(),
             sought: false,
             seeking: 0,
+            partial: false,
+            incoming: None,
             scopes: Vec::new(),
             in_function: 0,
             results: Vec::new(),
@@ -291,7 +330,7 @@ impl<'w> Eval<'w> {
         }
     }
 
-    fn site(&mut self, when: T, line: u32, kind: Kind) {
+    pub(super) fn site(&mut self, when: T, line: u32, kind: Kind) {
         let fails = when;
         let mut all = self.path.clone();
         all.push(when);
@@ -312,7 +351,7 @@ impl<'w> Eval<'w> {
 
     /// Evaluates what a run gets to only if `cond` holds, which is `exact` or may be so for another
     /// reason.
-    fn under<X>(&mut self, cond: T, exact: bool, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+    pub(super) fn under<X>(&mut self, cond: T, exact: bool, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
         let (path, sure) = (self.path.len(), self.sure.len());
         self.path.push(cond);
         if exact {
@@ -331,6 +370,23 @@ impl<'w> Eval<'w> {
 
     pub fn fresh(&mut self, ty: &Ty, name: &str) -> Val {
         match ty {
+            Ty::Pid => Val::Pid {
+                set: self.terms.fresh(&format!("{name}.set"), Sort::Scalar(Scalar::Bv(8))),
+                index: self.terms.fresh(name, Sort::Scalar(Scalar::Bv(64))),
+            },
+            Ty::Set(key) => {
+                let map = self.terms.fresh(name, Sort::Map(Scalar::Bool));
+                Val::Set { name: name.to_owned(), key: (**key).clone(), map }
+            }
+            Ty::Struct(s) if self.world.enums.contains_key(s) => {
+                let world = self.world;
+                let tag = self.terms.fresh(&format!("{name} variant"), Sort::Scalar(Scalar::Bv(8)));
+                let cases = world.enums[s].iter().map(|(v, fields)| {
+                    let field = |s: &mut Self, (f, ty): &(String, Ty)| s.fresh(ty, &format!("{name}.{v}.{f}"));
+                    Val::Tuple(fields.iter().map(|f| field(self, f)).collect())
+                });
+                Val::Enum { name: s.clone(), cases: cases.collect(), tag }
+            }
             Ty::Unit => Val::Unit,
             Ty::Bool => Val::Bool(self.terms.fresh(name, BOOL)),
             Ty::Int(w, signed) => Val::Int { signed: *signed, t: self.terms.fresh(name, Sort::Scalar(Scalar::Bv(*w))) },
@@ -382,6 +438,17 @@ impl<'w> Eval<'w> {
             Ty::Tuple(parts) => Val::Tuple(parts.iter().map(|ty| self.zero(ty, name)).collect()),
             Ty::Option(inner) => {
                 Val::Option { some: self.terms.bool(false), inner: Box::new(self.fresh(inner, name)) }
+            }
+            Ty::Pid => Val::Pid { set: self.terms.bv(8, 0), index: self.terms.bv(64, 0) },
+            Ty::Set(key) => {
+                let no = self.terms.bool(false);
+                Val::Set { name: name.to_owned(), key: (**key).clone(), map: self.terms.constant_map(no) }
+            }
+            Ty::Struct(s) if self.world.enums.contains_key(s) => {
+                let world = self.world;
+                let case = |e: &mut Self, fields: &Vec<(String, Ty)>| Val::Tuple(fields.iter().map(|(_, ty)| e.zero(ty, name)).collect());
+                let cases = world.enums[s].iter().map(|(_, fields)| case(self, fields)).collect();
+                Val::Enum { name: s.clone(), tag: self.terms.bv(8, 0), cases }
             }
             _ => self.fresh(ty, name),
         }
@@ -480,6 +547,11 @@ impl<'w> Eval<'w> {
                 let w = self.terms.width(*t);
                 Val::Int { signed: *signed, t: self.chosen(&all, w) }
             }
+            (Val::Enum { cases: old, .. }, Val::Enum { name, tag, cases }) => {
+                let cases = old.iter().zip(cases).map(|(o, n)| if matches!(n, Val::Never) { o.clone() } else { self.shaped(o, n) }).collect();
+                Val::Enum { name, tag, cases }
+            }
+            (Val::Set { name, key, .. }, Val::Set { map, .. }) => Val::Set { name: name.clone(), key: key.clone(), map },
             (Val::Option { inner: old, .. }, Val::Option { some, inner }) => {
                 let inner = match *inner {
                     Val::Never => (**old).clone(),
@@ -570,6 +642,16 @@ impl<'w> Eval<'w> {
                 Val::Int { signed, t: self.terms.ite(c, u, t) }
             }
             (Val::Struct(name, a), Val::Struct(_, b)) => Val::Struct(name, self.merge_map(c, a, b, line)?),
+            (Val::Enum { name, tag, cases }, Val::Enum { tag: other, cases: beside, .. }) => Val::Enum {
+                name,
+                tag: self.terms.ite(c, tag, other),
+                cases: cases.into_iter().zip(beside).map(|(a, b)| self.merge(c, a, b, line)).collect::<Result<_>>()?,
+            },
+            (Val::Pid { set, index }, Val::Pid { set: other, index: beside }) => {
+                Val::Pid { set: self.terms.ite(c, set, other), index: self.terms.ite(c, index, beside) }
+            }
+            (Val::Map(a), Val::Map(b)) => Val::Map(self.terms.ite(c, a, b)),
+            (Val::Set { name, key, map }, Val::Set { map: other, .. }) => Val::Set { name, key, map: self.terms.ite(c, map, other) },
             (Val::Array(a), Val::Array(b)) if a.len() == b.len() => {
                 Val::Array(a.into_iter().zip(b).map(|(a, b)| self.merge(c, a, b, line)).collect::<Result<_>>()?)
             }
@@ -628,11 +710,14 @@ impl<'w> Eval<'w> {
         Ok(State { globals, slots })
     }
 
-    fn lookup(&mut self, name: &str, line: u32) -> Result<Val> {
+    pub(super) fn lookup(&mut self, name: &str, line: u32) -> Result<Val> {
         if let Some(v) = self.scopes.iter().rev().find_map(|s| s.get(name)) {
             return Ok(v.clone());
         }
         if self.in_function == 0 {
+            if self.world.sets.derived.contains_key(name) {
+                return self.derived(name, line);
+            }
             if let Some((_, lock)) = self.guards.iter().rev().find(|(g, _)| g == name) {
                 return Ok(self.state.globals[lock].clone());
             }
@@ -745,7 +830,7 @@ impl<'w> Eval<'w> {
         }
     }
 
-    fn assign(&mut self, target: &Expr, v: Val) -> Result<()> {
+    pub(super) fn assign(&mut self, target: &Expr, v: Val) -> Result<()> {
         let line = target.line;
         let (name, steps) = self.place(target)?;
         if name == "_" {
@@ -838,6 +923,7 @@ impl<'w> Eval<'w> {
             pair => pair,
         };
         match (op, a, b) {
+            (op, a @ Val::Seq(_), b) | (op, a, b @ Val::Seq(_)) => self.counted(op, a, b, line),
             ("==", a, b) => Ok(Val::Bool(self.equal(a, b, line)?)),
             ("!=", a, b) => {
                 let same = self.equal(a, b, line)?;
@@ -851,6 +937,11 @@ impl<'w> Eval<'w> {
             }
             (_, Val::Int { signed, t: a }, Val::Int { signed: other, t: b }) => {
                 self.words(op, signed, a, other, b, line)
+            }
+            ("<", a, b) | (">", b, a) => Ok(Val::Bool(self.below(a, b, line)?)),
+            (">=", a, b) | ("<=", b, a) => {
+                let below = self.below(a, b, line)?;
+                Ok(Val::Bool(self.terms.not(below)))
             }
             _ => refuse(line, format!("`{op}` on these values")),
         }
@@ -873,6 +964,42 @@ impl<'w> Eval<'w> {
             }
         }
         if numbers.is_empty() { Ok(Val::Bool(self.terms.or(&holds))) } else { self.few(numbers, line) }
+    }
+
+    /// The order that `derive(PartialOrd)` gives compound values.
+    fn below(&mut self, a: Val, b: Val, line: u32) -> Result<T> {
+        match (a, b) {
+            (Val::Bool(a), Val::Bool(b)) => {
+                let not = self.terms.not(a);
+                Ok(self.terms.and(&[not, b]))
+            }
+            (Val::Tuple(a), Val::Tuple(b)) if a.len() == b.len() => {
+                let mut below = self.terms.bool(false);
+                for (a, b) in a.into_iter().zip(b).rev() {
+                    let less = self.below(a.clone(), b.clone(), line)?;
+                    let same = self.equal(a, b, line)?;
+                    let later = self.terms.and(&[same, below]);
+                    below = self.terms.or(&[less, later]);
+                }
+                Ok(below)
+            }
+            (Val::Option { some, inner }, Val::Option { some: other, inner: beside }) => {
+                let none = self.terms.not(some);
+                let first = self.terms.and(&[none, other]);
+                let inside = match (*inner, *beside) {
+                    (Val::Never, _) | (_, Val::Never) => self.terms.bool(false),
+                    (a, b) => self.below(a, b, line)?,
+                };
+                let second = self.terms.and(&[some, other, inside]);
+                Ok(self.terms.or(&[first, second]))
+            }
+            (a @ (Val::Int { .. } | Val::Lit(_)), b @ (Val::Int { .. } | Val::Lit(_))) => {
+                let v = self.binary("<", a, b, line)?;
+                self.truth(v, line)
+            }
+            (Val::Opaque(what), _) | (_, Val::Opaque(what)) => refuse(line, what),
+            _ => refuse(line, "an order between these values"),
+        }
     }
 
     fn literals(&mut self, op: &str, x: i128, y: i128, line: u32) -> Result<Val> {
@@ -1042,6 +1169,24 @@ impl<'w> Eval<'w> {
                 let inside = self.terms.implies(some, inside);
                 self.terms.and(&[alike, inside])
             }
+            (Val::Struct(name, a), Val::Struct(other, b)) if name == other && a.len() == b.len() => {
+                let parts = a.into_values().zip(b.into_values()).map(|(a, b)| self.equal(a, b, line)).collect::<Result<Vec<_>>>()?;
+                self.terms.and(&parts)
+            }
+            (Val::Unit, Val::Unit) => self.terms.bool(true),
+            (Val::Pid { set, index }, Val::Pid { set: other, index: beside }) => self.terms.same(&[set, index], &[other, beside]),
+            (Val::Enum { tag, cases, .. }, Val::Enum { tag: other, cases: beside, .. }) => {
+                let mut parts = vec![self.terms.eq(tag, other)];
+                for (k, (a, b)) in cases.into_iter().zip(beside).enumerate() {
+                    if matches!(a, Val::Never) || matches!(b, Val::Never) {
+                        continue;
+                    }
+                    let k = self.terms.bv(8, k as u64);
+                    let (here, inside) = (self.terms.eq(tag, k), self.equal(a, b, line)?);
+                    parts.push(self.terms.implies(here, inside));
+                }
+                self.terms.and(&parts)
+            }
             (Val::Opaque(what), _) | (_, Val::Opaque(what)) => return refuse(line, what),
             _ => return refuse(line, "an equality between these values"),
         })
@@ -1067,7 +1212,7 @@ impl<'w> Eval<'w> {
         Ok(Val::Int { signed, t })
     }
 
-    fn range(&mut self, lo: Val, hi: Val, line: u32) -> Result<(Ty, T, T)> {
+    pub(super) fn range(&mut self, lo: Val, hi: Val, line: u32) -> Result<(Ty, T, T)> {
         let ty = match (&lo, &hi) {
             (Val::Int { signed, t }, _) | (_, Val::Int { signed, t }) => Ty::Int(self.terms.width(*t), *signed),
             _ => Ty::Int(64, false),
@@ -1077,8 +1222,12 @@ impl<'w> Eval<'w> {
         Ok((ty, lo, hi))
     }
 
-    fn typed(&mut self, e: &Expr, ty: &Ty) -> Result<Val> {
+    pub(super) fn typed(&mut self, e: &Expr, ty: &Ty) -> Result<Val> {
         match (&*e.kind, ty) {
+            (ExprKind::Call(name, args), Ty::Set(key)) if args.is_empty() && matches!(name.as_str(), "BTreeSet::new" | "HashSet::new" | "Default::default") => {
+                let no = self.terms.bool(false);
+                Ok(Val::Set { name: String::new(), key: (**key).clone(), map: self.terms.constant_map(no) })
+            }
             (ExprKind::Repeat(item, count), Ty::Array(elem, len)) => {
                 let item = self.typed(item, elem)?;
                 let count = self.expr(count)?;
@@ -1168,7 +1317,7 @@ impl<'w> Eval<'w> {
         self.expr(&e)
     }
 
-    fn applied(&mut self, var: &str, v: Val, body: &Expr, ty: Option<&Ty>) -> Result<Val> {
+    pub(super) fn applied(&mut self, var: &str, v: Val, body: &Expr, ty: Option<&Ty>) -> Result<Val> {
         self.scopes.push(BTreeMap::from([(var.to_owned(), v)]));
         let out = self.maybe_typed(body, ty);
         self.scopes.pop();
@@ -1179,7 +1328,7 @@ impl<'w> Eval<'w> {
         self.applied(var, v, body, None)
     }
 
-    fn unsigned<X>(&mut self, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+    pub(super) fn unsigned<X>(&mut self, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
         let positive = self.positive.take();
         let out = run(self);
         self.positive = positive;
@@ -1192,13 +1341,13 @@ impl<'w> Eval<'w> {
         use ExprKind as Is;
         let helps = match &*e.kind {
             Is::Unary(op, _) => matches!(op, '&' | '*' | '!'),
-            Is::Binary(op, ..) => op == "&&" || op == "||",
-            Is::Method(_, name, _) => name == "all" || name == "any",
+            Is::Method(_, name, _) => matches!(name.as_str(), "all" | "any" | "is_empty" | "contains"),
+            Is::Macro(name, _) => name == super::mail::MACRO,
+            Is::Binary(op, ..) => matches!(op.as_str(), "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">="),
             Is::If(..) | Is::Match(..) | Is::Block(_) => true,
             Is::Int(..) | Is::Bool(_) | Is::Text(_) | Is::Name(_) | Is::Assign(..) | Is::Cast(..) | Is::Call(..) => false,
             Is::Field(..) | Is::Index(..) | Is::Array(_) | Is::Repeat(..) | Is::Tuple(_) | Is::Struct(..) | Is::Range(..) => false,
-            Is::Closure(..) | Is::For(..) | Is::While(..) | Is::Loop(_) | Is::Break | Is::Continue | Is::Return(_) => false,
-            Is::Macro(..) => false,
+            Is::Closure(..) | Is::Lambda(..) | Is::For(..) | Is::While(..) | Is::Loop(_) | Is::Break | Is::Continue | Is::Return(_) => false,
         };
         let from = self.sites.len();
         let v = if helps { self.value_of(e)? } else { self.unsigned(|s| s.value_of(e))? };
@@ -1231,7 +1380,10 @@ impl<'w> Eval<'w> {
                 "u8::MAX" | "u16::MAX" | "u32::MAX" | "u64::MAX" | "usize::MAX" => {
                     self.coerce(Val::Lit(-1), &parse_ty(name.trim_end_matches("::MAX")), line)
                 }
-                _ => self.lookup(name, line),
+                _ => match self.variant(name) {
+                    Some((ty, k)) => self.enumerated(&ty, k, Vec::new(), line),
+                    None => self.lookup(name, line),
+                },
             },
             ExprKind::Unary('&' | '*', e) => self.expr(e),
             ExprKind::Unary('!', inner) => {
@@ -1360,6 +1512,16 @@ impl<'w> Eval<'w> {
             }
             ExprKind::Tuple(parts) if parts.is_empty() => Ok(Val::Unit),
             ExprKind::Tuple(parts) => Ok(Val::Tuple(parts.iter().map(|p| self.expr(p)).collect::<Result<_>>()?)),
+            ExprKind::Struct(name, fields) if self.variant(name).is_some() => {
+                let (ty, k) = self.variant(name).unwrap();
+                let world = self.world;
+                let mut values = Vec::new();
+                for (f, ty) in &world.enums[&ty][k].1 {
+                    let Some((_, e)) = fields.iter().find(|(n, _)| n == f) else { return refuse(line, format!("a `{name}` without its `{f}`")) };
+                    values.push(self.typed(e, ty)?);
+                }
+                self.enumerated(&ty, k, values, line)
+            }
             ExprKind::Struct(name, fields) => {
                 let Some(types) = self.world.structs.get(name) else { return refuse(line, format!("the type `{name}`")) };
                 let mut out = BTreeMap::new();
@@ -1375,7 +1537,7 @@ impl<'w> Eval<'w> {
             ExprKind::Range(lo, hi, inclusive) => {
                 Ok(Val::Range(Box::new(self.expr(lo)?), Box::new(self.expr(hi)?), *inclusive))
             }
-            ExprKind::Closure(..) => refuse(line, "a closure here"),
+            ExprKind::Closure(..) | ExprKind::Lambda(..) => refuse(line, "a closure here"),
             ExprKind::For(var, range, body) => {
                 let range = self.expr(range)?;
                 self.for_loop(var, range, line, &mut |s| s.block(body, None).map(|_| ()))?;
@@ -1421,6 +1583,7 @@ impl<'w> Eval<'w> {
     fn macro_call(&mut self, name: &str, body: &[Token], line: u32) -> Result<Val> {
         let parts = split_top(body, ",");
         match name {
+            super::mail::MACRO => self.messages(body, line),
             "log" | "println" | "eprintln" | "print" | "eprint" => {
                 let writes = |t: &Token| t.is("mut") || t.is("{") || (t.text.ends_with('=') && !matches!(t.text.as_str(), "==" | "<=" | ">=" | "!=") && t.kind == crate::lexer::Kind::Punct);
                 if body.iter().any(writes) {
@@ -1481,8 +1644,51 @@ impl<'w> Eval<'w> {
         )
     }
 
+    /// The number of a variant written `Enum::Variant`, and its enum.
+    pub fn variant(&self, path: &str) -> Option<(String, usize)> {
+        let (ty, variant) = path.rsplit_once("::")?;
+        let k = self.world.enums.get(ty)?.iter().position(|(v, _)| v == variant)?;
+        Some((ty.to_owned(), k))
+    }
+
+    pub fn enumerated(&mut self, ty: &str, k: usize, values: Vec<Val>, line: u32) -> Result<Val> {
+        let variants = &self.world.enums[ty];
+        if variants[k].1.len() != values.len() {
+            return refuse(line, format!("a partial `{ty}::{}`", variants[k].0));
+        }
+        let mut cases = vec![Val::Never; variants.len()];
+        cases[k] = Val::Tuple(values);
+        Ok(Val::Enum { name: ty.to_owned(), tag: self.terms.bv(8, k as u64), cases })
+    }
+
     pub fn fits(&mut self, p: &Pattern, v: &Val, bound: &mut BTreeMap<String, Val>, line: u32) -> Result<T> {
         Ok(match (p, v) {
+            (Pattern::Path(path, fields), Val::Enum { name, tag, cases }) => {
+                let Some((_, k)) = self.variant(path).filter(|(ty, _)| ty == name) else { return refuse(line, format!("the pattern `{path}`")) };
+                let number = self.terms.bv(8, k as u64);
+                let here = self.terms.eq(*tag, number);
+                let world = self.world;
+                let mut parts = vec![here];
+                for (f, p) in fields {
+                    let Some(at) = world.enums[name][k].1.iter().position(|(n, _)| n == f) else { return refuse(line, format!("the field `{f}` of `{path}`")) };
+                    match &cases[k] {
+                        Val::Tuple(values) => parts.push(self.fits(p, &values[at], bound, line)?),
+                        _ if self.terms.as_bool(here) == Some(false) => {
+                            names(p, &mut |n| drop(bound.insert(n.to_owned(), Val::Never)));
+                        }
+                        _ => return refuse(line, format!("the pattern `{path}` here")),
+                    }
+                }
+                self.terms.and(&parts)
+            }
+            (Pattern::Path(path, fields), Val::Struct(name, values)) if path == name => {
+                let mut parts = Vec::new();
+                for (f, p) in fields {
+                    let Some(v) = values.get(f) else { return refuse(line, format!("the field `{f}` of `{path}`")) };
+                    parts.push(self.fits(p, v, bound, line)?);
+                }
+                self.terms.and(&parts)
+            }
             (Pattern::Any, _) => self.terms.bool(true),
             (Pattern::Bind(name), v) => {
                 bound.insert(name.clone(), v.clone());
@@ -1497,6 +1703,10 @@ impl<'w> Eval<'w> {
             (Pattern::Tuple(all), Val::Tuple(vs)) if all.len() == vs.len() => {
                 let parts = all.iter().zip(vs).map(|(p, v)| self.fits(p, v, bound, line)).collect::<Result<Vec<_>>>()?;
                 self.terms.and(&parts)
+            }
+            (Pattern::Tuple(all), Val::Never) => {
+                all.iter().for_each(|p| names(p, &mut |n| drop(bound.insert(n.to_owned(), Val::Never))));
+                self.terms.bool(true)
             }
             (Pattern::Variant(name, inner), Val::Option { some, inner: v }) => match (name.as_str(), inner) {
                 ("Some", Some(p)) => {
@@ -1625,7 +1835,7 @@ impl<'w> Eval<'w> {
     fn block_here(&mut self, b: &Block, ty: Option<&Ty>) -> Result<Val> {
         for item in &b.stmts {
             let line = match item {
-                Item::Let { line, .. } => *line,
+                Item::Let { line, .. } | Item::Unpack { line, .. } => *line,
                 Item::Expr(e) => e.line,
             };
             self.when_active(line, &mut |s| s.unsigned(|s| match item {
@@ -1640,6 +1850,7 @@ impl<'w> Eval<'w> {
                     s.scopes.last_mut().unwrap().insert(name.clone(), v);
                     Ok(())
                 }
+                Item::Unpack { pattern, value, line } => s.unpack(pattern, value, *line),
                 Item::Expr(e) => s.expr(e).map(|_| ()),
             }))?;
         }
@@ -1652,7 +1863,28 @@ impl<'w> Eval<'w> {
         self.branch(active, value.line, |s| s.maybe_typed(value, ty), |_| Ok(Val::Never))
     }
 
+    /// `let PATTERN = VALUE;` in the innermost scope.
+    fn unpack(&mut self, pattern: &Pattern, value: &Expr, line: u32) -> Result<()> {
+        let v = self.expr(value)?;
+        let mut bound = BTreeMap::new();
+        self.fits(pattern, &v, &mut bound, line)?;
+        match self.scopes.last_mut() {
+            Some(scope) => scope.extend(bound),
+            None => return refuse(line, "a `let` with a pattern here"),
+        }
+        Ok(())
+    }
+
     fn call(&mut self, name: &str, args: &[Expr], line: u32) -> Result<Val> {
+        if let Some((ty, k)) = self.variant(name) {
+            let world = self.world;
+            let fields = &world.enums[&ty][k].1;
+            if fields.len() != args.len() {
+                return refuse(line, format!("the call `{name}(..)`"));
+            }
+            let values = args.iter().zip(fields).map(|(e, (_, ty))| self.typed(e, ty)).collect::<Result<_>>()?;
+            return self.enumerated(&ty, k, values, line);
+        }
         match (name, args) {
             ("Some", [e]) => {
                 let inner = Box::new(self.expr(e)?);
@@ -1713,8 +1945,11 @@ impl<'w> Eval<'w> {
     }
 
     fn method(&mut self, base: &Expr, name: &str, args: &[Expr], line: u32) -> Result<Val> {
-        let on = if matches!(name, "all" | "any") { self.unsigned(|s| s.expr(base))? } else { self.expr(base)? };
-        if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or((name == "done").then_some("done"))) {
+        if let ("take", []) | ("insert", [_]) = (name, args) {
+            return self.mutate(base, name, args, line);
+        }
+        let on = self.unsigned(|s| s.expr(base))?;
+        if let (Val::Procs(set), Some(label)) = (&on, name.strip_prefix("at_").or(matches!(name, "started" | "done").then_some(name))) {
             let _ = label;
             let set = *set;
             let mine: Vec<usize> = (0..self.state.slots.len()).filter(|k| self.state.slots[*k].set == set).collect();
@@ -1733,7 +1968,11 @@ impl<'w> Eval<'w> {
             (Val::Words { len, .. }, "len", []) => Ok(Val::Int { signed: false, t: len }),
             (Val::Array(parts), "len", []) => Ok(Val::Int { signed: false, t: self.terms.bv(64, parts.len() as u64) }),
             (domain, "all" | "any", [f]) => match &*f.kind {
-                ExprKind::Closure(var, body) => self.quantified(domain, name == "all", var, body, line),
+                ExprKind::Closure(var, body) if !matches!(domain, Val::Set { .. } | Val::Seq(_) | Val::Array(_)) => {
+                    self.quantified(domain, name == "all", var, body, line)
+                }
+                ExprKind::Closure(var, body) => self.over(domain, name == "all", &Pattern::Bind(var.clone()), body, line),
+                ExprKind::Lambda(pattern, body) => self.over(domain, name == "all", pattern, body, line),
                 _ => refuse(line, format!("`.{name}(..)` without a closure")),
             },
             (Val::Result { ok, .. }, "is_ok", []) => Ok(Val::Bool(ok)),
@@ -1779,6 +2018,7 @@ impl<'w> Eval<'w> {
                     _ => refuse(line, format!("the method `{name}`")),
                 }
             }
+            (v @ (Val::Set { .. } | Val::Seq(_) | Val::Range(..)), ..) => self.chained(v, name, args, line),
             _ => refuse(line, format!("the method `{name}`")),
         }
     }
@@ -1852,6 +2092,11 @@ impl<'w> Eval<'w> {
                 Some(at) => at.clone(),
                 None => return refuse(line, format!("the label `{label}`, which `{}` never reaches", shape.name)),
             },
+            None if name == "started" => {
+                let start = self.terms.bv(16, 0);
+                let waits = self.terms.eq(pc, start);
+                return Ok(Val::Bool(self.terms.not(waits)));
+            }
             None if name == "done" => vec![shape.done],
             None if name == "panicked" => Vec::new(),
             None => return refuse(line, format!("the process method `{name}`")),
@@ -1970,12 +2215,7 @@ impl<'w> Eval<'w> {
         }
         self.hazy += 1;
         let at: Vec<T> = if skolem {
-            let kept = if self.seeking == 0 { self.again.pop_front() } else { None };
-            let member = kept.unwrap_or_else(|| self.terms.fresh(var, Sort::Scalar(Scalar::Bv(w))));
-            if self.seeking == 0 || matches!(self.reading, Reading::Assume(_)) {
-                self.members.push(member);
-            }
-            vec![member]
+            vec![self.skolem(var, Scalar::Bv(w))]
         } else {
             let known = match self.reading.clone() {
                 Reading::Assume(known) => known,
@@ -2027,7 +2267,7 @@ impl<'w> Eval<'w> {
 
     /// A run tries the next member only if the last one, of which the body says `v`, does not settle
     /// the quantifier.
-    fn goes_on(&mut self, all: bool, v: T, exact: bool) {
+    pub(super) fn goes_on(&mut self, all: bool, v: T, exact: bool) {
         let on = if all { v } else { self.terms.not(v) };
         self.path.push(on);
         if exact {
@@ -2140,7 +2380,7 @@ impl<'w> Eval<'w> {
                 let v = self.choose(range, line)?;
                 self.set_local(name, v, line)
             }
-            StmtKind::Aux(tokens) => self.ghost(tokens, None, line),
+            StmtKind::Aux(tokens) => self.ghost(self.world.sets.strip(tokens), None, line),
             StmtKind::If { cond, then, otherwise } => {
                 let cond = self.tokens(cond, line)?;
                 let cond = self.truth(cond, line)?;
@@ -2178,9 +2418,12 @@ impl<'w> Eval<'w> {
             }
             StmtKind::Rust(tokens) => {
                 let b = statements(tokens, line)?;
+                if let ([Item::Unpack { pattern, value, .. }], None) = (b.stmts.as_slice(), &b.value) {
+                    return self.unpack(pattern, value, line);
+                }
                 self.block(&b, None).map(|_| ())
             }
-            StmtKind::Send { .. } => refuse(line, "`send`"),
+            StmtKind::Send { target, message } => self.send(target, message, line),
             StmtKind::Start { .. } => refuse(line, "`start`"),
             _ => refuse(line, format!("the statement `{}`", s.source)),
         }
@@ -2220,7 +2463,7 @@ impl<'w> Eval<'w> {
         .map(|_| ())
     }
 
-    fn sequence(&mut self, body: &[Stmt], types: &BTreeMap<String, Ty>) -> Result<()> {
+    pub(super) fn sequence(&mut self, body: &[Stmt], types: &BTreeMap<String, Ty>) -> Result<()> {
         self.scopes.push(BTreeMap::new());
         for stmt in body {
             if let Err(e) = self.when_active(stmt.line, &mut |s| s.structured(stmt, false, types)) {
@@ -2247,12 +2490,23 @@ pub fn scalar_of(ty: &Ty) -> Option<Scalar> {
     }
 }
 
-fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+/// The names that a pattern binds.
+pub fn names(p: &Pattern, f: &mut dyn FnMut(&str)) {
+    match p {
+        Pattern::Bind(name) => f(name),
+        Pattern::Variant(_, Some(p)) => names(p, f),
+        Pattern::Tuple(all) | Pattern::Or(all) => all.iter().for_each(|p| names(p, f)),
+        Pattern::Path(_, fields) => fields.iter().for_each(|(_, p)| names(p, f)),
+        _ => {}
+    }
+}
+
+pub(super) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     let block = |b: &Block, f: &mut dyn FnMut(&Expr)| {
         for item in &b.stmts {
             match item {
-                Item::Let { value: Some(e), .. } | Item::Expr(e) => visit(e, f),
+                Item::Let { value: Some(e), .. } | Item::Unpack { value: e, .. } | Item::Expr(e) => visit(e, f),
                 Item::Let { .. } => {}
             }
         }
@@ -2261,7 +2515,7 @@ fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }
     };
     match &*e.kind {
-        ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Field(a, _) | ExprKind::Closure(_, a) => visit(a, f),
+        ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Field(a, _) | ExprKind::Closure(_, a) | ExprKind::Lambda(_, a) => visit(a, f),
         ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Index(a, b) | ExprKind::Range(a, b, _) | ExprKind::Repeat(a, b) => {
             visit(a, f);
             visit(b, f);

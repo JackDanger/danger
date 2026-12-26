@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use super::cover::Cover;
 use super::eval::{State, Ty, Val};
+use super::mail::{group, Seen, HEADER};
 use super::steps::{tally, System};
 use super::term::{signed, Terms, T};
 
@@ -29,7 +30,35 @@ pub enum Word {
     Number(u64),
     Param(String),
     Op(Arith, Box<Word>, Box<Word>),
+    /// One word of the message that the fact speaks of.
+    Part(usize),
+    /// How many copies of that message wait.
+    Copies,
+    /// Whether some process took that message.
+    Taken,
+    /// An unsigned word made this many bits long.
+    Wide(Box<Word>, u32),
 }
+
+/// The process of a fact that its message comes from or goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum End {
+    Sender,
+    Receiver,
+}
+
+/// The messages that a fact speaks of.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Said {
+    pub family: usize,
+    pub seen: Seen,
+    /// The value of a flag that the message carries.
+    pub flag: Option<(usize, bool)>,
+    pub end: End,
+}
+
+/// The messages and set elements about which a step is asked, by kind.
+pub type Keys = BTreeMap<String, Vec<Vec<T>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Arith {
@@ -104,7 +133,7 @@ impl Word {
     fn renumber(&mut self, role: &[usize]) {
         match self {
             Word::Local(k, _) => *k = role[*k],
-            Word::At(_, index) => index.renumber(role),
+            Word::At(_, index) | Word::Wide(index, _) => index.renumber(role),
             Word::Op(_, a, b) => {
                 a.renumber(role);
                 b.renumber(role);
@@ -149,9 +178,11 @@ impl Atom {
     }
 }
 
-/// At least one atom holds, for every choice of processes and cells.
+/// At least one atom holds, for every choice of processes and cells, and of messages if it speaks
+/// of any.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Fact {
+    pub said: Option<Said>,
     pub who: Vec<Who>,
     /// The array that each quantified cell belongs to.
     pub cells: Vec<String>,
@@ -173,7 +204,7 @@ impl Fact {
         let who = order.into_iter().map(|k| who[k]).collect();
         any.sort();
         any.dedup();
-        Fact { who, cells, any }
+        Fact { said: None, who, cells, any }
     }
 }
 
@@ -209,6 +240,8 @@ pub struct View {
     pub globals: Leaves,
     pub arrays: BTreeMap<String, Row>,
     pub slots: Vec<SlotView>,
+    /// The maps, which only the walks read.
+    pub maps: BTreeMap<String, T>,
 }
 
 impl View {
@@ -228,6 +261,14 @@ fn flatten(name: &str, v: &Val, (out, arrays): Found<'_>) {
         }
         Val::Int { signed, t } => {
             out.insert(name.to_owned(), (*t, Shape::Int(0, *signed)));
+        }
+        Val::Enum { tag, cases, .. } => {
+            out.insert(format!("{name} variant"), (*tag, Shape::Int(0, false)));
+            cases.iter().enumerate().for_each(|(k, v)| flatten(&format!("{name}.{k}"), v, (&mut *out, &mut *arrays)));
+        }
+        Val::Pid { set, index } => {
+            out.insert(format!("{name}.set"), (*set, Shape::Int(0, false)));
+            out.insert(name.to_owned(), (*index, Shape::Int(0, false)));
         }
         Val::Words { elem, words, len } => {
             let shape = match elem {
@@ -264,6 +305,29 @@ fn flatten(name: &str, v: &Val, (out, arrays): Found<'_>) {
     }
 }
 
+fn maps(name: &str, v: &Val, out: &mut BTreeMap<String, T>) {
+    match v {
+        Val::Map(t) | Val::Set { map: t, .. } => drop(out.insert(name.to_owned(), *t)),
+        Val::Struct(_, fields) => fields.iter().for_each(|(f, v)| maps(&format!("{name}.{f}"), v, out)),
+        Val::Array(parts) | Val::Tuple(parts) => parts.iter().enumerate().for_each(|(k, v)| maps(&format!("{name}.{k}"), v, out)),
+        Val::Option { inner, .. } => maps(name, inner, out),
+        _ => {}
+    }
+}
+
+/// The parts of `state` that plain facts read: its own, and what the network holds of each process.
+pub fn watched(terms: &mut Terms, system: &System<'_>, state: &State) -> View {
+    let mut out = view(terms, state);
+    for (k, slot) in out.slots.iter_mut().enumerate() {
+        for (name, t) in system.world.mail.about(&system.world, terms, state, k) {
+            let shape = if terms.sort(t) == super::term::BOOL { Shape::Bool } else { Shape::Int(64, false) };
+            slot.locals.insert(name, (t, shape));
+        }
+    }
+    out
+}
+
+/// The parts of `state` that it holds itself.
 pub fn view(terms: &Terms, state: &State) -> View {
     let sized = |terms: &Terms, leaves: &mut Leaves| {
         for (t, shape) in leaves.values_mut() {
@@ -305,7 +369,20 @@ pub fn view(terms: &Terms, state: &State) -> View {
             SlotView { exists: s.exists, pc: s.pc, locals }
         })
         .collect();
-    View { globals, arrays, slots }
+    let mut held = BTreeMap::new();
+    state.globals.iter().for_each(|(name, v)| maps(name, v, &mut held));
+    for (k, slot) in state.slots.iter().enumerate() {
+        slot.locals.iter().for_each(|(name, v)| maps(&format!("{k}.{name}"), v, &mut held));
+    }
+    View { globals, arrays, slots, maps: held }
+}
+
+/// The message that a fact is read at, and the state whose network it is in.
+#[derive(Clone, Copy)]
+pub struct Told<'r> {
+    pub state: &'r State,
+    pub family: usize,
+    pub key: &'r [T],
 }
 
 /// Where a fact is read: the processes and the cells its names stand for.
@@ -314,6 +391,7 @@ pub struct Reader<'r> {
     pub view: &'r View,
     pub picked: &'r [usize],
     pub cells: &'r [T],
+    pub told: Option<Told<'r>>,
 }
 
 impl Reader<'_> {
@@ -350,6 +428,16 @@ impl Reader<'_> {
                 Val::Int { t, signed } => (*t, Shape::Int(terms.width(*t), *signed)),
                 _ => return None,
             },
+            Word::Part(k) => {
+                let t = *self.told?.key.get(*k)?;
+                (t, if terms.sort(t) == super::term::BOOL { Shape::Bool } else { Shape::Int(terms.width(t), self.signed(*k)?) })
+            }
+            Word::Copies => (self.held(terms, Seen::Waiting)?, Shape::Int(64, false)),
+            Word::Taken => (self.held(terms, Seen::Received)?, Shape::Bool),
+            Word::Wide(w, width) => {
+                let t = self.word(terms, w, None)?.0;
+                (terms.resize(t, *width, false), Shape::Int(*width, false))
+            }
             Word::Op(op, a, b) => {
                 let (a, b, shape) = self.pair(terms, a, b, wanted)?;
                 let op = match op {
@@ -359,6 +447,43 @@ impl Reader<'_> {
                 (terms.bin(op, a, b), shape)
             }
         })
+    }
+
+    fn held(&self, terms: &mut Terms, seen: Seen) -> Option<T> {
+        let told = self.told?;
+        Some(terms.get(self.system.world.mail.map(told.state, seen, told.family), told.key))
+    }
+
+    fn signed(&self, part: usize) -> Option<bool> {
+        let world = &self.system.world;
+        super::mail::words(world, &world.mail.families[self.told?.family]).get(part).map(|w| w.1)
+    }
+
+    /// What must be false of the message for the fact to say nothing about it.
+    fn unsaid(&self, terms: &mut Terms, said: &Said) -> Option<Vec<T>> {
+        let there = self.held(terms, said.seen)?;
+        let key = self.told?.key;
+        let mut out = vec![if said.seen == Seen::Waiting {
+            let zero = terms.bv(64, 0);
+            terms.eq(there, zero)
+        } else {
+            terms.not(there)
+        }];
+        if let Some((part, wanted)) = said.flag {
+            out.push(if wanted { terms.not(key[part]) } else { key[part] });
+        }
+        for slot in self.picked {
+            let slot = &self.system.state.slots[*slot];
+            let here = match said.end {
+                End::Receiver => terms.eq(key[0], slot.index),
+                End::Sender => {
+                    let set = terms.bv(8, slot.set as u64);
+                    terms.same(&key[1..HEADER], &[set, slot.index])
+                }
+            };
+            out.push(terms.not(here));
+        }
+        Some(out)
     }
 
     fn pair(&self, terms: &mut Terms, a: &Word, b: &Word, wanted: Option<Shape>) -> Option<(T, T, Shape)> {
@@ -423,6 +548,9 @@ impl Reader<'_> {
         for slot in self.picked {
             any.push(terms.not(self.view.slots[*slot].exists));
         }
+        if let Some(said) = &fact.said {
+            any.extend(self.unsaid(terms, said)?);
+        }
         for (cell, array) in self.cells.iter().zip(&fact.cells) {
             let len = match &self.view.arrays.get(array)?.cells {
                 Cells::Words { len, .. } => *len,
@@ -432,6 +560,13 @@ impl Reader<'_> {
             any.push(terms.not(inside));
         }
         Some(terms.or(&any))
+    }
+}
+
+impl Said {
+    /// The messages in `keys` that the fact may speak of.
+    pub fn among<'k>(&self, keys: &'k Keys) -> &'k [Vec<T>] {
+        keys.get(&group(self.family)).map_or(&[], Vec::as_slice)
     }
 }
 

@@ -5,10 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::eval::{parse_ty, Eval, Function, Place as Position, ProcShape, Slot, State, Ty, Val, World};
+use super::eval::{parse_ty, Eval, Function, Place as Position, ProcShape, Slot, State, Ty, Val, Variant, World};
+use super::mail::{Arrival, Mail};
+use super::sets::Sets;
 use super::syntax::{refuse, Refusal, Result};
 use super::term::{Scalar, Sort, Terms, T};
-use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, Rhs, SharedKind, Stmt, StmtKind, Tokens};
+use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Timeout, Tokens};
 use crate::lexer::{render, Token};
 use crate::sugar::split_top;
 
@@ -23,6 +25,11 @@ enum Code<'a> {
     Unlock(String),
     Start { var: String, from: Tokens, to: Tokens, line: u32 },
     Next { var: String, line: u32 },
+    /// Runs the arm that takes the message, in the same step.
+    Dispatch { arms: &'a [ReceiveArm], timeout: Option<&'a Timeout>, line: u32 },
+    /// Keeps the message and the number of its arm, whose body has interleaving points.
+    Pick { id: usize, arms: &'a [ReceiveArm], line: u32 },
+    Forget(usize),
 }
 
 enum Term {
@@ -36,6 +43,7 @@ enum Head<'a> {
     None,
     Op(&'a Op, Option<String>),
     Lock { lock: String, until: Option<&'a Tokens> },
+    Receive { defers: &'a [Tokens], timeout: bool },
 }
 
 pub struct Location<'a> {
@@ -45,6 +53,8 @@ pub struct Location<'a> {
     pub boundary: bool,
     label: Option<String>,
     guards: Vec<(String, String)>,
+    /// The `receive` arms around it, whose patterns bind names here.
+    arms: Vec<(usize, &'a ReceiveArm)>,
     code: Vec<Code<'a>>,
     term: Term,
 }
@@ -59,6 +69,7 @@ struct Loop {
 struct Builder<'a> {
     at: Vec<Location<'a>>,
     guards: Vec<(String, String)>,
+    arms: Vec<(usize, &'a ReceiveArm)>,
     loops: Vec<Loop>,
 }
 
@@ -71,6 +82,7 @@ impl<'a> Builder<'a> {
             boundary,
             label: None,
             guards: self.guards.clone(),
+            arms: self.arms.clone(),
             code: Vec::new(),
             term: Term::Open,
         });
@@ -192,7 +204,32 @@ impl<'a> Builder<'a> {
                     }
                     cur = self.plain(s.line);
                 }
-                StmtKind::Receive { .. } => return refuse(s.line, "`receive`: message passing"),
+                StmtKind::Receive { id, arms, defers, timeout } => {
+                    cur = self.step(cur, s, Head::Receive { defers, timeout: timeout.is_some() });
+                    if !s.receive_needs_arm_lowering() {
+                        self.at[cur].code.push(Code::Dispatch { arms, timeout: timeout.as_ref(), line: s.line });
+                        continue;
+                    }
+                    self.at[cur].code.push(Code::Pick { id: *id, arms, line: s.line });
+                    let join = self.plain(s.line);
+                    let mut test = cur;
+                    for (k, a) in arms.iter().enumerate() {
+                        self.arms.push((*id, a));
+                        let body = self.plain(a.body.first().map_or(s.line, |b| b.line));
+                        let end = self.lower(&a.body, body)?;
+                        self.arms.pop();
+                        let next = self.plain(s.line);
+                        self.at[test].term = Term::Branch(crate::sugar::toks(&format!("__dg_arm_{id} == {k}"), s.line), body, next);
+                        self.at[end].code.push(Code::Forget(*id));
+                        self.goto(end, join);
+                        test = next;
+                    }
+                    if let Some(t) = timeout {
+                        test = self.lower(&t.body, test)?;
+                    }
+                    self.goto(test, join);
+                    cur = join;
+                }
                 _ => return refuse(s.line, format!("an interleaving point inside `{}`", s.source)),
             }
         }
@@ -207,6 +244,7 @@ pub struct Transition {
     pub when: Vec<T>,
     pub next: State,
     pub sites: Vec<super::eval::Site>,
+    pub arrival: Option<Arrival>,
 }
 
 pub struct System<'a> {
@@ -231,6 +269,8 @@ pub struct System<'a> {
     /// The locals of each set that some statement uses together with shared or aux state.
     pub linked: Vec<BTreeSet<String>>,
     pub assumed: Vec<String>,
+    /// The names that processes give their own index.
+    pub indexes: Vec<String>,
 }
 
 pub fn tally(name: &str) -> String {
@@ -274,9 +314,6 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
 
     let mut locations = Vec::new();
     for proc in &program.procs {
-        if proc.mailbox.is_some() {
-            return refuse(proc.line, format!("the mailbox of `{}`: message passing", proc.name));
-        }
         if proc.dormant {
             return refuse(proc.line, format!("the dormant process `{}`", proc.name));
         }
@@ -330,8 +367,18 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
             offsets.push(*t);
         }
     }
-    let types: Vec<BTreeMap<String, Ty>> =
-        infos.iter().map(|i| i.hoisted.iter().map(|h| (h.name.clone(), parse_ty(&h.ty))).collect()).collect();
+    let typed = |(k, info): (usize, &crate::sema::ProcInfo)| {
+        let message = program.procs[k].mailbox.as_ref().map(|m| parse_ty(&render(&m.message)));
+        let received = |name: &str| name.starts_with("__dg_received_").then(|| message.clone()).flatten();
+        let ty = |h: &crate::sema::Hoisted| match received(&h.name) {
+            Some(message) => Ty::Option(Box::new(Ty::Tuple(vec![Ty::Pid, message]))),
+            None => parse_ty(&h.ty),
+        };
+        info.hoisted.iter().map(|h| (h.name.clone(), ty(h))).collect()
+    };
+    let types: Vec<BTreeMap<String, Ty>> = infos.iter().enumerate().map(typed).collect();
+    world.mail = Mail::of(program, &world)?;
+    world.sets = Sets::of(program, &world, terms);
 
     let mut writers: BTreeMap<String, (bool, bool)> = BTreeMap::new();
     for (k, proc) in program.procs.iter().enumerate() {
@@ -372,6 +419,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         }
         shape.push(terms.or(&real));
     }
+    shape.extend(genuine(&world, terms, &state));
     let (mut transitions, mut mirrored) = (Vec::new(), Vec::new());
     for (slot, mover) in state.slots.iter().enumerate() {
         let first = !world.procs[mover.set].symbolic || state.slots.iter().position(|s| s.set == mover.set) == Some(slot);
@@ -389,7 +437,8 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     for (a, b) in init.slots.iter().zip(&state.slots) {
         starts.extend([terms.eq(a.index, b.index), terms.eq(a.exists, b.exists)]);
     }
-    Ok(System { world, locations, state, shape, init, starts, start_sites, transitions, mirrored, params, pinned, offsets, tallied, linked: linked(program), assumed })
+    let indexes = program.procs.iter().filter_map(|p| p.index.as_ref()).map(|(var, _, _)| var.clone()).collect();
+    Ok(System { world, locations, state, shape, init, starts, start_sites, transitions, mirrored, params, pinned, offsets, tallied, linked: linked(program), assumed, indexes })
 }
 
 fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<Position> {
@@ -429,7 +478,12 @@ fn linked(program: &Program) -> Vec<BTreeSet<String>> {
         crate::ast::walk(&proc.body, &mut |s| {
             let tokens = crate::lexer::lex(&s.source).unwrap_or_default();
             let names: Vec<&str> = tokens.iter().filter(|t| t.is_ident()).map(|t| t.text.as_str()).collect();
-            if s.op().is_some() || names.iter().any(|n| outside.contains(n) || guards.contains(*n)) {
+            if let StmtKind::Receive { arms, .. } = &s.kind {
+                for t in arms.iter().flat_map(|a| a.guard.iter().flatten()).filter(|t| t.is_ident()) {
+                    found.insert(t.text.clone());
+                }
+            }
+            if s.op().is_some() || matches!(s.kind, StmtKind::Send { .. }) || names.iter().any(|n| outside.contains(n) || guards.contains(*n)) {
                 found.extend(names.iter().map(|n| (*n).to_owned()));
                 match &s.kind {
                     StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => {
@@ -448,15 +502,15 @@ fn items(program: &Program, world: &mut World) {
     for item in &program.rust_items {
         let name = item.name.clone().unwrap_or_default();
         match item.keyword.as_str() {
+            "enum" => {
+                if let Some(variants) = variants(&item.body) {
+                    world.enums.insert(name, variants);
+                }
+            }
             "struct" => {
                 let Some(open) = item.body.iter().position(|t| t.is("{")) else { continue };
                 let Some(close) = item.body.iter().rposition(|t| t.is("}")) else { continue };
-                let mut fields = Vec::new();
-                for field in split_top(&item.body[open + 1..close], ",") {
-                    let Some(colon) = field.iter().position(|t| t.is(":")) else { continue };
-                    fields.push((field[colon - 1].text.clone(), parse_ty(&render(&field[colon + 1..]))));
-                }
-                world.structs.insert(name, fields);
+                world.structs.insert(name, typed(crate::messages::named_fields(&item.body[open + 1..close])));
             }
             "fn" => {
                 if let Some(f) = function(&item.body) {
@@ -466,6 +520,26 @@ fn items(program: &Program, world: &mut World) {
             _ => {}
         }
     }
+}
+
+/// The variants of an enum, each with its fields.
+fn variants(body: &[Token]) -> Option<Vec<Variant>> {
+    let all = crate::messages::variants(body).filter(|v| v.len() < 256)?;
+    Some(all.into_iter().map(|v| (v.name, typed(v.fields))).collect())
+}
+
+fn typed(fields: Vec<(String, Tokens)>) -> Vec<(String, Ty)> {
+    fields.into_iter().map(|(name, ty)| (name, parse_ty(&render(&ty)))).collect()
+}
+
+/// Every enum in `state` holds one of its variants.
+fn genuine(world: &World, terms: &mut Terms, state: &State) -> Vec<T> {
+    let mut out = Vec::new();
+    let mut e = Eval::new(world, terms, State::default());
+    for v in state.globals.values().chain(state.slots.iter().flat_map(|s| s.locals.values())) {
+        e.tags(v, &mut out);
+    }
+    out
 }
 
 fn function(body: &[Token]) -> Option<Function> {
@@ -604,10 +678,19 @@ fn initial(
             e.state.globals.insert(held(&s.name), Val::Bool(free));
         }
     }
-    for a in &program.auxes {
+    world.mail.open(world, e.terms, &mut e.state);
+    for a in program.auxes.iter().filter(|a| !world.sets.derived.contains_key(&a.name)) {
         let ty = parse_ty(&render(&a.ty));
-        let v = e.typed_tokens(&a.init, &ty, a.line).unwrap_or_else(|r| Val::Opaque(format!("`{}`, which starts as {}", a.name, r.what)));
+        let mut v = e.typed_tokens(&a.init, &ty, a.line).unwrap_or_else(|r| Val::Opaque(format!("`{}`, which starts as {}", a.name, r.what)));
+        if let Val::Set { name, .. } = &mut v {
+            name.clone_from(&a.name);
+        }
         e.state.globals.insert(a.name.clone(), v);
+    }
+    for a in program.auxes.iter().filter(|a| world.sets.derived.contains_key(&a.name)) {
+        if !e.starts_empty(&a.name, &a.init, a.line)? {
+            return refuse(a.line, format!("`{}`, which does not start as what the steps make it", a.name));
+        }
     }
     let sites = std::mem::take(&mut e.sites);
     for k in 0..e.state.slots.len() {
@@ -696,6 +779,14 @@ fn blank(e: &mut Eval<'_>, v: &Val, name: &str) -> Val {
             let some = e.terms.fresh(&format!("{name}.is_some()"), super::term::BOOL);
             Val::Option { some, inner: Box::new(blank(e, inner, &format!("{name}.unwrap()"))) }
         }
+        Val::Map(t) => {
+            let sort = e.terms.sort(*t);
+            Val::Map(e.terms.fresh(name, sort))
+        }
+        Val::Set { key, .. } => e.fresh(&Ty::Set(Box::new(key.clone())), name),
+        Val::Enum { name: ty, .. } => e.fresh(&Ty::Struct(ty.clone()), name),
+        Val::Pid { .. } => e.fresh(&Ty::Pid, name),
+        Val::Unit => Val::Unit,
         Val::Opaque(what) => Val::Opaque(what.clone()),
         other => Val::Opaque(format!("the value `{other:?}` of `{name}`")),
     }
@@ -728,7 +819,8 @@ impl Run<'_, '_> {
         let location = &self.locations[from];
         e.guards.clone_from(&location.guards);
         let mut when = Vec::new();
-        self.head(&mut e, location, &mut when)?;
+        self.enter(&mut e, location)?;
+        let arrival = self.head(&mut e, location, &mut when)?;
         let mut pending = vec![Path { at: from, when, state: std::mem::take(&mut e.state), visits: BTreeMap::new() }];
         let mut ended: Vec<(Vec<T>, State)> = Vec::new();
         let mut seen = 0;
@@ -746,6 +838,7 @@ impl Run<'_, '_> {
             e.state = path.state;
             e.guards.clone_from(&l.guards);
             e.path.clone_from(&path.when);
+            self.enter(&mut e, l)?;
             for code in &l.code {
                 self.code(&mut e, code)?;
             }
@@ -806,7 +899,7 @@ impl Run<'_, '_> {
         let mut when = base;
         when.push(guard);
         when.append(&mut e.facts);
-        Ok(Some(Transition { slot: self.slot, from, when, next, sites: e.sites }))
+        Ok(Some(Transition { slot: self.slot, from, when, next, sites: e.sites, arrival }))
     }
 
     fn fixed(&self, slot: &Slot) -> Option<T> {
@@ -816,10 +909,37 @@ impl Run<'_, '_> {
         }
     }
 
-    fn head(&self, e: &mut Eval<'_>, l: &Location<'_>, when: &mut Vec<T>) -> Result<()> {
+    /// Binds the names that the arms around `l` give to the messages they took.
+    fn enter(&self, e: &mut Eval<'_>, l: &Location<'_>) -> Result<()> {
+        e.scopes = vec![BTreeMap::new()];
+        for (id, arm) in &l.arms {
+            let Some((from, message)) = self.kept(e, *id) else { continue };
+            let bound = e.takes((&arm.pattern, arm.from.as_deref(), None), &from, &message, arm.line)?.1;
+            e.scopes.push(bound);
+        }
+        e.scopes.push(BTreeMap::new());
+        Ok(())
+    }
+
+    /// The message that a `receive` with interleaving points in its arms holds.
+    fn kept(&self, e: &Eval<'_>, id: usize) -> Option<(Val, Val)> {
+        let v = e.state.slots[self.slot].locals.get(&format!("__dg_received_{id}"))?;
+        let Val::Option { inner, .. } = v else { return None };
+        let Val::Tuple(parts) = &**inner else { return None };
+        Some((parts[0].clone(), parts[1].clone()))
+    }
+
+    fn head(&self, e: &mut Eval<'_>, l: &Location<'_>, when: &mut Vec<T>) -> Result<Option<Arrival>> {
+        if let Head::Receive { defers, timeout } = &l.head {
+            return e.receive(defers, *timeout, l.line, when).map(Some);
+        }
+        self.operate(e, l, when).map(|()| None)
+    }
+
+    fn operate(&self, e: &mut Eval<'_>, l: &Location<'_>, when: &mut Vec<T>) -> Result<()> {
         let line = l.line;
         match &l.head {
-            Head::None => Ok(()),
+            Head::None | Head::Receive { .. } => Ok(()),
             Head::Lock { lock, until } => {
                 let Val::Bool(taken) = e.state.globals[&held(lock)] else { unreachable!() };
                 when.push(e.terms.not(taken));
@@ -978,6 +1098,33 @@ impl Run<'_, '_> {
                 let no = e.terms.bool(false);
                 e.state.globals.insert(held(lock), Val::Bool(no));
                 Ok(())
+            }
+            Code::Dispatch { arms, timeout, line } => e.dispatch(arms, *timeout, *line, self.types),
+            Code::Pick { id, arms, line } => {
+                let Some(incoming) = e.incoming.clone() else { return refuse(*line, "a `receive` inside a step") };
+                let mut arm = e.terms.bv(64, arms.len() as u64);
+                let mut unmatched = incoming.took;
+                let mut chosen = Vec::new();
+                for (k, a) in arms.iter().enumerate() {
+                    let (fits, _) = e.takes((&a.pattern, a.from.as_deref(), a.guard.as_ref()), &incoming.from, &incoming.message, a.line)?;
+                    chosen.push((e.terms.and(&[unmatched, fits]), k as u64));
+                    let not = e.terms.not(fits);
+                    unmatched = e.terms.and(&[unmatched, not]);
+                }
+                for (this, k) in chosen {
+                    let k = e.terms.bv(64, k);
+                    arm = e.terms.ite(this, k, arm);
+                }
+                let handled = e.terms.not(unmatched);
+                e.require(handled, *line);
+                e.set_local(&format!("__dg_arm_{id}"), Val::Int { signed: false, t: arm }, *line)?;
+                let held = Val::Option { some: incoming.took, inner: Box::new(Val::Tuple(vec![incoming.from, incoming.message])) };
+                e.set_local(&format!("__dg_received_{id}"), held, *line)
+            }
+            Code::Forget(id) => {
+                let name = format!("__dg_received_{id}");
+                let empty = e.zero(&self.types[&name], &name);
+                e.set_local(&name, empty, 0)
             }
             Code::Start { var, from, to, line } => {
                 let (from, to) = (e.tokens(from, *line)?, e.tokens(to, *line)?);

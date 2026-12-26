@@ -936,8 +936,11 @@ impl Parser {
                     StmtKind::Receive { id: state.id, arms: state.arms, defers: state.defers, timeout: state.timeout },
                 )]
             };
-            let otherwise = (!dispatch.is_empty()).then(|| std::mem::take(&mut dispatch));
-            dispatch = vec![stmt(state.line, "", StmtKind::If { cond, then: run, otherwise })];
+            dispatch = if dispatch.is_empty() {
+                run
+            } else {
+                vec![stmt(state.line, "", StmtKind::If { cond, then: run, otherwise: Some(dispatch) })]
+            };
         }
         let mut arrive = vec![rust(line, "__dg_entered = true;")];
         arrive.extend(entries);
@@ -1835,7 +1838,8 @@ impl Parser {
         let names: Vec<String> = branches.iter().map(|(n, _)| n.clone()).collect();
         let mut chain: Option<Vec<Stmt>> = None;
         for (k, (name, body)) in branches.into_iter().enumerate().rev() {
-            let kind = StmtKind::If { cond: toks(&format!("{var} == {k}"), line), then: body, otherwise: chain.take() };
+            let cond = if chain.is_none() { "true".to_owned() } else { format!("{var} == {k}") };
+            let kind = StmtKind::If { cond: toks(&cond, line), then: body, otherwise: chain.take() };
             chain = Some(vec![stmt(line, format!("choose {name}"), kind)]);
         }
         let pick = stmt(

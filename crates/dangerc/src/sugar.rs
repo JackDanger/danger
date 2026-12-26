@@ -27,6 +27,11 @@ pub fn quantify(tokens: &[Token]) -> Result<Tokens> {
     let mut i = 0;
     while i < tokens.len() {
         let t = &tokens[i];
+        if let Some((rewritten, next)) = crate::messages::sugar(tokens, i)? {
+            out.extend(rewritten);
+            i = next;
+            continue;
+        }
         let panicked = t.is_ident()
             && t.text == "panicked"
             && tokens.get(i + 1).is_some_and(|n| n.is("("))
@@ -215,7 +220,7 @@ pub fn clause_expr(tokens: &[Token], olds: &mut Vec<String>) -> Result<Tokens> {
     Ok(out)
 }
 
-fn matching_close(tokens: &[Token], open: usize) -> Option<usize> {
+pub fn matching_close(tokens: &[Token], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (at, t) in tokens.iter().enumerate().skip(open) {
         if opens(t) {

@@ -6,6 +6,11 @@ mod counting;
 mod placing;
 mod searches;
 
+#[path = "../../tests/support/messages.rs"]
+mod messages;
+#[path = "../../tests/support/telling.rs"]
+mod telling;
+
 use super::{Severity, claims, control, inductive, unbounded};
 use crate::{lexer, parser};
 use danger_rt::claims::Status;
@@ -58,6 +63,35 @@ fn sweep(name: &str, count: u64, workers: usize, proves: impl Fn(&crate::ast::Pr
     let accepted = accepted.into_inner();
     println!("{name}: {count} programs, {accepted} proved, {} of them run in part", unfinished.into_inner());
     accepted
+}
+
+/// Programs that send each other messages, over networks that lose, duplicate and reorder them.
+/// Every claim that some run breaks goes to the induction without the simulation, which would
+/// refute most of them first. A few that hold say whether the engine proves anything at all.
+#[test]
+fn message_proofs_hold_in_every_run() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_MESSAGES", 48);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let budget = setting("DANGER_SOUNDNESS_BUDGET", 2_000_000);
+    let (mut broken, mut holding, mut accepted) = (0, 0, 0);
+    for seed in first..first + count {
+        let program = messages::Program::random(&mut Rng::new(seed), seed % 8 != 0);
+        if !program.starts_true() {
+            continue;
+        }
+        let outcome = program.run(20_000);
+        let source = program.source();
+        if outcome == messages::Outcome::Broken {
+            broken += 1;
+            assert!(!control::proves_blind(&parse(&source), budget), "messages, seed {seed}: proved, and a run breaks it\n{source}");
+        } else if seed % 8 == 0 {
+            holding += 1;
+            accepted += u64::from(control::proves(&parse(&source), budget).is_some());
+        }
+    }
+    println!("messages: {count} programs, {broken} broken claims refused, {accepted} of {holding} others proved");
+    assert!(broken * 3 > count && accepted * 10 > holding, "too few to mean anything: {broken} broken, {accepted} of {holding} proved");
 }
 
 #[test]
@@ -230,4 +264,44 @@ fn searches_of_unknown_ranges_prove_nothing_false() {
     }
     println!("searches: {count} programs, {refused} refused, {proved} claims proved, {lies} are false");
     assert!(proved * 20 > count && lies > 0 && refused > 0, "too few to mean anything: {proved}, {lies}, {refused} of {count}");
+}
+
+/// A set or a network that a proof knows only in part must mean the same to it as to a run,
+/// wherever it is asked about. Three programs in four are proved without a look at a real run,
+/// which would hide a proof that is wrong.
+#[test]
+fn sets_and_messages_mean_the_same_in_every_place() {
+    let _alone = control::alone();
+    let count = setting("DANGER_SOUNDNESS_TELLING", 60);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let budget = setting("DANGER_SOUNDNESS_BUDGET", 20_000_000);
+    let mut wrong = Vec::new();
+    let (mut proved, mut lies, mut refused) = (0, 0, std::collections::BTreeMap::<String, u64>::new());
+    for seed in first..first + count {
+        let telling = telling::Telling::random(&mut Rng::new(seed));
+        let source = telling.source();
+        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let answers = control::answered(&parse(&source), budget);
+        control::BLIND.store(false, Ordering::Relaxed);
+        let answers = match answers {
+            Ok(answers) => answers,
+            Err(why) => {
+                let what = why.rsplit(" computes with ").next().unwrap_or(&why);
+                *refused.entry(what.split(';').next().unwrap_or(what).to_owned()).or_insert(0) += 1;
+                continue;
+            }
+        };
+        let Some(here) = telling.broken(true, 100_000) else { continue };
+        let anywhere = telling.broken(false, 100_000).unwrap_or_else(|| here.clone());
+        lies += anywhere.iter().filter(|b| b.despite(true)).count() as u64;
+        for (k, limits) in answers.into_iter().enumerate().filter_map(|(k, a)| Some((k, a?))) {
+            proved += 1;
+            if (if limits.pinned { &here } else { &anywhere })[k].despite(limits.given[1]) {
+                wrong.push(format!("seed {seed}: `c{k}` is proved but for {limits:?}, and a run breaks it\n{source}"));
+            }
+        }
+    }
+    println!("sets and messages: {count} programs, {proved} claims proved, {lies} are false, refused: {refused:#?}");
+    assert!(wrong.is_empty(), "{} of them are false\n{}", wrong.len(), wrong.join("\n"));
+    assert!(proved * 20 > count && lies > 0, "too few to mean anything: {proved}, {lies} of {count}");
 }

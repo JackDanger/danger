@@ -249,9 +249,134 @@ fn a_shared_transition_is_proved_or_reported() {
 
 #[test]
 fn an_unsupported_construct_is_refused_by_line() {
-    refused("proc b { send to a: 1u8; }\nproc a mailbox<u8> { receive { x => {} } }\nshared n: u8 = 0;\ninvariant i: n == 0;", 2, "mailbox");
     refused("shared n: u64 = 0;\nproc p {\nlet v = load n;\nlet w: u32 = v.leading_zeros();\nif w == 3 { store n = 1; }\n}\ninvariant i: n <= 1;", 4, "leading_zeros");
     refused("param N: usize = 9;\nshared n: u8 = 0;\nproc p[i in 0..N] { store n = 1; label at; }\ninvariant i: forall a in 0..N { forall b in 0..N { forall c in 0..N { p[a].at(at) || p[b].at(at) || p[c].at(at) || n <= 1 } } };", 4, "more than two processes");
+}
+
+const REQUESTS: &str = "#[derive(Clone, Copy)]
+enum Msg { Ask { who: usize, n: u8 }, Answer { n: u8 } }
+proc server daemon mailbox<Msg>(KIND) {
+    loop {
+        receive {
+            Msg::Ask { who, n } => { send to client[who]: Msg::Answer { n }; }
+            Msg::Answer { .. } => {}
+        }
+    }
+}
+proc client[i in 0..2] daemon mailbox<Msg>(KIND) {
+    send to server: Msg::Ask { who: i, n: 1 + i as u8 };
+    let mut got: u8 = 0;
+    receive { Msg::Answer { n } => { got = n; } Msg::Ask { .. } => {} }
+    label answered;
+}
+";
+
+fn requests(kind: &str, claim: &str) -> String {
+    format!("{}invariant claim: {claim};", REQUESTS.replace("(KIND)", kind))
+}
+
+#[test]
+fn an_answer_is_the_one_that_was_asked_for() {
+    if !live_z3() {
+        return;
+    }
+    let own = "forall i in 0..2 { !client[i].at(answered) || client[i].got == 1 + i as u8 }";
+    for kind in ["", "(unordered)", "(unordered, lossy, duplicating)"] {
+        assert!(proves(&requests(kind, own), &[]), "{kind}");
+    }
+    assert!(!proves(&requests("", "forall i in 0..2 { !client[i].at(answered) || client[i].got == 1 }"), &[]));
+}
+
+#[test]
+fn a_network_makes_only_the_copies_it_may() {
+    if !live_z3() {
+        return;
+    }
+    let one = "waiting(Msg::Ask { .. } from client[0] to server) <= 1";
+    let two = "waiting(Msg::Ask { .. } from client[0] to server) <= 2";
+    assert!(proves(&requests("", one), &[]));
+    assert!(proves(&requests("(lossy)", one), &[]));
+    assert!(proves(&requests("(duplicating)", two), &[]));
+    assert!(!proves(&requests("(duplicating)", one), &[]));
+}
+
+#[test]
+fn a_message_received_was_sent() {
+    if !live_z3() {
+        return;
+    }
+    let genuine = "forall Msg::Answer { n } to client[i] in received { sent(Msg::Answer { n } from server to client[i]) }";
+    let asked = "forall Msg::Answer { n } in sent { exists Msg::Ask { n: m, .. } in received { m == n } }";
+    assert!(proves(&requests("(lossy, duplicating)", genuine), &[]));
+    assert!(proves(&requests("(lossy, duplicating)", asked), &[]));
+    assert!(!proves(&requests("", "!received(Msg::Answer { .. })"), &[]));
+    assert!(!proves(&requests("", "!sent(Msg::Ask { n: 2, .. })"), &[]));
+}
+
+const TOKEN: &str = "enum Msg { Token { taken: u8 } }
+shared told: bool = false;
+proc node[i in 0..2] mailbox<Msg> {
+    let mut mine: u8 = 0;
+    if i == 0 { send to node[1]: Msg::Token { taken: 0 }; }
+    receive { Msg::Token { taken } => {
+        mine = 1;
+        if i == 1 { send to node[0]: Msg::Token { taken: taken + 1 }; }
+    } }
+    if i == 0 { store told = true; }
+}
+";
+
+#[test]
+fn a_reply_goes_to_the_sender_whatever_it_is_called() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!("enum Ask {{ Up {{ n: u8 }} }}\n#[derive(Clone, Copy)]\nenum Answer {{ Got {{ n: u8 }} }}\nproc keeper daemon mailbox<Ask, reply Answer> {{ loop {{ receive {{ Ask::Up {{ n }} from user => {{ send to user: Answer::Got {{ n }}; }} }} }} }}\nproc user[u in 0..2] mailbox<Answer> {{ send to keeper: Ask::Up {{ n: u as u8 }}; receive {{ Answer::Got {{ .. }} => {{}} }} }}\ninvariant asked: forall Ask::Up {{ n }} from user[u] in sent {{ n == u as u8 }};\ninvariant claim: {claim};")
+    };
+    assert!(proves(&source("forall Answer::Got { n } to user[u] in sent { n == u as u8 }"), &[]));
+    assert!(!proves(&source("!sent(Answer::Got { .. } to user[1])"), &[]));
+    assert!(!proves(&source("!sent(Answer::Got { .. } to user[0])"), &[]));
+}
+
+#[test]
+fn a_claim_reads_who_has_started() {
+    if !live_z3() {
+        return;
+    }
+    let claim = |c: &str| format!("{TOKEN}lemma passed: forall Msg::Token {{ .. }} to node[t] in sent {{ t == 1 || node[1].started() && node[1].mine == 1 }};\nlemma taken: node[0].mine == 0 || node[1].mine == 1;\ninvariant claim: {c};");
+    assert!(proves(&claim("!told || (node[1].started() && node[1].mine == 1)"), &[]));
+    assert!(!proves(&claim("!node[0].started() || node[1].started()"), &[]));
+}
+
+#[test]
+fn a_claim_adds_up_what_processes_hold() {
+    if !live_z3() {
+        return;
+    }
+    let source = |bound: u8| {
+        format!("shared n: u8 = 0;\nproc p[i in 0..3] {{ let mut mine: i8 = 0; label at; {{ mine = 1; }} fetch n += 1; }}\nlemma each: forall k in 0..3 {{ p[k].mine == 0 || p[k].mine == 1 }};\ninvariant claim: (0..3).map(|k| p[k].mine).sum::<i8>() <= {bound};")
+    };
+    assert!(proves(&source(3), &[]));
+    assert!(!proves(&source(2), &[]));
+    refused("shared n: u8 = 0;\nproc p { store n = 1; }\ninvariant i: (0..2).map(|k| k).sum::<usize, 3>() <= n as usize;", 3, "generic call");
+}
+
+#[test]
+fn a_loop_of_choices_and_a_machine_are_proved() {
+    if !live_z3() {
+        return;
+    }
+    let choices = |bound: u8| {
+        format!("shared n: u8 = 0;\nproc p daemon {{ loop {{ choose {{ one => {{ store n = 1; }} two => {{ store n = 2; }} }} }} }}\ninvariant claim: n <= {bound};")
+    };
+    assert!(proves(&choices(2), &[]));
+    assert!(!proves(&choices(1), &[]));
+    let machine = |bound: u8| {
+        format!("enum Msg {{ Up {{ to: u8 }} }}\nproc user {{ send to keeper[0]: Msg::Up {{ to: 2 }}; }}\nmachine keeper[k in 0..1] daemon mailbox<Msg> {{ var most: u8 = 0; start state Serving {{ on Msg::Up {{ to }} => {{ if to > most {{ most = to; }} }} }} }}\ninvariant claim: keeper[0].most <= {bound};")
+    };
+    assert!(proves(&machine(2), &[]));
+    assert!(!proves(&machine(1), &[]));
 }
 
 #[test]
@@ -470,12 +595,13 @@ fn a_search_through_a_range_in_a_step_is_refused() {
         refused(&source(step), 4, "has to be exact");
     }
     for (step, what) in [
-        ("let mut ok: bool = (0..v).contains(&1); if ok { store y = 1; }", "contains"),
         ("let mut ok: bool = (0..v).position(|j| j == 1).is_some(); if ok { store y = 1; }", "position"),
         ("let mut ok: bool = false; for j in 0..v { if j == 1 { ok = true; } } if ok { store y = 1; }", "not literal"),
     ] {
         refused(&source(step), 4, what);
     }
+    let within = |at: u64| source(&format!("let mut ok: bool = (0..v).contains(&{at}); if ok {{ store y = 1; }}"));
+    assert!(proves(&within(3), &[]) && !proves(&within(2), &[]));
     let function = "fn some(v: u64) -> bool { (0..v).any(|j| j == 1) }\nshared x: u64 = 3; shared y: u8 = 0;\nproc p { let v = load x; if some(v) { store y = 1; } }\ninvariant never: y == 0;";
     refused(function, 1, "has to be exact");
     assert!(proves(&source("assert!((0..v).all(|j| j < 3)); store x = 2;").replace("y == 0", "x <= 3"), &[]));
@@ -637,4 +763,118 @@ fn a_write_that_a_panic_follows_is_proved_given_that_panic() {
     assert_eq!(given("store y = 1; let h: u8 = load y as u8; let k: u8 = h + 255; store y = 2;", "y % 2 == 0"), None);
     assert_eq!(given("store y = 2; assert!(2 > 1);", "y % 2 == 0"), Some([false, false]));
     assert_eq!(given("store y = 1; assert!(2 > 1);", "y % 2 == 0"), None);
+}
+
+/// Whether the claims are proved when no real run may refute them first.
+fn proves_unseen(source: &str) -> bool {
+    let _alone = alone();
+    super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let report = prove(&Job::new("test", &model(source), &[], 200_000_000));
+    super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+    report.is_ok_and(|r| r.proved)
+}
+
+/// A claim that computes with every member says nothing of a value that is not one, so it must not
+/// lend its proof that such a value cannot make it panic.
+#[test]
+fn a_claim_that_divides_by_members_does_not_assume_that_none_is_zero() {
+    if !live_z3() {
+        return;
+    }
+    let source = |value: &str, claim: &str| {
+        format!(
+            "use std::collections::BTreeSet;\nshared x: u64 = 0;\naux seen: BTreeSet<u64> = BTreeSet::new();\n\
+             proc w[i in 0..2] {{ store x = 1; aux {{ seen.insert(i as u64{value}); }} }}\ninvariant claim: {claim};"
+        )
+    };
+    for claim in ["seen.iter().all(|s| 1 / *s <= 1)", "seen.iter().all(|s| *s > 0 || 1 / *s == 7)", "seen.iter().filter(|s| **s < 1).all(|s| 1 / *s == 0)"] {
+        assert!(!proves_unseen(&source("", claim)), "{claim}");
+        assert!(proves_unseen(&source(" + 1", claim)), "{claim}");
+    }
+}
+
+/// Each claim is false in a run that inserts 0 first. A proof knows the set only at the members it
+/// names, and an answer from those alone must never pass for the real one.
+#[test]
+fn a_set_known_only_in_part_answers_nothing_exactly() {
+    if !live_z3() {
+        return;
+    }
+    let source = |step: &str, claim: &str| {
+        format!(
+            "use std::collections::BTreeSet;\nshared x: u64 = 0;\naux seen: BTreeSet<u64> = BTreeSet::new();\naux found: bool = false;\n\
+             proc w[i in 0..2] {{ let v: u64 = fetch x += 1; aux {{ seen.insert(v); {step} }} fetch x += 1; }}\ninvariant claim: {claim};"
+        )
+    };
+    let some = "seen.iter().any(|s| *s == 0)";
+    for step in [
+        format!("found = {some};"),
+        "found = !seen.iter().all(|s| *s != 0);".into(),
+        "found = !seen.is_empty();".into(),
+        "found = seen.len() > 0;".into(),
+        format!("if {some} {{ found = true; }}"),
+        format!("let there = {some}; found = there;"),
+        format!("found = if {some} {{ true }} else {{ false }};"),
+        "found = seen.iter().filter(|s| **s == 0).count() == 1;".into(),
+    ] {
+        assert!(!proves_unseen(&source(&step, "!found")), "{step}");
+    }
+    for claim in [
+        format!("{{ let there = {some}; !there }}"),
+        "{ let absent = seen.iter().all(|s| *s != 0); absent }".into(),
+        format!("{{ let mut there = true; there = {some}; !there }}"),
+        format!("[{some}].iter().all(|there| !*there)"),
+        "(0..2).map(|k| seen.iter().any(|s| *s == k)).all(|there| !there)".into(),
+        format!("({some}) == false"),
+        format!("({some}) as u8 == 0"),
+        format!("match {some} {{ true => false, _ => true }}"),
+        format!("if {some} {{ false }} else {{ true }}"),
+        "seen.is_empty()".into(),
+        "!(seen.len() >= 1)".into(),
+        "!seen.iter().any(|s| *s == 0 || *s - 2 < 100)".into(),
+        "!seen.iter().any(|s| *s == 0 || 1 / (*s - *s) == 7)".into(),
+        "!seen.iter().map(|s| *s + (u64::MAX - 1)).any(|s| s > 5)".into(),
+        "!seen.iter().filter(|s| **s == 0 || **s - 2 < 100).any(|_s| true)".into(),
+    ] {
+        assert!(!proves_unseen(&source("", &claim)), "{claim}");
+    }
+    assert!(proves_unseen(&source("found = false;", "!found")));
+    assert!(proves_unseen(&source("", "seen.iter().all(|s| *s <= u64::MAX) && !(seen.iter().any(|s| *s > u64::MAX))")));
+}
+
+/// The server hears from one sender, and the claim is about all of them.
+#[test]
+fn a_message_that_exists_may_come_from_any_process() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| {
+        format!(
+            "param N: usize = 3;\nmodel {{ N = 3; }}\nenum M {{ Hi {{ v: u64 }} }}\naux heard: bool = false;\nshared got: bool = false;\n\
+             proc w[i in 0..N] {{ send to server: M::Hi {{ v: 7 }}; let g = load got; }}\n\
+             proc server mailbox<M> {{ receive {{ M::Hi {{ v }} => {{ aux {{ heard = true; }} store got = true; }} }} }}\n\
+             lemma early: forall k in 0..N {{ w[k].started() || !sent(M::Hi {{ .. }} from w[k] to server) }};\n\
+             lemma some: !heard || (exists M::Hi {{ v }} from w[k] to server in sent {{ v == 7 }});\ninvariant claim: {claim};"
+        )
+    };
+    assert!(proves_unseen(&source("!got || heard")));
+    for claim in [
+        "!got || (forall k in 0..N { w[k].started() })",
+        "{ let told = exists M::Hi { v } to server in sent { v == 7 }; !told }",
+        "!(exists M::Hi { v } to server in sent { v == 7 || v - 9 > 1 })",
+        "!(waiting(M::Hi { v: 7 } to server) >= 1)",
+    ] {
+        assert!(!proves_unseen(&source(claim)), "{claim}");
+    }
+}
+
+/// The answer's only field has no value that a proof knows, so the reply itself is refused.
+#[test]
+fn a_reply_that_is_refused_is_not_skipped() {
+    let source = "enum Ask {{ Now }}\nenum Answer {{ Yes {{ b: bool }} }}\nshared x: u64 = 0;\n\
+        proc c[i in 0..2] mailbox<Answer> { send to s: Ask::Now; receive { Answer::Yes { b } => { store x = 1; } } }\n\
+        proc s mailbox<Ask, reply Answer> { let n: u64 = load x; receive { Ask::Now from who => { send to who: Answer::Yes { b: (0..n).any(|k| k == 3) }; } } }\n\
+        invariant claim: x == 0;".replace("{{", "{").replace("}}", "}");
+    assert!(!proves_unseen(&source));
+    refused(&source, 5, "has to be exact");
 }

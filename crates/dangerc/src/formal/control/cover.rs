@@ -35,7 +35,7 @@ impl Cover {
     }
 
     pub fn ends(&self, terms: &mut Terms, system: &System<'_>, view: &View) -> Option<(T, T)> {
-        let reader = Reader { system, view, picked: &[], cells: &[] };
+        let reader = Reader { system, view, picked: &[], cells: &[], told: None };
         Some((reader.word(terms, &self.from, Some(LONG))?.0, reader.word(terms, &self.to, Some(LONG))?.0))
     }
 
@@ -110,7 +110,7 @@ impl Cover {
         };
         let whole = match &*domain.kind {
             ExprKind::Range(lo, hi, false) => {
-                let reader = Reader { system, view, picked: &[], cells: &[] };
+                let reader = Reader { system, view, picked: &[], cells: &[], told: None };
                 let (lo, hi) = (word(terms, system, view, lo)?, word(terms, system, view, hi)?);
                 let (lo, hi) = (reader.word(terms, &lo, Some(LONG))?.0, reader.word(terms, &hi, Some(LONG))?.0);
                 (lo, hi) == (system.world.procs[set].lo, system.world.procs[set].hi)

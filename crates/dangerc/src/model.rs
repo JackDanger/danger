@@ -5,6 +5,7 @@ use crate::ast::*;
 use crate::diag::{Error, Result};
 use crate::gen;
 use crate::lexer::{line_mark, render, Token};
+use crate::messages::{Remembered, Seen};
 use crate::rename::{arm_parts, binders};
 use crate::sema::{free_identifiers, Hoisted, ProcInfo, Symbols};
 
@@ -84,6 +85,8 @@ struct Lowerer<'a> {
     /// Whether the program tells an audit what its processes read.
     audit: bool,
     retry: Option<Retry>,
+    /// Whether a claim reads the messages ever sent, and those ever received.
+    remembers: (bool, bool),
 }
 
 /// Each atomic location and each lock gets a number, for the happens-before tracker.
@@ -115,6 +118,10 @@ pub fn generated(
     name: &str,
     audit: Option<&str>,
 ) -> Result<String> {
+    let remembered = Remembered::of(program, &symbols.message_types);
+    let remembers = (remembered.any(Seen::Sent), remembered.any(Seen::Received));
+    let helpers = remembered.code(program);
+    let program = &crate::messages::expand(program);
     let tracked = symbols.weak_orderings();
     let mut out = String::from(gen::LINT_ALLOWS);
     out.push_str("use danger_rt::{Invariant, LeadsTo, Pid, Refinement, RefinementOf, Sender, Status, Transition};\n");
@@ -242,7 +249,7 @@ pub fn generated(
         out.push_str(&spec_code(spec)?);
     }
 
-    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols)).collect::<Result<Vec<_>>>()?;
+    let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers)).collect::<Result<Vec<_>>>()?;
     out.extend(steps.iter().map(String::as_str));
 
     out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct State {\n    pub g: Globals,\n");
@@ -257,8 +264,9 @@ pub fn generated(
     out.push_str("});\n\n");
 
     out.push_str(&gen::view_struct(program, symbols));
+    out.push_str(&helpers);
     let symmetry = if audit.is_some() { String::new() } else { crate::symmetry::code(program, symbols, infos, constraints, &steps) };
-    out.push_str(&model_impl(program, symbols, infos, constraints, &symmetry));
+    out.push_str(&model_impl(program, symbols, infos, constraints, &symmetry, &remembered));
     out.push_str("fn __is_initial(s: &State) -> bool {\n    static INITIAL: std::sync::OnceLock<State> = std::sync::OnceLock::new();\n    s == INITIAL.get_or_init(<TheModel as danger_rt::Model>::init)\n}\n\n");
     for r in &program.refinements {
         let view = gen::state_view(program, symbols, "__s");
@@ -295,9 +303,9 @@ pub fn generated(
     Ok(out)
 }
 
-fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Result<String> {
+fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembers: (bool, bool)) -> Result<String> {
     let mut lowerer =
-        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0, audit, retry: None };
+        Lowerer { symbols, proc, hoisted: &info.hoisted, prologues: Vec::new(), blocks: Vec::new(), guards: Vec::new(), loops: Vec::new(), matches: Vec::new(), broken: 0, audit, retry: None, remembers };
     let entry = lowerer.new_block(proc.line, "start".into(), true);
     let end = lowerer.lower(&proc.body, entry)?;
     lowerer.blocks[end].term = Term::Done;
@@ -319,6 +327,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Resu
 
     writeln!(out, "impl {n}Locals {{").unwrap();
     out.push_str("    pub fn done(&self) -> bool { self.pc == DONE }\n");
+    writeln!(out, "    pub fn started(&self) -> bool {{ self.pc != {entry} }}").unwrap();
     out.push_str("    pub fn panicked(&self) -> bool { false }\n");
 
     let mut labels: Vec<(&str, Vec<usize>)> = Vec::new();
@@ -342,7 +351,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols) -> Resu
         // name. The labels have to be reachable through the set for those references to
         // compile; the set carries them through to its single instance. Indexed procs keep
         // refusing a bare `p.at(...)`: without an index there is no single instance to name.
-        let methods: Vec<String> = labels.iter().map(|(label, _)| format!("at_{label}")).chain(["done".into(), "panicked".into()]).collect();
+        let methods: Vec<String> = labels.iter().map(|(label, _)| format!("at_{label}")).chain(["started".into(), "done".into(), "panicked".into()]).collect();
         let signatures: String = methods.iter().map(|m| format!("    fn {m}(&self) -> bool;\n")).collect();
         let bodies: String = methods.iter().map(|m| format!("    fn {m}(&self) -> bool {{ self.first().unwrap().{m}() }}\n")).collect();
         writeln!(out, "pub trait {n}_Labels {{\n{signatures}}}\n\nimpl {n}_Labels for Vec<{n}Locals> {{\n{bodies}}}\n\n").unwrap();
@@ -648,7 +657,12 @@ impl Lowerer<'_> {
         };
         let saw = self.saw(line, "receives", "", "__m");
         let saw = if saw.is_empty() { saw } else { format!(" if let Some((_, __m)) = &{target} {{{saw} }}") };
-        format!("{block}{target} = __net.receive(__me, {wanted}, {timeout}, __o);{saw}")
+        let remember = if self.remembers.1 {
+            format!(" if let Some((__from, __m)) = &{target} {{ if __remembers_received(__m) {{ __net.note_received(__me, *__from, __m); }} }}")
+        } else {
+            String::new()
+        };
+        format!("{block}{target} = __net.receive(__me, {wanted}, {timeout}, __o);{remember}{saw}")
     }
 
     fn arm_head(&self, arm: &ReceiveArm) -> String {
@@ -1052,9 +1066,10 @@ impl Lowerer<'_> {
             StmtKind::Assign { name, op } => format!("{name} = {};", self.op_expr(op)),
             StmtKind::OpStmt(op) => format!("let _ = {};", self.op_expr(op)),
             StmtKind::Send { target, message } => format!(
-                "{{ let (__to, __message) = __addressed({}, {}); if danger_rt::fine() {{ L.__pending.push(danger_rt::Pending::Send(__to, __message)); }} else {{ __deliver(__net, __to, __me, __message, __o); }} }}",
+                "{{ let (__to, __message) = __addressed({}, {}); {}if danger_rt::fine() {{ L.__pending.push(danger_rt::Pending::Send(__to, __message)); }} else {{ __deliver(__net, __to, __me, __message, __o); }} }}",
                 gen::target(target, &self.symbols.procs),
-                render(message)
+                render(message),
+                if self.remembers.0 { "if __remembers_sent(&__message) { __net.note_sent(__to, __me, &__message); } " } else { "" }
             ),
             StmtKind::Start { proc, member } => format!(
                 "{{ let __pid = {}; assert!(!__g.__started[__pid], \"{} was started twice\"); __g.__started[__pid] = true; }}",
@@ -1118,7 +1133,7 @@ fn top_level_range(iter: &[Token]) -> Option<usize> {
 }
 
 
-fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], symmetry: &str) -> String {
+fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], symmetry: &str, remembered: &Remembered) -> String {
     let mut out = String::from("pub struct TheModel;\n\nimpl danger_rt::Model for TheModel {\n    type State = State;\n\n");
     out.push_str("    fn snapshots() -> Option<Box<dyn danger_rt::check::packed::Codec<State>>> {\n        Some(Box::new(__Snapshots::default()))\n    }\n\n");
     out.push_str("    fn init() -> State {\n        State {\n            g: Globals::new(),\n");
@@ -1130,7 +1145,8 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
         };
         writeln!(out, "            {n}: (0..pid::count_{n}()).map(|k| {n}Locals {{ {index}..Default::default() }}).collect(),").unwrap();
     }
-    out.push_str("            net: danger_rt::Net::new(pid::total()),\n        }\n    }\n\n");
+    let open = if remembered.any(Seen::Sent) || remembered.any(Seen::Received) { "remembering" } else { "new" };
+    write!(out, "            net: danger_rt::Net::{open}(pid::total()),\n        }}\n    }}\n\n").unwrap();
     out.push_str("    fn processes(_: &State) -> usize { pid::total() }\n\n");
 
     let dispatch = |body: &dyn Fn(&Proc) -> String| -> String {

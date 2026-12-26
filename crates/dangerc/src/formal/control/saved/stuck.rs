@@ -361,7 +361,11 @@ pub fn shrink<X>(mut all: Vec<X>, mut enough: impl FnMut(&[&X]) -> Result<bool, 
     }
 }
 
-/// Explains a model of `hypotheses` in which `step`, taken when `given` holds, breaks `claim`.
+/// A stuck step, and the values that terms have in it.
+pub type Explained = (Stuck, BTreeMap<T, u64>);
+
+/// Explains a model of `hypotheses` in which `step`, taken when `given` holds, breaks `claim`, and
+/// gives the values that its terms and those in `also` have there.
 #[allow(clippy::too_many_arguments)]
 pub fn explain(
     z3: &mut Solver,
@@ -370,10 +374,10 @@ pub fn explain(
     names: &Names,
     meter: &Meter,
     hypotheses: &[T],
-    given: &[T],
+    (given, also): (&[T], &[T]),
     claim: T,
     step: Option<&Transition>,
-) -> Result<Option<Stuck>, Halt> {
+) -> Result<Option<Explained>, Halt> {
     let state_now = if step.is_some() { &system.state } else { &system.init };
     let now = view(terms, state_now);
     let arrays = now.whole();
@@ -404,7 +408,7 @@ pub fn explain(
     asked.extend(state_now.slots.iter().flat_map(|s| [s.exists, s.pc]));
     asked.extend(step.iter().flat_map(|s| s.next.slots.iter().map(|s| s.pc)));
     asked.extend(after.iter().map(|(_, t)| *t));
-    asked.extend(inputs.iter().chain(&indexes));
+    asked.extend(inputs.iter().chain(&indexes).chain(also));
     asked.sort_unstable();
     asked.dedup();
     let Some(found) = model(z3, terms, &asked, &mut declared, meter)? else { return Ok(None) };
@@ -452,7 +456,7 @@ pub fn explain(
     let mut reader = Reader { system, names, roles: every_role(system) };
     let Some(step) = step else {
         let whole = whole(&reader, terms, &seen);
-        return Ok(Some(Stuck { step: None, needs: Vec::new(), after: Vec::new(), whole }));
+        return Ok(Some((Stuck { step: None, needs: Vec::new(), after: Vec::new(), whole }, values)));
     };
 
     let numbers = terms.numbers(&roots);
@@ -535,12 +539,13 @@ pub fn explain(
             left.push(reader.part(terms, &now, &Part::Is(leaf.clone(), values[t])).pop().unwrap_or_default());
         }
     }
-    Ok(Some(Stuck {
+    let stuck = Stuck {
         step: Some(format!("the step of {who} at line {} (`{}`)", location.line, location.text)),
         needs,
         after: left,
         whole: whole(&reader, terms, &seen),
-    }))
+    };
+    Ok(Some((stuck, values)))
 }
 
 /// The leaves whose value a step may change, with their next value.

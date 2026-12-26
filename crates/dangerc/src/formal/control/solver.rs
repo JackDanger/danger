@@ -17,12 +17,28 @@ const LADDER: [(&str, u64); 5] = [
     ("(check-sat)", 300_000),
     (INTEGERS, 1_000_000),
     (BIT_BLAST, 3_000_000),
-    ("(check-sat-using smt)", 3_000_000),
+    (SMT, 3_000_000),
     (BIT_BLAST, 12_000_000),
 ];
 /// The same for a division of long words by one that is not a number, which has too many bits to
 /// blast.
 const DIVIDING: [(&str, u64); 3] = [(INTEGERS, 1_000_000), ("(check-sat-using smt)", 3_000_000), ("(check-sat)", 1_000_000)];
+/// The same for a question put to z3 by itself, for which it simplifies the whole problem first.
+/// The first [`SHORT`] are cheap.
+const ALONE: [(&str, u64); 6] = [
+    ("(check-sat)", 100_000),
+    (BIT_BLAST, 3_000_000),
+    (SPLIT, 1_000_000),
+    ("(check-sat)", 12_000_000),
+    (SPLIT, 6_000_000),
+    (BIT_BLAST, 12_000_000),
+];
+/// The same for whether many guesses hold at once.
+const MANY: [(&str, u64); 3] = [(SMT, 400_000), (SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
+const SHORT: usize = 3;
+/// Goes through the cases of a few clauses, and simplifies each case.
+const SPLIT: &str = "(check-sat-using (then simplify propagate-values solve-eqs (repeat (then split-clause simplify propagate-values solve-eqs) 4) smt))";
+const SMT: &str = "(check-sat-using smt)";
 const BIT_BLAST: &str = "(check-sat-using (then simplify propagate-values solve-eqs simplify bit-blast sat))";
 const INTEGERS: &str = "integers";
 /// What it may take to try a model of the integers on the words.
@@ -122,6 +138,15 @@ pub enum Verdict {
     Sat,
     Unsat,
     Unknown,
+}
+
+/// How much work a question asked by itself is worth.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    Glance,
+    Short,
+    Full,
+    Many,
 }
 
 impl Solver {
@@ -224,15 +249,30 @@ impl Solver {
     }
 
     pub fn check(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
-        meter.charge(std::mem::take(&mut self.written))?;
         let divides = self.script.contains("(bvurem ") && whole::read(&self.script).is_some_and(|w| w.divides);
-        for &(command, most) in if divides { &DIVIDING[..] } else { &LADDER[..] } {
+        self.climb(if divides { &DIVIDING } else { &LADDER }, meter)
+    }
+
+    /// Like [`Self::check`], where nothing was pushed since the last reset.
+    pub fn check_alone(&mut self, effort: Ask, meter: &Meter) -> Result<Verdict, Halt> {
+        self.climb(match effort {
+            Ask::Glance => &ALONE[..1],
+            Ask::Short => &ALONE[..SHORT],
+            Ask::Full => &ALONE,
+            Ask::Many => &MANY,
+        }, meter)
+    }
+
+    fn climb(&mut self, ladder: &[(&'static str, u64)], meter: &Meter) -> Result<Verdict, Halt> {
+        meter.charge(std::mem::take(&mut self.written))?;
+        for &(command, most) in ladder {
             let verdict = if command == INTEGERS { self.integers(meter, most)? } else { self.ask(meter, command, most)? };
             if verdict != Verdict::Unknown {
                 self.answered = command;
                 return Ok(verdict);
             }
         }
+        self.send("(set-option :rlimit 0)\n")?;
         Ok(Verdict::Unknown)
     }
 

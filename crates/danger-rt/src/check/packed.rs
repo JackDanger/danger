@@ -69,6 +69,11 @@ impl Reader<'_> {
         Some(dict.values.get(self.next()?)?.as_ref())
     }
 
+    /// A component that only some models write, always last.
+    pub fn last<T: Clone>(&mut self, dict: &Dictionary<T>) -> Option<Option<T>> {
+        if self.0.is_empty() { Some(None) } else { self.one(dict).cloned().map(Some) }
+    }
+
     pub fn many<T: Clone>(&mut self, dict: &Dictionary<T>) -> Option<Vec<T>> {
         (0..self.next()?).map(|_| self.one(dict).cloned()).collect()
     }
@@ -105,24 +110,27 @@ macro_rules! model_snapshots {
             g: $crate::check::packed::Dictionary<$globals>,
             $($proc: $crate::check::packed::Dictionary<$locals>,)*
             net: $crate::check::packed::Dictionary<Vec<(usize, $message)>>,
+            history: $crate::check::packed::Dictionary<Box<$crate::History<$message>>>,
         }
         impl $crate::check::packed::Codec<$state> for $codec {
             fn pack(&mut self, s: &$state, w: &mut $crate::check::packed::Writer<'_>) -> Option<()> {
                 w.one(&mut self.g, &s.g)?;
                 $(w.many(&mut self.$proc, &s.$proc)?;)*
-                w.many(&mut self.net, &s.net.boxes)
+                w.many(&mut self.net, &s.net.boxes)?;
+                s.net.history.as_ref().map_or(Some(()), |h| w.one(&mut self.history, h))
             }
             fn unpack(&self, r: &mut $crate::check::packed::Reader<'_>) -> Option<$state> {
                 Some($state {
                     g: r.one(&self.g)?.clone(),
                     $($proc: r.many(&self.$proc)?,)*
-                    net: $crate::Net { boxes: r.many(&self.net)? },
+                    net: $crate::Net { boxes: r.many(&self.net)?, history: r.last(&self.history)? },
                 })
             }
             fn matches(&self, r: &mut $crate::check::packed::Reader<'_>, s: &$state) -> Option<bool> {
                 Some(r.one(&self.g)? == &s.g
                     $(&& r.same(&self.$proc, &s.$proc)?)*
-                    && r.same(&self.net, &s.net.boxes)?)
+                    && r.same(&self.net, &s.net.boxes)?
+                    && r.last(&self.history)? == s.net.history)
             }
         }
     };

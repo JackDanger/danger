@@ -1,0 +1,748 @@
+//! `BTreeSet`s that `aux` code keeps, iterator chains over them, and quorums.
+//!
+//! A set is a map from its elements to whether they are in it. A quantifier over a set of unknown
+//! size speaks of one arbitrary element where it must be proved, and of the elements that the step
+//! names where it may be used. A count needs finitely many candidates: every part of an element is
+//! either fixed by an equation in the filter or bounded by the inserts that the program makes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use super::eval::{names, parse_ty, visit, Eval, Kind, Reading, Site, Ty, Val, World};
+use super::syntax::{refuse, Expr, ExprKind, Pattern, Result};
+use super::term::{Terms, T};
+use crate::ast::{Program, StmtKind, Tokens};
+use crate::lexer::{render, Token};
+use crate::sugar::split_top;
+
+#[derive(Debug)]
+pub enum Seq {
+    Filter(Val, Pattern, Expr, Captured),
+    Map(Val, Pattern, Expr, Captured),
+    MapBy(Val, String),
+    /// A set of what the chain yields.
+    Collected(Val),
+    /// How many elements there are.
+    Count(Val),
+}
+
+/// The names that a closure sees.
+#[derive(Clone, Debug)]
+pub struct Captured {
+    scopes: Vec<BTreeMap<String, Val>>,
+    in_function: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Sets {
+    /// The `aux` sets that every block which changes what they read recomputes the same way, with
+    /// that expression: they are read as it, so no fact has to tie the two together.
+    pub derived: BTreeMap<String, Tokens>,
+    /// For each part of a set's elements, the range from which every insert takes it.
+    pub domains: BTreeMap<String, Vec<Option<(u64, u64)>>>,
+}
+
+const READS: [&str; 6] = ["contains", "len", "iter", "is_empty", "into_iter", "clone"];
+
+fn aux_blocks(program: &Program) -> Vec<(Option<usize>, Tokens)> {
+    let mut out = Vec::new();
+    for (k, proc) in program.procs.iter().enumerate() {
+        crate::ast::walk(&proc.body, &mut |s| match &s.kind {
+            StmtKind::Aux(tokens) => out.push((Some(k), tokens.clone())),
+            StmtKind::Let { aux: true, rhs: crate::ast::Rhs::Expr(tokens), .. } => out.push((None, tokens.clone())),
+            _ => {}
+        });
+    }
+    out
+}
+
+/// Whether the name at `at` is only read there.
+fn only_read(tokens: &[Token], at: usize) -> bool {
+    let next = |k: usize| tokens.get(at + k).map_or("", |t| t.text.as_str());
+    match next(1) {
+        "." => READS.contains(&next(2)),
+        "," | ")" => at > 0 && tokens[at - 1].is("&"),
+        _ => false,
+    }
+}
+
+fn mentions(tokens: &[Token], name: &str) -> Vec<usize> {
+    let free = |i: usize| i == 0 || !tokens[i - 1].is(".");
+    (0..tokens.len()).filter(|&i| tokens[i].is_ident() && tokens[i].text == name && free(i)).collect()
+}
+
+/// The last statement `NAME = EXPR;` of a block, and the tokens before it.
+fn recomputed<'t>(tokens: &'t [Token], name: &str) -> Option<(&'t [Token], Tokens)> {
+    let parts = split_top(tokens, ";");
+    let last = parts.iter().rposition(|p| !p.is_empty())?;
+    let assigned = &parts[last];
+    let matches = assigned.len() > 2 && assigned[0].text == name && assigned[1].is("=");
+    let before: usize = parts[..last].iter().map(|p| p.len() + 1).sum();
+    matches.then(|| (&tokens[..before], assigned[2..].to_vec()))
+}
+
+fn definition(program: &Program, blocks: &[(Option<usize>, Tokens)], name: &str) -> Option<Tokens> {
+    let expr = blocks.iter().find_map(|(_, b)| recomputed(b, name))?.1;
+    let is_aux = |n: &str| program.auxes.iter().any(|a| a.name == n);
+    let free: Vec<String> = crate::sema::free_identifiers(&expr).into_iter().map(|t| t.text.clone()).collect();
+    let sources: BTreeSet<&String> = free.iter().filter(|n| is_aux(n)).collect();
+    let fixed = |n: &str| {
+        program.params.iter().any(|p| p.name == n)
+            || program.variants.iter().any(|v| v.name == n)
+            || program.rust_items.iter().any(|i| i.name.as_deref() == Some(n))
+    };
+    if sources.is_empty() || sources.iter().any(|s| *s == name) || free.iter().any(|n| !is_aux(n) && !fixed(n)) {
+        return None;
+    }
+    if sources.iter().any(|s| mentions(&expr, s).iter().any(|&i| !only_read(&expr, i))) {
+        return None;
+    }
+    for (_, block) in blocks {
+        let rest = match recomputed(block, name) {
+            Some((_, other)) if render(&other) != render(&expr) => return None,
+            Some((before, _)) => {
+                if !mentions(before, name).is_empty() {
+                    return None;
+                }
+                continue;
+            }
+            None => block,
+        };
+        let read = |n: &str| mentions(rest, n).iter().all(|&i| only_read(rest, i));
+        if !read(name) || sources.iter().any(|s| !read(s)) {
+            return None;
+        }
+    }
+    Some(expr)
+}
+
+impl Sets {
+    pub fn of(program: &Program, world: &World, terms: &Terms) -> Self {
+        let blocks = aux_blocks(program);
+        let mut out = Self::default();
+        let sets = program.auxes.iter().filter(|a| matches!(super::eval::parse_ty(&render(&a.ty)), Ty::Set(_)));
+        for aux in sets {
+            if let Some(expr) = definition(program, &blocks, &aux.name) {
+                out.derived.insert(aux.name.clone(), expr);
+            } else if let Some(domains) = inserted(program, world, terms, &blocks, &aux.name) {
+                out.domains.insert(aux.name.clone(), domains);
+            }
+        }
+        out
+    }
+
+    /// `aux` code without the statement that recomputes a derived set.
+    pub fn strip<'t>(&self, tokens: &'t [Token]) -> &'t [Token] {
+        self.derived.keys().find_map(|name| recomputed(tokens, name)).map_or(tokens, |(before, _)| self.strip(before))
+    }
+}
+
+/// The range of each part of the elements that the program inserts into `set`.
+fn inserted(
+    program: &Program,
+    world: &World,
+    terms: &Terms,
+    blocks: &[(Option<usize>, Tokens)],
+    set: &str,
+) -> Option<Vec<Option<(u64, u64)>>> {
+    let mut out: Option<Vec<Option<(u64, u64)>>> = None;
+    for (proc, block) in blocks {
+        for i in mentions(block, set) {
+            if only_read(block, i) {
+                continue;
+            }
+            let is = |k: usize, text: &str| block.get(i + k).is_some_and(|t| t.is(text));
+            if !(is(1, ".") && is(2, "insert") && is(3, "(")) {
+                return None;
+            }
+            let mut depth = 0;
+            let close = (i + 3..block.len()).find(|&j| {
+                depth += i32::from(block[j].is("(")) - i32::from(block[j].is(")"));
+                depth == 0
+            })?;
+            let mut item = &block[i + 4..close];
+            if item.first().is_some_and(|t| t.is("(")) && item.last().is_some_and(|t| t.is(")")) {
+                item = &item[1..item.len() - 1];
+            }
+            let ranges: Vec<Option<(u64, u64)>> = split_top(item, ",")
+                .iter()
+                .map(|part| {
+                    let proc = (*proc)?;
+                    let (var, _, _) = program.procs[proc].index.as_ref()?;
+                    let shape = &world.procs[proc];
+                    let own = part.len() == 1 && part[0].text == *var && !shape.symbolic;
+                    own.then(|| Some((terms.as_bv(shape.lo)?, terms.as_bv(shape.hi)?)))?
+                })
+                .collect();
+            out = Some(match out {
+                None => ranges,
+                Some(before) if before.len() == ranges.len() => {
+                    before.into_iter().zip(ranges).map(|(a, b)| a.zip(b).map(|(a, b)| (a.0.min(b.0), a.1.max(b.1)))).collect()
+                }
+                Some(_) => return None,
+            });
+        }
+    }
+    out
+}
+
+fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match &*e.kind {
+        ExprKind::Binary(op, a, b) if op == "&&" => {
+            conjuncts(a, out);
+            conjuncts(b, out);
+        }
+        ExprKind::Block(b) if b.stmts.is_empty() => {
+            if let Some(e) = &b.value {
+                conjuncts(e, out);
+            }
+        }
+        _ => out.push(e),
+    }
+}
+
+fn bare(e: &Expr) -> Option<&str> {
+    match &*e.kind {
+        ExprKind::Name(n) => Some(n),
+        ExprKind::Unary('*' | '&', e) => bare(e),
+        _ => None,
+    }
+}
+
+/// An element of a sequence, with the condition for it to be there and where computing it fails.
+struct Element {
+    there: T,
+    value: Val,
+    fails: Vec<Site>,
+    /// Whether `there` is just what decides that a run computes the element.
+    exact: bool,
+}
+
+/// Some elements of a sequence, in its order if they are exact.
+struct Elements {
+    all: Vec<Element>,
+    /// Whether no other element is possible.
+    exact: bool,
+}
+
+const MANY: u64 = 64;
+
+impl Eval<'_> {
+    fn captured(&self) -> Captured {
+        Captured { scopes: self.scopes.clone(), in_function: self.in_function }
+    }
+
+    fn inside<X>(&mut self, with: &Captured, bound: BTreeMap<String, Val>, run: impl FnOnce(&mut Self) -> X) -> X {
+        let mut scopes = with.scopes.clone();
+        scopes.push(bound);
+        let scopes = std::mem::replace(&mut self.scopes, scopes);
+        let depth = std::mem::replace(&mut self.in_function, with.in_function);
+        let out = run(self);
+        self.scopes = scopes;
+        self.in_function = depth;
+        out
+    }
+
+    pub fn derived(&mut self, name: &str, line: u32) -> Result<Val> {
+        let world = self.world;
+        let scopes = std::mem::take(&mut self.scopes);
+        let out = self.tokens(&world.sets.derived[name], line);
+        self.scopes = scopes;
+        out
+    }
+
+    /// Whether the set `name` is empty both as declared and as its definition computes it.
+    pub fn starts_empty(&mut self, name: &str, init: &[Token], line: u32) -> Result<bool> {
+        let declared = init.len() == 5 && init[1].is("::") && (init[2].is("new") || init[2].is("default"));
+        let v = self.derived(name, line)?;
+        let positive = self.positive.replace(true);
+        let found = self.elements(&v, true, line);
+        self.positive = positive;
+        Ok(declared && found?.all.is_empty())
+    }
+
+    /// `take()` on an `Option`, and `insert(x)` on a set.
+    pub fn mutate(&mut self, base: &Expr, name: &str, args: &[Expr], line: u32) -> Result<Val> {
+        match (self.expr(base)?, args) {
+            (Val::Option { some, inner }, []) => {
+                let none = self.terms.bool(false);
+                self.assign(base, Val::Option { some: none, inner: inner.clone() })?;
+                Ok(Val::Option { some, inner })
+            }
+            (Val::Set { name: set, key, map }, [item]) => {
+                let v = self.typed(item, &key)?;
+                let mut at = Vec::new();
+                self.flatten(&v, &key, &mut at, line)?;
+                for (part, range) in at.iter().zip(self.world.sets.domains.get(&set).into_iter().flatten()) {
+                    let inside = |(lo, hi): (u64, u64)| self.terms.as_bv(*part).is_some_and(|n| lo <= n && n < hi);
+                    if range.is_some_and(|r| !inside(r)) {
+                        return refuse(line, format!("this insert into `{set}`"));
+                    }
+                }
+                let (had, yes) = (self.terms.get(map, &at), self.terms.bool(true));
+                let map = self.terms.put(map, &at, yes);
+                self.assign(base, Val::Set { name: set, key, map })?;
+                Ok(Val::Bool(self.terms.not(had)))
+            }
+            (Val::Opaque(what), _) => refuse(line, what),
+            _ => refuse(line, format!("the method `{name}`")),
+        }
+    }
+
+    pub fn chained(&mut self, on: Val, name: &str, args: &[Expr], line: u32) -> Result<Val> {
+        let seq = |s: Seq| Ok(Val::Seq(Arc::new(s)));
+        let mapped = |v: &Val| {
+            let mut v = v;
+            loop {
+                match v {
+                    Val::Seq(s) => match &**s {
+                        Seq::Map(..) | Seq::MapBy(..) => return true,
+                        Seq::Filter(inner, ..) => v = inner,
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+        };
+        let closure = |e: &Expr| match &*e.kind {
+            ExprKind::Closure(var, body) => Some((Pattern::Bind(var.clone()), body.clone())),
+            ExprKind::Lambda(pattern, body) => Some((pattern.clone(), body.clone())),
+            _ => None,
+        };
+        match (name, args) {
+            ("filter", [f]) => match closure(f) {
+                Some((p, body)) => seq(Seq::Filter(on, p, body, self.captured())),
+                None => refuse(line, "`.filter(..)` without a closure"),
+            },
+            ("map", [f]) => match (closure(f), bare(f)) {
+                (Some((p, body)), _) => seq(Seq::Map(on, p, body, self.captured())),
+                (_, Some(name)) if self.world.functions.contains_key(name) => seq(Seq::MapBy(on, name.to_owned())),
+                _ => refuse(line, "`.map(..)` without a closure"),
+            },
+            ("collect", []) => seq(Seq::Collected(on)),
+            ("count", []) if !mapped(&on) => self.count(on, line),
+            ("len", []) if !matches!(&on, Val::Range(..)) && !mapped(&on) => self.count(on, line),
+            (sum, []) if sum.starts_with("sum::") => self.added(&on, &parse_ty(&sum[5..]), line),
+            ("is_empty", []) => {
+                let count = self.count(on, line)?;
+                self.binary("==", count, Val::Lit(0), line)
+            }
+            ("contains", [x]) => {
+                if let Val::Set { key, map, .. } = &on {
+                    let (key, map) = (key.clone(), *map);
+                    let v = self.unsigned(|s| s.typed(x, &key))?;
+                    let mut at = Vec::new();
+                    self.flatten(&v, &key, &mut at, line)?;
+                    return Ok(Val::Bool(self.terms.get(map, &at)));
+                }
+                let v = self.unsigned(|s| s.expr(x))?;
+                if let Val::Range(lo, hi, inclusive) = &on {
+                    let above = self.binary("<=", (**lo).clone(), v.clone(), line)?;
+                    let below = self.binary(if *inclusive { "<=" } else { "<" }, v, (**hi).clone(), line)?;
+                    let (above, below) = (self.truth(above, line)?, self.truth(below, line)?);
+                    return Ok(Val::Bool(self.terms.and(&[above, below])));
+                }
+                self.quantify(&on, false, line, &mut |s, e| s.equal(e, v.clone(), line))
+            }
+            _ => refuse(line, format!("the method `{name}`")),
+        }
+    }
+
+    /// `forall` or `exists` over a set, an array or a chain.
+    pub fn over(&mut self, domain: Val, all: bool, pattern: &Pattern, body: &Expr, line: u32) -> Result<Val> {
+        self.quantify(&domain, all, line, &mut |s, e| {
+            let mut bound = BTreeMap::new();
+            let fits = s.fits(pattern, &e, &mut bound, line)?;
+            if s.terms.as_bool(fits) != Some(true) {
+                return refuse(line, "a pattern here that not every element fits");
+            }
+            s.scopes.push(bound);
+            let v = s.expr(body);
+            s.scopes.pop();
+            let v = v?;
+            s.truth(v, line)
+        })
+    }
+
+    /// Whether a quantifier speaks of an arbitrary element, rather than of those that are known.
+    pub fn arbitrary(&self, all: bool) -> Option<bool> {
+        self.positive.map(|positive| match self.reading {
+            Reading::Claim(_) | Reading::Seen => all == positive,
+            Reading::Assume(_) => all != positive,
+        })
+    }
+
+    fn quantify(&mut self, domain: &Val, all: bool, line: u32, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<Val> {
+        let generic = self.arbitrary(all);
+        let hazy = self.hazy;
+        let found = self.kept(domain, all, generic.unwrap_or(false), line)?;
+        if generic.is_none() && !found.exact {
+            return refuse(line, "a set, or a count, that a proof knows only in part, where its value has to be exact");
+        }
+        let looked = !found.exact && generic == Some(false);
+        self.hazy += usize::from(!found.exact);
+        self.seeking += usize::from(looked);
+        let (path, sure) = (self.path.len(), self.sure.len());
+        let mut parts = Vec::new();
+        for e in found.all {
+            let t = self.part(e, all, path, holds)?;
+            if found.exact {
+                self.goes_on(all, t, self.hazy == hazy);
+            }
+            parts.push(t);
+        }
+        self.path.truncate(path);
+        self.sure.truncate(sure);
+        if looked && matches!(self.reading, Reading::Claim(_)) {
+            let around = std::mem::replace(&mut self.probing, true);
+            for e in self.kept(domain, all, true, line)?.all {
+                self.part(e, all, path, holds)?;
+            }
+            self.probing = around;
+        }
+        self.seeking -= usize::from(looked);
+        Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
+    }
+
+    /// The elements of what a quantifier goes through, whose filters err on its safe side.
+    fn kept(&mut self, domain: &Val, all: bool, generic: bool, line: u32) -> Result<Elements> {
+        let positive = self.positive;
+        self.positive = positive.map(|p| p != all);
+        let found = self.elements(domain, generic, line);
+        self.positive = positive;
+        found
+    }
+
+    /// What a quantifier says of one element. Computing the element fails only in a run that gets to
+    /// it, past what `path` has gathered since the quantifier began.
+    fn part(&mut self, e: Element, all: bool, path: usize, holds: &mut dyn FnMut(&mut Self, Val) -> Result<T>) -> Result<T> {
+        let mut over = Vec::new();
+        for mut site in e.fails {
+            let mut when = self.path[path..].to_vec();
+            when.push(site.when);
+            site.when = self.terms.and(&when);
+            match (self.lenient && site.kind == Kind::Overflow, self.positive) {
+                (true, Some(_)) => over.push(site),
+                _ => self.sites.push(site),
+            }
+        }
+        let t = self.under(e.there, e.exact, |s| holds(s, e.value))?;
+        let t = if all { self.terms.implies(e.there, t) } else { self.terms.and(&[e.there, t]) };
+        let mut any: Vec<T> = over.iter().map(|s| s.when).collect();
+        self.spared.extend(over);
+        if self.positive == Some(true) {
+            any.push(t);
+            return Ok(self.terms.or(&any));
+        }
+        let any = self.terms.or(&any);
+        let fine = self.terms.not(any);
+        Ok(self.terms.and(&[t, fine]))
+    }
+
+    /// Computes a part of `e`, and keeps where that fails with it.
+    fn computed<X>(&mut self, e: &mut Element, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+        let (from, hazy) = (self.sites.len(), self.hazy);
+        let out = self.under(e.there, e.exact, run);
+        e.exact &= self.hazy == hazy;
+        e.fails.extend(self.sites.drain(from..));
+        out
+    }
+
+    fn elements(&mut self, of: &Val, generic: bool, line: u32) -> Result<Elements> {
+        let yes = self.terms.bool(true);
+        match of {
+            Val::Array(parts) => Ok(Elements { all: parts.iter().map(|p| Element { there: yes, value: p.clone(), fails: Vec::new(), exact: true }).collect(), exact: true }),
+            Val::Range(lo, hi, inclusive) => {
+                let (ty, lo, hi) = self.range((**lo).clone(), (**hi).clone(), line)?;
+                let Ty::Int(w, signed) = ty else { unreachable!() };
+                if let (Some(a), Some(b)) = (self.terms.as_bv(lo), self.terms.as_bv(hi)) {
+                    let b = b + u64::from(*inclusive);
+                    if b.saturating_sub(a) <= 256 {
+                        let all = (a..b).map(|n| Element { there: yes, value: Val::Int { signed, t: self.terms.bv(w, n) }, fails: Vec::new(), exact: true }).collect();
+                        return Ok(Elements { all, exact: true });
+                    }
+                }
+                refuse(line, "a chain over a range whose bounds are not literal")
+            }
+            Val::Set { name, key, map } => self.members(name, key, *map, generic, line),
+            Val::Opaque(what) => refuse(line, what.clone()),
+            Val::Seq(seq) => match &**seq {
+                Seq::Collected(inner) => self.elements(inner, generic, line),
+                Seq::Filter(inner, pattern, body, captured) => {
+                    let mut found = self.elements(inner, generic, line)?;
+                    for e in &mut found.all {
+                        let mut bound = BTreeMap::new();
+                        self.fits(pattern, &e.value, &mut bound, line)?;
+                        let v = self.computed(e, |s| {
+                            s.inside(captured, bound, |s| {
+                                let v = s.expr(body)?;
+                                s.truth(v, line)
+                            })
+                        })?;
+                        e.there = self.terms.and(&[e.there, v]);
+                    }
+                    Ok(found)
+                }
+                Seq::Map(inner, pattern, body, captured) => {
+                    let mut found = self.elements(inner, generic, line)?;
+                    for e in &mut found.all {
+                        let mut bound = BTreeMap::new();
+                        self.fits(pattern, &e.value, &mut bound, line)?;
+                        e.value = self.computed(e, |s| s.inside(captured, bound, |s| s.unsigned(|s| s.expr(body))))?;
+                    }
+                    Ok(found)
+                }
+                Seq::MapBy(inner, function) => {
+                    let mut found = self.elements(inner, generic, line)?;
+                    for e in &mut found.all {
+                        let arg = Expr { line, kind: Box::new(ExprKind::Name("__element".into())) };
+                        let call = Expr { line, kind: Box::new(ExprKind::Call(function.clone(), vec![arg])) };
+                        let value = e.value.clone();
+                        e.value = self.computed(e, |s| s.unsigned(|s| s.bind("__element", value, &call)))?;
+                    }
+                    Ok(found)
+                }
+                Seq::Count(_) => refuse(line, "a count here"),
+            },
+            _ => refuse(line, "a chain over this value"),
+        }
+    }
+
+    fn members(&mut self, name: &str, key: &Ty, map: T, generic: bool, line: u32) -> Result<Elements> {
+        let world = self.world;
+        let domains = world.sets.domains.get(name);
+        let before = self.partial;
+        self.partial |= !generic && !matches!(self.reading, Reading::Assume(_));
+        let mut keys = if generic {
+            vec![self.arbitrary_key(key, name, line)?]
+        } else {
+            self.known.get(name).cloned().unwrap_or_default()
+        };
+        let mut exact = false;
+        if let Some(domains) = domains.filter(|d| keys.first().is_none_or(|k| k.len() == d.len())) {
+            exact = domains.iter().all(|d| d.is_some_and(|(lo, hi)| hi - lo <= MANY));
+            if exact {
+                self.partial = before;
+                let blank = self.arbitrary_key(key, name, line)?;
+                keys = vec![blank];
+            }
+            for (part, range) in domains.iter().enumerate() {
+                let Some((lo, hi)) = range.filter(|(lo, hi)| hi - lo <= MANY) else { continue };
+                let mut spread = BTreeSet::new();
+                for key in keys {
+                    let w = self.terms.width(key[part]);
+                    for n in lo..hi {
+                        let mut key = key.clone();
+                        key[part] = self.terms.bv(w, n);
+                        spread.insert(key);
+                    }
+                }
+                keys = spread.into_iter().collect();
+            }
+            let terms = &self.terms;
+            keys.sort_by_key(|key| key.iter().map(|t| terms.as_bv(*t)).collect::<Vec<_>>());
+        }
+        let mut all = Vec::new();
+        for at in keys {
+            let there = self.terms.get(map, &at);
+            if self.terms.as_bool(there) == Some(false) {
+                continue;
+            }
+            let whole = self.canonical(&at, key, line)?;
+            let v = self.unflatten(key, &mut at.iter().copied(), line)?;
+            all.push(Element { there: self.terms.and(&[there, whole]), value: v, fails: Vec::new(), exact: true });
+        }
+        Ok(Elements { all, exact })
+    }
+
+    /// How many elements there are: a number where the candidates are finitely many, and otherwise
+    /// something that [`Eval::counted`] can compare with zero or one.
+    fn count(&mut self, of: Val, line: u32) -> Result<Val> {
+        if let Some(there) = self.candidates(&of, line)? {
+            return Ok(self.sum(&there));
+        }
+        Ok(Val::Seq(Arc::new(Seq::Count(of))))
+    }
+
+    /// The number of true conditions, as a `usize`.
+    pub fn sum(&mut self, of: &[T]) -> Val {
+        let w = if of.len() < 256 { 8 } else { 64 };
+        let (one, zero) = (self.terms.bv(w, 1), self.terms.bv(w, 0));
+        let mut sum = zero;
+        for t in of {
+            let bit = self.terms.ite(*t, one, zero);
+            sum = self.terms.bin("bvadd", sum, bit);
+        }
+        Val::Int { signed: false, t: self.terms.resize(sum, 64, false) }
+    }
+
+    /// The sum of a chain with finitely many known candidates.
+    fn added(&mut self, of: &Val, ty: &Ty, line: u32) -> Result<Val> {
+        let Ty::Int(w, signed) = *ty else { return refuse(line, "a sum of something other than integers") };
+        let positive = self.positive.take();
+        let found = self.elements(of, false, line);
+        self.positive = positive;
+        let found = found?;
+        if !found.exact {
+            return refuse(line, "a sum over candidates that are not known");
+        }
+        let zero = self.terms.bv(w, 0);
+        let mut sum = Val::Int { signed, t: zero };
+        for Element { there, value, fails, .. } in found.all {
+            self.sites.extend(fails);
+            let Val::Int { t, .. } = self.coerce(value, ty, line)? else { return refuse(line, "a sum of something other than integers") };
+            let t = self.terms.ite(there, t, zero);
+            sum = self.binary("+", sum, Val::Int { signed, t }, line)?;
+        }
+        Ok(sum)
+    }
+
+    /// The conditions for each of finitely many candidates to be in a chain, if it has no others.
+    fn candidates(&mut self, of: &Val, line: u32) -> Result<Option<Vec<T>>> {
+        let distinct = |v: &Val| !matches!(v, Val::Seq(s) if matches!(&**s, Seq::Collected(_)));
+        if let Val::Seq(seq) = of {
+            if let Seq::Filter(set @ Val::Set { name, key, map }, pattern, body, captured) = &**seq {
+                if let Some(keys) = self.pinned(name, key, pattern, body, captured, line)? {
+                    let mut out = Vec::new();
+                    for at in keys {
+                        let v = self.unflatten(key, &mut at.iter().copied(), line)?;
+                        let mut bound = BTreeMap::new();
+                        self.fits(pattern, &v, &mut bound, line)?;
+                        let positive = self.positive.take();
+                        let kept = self.inside(captured, bound, |s| {
+                            let v = s.expr(body)?;
+                            s.truth(v, line)
+                        });
+                        self.positive = positive;
+                        let there = self.terms.get(*map, &at);
+                        out.push(self.terms.and(&[there, kept?]));
+                    }
+                    return Ok(Some(out));
+                }
+                let _ = set;
+            }
+        }
+        if !distinct(of) || !self.finite(of) {
+            return Ok(None);
+        }
+        let positive = self.positive.take();
+        let found = self.elements(of, false, line);
+        self.positive = positive;
+        let found = found?;
+        if !found.exact {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for e in found.all {
+            self.sites.extend(e.fails);
+            out.push(e.there);
+        }
+        Ok(Some(out))
+    }
+
+    fn finite(&self, of: &Val) -> bool {
+        match of {
+            Val::Array(_) => true,
+            Val::Range(lo, hi, _) => {
+                let known = |v: &Val| match v {
+                    Val::Lit(_) => true,
+                    Val::Int { t, .. } => self.terms.as_bv(*t).is_some(),
+                    _ => false,
+                };
+                known(lo) && known(hi)
+            }
+            Val::Set { name, .. } => self.world.sets.domains.get(name).is_some_and(|d| d.iter().all(Option::is_some)),
+            Val::Seq(seq) => match &**seq {
+                Seq::Filter(inner, ..) => self.finite(inner),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The only keys that a filter over a set can keep, where its equations and the set's domains
+    /// leave finitely many.
+    fn pinned(&mut self, name: &str, key: &Ty, pattern: &Pattern, body: &Expr, captured: &Captured, line: u32) -> Result<Option<Vec<Vec<T>>>> {
+        let world = self.world;
+        let (Ty::Tuple(types), Pattern::Tuple(parts)) = (key, pattern) else { return Ok(None) };
+        let mut binders = BTreeSet::new();
+        names(pattern, &mut |n| {
+            binders.insert(n.to_owned());
+        });
+        let mut facts = Vec::new();
+        conjuncts(body, &mut facts);
+        let domains = world.sets.domains.get(name).filter(|d| d.len() == types.len());
+        let mut keys = vec![Vec::new()];
+        for (k, (ty, part)) in types.iter().zip(parts).enumerate() {
+            let fixed = facts.iter().find_map(|f| {
+                let (ExprKind::Binary(op, a, b), Pattern::Bind(binder)) = (&*f.kind, part) else { return None };
+                let other = [(a, b), (b, a)].into_iter().find(|(x, _)| bare(x) == Some(binder.as_str())).map(|(_, y)| y)?;
+                let mut free = true;
+                visit(other, &mut |e| free &= !matches!(&*e.kind, ExprKind::Name(n) if binders.contains(n)));
+                (op == "==" && free).then_some(other)
+            });
+            let options: Vec<Vec<T>> = if let Some(e) = fixed {
+                let v = self.inside(captured, BTreeMap::new(), |s| s.typed(e, ty))?;
+                let mut at = Vec::new();
+                self.flatten(&v, ty, &mut at, line)?;
+                vec![at]
+            } else if let (Some((lo, hi)), Ty::Int(w, _)) = (domains.and_then(|d| d[k]).filter(|(lo, hi)| hi - lo <= MANY), ty) {
+                (lo..hi).map(|n| vec![self.terms.bv(*w, n)]).collect()
+            } else {
+                return Ok(None);
+            };
+            keys = keys.iter().flat_map(|key| options.iter().map(move |o| [key.as_slice(), o].concat())).collect();
+        }
+        Ok(Some(keys))
+    }
+
+    /// Compares a count of unknown candidates with zero or one.
+    pub fn counted(&mut self, op: &str, a: Val, b: Val, line: u32) -> Result<Val> {
+        let (op, of, bound) = match (&a, &b) {
+            (Val::Seq(_), _) => (op, a, b),
+            _ => (
+                match op {
+                    "<" => ">",
+                    "<=" => ">=",
+                    ">" => "<",
+                    ">=" => "<=",
+                    op => op,
+                },
+                b,
+                a,
+            ),
+        };
+        let Val::Seq(seq) = &of else { unreachable!() };
+        let Seq::Count(of) = &**seq else { return refuse(line, format!("`{op}` on a chain")) };
+        let n = match bound {
+            Val::Lit(n) => Some(n),
+            Val::Int { t, .. } => self.terms.as_bv(t).map(i128::from),
+            _ => None,
+        };
+        let (most, negated) = match (op, n) {
+            ("==" | "<=", Some(0)) | ("<", Some(1)) => (0, false),
+            ("!=" | ">", Some(0)) | (">=", Some(1)) => (0, true),
+            ("<=", Some(1)) | ("<", Some(2)) => (1, false),
+            (">", Some(1)) | (">=", Some(2)) => (1, true),
+            _ => return refuse(line, "a count of unknown candidates compared with something other than zero or one"),
+        };
+        if negated {
+            self.positive = self.positive.map(|p| !p);
+        }
+        let no = self.terms.bool(false);
+        let out = if most == 0 {
+            self.quantify(of, true, line, &mut |_, _| Ok(no))
+        } else {
+            self.quantify(of, true, line, &mut |s, x| {
+                let v = s.quantify(of, true, line, &mut |s, y| s.equal(x.clone(), y, line))?;
+                s.truth(v, line)
+            })
+        };
+        if negated {
+            self.positive = self.positive.map(|p| !p);
+        }
+        let v = out?;
+        let t = self.truth(v, line)?;
+        Ok(Val::Bool(if negated { self.terms.not(t) } else { t }))
+    }
+}

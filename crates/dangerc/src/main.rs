@@ -17,6 +17,7 @@ mod helpers;
 mod inline;
 mod interleave;
 mod lexer;
+mod messages;
 mod model;
 mod facts;
 mod flow;

@@ -59,7 +59,7 @@ fn leaves(like: &View, v: &View, state: &super::super::eval::State) -> Vec<Optio
 ///
 /// Nothing is reported where the model of a step admits more than the program does.
 pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Option<Run> {
-    if !system.world.weak.is_empty() || system.state.globals.values().any(|v| matches!(v, Val::Opaque(_))) {
+    if !system.world.weak.is_empty() || !system.world.mail.families.is_empty() || system.state.globals.values().any(|v| matches!(v, Val::Opaque(_))) {
         return None;
     }
     let now = view(terms, &system.state);
@@ -87,6 +87,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
             Sort::Scalar(Scalar::Bool) => Value::Word(roll() & 1),
             Sort::Scalar(_) => Value::Word(roll() % 4),
             Sort::Array(_) => Value::Words(BTreeMap::new(), roll() % 2),
+            Sort::Map(_) => Value::Table(BTreeMap::new(), 0),
         };
         let mut counts: BTreeMap<usize, u64> = BTreeMap::new();
         let mut large = false;

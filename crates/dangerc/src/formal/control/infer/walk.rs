@@ -7,7 +7,7 @@ use super::super::facts::{view, Row, View};
 use super::super::solver::Halt;
 use super::super::steps::Transition;
 use super::super::term::{Env, Known, Memo, Scalar, Sort, Value, T};
-use super::{words, Failure, Search};
+use super::{messages, words, Failure, Keys, Search};
 
 const LENGTH: usize = 240;
 const ROUNDS: usize = 24;
@@ -47,6 +47,7 @@ impl Dice {
             Sort::Scalar(Scalar::Bool) => Value::Word(self.roll() & 1),
             Sort::Scalar(_) => Value::Word(self.roll() % 4),
             Sort::Array(_) => Value::Words(BTreeMap::new(), self.roll() % 2),
+            Sort::Map(_) => Value::Table(BTreeMap::new(), 0),
         }
     }
 }
@@ -57,6 +58,7 @@ fn leaves(now: &View, v: &View, state: &State) -> Vec<Option<T>> {
     out.extend(now.globals.keys().map(|k| v.globals.get(k).map(|l| l.0)));
     let long = |row: &&Row| words(row).is_some();
     out.extend(now.arrays.iter().filter(|(_, row)| long(row)).map(|(k, _)| v.arrays.get(k).and_then(words)));
+    out.extend(now.maps.keys().map(|k| v.maps.get(k).copied()));
     for (k, slot) in now.slots.iter().enumerate() {
         out.push(Some(state.slots[k].pc));
         out.extend(slot.locals.keys().map(|n| v.slots[k].locals.get(n).map(|l| l.0)));
@@ -70,13 +72,19 @@ impl Search<'_, '_> {
         let system = self.system;
         let mut claims = Vec::new();
         for (g, goal) in self.goals.iter().enumerate().filter(|(_, g)| !g.step) {
-            let c = self.stated_by(&system.state, None, goal, Reading::Seen, super::Overflow::Wraps, Vec::new())?;
+            let c = self.stated_by(&system.state, None, goal, Reading::Seen, super::Overflow::Wraps, (&Keys::new(), &[]))?;
+            if c.partial {
+                continue;
+            }
             let mut either: Vec<T> = if goal.helper { Vec::new() } else { c.overflows.iter().map(|s| s.when).collect() };
             either.push(c.holds);
             claims.push((g, self.terms.or(&either)));
         }
-        let real = system.world.weak.is_empty();
-        let reason = if real { "a run reaches a state that violates it" } else { "it fails if a read weaker than `seqcst` returns any value" };
+        let (real, reason) = match (system.world.weak.is_empty(), system.world.mail.reorders) {
+            (true, false) => (true, "a run reaches a state that violates it"),
+            (true, true) => (false, "the proof lets messages overtake each other, and it fails where they do"),
+            _ => (false, "it fails if a read weaker than `seqcst` returns any value"),
+        };
         let now = view(&self.terms, &system.state);
         let vars = leaves(&now, &now, &system.state);
         let first = leaves(&now, &view(&self.terms, &system.init), &system.init);
@@ -139,7 +147,7 @@ impl Search<'_, '_> {
                             if !failures.contains_key(g) && terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0 {
                                 let example = self.reached(&env);
                                 let values = system.params.iter().map(|(name, t, _)| (name.clone(), Known::get(&env, *t).map_or(0, Value::word))).collect();
-                                failures.insert(*g, Failure { round: 0, real, reason: reason.into(), example: Some(example), values, stuck: None });
+                                failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
                             }
                         }
                         self.reached.push(env);
@@ -156,7 +164,10 @@ impl Search<'_, '_> {
                         let turn = dice.roll() as usize;
                         for k in 0..all.len() {
                             let (step, after) = &all[(k + turn) % all.len()];
+                            let arrivals = messages::arrivals(step, system, &memo, terms);
+                            let chosen = (!arrivals.is_empty()).then(|| dice.roll() as usize % arrivals.len());
                             let mark = memo.mark();
+                            chosen.iter().flat_map(|c| &arrivals[*c]).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
                             let mut pick = |s| dice.pick(s);
                             let runs = step.when.iter().all(|t| terms.value(*t, &mut memo, &mut pick).word() == 1)
                                 && !step.sites.iter().any(|s| s.kind != Kind::Ghost && terms.value(s.when, &mut memo, &mut pick).word() == 1);

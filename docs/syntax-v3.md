@@ -181,7 +181,10 @@ start       := "start" IDENT ["[" expr "]"] ";"
 
 loop        := ("while" cond | "loop" | "for" pattern "in" cond) {loop_clause} block
 loop_clause := ("invariant" | "measure") antt
-quantifier  := ("forall" | "exists") IDENT "in" cond block
+quantifier  := ("forall" | "exists") (IDENT "in" cond | message "in" seen) block
+              | seen "(" message ")"                    // docs/syntax.md, "Claims about messages"
+seen        := "sent" | "received" | "waiting"
+message     := path [fields] ["from" IDENT ["[" expr "]"]] ["to" IDENT ["[" expr "]"]]
 ```
 
 | Form | Value | Interleaves | Meaning |
@@ -324,7 +327,7 @@ Nothing else in this page needs it.
 
 **S10. Predicates.** An `invariant`, `transition`, `property`, `refines` map, spec action or
 monitor handler is not code in a thread. It reads `shared` and `aux` globals, proc locals as
-`worker[i].name`, `at`, `done` and `enabled`, and a monitor's `var`s. It cannot read a mailbox. It
+`worker[i].name`, `at`, `done` and `enabled`, and a monitor's `var`s. It asks about messages with `sent`, `received` and `waiting`. It
 may call only functions that do not interleave and do no IO. A `transition` sees only `shared`
 and `aux` state.
 

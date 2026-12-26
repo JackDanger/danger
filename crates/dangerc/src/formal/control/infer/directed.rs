@@ -13,7 +13,7 @@ use super::super::cover::{positions, Cover, LONG};
 use super::super::facts::{choices, view, Arith, Atom, Cells, Fact, Leaves, Order, Shape, View, Who, Word};
 use super::super::solver::{number, Halt, Solver, Verdict};
 use super::super::steps::System;
-use super::super::term::{Env, Sort, Terms, Value, T};
+use super::super::term::{Env, Terms, Value, T};
 use super::plain::spans;
 use super::relevance::{Kinds, Live};
 use super::{all_instances, shown, Case, Search, PAIRED, WORKERS};
@@ -777,10 +777,7 @@ fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word]
         }
     }
     all.truncate(MOST_COVERS);
-    let mut pick = |sort: Sort| match sort {
-        Sort::Array(_) => Value::Words(BTreeMap::new(), 0),
-        Sort::Scalar(_) => Value::Word(0),
-    };
+    let mut pick = Value::zero;
     let mut out = Vec::new();
     for (cover, set) in all.into_iter().flat_map(|(ways, set)| ways.into_iter().map(move |c| (c, set.clone()))) {
         let twin = |c: &(std::cmp::Reverse<u64>, Counted)| (&c.1.cover.local, &c.1.cover.from, &c.1.cover.to) == (&cover.local, &cover.from, &cover.to) && c.1.cover.set == cover.set;
@@ -979,10 +976,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             scopes.into_iter().map(|(who, cell)| Family::new(system, &vocabulary, who, cell, &linked)).filter(|f| !f.picks.is_empty()).collect();
         let at: Vec<T> = (0..SEEN).map(|k| search.terms.bv(64, k)).collect();
         let seen = layout(&mut search.terms, system, &now, &now, &at);
-        let mut pick = |sort: Sort| match sort {
-            Sort::Array(_) => Value::Words(BTreeMap::new(), 0),
-            Sort::Scalar(_) => Value::Word(0),
-        };
+        let mut pick = Value::zero;
         let points: Vec<Env> = std::mem::take(&mut search.reached);
         for mut env in points {
             let values: Vec<u64> = seen.asked.iter().map(|(t, _)| search.terms.value(*t, &mut env, &mut pick).word()).collect();
@@ -1023,7 +1017,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         let fresh = &at[at.len() - super::QUANTIFIED..];
         let (terms, system, fact) = (&mut self.search.terms, self.search.system, &self.clauses[clause].fact);
         let mut found = if after {
-            shown(terms, system, (case > 0).then_some(&stage.pre), &stage.post, fact, fresh)
+            shown(terms, system, (case > 0).then_some(&stage.pre), (&stage.post, &system.state), fact, fresh, &super::Keys::new())
         } else {
             all_instances(terms, system, &stage.pre, fact, at)
         }

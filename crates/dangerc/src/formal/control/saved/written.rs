@@ -162,6 +162,7 @@ impl Writer<'_, '_> {
                 Some(Shape::Int(self.terms.width(*t), false))
             }
             Word::Op(_, a, b) => self.shape(a).or_else(|| self.shape(b)),
+            Word::Part(_) | Word::Copies | Word::Taken | Word::Wide(..) => None,
         }
     }
 
@@ -196,6 +197,7 @@ impl Writer<'_, '_> {
             }
             Word::Number(n) => number(beside?, *n),
             Word::Param(name) => name.clone(),
+            Word::Part(_) | Word::Copies | Word::Taken | Word::Wide(..) => return None,
             Word::Op(op, a, b) => {
                 let (x, y) = self.pair(a, b, beside)?;
                 let x = if matches!(**a, Word::Op(Arith::Rem, ..)) { format!("({x})") } else { x };
@@ -227,6 +229,9 @@ fn order(op: Order) -> &'static str {
 /// The source text of `fact`, or nothing if no expression says it. A process that the fact names
 /// without reading it is left out, since the text would then say nothing where no such process exists.
 pub fn fact(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Option<String> {
+    if fact.said.is_some() {
+        return None;
+    }
     let picked = choices(system, &fact.who).into_iter().next()?;
     let read: Vec<bool> = (0..fact.who.len()).map(|role| fact.any.iter().any(|a| a.reads(role))).collect();
     let sets = fact.who.iter().zip(read).map(|(w, read)| match w {

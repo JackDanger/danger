@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
+
 use crate::oracle::Oracle;
 
 pub const MAX_MAILBOX: usize = 32;
@@ -11,16 +14,62 @@ pub const MAX_MAILBOX: usize = 32;
 ///
 /// Unordered mailboxes model a network that reorders everything: they hold a sorted multiset, so
 /// two states with the same messages hash equal, and a receive may take any distinct message.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Net<M> {
     pub boxes: Vec<Vec<(usize, M)>>,
+    /// What claims about past messages read. Most models make none.
+    pub history: Option<Box<History<M>>>,
+}
+
+impl<M: Hash> Hash for Net<M> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.boxes.hash(state);
+        if let Some(history) = &self.history {
+            history.hash(state);
+        }
+    }
+}
+
+/// The messages ever sent and ever received, each with its receiver and its sender.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct History<M> {
+    sent: BTreeSet<(usize, usize, M)>,
+    received: BTreeSet<(usize, usize, M)>,
 }
 
 const ANY_SENDER: usize = usize::MAX;
 
 impl<M: Ord + Clone> Net<M> {
     pub fn new(processes: usize) -> Self {
-        Net { boxes: vec![Vec::new(); processes] }
+        Net { boxes: vec![Vec::new(); processes], history: None }
+    }
+
+    /// A network that remembers the messages it is told to.
+    pub fn remembering(processes: usize) -> Self {
+        let history = History { sent: BTreeSet::new(), received: BTreeSet::new() };
+        Net { history: Some(Box::new(history)), ..Net::new(processes) }
+    }
+
+    /// Remembers that `from` ran a `send` of `message` to `to`, whatever the network does with it.
+    pub fn note_sent(&mut self, to: usize, from: usize, message: &M) {
+        if let Some(history) = &mut self.history {
+            history.sent.insert((to, from, message.clone()));
+        }
+    }
+
+    pub fn note_received(&mut self, to: usize, from: usize, message: &M) {
+        if let Some(history) = &mut self.history {
+            history.received.insert((to, from, message.clone()));
+        }
+    }
+
+    /// Each remembered message that was sent, as its receiver, its sender and itself.
+    pub fn sent(&self) -> impl Iterator<Item = (usize, usize, &M)> {
+        self.history.iter().flat_map(|h| &h.sent).map(|(to, from, m)| (*to, *from, m))
+    }
+
+    pub fn received(&self) -> impl Iterator<Item = (usize, usize, &M)> {
+        self.history.iter().flat_map(|h| &h.received).map(|(to, from, m)| (*to, *from, m))
     }
 
     pub fn send(&mut self, to: usize, from: usize, message: M, unordered: bool) {

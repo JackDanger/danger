@@ -8,7 +8,9 @@ mod cover;
 mod eval;
 mod facts;
 mod infer;
+mod mail;
 mod saved;
+mod sets;
 mod sizes;
 mod solver;
 mod steps;
@@ -306,6 +308,10 @@ fn structural(program: &Program, tokens: &[Token]) -> Pins {
     for a in &program.auxes {
         lengths.extend_from_slice(&a.ty);
     }
+    if program.procs.iter().any(|p| p.mailbox.is_some()) {
+        let bounds = program.procs.iter().filter_map(|p| p.index.as_ref()).flat_map(|(_, lo, hi)| lo.iter().chain(hi));
+        lengths.extend(bounds.cloned());
+    }
     out.extend(lengths.iter().filter(|t| named(t)).map(|t| t.text.clone()));
     let needed = !out.is_empty();
     out.extend(ranges);
@@ -317,7 +323,8 @@ fn stated(program: &Program) -> Vec<Goal<'_>> {
     let mut goals = Vec::new();
     for (list, step) in [(&program.lemmas, false), (&program.invariants, false), (&program.transitions, true)] {
         for inv in list {
-            goals.push(Goal { name: &inv.name, line: inv.expr.first().map_or(1, |t| t.line), expr: &inv.expr, step, helper: false });
+            let lemma = std::ptr::eq(list, &program.lemmas);
+            goals.push(Goal { name: &inv.name, line: inv.expr.first().map_or(1, |t| t.line), expr: &inv.expr, step, lemma, helper: false });
         }
     }
     goals
@@ -379,7 +386,7 @@ impl Attempts<'_, '_> {
         Ok(Tried {
             missed: outcome.failures.len(),
             broken: outcome.failures.values().any(|f| f.real),
-            over: outcome.failures.values().all(|f| f.real || (f.example.is_some() && f.stuck.is_none())),
+            over: outcome.failures.values().all(|f| f.reached),
             refuted: outcome.failures.iter().filter(|(_, f)| f.real).map(|(g, f)| (*g, f.clone())).collect(),
             failed,
             overflows: outcome.open.iter().any(|(_, kind)| *kind == Kind::Overflow),
@@ -560,7 +567,7 @@ impl Attempts<'_, '_> {
         let mut refusals: Vec<String> = Vec::new();
         for (n, (pinned, plan)) in attempts.iter().enumerate() {
             let share = match plan.source {
-                Source::Plain => self.left.min(GUESSING),
+                Source::Plain if !self.job.program.procs.iter().any(|p| p.mailbox.is_some()) => self.left.min(GUESSING),
                 Source::Given(_) => self.left / 4,
                 _ if n + 1 == attempts.len() => self.left,
                 _ => self.left / 2,
@@ -696,7 +703,7 @@ fn posed<'g>(claims: &[Goal<'g>], system: &steps::System<'_>, terms: &mut Terms,
     let mut goals = claims.to_vec();
     let mut places = Vec::new();
     for fact in seeds.iter().flat_map(|s| &s.facts) {
-        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, helper: true };
+        let goal = Goal { name: &fact.text, line: fact.line, expr: &fact.expr, step: false, lemma: false, helper: true };
         places.push(infer::meaning(system, terms, &goal).map(|()| {
             goals.push(goal);
             goals.len() - 1
@@ -773,18 +780,23 @@ fn prove(job: &Job<'_>) -> Result<Report, Halt> {
     let seeds = split.as_ref().or(job.seeds);
     let no_pins: &[String] = &[];
     let plan = |source| Plan { source, reduce: job.reduce, say: Say::Steps };
+    let mailboxes = program.procs.iter().any(|p| p.mailbox.is_some());
     let mut attempts = vec![(no_pins, plan(Source::Plain))];
     if needed {
         attempts.push((&pins, plan(Source::Plain)));
     }
-    if job.search == Effort::Full {
+    if mailboxes && !program.lemmas.is_empty() {
+        let held = if needed { &pins } else { no_pins };
+        attempts.splice(0..0, [false, true].map(|helped| (held, plan(Source::Outline { helped }))));
+    }
+    if job.search == Effort::Full && !mailboxes {
         let at = if job.reduce.is_some() { 1 } else { attempts.len() };
         attempts.insert(at, (no_pins, plan(Source::Search)));
         if !pins.is_empty() {
             attempts.push((&pins, plan(Source::Search)));
         }
     }
-    let alone = goals_alone(job, &all.goals);
+    let alone = !mailboxes && goals_alone(job, &all.goals);
     if alone {
         all.left /= 2;
     }
@@ -915,6 +927,16 @@ pub(crate) fn prove_command(args: &[std::ffi::OsString]) -> Result<std::process:
 pub(super) fn alone() -> std::sync::MutexGuard<'static, ()> {
     static SOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SOLVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the induction accepts a claim when no small run may refute it first.
+#[cfg(test)]
+pub(super) fn proves_blind(program: &Program, budget: u64) -> bool {
+    BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let job = Job { search: Effort::Quick, ..Job::new("test", program, &[], budget) };
+    let proved = prove(&job).is_ok_and(|r| r.proved);
+    BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+    proved
 }
 
 /// Whether this engine alone proves the invariants of `program` within `budget` units of work, and whether the
@@ -1121,6 +1143,9 @@ fn report(
                     }
                     _ if elsewhere => format!("add `model other {{ {} }}`, and check again with --model other for the run's trace", values.join(" ")),
                     _ if f.real => "a real run breaks it: fix the program or the claim".to_owned(),
+                    None if f.example.is_some() && system.world.weak.is_empty() => {
+                        "claim only what holds whatever order the messages arrive in, or let the search settle it".to_owned()
+                    }
                     None if f.example.is_some() => format!("use `seqcst` for {}, or claim only what holds whatever they read", system.world.weak.join(", ")),
                     _ => advice(None, &command::try_line(path, selected, job.model, &["FACT"])),
                 };

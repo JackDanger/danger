@@ -211,7 +211,7 @@ the least that must be true before that step. The step may start from an unreach
 with a [fact](#saved-facts). `transition` obligations are proved
 over each step.
 
-It refuses these by line: mailboxes, `if let`, arrays of locks, dormant
+It refuses these by line: `if let`, arrays of locks, dormant
 processes, unwinding, contracts and a claim over more than two processes of a
 set of unknown size. A refusal proves nothing. For an `exists` over a range
 whose bounds are not literals, the proof tries the cells that the step and the
@@ -225,6 +225,29 @@ compare or cast it, or name it with `let`.
 Several claims are proved together, and may rest on each other. If that takes too
 much, each gets an equal part of the work. A claim that needs no helper fact is
 proved again beside each later one, which may rest on it.
+
+### Messages
+
+The engine follows sends and receives in mailboxes of every kind, and in machines. For each kind of
+message it keeps which were ever sent, which were ever received, and how many copies of each wait.
+A `lossy` mailbox gets no copy of a send or one, and a `duplicating` one gets one or two.
+
+The proof forgets the order in which messages wait, so a receive may take any of them. This covers
+every run of an ordered mailbox, and also runs that it does not have. A claim that depends on the
+order stays undecided, and its stuck step says so.
+
+The report of a stuck step lists the messages that matter in it, and which one the step takes. State
+the missing fact as a `lemma` with a [claim about messages](syntax.md#claims-about-messages). A lemma
+is proved like any claim, and helps to prove the others. One lemma for each kind of message is a
+good start: what its sender knew, and what became true with it.
+
+```rust
+lemma own_votes: forall Msg::Vote { from, .. } from participant[p] in sent { from == p };
+lemma committed_was_told: forall p in participant { p.state != Phase::Committed || sent(Msg::Commit to participant) };
+```
+
+The size of a process set is held at the model's value in a program with mailboxes, so a count of
+votes ranges over known voters. Other params stay free where the proof allows it.
 
 The search has a limit of work, which Z3 counts alike on every machine, so
 the same source gets the same verdict on a slow or busy one. A report of `undecided: time ran out on this

@@ -16,6 +16,9 @@ pub enum Sort {
     Scalar(Scalar),
     /// Indexed by 64-bit words, as `usize` is.
     Array(Scalar),
+    /// Indexed by a tuple of words. The solver never sees one: each [`Terms::get`] of an unknown
+    /// map becomes a constant, equal to every other one at an equal key.
+    Map(Scalar),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +38,9 @@ pub struct Terms {
     names: Vec<(T, String)>,
     /// Whether scripts have [`SHORT`] words in place of long ones. No proof may come of those.
     pub short: bool,
+    /// The values read from each unknown map.
+    reads: HashMap<T, Vec<T>>,
+    found: HashMap<(T, Vec<T>), T>,
 }
 
 pub const BOOL: Sort = Sort::Scalar(Scalar::Bool);
@@ -76,6 +82,7 @@ impl Terms {
         match sort {
             Sort::Scalar(s) => scalar(s),
             Sort::Array(s) => format!("(Array (_ BitVec {}) {})", width(64), scalar(s)),
+            Sort::Map(_) => unreachable!("a map in a script"),
         }
     }
 
@@ -350,6 +357,74 @@ impl Terms {
         matches!(self.sort(t), Sort::Array(_))
     }
 
+    /// A map that holds `value` at every key.
+    pub fn constant_map(&mut self, value: T) -> T {
+        let Sort::Scalar(elem) = self.sort(value) else { unreachable!("nested map") };
+        self.add(Node::Constant(value), Sort::Map(elem))
+    }
+
+    pub fn put(&mut self, map: T, key: &[T], value: T) -> T {
+        let sort = self.sort(map);
+        let args = [map].iter().chain(key).copied().chain([value]).collect();
+        self.add(Node::App("put".into(), args), sort)
+    }
+
+    /// Whether two keys are the same.
+    pub fn same(&mut self, a: &[T], b: &[T]) -> T {
+        let parts: Vec<T> = a.iter().zip(b).map(|(a, b)| self.eq(*a, *b)).collect();
+        self.and(&parts)
+    }
+
+    pub fn get(&mut self, map: T, key: &[T]) -> T {
+        if let Some(&t) = self.found.get(&(map, key.to_vec())) {
+            return t;
+        }
+        let Sort::Map(elem) = self.sort(map) else { unreachable!("a read of something that is not a map") };
+        let t = match self.nodes[map as usize].0.clone() {
+            Node::Constant(value) => value,
+            Node::App(op, args) if op == "put" => {
+                let here = self.same(&args[1..args.len() - 1], key);
+                let before = self.get(args[0], key);
+                self.ite(here, args[args.len() - 1], before)
+            }
+            Node::App(_, args) => {
+                let (yes, no) = (self.get(args[1], key), self.get(args[2], key));
+                self.ite(args[0], yes, no)
+            }
+            _ => {
+                let args = [map].iter().chain(key).copied().collect();
+                let t = self.add(Node::App("get".into(), args), Sort::Scalar(elem));
+                let reads = self.reads.entry(map).or_default();
+                if !reads.contains(&t) {
+                    reads.push(t);
+                }
+                t
+            }
+        };
+        self.found.insert((map, key.to_vec()), t);
+        t
+    }
+
+    /// The unknown maps that some term below `roots` reads, each with the key it reads.
+    pub fn keys(&self, roots: &[T]) -> Vec<(T, Vec<T>)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut stack = roots.to_vec();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if let Node::App(op, args) = &self.nodes[t as usize].0 {
+                if op == "get" {
+                    out.push((t, args[0], args[1..].to_vec()));
+                }
+                stack.extend(args);
+            }
+        }
+        out.sort_unstable();
+        out.into_iter().map(|(_, map, key)| (map, key)).collect()
+    }
+
     /// The constants that `t` depends on.
     pub fn free(&self, t: T) -> Vec<T> {
         let (mut seen, mut out, mut stack) = (HashSet::new(), Vec::new(), vec![t]);
@@ -366,6 +441,19 @@ impl Terms {
             }
         }
         out.sort_unstable();
+        out
+    }
+
+    /// The small numbers that the program adds to its words.
+    pub fn added(&self) -> BTreeSet<u64> {
+        let mut out = BTreeSet::new();
+        for (node, _) in &self.nodes {
+            if let Node::App(op, args) = node {
+                if op == "bvadd" {
+                    out.extend(args.iter().filter_map(|a| self.as_bv(*a)).filter(|n| (1..256).contains(n)));
+                }
+            }
+        }
         out
     }
 
@@ -432,6 +520,15 @@ impl Terms {
         out
     }
 
+    /// The keys at which some map below `roots` is written.
+    pub fn written(&self, roots: &[T]) -> Vec<&[T]> {
+        let (seen, _) = self.below(roots);
+        let mut at: Vec<T> = seen.into_iter().collect();
+        at.sort_unstable();
+        let key = |t: T| if let Node::App(op, args) = &self.nodes[t as usize].0 { (op == "put").then(|| &args[1..args.len() - 1]) } else { None };
+        at.into_iter().filter_map(key).collect()
+    }
+
     /// The numbers below `roots`, each with its width.
     pub fn numbers(&self, roots: &[T]) -> BTreeSet<(u32, u64)> {
         let (seen, _) = self.below(roots);
@@ -473,6 +570,7 @@ impl Terms {
             }
             let (node, sort) = &self.nodes[t as usize];
             let below: Vec<T> = match node {
+                Node::App(op, args) if op == "get" => args[1..].to_vec(),
                 Node::App(_, args) => args.clone(),
                 Node::Constant(v) => vec![*v],
                 Node::Lambda(bound, body) => {
@@ -494,6 +592,12 @@ impl Terms {
                 continue;
             }
             match node {
+                Node::App(op, args) if op == "get" => {
+                    writeln!(out, "(declare-const t{t} {})", self.sort_text(*sort)).unwrap();
+                    for other in self.reads[&args[0]].iter().filter(|o| **o != t && declared.contains(o)) {
+                        self.congruent(t, *other, out);
+                    }
+                }
                 Node::Var(name) => writeln!(out, "(declare-const {name} {})", self.sort_text(*sort)).unwrap(),
                 Node::App(op, args) => {
                     let texts: Vec<String> = args.iter().map(|&a| self.text(a)).collect();
@@ -506,6 +610,19 @@ impl Terms {
                 Node::Bool(_) | Node::Bv(..) => {}
             }
         }
+    }
+
+    /// Two reads of one map agree wherever their keys do.
+    fn congruent(&self, a: T, b: T, out: &mut String) {
+        let (Node::App(_, x), Node::App(_, y)) = (&self.nodes[a as usize].0, &self.nodes[b as usize].0) else { return };
+        let mut apart = Vec::new();
+        for (x, y) in x[1..].iter().zip(&y[1..]).filter(|(x, y)| x != y) {
+            if self.as_bv(*x).is_some() && self.as_bv(*y).is_some() || self.as_bool(*x).is_some() && self.as_bool(*y).is_some() {
+                return;
+            }
+            apart.push(format!("(not (= {} {}))", self.text(*x), self.text(*y)));
+        }
+        writeln!(out, "(assert (or false {} (= {} {})))", apart.join(" "), self.text(a), self.text(b)).unwrap();
     }
 
     fn variables(&self, t: T, out: &mut HashSet<T>) {
@@ -551,13 +668,23 @@ fn fold(op: &str, w: u32, x: u64, y: u64) -> Option<u64> {
 pub enum Value {
     Word(u64),
     Words(BTreeMap<u64, u64>, u64),
+    Table(BTreeMap<Vec<u64>, u64>, u64),
 }
 
 impl Value {
+    /// A constant of `sort` that is zero throughout.
+    pub fn zero(sort: Sort) -> Self {
+        match sort {
+            Sort::Scalar(_) => Self::Word(0),
+            Sort::Array(_) => Self::Words(BTreeMap::new(), 0),
+            Sort::Map(_) => Self::Table(BTreeMap::new(), 0),
+        }
+    }
+
     pub fn word(&self) -> u64 {
         match self {
             Value::Word(w) => *w,
-            Value::Words(..) => 0,
+            Value::Words(..) | Value::Table(..) => 0,
         }
     }
 }
@@ -652,6 +779,40 @@ impl Terms {
         self.nodes.len()
     }
 
+    /// Those of `declared` that a model gives one word each.
+    pub fn leaves(&self, declared: &HashSet<T>) -> Vec<T> {
+        let free = |t: &T| match &self.nodes[*t as usize].0 {
+            Node::Var(_) => matches!(self.sort(*t), Sort::Scalar(_)),
+            Node::App(op, _) => op == "get",
+            _ => false,
+        };
+        let mut out: Vec<T> = declared.iter().copied().filter(free).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// A state in which the [`Self::leaves`] have these values, and each map holds what was read of it.
+    pub fn environment(&self, leaves: &[(T, u64)]) -> Env {
+        let mut env: Env = leaves.iter().map(|(t, v)| (*t, Value::Word(*v))).collect();
+        let mut scratch = env.clone();
+        let mut tables: BTreeMap<T, BTreeMap<Vec<u64>, u64>> = BTreeMap::new();
+        for (t, v) in leaves {
+            if let Node::App(op, args) = &self.nodes[*t as usize].0 {
+                if op == "get" {
+                    let key = args[1..].iter().map(|a| self.value(*a, &mut scratch, &mut |_| Value::Word(0)).word()).collect();
+                    tables.entry(args[0]).or_default().insert(key, *v);
+                }
+            }
+        }
+        env.extend(tables.into_iter().map(|(map, rows)| (map, Value::Table(rows, 0))));
+        env
+    }
+
+    /// How many terms `t` is made of.
+    pub fn size(&self, t: T) -> usize {
+        self.below(&[t]).0.len()
+    }
+
     /// The value of `t` where `known` gives each constant. `pick` chooses a constant it lacks.
     pub fn value<K: Known>(&self, t: T, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> Value {
         if let Some(v) = known.get(t) {
@@ -662,7 +823,10 @@ impl Terms {
             Node::Bool(b) => Value::Word(u64::from(*b)),
             Node::Bv(_, v) => Value::Word(*v),
             Node::Var(_) => pick(*sort),
-            Node::Constant(v) => Value::Words(BTreeMap::new(), self.value(*v, known, pick).word()),
+            Node::Constant(v) => {
+                let v = self.value(*v, known, pick).word();
+                if matches!(sort, Sort::Map(_)) { Value::Table(BTreeMap::new(), v) } else { Value::Words(BTreeMap::new(), v) }
+            }
             Node::Lambda(bound, body) => {
                 let mut free = HashSet::new();
                 self.variables(*body, &mut free);
@@ -706,6 +870,20 @@ impl Terms {
             return Value::Word(u64::from(vals[0] == vals[1]));
         }
         match (op, vals.as_slice()) {
+            ("get", [Value::Table(rows, rest), key @ ..]) => {
+                let key: Vec<u64> = key.iter().map(Value::word).collect();
+                return Value::Word(rows.get(&key).copied().unwrap_or(*rest));
+            }
+            ("put", [Value::Table(rows, rest), key @ .., v]) => {
+                let mut rows = rows.clone();
+                let key = key.iter().map(Value::word).collect();
+                if v.word() == *rest {
+                    rows.remove(&key);
+                } else {
+                    rows.insert(key, v.word());
+                }
+                return Value::Table(rows, *rest);
+            }
             ("select", [Value::Words(words, rest), at]) => {
                 return Value::Word(words.get(&at.word()).copied().unwrap_or(*rest));
             }

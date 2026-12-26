@@ -17,6 +17,8 @@ pub struct Block {
 #[derive(Clone, Debug)]
 pub enum Item {
     Let { line: u32, name: String, ty: Option<Vec<Token>>, value: Option<Expr> },
+    /// `let PATTERN = VALUE;`, where the pattern is not one name.
+    Unpack { line: u32, pattern: Pattern, value: Expr },
     Expr(Expr),
 }
 
@@ -27,6 +29,8 @@ pub enum Pattern {
     Int(i128),
     Bool(bool),
     Variant(String, Option<Box<Pattern>>),
+    /// A declared struct or enum variant: the fields by name or position that the pattern reads.
+    Path(String, Vec<(String, Pattern)>),
     Tuple(Vec<Pattern>),
     Or(Vec<Pattern>),
 }
@@ -55,6 +59,8 @@ pub enum ExprKind {
     Struct(String, Vec<(String, Expr)>),
     Range(Expr, Expr, bool),
     Closure(String, Expr),
+    /// A closure whose parameter is a pattern.
+    Lambda(Pattern, Expr),
     For(String, Expr, Block),
     While(Expr, Block),
     Loop(Block),
@@ -226,6 +232,14 @@ impl<'a> Parser<'a> {
             }
             if self.eat("let") {
                 self.eat("mut");
+                if self.nth(1) == "::" || !self.tokens.get(self.at).is_some_and(Token::is_ident) {
+                    let pattern = self.single_pattern()?;
+                    self.expect("=")?;
+                    let value = self.expr(true)?;
+                    self.expect(";")?;
+                    stmts.push(Item::Unpack { line, pattern, value });
+                    continue;
+                }
                 let name = self.ident()?;
                 let ty = if self.eat(":") { Some(self.until(&["=", ";"])) } else { None };
                 let value = if self.eat("=") { Some(self.expr(true)?) } else { None };
@@ -250,6 +264,13 @@ impl<'a> Parser<'a> {
     fn expr(&mut self, structs: bool) -> Result<Expr> {
         let line = self.here();
         if self.eat("|") {
+            let by_ref = usize::from(self.peek() == "&");
+            if !(self.tokens.get(self.at + by_ref).is_some_and(Token::is_ident) && self.nth(by_ref + 1) == "|") {
+                let pattern = self.single_pattern()?;
+                self.expect("|")?;
+                let body = self.expr(true)?;
+                return Ok(self.make(line, ExprKind::Lambda(pattern, body)));
+            }
             self.eat("&");
             let name = self.ident()?;
             self.expect("|")?;
@@ -324,13 +345,18 @@ impl<'a> Parser<'a> {
         loop {
             let line = self.here();
             if self.eat(".") {
-                let name = match self.tokens.get(self.at) {
+                let mut name = match self.tokens.get(self.at) {
                     Some(t) if t.is_ident() || t.kind == Kind::Literal => t.text.clone(),
                     _ => return refuse(line, "unsupported syntax after `.`"),
                 };
                 self.at += 1;
                 if self.peek() == "::" {
-                    return refuse(line, format!("the generic call `.{name}::<..>`"));
+                    let ty = match self.tokens.get(self.at..self.at + 4) {
+                        Some([_, open, ty, close]) if name == "sum" && open.is("<") && close.is(">") => ty.text.clone(),
+                        _ => return refuse(line, format!("the generic call `.{name}::<..>`")),
+                    };
+                    self.at += 4;
+                    name = format!("sum::{ty}");
                 }
                 e = if self.eat("(") {
                     let args = self.list(")")?;
@@ -535,6 +561,40 @@ impl<'a> Parser<'a> {
         Ok(Pattern::Or(all))
     }
 
+    /// A pattern for a message, up to the end or `from`.
+    pub fn message_pattern(&mut self) -> Result<Pattern> {
+        self.pattern()
+    }
+
+    fn path_pattern(&mut self, mut name: String) -> Result<Pattern> {
+        while self.eat("::") {
+            name = format!("{name}::{}", self.ident()?);
+        }
+        let mut fields = Vec::new();
+        if self.eat("(") {
+            while !self.eat(")") {
+                if self.eat("..") {
+                    self.expect(")")?;
+                    break;
+                }
+                fields.push((fields.len().to_string(), self.pattern()?));
+                self.eat(",");
+            }
+        } else if self.eat("{") {
+            while !self.eat("}") {
+                if self.eat("..") {
+                    self.expect("}")?;
+                    break;
+                }
+                let field = self.ident()?;
+                let pattern = if self.eat(":") { self.pattern()? } else { Pattern::Bind(field.clone()) };
+                fields.push((field, pattern));
+                self.eat(",");
+            }
+        }
+        Ok(Pattern::Path(name, fields))
+    }
+
     fn single_pattern(&mut self) -> Result<Pattern> {
         let line = self.here();
         let Some(t) = self.tokens.get(self.at) else { return refuse(line, "a pattern ends early") };
@@ -546,6 +606,7 @@ impl<'a> Parser<'a> {
             };
         }
         match t.text.as_str() {
+            "&" | "ref" => return self.single_pattern(),
             "_" => return Ok(Pattern::Any),
             "true" => return Ok(Pattern::Bool(true)),
             "false" => return Ok(Pattern::Bool(false)),
@@ -568,8 +629,11 @@ impl<'a> Parser<'a> {
         if t.is("None") {
             return Ok(Pattern::Variant("None".into(), None));
         }
+        if t.is_ident() && (self.peek() == "::" || (self.peek() == "{" && t.text.starts_with(char::is_uppercase))) {
+            return self.path_pattern(t.text.clone());
+        }
         let plain = t.is_ident() && t.text.chars().next().is_some_and(|c| c.is_lowercase() || c == '_');
-        if plain && matches!(self.peek(), "=>" | "if" | ")" | "," | "|") {
+        if plain && matches!(self.peek(), "=>" | "if" | ")" | "," | "|" | "}" | "=" | "from" | "") {
             return Ok(Pattern::Bind(t.text.clone()));
         }
         refuse(line, format!("the pattern at `{}`", t.text))
