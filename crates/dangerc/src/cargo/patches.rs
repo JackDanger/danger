@@ -1370,18 +1370,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "image" => {
-            if out.contains("pub fn into_decoder(mut self) -> ImageResult<impl ImageDecoder + 'a>") {
-                out = out.replace(
-                    "pub fn into_decoder(mut self) -> ImageResult<impl ImageDecoder + 'a>",
-                    "pub fn into_decoder(mut self) -> ImageResult<Box<dyn ImageDecoder + 'a>>",
-                );
-            }
-            if out.contains("[P::Subpixel]: EncodableLayout,") {
-                out = out.replace(
-                    "[P::Subpixel]: EncodableLayout,",
-                    "for<'__dg> &'__dg [P::Subpixel]: EncodableLayout,",
-                );
-            }
             if out.contains("let old_pixel = $image[($x, $y)];") {
                 out = out.replace(
                     "let old_pixel = $image[($x, $y)];",
