@@ -2797,7 +2797,7 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
             dyn_args.push('>');
         }
         let companion = format!(
-            "\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + '__dg>> {{{body}}}"
+            "\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + Sync + '__dg>> {{{body}}}"
         );
         let insert_at = tokens.list[body_close].end;
         edits.push((insert_at, insert_at, companion));

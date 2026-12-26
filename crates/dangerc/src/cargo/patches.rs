@@ -29,8 +29,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("dyn-hash", &["1.0.0"]),
     ("erased-serde", &["0.4.10"]),
     ("flagset", &["0.4.7"]),
-    ("futures-core", &["0.3.32", "0.3.34"]),
-    ("futures-sink", &["0.3.32", "0.3.34"]),
     ("generic-array", &["0.14.7"]),
     ("half", &["2.7.1"]),
     ("hashlink", &["0.12.2", "0.9.1"]),
@@ -89,7 +87,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tract-linalg", &["0.23.8"]),
     ("tract-nnef", &["0.23.8"]),
     ("tract-onnx", &["0.23.8"]),
-    ("tract-onnx-opl", &["0.23.8"]),
     ("typeid", &["1.0.3"]),
     ("unicode-bidi", &["0.3.18"]),
     ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
@@ -1006,29 +1003,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("set |= flag;", "set |= FlagSet(flag.__dg_into_bits());")
                     .replace("set |= *f", "set |= FlagSet((*f).__dg_into_bits())")
                     .replace("*self -= f", "*self -= FlagSet(f.__dg_into_bits())");
-            }
-        }
-        "futures-core" => {
-            if out.contains("impl<P> Stream for Pin<P>")
-                && !out.contains("impl<S> Stream for Pin<&mut S>") {
-                out.push_str(
-                    "\nimpl<S> Stream for Pin<&mut S>\nwhere\n    S: Stream,\n{\n    type Item = S::Item;\n    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {\n        self.get_mut().as_mut().poll_next(cx)\n    }\n    fn size_hint(&self) -> (usize, Option<usize>) {\n        self.as_ref().size_hint()\n    }\n}\n",
-                );
-            }
-            if out.contains("impl<S: ?Sized + Stream + Unpin> Stream for Box<S> {")
-                && !out.contains("dyn Stream<Item = __DgItem> + Send + Sync") {
-                out = out.replace(
-                    "impl<S: ?Sized + Stream + Unpin> Stream for Box<S> {",
-                    "impl<'__dg, __DgItem> Stream for Pin<alloc::boxed::Box<dyn Stream<Item = __DgItem> + Send + Sync + '__dg>> {\n    type Item = __DgItem;\n    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {\n        self.get_mut().as_mut().poll_next(cx)\n    }\n    fn size_hint(&self) -> (usize, Option<usize>) {\n        Stream::size_hint(&**self)\n    }\n}\n\nimpl<S: ?Sized + Stream + Unpin> Stream for Box<S> {",
-                );
-            }
-        }
-        "futures-sink" => {
-            if out.contains("impl<P, Item> Sink<Item> for Pin<P>")
-                && !out.contains("impl<S, Item> Sink<Item> for Pin<&mut S>") {
-                out.push_str(
-                    "\nimpl<S, Item> Sink<Item> for Pin<&mut S>\nwhere\n    S: Sink<Item>,\n{\n    type Error = S::Error;\n    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {\n        self.get_mut().as_mut().poll_ready(cx)\n    }\n    fn start_send(mut self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error> {\n        self.get_mut().as_mut().start_send(item)\n    }\n    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {\n        self.get_mut().as_mut().poll_flush(cx)\n    }\n    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {\n        self.get_mut().as_mut().poll_close(cx)\n    }\n}\n",
-                );
             }
         }
         "hashlink" => {
@@ -4019,14 +3993,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "tract-hir",
         markers: &["tract_core::dyn_clone::clone_box(it.as_ref())"],
         replacements: &[("tract_core::dyn_clone::clone_box(it.as_ref())", "it.clone()")],
-    },
-    CrateRewrite {
-        package: "tract-onnx-opl",
-        markers: &["self.ensemble.eval(input)?;"],
-        replacements: &[(
-            "self.ensemble.eval(input)?;",
-            "self.ensemble.eval::<_, f32>(input)?;",
-        )],
     },
     CrateRewrite {
         package: "tract-onnx",
