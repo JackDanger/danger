@@ -85,10 +85,60 @@ if [[ -z ${RATTLE_LIBRARY:-} && -f $sources/library/core/src/lib.rt ]]; then
 fi
 if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
   require_sources
+  toolchain=$(
+    {
+      "${hash256_cmd[@]}" < "$rattle"
+      cd "$sources/library"
+      LC_ALL=C find . -type f \( -name '*.rt' -o -name '*.rs' \) -print0 |
+        LC_ALL=C sort -z | xargs -0 "${hash256_cmd[@]}"
+    } | "${hash256_cmd[@]}" | cut -c1-16
+  )
+  rattle_lib=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode-${backend}-${target:-x86_64}
+  if [[ -n ${unwinds:-} ]]; then rattle_lib=$rattle_lib-unwind; fi
+  if [[ ! -s $rattle_lib/std/std.rts ]]; then
+    mkdir -p "$(dirname -- "$rattle_lib")"
+    (
+      tmp=$(mktemp -d "$rattle_lib.XXXXXX")
+      trap 'if [[ -d $tmp ]]; then find "$tmp" -depth -delete; fi' EXIT
+      opt_flags=()
+      [[ ${backend:-} != rattle-o3 ]] || opt_flags=(-O3)
+      for c in "${crates[@]}"; do
+        mkdir -p "$tmp/$c"
+        flags=(--library-crates "$crate_list" --crate-name "$c" ${target_flags[@]+"${target_flags[@]}"})
+        if [[ -n ${unwinds:-} ]]; then flags+=(--panic unwind); fi
+        [[ $build_mode != release ]] || flags+=(--no-debug-assertions "$c")
+        exports=()
+        for b in $(deps_of "$c"); do
+          flags+=(--interface "$tmp/$b/$b.rti" --codegen-interface "$tmp/$b/$b.rtc")
+          exports+=("$tmp/$b/$b.rtg")
+        done
+        lib_root="$sources/library/$c/src/lib.rt"
+        "$rattle" interface "${flags[@]}" --output "$tmp/$c/$c.rti" --codegen-output "$tmp/$c/$c.rtc" "$lib_root"
+        "$rattle" bodies "${flags[@]}" --output "$tmp/$c/$c.rtb" "$lib_root"
+        "$rattle" export "${flags[@]}" --output "$tmp/$c/$c.rtg" "$tmp/$c/$c.rtb"
+        "$rattle" object ${opt_flags[@]+"${opt_flags[@]}"} "${flags[@]}" --output "$tmp/$c/$c.rts" "$tmp/$c/$c.rtb" ${exports[@]+"${exports[@]}"}
+        rm -f "$tmp/$c/$c.rtb"
+      done
+      if mv -T "$tmp" "$rattle_lib" 2>/dev/null; then
+        :
+      else
+        lock="$rattle_lib.lock"
+        while ! mkdir "$lock" 2>/dev/null; do
+          [[ -d $rattle_lib ]] && break
+          sleep 0.05
+        done
+        if [[ ! -d $rattle_lib ]]; then
+          mv "$tmp" "$rattle_lib" 2>/dev/null || true
+        fi
+        rmdir "$lock" 2>/dev/null || true
+      fi
+      [[ -s $rattle_lib/std/std.rts ]]
+    )
+  fi
   for crate in "${crates[@]}"; do
     deps=$(deps_of "$crate")
     deps=${deps// /,}
-    named+=("$crate=$sources/library/$crate/src/lib.rt${deps:+,$deps}")
+    named+=("$crate=$rattle_lib/$crate/$crate.rti${deps:+,$deps}")
     [[ $build_mode != release ]] || lib_flags+=(--no-debug-assertions "$crate")
   done
   return 0
