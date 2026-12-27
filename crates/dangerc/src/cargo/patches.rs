@@ -32,7 +32,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("hmac", &["0.13.0"]),
     ("html5ever", &["0.35.0", "0.38.0"]),
     ("hybrid-array", &["0.4.10", "0.4.15"]),
-    ("iced-x86", &["1.20.0", "1.21.0"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_locale_core", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_normalizer", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
@@ -136,7 +135,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
     }
     let text = match package {
         "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
-        "iced-x86" => rewrite_iced_decoder(text),
         "winnow" => rewrite_winnow_bits_trace(text),
         "hcl-edit" | "indexmap" => rewrite_hcl_edit(text),
         "generic-array" => rewrite_generic_array_functional(text),
@@ -200,18 +198,6 @@ fn rewrite_nonstatic_try_transmute(text: String) -> String {
             )
             .replace("Layout::for_value::<T>(&*boxed)", "Layout::for_value(&*boxed)")
             .replace("let raw: *mut T = ", "let raw = ");
-    }
-    text
-}
-
-fn rewrite_iced_decoder(text: String) -> String {
-    if text.contains("read_op_mem_fns: [fn(&mut Instruction, &mut Decoder<'a>) -> bool; 0x18]")
-        && text.contains("let read_op_mem_fns = [")
-    {
-        return text.replace(
-            "let read_op_mem_fns = [",
-            "let read_op_mem_fns: [fn(&mut Instruction, &mut Decoder<'a>) -> bool; 0x18] = [",
-        );
     }
     text
 }
