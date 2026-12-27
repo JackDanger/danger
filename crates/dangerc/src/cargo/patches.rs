@@ -1145,10 +1145,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
                     )
                     .replace(
-                        "                unsafe {\n                    let raw: *$mut str = $($smartptr)::* ::into_raw(buf);\n                    $($smartptr)::* ::<$ty<S>>::from_raw(raw as *$mut $ty<S>)\n                }",
-                        "                unsafe { core::mem::transmute::<$($smartptr)::*<str>, $($smartptr)::*<$ty<S>>>(buf) }",
-                    )
-                    .replace(
                         "                unsafe { &*(s as *const str as *const Self) }\n            }\n\n            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                self.as_ref()\n            }",
                         "                unsafe { &*(s as *const str as *const Self) }\n            }\n\n            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                unsafe { core::str::from_utf8_unchecked(&self.inner) }\n            }",
                     )
@@ -1167,10 +1163,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "        impl<'a, S: crate::spec::Spec> From<$ty<S>> for alloc::borrow::Cow<'a, $slice<S>> {\n            #[inline]\n            fn from(s: $ty<S>) -> alloc::borrow::Cow<'a, $slice<S>> {\n                alloc::borrow::Cow::Owned(s)\n            }\n        }",
                         "",
-                    )
-                    .replace(
-                        "                unsafe {\n                    let raw: *mut str = alloc::boxed::Box::into_raw(buf);\n                    alloc::boxed::Box::<$slice<S>>::from_raw(raw as *mut $slice<S>)\n                }",
-                        "                unsafe { core::mem::transmute::<alloc::boxed::Box<str>, alloc::boxed::Box<$slice<S>>>(buf) }",
                     )
                     .replace(
                         "AsRef::<$from_slice<S>>::as_ref(self).as_ref()",
