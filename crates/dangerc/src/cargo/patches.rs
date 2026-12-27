@@ -218,14 +218,6 @@ fn rewrite_hcl_edit(text: String) -> String {
         "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
     )
     .replace(
-        "        Slice::from_boxed(self.as_entries().to_vec().into_boxed_slice())",
-        "        Slice::from_boxed(self.0.as_ref().to_vec().into_boxed_slice())",
-    )
-    .replace(
-        "        Slice::from_boxed(self.entries.to_vec().into_boxed_slice())",
-        "        Slice::from_boxed(self.0.as_ref().to_vec().into_boxed_slice())",
-    )
-    .replace(
         "        Slice::from_boxed(Box::from(&slice.entries))",
         "        Slice::from_boxed(slice.entries.to_vec().into_boxed_slice())",
     )
@@ -236,10 +228,6 @@ fn rewrite_hcl_edit(text: String) -> String {
     .replace(
         "        <[T] as PartialEq<Slice<U>>>::eq(self, other)",
         "        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
-    )
-    .replace(
-        "        Slice::from_boxed(self.entries.to_vec().into_boxed_slice())",
-        "        Slice::from_boxed(self.as_entries().to_vec().into_boxed_slice())",
     )
     .replace(
         "        impl<T> Index<$range> for Slice<T> {\n            type Output = Self;\n\n            fn index(&self, range: $range) -> &Self::Output {",
