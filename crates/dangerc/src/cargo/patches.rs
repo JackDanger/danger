@@ -47,7 +47,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("notify", &["8.1.0", "8.2.0", "8.2.1", "8.2.2", "9.0.0", "9.0.1"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
-    ("opentelemetry_sdk", &["0.32.0", "0.32.1", "0.33.1"]),
     ("ppv-lite86", &["0.2.21"]),
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
     ("rand_chacha", &["0.9.0"]),
@@ -1441,18 +1440,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "#[cfg(all(not(miri), any(target_arch = \"x86\", target_arch = \"x86_64\")))]",
                         "#[cfg(any())]",
                     );
-            }
-        }
-        "opentelemetry_sdk" => {
-            if out.contains("builder.description,") && out.contains("builder.unit,") && out.contains("InstrumentKind::") {
-                out = out
-                    .replace("\n        builder:", "\n        mut builder:")
-                    .replace("\n            builder:", "\n            mut builder:")
-                    .replace(", builder: ", ", mut builder: ")
-                    .replace("builder.description,", "builder.description.take(),")
-                    .replace("builder.unit,", "builder.unit.take(),")
-                    .replace("builder.boundaries,", "builder.boundaries.take(),")
-                    .replace("for callback in builder.callbacks {", "for callback in std::mem::take(&mut builder.callbacks) {");
             }
         }
         "ppv-lite86" => {
