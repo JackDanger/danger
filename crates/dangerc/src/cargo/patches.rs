@@ -218,10 +218,6 @@ fn rewrite_hcl_edit(text: String) -> String {
         "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
     )
     .replace(
-        "        Slice::from_boxed(Box::from(&slice.entries))",
-        "        Slice::from_boxed(slice.entries.to_vec().into_boxed_slice())",
-    )
-    .replace(
         "        f.debug_list().entries(self).finish()",
         "        f.debug_list().entries(self.iter()).finish()",
     )
