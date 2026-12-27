@@ -12,7 +12,7 @@ use super::eval::{Guard, parse_ty, vague, Eval, Function, Kept, Place as Positio
 use super::mail::{Arrival, Mail};
 use super::saved::written::standing;
 use super::sets::Sets;
-use super::syntax::{refuse, Refusal, Result};
+use super::syntax::{refuse, Expr, ExprKind, Refusal, Result};
 use super::term::{Env, Scalar, Sort, Terms, Value, T};
 use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Timeout, Tokens};
 use crate::lexer::{render, Token};
@@ -388,7 +388,9 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         return refuse(c.line, format!("the contract `{}`", c.name));
     }
     let (symbols, infos) = crate::sema::analyze(program).or_else(at(0))?;
-    let mut world = World { weak: symbols.weak.iter().chain(&symbols.havoc).cloned().collect(), ..World::default() };
+    let live = selected(program, setup.selected);
+    let weak = crate::sema::analyze(&live).map_or(symbols.weak, |(symbols, _)| symbols.weak);
+    let mut world = World { weak: weak.iter().chain(&symbols.havoc).cloned().collect(), ..World::default() };
     world.auxes = program.auxes.iter().map(|a| a.name.clone()).collect();
     mark_weak(program, &mut world);
     items(program, &mut world);
@@ -482,11 +484,11 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         info.hoisted.iter().map(|h| (h.name.clone(), ty(h))).collect()
     };
     let types: Vec<BTreeMap<String, Ty>> = infos.iter().enumerate().map(typed).collect();
-    world.mail = Mail::of(program, &world, &setup.facts)?;
-    world.sets = Sets::of(program, &world, terms);
+    world.mail = Mail::of(&live, &world, &setup.facts)?;
+    world.sets = Sets::of(&live, &world, terms);
 
     let mut writers: BTreeMap<String, (bool, bool)> = BTreeMap::new();
-    for (k, proc) in program.procs.iter().enumerate() {
+    for (k, proc) in live.procs.iter().enumerate() {
         crate::ast::walk(&proc.body, &mut |s| {
             if let Some(op) = s.op() {
                 let Some(place) = op.place() else { return };
@@ -605,6 +607,50 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         unread: unread(program),
         indexes,
     })
+}
+
+/// `program` without the statements that the chosen variants never reach.
+pub fn selected<'p>(program: &'p Program, chosen: &[String]) -> std::borrow::Cow<'p, Program> {
+    if program.variants.is_empty() {
+        return std::borrow::Cow::Borrowed(program);
+    }
+    let mut live = program.clone();
+    let side = |cond: &Tokens| super::syntax::expression(cond, 0).ok().and_then(|e| decided(&e, program, chosen));
+    for proc in &mut live.procs {
+        let pruned = crate::ast::walk_mut(&mut proc.body, &mut |s| {
+            match &mut s.kind {
+                StmtKind::If { cond, then, otherwise } => match side(cond) {
+                    Some(true) => *otherwise = None,
+                    Some(false) => then.clear(),
+                    None => {}
+                },
+                StmtKind::While { cond, body } if side(cond) == Some(false) => body.clear(),
+                _ => {}
+            }
+            Ok(())
+        });
+        if pruned.is_err() {
+            return std::borrow::Cow::Borrowed(program);
+        }
+    }
+    std::borrow::Cow::Owned(live)
+}
+
+/// What the choice of variants alone says of `e`.
+fn decided(e: &Expr, program: &Program, chosen: &[String]) -> Option<bool> {
+    let of = |e: &Expr| decided(e, program, chosen);
+    match &*e.kind {
+        ExprKind::Bool(b) => Some(*b),
+        ExprKind::Name(name) => program.variants.iter().any(|v| v.name == *name).then(|| chosen.contains(name)),
+        ExprKind::Unary('!', e) => of(e).map(|b| !b),
+        ExprKind::Block(b) if b.stmts.is_empty() => of(b.value.as_ref()?),
+        ExprKind::Binary(op, a, b) if op == "&&" || op == "||" => match (of(a), of(b)) {
+            (Some(x), _) | (_, Some(x)) if x == (op == "||") => Some(x),
+            (Some(_), Some(x)) => Some(x),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn unread(program: &Program) -> Vec<String> {

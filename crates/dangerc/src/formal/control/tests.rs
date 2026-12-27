@@ -1545,3 +1545,36 @@ fn an_untyped_literal_takes_the_type_its_context_expects() {
     refused(&format!("{WIDE}invariant over: narrow(1) || SEGMENT != 1 << 64;"), 11, "`<<` on literals");
     refused(&format!("{WIDE}fn small(c: u8) -> bool {{ c == 1 << 9 }}\ninvariant fit: small(1) == false;"), 11, "does not fit");
 }
+
+/// A process without an index is one process everywhere, and a set with one is a set.
+#[test]
+fn the_local_of_a_set_needs_an_index() {
+    if !live_z3() {
+        return;
+    }
+    let source = |index: &str, claim: &str| format!("shared x: u8 = 0;\nproc server{index} {{ let mut seen: u8 = 0; seen = load x; label here; store x = 0; }}\nproc user {{ store x = 1; }}\ninvariant c: {claim};");
+    for claim in ["server.seen <= 1", "server[0].seen <= 1", "!server.at(here) || server.seen <= 1", "!server.done() || server.seen <= 1"] {
+        assert!(proves(&source("", claim), &[]), "{claim}");
+    }
+    assert!(proves(&source("[i in 0..1]", "server[0].seen <= 1"), &[]));
+    refused(&source("[i in 0..1]", "server.seen <= 1"), 4, "write `server[0].seen`");
+    refused(&source("[i in 0..1]", "server.done() || x <= 1"), 4, "whole set");
+}
+
+/// What only another variant does is no part of the program that is proved.
+#[test]
+fn a_branch_of_a_variant_that_is_not_chosen_does_nothing() {
+    if !live_z3() {
+        return;
+    }
+    let weak = |cond: &str| format!("variant bad;\nshared x: u8 = 0; shared y: u8 = 0;\nproc p {{ if {cond} {{ store @relaxed x = 1; }} else {{ store y = 1; store x = 1; }} }}\nproc q {{ let a = load x; let b = load y; if a == 1 {{ assert!(b == 1); }} }}\ninvariant c: x <= y;");
+    let words = |cond: &str| format!("variant bad;\nshared n: u32 = 0;\nproc p[i in 0..2] {{ if {cond} {{ store n = 5; }} fetch n += 1; }}\ninvariant c: n <= 2 && n == total(n);");
+    let mail = |cond: &str| format!("variant bad;\n#[derive(Clone, Copy)] enum Msg {{ A, B }}\nshared x: u8 = 0;\nproc s mailbox<Msg> {{ receive {{ Msg::A => {{ if {cond} {{ store x = 7; }} store x = 1; }} Msg::B => {{ store x = 2; }} }} }}\nproc q {{ if {cond} {{ send to s: Msg::B; }} send to s: Msg::A; }}\ninvariant c: x <= 1;");
+    for source in [&weak as &dyn Fn(&str) -> String, &words, &mail] {
+        for (cond, chosen) in [("bad", "bad"), ("!!bad", "bad"), ("(bad && true)", "bad")] {
+            assert!(proves(&source(cond), &[]), "{}", source(cond));
+            assert!(!proves(&source(cond), &[chosen]), "{}", source(cond));
+        }
+        assert!(!proves(&source("!bad"), &[]), "{}", source("!bad"));
+    }
+}

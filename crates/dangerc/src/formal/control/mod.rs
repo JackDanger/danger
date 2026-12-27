@@ -74,7 +74,7 @@ pub(super) fn settle(
 ) -> (Vec<Finding>, bool) {
     let scalar = if program.invariants.is_empty() { Vec::new() } else { scalar };
     let failed = scalar.iter().any(|f| f.severity == super::Severity::Error);
-    let ordered = !relates_weak(program, lowered);
+    let ordered = !relates_weak(&steps::selected(program, selected), lowered);
     let book = Book::load(path);
     let seeds = book.as_ref().and_then(|b| b.select(selected));
     let job = Job { path, seeds: seeds.as_ref(), ..Job::new(module, program, selected, solver::scale(BUDGET)) };

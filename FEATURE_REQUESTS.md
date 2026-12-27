@@ -309,9 +309,6 @@ Where one does not hold yet, the gap is a request below.
   what a protocol's performance shape needs. Today it has to be split into linear invariants by
   hand, because z3 gives up on the nonlinear amortized lemma. Done when a budget form proves
   amortized bounds over `aux` counters, ideally without the "until the first overflow" scope.
-- **Fold `if VARIANT` inside a process for the prover.** The relation folds variant branches only
-  in some positions, so a candidate design written as a variant must act through function values.
-  Done when any `if variant` in a process body selects one side in the proof.
 - **Prove a bounded response.** `danger check` decides `P leads_to Q within K`, and `danger prove` leaves
   it out. With a counter of the steps since the oldest `P` that no `Q` has met, it is the invariant
   that the counter stays at `K` or below, so an induction can prove it. Done when `danger prove` settles one.
