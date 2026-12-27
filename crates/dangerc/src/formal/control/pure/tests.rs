@@ -1,5 +1,5 @@
 use super::super::super::{live_z3, Severity};
-use super::super::{alone, prove, Job, BUDGET};
+use super::super::{together, prove, Job, BUDGET};
 use crate::ast::Only;
 use crate::{lexer, parser};
 
@@ -149,7 +149,7 @@ fn random_pure_claims_get_the_answer_that_every_input_gives() {
         source.push_str(&format!("fn f{k}(a: u8, b: u8) -> bool {{ {} }}\ninvariant c{k}: f{k}(A, B);\n", claim.text()));
     }
     let program = parser::parse(lexer::lex(&source).unwrap()).unwrap().for_build(Only::Model);
-    let _alone = alone();
+    let _alone = together();
     let report = prove(&Job::new("test", &program, &[], BUDGET)).map_err(|halt| halt.to_string()).unwrap();
     let (mut valid, mut broken) = (0, 0);
     for (k, claim) in claims.iter().enumerate() {

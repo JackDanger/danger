@@ -1116,11 +1116,19 @@ pub(crate) fn prove_command(args: &[std::ffi::OsString]) -> Result<std::process:
     command::run(args)
 }
 
-/// Lets one test at a time use the solver, which starts several processes.
 #[cfg(test)]
-pub(super) fn alone() -> std::sync::MutexGuard<'static, ()> {
-    static SOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    SOLVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+static SIGHT: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// For a test that sets [`BLIND`], which every other proof of the process would see.
+#[cfg(test)]
+pub(super) fn alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SIGHT.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// For any other test that proves something.
+#[cfg(test)]
+pub(super) fn together() -> std::sync::RwLockReadGuard<'static, ()> {
+    SIGHT.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether the induction accepts a claim when no small run may refute it first.

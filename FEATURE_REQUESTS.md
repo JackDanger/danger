@@ -267,7 +267,7 @@ Where one does not hold yet, the gap is a request below.
   of `postgres_fastpath.dg` after 11 minutes. The recheck of the queue takes 18 CPU-seconds, and
   took 4 when it covered one size. At load 11 a recheck of `gzippy_ring` took 12 s and of the queue
   18 s: 1,156 and 562 queries to Z3, hardly one asked twice, and two or three solvers busy at a time.
-  So a cache of answers would not help. Fewer questions would, or an even spread over the cores.
+  Kept answers help only the second time. Fewer questions would, or an even spread over the cores.
   Done when finding takes under 10 s and checking under 1 s.
 - **Prove a whole package.** `danger prove` takes one file, so CI needs a loop to run `--check` on
   every `.proof` in a project.

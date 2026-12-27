@@ -37,6 +37,11 @@ pub(crate) fn prepare() -> Result<PathBuf, String> {
         .clone()
 }
 
+/// The program that [`command`] runs, if it is known.
+pub(crate) fn program() -> Option<PathBuf> {
+    danger_rt::engines::smt_induction::z3_path().cloned().or_else(on_path)
+}
+
 /// The command that spawns the solver at the version the run proved with.
 /// Outside `--prove` machinery, which never resolved one, this stays the
 /// plain `z3` from `PATH` that engines have always run.

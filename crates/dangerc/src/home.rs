@@ -112,6 +112,12 @@ impl Home {
         paths.iter().all(|p| p.is_file()).then_some(paths)
     }
 
+    /// Where to keep what is named by all that went into it, so that any number of target directories
+    /// can share it: `DANGER_SHARED_DIR`, or this target directory.
+    pub fn shared(&self) -> PathBuf {
+        std::env::var_os("DANGER_SHARED_DIR").filter(|d| !d.is_empty()).map_or_else(|| self.work.join("shared"), PathBuf::from)
+    }
+
     pub fn runtime(&self) -> PathBuf {
         self.root.join("crates").join("danger-rt")
     }

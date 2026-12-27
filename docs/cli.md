@@ -103,6 +103,8 @@ resorting to that flag.
 
 A proof gives up after 15 minutes of wall-clock time and reports the claim undecided. The work limit, not the clock, decides every verdict, so on a slow or busy machine `DANGER_PROVE_GUARD=SECONDS` lets the same proof finish.
 
+What Z3 answered is kept beside the builds, under the exact Z3 program and the exact question, so a proof after an edit asks only what the edit changed. `DANGER_PROVE_ANSWERS=off` asks everything, and `verify` asks everything and fails if an answer differs from the kept one. Several target directories can share what is kept with `DANGER_SHARED_DIR=DIR`.
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.

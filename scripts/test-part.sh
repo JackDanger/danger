@@ -4,6 +4,8 @@
 set -euo pipefail
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 long=(claims soundness audit)
+# Each test has a target directory of its own, and may share what is named by its content.
+export DANGER_SHARED_DIR=${DANGER_SHARED_DIR:-$root/target/shared}
 cargo_test() { cargo test --manifest-path "$root/Cargo.toml" "$@"; }
 case ${1:-} in
     prover) cargo_test -p dangerc --bins -- formal::control ;;

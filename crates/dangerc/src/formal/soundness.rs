@@ -114,7 +114,7 @@ fn scalar_proofs_hold_in_every_run() {
 
 #[test]
 fn control_proofs_hold_in_every_run() {
-    let _alone = control::alone();
+    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_CONTROL", 30);
     let accepted = sweep("control", count, 2, |program| control::proves(program, 60_000_000));
     assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");
@@ -124,7 +124,7 @@ fn control_proofs_hold_in_every_run() {
 /// the claim lists.
 #[test]
 fn proved_claims_hold_in_every_run_they_cover() {
-    let _alone = control::alone();
+    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_CLAIMS", 20);
     let accepted = sweep("control", count, 2, |program| {
         let answers = claims::answers(&inductive("random", program, &[]), program, &[]);
@@ -147,7 +147,7 @@ fn proved_claims_hold_in_every_run_they_cover() {
 /// every fact that the engine calls proved must then hold in every run.
 #[test]
 fn facts_of_unknown_worth_prove_nothing_false() {
-    let _alone = control::alone();
+    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_FACTS", 40);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (mut claims, mut facts, mut lies, mut borrowed) = (0, 0, 0, Vec::new());
@@ -185,7 +185,7 @@ fn facts_of_unknown_worth_prove_nothing_false() {
 /// another program. Every claim and every fact that the engine calls proved must hold in every run.
 #[test]
 fn facts_about_messages_prove_nothing_false() {
-    let _alone = control::alone();
+    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_TOLD", 10);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 40_000_000);
@@ -397,7 +397,7 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
 
 #[test]
 fn settled_builtin_claims_hold_in_every_run() {
-    let _alone = control::alone();
+    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_FAULTS", 40);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 6]);
@@ -424,7 +424,7 @@ fn settled_builtin_claims_hold_in_every_run() {
 /// The same programs, with every claim that a program makes by itself.
 #[test]
 fn builtin_claims_mean_the_same_in_every_place() {
-    let _alone = control::alone();
+    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_PLACES", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 6]);
@@ -568,7 +568,7 @@ fn right_after_a_release(written: fn(&regions::Program) -> String) {
 /// deadlock may hide behind the rest.
 #[test]
 fn no_builtin_claim_is_proved_beside_a_mailbox() {
-    let _alone = control::alone();
+    let _alone = control::together();
     let open = |what: &str, source: &str| {
         let findings = control::findings(&parse(source), 1_000_000);
         for kind in [Kind::Panic, Kind::Overflow, Kind::Deadlock] {

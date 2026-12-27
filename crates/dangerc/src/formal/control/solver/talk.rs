@@ -1,0 +1,212 @@
+//! A conversation with z3 that starts it only for a question whose answer is not known.
+
+use std::collections::VecDeque;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use super::answers::{self, Use};
+use super::{hang_guard, Halt};
+
+pub(super) struct Talk {
+    process: Option<Process>,
+    options: Vec<String>,
+    /// Names the z3 program.
+    z3: String,
+    /// Everything said since the last reset, of which the process has read `sent` bytes and `asked`
+    /// went into `key`.
+    text: String,
+    sent: usize,
+    asked: usize,
+    key: String,
+    /// What is left of a known answer.
+    known: VecDeque<String>,
+    /// The answer that the process should give, if there is a known one.
+    expected: Option<Vec<String>>,
+    /// The lines of this answer read so far.
+    heard: Vec<String>,
+    /// Known answers that the process gives again once it reads the questions.
+    owed: Vec<String>,
+    /// Held while the process works on a question.
+    turn: Option<Turn>,
+}
+
+/// One of as many processes at work as there are processors. More of them would only slow each other.
+struct Turn;
+
+static WORKING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl Turn {
+    fn take() -> Turn {
+        static MOST: OnceLock<usize> = OnceLock::new();
+        let most = *MOST.get_or_init(|| std::thread::available_parallelism().map_or(4, Into::into));
+        let working = WORKING.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *WORKING.1.wait_while(working, |n| *n >= most).unwrap_or_else(PoisonError::into_inner) += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *WORKING.0.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        WORKING.1.notify_one();
+    }
+}
+
+struct Process {
+    child: Child,
+    /// None once nothing more will be said.
+    input: Option<ChildStdin>,
+    lines: Receiver<String>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Process {
+    fn start(options: &[String]) -> Result<Process, String> {
+        let failed = |e| format!("cannot run `z3`: {e}. Install it and put it on PATH");
+        let mut child = crate::formal::z3::command().args(options).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().expect("the output is piped"));
+        let (answers, lines) = channel();
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                if answers.send(line.trim().to_owned()).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Process { child, input, lines })
+    }
+}
+
+fn stopped(guard: Instant, why: &str) -> Halt {
+    if Instant::now() > guard { Halt::Clock } else { Halt::Failed(format!("z3 stopped: {why}")) }
+}
+
+impl Talk {
+    pub fn new() -> Result<Self, Halt> {
+        let options = vec!["-in".to_owned(), "-smt2".into(), format!("-T:{}", hang_guard().as_secs()), "-memory:1500".into()];
+        let named = crate::formal::z3::program().and_then(|z3| answers::name(&z3, &options));
+        let process = if named.is_some() { None } else { Some(Process::start(&options)?) };
+        let z3 = named.unwrap_or_default();
+        Ok(Talk { process, options, key: z3.clone(), z3, text: String::new(), sent: 0, asked: 0, known: VecDeque::new(), expected: None, heard: Vec::new(), owed: Vec::new(), turn: None })
+    }
+
+    /// Begins again with another process. Z3 has a `(reset)`, but settings such as
+    /// `:produce-unsat-cores` outlast it, so an answer would depend on what the process was asked
+    /// before, and so on which worker asked. A process starts in about a millisecond.
+    pub fn reset(&mut self) {
+        self.process = None;
+        self.turn = None;
+        self.text.clear();
+        (self.sent, self.asked) = (0, 0);
+        self.key.clone_from(&self.z3);
+        self.known.clear();
+        self.owed.clear();
+        self.heard.clear();
+    }
+
+    /// Asks z3 everything from here on.
+    #[cfg(test)]
+    pub fn forget_answers(&mut self) {
+        self.z3.clear();
+        self.key.clear();
+    }
+
+    pub fn write(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    /// Ends a question.
+    pub fn ask(&mut self, guard: Instant) -> Result<(), Halt> {
+        self.key = answers::key(&self.key, &self.text[self.asked..]);
+        self.asked = self.text.len();
+        self.heard.clear();
+        self.known.clear();
+        let used = if self.z3.is_empty() { Use::Off } else { answers::wanted() };
+        self.expected = if used == Use::Off { None } else { answers::find(&self.key) };
+        if used == Use::On {
+            if let Some(lines) = &self.expected {
+                self.owed.extend(lines.iter().cloned());
+                self.known = lines.iter().cloned().collect();
+                return Ok(());
+            }
+        }
+        let process = match &mut self.process {
+            Some(process) => process,
+            none => none.insert(Process::start(&self.options)?),
+        };
+        self.turn = Some(Turn::take());
+        let rest = &self.text[self.sent..];
+        let input = process.input.as_mut().ok_or_else(|| "z3 was told that nothing follows".to_owned())?;
+        input.write_all(rest.as_bytes()).and_then(|()| input.flush()).map_err(|e| stopped(guard, &e.to_string()))?;
+        self.sent = self.text.len();
+        for k in 0..self.owed.len() {
+            let now = self.hear(guard)?;
+            differ(&self.owed[k], &now)?;
+        }
+        self.owed.clear();
+        Ok(())
+    }
+
+    /// Tells z3 that nothing follows, so that it ends.
+    pub fn close(&mut self) {
+        if let Some(process) = &mut self.process {
+            process.input = None;
+        }
+    }
+
+    fn hear(&mut self, guard: Instant) -> Result<String, Halt> {
+        let process = self.process.as_ref().ok_or_else(|| "z3 was not asked".to_owned())?;
+        let heard = process.lines.recv_timeout(guard.saturating_duration_since(Instant::now())).map_err(|e| match e {
+            RecvTimeoutError::Timeout => Halt::Clock,
+            RecvTimeoutError::Disconnected => stopped(guard, "no answer"),
+        });
+        if self.owed.is_empty() || heard.is_err() {
+            self.turn = None;
+        }
+        heard
+    }
+
+    pub fn line(&mut self, guard: Instant) -> Result<String, Halt> {
+        if let Some(line) = self.known.pop_front() {
+            return Ok(line);
+        }
+        let line = self.hear(guard)?;
+        self.heard.push(line.clone());
+        Ok(line)
+    }
+
+    /// Says that the answer was read to its end and understood. Only such an answer is kept.
+    pub fn understood(&mut self) -> Result<(), Halt> {
+        if self.heard.is_empty() || self.z3.is_empty() {
+            return Ok(());
+        }
+        match &self.expected {
+            Some(before) => differ(&before.join(" "), &self.heard.join(" ")),
+            None => {
+                if answers::wanted() != Use::Off {
+                    answers::keep(&self.key, &self.heard);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Fails if z3 does not repeat itself, since then no kept answer can be trusted.
+fn differ(before: &str, now: &str) -> Result<(), Halt> {
+    if before == now {
+        return Ok(());
+    }
+    assert!(answers::wanted() != Use::Verify, "z3 answered {now:?} to a question that it answered {before:?} before");
+    Err(Halt::Failed(format!("z3 answered {now:?} to a question that it answered {before:?} before. Set DANGER_PROVE_ANSWERS=off, and report this")))
+}

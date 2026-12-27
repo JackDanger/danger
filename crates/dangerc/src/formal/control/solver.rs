@@ -1,12 +1,11 @@
 //! One incremental Z3 process with a strict line protocol: anything but an exact verdict is a
 //! failure. Searches are limited in units of work, which Z3 counts alike on every machine.
 
+mod answers;
+mod talk;
 mod whole;
 
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 /// Each way to answer a query and the work it may take, cheapest first. The incremental solver
@@ -122,9 +121,7 @@ impl Meter {
 }
 
 pub struct Solver {
-    child: Child,
-    input: Option<ChildStdin>,
-    lines: Receiver<String>,
+    talk: talk::Talk,
     guard: Instant,
     /// Z3's running count of work.
     counted: u64,
@@ -157,24 +154,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        let mut child = crate::formal::z3::command()
-            .args(["-in", "-smt2", &format!("-T:{}", hang_guard().as_secs()), "-memory:1500"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("cannot run `z3`: {e}. Install it and put it on PATH"))?;
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().ok_or_else(|| "z3 has no stdout".to_owned())?);
-        let (answers, lines) = channel();
-        std::thread::spawn(move || {
-            for line in output.lines().map_while(Result::ok) {
-                if answers.send(line.trim().to_owned()).is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Solver { child, input, lines, guard, counted: 0, written: 0, answered: "", script: String::new(), integers: None, fixed: false })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), integers: None, fixed: false })
     }
 
     /// Gives up at `guard` from here on.
@@ -187,21 +167,17 @@ impl Solver {
         let mut solver = Solver::start(guard)?;
         solver.send("(set-option :rlimit 1000)\n(check-sat)\n(get-info :rlimit)\n")?;
         solver.flush()?;
-        solver.input = None;
+        solver.talk.close();
         match solver.line()?.as_str() {
-            "sat" => solver.count().map(drop),
+            "sat" => solver.count().and_then(|_| solver.talk.understood()),
             other => Err(Halt::Failed(format!("unexpected z3 answer: {other}"))),
         }
     }
 
     /// Forgets everything asserted and learned, so the next answers do not depend on earlier ones.
-    ///
-    /// Z3 counts work afresh from zero after `(reset)`, as in a new process. Asking for the count
-    /// here would start the new context, after which options such as `:produce-unsat-cores` can
-    /// no longer be set, so the count is not asked until the next query.
     pub fn reset(&mut self) -> Result<(), Halt> {
         self.fixed = false;
-        self.send("(reset)\n")?;
+        self.talk.reset();
         self.script.clear();
         self.counted = 0;
         Ok(())
@@ -218,25 +194,16 @@ impl Solver {
     /// Sends what is no part of the query.
     fn write(&mut self, text: &str) -> Result<(), Halt> {
         self.written += text.len() as u64;
-        let input = self.input.as_mut().ok_or_else(|| "z3 has no stdin".to_owned())?;
-        input.write_all(text.as_bytes()).map_err(|e| self.stopped(&e.to_string()))
+        self.talk.write(text);
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), Halt> {
-        let input = self.input.as_mut().ok_or_else(|| "z3 has no stdin".to_owned())?;
-        input.flush().map_err(|e| self.stopped(&e.to_string()))
-    }
-
-    fn stopped(&self, why: &str) -> Halt {
-        if Instant::now() > self.guard { Halt::Clock } else { Halt::Failed(format!("z3 stopped: {why}")) }
+        self.talk.ask(self.guard)
     }
 
     fn line(&mut self) -> Result<String, Halt> {
-        let left = self.guard.saturating_duration_since(Instant::now());
-        self.lines.recv_timeout(left).map_err(|e| match e {
-            RecvTimeoutError::Timeout => Halt::Clock,
-            RecvTimeoutError::Disconnected => self.stopped("no answer"),
-        })
+        self.talk.line(self.guard)
     }
 
     fn count(&mut self) -> Result<u64, Halt> {
@@ -259,6 +226,7 @@ impl Solver {
         let line = self.line()?;
         let names = line.strip_prefix('(').and_then(|l| l.strip_suffix(')'));
         let names = names.ok_or_else(|| Halt::Failed(format!("unexpected z3 answer: {line}")))?;
+        self.talk.understood()?;
         Ok(names.split_whitespace().map(|n| n.strip_prefix('h').and_then(|n| n.parse().ok())).collect())
     }
 
@@ -302,6 +270,7 @@ impl Solver {
         };
         let before = self.counted;
         self.counted = self.count()?;
+        self.talk.understood()?;
         meter.charge(self.counted.saturating_sub(before))?;
         Ok(verdict)
     }
@@ -352,14 +321,11 @@ impl Solver {
             text.push(' ');
         }
         let out: Vec<String> = pairs(&text).into_iter().collect();
-        if out.len() == terms.len() { Ok(out) } else { Err(Halt::Failed(format!("unexpected z3 model: {text}"))) }
-    }
-}
-
-impl Drop for Solver {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if out.len() != terms.len() {
+            return Err(Halt::Failed(format!("unexpected z3 model: {text}")));
+        }
+        self.talk.understood()?;
+        Ok(out)
     }
 }
 
@@ -441,11 +407,10 @@ mod tests {
         assert!(Halt::Clock.to_string().starts_with("undecided: ") && Halt::Work.to_string().starts_with("cannot prove: "));
     }
 
-    /// Unsat cores must still be available after a reset: the searches that need them set the
-    /// option first thing after `(reset)`, and z3 refuses it once the new context has started.
+    /// Unsat cores must still be available after a reset.
     #[test]
     fn a_reset_solver_still_gives_unsat_cores() {
-        let _alone = super::super::alone();
+        let _alone = super::super::together();
         let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
         let Ok(mut z3) = Solver::start(meter.guard()) else { return };
         z3.send("(declare-const a (_ BitVec 8))\n(assert (= a #x01))\n").unwrap();
@@ -456,6 +421,26 @@ mod tests {
         assert_eq!(z3.check(&meter).unwrap(), Verdict::Unsat);
         let core = z3.core().unwrap().expect("the first tactic gives a core");
         assert!(core.contains(&0) && core.contains(&1), "{core:?}");
+    }
+
+    /// What was asked before a reset must not show in the answer or in its work, or a proof would
+    /// depend on which worker asked what. Kept answers would hide it, so these are asked directly.
+    #[test]
+    fn nothing_outlasts_a_reset() {
+        let _together = super::super::together();
+        let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
+        let words = |salt: u32| (0..6).map(|n| format!("(declare-const w{n} (_ BitVec 32))\n(assert (bvult (bvmul w{n} #x0000000{}) (bvadd w{} #x{salt:08x})))\n", n + 3, n / 2)).collect::<String>();
+        let salt = std::process::id();
+        let Ok(mut fresh) = Solver::start(meter.guard()) else { return };
+        fresh.send(&words(salt)).unwrap();
+        let first = (fresh.check(&meter).unwrap(), fresh.counted);
+        let mut used = Solver::start(meter.guard()).unwrap();
+        used.send(&format!("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n{}", words(salt ^ 1))).unwrap();
+        used.check(&meter).unwrap();
+        used.reset().unwrap();
+        used.talk.forget_answers();
+        used.send(&words(salt)).unwrap();
+        assert_eq!((used.check(&meter).unwrap(), used.counted), first);
     }
 
     /// Random formulas over words of one width, half that width, and arrays.
@@ -524,7 +509,7 @@ mod tests {
     #[test]
     fn the_integers_never_rule_out_what_the_words_allow() {
         let setting = |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
-        let _alone = super::super::alone();
+        let _alone = super::super::together();
         let mut meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
         let Ok(mut z3) = Solver::start(meter.guard()) else { return };
         let count = setting("DANGER_SOUNDNESS_WORDS", 300);

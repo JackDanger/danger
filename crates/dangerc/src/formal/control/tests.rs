@@ -1,5 +1,5 @@
 use super::super::{live_z3, Arithmetic, Certificate, Finding, MemoryOrder, ParamScope, Severity};
-use super::{alone, findings, prove, Job, Report, BUDGET};
+use super::{together, alone, findings, prove, Job, Report, BUDGET};
 use crate::ast::{Only, Program, Verdict};
 use crate::{lexer, parser};
 
@@ -33,7 +33,7 @@ fn model(source: &str) -> Program {
 
 fn attempt(source: &str, variants: &[&str]) -> Result<Report, String> {
     let variants: Vec<String> = variants.iter().map(|v| (*v).to_owned()).collect();
-    let _alone = alone();
+    let _alone = together();
     prove(&Job::new("test", &model(source), &variants, BUDGET)).map_err(|halt| halt.to_string())
 }
 
@@ -161,7 +161,7 @@ fn a_shipped_variant_that_breaks_an_invariant_is_never_proved() {
                 continue;
             }
             tried += 1;
-            let _alone = alone();
+            let _alone = together();
             if let Ok(report) = prove(&Job::new("test", &program, &expected.variants, BUDGET)) {
                 let broken = report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).unwrap();
                 assert_eq!(broken.severity, Severity::Error, "{name} {:?}", expected.variants);
@@ -522,7 +522,7 @@ fn a_claim_that_some_cell_exists_in_a_range_of_any_size_is_proved() {
     };
     let scope = |claim: &str| {
         let program = model(&source(claim));
-        let _alone = alone();
+        let _alone = together();
         let report = prove(&Job { reduce: Some(super::REDUCING), ..Job::new("test", &program, &[], BUDGET) }).unwrap();
         report.proved.then(|| report.findings.into_iter().find_map(|f| f.certificate).unwrap().params)
     };
@@ -597,7 +597,7 @@ fn what_a_claim_said_to_exist_is_a_witness_after_the_step() {
         "forall a in 0..N { p[a].at(\"start\") || p[a].k == a }",
     ]
     .map(str::to_owned);
-    let _alone = super::alone();
+    let _alone = super::together();
     let some = [source.to_owned(), source.replace("store y = 1", "store flag[0] = false")].map(|source| {
         let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
         super::covers(&program, BUDGET, &texts, true).and_then(|proved| proved[0])
@@ -616,7 +616,7 @@ fn a_claim_that_needs_too_much_leaves_the_others_proved() {
         proc p[i in 0..2] {\n    loop {\n        fetch a += 1;\n        fetch b += 1;\n        fetch c += 1;\n    }\n}\nproc q {\n    loop { store x = 1; }\n}\n\
         invariant low: x <= 1;\ninvariant hard: a * b <= (c + 2) * (c + 2);\ntransition up: old.x <= x;\n";
     let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
-    let _alone = super::alone();
+    let _alone = super::together();
     let report = prove(&Job::new("test", &program, &[], 8_000_000)).unwrap();
     let verdict = |name: &str| report.findings.iter().find(|f| f.message.contains(&format!("`{name}`"))).map(|f| f.severity);
     let (pass, error) = (Some(Severity::Pass), Some(Severity::Error));
@@ -790,7 +790,7 @@ fn an_assertion_about_every_member_still_counts() {
     }
     let source = "param N: u64 = 2;\nshared y: u64 = 0;\nproc p { let v: u64 = 3; assert!((0..N).all(|j| j < N)); store y = v; }\ninvariant few: y <= 3;\n";
     let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
-    let _alone = super::alone();
+    let _alone = super::together();
     assert_eq!(super::answered(&program, 60_000_000), Ok(vec![Some(super::Limits { pinned: false, given: [false, false] })]));
 }
 
@@ -806,7 +806,7 @@ fn a_write_that_a_panic_follows_is_proved_given_that_panic() {
         let program = crate::parser::parse(crate::lexer::lex(&source).unwrap()).unwrap();
         super::answered(&program, 60_000_000).unwrap().remove(0).map(|l| l.given)
     };
-    let _alone = super::alone();
+    let _alone = super::together();
     assert_eq!(given("store y = 1; assert!(1 > 2);", "y % 2 == 0"), Some([true, false]));
     assert_eq!(given("store y = 1; let h: u8 = load y as u8; let k: u8 = h + 255; store y = 2;", "y % 2 == 0"), None);
     assert_eq!(given("store y = 2; assert!(2 > 1);", "y % 2 == 0"), Some([false, false]));
@@ -981,7 +981,7 @@ fn claimed(found: &[Finding], id: &str) -> String {
 }
 
 fn found(source: &str) -> Vec<Finding> {
-    let _alone = alone();
+    let _alone = together();
     findings(&model(source), BUDGET)
 }
 
@@ -1067,7 +1067,7 @@ fn a_claim_may_count_the_processes_at_a_position() {
         format!("{} == x", count("!p[*i].at(\"fetch x += 1\")")),
     ];
     let program = model(&source("9", stays, "x <= N as u64"));
-    let held = alone();
+    let held = together();
     let helped = super::helped(&program, BUDGET, &facts, true).unwrap();
     assert_eq!((helped.proved, helped.facts), (true, vec![true, true, false]), "an access names the statement that keeps its result");
     drop(held);

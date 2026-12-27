@@ -2,7 +2,7 @@ use super::super::super::live_z3;
 use super::super::facts::{Atom, Fact as Clause, Order, Who, Word};
 use super::super::steps::{build, Setup};
 use super::super::term::Terms;
-use super::super::{alone, prove, Effort, Fate, Job, Report, BUDGET, REDUCING};
+use super::super::{together, prove, Effort, Fate, Job, Report, BUDGET, REDUCING};
 use super::*;
 use crate::ast::{Only, Program};
 
@@ -21,7 +21,7 @@ fn facts(texts: &[&str]) -> Seeds {
 
 /// Checks the claims of `source` with `texts` alone.
 fn given(source: &str, seeds: &Seeds) -> Result<Report, String> {
-    let _alone = alone();
+    let _alone = together();
     let program = model(source);
     let job = Job { seeds: Some(seeds), search: Effort::None, ..Job::new("test", &program, &[], BUDGET) };
     prove(&job).map_err(|halt| halt.to_string())
@@ -195,7 +195,7 @@ fn a_proof_is_saved_however_little_is_left_to_reduce_it() {
     let program = model(super::super::tests::TICKET);
     let mut counts = Vec::new();
     for most in [1, 1_000_000, REDUCING] {
-        let _alone = alone();
+        let _alone = together();
         let report = prove(&Job { reduce: Some(most), ..Job::new("test", &program, &[], BUDGET) }).unwrap_or_else(|e| panic!("{e}"));
         let facts = report.facts.unwrap_or_else(|| panic!("nothing saved after {most}"));
         let mut seeds = Seeds::default();
@@ -240,7 +240,7 @@ fn followed(source: &str, first: &[&str], most: u64) -> (bool, usize) {
     loop {
         let mut seeds = Seeds::default();
         seeds.add(&facts.iter().map(|f| Fact { tried: true, ..Fact::parse(f).unwrap_or_else(|e| panic!("{f}: {e}")) }).collect::<Vec<_>>());
-        let _alone = alone();
+        let _alone = together();
         let job = Job { seeds: Some(&seeds), most, reduce: Some(REDUCING), ..Job::new("test", &program, &[], BUDGET) };
         let report = prove(&job).unwrap_or_else(|halt| panic!("{halt}"));
         if report.proved {
