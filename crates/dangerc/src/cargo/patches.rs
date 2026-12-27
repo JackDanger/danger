@@ -76,7 +76,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tract-onnx", &["0.23.8"]),
     ("typeid", &["1.0.3"]),
     ("unicode-bidi", &["0.3.18"]),
-    ("winnow", &["0.7.14", "0.7.15", "1.0.2", "1.0.4"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
     ("zerotrie", &["0.2.3", "0.2.4", "0.2.5"]),
@@ -135,7 +134,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
     }
     let text = match package {
         "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
-        "winnow" => rewrite_winnow_bits_trace(text),
         "hcl-edit" | "indexmap" => rewrite_hcl_edit(text),
         "generic-array" => rewrite_generic_array_functional(text),
         "chacha20" => rewrite_chacha20_compile_error(text),
@@ -200,45 +198,6 @@ fn rewrite_nonstatic_try_transmute(text: String) -> String {
             .replace("let raw: *mut T = ", "let raw = ");
     }
     text
-}
-
-fn rewrite_winnow_bits_trace(text: String) -> String {
-    if !text.contains("impl_partial_eq!(Bytes,")
-        && !text.contains("impl_partial_eq!(BStr,")
-    {
-        return text;
-    }
-    let mut out = text;
-    for ty in ["Bytes", "BStr"] {
-        let eq_from = format!(
-            "impl_partial_eq!({ty}, [u8]);\nimpl_partial_eq!({ty}, &'a [u8]);\nimpl_partial_eq!({ty}, str);\nimpl_partial_eq!({ty}, &'a str);"
-        );
-        let eq_to = format!(
-            r#"impl PartialEq<[u8]> for {ty} {{ #[inline] fn eq(&self, other: &[u8]) -> bool {{ self.0 == other }} }}
-impl PartialEq<{ty}> for [u8] {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self == other.0 }} }}
-impl<'a> PartialEq<&'a [u8]> for {ty} {{ #[inline] fn eq(&self, other: &&[u8]) -> bool {{ self.0 == *other }} }}
-impl<'a> PartialEq<{ty}> for &'a [u8] {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ *self == other.0 }} }}
-impl PartialEq<str> for {ty} {{ #[inline] fn eq(&self, other: &str) -> bool {{ self.0 == other.as_bytes() }} }}
-impl PartialEq<{ty}> for str {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self.as_bytes() == other.0 }} }}
-impl<'a> PartialEq<&'a str> for {ty} {{ #[inline] fn eq(&self, other: &&str) -> bool {{ self.0 == other.as_bytes() }} }}
-impl<'a> PartialEq<{ty}> for &'a str {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self.as_bytes() == other.0 }} }}"#
-        );
-        let ord_from = format!(
-            "impl_partial_ord!({ty}, [u8]);\nimpl_partial_ord!({ty}, &'a [u8]);\nimpl_partial_ord!({ty}, str);\nimpl_partial_ord!({ty}, &'a str);"
-        );
-        let ord_to = format!(
-            r#"impl PartialOrd<[u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &[u8]) -> Option<Ordering> {{ Some(self.0.cmp(other)) }} }}
-impl PartialOrd<{ty}> for [u8] {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.cmp(other.0)) }} }}
-impl<'a> PartialOrd<&'a [u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &&[u8]) -> Option<Ordering> {{ Some(self.0.cmp(*other)) }} }}
-impl<'a> PartialOrd<{ty}> for &'a [u8] {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some((*self).cmp(other.0)) }} }}
-impl PartialOrd<str> for {ty} {{ #[inline] fn partial_cmp(&self, other: &str) -> Option<Ordering> {{ Some(self.0.cmp(other.as_bytes())) }} }}
-impl PartialOrd<{ty}> for str {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.as_bytes().cmp(other.0)) }} }}
-impl<'a> PartialOrd<&'a str> for {ty} {{ #[inline] fn partial_cmp(&self, other: &&str) -> Option<Ordering> {{ Some(self.0.cmp(other.as_bytes())) }} }}
-impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.as_bytes().cmp(other.0)) }} }}"#
-        );
-        out = out.replace(&eq_from, &eq_to).replace(&ord_from, &ord_to);
-    }
-    out
 }
 
 fn rewrite_hcl_edit(text: String) -> String {
