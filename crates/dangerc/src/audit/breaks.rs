@@ -46,6 +46,8 @@ struct Cutter<'a> {
     variants: BTreeSet<&'a str>,
     proc: String,
     locals: BTreeSet<String>,
+    /// The guards in scope, each with its lock.
+    guards: Vec<(String, String)>,
     /// Each local that an operation sets, with the operation as the source writes it.
     set_by: BTreeMap<String, String>,
     breaks: Vec<Break>,
@@ -63,6 +65,7 @@ pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[S
         variants: program.variants.iter().map(|v| v.name.as_str()).collect(),
         proc: String::new(),
         locals: BTreeSet::new(),
+        guards: Vec::new(),
         set_by: BTreeMap::new(),
         breaks: Vec::new(),
         ids: BTreeMap::new(),
@@ -468,7 +471,7 @@ impl Cutter<'_> {
                     *otherwise = self.block(otherwise);
                 }
                 if fixed.is_none() {
-                    let checks = free_identifiers(cond).iter().any(|t| self.set_by.contains_key(&t.text));
+                    let checks = free_identifiers(cond).iter().any(|t| self.set_by.contains_key(&t.text) || self.lock_of(&t.text).is_some());
                     let leaves = matches!(&then[..], [only] if matches!(only.kind, StmtKind::Break));
                     let shown = self.shown(cond);
                     let place = self.place_of(cond);
@@ -495,6 +498,19 @@ impl Cutter<'_> {
                 }
             }
             StmtKind::Let { rhs: Rhs::Expr(e), aux: false, .. } => self.bounds(e, line),
+            StmtKind::Rust(tokens) => {
+                if let Some(at) = tokens.iter().position(|t| t.is("=")).filter(|at| !tokens[..*at].iter().any(|t| t.is("{") || t.is("("))) {
+                    let mut value = tokens.split_off(at + 1);
+                    let end = value.pop_if(|t| t.is(";"));
+                    self.bounds(&mut value, line);
+                    tokens.extend(value.into_iter().chain(end));
+                }
+            }
+            StmtKind::Lock { guard, lock, body, .. } => {
+                self.guards.push((guard.clone(), lock.clone()));
+                *body = self.block(body);
+                self.guards.pop();
+            }
             _ => {
                 for child in next.children_mut() {
                     *child = self.block(child);
@@ -510,15 +526,23 @@ impl Cutter<'_> {
             .iter()
             .map(|t| self.set_by.get(&t.text).filter(|_| t.text.starts_with("__")).map_or(t.text.as_str(), String::as_str))
             .collect();
-        let mut text = text.join(" ");
+        let reads = |i: usize| tokens[i].is("*") && i.checked_sub(1).is_none_or(|j| !tokens[j].is_ident() && !tokens[j].is(")") && !tokens[j].is("]") && !tokens[j].text.starts_with(|c: char| c.is_ascii_digit()));
+        let mut text = text.iter().enumerate().map(|(i, t)| if reads(i) || i + 1 == text.len() { (*t).to_string() } else { format!("{t} ") }).collect::<String>();
         for (loose, tight) in [(" . ", "."), (" ( ", "("), (" )", ")"), ("! ", "!"), (" [ ", "["), (" ]", "]"), (" :: ", "::")] {
             text = text.replace(loose, tight);
         }
         text
     }
 
-    /// The first local or shared name an expression reads.
+    fn lock_of(&self, name: &str) -> Option<&str> {
+        self.guards.iter().rev().find(|(guard, _)| guard == name).map(|(_, lock)| lock.as_str())
+    }
+
+    /// The first local, lock or shared name an expression reads.
     fn place_of(&self, tokens: &[Token]) -> String {
+        if let Some(lock) = free_identifiers(tokens).iter().find_map(|t| self.lock_of(&t.text)) {
+            return lock.to_string();
+        }
         let name = free_identifiers(tokens).into_iter().map(|t| t.text.clone()).find(|n| self.locals.contains(n)).unwrap_or_default();
         match self.set_by.get(&name) {
             Some(op) if name.starts_with("__") => op.split_whitespace().nth(1).unwrap_or_default().to_string(),
@@ -528,7 +552,7 @@ impl Cutter<'_> {
     }
 
     fn bounds(&mut self, tokens: &mut Tokens, line: u32) {
-        if !free_identifiers(tokens).iter().any(|t| self.locals.contains(&t.text)) {
+        if !free_identifiers(tokens).iter().any(|t| self.locals.contains(&t.text) || self.lock_of(&t.text).is_some()) {
             return;
         }
         let original = render(tokens);

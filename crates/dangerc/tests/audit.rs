@@ -57,6 +57,28 @@ fn a_weak_claim_gets_a_run_a_value_and_a_line_that_closes_the_gap() {
     assert!(text.contains("RESULT: STRONG"), "{text}");
 }
 
+const BANK: &str = "shared a: Mutex<u8> = 2;\nshared b: Mutex<u8> = 0;\nproc t[i in 0..2] {\n    lock x = a { if *x >= 2 { lock y = b { *x -= 2; *y += 2; } } }\n}\n";
+
+#[test]
+fn a_comparison_of_what_a_lock_protects_is_moved_by_one() {
+    let suite = Suite::new("bank");
+    let weak = format!("{BANK}invariant total: *b <= 2;\nexpect [] => pass;\n");
+    let (code, text) = suite.audit(&weak, &[]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("break_t_bound_a  m.dg:4: `>=` becomes `>` in `*x >= 2`"), "{text}");
+    let line = text.split("next: add `").nth(1).and_then(|t| t.split('`').next()).unwrap_or_else(|| panic!("{text}"));
+    let (code, text) = suite.audit(&format!("{weak}{line}\n"), &[]);
+    assert_eq!(code, 0, "{line} leaves {text}");
+}
+
+#[test]
+fn a_comparison_kept_in_a_local_is_moved_by_one() {
+    let suite = Suite::new("kept");
+    let kept = "shared a: Mutex<u8> = 2;\nproc t {\n    let mut ok = false;\n    lock x = a { ok = *x >= 2; }\n}\nexpect [] => pass;\n";
+    let (_, text) = suite.audit(kept, &["--json"]);
+    assert!(text.contains("\"id\":\"break_t_bound_a\""), "{text}");
+}
+
 #[test]
 fn json_carries_the_same_facts_and_exit_code() {
     let suite = Suite::new("json");

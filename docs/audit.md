@@ -43,7 +43,7 @@ Each break stands for a mistake that real concurrent code contains.
 | `drop` | A store or an update does not write |
 | `nowait` | A wait goes on without its condition |
 | `unchecked` | A compare-and-swap writes without comparing |
-| `unguarded` | An `if` on something that was just read is always taken |
+| `unguarded` | An `if` on something that was just read, or that a lock protects, is always taken |
 | `unlocked`, `held` | A region runs without its lock, or never gives it back |
 | `unsent`, `unstarted` | A message is not sent, or a process not started |
 | `reorder` | Two neighboring shared operations change places |
