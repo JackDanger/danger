@@ -405,7 +405,7 @@ impl Machine {
     }
 
     /// The states after one step of a process, or nothing if it cannot take one, with whether
-    /// some choice in it ends in a panic. A step ends before the next access.
+    /// some choice in it ends in a panic. A step ends before the next access and after a release.
     fn step(&mut self, code: &[Code], state: &State, me: usize) -> (Vec<State>, bool) {
         let (mut out, mut panics) = (Vec::new(), false);
         let mut open = vec![(state.clone(), 0)];
@@ -413,6 +413,7 @@ impl Machine {
             match code.get(now.procs[me].0).filter(|next| taken == 0 || (taken < 64 && next.local())) {
                 None => out.push(now),
                 Some(next) => match self.run(next, &now, me) {
+                    Ok(all) if matches!(next, Code::Unlock(_)) => out.extend(all),
                     Ok(all) => open.extend(all.into_iter().map(|s| (s, taken + 1))),
                     Err(fault) => panics |= matches!(fault, Fault::Panic),
                 },
