@@ -69,6 +69,18 @@ Each job runs `danger toolchain install --archive ...` and `danger doctor --back
 > gh release upload vX.Y.Z dist/danger-rattle-X.Y.Z-*.tar.gz dist/danger-rattle-X.Y.Z-*.tar.gz.sha256
 > ```
 
+If `publish` ends in `HTTP 403: Resource not accessible by integration`, all five archives have passed.
+Publish those same files from your own login, and then start the toolchains on the tag:
+
+```bash
+gh run download RUN_ID -D parts
+mkdir assets
+find parts -name 'danger-*.tar.gz' -exec cp {} assets/ \;
+env -C assets sh -c 'sha256sum danger-*.tar.gz > SHA256SUMS'
+gh release create vX.Y.Z --verify-tag --title "Danger X.Y.Z" --notes-file NOTES.md assets/*
+gh workflow run release-toolchain.yml --ref vX.Y.Z -f version=X.Y.Z
+```
+
 ### 4. Pin `SHA256SUMS` and update Homebrew
 1. Download `SHA256SUMS` and `TOOLCHAIN_SHA256SUMS` from `vX.Y.Z` and verify every archive locally with `sha256sum -c` (or `shasum -a 256 -c`).
 2. Pin the SHA-256 of the published `SHA256SUMS` file in both `install.sh` and `install.ps1`.
