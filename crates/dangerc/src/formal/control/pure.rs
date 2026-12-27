@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use super::infer::{breaks, claim, Failure, Gap, Goal, Id, Outcome, Overflow};
 use super::facts::Keys;
 use super::solver::{number, Ask, Halt, Meter, Solver, Verdict};
 use super::steps::{self, Setup, System};
-use super::term::{Env, Terms, Value, T};
+use super::term::{Env, Set, Terms, Value, T};
 use super::{elsewhere, named, report, Job};
 
 /// What the questions about one claim may cost, in the units of [`Meter`].
@@ -77,7 +77,7 @@ pub(super) fn decide<'j>(job: &Job<'j>, goals: &[Goal<'j>], offsets: &[String], 
     let mut terms = Terms::default();
     let setup = Setup { program, selected, pinned: &[], offsets, witnesses: false, asked: &[], most: None, facts: Vec::new() };
     let Ok(system) = steps::build(&setup, &mut terms) else { return Ok(Vec::new()) };
-    let params: HashSet<T> = system.params.iter().map(|(_, t, _)| *t).collect();
+    let params: Set = system.params.iter().map(|(_, t, _)| *t).collect();
     let questions: Vec<Question> = goals.iter().enumerate().filter_map(|(place, goal)| question(&system, &mut terms, &params, place, goal)).collect();
     if questions.is_empty() {
         return Ok(Vec::new());
@@ -93,7 +93,7 @@ pub(super) fn decide<'j>(job: &Job<'j>, goals: &[Goal<'j>], offsets: &[String], 
     Ok(questions.iter().zip(rulings).map(|(q, ruling)| concluded(job, &asker, q, goals[q.place], ruling)).collect())
 }
 
-fn question(system: &System<'_>, terms: &mut Terms, params: &HashSet<T>, place: usize, goal: &Goal<'_>) -> Option<Question> {
+fn question(system: &System<'_>, terms: &mut Terms, params: &Set, place: usize, goal: &Goal<'_>) -> Option<Question> {
     if goal.step {
         return None;
     }
@@ -102,7 +102,7 @@ fn question(system: &System<'_>, terms: &mut Terms, params: &HashSet<T>, place: 
         return None;
     }
     let sites: Vec<Site> = says.overflows.into_iter().chain(says.panics).collect();
-    let own: HashSet<T> = says.skolems.into_iter().collect();
+    let own: Set = says.skolems.into_iter().collect();
     let reads_state = |t: T| terms.free(t).iter().any(|v| !params.contains(v) && !own.contains(v));
     if reads_state(says.holds) || sites.iter().any(|s| reads_state(s.when)) {
         return None;
@@ -200,7 +200,7 @@ impl Asker<'_, '_> {
 
     fn ask(&self, z3: &mut Solver, any: &[T], meter: &Meter) -> Result<Answer, Halt> {
         z3.reset()?;
-        let (mut declared, mut text) = (HashSet::new(), String::new());
+        let (mut declared, mut text) = (Set::default(), String::new());
         let params: Vec<T> = self.system.params.iter().map(|(_, t, _)| *t).collect();
         for t in params.iter().chain(self.given).chain(any) {
             self.terms.declare(*t, &mut declared, &mut text);

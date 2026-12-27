@@ -16,7 +16,7 @@ mod relevance;
 mod walk;
 
 pub use ask::parts;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
@@ -33,7 +33,7 @@ use super::saved;
 use super::solver::{number, Ask, Halt, Meter, Solver, Verdict};
 use super::steps::{System, Transition};
 use super::syntax::{expression, Expr, ExprKind, Result as Parsed};
-use super::term::{Env, Known, Memo, Scalar, Sort, Terms, Value, T};
+use super::term::{Env, Known, Map, Memo, Scalar, Set, Sort, Terms, Value, T};
 use crate::ast::Tokens;
 use crate::lexer::Token;
 use crate::messages::{Asked, How};
@@ -364,7 +364,7 @@ pub struct Search<'s, 'a> {
     /// One arbitrary message of each kind.
     generic: Keys,
     /// The words that a walk cannot follow.
-    unknown: HashSet<T>,
+    unknown: Set,
     /// The hypotheses that sufficed for a claim, by the place of the step and of the claim.
     pub rested: BTreeMap<(usize, usize), Vec<T>>,
 }
@@ -515,7 +515,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Cover::stated(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new(), unknown: HashSet::new(), rested: BTreeMap::new() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: Vec::new(), unknown: Set::default(), rested: BTreeMap::new() }
     }
 }
 
@@ -681,7 +681,7 @@ impl Search<'_, '_> {
     fn possible(&self, start: &Case) -> Result<(), Halt> {
         let mut z3 = self.solver()?;
         z3.reset()?;
-        self.assume(&mut z3, &start.given, &mut HashSet::new())?;
+        self.assume(&mut z3, &start.given, &mut Set::default())?;
         let verdict = z3.check(self.meter)?;
         self.solvers.lock().unwrap().push(z3);
         if verdict == Verdict::Unsat { Err(Halt::Failed("no parameters satisfy the model's constraints".into())) } else { Ok(()) }
@@ -1120,7 +1120,7 @@ impl Search<'_, '_> {
         facts.chain(goals).filter(|t| self.terms.as_bool(*t) != Some(true)).collect()
     }
 
-    fn assume(&self, z3: &mut Solver, all: &[T], declared: &mut HashSet<T>) -> Result<(), Halt> {
+    fn assume(&self, z3: &mut Solver, all: &[T], declared: &mut Set) -> Result<(), Halt> {
         let mut text = String::new();
         for t in all {
             self.terms.declare(*t, declared, &mut text);
@@ -1129,7 +1129,7 @@ impl Search<'_, '_> {
         z3.send(&text)
     }
 
-    fn refute(&self, z3: &mut Solver, any: &[T], declared: &mut HashSet<T>) -> Result<Verdict, Halt> {
+    fn refute(&self, z3: &mut Solver, any: &[T], declared: &mut Set) -> Result<Verdict, Halt> {
         let mut text = String::new();
         for t in any {
             self.terms.declare(*t, declared, &mut text);
@@ -1145,7 +1145,7 @@ impl Search<'_, '_> {
         let mut lost = BTreeSet::new();
         let alone = !self.system.world.mail.families.is_empty();
         z3.reset()?;
-        let mut declared = HashSet::new();
+        let mut declared = Set::default();
         if !alone {
             self.assume(z3, hypotheses, &mut declared)?;
         }
@@ -1290,7 +1290,7 @@ impl Search<'_, '_> {
                 asked_ahead = true;
             }
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
-            let mut declared = HashSet::new();
+            let mut declared = Set::default();
             let mut ready = false;
             let settled = self.after(case, alive, proving, true);
             let mut told = false;
@@ -1444,7 +1444,7 @@ impl Search<'_, '_> {
     }
 
     /// The state of the model that `z3` holds.
-    fn example(&self, z3: &mut Solver, declared: &mut HashSet<T>) -> Result<Option<String>, Halt> {
+    fn example(&self, z3: &mut Solver, declared: &mut Set) -> Result<Option<String>, Halt> {
         let mut asked: Vec<T> = Vec::new();
         stuck::state(&self.terms, self.system, &self.names, &mut |t| {
             asked.push(t);
@@ -1459,7 +1459,7 @@ impl Search<'_, '_> {
             return Ok(None);
         }
         let values = z3.values(&asked.iter().map(|t| self.terms.text(*t)).collect::<Vec<_>>())?;
-        let known: HashMap<T, u64> = asked.into_iter().zip(values.iter().map(|v| number(v).unwrap_or(0))).collect();
+        let known: Map<u64> = asked.into_iter().zip(values.iter().map(|v| number(v).unwrap_or(0))).collect();
         let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| Some(known.get(&t).copied().unwrap_or(0)));
         Ok(Some(format!("    the state\n        {}", lines.join("\n        "))))
     }
@@ -1476,7 +1476,7 @@ impl Search<'_, '_> {
             }
             let hypotheses = self.hypotheses(case, when.iter().chain(&system.shape).copied().collect(), alive, proving);
             z3.reset()?;
-            let mut declared = HashSet::new();
+            let mut declared = Set::default();
             self.assume(&mut z3, &hypotheses, &mut declared)?;
             for site in sites.iter().chain(&case.spilled) {
                 if open.contains(&(site.line, site.kind)) {

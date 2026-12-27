@@ -1,12 +1,12 @@
 //! Finds a few helper facts, among all that a search kept, that prove the claims on their own.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::eval::Kind;
 use super::super::facts::Fact;
 use super::super::infer::{parts, Case, Search};
 use super::super::solver::{Halt, Meter, Solver, Verdict};
-use super::super::term::T;
+use super::super::term::{Set, T};
 use super::clause::merged;
 use super::stuck::shrink;
 use super::written::{self, Names};
@@ -261,7 +261,7 @@ fn assumed(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>) -> V
 /// The items that the search itself found enough for `need`, if it says so.
 fn known(search: &Search<'_, '_>, need: &Need<'_>, from: &BTreeSet<Item>, cost: &Cost<'_>) -> Option<BTreeSet<Item>> {
     let Some(Item::Goal(g)) = need.owner else { return None };
-    let given: HashSet<T> = parts(&search.terms, &need.base).into_iter().collect();
+    let given: Set = parts(&search.terms, &need.base).into_iter().collect();
     let mut holders: BTreeMap<T, Vec<Item>> = BTreeMap::new();
     for (item, t) in assumed(search, need, from) {
         for part in parts(&search.terms, &[t]) {
@@ -283,7 +283,7 @@ fn core(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<'_>
     let terms = &search.terms;
     let from = assumed(search, need, among);
     let hold = need.owner.is_some();
-    let (mut declared, mut text) = (HashSet::new(), String::from("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n"));
+    let (mut declared, mut text) = (Set::default(), String::from("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n"));
     for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {
         terms.declare(*t, &mut declared, &mut text);
     }
@@ -316,7 +316,7 @@ fn support(search: &Search<'_, '_>, z3: &mut Solver, meter: &Meter, need: &Need<
     let terms = &search.terms;
     let from = assumed(search, need, among);
     let hold = need.owner.is_some();
-    let mut declared = HashSet::new();
+    let mut declared = Set::default();
     let mut text = String::new();
     for t in need.base.iter().chain(from.iter().map(|(_, t)| t)).chain(&need.shown) {
         terms.declare(*t, &mut declared, &mut text);

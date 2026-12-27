@@ -13,7 +13,7 @@ use super::super::cover::{positions, Cover, LONG};
 use super::super::facts::{choices, view, Arith, Atom, Cells, Fact, Leaves, Order, Shape, View, Who, Word};
 use super::super::solver::{number, Halt, Solver, Verdict};
 use super::super::steps::System;
-use super::super::term::{Env, Terms, Value, T};
+use super::super::term::{Env, Set, Terms, Value, T};
 use super::plain::spans;
 use super::relevance::{Kinds, Live};
 use super::{all_instances, shown, Case, Search, PAIRED, WORKERS};
@@ -316,7 +316,7 @@ impl Family {
             costs: Vec::new(),
             real: Vec::new(),
             reached: 0,
-            seen: HashSet::new(),
+            seen: HashSet::default(),
             telling: Vec::new(),
         };
         let few = view.globals.len() <= PAIRED;
@@ -997,12 +997,12 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             covers,
             proving,
             pending: Vec::new(),
-            shown: HashMap::new(),
+            shown: HashMap::default(),
             steps: Vec::new(),
-            cached: HashMap::new(),
-            refused: HashSet::new(),
-            again: HashMap::new(),
-            gone: HashSet::new(),
+            cached: HashMap::default(),
+            refused: HashSet::default(),
+            again: HashMap::default(),
+            gone: HashSet::default(),
             most: 0,
             deepest: 0,
         })
@@ -1047,7 +1047,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
     fn answer(&self, z3: &mut Solver, query: &Query) -> Result<Answer, Halt> {
         let search = &*self.search;
         z3.reset()?;
-        let mut declared = HashSet::new();
+        let mut declared = Set::default();
         z3.send("(set-option :produce-unsat-cores true)\n")?;
         search.assume(z3, &query.given, &mut declared)?;
         let mut named = String::new();
@@ -1066,7 +1066,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             Verdict::Unsat => Answer::Holds(z3.core()?.map(|used| used.into_iter().filter_map(|n| query.assumed.get(n)).map(|a| a.0).collect())),
             Verdict::Unknown => Answer::Unknown,
             Verdict::Sat => {
-                let state: HashSet<T> = stage.before.asked.iter().map(|a| a.0).collect();
+                let state: Set = stage.before.asked.iter().map(|a| a.0).collect();
                 let mut drawn: Vec<T> = query.given.iter().chain(&query.shown).flat_map(|t| search.terms.free(*t)).collect();
                 drawn.sort_unstable();
                 drawn.dedup();
@@ -1096,7 +1096,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         let (count, both) = (stage.before.asked.len(), stage.before.asked.len() + stage.after.asked.len());
         z3.reset()?;
         let mut text = String::from("(set-option :produce-unsat-cores true)\n(set-option :smt.core.minimize true)\n");
-        let mut declared = HashSet::new();
+        let mut declared = Set::default();
         for t in stage.before.asked.iter().map(|a| &a.0).chain(&query.given).chain(&query.shown) {
             search.terms.declare(*t, &mut declared, &mut text);
         }
@@ -1117,7 +1117,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         }
         let Some(used) = z3.core()? else { return Ok(None) };
         let asked: Vec<T> = stage.before.asked.iter().map(|a| a.0).collect();
-        let mut used: HashSet<T> = used.into_iter().filter_map(|n| asked.get(n)).copied().collect();
+        let mut used: Set = used.into_iter().filter_map(|n| asked.get(n)).copied().collect();
         let named: Vec<T> = used.iter().filter_map(|t| search.terms.applied(*t).filter(|(op, _)| *op == "select").map(|(_, args)| args[1])).collect();
         used.extend(named);
         Ok(Some((0..count).filter(|n| used.contains(&asked[*n]) || search.terms.as_bv(asked[*n]).is_some()).collect()))

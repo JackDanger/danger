@@ -1,12 +1,12 @@
 //! The step that a proof cannot rule out, as the few parts of the state that make it possible.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::facts::{view, Shape, View};
 use super::super::solver::{number, Halt, Meter, Solver, Verdict};
 use super::super::steps::witness::ghostly;
 use super::super::steps::{System, Transition};
-use super::super::term::{Terms, BOOL, T};
+use super::super::term::{Set, Terms, BOOL, T};
 use super::written::{global, guards, hidden, local, number as spelled, standing, Names};
 
 /// Pairs of words compared with each other. Beyond it each word is only compared with constants.
@@ -140,7 +140,7 @@ impl Reader<'_, '_> {
 }
 
 /// Asks for the value of each term in one model of what `z3` holds.
-fn model(z3: &mut Solver, terms: &Terms, asked: &[T], declared: &mut HashSet<T>, meter: &Meter) -> Result<Option<Vec<String>>, Halt> {
+fn model(z3: &mut Solver, terms: &Terms, asked: &[T], declared: &mut Set, meter: &Meter) -> Result<Option<Vec<String>>, Halt> {
     let mut text = String::new();
     for t in asked {
         terms.declare(*t, declared, &mut text);
@@ -400,7 +400,7 @@ pub fn explain(
     let indexes: Vec<T> = if arrays.is_empty() { Vec::new() } else { terms.indexes(&roots).into_iter().filter(|t| terms.width(*t) == 64).collect() };
 
     z3.reset()?;
-    let mut declared = HashSet::new();
+    let mut declared = Set::default();
     let broken = terms.not(claim);
     let mut text = String::new();
     for t in hypotheses.iter().chain([&broken]) {
@@ -468,7 +468,7 @@ pub fn explain(
     let numbers = terms.numbers(&roots);
     let all = literals(terms, system, &seen, step.slot, &numbers);
     z3.reset()?;
-    let mut declared = HashSet::new();
+    let mut declared = Set::default();
     let mut holds = step.when.clone();
     holds.push(broken);
     let breaks = terms.and(&holds);

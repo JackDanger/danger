@@ -3,11 +3,11 @@
 //! A fact that compares a queue position with a payload, or that reads a local nothing uses any
 //! more, may hold in every small run and still say nothing. The search leaves such facts out.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::super::facts::{view, Cells, View};
 use super::super::steps::System;
-use super::super::term::{Terms, T};
+use super::super::term::{Map, Set, Terms, T};
 
 /// Words of one kind are added, assigned or compared to each other somewhere.
 #[derive(Default)]
@@ -15,10 +15,10 @@ pub struct Kinds {
     above: Vec<usize>,
     /// The constants that the program uses with each kind.
     numbers: Vec<BTreeSet<u64>>,
-    of: HashMap<T, Kind>,
+    of: Map<Kind>,
     /// The kinds of an array's elements and of its indexes.
-    arrays: HashMap<T, (usize, usize)>,
-    rests: HashMap<T, usize>,
+    arrays: Map<(usize, usize)>,
+    rests: Map<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,7 +238,7 @@ pub struct Live {
 impl Live {
     pub fn new(terms: &Terms, system: &System<'_>, claims: &[T]) -> Self {
         let now = view(terms, &system.state);
-        let claimed: HashSet<T> = claims.iter().flat_map(|t| terms.free(*t)).collect();
+        let claimed: Set = claims.iter().flat_map(|t| terms.free(*t)).collect();
         let mut by_set: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
         for (slot, of) in now.slots.iter().zip(&system.state.slots) {
             let named = slot.locals.iter().filter(|(n, l)| claimed.contains(&l.0) || n.starts_with("__added_"));
@@ -275,7 +275,7 @@ impl Live {
             };
             steps.push((step.from as u64, to, used, copies));
         }
-        let mut live: HashMap<u64, BTreeSet<String>> = HashMap::new();
+        let mut live: HashMap<u64, BTreeSet<String>> = HashMap::default();
         loop {
             let mut grew = false;
             for (from, to, used, copies) in &steps {

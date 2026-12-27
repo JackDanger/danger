@@ -4,10 +4,11 @@
 //! same questions in its own order, charges the same work and decides alone, so no outcome depends
 //! on what was asked here or on whether it was asked in time.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
+use super::super::term::Set;
 use super::super::solver::{Halt, Meter, Solver, Verdict};
 use super::ask::Question;
 use super::{Case, Search};
@@ -80,7 +81,7 @@ impl Search<'_, '_> {
             seeks: self.seeks,
             reached: Vec::new(),
             generic: Default::default(),
-            unknown: HashSet::new(),
+            unknown: Set::default(),
             rested: Default::default(),
         }
     }
@@ -88,7 +89,7 @@ impl Search<'_, '_> {
     fn run(&mut self, z3: &mut Solver, checked: &Checked<'_>, errand: &Errand, failed: &[AtomicUsize]) -> Result<(), Halt> {
         let Checked { all, alive, proving } = *checked;
         let case = all[errand.place];
-        let mut declared = HashSet::new();
+        let mut declared = Set::default();
         let (mut ready, mut told) = (false, false);
         for &g in &errand.goals {
             let Some(claim) = case.claims[g].filter(|_| failed[g].load(Relaxed) >= errand.place) else { continue };

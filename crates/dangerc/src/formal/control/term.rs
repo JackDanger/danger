@@ -57,14 +57,14 @@ pub struct Terms {
     /// The arguments of every `and` and `or`.
     parts: Vec<T>,
     /// The last term with each hash, and for each term the one before it with the same hash.
-    known: HashMap<u64, T, std::hash::BuildHasherDefault<ByNumber>>,
+    known: HashMap<u64, T, Numbered>,
     earlier: Vec<Option<T>>,
     names: Vec<(T, String)>,
     /// Whether scripts have [`SHORT`] words in place of long ones. No proof may come of those.
     pub short: bool,
     /// The values read from each unknown map.
-    reads: HashMap<T, Vec<T>>,
-    found: HashMap<(T, Vec<T>), T>,
+    reads: Map<Vec<T>>,
+    found: HashMap<(T, Vec<T>), T, Numbered>,
 }
 
 pub const BOOL: Sort = Sort::Scalar(Scalar::Bool);
@@ -484,7 +484,7 @@ impl Terms {
 
     /// The unknown maps that some term below `roots` reads, each with the key it reads.
     pub fn keys(&self, roots: &[T]) -> Vec<(T, Vec<T>)> {
-        let mut seen = HashSet::new();
+        let mut seen = Set::default();
         let mut out = Vec::new();
         let mut stack = roots.to_vec();
         while let Some(t) = stack.pop() {
@@ -504,7 +504,7 @@ impl Terms {
 
     /// The constants that `t` depends on.
     pub fn free(&self, t: T) -> Vec<T> {
-        let (mut seen, mut out, mut stack) = (HashSet::new(), Vec::new(), vec![t]);
+        let (mut seen, mut out, mut stack) = (Set::default(), Vec::new(), vec![t]);
         while let Some(t) = stack.pop() {
             if !seen.insert(t) {
                 continue;
@@ -549,7 +549,7 @@ impl Terms {
 
     /// Every index that some `select` below `roots` reads.
     pub fn indexes(&self, roots: &[T]) -> Vec<T> {
-        let mut seen = HashSet::new();
+        let mut seen = Set::default();
         let mut out = Vec::new();
         let mut stack = roots.to_vec();
         while let Some(t) = stack.pop() {
@@ -569,8 +569,8 @@ impl Terms {
     }
 
     /// Every term below `roots`, and those that a lambda binds.
-    fn below(&self, roots: &[T]) -> (HashSet<T>, HashSet<T>) {
-        let (mut seen, mut bound) = (HashSet::new(), HashSet::new());
+    fn below(&self, roots: &[T]) -> (Set, Set) {
+        let (mut seen, mut bound) = (Set::default(), HashSet::default());
         let mut stack = roots.to_vec();
         while let Some(t) = stack.pop() {
             if !seen.insert(t) {
@@ -639,7 +639,7 @@ impl Terms {
     }
 
     /// Declarations for `t` and everything below it that `declared` lacks.
-    pub fn declare(&self, t: T, declared: &mut HashSet<T>, out: &mut String) {
+    pub fn declare(&self, t: T, declared: &mut Set, out: &mut String) {
         let mut stack = vec![(t, false)];
         while let Some((t, ready)) = stack.pop() {
             if !ready && declared.contains(&t) {
@@ -651,7 +651,7 @@ impl Terms {
                 Node::App(_, args) => args.clone(),
                 Node::Constant(v) => vec![*v],
                 Node::Lambda(bound, body) => {
-                    let mut free = HashSet::new();
+                    let mut free = Set::default();
                     self.variables(*body, &mut free);
                     free.remove(bound);
                     let mut free: Vec<T> = free.into_iter().collect();
@@ -702,7 +702,7 @@ impl Terms {
         writeln!(out, "(assert (or false {} (= {} {})))", apart.join(" "), self.text(a), self.text(b)).unwrap();
     }
 
-    fn variables(&self, t: T, out: &mut HashSet<T>) {
+    fn variables(&self, t: T, out: &mut Set) {
         match &self.nodes[t as usize].0 {
             Node::Var(_) => {
                 out.insert(t);
@@ -710,7 +710,7 @@ impl Terms {
             Node::App(_, args) => args.iter().for_each(|&a| self.variables(a, out)),
             Node::Constant(v) => self.variables(*v, out),
             Node::Lambda(bound, body) => {
-                let mut inner = HashSet::new();
+                let mut inner = Set::default();
                 self.variables(*body, &mut inner);
                 inner.remove(bound);
                 out.extend(inner);
@@ -792,7 +792,12 @@ impl std::hash::Hasher for ByNumber {
     }
 }
 
-pub type Env = HashMap<T, Value, std::hash::BuildHasherDefault<ByNumber>>;
+type Numbered = std::hash::BuildHasherDefault<ByNumber>;
+/// Terms, in no order.
+pub type Set = HashSet<T, Numbered>;
+/// Something for each of some terms.
+pub type Map<V> = HashMap<T, V, Numbered>;
+pub type Env = Map<Value>;
 
 /// What an evaluation knows of each term.
 pub trait Known {
@@ -892,7 +897,7 @@ impl Terms {
     }
 
     /// Those of `declared` that a model gives one word each.
-    pub fn leaves(&self, declared: &HashSet<T>) -> Vec<T> {
+    pub fn leaves(&self, declared: &Set) -> Vec<T> {
         let free = |t: &T| match &self.nodes[*t as usize].0 {
             Node::Var(_) => matches!(self.sort(*t), Sort::Scalar(_)),
             Node::App(op, _) => op == "get",
@@ -942,7 +947,7 @@ impl Terms {
                 if matches!(sort, Sort::Map(_)) { Value::Table(Arc::default(), v) } else { Value::Words(Arc::default(), v) }
             }
             Node::Lambda(bound, body) => {
-                let mut free = HashSet::new();
+                let mut free = Set::default();
                 self.variables(*body, &mut free);
                 let base: Env =
                     free.iter().filter_map(|v| known.get(*v).map(|value| (*v, value))).collect();

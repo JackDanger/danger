@@ -1,10 +1,9 @@
 //! How one claim is asked of the solver by itself: with few hypotheses first, then with all, and
 //! last in parts and by cases.
 
-use std::collections::HashSet;
 
 use super::super::solver::{number, Ask, Halt, Solver, Verdict};
-use super::super::term::{Scalar, Sort, Terms, Value, T};
+use super::super::term::{Scalar, Set, Sort, Terms, Value, T};
 use super::Search;
 
 /// How many values a claim's arbitrary value may take for a hard question to be split by them, and
@@ -38,9 +37,9 @@ impl Search<'_, '_> {
     }
 
     /// Also returns the terms that the solver knows by name.
-    fn asked(&self, z3: &mut Solver, hypotheses: &[T], claims: &[T], effort: Ask) -> Result<(Verdict, HashSet<T>), Halt> {
+    fn asked(&self, z3: &mut Solver, hypotheses: &[T], claims: &[T], effort: Ask) -> Result<(Verdict, Set), Halt> {
         z3.reset()?;
-        let mut declared = HashSet::new();
+        let mut declared = Set::default();
         self.assume(z3, hypotheses, &mut declared)?;
         let mut text = String::new();
         for t in claims {
@@ -58,7 +57,7 @@ impl Search<'_, '_> {
         let Question { known, others, stated, lemmas, claim, skolems } = *question;
         let mut used = parts(&self.terms, known);
         let mut left = parts(&self.terms, others);
-        let own: HashSet<T> = used.iter().copied().collect();
+        let own: Set = used.iter().copied().collect();
         left.retain(|t| !own.contains(t));
         let first = [parts(&self.terms, stated).into_iter().collect(), parts(&self.terms, lemmas).into_iter().collect()];
         for part in parts(&self.terms, &[claim]) {
@@ -77,7 +76,7 @@ impl Search<'_, '_> {
 
     /// Whether a few hypotheses prove `claim`. They stay in `used`, since they may serve again. A
     /// question that is hard as a whole is split into cases.
-    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[HashSet<T>; 2], claim: T, skolems: &[T]) -> Result<bool, Halt> {
+    fn pursued(&mut self, z3: &mut Solver, used: &mut Vec<T>, left: &mut Vec<T>, first: &[Set; 2], claim: T, skolems: &[T]) -> Result<bool, Halt> {
         let mut cases = vec![Vec::new()];
         let mut whole = true;
         let mut rounds = 0;
@@ -112,7 +111,7 @@ impl Search<'_, '_> {
 
     /// Some of `left` that are false in the solver's counterexample. What lemmas say after the step
     /// comes first, since a claim often follows from that alone, and then lemmas and small ones.
-    fn contradicted(&self, z3: &mut Solver, declared: &HashSet<T>, left: &[T], [stated, lemmas]: &[HashSet<T>; 2]) -> Result<HashSet<T>, Halt> {
+    fn contradicted(&self, z3: &mut Solver, declared: &Set, left: &[T], [stated, lemmas]: &[Set; 2]) -> Result<Set, Halt> {
         let leaves = self.terms.leaves(declared);
         let names: Vec<String> = leaves.iter().map(|t| self.terms.text(*t)).collect();
         let values = z3.values(&names)?;
@@ -126,13 +125,13 @@ impl Search<'_, '_> {
         }
         self.meter.charge(env.len() as u64)?;
         broken.sort_unstable();
-        let after: HashSet<T> = broken.iter().filter(|(_, t)| stated.contains(t)).take(STATED).map(|(_, t)| *t).collect();
+        let after: Set = broken.iter().filter(|(_, t)| stated.contains(t)).take(STATED).map(|(_, t)| *t).collect();
         if !after.is_empty() {
             return Ok(after);
         }
         let before = broken.iter().filter(|(_, t)| lemmas.contains(t)).take(STATED);
         let small = broken.iter().filter(|(size, t)| *size <= SMALL && !lemmas.contains(t)).take(GAINED);
-        let gained: HashSet<T> = before.chain(small).map(|(_, t)| *t).collect();
+        let gained: Set = before.chain(small).map(|(_, t)| *t).collect();
         Ok(if gained.is_empty() { broken.iter().take(LARGE).map(|(_, t)| *t).collect() } else { gained })
     }
 
@@ -158,7 +157,7 @@ impl Search<'_, '_> {
 
 /// The conjuncts of `all`.
 pub fn parts(terms: &Terms, all: &[T]) -> Vec<T> {
-    let mut seen = HashSet::new();
+    let mut seen = Set::default();
     let mut out = Vec::new();
     for t in all {
         let each: &[T] = match terms.applied(*t) {

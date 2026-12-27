@@ -2,13 +2,13 @@
 //!
 //! A fact is a clause over every choice of distinct processes and array cells.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use super::cover::Cover;
 use super::eval::{State, Ty, Val};
 use super::mail::{group, Seen, HEADER};
 use super::steps::{tally, System};
-use super::term::{signed, Terms, T};
+use super::term::{signed, Set, Terms, T};
 
 /// The processes one name in a fact stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -398,9 +398,9 @@ pub struct Told<'r> {
 
 /// The words of `state` whose value one of the states `nexts` leaves out, and those that take theirs
 /// from such a word. A run does not know them. What an option without a value holds is not one.
-pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> HashSet<T> {
+pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> Set {
     let now = view(terms, state);
-    let mut out = HashSet::new();
+    let mut out = Set::default();
     let mut takes: Vec<(T, T)> = Vec::new();
     for next in nexts {
         let next = view(terms, next);
@@ -429,7 +429,7 @@ pub fn unknown(terms: &Terms, state: &State, nexts: &[&State]) -> HashSet<T> {
 }
 
 /// Whether the value of `t` depends on one of `words`.
-pub fn reads(terms: &Terms, t: T, words: &HashSet<T>) -> bool {
+pub fn reads(terms: &Terms, t: T, words: &Set) -> bool {
     !words.is_empty() && terms.constants(&[t]).iter().any(|c| words.contains(c))
 }
 

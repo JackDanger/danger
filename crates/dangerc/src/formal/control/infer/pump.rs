@@ -4,11 +4,11 @@
 //! amounts to the same words, so round `k` starts from a state that is linear in `k`. The solver
 //! confirms that every round leads to the next one unless it overflows, and that some round does.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::eval::{Kind, State};
 use super::super::solver::{Halt, Verdict};
-use super::super::term::{Env, Sort, Value, T};
+use super::super::term::{Env, Set, Sort, Value, T};
 use super::super::facts::view;
 use super::{Gap, Search};
 
@@ -222,7 +222,7 @@ impl Search<'_, '_> {
                 }
             }
             z3.reset()?;
-            let mut declared = HashSet::new();
+            let mut declared = Set::default();
             self.assume(&mut z3, &given, &mut declared)?;
             for site in step.sites.iter().filter(|s| s.kind == Kind::Overflow) {
                 if hit.is_some_and(|line| line <= site.line) {

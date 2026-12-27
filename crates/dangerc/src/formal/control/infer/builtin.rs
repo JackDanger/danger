@@ -3,14 +3,14 @@
 //! They are read off the finished induction, so each is proved together with the facts it uses:
 //! if every fact holds at a state, no step from it goes wrong, and so every fact holds after it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::super::eval::{Kind, Reading, Site, State, Val};
 use super::super::solver::{Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
 use super::super::steps::{element, held, Locks, System};
-use super::super::term::{Env, Sort, Terms, Value, T};
+use super::super::term::{Env, Set, Sort, Terms, Value, T};
 use super::super::facts::{view, Atom, Fact, Keys, Order, Shape, Who, Word};
 use super::{all_instances, claim, Case, Goal, Overflow, Search};
 
@@ -385,7 +385,7 @@ impl Search<'_, '_> {
         }
         let mut z3 = self.solver()?;
         z3.reset()?;
-        let mut declared = HashSet::new();
+        let mut declared = Set::default();
         self.assume(&mut z3, &given, &mut declared)?;
         for site in sites {
             let safe = self.terms.not(site.when);
@@ -558,7 +558,7 @@ impl Search<'_, '_> {
             for mut extra in self.arrangements(&state) {
                 extra.push(victim);
                 z3.reset()?;
-                let mut declared = HashSet::new();
+                let mut declared = Set::default();
                 let mut all = given.clone();
                 all.extend(extra);
                 self.assume(&mut z3, &all, &mut declared)?;
@@ -597,7 +597,7 @@ impl Search<'_, '_> {
                 let here = inside(&mut self.terms, slot.pc, within);
                 let against = if whole { self.terms.not(here) } else { here };
                 z3.reset()?;
-                let mut declared = HashSet::new();
+                let mut declared = Set::default();
                 self.assume(z3, given, &mut declared)?;
                 let none = self.terms.and(&[slot.exists, against]);
                 let none = self.terms.not(none);
