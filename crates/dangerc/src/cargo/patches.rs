@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 
 use super::metadata::Package;
-use super::tokens::{Kind, Tokens};
 
 /// Every patched package, with the versions whose source its patches match.
 const PATCHED: &[(&str, &[&str])] = &[
@@ -218,20 +217,18 @@ fn rewrite_iced_decoder(text: String) -> String {
 }
 
 fn rewrite_winnow_bits_trace(text: String) -> String {
-    if !text.contains("Bits<Input>")
-            && !text.contains("impl_partial_eq!(Bytes,")
-            && !text.contains("impl_partial_eq!(BStr,")
+    if !text.contains("impl_partial_eq!(Bytes,")
+        && !text.contains("impl_partial_eq!(BStr,")
     {
         return text;
     }
-    if text.contains("impl_partial_eq!(Bytes,") || text.contains("impl_partial_eq!(BStr,") {
-        let mut out = text.to_string();
-        for ty in ["Bytes", "BStr"] {
-            let eq_from = format!(
-                "impl_partial_eq!({ty}, [u8]);\nimpl_partial_eq!({ty}, &'a [u8]);\nimpl_partial_eq!({ty}, str);\nimpl_partial_eq!({ty}, &'a str);"
-            );
-            let eq_to = format!(
-                r#"impl PartialEq<[u8]> for {ty} {{ #[inline] fn eq(&self, other: &[u8]) -> bool {{ self.0 == other }} }}
+    let mut out = text;
+    for ty in ["Bytes", "BStr"] {
+        let eq_from = format!(
+            "impl_partial_eq!({ty}, [u8]);\nimpl_partial_eq!({ty}, &'a [u8]);\nimpl_partial_eq!({ty}, str);\nimpl_partial_eq!({ty}, &'a str);"
+        );
+        let eq_to = format!(
+            r#"impl PartialEq<[u8]> for {ty} {{ #[inline] fn eq(&self, other: &[u8]) -> bool {{ self.0 == other }} }}
 impl PartialEq<{ty}> for [u8] {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self == other.0 }} }}
 impl<'a> PartialEq<&'a [u8]> for {ty} {{ #[inline] fn eq(&self, other: &&[u8]) -> bool {{ self.0 == *other }} }}
 impl<'a> PartialEq<{ty}> for &'a [u8] {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ *self == other.0 }} }}
@@ -239,12 +236,12 @@ impl PartialEq<str> for {ty} {{ #[inline] fn eq(&self, other: &str) -> bool {{ s
 impl PartialEq<{ty}> for str {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self.as_bytes() == other.0 }} }}
 impl<'a> PartialEq<&'a str> for {ty} {{ #[inline] fn eq(&self, other: &&str) -> bool {{ self.0 == other.as_bytes() }} }}
 impl<'a> PartialEq<{ty}> for &'a str {{ #[inline] fn eq(&self, other: &{ty}) -> bool {{ self.as_bytes() == other.0 }} }}"#
-            );
-            let ord_from = format!(
-                "impl_partial_ord!({ty}, [u8]);\nimpl_partial_ord!({ty}, &'a [u8]);\nimpl_partial_ord!({ty}, str);\nimpl_partial_ord!({ty}, &'a str);"
-            );
-            let ord_to = format!(
-                r#"impl PartialOrd<[u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &[u8]) -> Option<Ordering> {{ Some(self.0.cmp(other)) }} }}
+        );
+        let ord_from = format!(
+            "impl_partial_ord!({ty}, [u8]);\nimpl_partial_ord!({ty}, &'a [u8]);\nimpl_partial_ord!({ty}, str);\nimpl_partial_ord!({ty}, &'a str);"
+        );
+        let ord_to = format!(
+            r#"impl PartialOrd<[u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &[u8]) -> Option<Ordering> {{ Some(self.0.cmp(other)) }} }}
 impl PartialOrd<{ty}> for [u8] {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.cmp(other.0)) }} }}
 impl<'a> PartialOrd<&'a [u8]> for {ty} {{ #[inline] fn partial_cmp(&self, other: &&[u8]) -> Option<Ordering> {{ Some(self.0.cmp(*other)) }} }}
 impl<'a> PartialOrd<{ty}> for &'a [u8] {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some((*self).cmp(other.0)) }} }}
@@ -252,66 +249,9 @@ impl PartialOrd<str> for {ty} {{ #[inline] fn partial_cmp(&self, other: &str) ->
 impl PartialOrd<{ty}> for str {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.as_bytes().cmp(other.0)) }} }}
 impl<'a> PartialOrd<&'a str> for {ty} {{ #[inline] fn partial_cmp(&self, other: &&str) -> Option<Ordering> {{ Some(self.0.cmp(other.as_bytes())) }} }}
 impl<'a> PartialOrd<{ty}> for &'a str {{ #[inline] fn partial_cmp(&self, other: &{ty}) -> Option<Ordering> {{ Some(self.as_bytes().cmp(other.0)) }} }}"#
-            );
-            out = out.replace(&eq_from, &eq_to).replace(&ord_from, &ord_to);
-        }
-        out = out
-            .replace("self.iter().cloned().enumerate()", "self.0.iter().cloned().enumerate()")
-            .replace("let token = self[0];", "let token = self.0[0];")
-            .replace("Some(self[0])", "Some(self.0[0])")
-            .replace("        &self[..offset]\n", "        &self.0[..offset]\n");
-        return out;
+        );
+        out = out.replace(&eq_from, &eq_to).replace(&ord_from, &ord_to);
     }
-    if !text.contains("trace(\"bytes\",")
-        && !text.contains("trace(\"take\",")
-        && !text.contains("trace(\"pattern\",")
-        && !text.contains("trace(\"bool\",")
-    {
-        return text;
-    }
-    let Ok(tokens) = Tokens::lex(&text) else {
-        return text;
-    };
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut i = 0;
-    while i + 4 < tokens.len() {
-        if tokens.is_ident(i, "trace") && tokens.kind(i + 1) == Some(Kind::Open(b'(')) {
-            let open = i + 1;
-            let close = tokens.partner[open];
-            if tokens.is_punct(i + 3, b',')
-                && matches!(
-                    tokens.spelling(i + 2),
-                    "\"bytes\"" | "\"take\"" | "\"pattern\"" | "\"bool\""
-                )
-            {
-                let start = tokens.list[i].start;
-                let end = tokens.list[close].end;
-                let inner_start = tokens.list[i + 4].start;
-                let inner_end = tokens.list[close].start;
-                let inner = text[inner_start..inner_end].trim_end().to_string();
-                let replacement = if tokens.spelling(i + 2) == "\"bool\"" {
-                    format!("({inner})")
-                } else {
-                    inner
-                };
-                edits.push((start, end, replacement));
-                i = close + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if edits.is_empty() {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for (s, e, rep) in edits {
-        out.push_str(&text[cursor..s]);
-        out.push_str(&rep);
-        cursor = e;
-    }
-    out.push_str(&text[cursor..]);
     out
 }
 
