@@ -179,14 +179,14 @@ def walk_regular_files(*roots: str, suffix: str | None = None) -> list[str]:
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
             dirnames.sort()
             for fn in filenames:
                 if suffix is not None and not fn.endswith(suffix):
                     continue
                 p = os.path.join(dirpath, fn)
                 try:
-                    st = os.lstat(p)
+                    st = os.stat(p)
                 except OSError:
                     continue
                 if stat.S_ISREG(st.st_mode):
