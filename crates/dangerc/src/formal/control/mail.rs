@@ -579,7 +579,7 @@ impl Eval<'_> {
                 out.push(*t);
                 Ok(())
             }
-            (Val::Lit(_), Ty::Int(..)) => {
+            (Val::Lit(..), Ty::Int(..)) => {
                 let v = self.coerce(v.clone(), ty, line)?;
                 self.flatten(&v, ty, out, line)
             }

@@ -132,7 +132,7 @@ fn effects(world: &World, terms: &mut Terms, locations: &[Location<'_>], graph: 
             continue;
         }
         let by = match Eval::new(world, terms, State::default()).tokens(value, l.line) {
-            Ok(Val::Lit(n)) => i32::try_from(n).ok(),
+            Ok(Val::Lit(n, _)) => i32::try_from(n).ok(),
             Ok(Val::Int { t, .. }) => terms.as_bv(t).and_then(|n| i32::try_from(n).ok()),
             _ => None,
         };

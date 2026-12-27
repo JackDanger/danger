@@ -40,11 +40,12 @@ pub enum Val {
     Never,
     Bool(T),
     Int { signed: bool, t: T },
-    /// An integer literal whose type its use decides.
-    Lit(i128),
-    /// One of a few such literals, each under a condition that excludes the others. All of them fit
-    /// every integer type.
-    Lits(Vec<(T, i128)>),
+    /// An integer literal whose type its use decides, with what the steps that computed it need of
+    /// that type.
+    Lit(i128, Need),
+    /// One of a few such literals, each under a condition that excludes the others, with what the
+    /// steps of every one of them need.
+    Lits(Vec<(T, i128)>, Need),
     Struct(String, BTreeMap<String, Val>),
     Array(Vec<Val>),
     /// A scalar array as one SMT array.
@@ -67,10 +68,62 @@ pub enum Val {
     Opaque(String),
 }
 
+/// The fewest bits of the integer type of a literal that the steps computing it need. rustc gives
+/// every literal of an expression the one type of its use, whichever branch runs, and each step
+/// overflows, or is refused, in that type, so a type holds the result only if it holds every
+/// operand and every intermediate result, and is wider than every shift amount.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Need {
+    /// The most bits an operand or a result of a step takes, unsigned.
+    bits: u32,
+    /// One more than the largest amount a step shifts by.
+    shift: u32,
+}
+
+impl Need {
+    /// What `x op y = v` needs, on literals that are all at least 0. A shift amount has a type of
+    /// its own, so only the width it needs counts.
+    fn step(op: &str, x: i128, y: i128, v: i128) -> Need {
+        match op {
+            "<<" | ">>" => Need { bits: bits(x).max(bits(v)), shift: y as u32 + 1 },
+            _ => Need { bits: bits(x).max(bits(y)).max(bits(v)), shift: 0 },
+        }
+    }
+
+    fn max(self, other: Need) -> Need {
+        Need { bits: self.bits.max(other.bits), shift: self.shift.max(other.shift) }
+    }
+
+    /// Whether a `width`-bit integer holds every step: a signed one takes a bit more for a value.
+    fn holds(self, width: u32, signed: bool) -> bool {
+        self.shift <= width && self.bits + u32::from(signed) <= width
+    }
+}
+
+/// How many bits `n`, at least 0, takes unsigned.
+fn bits(n: i128) -> u32 {
+    128 - n.max(0).leading_zeros()
+}
+
+/// What the steps of the literals in `v` need.
+fn need(v: &Val) -> Need {
+    match v {
+        Val::Lit(_, need) | Val::Lits(_, need) => *need,
+        _ => Need::default(),
+    }
+}
+
+impl Val {
+    /// A literal as the source writes it, which no step computed.
+    pub fn lit(n: i128) -> Val {
+        Val::Lit(n, Need::default())
+    }
+}
+
 /// Whether `v` holds one of several literals: an expression may, a variable may not.
 pub fn vague(v: &Val) -> bool {
     match v {
-        Val::Lits(_) => true,
+        Val::Lits(..) => true,
         Val::Struct(_, fields) => fields.values().any(vague),
         Val::Array(parts) | Val::Tuple(parts) => parts.iter().any(vague),
         Val::Option { inner, .. } => vague(inner),
@@ -579,8 +632,8 @@ impl<'w> Eval<'w> {
 
     pub fn int(&mut self, v: Val, width: u32, line: u32) -> Result<T> {
         match v {
-            Val::Lit(n) => self.literal(n, width, false, line),
-            Val::Lits(all) => self.chosen(&all, width, false, line),
+            Val::Lit(n, need) => self.literal(n, need, width, false, line),
+            Val::Lits(all, need) => self.chosen(&all, need, width, false, line),
             Val::Int { t, .. } if self.terms.width(t) == width => Ok(t),
             Val::Never => Ok(self.terms.bv(width, 0)),
             Val::Opaque(what) => refuse(line, what),
@@ -590,8 +643,8 @@ impl<'w> Eval<'w> {
 
     pub fn coerce(&mut self, v: Val, ty: &Ty, line: u32) -> Result<Val> {
         match (v, ty) {
-            (Val::Lit(n), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.literal(n, *w, *signed, line)? }),
-            (Val::Lits(all), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, *w, *signed, line)? }),
+            (Val::Lit(n, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.literal(n, need, *w, *signed, line)? }),
+            (Val::Lits(all, need), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, need, *w, *signed, line)? }),
             (Val::Int { signed, t }, Ty::Int(w, declared)) if signed != *declared || self.terms.width(t) != *w => refuse(line, MISTYPED),
             (Val::Array(parts), Ty::Array(elem, len)) => {
                 let shape = self.array_len(len)?;
@@ -636,8 +689,14 @@ impl<'w> Eval<'w> {
     fn mistyped(&self, like: &Val, v: &Val) -> bool {
         match (like, v) {
             (Val::Int { signed, t }, Val::Int { signed: other, t: u }) => signed != other || self.terms.width(*t) != self.terms.width(*u),
-            (Val::Int { signed, t }, Val::Lit(n)) => !fits(*n, self.terms.width(*t), *signed),
-            (Val::Int { signed, t }, Val::Lits(all)) => all.iter().any(|(_, n)| !fits(*n, self.terms.width(*t), *signed)),
+            (Val::Int { signed, t }, Val::Lit(n, need)) => {
+                let w = self.terms.width(*t);
+                !fits(*n, w, *signed) || !need.holds(w, *signed)
+            }
+            (Val::Int { signed, t }, Val::Lits(all, need)) => {
+                let w = self.terms.width(*t);
+                all.iter().any(|(_, n)| !fits(*n, w, *signed)) || !need.holds(w, *signed)
+            }
             // `shaped` gives the literals inside the same shapes the type beside them.
             (Val::Tuple(old), Val::Tuple(new)) | (Val::Enum { cases: old, .. }, Val::Enum { cases: new, .. }) => {
                 old.iter().zip(new).any(|(o, n)| self.mistyped(o, n))
@@ -656,16 +715,20 @@ impl<'w> Eval<'w> {
             if let ExprKind::Name(name) = &*e.kind {
                 let local = self.scopes.iter().rev().find_map(|s| s.get(name.as_str()))
                     .or_else(|| self.me.and_then(|me| self.state.slots[me].locals.get(name.as_str())));
-                found |= matches!(local, Some(Val::Lit(_) | Val::Lits(_)));
+                found |= matches!(local, Some(Val::Lit(..) | Val::Lits(..)));
             }
         });
         found
     }
 
-    /// The literal `n` as a `width`-bit word, refused when it does not fit, as rustc refuses it.
-    pub fn literal(&mut self, n: i128, width: u32, signed: bool, line: u32) -> Result<T> {
+    /// The literal `n` as a `width`-bit word, refused when it or a step that computed it does not
+    /// fit, as rustc refuses it or the step overflows.
+    pub fn literal(&mut self, n: i128, need: Need, width: u32, signed: bool, line: u32) -> Result<T> {
         if !fits(n, width, signed) {
             return refuse(line, format!("a literal {n} that does not fit a {width}-bit integer"));
+        }
+        if !need.holds(width, signed) {
+            return refuse(line, format!("a literal {n} computed by a step that does not fit a {width}-bit integer"));
         }
         Ok(self.terms.bv(width, n as u64))
     }
@@ -681,11 +744,11 @@ impl<'w> Eval<'w> {
     /// `v` in the shape `like` has, for an assignment.
     fn shaped(&mut self, like: &Val, v: Val) -> Val {
         match (like, v) {
-            (Val::Int { signed, t }, Val::Lit(n)) => {
+            (Val::Int { signed, t }, Val::Lit(n, _)) => {
                 let w = self.terms.width(*t);
                 Val::Int { signed: *signed, t: self.terms.bv(w, n as u64) }
             }
-            (Val::Int { signed, t }, Val::Lits(all)) => {
+            (Val::Int { signed, t }, Val::Lits(all, _)) => {
                 let w = self.terms.width(*t);
                 Val::Int { signed: *signed, t: self.picked(&all, w) }
             }
@@ -711,15 +774,15 @@ impl<'w> Eval<'w> {
     /// The literals that `v` may be, and when.
     fn options(&mut self, v: Val) -> Vec<(T, i128)> {
         match v {
-            Val::Lit(n) => vec![(self.terms.bool(true), n)],
-            Val::Lits(all) => all,
+            Val::Lit(n, _) => vec![(self.terms.bool(true), n)],
+            Val::Lits(all, _) => all,
             _ => Vec::new(),
         }
     }
 
     /// The literal whose conditions hold. Each is exact up to `u64::MAX`, and every place that
     /// gives the choice a type checks that each one fits it, as rustc does.
-    fn few(&mut self, all: Vec<(Vec<T>, i128)>, line: u32) -> Result<Val> {
+    fn few(&mut self, all: Vec<(Vec<T>, i128)>, need: Need, line: u32) -> Result<Val> {
         let mut by: BTreeMap<i128, Vec<T>> = BTreeMap::new();
         for (when, n) in all {
             let when = self.terms.and(&when);
@@ -732,15 +795,19 @@ impl<'w> Eval<'w> {
         }
         let all: Vec<(T, i128)> = by.into_iter().map(|(n, when)| (self.terms.or(&when), n)).collect();
         Ok(match all[..] {
-            [(_, n)] => Val::Lit(n),
-            _ => Val::Lits(all),
+            [(_, n)] => Val::Lit(n, need),
+            _ => Val::Lits(all, need),
         })
     }
 
-    /// The literal whose condition holds, as a `width`-bit word; refused when one does not fit it.
-    fn chosen(&mut self, all: &[(T, i128)], width: u32, signed: bool, line: u32) -> Result<T> {
+    /// The literal whose condition holds, as a `width`-bit word; refused when one, or a step that
+    /// computed one, does not fit it.
+    fn chosen(&mut self, all: &[(T, i128)], need: Need, width: u32, signed: bool, line: u32) -> Result<T> {
         if let Some((_, n)) = all.iter().find(|(_, n)| !fits(*n, width, signed)) {
             return refuse(line, format!("a literal {n} that does not fit a {width}-bit integer"));
+        }
+        if !need.holds(width, signed) {
+            return refuse(line, format!("literals computed by a step that does not fit a {width}-bit integer"));
         }
         Ok(self.picked(all, width))
     }
@@ -765,33 +832,34 @@ impl<'w> Eval<'w> {
             (Val::Unit, _) | (_, Val::Unit) => return refuse(line, "a value that is `()` on one branch and not on the other"),
             (Val::Opaque(what), _) | (_, Val::Opaque(what)) => Val::Opaque(what),
             (Val::Bool(a), Val::Bool(b)) => Val::Bool(self.terms.ite(c, a, b)),
-            (Val::Lit(a), Val::Lit(b)) if a == b => Val::Lit(a),
-            (a @ (Val::Lit(_) | Val::Lits(_)), b @ (Val::Lit(_) | Val::Lits(_))) => {
+            (Val::Lit(a, x), Val::Lit(b, y)) if a == b => Val::Lit(a, x.max(y)),
+            (a @ (Val::Lit(..) | Val::Lits(..)), b @ (Val::Lit(..) | Val::Lits(..))) => {
                 let other = self.terms.not(c);
+                let both = need(&a).max(need(&b));
                 let (a, b) = (self.options(a), self.options(b));
                 let under = |c: T, all: Vec<(T, i128)>| all.into_iter().map(move |(when, n)| (vec![c, when], n));
-                self.few(under(c, a).chain(under(other, b)).collect(), line)?
+                self.few(under(c, a).chain(under(other, b)).collect(), both, line)?
             }
-            (Val::Int { signed, t }, Val::Lits(all)) => {
+            (Val::Int { signed, t }, Val::Lits(all, need)) => {
                 let w = self.terms.width(t);
-                let u = self.chosen(&all, w, signed, line)?;
+                let u = self.chosen(&all, need, w, signed, line)?;
                 Val::Int { signed, t: self.terms.ite(c, t, u) }
             }
-            (Val::Lits(all), Val::Int { signed, t }) => {
+            (Val::Lits(all, need), Val::Int { signed, t }) => {
                 let w = self.terms.width(t);
-                let u = self.chosen(&all, w, signed, line)?;
+                let u = self.chosen(&all, need, w, signed, line)?;
                 Val::Int { signed, t: self.terms.ite(c, u, t) }
             }
             (a, b) if self.mistyped(&a, &b) => return refuse(line, MISTYPED),
             (Val::Int { signed, t }, Val::Int { t: u, .. }) => Val::Int { signed, t: self.terms.ite(c, t, u) },
-            (Val::Int { signed, t }, Val::Lit(n)) => {
+            (Val::Int { signed, t }, Val::Lit(n, need)) => {
                 let w = self.terms.width(t);
-                let u = self.literal(n, w, signed, line)?;
+                let u = self.literal(n, need, w, signed, line)?;
                 Val::Int { signed, t: self.terms.ite(c, t, u) }
             }
-            (Val::Lit(n), Val::Int { signed, t }) => {
+            (Val::Lit(n, need), Val::Int { signed, t }) => {
                 let w = self.terms.width(t);
-                let u = self.literal(n, w, signed, line)?;
+                let u = self.literal(n, need, w, signed, line)?;
                 Val::Int { signed, t: self.terms.ite(c, u, t) }
             }
             (Val::Struct(name, a), Val::Struct(_, b)) => Val::Struct(name, self.merge_map(c, a, b, line)?),
@@ -1135,23 +1203,34 @@ impl<'w> Eval<'w> {
         let (a, b) = match (a, b) {
             (Val::Never, _) | (_, Val::Never) => return Ok(Val::Never),
             (Val::Opaque(what), _) | (_, Val::Opaque(what)) => return refuse(line, what),
-            (Val::Lit(x), Val::Lit(y)) => return self.literals(op, x, y, line),
-            (a @ (Val::Lit(_) | Val::Lits(_)), b @ (Val::Lit(_) | Val::Lits(_))) => return self.each(op, a, b, line),
-            (Val::Lits(all), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
-                let w = self.terms.width(t);
-                (Val::Int { signed, t: self.chosen(&all, w, signed, line)? }, Val::Int { signed, t })
+            (Val::Lit(x, n), Val::Lit(y, m)) => {
+                let need = self.joined(op, n, m, &[x, y], line)?;
+                return self.literals(op, x, y, need, line);
             }
-            (Val::Int { signed, t }, Val::Lits(all)) => {
+            (a @ (Val::Lit(..) | Val::Lits(..)), b @ (Val::Lit(..) | Val::Lits(..))) => return self.each(op, a, b, line),
+            (Val::Lits(all, need), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
                 let w = self.terms.width(t);
-                (Val::Int { signed, t }, Val::Int { signed, t: self.chosen(&all, w, signed, line)? })
+                (Val::Int { signed, t: self.chosen(&all, need, w, signed, line)? }, Val::Int { signed, t })
             }
-            (Val::Lit(n), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
+            (Val::Int { signed, t }, Val::Lits(all, need)) => {
                 let w = self.terms.width(t);
-                (Val::Int { signed, t: self.literal(n, w, signed, line)? }, Val::Int { signed, t })
+                if matches!(op, "<<" | ">>") {
+                    self.amount(need, line)?;
+                }
+                (Val::Int { signed, t }, Val::Int { signed, t: self.chosen(&all, need, w, signed, line)? })
             }
-            (Val::Int { signed, t }, Val::Lit(n)) => {
+            (Val::Lit(n, need), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
                 let w = self.terms.width(t);
-                let n = if matches!(op, "<<" | ">>") { self.terms.bv(w, n.clamp(0, i128::from(w)) as u64) } else { self.literal(n, w, signed, line)? };
+                (Val::Int { signed, t: self.literal(n, need, w, signed, line)? }, Val::Int { signed, t })
+            }
+            (Val::Int { signed, t }, Val::Lit(n, need)) => {
+                let w = self.terms.width(t);
+                let n = if matches!(op, "<<" | ">>") {
+                    self.amount(need, line)?;
+                    self.terms.bv(w, n.clamp(0, i128::from(w)) as u64)
+                } else {
+                    self.literal(n, need, w, signed, line)?
+                };
                 (Val::Int { signed, t }, Val::Int { signed, t: n })
             }
             pair => pair,
@@ -1181,23 +1260,63 @@ impl<'w> Eval<'w> {
         }
     }
 
+    /// Refuses a shift amount whose steps overflow its type, `i32` unless another use of it, which
+    /// checks its own, gives it one.
+    fn amount(&mut self, need: Need, line: u32) -> Result<()> {
+        if !need.holds(32, true) {
+            return refuse(line, "a shift amount computed by a step that does not fit a 32-bit integer");
+        }
+        Ok(())
+    }
+
     /// `op` on every pair of the literals that the operands may be.
     fn each(&mut self, op: &str, a: Val, b: Val, line: u32) -> Result<Val> {
+        let (x, y) = (need(&a), need(&b));
         let (a, b) = (self.options(a), self.options(b));
         if matches!(op, "<<" | ">>") && b.iter().any(|(_, by)| *by >= 64) {
             return refuse(line, UNWRITTEN);
         }
-        let (mut holds, mut numbers) = (Vec::new(), Vec::new());
+        let values: Vec<i128> = a.iter().chain(&b).map(|(_, n)| *n).collect();
+        let both = self.joined(op, x, y, &values, line)?;
+        let (mut holds, mut numbers, mut needs) = (Vec::new(), Vec::new(), both);
         for (p, x) in &a {
             for (q, y) in &b {
-                match self.literals(op, *x, *y, line)? {
+                match self.literals(op, *x, *y, both, line)? {
                     Val::Bool(t) => holds.push(self.terms.and(&[*p, *q, t])),
-                    Val::Lit(n) => numbers.push((vec![*p, *q], n)),
+                    Val::Lit(n, need) => {
+                        numbers.push((vec![*p, *q], n));
+                        needs = needs.max(need);
+                    }
                     _ => return refuse(line, UNWRITTEN),
                 }
             }
         }
-        if numbers.is_empty() { Ok(Val::Bool(self.terms.or(&holds))) } else { self.few(numbers, line) }
+        if numbers.is_empty() { Ok(Val::Bool(self.terms.or(&holds))) } else { self.few(numbers, needs, line) }
+    }
+
+    /// What the type of `x op y` needs of the steps that computed the operands `x` and `y`, which
+    /// may be `values`. A shift amount takes a type of its own.
+    fn joined(&mut self, op: &str, x: Need, y: Need, values: &[i128], line: u32) -> Result<Need> {
+        if matches!(op, "<<" | ">>") {
+            self.amount(y, line)?;
+            return Ok(x);
+        }
+        self.unseen(op, x.max(y), values, line)?;
+        Ok(x.max(y))
+    }
+
+    /// Refuses comparing literals whose type nothing here decides, when a step that computed them
+    /// needs more of that type than every integer type holds and than the values compared show:
+    /// the type holds those values, and so whatever needs no more bits than they do.
+    fn unseen(&mut self, op: &str, need: Need, values: &[i128], line: u32) -> Result<()> {
+        if !matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
+            return Ok(());
+        }
+        let shown = values.iter().map(|&n| bits(if n < 0 { -n - 1 } else { n })).max().unwrap_or(0);
+        if need.holds(8, true) || need.shift.max(need.bits) <= shown {
+            return Ok(());
+        }
+        refuse(line, format!("`{op}` on literals whose integer type is not written, where a step that computed them needs a wider type than they show"))
     }
 
     /// The order that `derive(PartialOrd)` gives compound values.
@@ -1227,7 +1346,7 @@ impl<'w> Eval<'w> {
                 let second = self.terms.and(&[some, other, inside]);
                 Ok(self.terms.or(&[first, second]))
             }
-            (a @ (Val::Int { .. } | Val::Lit(_)), b @ (Val::Int { .. } | Val::Lit(_))) => {
+            (a @ (Val::Int { .. } | Val::Lit(..)), b @ (Val::Int { .. } | Val::Lit(..))) => {
                 let v = self.binary("<", a, b, line)?;
                 self.truth(v, line)
             }
@@ -1236,7 +1355,7 @@ impl<'w> Eval<'w> {
         }
     }
 
-    fn literals(&mut self, op: &str, x: i128, y: i128, line: u32) -> Result<Val> {
+    fn literals(&mut self, op: &str, x: i128, y: i128, need: Need, line: u32) -> Result<Val> {
         let compared = match op {
             "==" => Some(x == y),
             "!=" => Some(x != y),
@@ -1269,15 +1388,9 @@ impl<'w> Eval<'w> {
             return refuse(line, format!("`{op}` on literals whose integer type is not written"));
         }
         // rustc gives each literal the type of its use, and the operation may overflow in that type
-        // before its result is checked. Every place a result meets a word checks that it fits, so
-        // that check covers each step only while results grow: an operand above `i8::MAX`, the
-        // most every integer type holds, must not exceed the result, and a shift of 0 by 8 or more
-        // is refused, since its result says nothing about the shift.
-        let shrinks = (x > i128::from(i8::MAX) && x > v) || (y > i128::from(i8::MAX) && y > v);
-        if shrinks || (matches!(op, "<<" | ">>") && y >= 8 && x == 0) {
-            return refuse(line, format!("`{op}` on literals whose integer type is not written, where a step could overflow it"));
-        }
-        Ok(Val::Lit(v))
+        // before its result is checked, so the result carries what this step needs of the type,
+        // and every place it meets a word checks that the word holds that.
+        Ok(Val::Lit(v, need.max(Need::step(op, x, y, v))))
     }
 
     fn words(&mut self, op: &str, signed: bool, a: T, other: bool, b: T, line: u32) -> Result<Val> {
@@ -1384,22 +1497,25 @@ impl<'w> Eval<'w> {
     pub fn equal(&mut self, a: Val, b: Val, line: u32) -> Result<T> {
         Ok(match (a, b) {
             (Val::Bool(a), Val::Bool(b)) => self.terms.eq(a, b),
-            (Val::Lit(a), Val::Lit(b)) => self.terms.bool(a == b),
-            (Val::Lits(all), v) | (v, Val::Lits(all)) => {
+            (Val::Lit(a, x), Val::Lit(b, y)) => {
+                self.unseen("==", x.max(y), &[a, b], line)?;
+                self.terms.bool(a == b)
+            }
+            (Val::Lits(all, need), v) | (v, Val::Lits(all, need)) => {
                 let v = match v {
-                    v @ (Val::Lit(_) | Val::Lits(_)) => self.each("==", Val::Lits(all), v, line)?,
+                    v @ (Val::Lit(..) | Val::Lits(..)) => self.each("==", Val::Lits(all, need), v, line)?,
                     Val::Int { signed, t } => {
                         let w = self.terms.width(t);
-                        let u = self.chosen(&all, w, signed, line)?;
+                        let u = self.chosen(&all, need, w, signed, line)?;
                         return self.equal(Val::Int { signed, t }, Val::Int { signed, t: u }, line);
                     }
                     _ => return refuse(line, UNWRITTEN),
                 };
                 return self.truth(v, line);
             }
-            (Val::Int { signed, t }, Val::Lit(n)) | (Val::Lit(n), Val::Int { signed, t }) => {
+            (Val::Int { signed, t }, Val::Lit(n, need)) | (Val::Lit(n, need), Val::Int { signed, t }) => {
                 let w = self.terms.width(t);
-                let n = self.literal(n, w, signed, line)?;
+                let n = self.literal(n, need, w, signed, line)?;
                 self.terms.eq(t, n)
             }
             (Val::Int { t: a, .. }, Val::Int { t: b, .. }) if self.terms.width(a) == self.terms.width(b) => self.terms.eq(a, b),
@@ -1443,10 +1559,10 @@ impl<'w> Eval<'w> {
     /// literals from where its value goes, so without one the value stays a choice of literals.
     pub fn choose(&mut self, range: Val, ty: Option<&Ty>, line: u32) -> Result<Val> {
         let Val::Range(mut lo, mut hi, inclusive) = range else { return refuse(line, "`choose` over something other than a range") };
-        if let (Val::Lit(a), Val::Lit(b)) = (&*lo, &*hi) {
-            let (a, b) = (*a, *b + i128::from(inclusive));
+        if let (Val::Lit(a, x), Val::Lit(b, y)) = (&*lo, &*hi) {
+            let (a, b, need) = (*a, *b + i128::from(inclusive), x.max(*y));
             match ty {
-                Some(ty @ Ty::Int(..)) => (*lo, *hi) = (self.coerce(Val::Lit(a), ty, line)?, self.coerce(Val::Lit(b - i128::from(inclusive)), ty, line)?),
+                Some(ty @ Ty::Int(..)) => (*lo, *hi) = (self.coerce(Val::Lit(a, need), ty, line)?, self.coerce(Val::Lit(b - i128::from(inclusive), need), ty, line)?),
                 _ if a < 0 || b <= a || b - a > UNTYPED => {
                     return refuse(line, "`choose` over literals whose integer type is not written: annotate its `let`");
                 }
@@ -1461,7 +1577,7 @@ impl<'w> Eval<'w> {
                     let any: Vec<T> = all.iter().map(|(when, _)| when[0]).collect();
                     let fact = self.terms.or(&any);
                     self.facts.push(fact);
-                    return self.few(all, line);
+                    return self.few(all, need, line);
                 }
             }
         }
@@ -1688,14 +1804,14 @@ impl<'w> Eval<'w> {
         let line = e.line;
         let direct = std::mem::take(&mut self.direct);
         match &*e.kind {
-            ExprKind::Int(n, None) => Ok(Val::Lit(*n)),
-            ExprKind::Int(n, Some(ty)) => self.coerce(Val::Lit(*n), &parse_ty(ty), line),
+            ExprKind::Int(n, None) => Ok(Val::lit(*n)),
+            ExprKind::Int(n, Some(ty)) => self.coerce(Val::lit(*n), &parse_ty(ty), line),
             ExprKind::Bool(b) => Ok(Val::Bool(self.terms.bool(*b))),
             ExprKind::Text(_) => refuse(line, "a string here"),
             ExprKind::Name(name) => match name.as_str() {
                 "None" => Ok(Val::Option { some: self.terms.bool(false), inner: Box::new(Val::Never) }),
                 "u8::MAX" | "u16::MAX" | "u32::MAX" | "u64::MAX" | "usize::MAX" => {
-                    self.coerce(Val::Lit(-1), &parse_ty(name.trim_end_matches("::MAX")), line)
+                    self.coerce(Val::lit(-1), &parse_ty(name.trim_end_matches("::MAX")), line)
                 }
                 _ => match self.variant(name) {
                     Some((ty, k)) => self.enumerated(&ty, k, Vec::new(), line),
@@ -1713,7 +1829,7 @@ impl<'w> Eval<'w> {
                 self.positive = self.positive.map(|p| !p);
                 match v? {
                     Val::Bool(t) => Ok(Val::Bool(self.terms.not(t))),
-                    Val::Lit(n) => Ok(Val::Lit(-n - 1)),
+                    Val::Lit(n, need) => Ok(Val::Lit(-n - 1, need)),
                     Val::Int { signed, t } => {
                         let w = self.terms.width(t);
                         let ones = self.terms.bv(w, u64::MAX);
@@ -1724,7 +1840,7 @@ impl<'w> Eval<'w> {
                 }
             }
             ExprKind::Unary(_, inner) => match self.expr(inner)? {
-                Val::Lit(n) => Ok(Val::Lit(-n)),
+                Val::Lit(n, need) => Ok(Val::Lit(-n, need)),
                 Val::Int { signed: true, t } => {
                     let w = self.terms.width(t);
                     let zero = Val::Int { signed: true, t: self.terms.bv(w, 0) };
@@ -1746,10 +1862,10 @@ impl<'w> Eval<'w> {
             }
             ExprKind::Binary(op, x, y) => {
                 let (a, b) = self.unsigned(|s| Ok((s.used(x)?, s.used(y)?)))?;
-                let untyped = matches!((&a, &b), (Val::Lit(_), Val::Lit(_)));
+                let untyped = matches!((&a, &b), (Val::Lit(..), Val::Lit(..)));
                 let out = self.binary(op, a, b, line)?;
                 match out {
-                    Val::Lit(n) if untyped && n > i128::from(i8::MAX) && (self.literal_name(x) || self.literal_name(y)) => {
+                    Val::Lit(n, _) if untyped && n > i128::from(i8::MAX) && (self.literal_name(x) || self.literal_name(y)) => {
                         refuse(line, format!("`{op}` on a name whose integer type is not written: annotate its `let`"))
                     }
                     out => Ok(out),
@@ -1776,7 +1892,7 @@ impl<'w> Eval<'w> {
                 let v = self.number(v, line)?;
                 let to = parse_ty(ty);
                 match (v, &to) {
-                    (v @ (Val::Lit(_) | Val::Lits(_)), Ty::Int(..)) => self.coerce(v, &to, line),
+                    (v @ (Val::Lit(..) | Val::Lits(..)), Ty::Int(..)) => self.coerce(v, &to, line),
                     (Val::Int { signed, t }, Ty::Int(w, s)) => Ok(Val::Int { signed: *s, t: self.terms.resize(t, *w, signed) }),
                     (Val::Bool(t), Ty::Int(w, s)) => {
                         let (one, zero) = (self.terms.bv(*w, 1), self.terms.bv(*w, 0));
@@ -2032,7 +2148,7 @@ impl<'w> Eval<'w> {
                 bound.insert(name.clone(), v.clone());
                 self.terms.bool(true)
             }
-            (Pattern::Int(n), v) => self.equal(v.clone(), Val::Lit(*n), line)?,
+            (Pattern::Int(n), v) => self.equal(v.clone(), Val::lit(*n), line)?,
             (Pattern::Bool(b), Val::Bool(t)) => if *b { *t } else { self.terms.not(*t) },
             (Pattern::Or(all), v) => {
                 let parts = all.iter().map(|p| self.fits(p, v, bound, line)).collect::<Result<Vec<_>>>()?;
@@ -2131,14 +2247,14 @@ impl<'w> Eval<'w> {
 
     fn for_loop(&mut self, var: &str, range: Val, line: u32, body: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
         let Val::Range(lo, hi, inclusive) = range else { return refuse(line, "a `for` over something other than a range") };
-        let (ty, lo, hi) = match (*lo, *hi) {
-            (Val::Lit(a), Val::Lit(b)) => (None, a, b),
+        let (ty, lo, hi, need) = match (*lo, *hi) {
+            (Val::Lit(a, x), Val::Lit(b, y)) => (None, a, b, x.max(y)),
             (a, b) => {
                 let (ty, a, b) = self.range(a, b, line)?;
                 let (Some(a), Some(b)) = (self.terms.as_bv(a), self.terms.as_bv(b)) else {
                     return refuse(line, "a `for` without an interleaving point whose range is not literal");
                 };
-                (Some(ty), i128::from(a), i128::from(b))
+                (Some(ty), i128::from(a), i128::from(b), Need::default())
             }
         };
         let hi = hi + i128::from(inclusive);
@@ -2148,8 +2264,8 @@ impl<'w> Eval<'w> {
         let (stop, skip) = (self.stop, self.skip);
         for n in lo..hi {
             let v = match &ty {
-                Some(ty) => self.coerce(Val::Lit(n), ty, line)?,
-                None => Val::Lit(n),
+                Some(ty) => self.coerce(Val::lit(n), ty, line)?,
+                None => Val::Lit(n, need),
             };
             self.when_active(line, &mut |s| {
                 s.scopes.push(BTreeMap::from([(var.to_owned(), v.clone())]));
@@ -2549,9 +2665,13 @@ impl<'w> Eval<'w> {
             let b = b + u64::from(inclusive);
             if b.saturating_sub(a) <= 256 {
                 let (path, sure) = (self.path.len(), self.sure.len());
-                let untyped = matches!(&domain, Val::Range(lo, hi, _) if matches!((&**lo, &**hi), (Val::Lit(_), Val::Lit(_))));
+                let untyped = matches!(&domain, Val::Range(lo, hi, _) if matches!((&**lo, &**hi), (Val::Lit(..), Val::Lit(..))));
+                let need = match &domain {
+                    Val::Range(lo, hi, _) => need(lo).max(need(hi)),
+                    _ => Need::default(),
+                };
                 for n in a..b {
-                    let v = if untyped { Val::Lit(i128::from(n)) } else { Val::Int { signed, t: self.terms.bv(w, n) } };
+                    let v = if untyped { Val::Lit(i128::from(n), need) } else { Val::Int { signed, t: self.terms.bv(w, n) } };
                     let hazy = self.hazy;
                     let v = self.through(all, true, |s| s.applied(var, v, body, None)).and_then(|v| self.truth(v, line));
                     let Ok(v) = v else {

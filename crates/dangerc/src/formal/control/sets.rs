@@ -440,7 +440,7 @@ impl Eval<'_> {
             (sum, []) if sum.starts_with("sum::") => self.added(&on, &parse_ty(&sum[5..]), line),
             ("is_empty", []) => {
                 let count = self.count(on, line)?;
-                self.binary("==", count, Val::Lit(0), line)
+                self.binary("==", count, Val::lit(0), line)
             }
             ("contains", [x]) => {
                 if let Val::Set { key, map, .. } = &on {
@@ -797,7 +797,7 @@ impl Eval<'_> {
             Val::Array(_) => true,
             Val::Range(lo, hi, _) => {
                 let known = |v: &Val| match v {
-                    Val::Lit(_) => true,
+                    Val::Lit(..) => true,
                     Val::Int { t, .. } => self.terms.as_bv(*t).is_some(),
                     _ => false,
                 };
@@ -855,7 +855,7 @@ impl Eval<'_> {
         let Val::Seq(seq) = of else { unreachable!() };
         let Seq::Count(of) = &**seq else { return refuse(line, format!("`{op}` on a chain")) };
         let n = match bound {
-            Val::Lit(n) => Some(*n),
+            Val::Lit(n, _) => Some(*n),
             Val::Int { t, .. } => self.terms.as_bv(*t).map(i128::from),
             _ => None,
         };

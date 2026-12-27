@@ -320,13 +320,10 @@ Where one does not hold yet, the gap is a request below.
   `prove` can start from an existing `.proof` or `--try` facts and keep the ones that still hold.
 - **List reserved names.** `me` is reserved but `danger help language` does not say so; the
   refusal is the only way to find out. Done when the language page lists every reserved name.
-- **Prove shifts of 0 among constants.** `return 4 | 7 << 8 | 0 << 16;` in a `u64` function is
-  refused as "`<<` on literals whose integer type is not written, where a step could overflow it",
-  because an untyped literal's value cannot show that `0 << 16` would overflow a narrower type.
-  rustc rejects that overflow when every operand is a constant, but the prover cannot tell a
-  constant from a literal that a branch chose (`if b { 0 } else { 0 }` merges to the same value).
-  Done when untyped literals carry the fewest bits their steps need, or whether a condition chose
-  them, so constant steps prove and chosen ones keep the rule.
+- **Type literals that only meet each other.** `(1 << 40) == 0`, whose literals nothing types,
+  is proved, but rustc makes them `i32` and rejects the shift. A step whose need exceeds what the
+  compared values show is refused, so the gap is only where the values do not fit `i32` either
+  (`formal/control/eval.rs`, `unseen`). Done when such a comparison checks the type rustc infers.
 - **Show every unproved claim in a long `prove --json`.** A caller that keeps the tail of the
   output (a 4000-character window) loses most claims' reasons. Done when `prove` prints a short
   one-line-per-claim summary after the JSON, or the JSON leads with the failures.

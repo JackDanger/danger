@@ -480,7 +480,31 @@ fn a_sum_of_untyped_literals_takes_the_type_of_its_use() {
     // 300 does not fit `a`'s type, and in it `200 + 100` overflows before it is compared.
     refused(&format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 > a;"), 4, "does not fit a 8-bit integer");
     // The result fits, but a step on the way to it does not.
-    refused(&format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 - 100 >= a;"), 4, "a step could overflow");
+    refused(&format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 - 100 >= a;"), 4, "computed by a step that does not fit a 8-bit integer");
+}
+
+/// Every step on untyped literals has to fit the type that their use gives them, and a shift has
+/// to be by less than its width, whether the operands are constants or a condition chose them.
+#[test]
+fn every_step_on_untyped_literals_fits_the_type_of_its_use() {
+    if !live_z3() {
+        return;
+    }
+    let program = |ty: &str, body: &str| format!("shared a: {ty} = 0;\nshared b: bool = false;\nproc p {{ {body} }}\n");
+    let packed = "store a = 4 | 7 << 8 | 0 << 16;";
+    proof(&format!("{}invariant packed: a == 0 || a == 1796;", program("u64", packed)));
+    refused(&format!("{}invariant packed: a == 0 || a == 1796;", program("u16", packed)), 3, "does not fit a 16-bit integer");
+    // Both branches give 0, and the shift still has to fit the type the comparison gives it.
+    let chosen = "invariant shifted: (if b { 0 } else { 0 }) << 16 <= a;";
+    proof(&format!("{}{chosen}", program("u64", "store b = true;")));
+    refused(&format!("{}{chosen}", program("u16", "store b = true;")), 4, "does not fit a 16-bit integer");
+    // `127 + 1` overflows an `i8` but not a `u8`, and an `i8` may be shifted by 7 but not by 8.
+    proof(&format!("{}invariant top: a == 0 || a == 127;", program("u8", "store a = 127 + 1 - 1;")));
+    refused(&format!("{}invariant top: a == 0 || a == 127;", program("i8", "store a = 127 + 1 - 1;")), 3, "does not fit a 8-bit integer");
+    proof(&format!("{}invariant shift: a == 0;", program("i8", "store a = 0 << 7;")));
+    refused(&format!("{}invariant shift: a == 0;", program("i8", "store a = 0 << 8;")), 3, "does not fit a 8-bit integer");
+    // A shift amount takes a type of its own, `i32` here.
+    refused(&format!("{}invariant wide: a == 0 || a == 1;", program("u64", "store a = 1 << (0 << 40);")), 3, "does not fit a 32-bit integer");
 }
 
 /// The process that sets the flag names the cell, and later the claim itself says that there is one.

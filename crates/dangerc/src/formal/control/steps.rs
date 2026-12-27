@@ -1503,7 +1503,7 @@ impl Run<'_, '_> {
             Code::Unlock(guard) => {
                 give(e, guard, false, 0)?;
                 match &guard.at {
-                    Some(at) => e.set_local(at, Val::Lit(0), 0),
+                    Some(at) => e.set_local(at, Val::lit(0), 0),
                     None => Ok(()),
                 }
             }
@@ -1541,7 +1541,7 @@ impl Run<'_, '_> {
             }
             Code::Next { var, line } => {
                 let old = e.tokens(&crate::sugar::toks(var, *line), *line)?;
-                let new = e.binary("+", old, Val::Lit(1), *line)?;
+                let new = e.binary("+", old, Val::lit(1), *line)?;
                 e.set_local(var, new, *line)
             }
         }
@@ -1589,11 +1589,7 @@ fn untyped(before: &Val, after: &Val) -> bool {
 
 fn like(e: &mut Eval<'_>, current: &Val, v: Val, line: u32) -> Result<Val> {
     match (current, v) {
-        (Val::Int { signed, t }, Val::Lit(n)) => {
-            let w = e.terms.width(*t);
-            Ok(Val::Int { signed: *signed, t: e.literal(n, w, *signed, line)? })
-        }
-        (Val::Int { signed, t }, v @ Val::Lits(_)) => {
+        (Val::Int { signed, t }, v @ (Val::Lit(..) | Val::Lits(..))) => {
             let ty = Ty::Int(e.terms.width(*t), *signed);
             e.coerce(v, &ty, line)
         }

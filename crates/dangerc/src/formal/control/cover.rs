@@ -235,7 +235,7 @@ fn word(terms: &Terms, system: &System<'_>, view: &View, e: &Expr) -> Option<Wor
                 Val::Int { signed: false, t } if terms.width(*t) == 64 => {
                     terms.as_bv(*t).map(Word::Number).or_else(|| system.params.iter().any(|p| p.0 == name).then_some(Word::Param(name)))
                 }
-                Val::Lit(n) => u64::try_from(*n).ok().map(Word::Number),
+                Val::Lit(n, _) => u64::try_from(*n).ok().map(Word::Number),
                 _ => None,
             }
         }
