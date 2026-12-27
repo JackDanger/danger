@@ -2591,7 +2591,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "TypedOp::declutter_with_session",
             "conflicting with {previous:?}.",
             "output.slice_mut(slice_info.as_ref()).assign(&input);",
-            "pub struct BaseDataShape<D, S>",
             "std::mem::transmute(Cow::Borrowed(c))",
             "<Graph<F, O>>::is_source(",
             "dyn_clone::clone_box(",
@@ -2601,28 +2600,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "anymap3::Map<dyn std::any::Any + Send>",
                 "anymap3::Map<Box<dyn std::any::Any + Send>>",
-            ),
-            (
-                "pub struct Graph<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: fmt::Debug + fmt::Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
-                "pub struct Graph<F, O>",
-            ),
-            (
-                "pub struct ModelPatch<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Display + Debug + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
-                "pub struct ModelPatch<F, O>",
-            ),
-            (
-                "pub struct SimplePlan<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Debug + Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
-                "pub struct SimplePlan<F, O>",
-            ),
-            (
-                "pub struct SimpleState<F, O>\nwhere\n    F: Fact + Clone + 'static,\n    O: Debug + Display + AsRef<dyn Op> + AsMut<dyn Op> + Clone + 'static,",
-                "pub struct SimpleState<F, O>",
-            ),
-            ("pub struct Node<F: Fact, O>", "pub struct Node<F, O>"),
-            ("pub struct Outlet<F: Fact>", "pub struct Outlet<F>"),
-            (
-                "impl<F: Fact> fmt::Debug for Outlet<F>",
-                "impl<F: fmt::Debug> fmt::Debug for Outlet<F>",
             ),
             (
                 "    pub fn new_with_options(",
@@ -2653,10 +2630,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "output.slice_mut(slice_info.as_ref()).assign(&input);",
                 "output.slice_mut(slice_info).assign(&input);",
-            ),
-            (
-                "pub struct BaseDataShape<D, S>\nwhere\n    D: DimLike,\n    S: AsRef<[D]> + fmt::Debug,",
-                "pub struct BaseDataShape<D, S>",
             ),
             (
                 "std::mem::transmute(Cow::Borrowed(c))",
