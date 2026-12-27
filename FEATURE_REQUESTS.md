@@ -97,9 +97,6 @@ Where one does not hold yet, the gap is a request below.
   examples, with its claims removed, gets a line that closes it.
 - **Audit in `danger test` without `rustc`.** A new small model pays about 0.5 CPU-seconds for it,
   nearly all of it the build of the broken programs. The interpreter asked for above would serve both.
-- **Read `shared` state in a macro of `aux` code with the MIR explorer.** `aux { assert!(x == 1); }` on a
-  `shared x` stops it with "nothing named `x` is in scope", but the local checker accepts it. Done when
-  the test `mir_agrees` has no program without an answer for that reason.
 - **Let more passes of the MIR explorer stand.** `danger` refuses each one, as no released toolchain has
   passed the comparison in `crates/dangerc/tests/mir_agrees.rs`. After that, `crates/dangerc/src/covered.rs`
   lists what stands: not functions, monitors, `lemma`, other types than `u8`, liveness or `fetch` beside a lock
@@ -112,10 +109,6 @@ Where one does not hold yet, the gap is a request below.
 - **Read claims about messages in the MIR explorer.** `sent(..)`, `received(..)`, `waiting(..)` and
   `forall M in sent` stop the lowering with "expected another token", so `examples/two_phase_commit.dg`
   and `examples/termination.dg` get no verdict from `--explorer mir`. Done when both do.
-- **Check a companion model on the default path.** With a toolchain configured, `danger test` in
-  `examples/cargo_companion` fails with "nothing named `handoff` is in scope", as no Rust file imports
-  the model. It passes with `--explorer local`. Done when a model that the crate does not reach goes to
-  the local checker, and the output says so.
 - **Follow a local through `&mut` in the MIR explorer.** Only a `let` at the top of a process and plain
   assignments record a local, so `unseen.rs` refuses a pass of a claim whose local changes otherwise.
   Done when such a claim gets a verdict.
