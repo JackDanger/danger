@@ -42,9 +42,9 @@ Where one does not hold yet, the gap is a request below.
 - **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1 s after an edit. Of
   that 40 ms is `rustc` reading the generated Rust, and the rest its code generation and the linker. Generate
   less Rust, link faster, or build with the fast back end.
-- **Audit without the optimizer.** `danger audit` builds its checker optimized whatever the size of the
-  model, about 3.5 CPU-seconds after an edit. `danger check` in a Cargo package does too. Done when both use
-  `search::Checker` and the precompiled explorer of `quick.rs`.
+- **Audit without the optimizer.** `danger audit` builds an optimized checker for the breaks that its
+  unoptimized one leaves open, about 1 s after an edit. Done when it goes on with the first one while that is
+  sooner, as `search::Checker` does.
 
 ### Release build
 

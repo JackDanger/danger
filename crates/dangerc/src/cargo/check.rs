@@ -160,8 +160,7 @@ pub(crate) fn check(
             return Ok(output);
         };
         let (source, id) = plan.as_ref().map_err(Clone::clone)?;
-        let (binary, _) = batch.binary(id, source)?;
-        let checker = crate::search::Checker::ready(source, binary);
+        let (checker, _) = batch.checker(id, source)?;
         let (case, show) = (Case::selected(request), crate::search::Show::Nothing);
         match analysis.as_ref().filter(|a| a.proves()) {
             Some(proof) => crate::search::with_proof(&checker, request, &case, show, true, || Ok(proof.answers(Some(models::label(name))))),

@@ -15,7 +15,7 @@ impl Dir {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).current_dir(&self.0).env("DANGER_TARGET_DIR", self.0.join("cache")).args(args).output().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_danger")).current_dir(&self.0).env("DANGER_TARGET_DIR", self.0.join("cache")).env_remove("DANGER_SHARED_DIR").args(args).output().unwrap();
         (out.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
@@ -51,7 +51,7 @@ fn a_small_model_never_waits_for_the_optimizer() {
     let dir = Dir::new("small", &counters(3));
     let (code, text) = dir.run(&["check", "m.dg"]);
     assert_eq!(code, 0, "{text}");
-    assert!(dir.built("quick") && !dir.built("release"), "{text}");
+    assert!(dir.built("quick") && !dir.built("fast"), "{text}");
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn a_large_model_is_explored_to_its_end() {
     let dir = Dir::new("large", &counters(600));
     let (code, text) = dir.run(&["check", "m.dg"]);
     assert_eq!(code, 0, "{text}");
-    assert!(states(&text) > 300_000 && dir.built("release"), "{text}");
+    assert!(states(&text) > 300_000 && dir.built("fast"), "{text}");
     let (code, again) = dir.run(&["check", "m.dg"]);
     assert_eq!((code, states(&again)), (0, states(&text)), "{again}");
     let (code, text) = dir.run(&["check", "m.dg", "--max-states", "30"]);
@@ -72,7 +72,7 @@ fn a_search_past_a_failure_goes_as_far_as_the_optimized_one_would() {
     let dir = Dir::new("past", &source);
     let (code, text) = dir.run(&["check", "m.dg"]);
     assert_eq!(code, 1, "{text}");
-    assert!(dir.built("release") && text.contains("searched on past the failure to 479558 states"), "{text}");
+    assert!(dir.built("fast") && text.contains("searched on past the failure to 479558 states"), "{text}");
 }
 
 #[test]
@@ -125,12 +125,12 @@ fn a_checker_follows_its_source_there_and_back() {
 fn a_damaged_runtime_library_is_built_again() {
     let dir = Dir::new("damaged", &counters(3));
     assert_eq!(dir.run(&["check", "m.dg"]).0, 0);
-    let quick = dir.0.join("cache/danger-build/quick");
+    let quick = dir.0.join("cache/shared");
     let runtime = fs::read_dir(&quick).unwrap().flatten().find(|d| d.file_name().to_string_lossy().starts_with("runtime-")).unwrap();
     fs::write(runtime.path().join("libdanger_rt.rlib"), "not a library").unwrap();
     fs::write(dir.0.join("m.dg"), counters(4)).unwrap();
     let (code, text) = dir.run(&["check", "m.dg"]);
-    assert!(code == 0 && dir.built("quick") && !dir.built("release"), "{text}");
+    assert!(code == 0 && dir.built("quick") && !dir.built("fast"), "{text}");
 }
 
 #[test]

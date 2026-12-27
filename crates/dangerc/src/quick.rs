@@ -1,7 +1,8 @@
 //! Builds a checker in the time that `rustc` takes for the model alone.
 //!
-//! The explorer is compiled once, optimized, into a library beside the checkers. A checker then holds
-//! the unoptimized model and a table that the explorer calls it through. Nothing here is an error to
+//! The runtime is compiled once, optimized, into a library that every checker links to. It holds an
+//! explorer of its own, so that a [`Made::Draft`] is only the unoptimized model and a table that the
+//! explorer calls it through. Nothing here is an error to
 //! the user: whatever fails and has no line in the `.dg` file is built again with Cargo, which says
 //! what is wrong.
 
@@ -12,14 +13,26 @@ use std::time::Duration;
 
 use crate::cli::toolchain::sha256_bytes;
 
-/// Selects the precompiled explorer in a generated checker.
-const CFG: &str = "danger_quick";
 /// What rustc says of a library that another rustc built.
 const OTHER_COMPILER: [&str; 4] = ["E0460", "E0463", "E0514", "E0786"];
 /// How long a checker of older text is kept, for an edit that is taken back.
 const KEPT: Duration = Duration::from_secs(600);
 
+/// How well a checker is compiled. What it answers is the same.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Made {
+    /// Unoptimized, with the explorer that the runtime holds.
+    Draft,
+    /// Unoptimized, with an explorer of its own.
+    Plain,
+    /// Optimized, with an explorer of its own. Takes several times longer to build.
+    Fast,
+}
+
 pub(crate) struct Quick<'a> {
+    pub made: Made,
+    /// Where the runtime library is kept.
+    pub shared: &'a Path,
     /// The runtime crate.
     pub runtime: &'a Path,
     /// Where checkers are built.
@@ -53,10 +66,11 @@ impl Quick<'_> {
 
     fn checker(&self) -> Option<Built> {
         let text = std::fs::read_to_string(self.source).ok()?;
-        let runtime = Runtime::of(self.runtime, self.target)?;
+        let runtime = Runtime::of(self.runtime, self.shared)?;
         // The name says all that went into the file, so two commands never disagree about it.
-        let key = sha256_bytes(format!("{}\n{}\n{text}", runtime.library.display(), self.variants.join("\n")).as_bytes());
-        let dir = self.target.join("quick");
+        let options = self.options();
+        let key = sha256_bytes(format!("{}\n{options:?}\n{}\n{text}", runtime.library.display(), self.variants.join("\n")).as_bytes());
+        let dir = self.dir();
         let binary = dir.join(format!("{}-{}{}", self.name, &key[..16], std::env::consts::EXE_SUFFIX));
         let whole = crate::native_cache::says_all(&text);
         if whole && binary.is_file() {
@@ -80,16 +94,28 @@ impl Quick<'_> {
         Some(Built::Checker(binary, said))
     }
 
+    fn dir(&self) -> PathBuf {
+        self.target.join(if self.made == Made::Fast { "fast" } else { "quick" })
+    }
+
+    fn options(&self) -> &'static [&'static str] {
+        match self.made {
+            Made::Draft => &["--cfg", "danger_quick"],
+            Made::Plain => &[],
+            Made::Fast => &["-C", "opt-level=3"],
+        }
+    }
+
     /// The compiler's messages about `source`, as JSON.
     pub(crate) fn messages(&self, source: &Path) -> Option<Output> {
-        let runtime = Runtime::of(self.runtime, self.target)?;
-        let own = Own::new(&self.target.join("quick"))?;
+        let runtime = Runtime::of(self.runtime, self.shared)?;
+        let own = Own::new(&self.dir())?;
         self.rustc(&runtime, source).args(["--error-format=json", "--emit=metadata", "-o"]).arg(own.0.join("checker")).output().ok()
     }
 
     fn rustc(&self, runtime: &Runtime, source: &Path) -> Command {
         let mut rustc = Command::new(&runtime.compiler);
-        rustc.args(["--edition", "2021", "--crate-name", "checker", "-C", "overflow-checks=on", "-C", "debug-assertions=off", "--cfg", CFG]);
+        rustc.args(["--edition", "2021", "--crate-name", "checker", "-C", "overflow-checks=on", "-C", "debug-assertions=off"]).args(self.options());
         for v in self.variants {
             rustc.arg("--cfg").arg(format!("feature=\"{v}\""));
         }
@@ -134,10 +160,9 @@ impl Drop for Own {
 
 impl Runtime {
     /// The library of this source and this choice of compiler, built if there is none.
-    fn of(source: &Path, target: &Path) -> Option<Runtime> {
-        let dir = target.join("quick");
-        let compiler = crate::compiler::real(&dir);
-        let library = dir.join(format!("runtime-{}", key(source, &compiler)?)).join("libdanger_rt.rlib");
+    fn of(source: &Path, shared: &Path) -> Option<Runtime> {
+        let compiler = crate::compiler::real(shared);
+        let library = shared.join(format!("runtime-{}", key(source, &compiler)?)).join("libdanger_rt.rlib");
         let runtime = Runtime { library, compiler };
         if !runtime.library.is_file() {
             runtime.compile(source)?;
@@ -190,4 +215,25 @@ fn key(runtime: &Path, compiler: &Path) -> Option<String> {
     }
     add(compiler.as_os_str().as_encoded_bytes());
     Some(sha256_bytes(&all)[..16].to_owned())
+}
+
+/// Builds these checkers side by side. None in place of any that only Cargo can build or explain.
+pub(crate) fn all(quick: &[Quick<'_>]) -> Vec<Option<(PathBuf, String)>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<std::sync::OnceLock<Option<(PathBuf, String)>>> = quick.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let work = || {
+        while let Some((k, one)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|k| Some((k, quick.get(k)?))) {
+            let _ = done[k].set(match one.build() {
+                Built::Checker(binary, said) => Some((binary, said)),
+                Built::Refused(_) | Built::Unknown => None,
+            });
+        }
+    };
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(quick.len());
+    // Otherwise each worker would build the runtime.
+    if let Some(first) = quick.first() {
+        let _ = Runtime::of(first.runtime, first.shared);
+    }
+    std::thread::scope(|scope| (0..workers).for_each(|_| drop(scope.spawn(work))));
+    done.into_iter().map(|d| d.into_inner().flatten()).collect()
 }

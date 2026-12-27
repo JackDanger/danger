@@ -2642,7 +2642,8 @@ exec "$real_cargo" "$@"
     fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
     let mut paths = vec![p.0.join("tools")];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let run = |command: &str| {
+    // Cargo is needed only to say what is wrong with a checker.
+    let run = |command: &str, cargo: &str| {
         let log = p.0.join("calls");
         fs::write(&log, "").unwrap();
         let out = p
@@ -2653,11 +2654,11 @@ exec "$real_cargo" "$@"
             .args([command, "--json"])
             .output()
             .unwrap();
-        assert_eq!(fs::read_to_string(log).unwrap(), "build\n", "{out:?}");
+        assert_eq!(fs::read_to_string(log).unwrap(), cargo, "{out:?}");
         out
     };
     for command in ["check", "test", "check"] {
-        let result = stdout(run(command));
+        let result = stdout(run(command, ""));
         let count = if command == "test" { 8 } else { 2 };
         assert!(
             result.contains(&format!(r#""passed":{count},"failed":0"#)),
@@ -2670,7 +2671,7 @@ exec "$real_cargo" "$@"
         "src/in/count.dg",
         &format!("fn invalid() -> usize {{ false }}\n{counter}"),
     );
-    let failure = run("check");
+    let failure = run("check", "build\n");
     assert_eq!(failure.status.code(), Some(4), "{failure:?}");
     let json = String::from_utf8(failure.stdout).unwrap();
     assert!(
@@ -2680,7 +2681,7 @@ exec "$real_cargo" "$@"
         "{json}"
     );
     p.file("src/in/count.dg", counter);
-    assert!(stdout(run("check")).contains(r#""passed":2"#));
+    assert!(stdout(run("check", "")).contains(r#""passed":2"#));
     assert!(!p.0.join("Cargo.lock").exists() && !p.0.join("target").exists());
 }
 

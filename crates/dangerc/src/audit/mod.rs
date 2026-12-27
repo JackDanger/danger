@@ -14,7 +14,7 @@ use std::time::Instant;
 use crate::ast::{Expectation, Only, Program, Property, StmtKind, Temporal, Tokens, Verdict};
 use crate::lexer::render;
 use crate::sema::{self, free_identifiers};
-use crate::{helpers, lexer, located, parser, write_if_changed, Source, CHECKER_PROFILE};
+use crate::{helpers, lexer, located, parser, quick, write_if_changed, Source, CHECKER_PROFILE};
 use breaks::Break;
 
 /// How a broken program differs from the original, step by step.
@@ -388,15 +388,21 @@ fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<
 }
 
 fn compiled(source: &Source, variants: &[String], checker: &str, build: Build) -> Result<PathBuf, String> {
-    let quick = build == Build::Quick;
-    let dir = source.crate_dir.join(if quick { "audit-quick" } else { "audit" });
+    let plain = build == Build::Quick;
+    let dir = source.crate_dir.join(if plain { "audit-quick" } else { "audit" });
     let src = dir.join("src");
     std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
-    let bin = format!("{}-{}-audit{}", source.stem, source.key, if quick { "-quick" } else { "" });
+    let bin = format!("{}-{}-audit{}", source.stem, source.key, if plain { "-quick" } else { "" });
     let package = source.checker_package(&format!("dg_{}_audit", source.stem), &bin);
-    write_if_changed(&dir.join("Cargo.toml"), &format!("{package}[workspace]\n\n{}", if quick { QUICK_PROFILE } else { CHECKER_PROFILE }))?;
+    write_if_changed(&dir.join("Cargo.toml"), &format!("{package}[workspace]\n\n{}", if plain { QUICK_PROFILE } else { CHECKER_PROFILE }))?;
     write_if_changed(&src.join("check.rs"), checker)?;
     let target = source.home.work.join("danger-build");
+    let (runtime, shared, text) = (source.home.runtime(), source.home.shared(), src.join("check.rs"));
+    let made = if plain { quick::Made::Plain } else { quick::Made::Fast };
+    let direct = quick::Quick { made, runtime: &runtime, shared: &shared, target: &target, source: &text, name: &bin, variants };
+    if let quick::Built::Checker(binary, _) = direct.build() {
+        return Ok(binary);
+    }
     let mut cargo = Command::new("cargo");
     cargo.args(["build", "--release", "--quiet", "--bin", &bin, "--manifest-path"]).arg(dir.join("Cargo.toml")).env("CARGO_TARGET_DIR", &target);
     if !variants.is_empty() {

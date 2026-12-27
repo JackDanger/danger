@@ -154,11 +154,11 @@ fn local_package(
             let label = cargo::models::label(&module);
             let mut weak = false;
             for (case, id) in checks {
-                let (binary, is_weak) = batch.binary(&id, &source)?;
+                let (checker, is_weak) = batch.checker(&id, &source)?;
                 weak |= is_weak;
                 let started = Instant::now();
                 let progress = report.checking(&case);
-                let output = local_check(&Checker::ready(&source, binary), inv, &case, progress.0)?;
+                let output = local_check(&checker, inv, &case, progress.0)?;
                 drop(progress);
                 report.record(Some(label), &case, output, started.elapsed());
             }

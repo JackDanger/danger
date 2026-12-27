@@ -126,17 +126,26 @@ pub(crate) struct Checker<'s> {
     variants: Vec<String>,
     quick: OnceCell<PathBuf>,
     optimized: OnceCell<PathBuf>,
+    /// Builds the optimized checker of a model that this source did not generate last.
+    maker: Option<Maker<'s>>,
 }
+
+type Maker<'s> = Box<dyn Fn() -> Result<PathBuf, String> + 's>;
 
 impl<'s> Checker<'s> {
     /// The checker of what `source` last generated.
     pub(crate) fn new(source: &'s Source, variants: &[String]) -> Self {
-        Checker { source, variants: variants.to_vec(), quick: OnceCell::new(), optimized: OnceCell::new() }
+        Checker { source, variants: variants.to_vec(), quick: OnceCell::new(), optimized: OnceCell::new(), maker: None }
     }
 
     /// One that is already built.
     pub(crate) fn ready(source: &'s Source, binary: &Path) -> Self {
-        Checker { source, variants: Vec::new(), quick: OnceCell::new(), optimized: OnceCell::from(binary.to_owned()) }
+        Checker { source, variants: Vec::new(), quick: OnceCell::new(), optimized: OnceCell::from(binary.to_owned()), maker: None }
+    }
+
+    /// One whose unoptimized checker is already built. `maker` builds the optimized one.
+    pub(crate) fn drafted(source: &'s Source, variants: &[String], draft: &Path, maker: Maker<'s>) -> Self {
+        Checker { source, variants: variants.to_vec(), quick: OnceCell::from(draft.to_owned()), optimized: OnceCell::new(), maker: Some(maker) }
     }
 
     /// Explores one case, with at most `limit` states if there is one.
@@ -146,6 +155,7 @@ impl<'s> Checker<'s> {
                 return Ok(output);
             }
             // Only a hint, so a cache that cannot be written costs time and nothing else.
+            let _ = std::fs::create_dir_all(&self.source.crate_dir);
             let _ = std::fs::write(self.long(case), "");
         }
         let binary = self.built(Tier::Optimized)?;
@@ -161,7 +171,11 @@ impl<'s> Checker<'s> {
     fn built(&self, tier: Tier) -> Result<&Path, String> {
         let cell = if tier == Tier::Quick { &self.quick } else { &self.optimized };
         if cell.get().is_none() {
-            let _ = cell.set(self.source.build_checker(&self.variants, tier)?);
+            let made = match &self.maker {
+                Some(make) if tier == Tier::Optimized => make()?,
+                _ => self.source.build_checker(&self.variants, tier)?,
+            };
+            let _ = cell.set(made);
         }
         Ok(cell.get().expect("it was just built"))
     }

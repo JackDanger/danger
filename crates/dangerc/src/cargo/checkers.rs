@@ -2,6 +2,8 @@
 //! its own package so Cargo cannot unify features across different checks.
 //! Atomicity and specs are runtime options, so they share one executable.
 use super::json::Json;
+use crate::quick::{Built, Made, Quick};
+use crate::search::Checker;
 use crate::{home, write_if_changed, Home, Invocation, Source, CHECKER_PROFILE};
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -13,6 +15,8 @@ use std::time::Instant;
 pub(crate) struct Batch {
     root: PathBuf,
     target: PathBuf,
+    runtime: PathBuf,
+    shared: PathBuf,
     jobs: BTreeMap<String, Job>,
     // Keep the workspace, generated sources and outputs stable until the
     // last replay has exited, including concurrent check/test invocations.
@@ -22,12 +26,16 @@ pub(crate) struct Batch {
 struct Job {
     features: Vec<String>,
     weak: bool,
+    /// Quick to build, and slow to explore.
+    draft: Option<PathBuf>,
+    /// Optimized by Cargo.
     binary: Option<PathBuf>,
 }
 
 impl Batch {
     pub fn new(manifest: &Path) -> Result<Self, String> {
-        let work = Home::find()?.work;
+        let home = Home::find()?;
+        let (runtime, shared, work) = (home.runtime(), home.shared(), home.work);
         let root = work
             .join("danger-checkers")
             .join(home::source_key(manifest));
@@ -35,6 +43,8 @@ impl Batch {
         Ok(Self {
             root,
             target: work.join("danger-build"),
+            runtime,
+            shared,
             jobs: BTreeMap::new(),
             _lock: lock,
         })
@@ -67,20 +77,58 @@ impl Batch {
             Job {
                 features,
                 weak: generated.weak,
+                draft: None,
                 binary: None,
             },
         );
         Ok(id)
     }
 
+    /// A checker that is quick to build for each model. Cargo builds any that rustc alone cannot, and
+    /// says what is wrong with it.
     pub fn build(&mut self, inv: &Invocation) -> Result<(), String> {
-        if self.jobs.is_empty() {
+        let sources: Vec<PathBuf> = self.jobs.keys().map(|id| self.source(id)).collect();
+        let started = Instant::now();
+        let quick: Vec<Quick> = self.jobs.iter().zip(&sources).map(|((id, job), source)| self.quick(id, job, source, Made::Draft)).collect();
+        let built = crate::quick::all(&quick);
+        let count = built.iter().flatten().count();
+        for ((id, job), built) in self.jobs.iter_mut().zip(built) {
+            if let Some((binary, said)) = built {
+                eprint!("{said}");
+                job.draft = Some(crate::checker_cache::executable(&self.root.join(id), binary));
+            }
+        }
+        if inv.verbose && count > 0 {
+            eprintln!("danger: checker build (rustc, {count} targets) {:.2} s", started.elapsed().as_secs_f64());
+        }
+        self.with_cargo(inv)
+    }
+
+    fn source(&self, id: &str) -> PathBuf {
+        self.root.join(id).join("src").join("check.rs")
+    }
+
+    fn quick<'a>(&'a self, id: &'a str, job: &'a Job, source: &'a Path, made: Made) -> Quick<'a> {
+        Quick { made, runtime: &self.runtime, shared: &self.shared, target: &self.target, source, name: id, variants: &job.features }
+    }
+
+    /// The checker of one model for a long search.
+    fn optimized(&self, id: &str) -> Option<PathBuf> {
+        let (job, source) = (&self.jobs[id], self.source(id));
+        match self.quick(id, job, &source, Made::Fast).build() {
+            Built::Checker(binary, _) => Some(binary),
+            Built::Refused(_) | Built::Unknown => None,
+        }
+    }
+
+    fn with_cargo(&mut self, inv: &Invocation) -> Result<(), String> {
+        let missing: Vec<String> = self.jobs.iter().filter(|(_, job)| job.draft.is_none()).map(|(id, _)| id.clone()).collect();
+        if missing.is_empty() {
             return Ok(());
         }
         // Explicit membership excludes stale or deleted models in the cache.
-        let members = self
-            .jobs
-            .keys()
+        let members = missing
+            .iter()
             .map(|id| format!("\"{id}\""))
             .collect::<Vec<_>>()
             .join(",");
@@ -103,13 +151,13 @@ impl Batch {
             ])
             .arg(&manifest)
             .env("CARGO_TARGET_DIR", &self.target);
-        for (id, job) in &self.jobs {
+        for (id, job) in self.jobs.iter().filter(|(_, job)| job.draft.is_none()) {
             for feature in &job.features {
                 cargo.arg("--features").arg(format!("{id}/{feature}"));
             }
         }
         let started = Instant::now();
-        let count = self.jobs.len();
+        let count = missing.len();
         let progress = crate::cli::report::Progress(
             !inv.json
                 && !inv.verbose
@@ -154,7 +202,7 @@ impl Batch {
                 }
             }
         }
-        if !out.status.success() && self.jobs.values().all(|j| j.binary.is_some()) {
+        if !out.status.success() && self.jobs.values().all(|j| j.binary.is_some() || j.draft.is_some()) {
             return Err(format!(
                 "Cargo failed after building local checkers ({}).",
                 out.status
@@ -163,12 +211,17 @@ impl Batch {
         Ok(())
     }
 
-    pub fn binary(&self, id: &str, source: &Source) -> Result<(&Path, bool), String> {
+    /// The checker of one model, and whether the model has an ordering weaker than `seqcst`.
+    pub fn checker<'s>(&'s self, id: &'s str, source: &'s Source) -> Result<(Checker<'s>, bool), String> {
         let job = &self.jobs[id];
-        let binary = job
-            .binary
-            .as_deref()
-            .ok_or_else(|| source.checker_error(&self.root.join(id)))?;
-        Ok((binary, job.weak))
+        let checker = match (&job.binary, &job.draft) {
+            (Some(binary), _) => Checker::ready(source, binary),
+            (None, Some(draft)) => {
+                let failed = move || source.checker_error(&self.root.join(id));
+                Checker::drafted(source, &job.features, draft, Box::new(move || self.optimized(id).ok_or_else(failed)))
+            }
+            (None, None) => return Err(source.checker_error(&self.root.join(id))),
+        };
+        Ok((checker, job.weak))
     }
 }

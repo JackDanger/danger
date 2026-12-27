@@ -462,7 +462,7 @@ impl Source {
             let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
             self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{draft}{suffix}", self.stem, backend.name()))
         });
-        let rustc = if backend == Backend::Rustc { compiler::real(&self.home.work.join("danger-build")) } else { PathBuf::from("rustc") };
+        let rustc = if backend == Backend::Rustc { compiler::real(&self.home.shared()) } else { PathBuf::from("rustc") };
         let build = backend::Build {
             source: &self.native_source(),
             project_root: None,
@@ -560,30 +560,29 @@ impl Source {
         let target_dir = self.home.work.join("danger-build");
         let bin = format!("{}-{}-check", self.stem, self.key);
         let started = Instant::now();
-        if tier == Tier::Quick {
-            let (runtime, source) = (self.home.runtime(), self.crate_dir.join("src").join("check.rs"));
-            let quick = quick::Quick { runtime: &runtime, target: &target_dir, source: &source, name: &bin, variants };
-            match quick.build() {
-                quick::Built::Checker(binary, said) => {
-                    eprint!("{said}");
-                    if self.show_timings {
-                        eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
-                    }
-                    return Ok(checker_cache::executable(&self.crate_dir, binary));
+        let (runtime, shared, source) = (self.home.runtime(), self.home.shared(), self.crate_dir.join("src").join("check.rs"));
+        let made = if tier == Tier::Quick { quick::Made::Draft } else { quick::Made::Fast };
+        let quick = quick::Quick { made, runtime: &runtime, shared: &shared, target: &target_dir, source: &source, name: &bin, variants };
+        match quick.build() {
+            quick::Built::Checker(binary, said) => {
+                eprint!("{said}");
+                if self.show_timings {
+                    eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
                 }
-                quick::Built::Refused(said) => {
-                    let marked = self.crate_dir.join("src").join("marked.rs");
-                    let explained = self.marked(None, false).ok().and_then(|generated| {
-                        write_if_changed(&marked, &generated.checker).ok()?;
-                        let output = quick.messages(&marked)?;
-                        diagnose::explain(&self.display, &self.text, &generated.checker, &String::from_utf8_lossy(&output.stderr), &said)
-                    });
-                    if let Some(explained) = explained {
-                        return Err(explained);
-                    }
-                }
-                quick::Built::Unknown => {}
+                return Ok(checker_cache::executable(&self.crate_dir, binary));
             }
+            quick::Built::Refused(said) => {
+                let marked = self.crate_dir.join("src").join("marked.rs");
+                let explained = self.marked(None, false).ok().and_then(|generated| {
+                    write_if_changed(&marked, &generated.checker).ok()?;
+                    let output = quick.messages(&marked)?;
+                    diagnose::explain(&self.display, &self.text, &generated.checker, &String::from_utf8_lossy(&output.stderr), &said)
+                });
+                if let Some(explained) = explained {
+                    return Err(explained);
+                }
+            }
+            quick::Built::Unknown => {}
         }
         let build = |format: &str| {
             let mut cargo = Command::new("cargo");
@@ -896,7 +895,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     let base = home.work.join("danger-build/bin").join(home::source_key(&direct.source));
     let slow = base.join("slow");
     let draft = wanted_at_once(invocation, backend) && !slow.exists();
-    let rustc = if backend == Backend::Rustc { compiler::real(&home.work.join("danger-build")) } else { PathBuf::from("rustc") };
+    let rustc = if backend == Backend::Rustc { compiler::real(&home.shared()) } else { PathBuf::from("rustc") };
     let output = invocation.output.clone().unwrap_or_else(|| {
         let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
         let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
