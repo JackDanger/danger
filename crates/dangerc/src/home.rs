@@ -206,10 +206,10 @@ mod tests {
         let member_manifest = member.join("Cargo.toml").canonicalize().unwrap();
         // Exercise both branches even when the test runner sets a shared target.
         // Changing the process environment would race other tests.
-        let expected_target = root.canonicalize().unwrap().join("target");
+        let expected_target = crate::cargo::target_directory(&root.join("Cargo.toml")).unwrap();
         {
             let (cache, _lock) = project_cache_in(&member_manifest, None).unwrap();
-            assert_eq!(cache, expected_target.join("danger-cargo"));
+            assert_eq!(cache, expected_target.canonicalize().unwrap().join("danger-cargo"));
         }
         {
             let shared = root.join("custom");
