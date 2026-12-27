@@ -529,7 +529,7 @@ impl Search<'_, '_> {
                 pool.extend(builtin::exclusion(system));
                 self.walk(FEW, &mut failures)?;
                 #[cfg(test)]
-                if super::BLIND.load(std::sync::atomic::Ordering::Relaxed) {
+                if super::is_blind() {
                     failures.clear();
                 }
                 self.unrefuted(&mut pool)?;
@@ -540,7 +540,7 @@ impl Search<'_, '_> {
                 pool.retain(|f| messages::obvious(system, &self.terms, f));
                 self.walk(FEW, &mut failures)?;
                 #[cfg(test)]
-                if super::BLIND.load(std::sync::atomic::Ordering::Relaxed) {
+                if super::is_blind() {
                     failures.clear();
                 }
                 self.unrefuted(&mut pool)?;
@@ -560,7 +560,7 @@ impl Search<'_, '_> {
             Source::Search => {
                 self.walk(MANY, &mut failures)?;
                 #[cfg(test)]
-                if super::BLIND.load(std::sync::atomic::Ordering::Relaxed) {
+                if super::is_blind() {
                     failures.clear();
                 }
                 if (0..self.goals.len()).any(|g| !self.goals[g].helper && !failures.contains_key(&g)) { self.directed(overflow, &failures)? } else { Vec::new() }

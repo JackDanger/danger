@@ -400,7 +400,6 @@ mod tests {
     /// Unsat cores must still be available after a reset.
     #[test]
     fn a_reset_solver_still_gives_unsat_cores() {
-        let _alone = super::super::together();
         let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
         let Ok(mut z3) = Solver::start(meter.guard()) else { return };
         z3.send("(declare-const a (_ BitVec 8))\n(assert (= a #x01))\n").unwrap();
@@ -417,7 +416,6 @@ mod tests {
     /// depend on which worker asked what. Kept answers would hide it, so these are asked directly.
     #[test]
     fn nothing_outlasts_a_reset() {
-        let _together = super::super::together();
         let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
         let words = |salt: u32| (0..6).map(|n| format!("(declare-const w{n} (_ BitVec 32))\n(assert (bvult (bvmul w{n} #x0000000{}) (bvadd w{} #x{salt:08x})))\n", n + 3, n / 2)).collect::<String>();
         let salt = std::process::id();
@@ -499,7 +497,6 @@ mod tests {
     #[test]
     fn the_integers_never_rule_out_what_the_words_allow() {
         let setting = |name: &str, default: u64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
-        let _alone = super::super::together();
         let mut meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
         let Ok(mut z3) = Solver::start(meter.guard()) else { return };
         let count = setting("DANGER_SOUNDNESS_WORDS", 300);

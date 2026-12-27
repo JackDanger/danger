@@ -1116,28 +1116,13 @@ pub(crate) fn prove_command(args: &[std::ffi::OsString]) -> Result<std::process:
     command::run(args)
 }
 
-#[cfg(test)]
-static SIGHT: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-/// For a test that sets [`BLIND`], which every other proof of the process would see.
-#[cfg(test)]
-pub(super) fn alone() -> std::sync::RwLockWriteGuard<'static, ()> {
-    SIGHT.write().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// For any other test that proves something.
-#[cfg(test)]
-pub(super) fn together() -> std::sync::RwLockReadGuard<'static, ()> {
-    SIGHT.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Whether the induction accepts a claim when no small run may refute it first.
 #[cfg(test)]
 pub(super) fn proves_blind(program: &Program, budget: u64) -> bool {
-    BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+    let blind = blind(true);
     let job = Job { search: Effort::Quick, ..Job::new("test", program, &[], budget) };
     let proved = prove(&job).is_ok_and(|r| r.proved);
-    BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+    drop(blind);
     proved
 }
 
@@ -1178,10 +1163,34 @@ pub(super) fn helped(program: &Program, budget: u64, facts: &[String], search: b
     })
 }
 
-/// Whether to go on with claims that a run breaks. Runs would hide a wrong proof of one, so a test
-/// of the proofs alone sets it, while it holds [`alone`].
 #[cfg(test)]
-pub(super) static BLIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static BLIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the proofs of this thread go on with claims that a run breaks. [`infer::run`] asks on
+/// the thread that called [`prove`].
+#[cfg(test)]
+fn is_blind() -> bool {
+    BLIND.get()
+}
+
+/// Until it is dropped, the proofs of this thread go on with claims that a run breaks. Runs would
+/// hide a wrong proof of one, so a test of the proofs alone holds it.
+#[cfg(test)]
+pub(super) struct Blind(bool);
+
+#[cfg(test)]
+pub(super) fn blind(on: bool) -> Blind {
+    Blind(BLIND.replace(on))
+}
+
+#[cfg(test)]
+impl Drop for Blind {
+    fn drop(&mut self) {
+        BLIND.set(self.0);
+    }
+}
 
 /// The claims that are proved, with whether each proof covers runs whose arithmetic wraps, and
 /// whether the engine refused some of the program because it says `what`.

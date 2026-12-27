@@ -78,7 +78,6 @@ fn sweep(name: &str, count: u64, workers: usize, proves: impl Fn(&crate::ast::Pr
 /// refute most of them first. A few that hold say whether the engine proves anything at all.
 #[test]
 fn message_proofs_hold_in_every_run() {
-    let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_MESSAGES", 48);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 2_000_000);
@@ -114,7 +113,6 @@ fn scalar_proofs_hold_in_every_run() {
 
 #[test]
 fn control_proofs_hold_in_every_run() {
-    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_CONTROL", 30);
     let accepted = sweep("control", count, 2, |program| control::proves(program, 60_000_000));
     assert!(accepted * 20 > count, "too few proofs to mean anything: {accepted} of {count}");
@@ -124,7 +122,6 @@ fn control_proofs_hold_in_every_run() {
 /// the claim lists.
 #[test]
 fn proved_claims_hold_in_every_run_they_cover() {
-    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_CLAIMS", 20);
     let accepted = sweep("control", count, 2, |program| {
         let answers = claims::answers(&inductive("random", program, &[]), program, &[]);
@@ -147,7 +144,6 @@ fn proved_claims_hold_in_every_run_they_cover() {
 /// every fact that the engine calls proved must then hold in every run.
 #[test]
 fn facts_of_unknown_worth_prove_nothing_false() {
-    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_FACTS", 40);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (mut claims, mut facts, mut lies, mut borrowed) = (0, 0, 0, Vec::new());
@@ -185,7 +181,6 @@ fn facts_of_unknown_worth_prove_nothing_false() {
 /// another program. Every claim and every fact that the engine calls proved must hold in every run.
 #[test]
 fn facts_about_messages_prove_nothing_false() {
-    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_TOLD", 10);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 40_000_000);
@@ -223,7 +218,6 @@ fn facts_about_messages_prove_nothing_false() {
 /// for every number of processes that the proof covers.
 #[test]
 fn counts_hold_for_every_number_of_processes() {
-    let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_COUNTS", 40);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (mut proved, mut false_claims, mut near) = (0, 0, 0);
@@ -231,9 +225,9 @@ fn counts_hold_for_every_number_of_processes() {
         let protocol = counting::Protocol::random(&mut Rng::new(seed));
         let source = protocol.source();
         let texts: Vec<String> = protocol.claims.iter().map(|c| c.0.clone()).collect();
-        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let blind = control::blind(seed % 4 != 0);
         let pinned = control::covers(&parse(&source), 20_000_000, &texts, seed % 2 == 0);
-        control::BLIND.store(false, Ordering::Relaxed);
+        drop(blind);
         let Some(pinned) = pinned else { continue };
         for ((text, claim), pinned) in protocol.claims.iter().zip(pinned) {
             let broken = |sizes: std::ops::RangeInclusive<usize>| sizes.into_iter().find(|n| !protocol.holds(*claim, *n, 20_000));
@@ -254,7 +248,6 @@ fn counts_hold_for_every_number_of_processes() {
 /// real run, which would hide a proof that is wrong.
 #[test]
 fn an_expression_means_the_same_in_every_place() {
-    let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_PLACES", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let mut wrong = Vec::new();
@@ -265,9 +258,9 @@ fn an_expression_means_the_same_in_every_place() {
             continue;
         }
         let source = placed.source();
-        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let blind = control::blind(seed % 4 != 0);
         let answers = control::answered(&parse(&source), 20_000_000);
-        control::BLIND.store(false, Ordering::Relaxed);
+        drop(blind);
         let answers = match answers {
             Ok(answers) => answers,
             Err(why) => {
@@ -293,7 +286,6 @@ fn an_expression_means_the_same_in_every_place() {
 /// position of a claim.
 #[test]
 fn searches_of_unknown_ranges_prove_nothing_false() {
-    let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_SEARCHES", 150);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (mut proved, mut lies, mut refused, mut clean) = (0, 0, 0, 0);
@@ -312,9 +304,9 @@ fn searches_of_unknown_ranges_prove_nothing_false() {
             clean += 1;
             assert!(!broken, "seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
         }
-        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let blind = control::blind(seed % 4 != 0);
         let (settled, stopped) = control::proofs(&parse(&source), 4_000_000, "has to be exact");
-        control::BLIND.store(false, Ordering::Relaxed);
+        drop(blind);
         refused += u64::from(stopped);
         for k in 0..program.claims.len() {
             lies += u64::from(!program.holds(k, true));
@@ -397,7 +389,6 @@ fn hold(seed: u64, tally: &[AtomicU64; 6]) {
 
 #[test]
 fn settled_builtin_claims_hold_in_every_run() {
-    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_FAULTS", 40);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 6]);
@@ -424,7 +415,6 @@ fn settled_builtin_claims_hold_in_every_run() {
 /// The same programs, with every claim that a program makes by itself.
 #[test]
 fn builtin_claims_mean_the_same_in_every_place() {
-    let _alone = control::together();
     let count = setting("DANGER_SOUNDNESS_PLACES", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let (next, tally) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 6]);
@@ -490,7 +480,6 @@ fn builtin_claims_mean_the_same_in_every_place() {
 /// which would hide a proof that is wrong.
 #[test]
 fn sets_and_messages_mean_the_same_in_every_place() {
-    let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_TELLING", 60);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 20_000_000);
@@ -499,9 +488,9 @@ fn sets_and_messages_mean_the_same_in_every_place() {
     for seed in first..first + count {
         let telling = telling::Telling::random(&mut Rng::new(seed));
         let source = telling.source();
-        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let blind = control::blind(seed % 4 != 0);
         let answers = control::answered(&parse(&source), budget);
-        control::BLIND.store(false, Ordering::Relaxed);
+        drop(blind);
         let answers = match answers {
             Ok(answers) => answers,
             Err(why) => {
@@ -537,7 +526,6 @@ fn proofs_about_an_array_of_locks_hold_right_after_a_release() {
 }
 
 fn right_after_a_release(written: fn(&regions::Program) -> String) {
-    let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_REGIONS", 80);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
     let budget = setting("DANGER_SOUNDNESS_BUDGET", 3_000_000);
@@ -548,9 +536,9 @@ fn right_after_a_release(written: fn(&regions::Program) -> String) {
         let (Some(seen), Some(coarse)) = (program.run(true, 60_000), program.run(false, 60_000)) else { continue };
         lies += seen.broken.iter().filter(|b| **b).count() as u64;
         hidden += seen.broken.iter().zip(&coarse.broken).filter(|(fine, coarse)| **fine && !**coarse).count() as u64;
-        control::BLIND.store(seed % 4 != 0, Ordering::Relaxed);
+        let blind = control::blind(seed % 4 != 0);
         let answers = control::answered(&parse(&source), budget);
-        control::BLIND.store(false, Ordering::Relaxed);
+        drop(blind);
         let answers = answers.unwrap_or_else(|why| {
             assert!(why.contains("work limit"), "seed {seed}: {why}\n{source}");
             Vec::new()
@@ -568,7 +556,6 @@ fn right_after_a_release(written: fn(&regions::Program) -> String) {
 /// deadlock may hide behind the rest.
 #[test]
 fn no_builtin_claim_is_proved_beside_a_mailbox() {
-    let _alone = control::together();
     let open = |what: &str, source: &str| {
         let findings = control::findings(&parse(source), 1_000_000);
         for kind in [Kind::Panic, Kind::Overflow, Kind::Deadlock] {

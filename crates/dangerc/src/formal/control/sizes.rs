@@ -63,7 +63,7 @@ fn next(w: &Word, name: &str, value: u64) -> Option<Word> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{alone, prove, Job, BUDGET, REDUCING};
+    use super::super::{prove, Job, BUDGET, REDUCING};
     use super::*;
 
     #[test]
@@ -86,13 +86,12 @@ mod tests {
         if !super::super::super::live_z3() {
             return;
         }
-        let _alone = alone();
         let source = "param CAP: usize = 2;\nshared slot: [u64; CAP] = |_| 0;\nshared x: u64 = 0;\n\
             proc p[i in 0..2] {\n    loop {\n        let v = load x;\n        store slot[(v % CAP as u64) as usize] = v % CAP as u64;\n        store x = (v + 1) % CAP as u64;\n    }\n}\ninvariant low: x < 2;\n";
         let program = crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap();
-        super::super::BLIND.store(true, std::sync::atomic::Ordering::Relaxed);
+        let blind = super::super::blind(true);
         let report = prove(&Job { reduce: Some(REDUCING), ..Job::new("test", &program, &[], BUDGET) });
-        super::super::BLIND.store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(blind);
         let report = report.unwrap();
         assert!(report.proved && report.held == ["CAP"], "{}, {:?}", report.proved, report.held);
     }
