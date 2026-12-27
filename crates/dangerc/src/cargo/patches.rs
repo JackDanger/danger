@@ -2030,17 +2030,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "unofficial-launchdarkly-server-sdk-ai" => {
-            if out.contains("&self.inner.nodes[key]") || out.contains("self.inner.nodes.get(node_key)") {
-                out = out
-                    .replace("&self.inner.nodes[key]", "&self.inner.nodes[&key.to_owned()]")
-                    .replace("self.inner.nodes.get(node_key)", "self.inner.nodes.get(&node_key.to_owned())");
-            }
-            if out.contains(".and_then(|edges| edges.get(key))") {
-                out = out.replace(
-                    ".and_then(|edges| edges.get(key))",
-                    ".and_then(|edges| edges.get(&key.to_owned()))",
-                );
-            }
             if out.contains("#[derive(Debug, Clone)]\npub struct ManagedAgentGraph") {
                 out = out.replace(
                     "#[derive(Debug, Clone)]\npub struct ManagedAgentGraph",
@@ -2712,7 +2701,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "Conditional::new(value.cond_expr,",
             "Block::builder(value.ident)",
             "value.if_expr.cond_expr.into()",
-            ".swap_remove(key)",
         ],
         replacements: &[
             (
@@ -2722,10 +2710,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "        let intro = value.intro;\n        ForExpr {\n            key_var: intro.key_var.map(Into::into),\n            value_var: intro.value_var.into(),\n            collection_expr: intro.collection_expr.into(),\n            key_expr: value.key_expr.map(Into::into),\n            value_expr: value.value_expr.into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.map(|cond| cond.expr.into()),",
                 "        let intro = &value.intro;\n        ForExpr {\n            key_var: intro.key_var.clone().map(Into::into),\n            value_var: intro.value_var.clone().into(),\n            collection_expr: intro.collection_expr.clone().into(),\n            key_expr: value.key_expr.clone().map(Into::into),\n            value_expr: value.value_expr.clone().into(),\n            grouping: value.grouping,\n            cond_expr: value.cond.as_ref().map(|cond| cond.expr.clone().into()),",
-            ),
-            (
-                "            .swap_remove(key)\n            .ok_or_else(|| ctx.error(ErrorKind::NoSuchKey(key.to_string()))),",
-                "            .swap_remove(&key.to_string())\n            .ok_or_else(|| ctx.error(ErrorKind::NoSuchKey(key.to_string()))),",
             ),
             (
                 "            name: value.name.into(),\n            args: value.args.into_iter().map(Into::into).collect(),",

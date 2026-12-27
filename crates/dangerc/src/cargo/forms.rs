@@ -233,6 +233,10 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     let has_nonnull = text.contains("NonNull");
     let has_arc_dyn = text.contains("Arc") && text.contains("dyn");
     let has_borrow = text.contains("Borrow");
+    let has_equivalent = has_sized
+        && text.contains("Equivalent<")
+        && !text.contains("make_hash::<")
+        && !text.contains("EntryRef");
     let has_ellipsis = text.contains("...");
     let has_box_self = text.contains("Box<Self>");
     let has_pin_box_dyn = text.contains("for Pin<") && text.contains("DerefMut");
@@ -248,6 +252,7 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
         || has_nonnull
         || has_arc_dyn
         || has_borrow
+        || has_equivalent
         || has_ellipsis
         || has_box_self
         || has_pin_box_dyn
@@ -281,6 +286,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: String) -> Result<String, Strin
     }
     if has_borrow {
         scan_borrow_queries(&tokens, 0, tokens.len(), &mut edits);
+    }
+    if has_equivalent {
+        scan_equivalent_queries(&tokens, 0, tokens.len(), &mut edits);
     }
     if has_ellipsis {
         scan_ellipsis_ranges(&tokens, &mut edits);
@@ -2752,6 +2760,534 @@ fn parse_borrow_query_bounds(
     }
 }
 
+fn scan_equivalent_queries(
+    tokens: &Tokens,
+    from: usize,
+    to: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut index = from;
+    while index < to {
+        if tokens.is_ident(index, "macro_rules") && tokens.is_punct(index + 1, b'!') {
+            let mut at = index + 2;
+            if tokens.kind(at) == Some(Kind::Ident) {
+                at += 1;
+            }
+            if matches!(tokens.kind(at), Some(Kind::Open(_))) {
+                index = tokens.partner[at] + 1;
+                continue;
+            }
+        }
+        if tokens.is_ident(index, "mod")
+            && tokens.kind(index + 1) == Some(Kind::Ident)
+            && tokens.kind(index + 2) == Some(Kind::Open(b'{'))
+        {
+            let close = tokens.partner[index + 2];
+            scan_equivalent_queries(tokens, index + 3, close, edits);
+            index = close + 1;
+            continue;
+        }
+        if tokens.is_ident(index, "impl") {
+            if let Some(next) = try_rewrite_index_equivalent_impl(tokens, index, to, edits) {
+                index = next;
+                continue;
+            }
+            if let Some(open) = find_brace_open(tokens, index + 1, to) {
+                let close = tokens.partner[open];
+                scan_equivalent_queries(tokens, open + 1, close, edits);
+                index = close + 1;
+                continue;
+            }
+        }
+        if tokens.is_ident(index, "trait") {
+            if let Some(open) = find_brace_open(tokens, index + 1, to) {
+                let close = tokens.partner[open];
+                scan_equivalent_queries(tokens, open + 1, close, edits);
+                index = close + 1;
+                continue;
+            }
+        }
+        if tokens.is_ident(index, "fn") {
+            if let Some(next) = try_rewrite_equivalent_fn(tokens, index, to, edits) {
+                index = next;
+                continue;
+            }
+        }
+        index += 1;
+    }
+}
+
+fn parse_equivalent_bound_list(
+    tokens: &Tokens,
+    from: usize,
+    to: usize,
+) -> Option<(String, bool, bool)> {
+    let mut key_ty: Option<String> = None;
+    let mut has_maybe_sized = false;
+    let mut has_hash = false;
+    for (bs, be) in split_top_level(tokens, from, to, b'+') {
+        if bs >= be {
+            continue;
+        }
+        if tokens.is_punct(bs, b'?') && is_sized_path(tokens, bs + 1, be) {
+            has_maybe_sized = true;
+            continue;
+        }
+        let (segs, after) = tokens.path(bs)?;
+        match segs.last().copied() {
+            Some("Hash") if after == be => has_hash = true,
+            Some("Equivalent") if tokens.is_punct(after, b'<') => {
+                let close = find_angle_close(tokens, after, be)?;
+                if close + 1 != be || close <= after + 1 {
+                    return None;
+                }
+                key_ty = Some(tokens.slice(after + 1, close - 1).trim().to_string());
+            }
+            _ => return None,
+        }
+    }
+    Some((key_ty?, has_maybe_sized, has_hash))
+}
+
+fn find_where_clause_for_ident(
+    tokens: &Tokens,
+    from: usize,
+    to: usize,
+    ident: &str,
+) -> Option<(usize, usize)> {
+    for (s, e) in split_top_level(tokens, from, to, b',') {
+        if s + 2 >= e {
+            continue;
+        }
+        if tokens.kind(s) == Some(Kind::Ident)
+            && tokens.spelling(s) == ident
+            && tokens.is_punct(s + 1, b':')
+            && !tokens.is_path_separator(s + 1)
+        {
+            return Some((s + 2, e));
+        }
+    }
+    None
+}
+
+fn try_rewrite_index_equivalent_impl(
+    tokens: &Tokens,
+    impl_kw: usize,
+    limit: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) -> Option<usize> {
+    let gen_open = impl_kw + 1;
+    if !tokens.is_punct(gen_open, b'<') {
+        return None;
+    }
+    let gen_close = find_angle_close(tokens, gen_open, limit)?;
+    let (trait_segs, after_trait) = tokens.path(gen_close + 1)?;
+    let last_seg = trait_segs.last().copied()?;
+    if !matches!(last_seg, "Index" | "IndexMut") || !tokens.is_punct(after_trait, b'<') {
+        return None;
+    }
+    let t_close = find_angle_close(tokens, after_trait, limit)?;
+    if !tokens.is_punct(after_trait + 1, b'&') {
+        return None;
+    }
+    let q_idx = if t_close == after_trait + 3 && tokens.kind(after_trait + 2) == Some(Kind::Ident) {
+        after_trait + 2
+    } else {
+        return None;
+    };
+    let q_name = tokens.spelling(q_idx);
+    let mut inline_colon_span: Option<(usize, usize)> = None;
+    let mut inline_maybe_sized = false;
+    let mut found_q = false;
+    for (gs, ge) in split_top_level(tokens, gen_open + 1, gen_close, b',') {
+        if gs < ge && tokens.kind(gs) == Some(Kind::Ident) && tokens.spelling(gs) == q_name {
+            found_q = true;
+            if gs + 1 < ge && tokens.is_punct(gs + 1, b':') && !tokens.is_path_separator(gs + 1) {
+                let mut ok = true;
+                for (bs, be) in split_top_level(tokens, gs + 2, ge, b'+') {
+                    if tokens.is_punct(bs, b'?') && is_sized_path(tokens, bs + 1, be) {
+                        inline_maybe_sized = true;
+                    } else {
+                        ok = false;
+                    }
+                }
+                if !ok {
+                    return None;
+                }
+                inline_colon_span = Some((tokens.list[gs + 1].start, tokens.list[ge - 1].end));
+            }
+            break;
+        }
+    }
+    if !found_q {
+        return None;
+    }
+
+    let where_kw = find_where_before_brace(tokens, t_close + 1, limit)?;
+    let body_open = find_brace_open(tokens, where_kw + 1, limit)?;
+    let body_close = tokens.partner[body_open];
+    let (wb_s, wb_e) = find_where_clause_for_ident(tokens, where_kw + 1, body_open, q_name)?;
+    let (key_ty, where_maybe_sized, has_hash) = parse_equivalent_bound_list(tokens, wb_s, wb_e)?;
+    if !(inline_maybe_sized || where_maybe_sized) || !has_hash {
+        return None;
+    }
+
+    let mut param_amp = None;
+    for idx in (body_open + 1)..body_close {
+        if tokens.is_punct(idx, b':')
+            && tokens.is_punct(idx + 1, b'&')
+            && tokens.kind(idx + 2) == Some(Kind::Ident)
+            && tokens.spelling(idx + 2) == q_name
+        {
+            param_amp = Some((tokens.list[idx + 1].start, tokens.list[idx + 2].end));
+            break;
+        }
+    }
+    let param_amp = param_amp?;
+
+    // Find `for <SelfTy>` between `t_close + 1` and `where_kw`.
+    let for_kw = (t_close + 1..where_kw).find(|&i| tokens.is_ident(i, "for"))?;
+    let self_ty_str = tokens.slice(for_kw + 1, where_kw - 1).trim().to_string();
+    let trait_path_str = tokens.slice(gen_close + 1, after_trait - 1).trim().to_string();
+
+    // Collect generic params excluding `q_name`, and extra `where` clauses excluding `q_name`.
+    let mut companion_gens = vec!["'__dg_str".to_string()];
+    for (gs, ge) in split_top_level(tokens, gen_open + 1, gen_close, b',') {
+        if gs >= ge {
+            continue;
+        }
+        if tokens.kind(gs) == Some(Kind::Ident) && tokens.spelling(gs) == q_name {
+            continue;
+        }
+        companion_gens.push(tokens.slice(gs, ge - 1).trim().to_string());
+    }
+    let mut extra_where = Vec::new();
+    for (ws, we) in split_top_level(tokens, where_kw + 1, body_open, b',') {
+        if ws >= we {
+            continue;
+        }
+        if tokens.kind(ws) == Some(Kind::Ident) && tokens.spelling(ws) == q_name {
+            continue;
+        }
+        extra_where.push(tokens.slice(ws, we - 1).trim().to_string());
+    }
+    let companion_where = if extra_where.is_empty() {
+        format!("&'__dg_str str: std::lang::rust::collections::LooseEqKey<{key_ty}>")
+    } else {
+        format!(
+            "&'__dg_str str: std::lang::rust::collections::LooseEqKey<{key_ty}>, {}",
+            extra_where.join(", ")
+        )
+    };
+    let companion_body = format!(
+        "{}&'__dg_str str{}",
+        &tokens.text[tokens.list[body_open].start..param_amp.0],
+        &tokens.text[param_amp.1..tokens.list[body_close].end],
+    );
+    let companion = format!(
+        "\nimpl<{}> {trait_path_str}<&'__dg_str str> for {self_ty_str}\nwhere\n    {companion_where},\n{companion_body}\n",
+        companion_gens.join(", "),
+    );
+
+    if let Some((cs, ce)) = inline_colon_span {
+        edits.push((cs, ce, String::new()));
+    }
+    edits.push((
+        tokens.list[wb_s].start,
+        tokens.list[wb_e - 1].end,
+        format!("core::cmp::Eq + core::hash::Hash, {key_ty}: core::borrow::Borrow<{q_name}>"),
+    ));
+    let end_pos = tokens.list[body_close].end;
+    edits.push((end_pos, end_pos, companion));
+    Some(body_close + 1)
+}
+
+fn try_rewrite_equivalent_fn(
+    tokens: &Tokens,
+    fn_kw: usize,
+    limit: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) -> Option<usize> {
+    if tokens.kind(fn_kw + 1) != Some(Kind::Ident) || !tokens.is_punct(fn_kw + 2, b'<') {
+        return None;
+    }
+    let gen_open = fn_kw + 2;
+    let gen_close = find_angle_close(tokens, gen_open, limit)?;
+    if tokens.kind(gen_close + 1) != Some(Kind::Open(b'(')) {
+        return None;
+    }
+    let params_open = gen_close + 1;
+    let params_close = tokens.partner[params_open];
+
+    // Find the end of the signature (`{` or `;`).
+    let mut sig_end = params_close + 1;
+    let mut where_kw = None;
+    while sig_end < limit {
+        if tokens.is_ident(sig_end, "where") && where_kw.is_none() {
+            where_kw = Some(sig_end);
+            sig_end += 1;
+            continue;
+        }
+        if tokens.kind(sig_end) == Some(Kind::Open(b'{')) || tokens.is_punct(sig_end, b';') {
+            break;
+        }
+        if matches!(tokens.kind(sig_end), Some(Kind::Open(_))) {
+            sig_end = tokens.partner[sig_end] + 1;
+        } else {
+            sig_end += 1;
+        }
+    }
+    if sig_end >= limit {
+        return None;
+    }
+    let has_body = tokens.kind(sig_end) == Some(Kind::Open(b'{'));
+
+    struct EquivalentMatch<'a> {
+        q_name: &'a str,
+        key_ty: String,
+        has_hash: bool,
+        bound_span: (usize, usize),
+        drop_inline_span: Option<(usize, usize)>,
+    }
+
+    // Find a generic param `Q` with `?Sized` and `Equivalent<KeyTy>` either inline or in `where`.
+    let mut matched: Option<EquivalentMatch<'_>> = None;
+    for (gs, ge) in split_top_level(tokens, gen_open + 1, gen_close, b',') {
+        if gs >= ge || tokens.kind(gs) != Some(Kind::Ident) {
+            continue;
+        }
+        let cand = tokens.spelling(gs);
+        if gs + 2 < ge && tokens.is_punct(gs + 1, b':') && !tokens.is_path_separator(gs + 1) {
+            if let Some((key_ty, has_maybe_sized, has_hash)) =
+                parse_equivalent_bound_list(tokens, gs + 2, ge)
+            {
+                if has_maybe_sized {
+                    matched = Some(EquivalentMatch {
+                        q_name: cand,
+                        key_ty,
+                        has_hash,
+                        bound_span: (tokens.list[gs + 2].start, tokens.list[ge - 1].end),
+                        drop_inline_span: None,
+                    });
+                    break;
+                }
+            }
+            // Check inline `?Sized` combined with `where Q: ... + Equivalent<K>`.
+            if let Some(wk) = where_kw {
+                if let Some((wb_s, wb_e)) =
+                    find_where_clause_for_ident(tokens, wk + 1, sig_end, cand)
+                {
+                    let mut inline_only_sized = true;
+                    let mut saw_sized = false;
+                    for (bs, be) in split_top_level(tokens, gs + 2, ge, b'+') {
+                        if tokens.is_punct(bs, b'?') && is_sized_path(tokens, bs + 1, be) {
+                            saw_sized = true;
+                        } else {
+                            inline_only_sized = false;
+                        }
+                    }
+                    if inline_only_sized && saw_sized {
+                        if let Some((key_ty, _, has_hash)) =
+                            parse_equivalent_bound_list(tokens, wb_s, wb_e)
+                        {
+                            matched = Some(EquivalentMatch {
+                                q_name: cand,
+                                key_ty,
+                                has_hash,
+                                bound_span: (tokens.list[wb_s].start, tokens.list[wb_e - 1].end),
+                                drop_inline_span: Some((
+                                    tokens.list[gs + 1].start,
+                                    tokens.list[ge - 1].end,
+                                )),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if let Some(wk) = where_kw {
+            if let Some((wb_s, wb_e)) = find_where_clause_for_ident(tokens, wk + 1, sig_end, cand) {
+                if let Some((key_ty, has_maybe_sized, has_hash)) =
+                    parse_equivalent_bound_list(tokens, wb_s, wb_e)
+                {
+                    if has_maybe_sized {
+                        matched = Some(EquivalentMatch {
+                            q_name: cand,
+                            key_ty,
+                            has_hash,
+                            bound_span: (tokens.list[wb_s].start, tokens.list[wb_e - 1].end),
+                            drop_inline_span: None,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let EquivalentMatch {
+        q_name,
+        key_ty,
+        has_hash,
+        bound_span,
+        drop_inline_span,
+    } = matched?;
+
+    // Find parameter `param: &[ 'lt ] Q` or `param: [&Q; N]`.
+    let mut found_param = None;
+    for (ps, pe) in split_top_level(tokens, params_open + 1, params_close, b',') {
+        if ps + 3 >= pe {
+            continue;
+        }
+        let name_idx = if tokens.is_ident(ps, "mut") { ps + 1 } else { ps };
+        if name_idx + 3 <= pe
+            && tokens.kind(name_idx) == Some(Kind::Ident)
+            && tokens.is_punct(name_idx + 1, b':')
+        {
+            if tokens.is_punct(name_idx + 2, b'&') {
+                let q_pos = if name_idx + 4 == pe
+                    && tokens.kind(name_idx + 3) == Some(Kind::Ident)
+                    && tokens.spelling(name_idx + 3) == q_name
+                {
+                    name_idx + 3
+                } else if name_idx + 5 == pe
+                    && tokens.kind(name_idx + 3) == Some(Kind::Lifetime)
+                    && tokens.kind(name_idx + 4) == Some(Kind::Ident)
+                    && tokens.spelling(name_idx + 4) == q_name
+                {
+                    name_idx + 4
+                } else {
+                    continue;
+                };
+                if found_param.is_some() {
+                    return None;
+                }
+                found_param = Some((
+                    tokens.spelling(name_idx),
+                    (tokens.list[name_idx + 2].start, tokens.list[q_pos].start),
+                ));
+            } else if tokens.kind(name_idx + 2) == Some(Kind::Open(b'['))
+                && tokens.partner[name_idx + 2] + 1 == pe
+                && tokens.is_punct(name_idx + 3, b'&')
+                && tokens.kind(name_idx + 4) == Some(Kind::Ident)
+                && tokens.spelling(name_idx + 4) == q_name
+                && tokens.is_punct(name_idx + 5, b';')
+            {
+                if found_param.is_some() {
+                    return None;
+                }
+                found_param = Some((
+                    tokens.spelling(name_idx),
+                    (tokens.list[name_idx + 3].start, tokens.list[name_idx + 4].start),
+                ));
+            }
+        }
+    }
+    let (param_name, amp_span) = found_param?;
+
+    // If the return type uses `'_` and `param: &Q` was the only reference parameter,
+    // stripping `&` would leave `'_` with no input lifetime to elide from.
+    let ret_end = where_kw.unwrap_or(sig_end);
+    let ret_has_elided_lt = (params_close + 1..ret_end)
+        .any(|idx| tokens.kind(idx) == Some(Kind::Lifetime) && tokens.spelling(idx) == "'_");
+    if ret_has_elided_lt {
+        let mut other_refs = 0usize;
+        for idx in (params_open + 1)..params_close {
+            if tokens.is_punct(idx, b'&') {
+                other_refs += 1;
+            }
+        }
+        if other_refs <= 1 {
+            return None;
+        }
+    }
+
+    let mut local_edits: Vec<(usize, usize, String)> = Vec::new();
+    let next_idx = if has_body {
+        let body_close = tokens.partner[sig_end];
+        let mut idx = sig_end + 1;
+        while idx < body_close {
+            // Skip functions that pass `Q` in turbofish like `make_hash::<Q, S>(...)` (e.g. hashbrown).
+            if tokens.is_path_separator(idx)
+                && idx + 3 < body_close
+                && tokens.is_punct(idx + 2, b'<')
+                && tokens.kind(idx + 3) == Some(Kind::Ident)
+                && tokens.spelling(idx + 3) == q_name
+            {
+                return None;
+            }
+            // `Q::equivalent(param, ...)` -> `std::lang::rust::collections::LooseEqKey::equivalent(&param, ...)`
+            if tokens.kind(idx) == Some(Kind::Ident)
+                && tokens.spelling(idx) == q_name
+                && idx + 6 < body_close
+                && tokens.is_path_separator(idx + 1)
+                && tokens.is_ident(idx + 3, "equivalent")
+                && tokens.kind(idx + 4) == Some(Kind::Open(b'('))
+                && tokens.kind(idx + 5) == Some(Kind::Ident)
+                && tokens.spelling(idx + 5) == param_name
+            {
+                local_edits.push((
+                    tokens.list[idx].start,
+                    tokens.list[idx + 5].end,
+                    format!("std::lang::rust::collections::LooseEqKey::equivalent(&{param_name}"),
+                ));
+                idx += 6;
+                continue;
+            }
+            // `param.equivalent(arg)` -> `std::lang::rust::collections::LooseEqKey::equivalent(&param, arg)`
+            if tokens.kind(idx) == Some(Kind::Ident)
+                && tokens.spelling(idx) == param_name
+                && idx + 4 < body_close
+                && tokens.is_punct(idx + 1, b'.')
+                && tokens.is_ident(idx + 2, "equivalent")
+                && tokens.kind(idx + 3) == Some(Kind::Open(b'('))
+            {
+                local_edits.push((
+                    tokens.list[idx].start,
+                    tokens.list[idx + 3].end,
+                    format!("std::lang::rust::collections::LooseEqKey::equivalent(&{param_name}, "),
+                ));
+                idx += 4;
+                continue;
+            }
+            // `.hash(param)` or `.hash_one(param)` -> `.hash(&param)`
+            if has_hash
+                && tokens.is_punct(idx, b'.')
+                && idx + 4 < body_close
+                && (tokens.is_ident(idx + 1, "hash") || tokens.is_ident(idx + 1, "hash_one"))
+                && tokens.kind(idx + 2) == Some(Kind::Open(b'('))
+                && tokens.partner[idx + 2] == idx + 4
+                && tokens.kind(idx + 3) == Some(Kind::Ident)
+                && tokens.spelling(idx + 3) == param_name
+            {
+                local_edits.push((
+                    tokens.list[idx + 3].start,
+                    tokens.list[idx + 3].end,
+                    format!("&{param_name}"),
+                ));
+                idx += 5;
+                continue;
+            }
+            idx += 1;
+        }
+        body_close + 1
+    } else {
+        sig_end + 1
+    };
+
+    if let Some((ds, de)) = drop_inline_span {
+        edits.push((ds, de, String::new()));
+    }
+    edits.push((amp_span.0, amp_span.1, String::new()));
+    let bound_rep = if has_hash {
+        format!("std::lang::rust::collections::LooseEqKey<{key_ty}> + core::hash::Hash")
+    } else {
+        format!("std::lang::rust::collections::LooseEqKey<{key_ty}>")
+    };
+    edits.push((bound_span.0, bound_span.1, bound_rep));
+    edits.extend(local_edits);
+    Some(next_idx)
+}
+
 fn find_where_before_brace(tokens: &Tokens, from: usize, limit: usize) -> Option<usize> {
     let mut at = from;
     while at < limit {
@@ -4400,5 +4936,55 @@ impl<K, V> Map<K, V> {
         assert!(phf_out.contains("pub fn get<T>(&self, key: T)"), "{phf_out}");
         assert!(phf_out.contains("phf_shared::hash(&key, &self.key)"), "{phf_out}");
         assert!(phf_out.contains("if std::lang::rust::collections::LooseEqKey::equivalent(&key, &entry.0)"), "{phf_out}");
+
+        let indexmap_input = r#"
+fn equivalent<'a, K, V, Q: ?Sized + Equivalent<K>>(
+    key: &'a Q,
+    entries: &'a [Bucket<K, V>],
+) -> impl Fn(&usize) -> bool + use<'a, K, V, Q> {
+    move |&i| Q::equivalent(key, &entries[i].key)
+}
+
+pub trait MutableKeys {
+    type Key;
+    fn get_full_mut2<Q>(&mut self, key: &Q) -> Option<usize>
+    where
+        Q: ?Sized + Hash + Equivalent<Self::Key>;
+}
+
+impl<K, V, S> IndexMap<K, V, S>
+where
+    S: BuildHasher,
+{
+    pub fn get_index_of<Q>(&self, key: &Q) -> Option<usize>
+    where
+        Q: ?Sized + Hash + Equivalent<K>,
+    {
+        let hash = self.hash(key);
+        self.core.get_index_of(hash, key)
+    }
+}
+
+impl<K, V, Q: ?Sized, S> Index<&Q> for IndexMap<K, V, S>
+where
+    Q: Hash + Equivalent<K>,
+    S: BuildHasher,
+{
+    type Output = V;
+    fn index(&self, key: &Q) -> &V {
+        self.get(key).expect("no entry found for key")
+    }
+}
+"#;
+        let im_out = rewrite_unsized_ref_wrappers(indexmap_input.to_string()).unwrap();
+        assert!(im_out.contains("fn equivalent<'a, K, V, Q: std::lang::rust::collections::LooseEqKey<K>>(\n    key: Q,"), "{im_out}");
+        assert!(im_out.contains("std::lang::rust::collections::LooseEqKey::equivalent(&key, &entries[i].key)"), "{im_out}");
+        assert!(im_out.contains("fn get_full_mut2<Q>(&mut self, key: Q) -> Option<usize>"), "{im_out}");
+        assert!(im_out.contains("Q: std::lang::rust::collections::LooseEqKey<Self::Key> + core::hash::Hash;"), "{im_out}");
+        assert!(im_out.contains("let hash = self.hash(&key);"), "{im_out}");
+        assert!(im_out.contains("impl<K, V, Q, S> Index<&Q> for IndexMap<K, V, S>"), "{im_out}");
+        assert!(im_out.contains("Q: core::cmp::Eq + core::hash::Hash, K: core::borrow::Borrow<Q>,"), "{im_out}");
+        assert!(im_out.contains("impl<'__dg_str, K, V, S> Index<&'__dg_str str> for IndexMap<K, V, S>"), "{im_out}");
+        assert!(im_out.contains("fn index(&self, key: &'__dg_str str) -> &V"), "{im_out}");
     }
 }
