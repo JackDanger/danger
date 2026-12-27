@@ -123,7 +123,7 @@ pub fn apply_owned(package: &str, text: String) -> String {
         return text;
     }
     let text = match package {
-        "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
+        "tokio-util" => rewrite_tokio_util_reusable_box(text),
         "hcl-edit" => rewrite_hcl_edit(text),
         "chacha20" => rewrite_chacha20_compile_error(text),
         "half" => rewrite_half_zerocopy(text),
@@ -147,13 +147,7 @@ fn rewrite_half_zerocopy(text: String) -> String {
     out
 }
 
-fn rewrite_nonstatic_try_transmute(text: String) -> String {
-    if text.contains("fn nonstatic_typeid")
-        && text.contains("trait NonStaticAny")
-        && text.contains("pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src>")
-    {
-        return "pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src> {\n    Err(x)\n}\n".to_string();
-    }
+fn rewrite_tokio_util_reusable_box(text: String) -> String {
     if text.contains("fn reuse_pin_box<T: ?Sized, U, O, F>(boxed: Pin<Box<T>>, new_value: U, callback: F) -> Result<O, U>")
         && text.contains("struct ReusableBoxFuture")
     {
@@ -2514,26 +2508,6 @@ mod tests {
         assert_eq!(coverage(&package(name, "999.0.0"), true), Some(Coverage::Unchecked));
         assert_eq!(coverage(&package(name, "999.0.0"), false), None);
         assert_eq!(coverage(&package("my-program", "0.1.0"), true), None);
-    }
-
-    #[test]
-    fn rewrites_nonstatic_try_transmute_fallback() {
-        let input = r#"
-pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src> {
-    if nonstatic_typeid::<Src>() == TypeId::of::<Target>() {
-        todo!()
-    } else {
-        Err(x)
-    }
-}
-fn nonstatic_typeid<T: ?Sized>() -> TypeId {
-    trait NonStaticAny { fn get_type_id(&self) -> TypeId where Self: 'static; }
-    todo!()
-}
-"#;
-        let out = rewrite_nonstatic_try_transmute(input.to_string());
-        assert!(out.contains("Err(x)"));
-        assert!(!out.contains("NonStaticAny"));
     }
 
     #[test]
