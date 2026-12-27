@@ -670,3 +670,26 @@ fn aux_code_behind_a_lock_is_called_a_step_of_its_own() {
     let run = project.run(&source.replace("INSIDE", "aux { ghost += 1; }").replace("BEHIND", ""), &["check"]);
     assert!(run.code == 0 && !run.text.contains("warning: m.dg"), "{}", run.text);
 }
+
+/// The checker cannot name a file that a step reads, but the step does not always end the same.
+#[test]
+fn a_step_that_reads_a_counter_in_a_file_gives_no_verdict() {
+    let count = "fn count() -> u8 { std::fs::read_to_string(\"count\").ok().and_then(|t| t.parse().ok()).unwrap_or(0) }\nfn set(n: u8) { std::fs::write(\"count\", n.to_string()).unwrap(); }\n";
+    let models = [
+        "proc p[i in 0..2] { let n: u8 = count(); set((n + 1) % 7); store x = n; }",
+        "proc q { let n: u8 = count(); store x = n; }\nproc p { set(3); store y = 1; }",
+    ];
+    for body in models {
+        let p = Project::new("file");
+        let source = format!("{count}shared x: u8 = 0;\nshared y: u8 = 0;\n{body}\ninvariant small: x < 200;\nexpect [] => pass;\n");
+        for args in [&["check"][..], &["check", "--fine"], &["check", "--json"], &["test"]] {
+            let _ = fs::remove_file(p.0.join("count"));
+            let run = p.run(&source, args);
+            assert!(run.code == 3 && run.text.contains("always end the same") && !run.text.contains("RESULT: PASS"), "{args:?}: {}", run.text);
+        }
+    }
+    let p = Project::new("fixed-file");
+    fs::write(p.0.join("count"), "4").unwrap();
+    let run = p.run(&format!("{count}shared x: u8 = 0;\nproc p[i in 0..2] {{ let n: u8 = count(); store x = n; }}\ninvariant small: x < 5;\n"), &["check"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+}

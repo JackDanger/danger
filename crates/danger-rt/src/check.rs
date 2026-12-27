@@ -6,6 +6,7 @@ use std::io;
 use std::mem::size_of;
 use std::rc::Rc;
 
+mod again;
 #[doc(hidden)]
 pub mod audit;
 mod graph;
@@ -91,6 +92,11 @@ pub(crate) mod words {
     #[inline(never)]
     pub fn step_end(name: &str) {
         say!("  The last step is the one `{name}` rejects.");
+    }
+
+    #[inline(never)]
+    pub fn hidden(why: &str) {
+        say!("\nHIDDEN STATE: {why}");
     }
 
     #[inline(never)]
@@ -306,6 +312,8 @@ struct Found {
     /// Every state within the constraints was expanded, and there was a process to expand.
     finished: bool,
     race: Option<String>,
+    /// Why the search may be of another program: a step did not always end the same.
+    hidden: Option<String>,
     cut: u64,
     /// The built-in claims that a step broke by panicking. Its run was not followed further.
     crashed: BTreeSet<&'static str>,
@@ -862,6 +870,8 @@ pub(crate) enum Verdict {
     StepLimit,
     Storage,
     NotRobust,
+    /// A step depends on something that is not in the model's state.
+    Hidden,
     SlowStorage,
 }
 
@@ -944,6 +954,11 @@ fn conclude(verdict: &Verdict, why: Option<String>, started: Instant) -> ! {
             3,
             "The checker explores sequentially consistent runs only, so it gives no verdict on a program whose weak accesses race.",
         ),
+        Verdict::Hidden => (
+            "REFUSED, the program keeps state that the checker does not see",
+            3,
+            "The states and traces above rest on values that the checker did not follow, so they give no verdict.",
+        ),
     };
     say!("\nRESULT: {word} ({seconds:.2}s)");
     if let Some(why) = why {
@@ -979,6 +994,7 @@ fn settle(
     let fix = || format!("fix {}, then check again", found.broken.iter().map(|c| format!("`{}`", c.id)).collect::<Vec<_>>().join(", "));
     let first = found.broken.first().map_or("a failure", |c| c.id.as_str());
     let (mut stopped, mut resume) = match found.end.as_ref().unwrap_or(verdict) {
+        Verdict::Hidden => (found.hidden.clone().unwrap_or_default(), HIDDEN_NEXT.to_owned()),
         Verdict::Fail => (format!("the search stopped at the run that breaks `{first}`, before it saw every state"), String::new()),
         Verdict::Incomplete if found.end.is_some() => {
             (format!("the search went on past the run that breaks `{first}`, and stopped after {states} states without seeing them all"), String::new())
@@ -1016,7 +1032,7 @@ fn settle(
     let crashed: Vec<String> = found.crashed.iter().map(|id| format!("`{id}`")).collect();
     let scope = if found.cut > 0 { Scope::Constrained } else { Scope::Model };
     let race = found.race.take();
-    let refused = race.clone().filter(|_| matches!(verdict, Verdict::NotRobust));
+    let refused = race.clone().filter(|_| matches!(verdict, Verdict::NotRobust)).or(found.hidden.take());
     let (silent, growing) = (std::mem::take(&mut found.silent), found.growing.take());
     let fix = if found.broken.is_empty() { String::new() } else { resume.clone() };
     let families: BTreeSet<String> = properties.iter().map(|name| family(name).to_owned()).collect();
@@ -1063,13 +1079,14 @@ fn settle(
     Answers { claims: claims.collect(), refused, states: Some(states as u64), cut: found.cut, stopped: matches!(verdict, Verdict::Incomplete), growing }
 }
 
+/// What [`replay_diverged`] ends a search with.
+struct Diverged;
+
 fn replay_diverged() -> ! {
-    eprintln!(
-        "internal error: replaying the trace did not reach the state the search found. A step's outcome must depend \
-         only on the state and its `choose` picks, and code that reads a clock, a random number or a thread id breaks that."
-    );
-    std::process::exit(70)
+    std::panic::resume_unwind(Box::new(Diverged))
 }
+
+const HIDDEN_NEXT: &str = "declare what the step reads or changes `shared`, or make it a `param` if it never changes";
 
 pub(crate) enum StepError {
     Panic { message: String, choices: Vec<usize> },
@@ -1171,6 +1188,7 @@ struct Explorer<M: Model> {
     found: RefCell<Found>,
     asked_invariants: Vec<Asked>,
     asked_refinements: Vec<Asked>,
+    again: again::Again<M::State>,
     /// The search ends at this many states.
     limit: usize,
     widths: Widths,
@@ -1210,6 +1228,7 @@ impl<M: Model> Explorer<M> {
             processes,
             asked_invariants: Vec::new(),
             asked_refinements: Vec::new(),
+            again: again::Again::new(),
             limit: options.max_states,
             widths: Widths::default(),
             invariants: M::invariants(),
@@ -1470,11 +1489,25 @@ impl<M: Model> Explorer<M> {
     }
 
     fn run(&mut self, options: &Options) -> io::Result<Verdict> {
-        let end = self.search(options);
-        if self.found.get_mut().broken.is_empty() {
-            if matches!(end, Ok(Verdict::Incomplete | Verdict::SlowStorage)) {
+        let searched = catch_unwind(AssertUnwindSafe(|| {
+            let end = self.search(options);
+            if !self.failed() && matches!(end, Ok(Verdict::Incomplete | Verdict::SlowStorage)) {
                 self.found.get_mut().growing = self.growing()?;
             }
+            end
+        }));
+        let hidden = match &searched {
+            Err(payload) if payload.is::<Diverged>() => Some("the same steps from the same states do not always end the same".to_owned()),
+            _ => self.again.differs::<M>(&self.invariants).map(|(who, at)| format!("the step of {who} from {at} does not always end the same from the same state")),
+        };
+        if let Some(why) = hidden {
+            let why = format!("{why}, so it depends on something that is neither `shared` nor `aux` nor a local, such as a file, the environment, a clock or a global of a dependency");
+            words::hidden(&why);
+            *self.found.get_mut() = Found { hidden: Some(why), ..Found::default() };
+            return Ok(Verdict::Hidden);
+        }
+        let end = searched.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        if self.found.get_mut().broken.is_empty() {
             return end;
         }
         // What came after the failure takes nothing from it.
@@ -1554,6 +1587,7 @@ impl<M: Model> Explorer<M> {
                 }
                 continue;
             }
+            self.again.note::<M>(&state_rc, current, self.processes, &self.invariants);
             if let Some(live) = &mut self.liveness {
                 live.cuts.begin_row(current, &live.q);
             }

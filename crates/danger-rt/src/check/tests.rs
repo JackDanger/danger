@@ -800,3 +800,66 @@ fn a_release_behind_a_contended_lock_needs_strong_fairness() {
     let strong = verdict::<LockedRelease<true>>();
     assert!(matches!(strong, Verdict::Pass), "{strong:?}");
 }
+
+/// Three processes that each step twice. Process 2 answers with what `N` holds, which no state does.
+struct Leaky<const HOW: u8>;
+
+thread_local! {
+    static HIDDEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<const HOW: u8> Model for Leaky<HOW> {
+    type State = [usize; 3];
+    fn init() -> [usize; 3] { [0; 3] }
+    fn processes(_: &[usize; 3]) -> usize { 3 }
+    fn process_name(pid: usize) -> String { format!("p{pid}") }
+    fn is_daemon(_: usize) -> bool { true }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_done(s: &[usize; 3], pid: usize) -> bool { s[pid] >= 2 }
+    fn step(s: &mut [usize; 3], pid: usize, _: &mut Oracle) -> Status {
+        if s[pid] >= 2 { return Status::Done; }
+        s[pid] += 1;
+        match (HOW, pid) {
+            // Counts each time it is asked.
+            (1, 2) => s[2] += HIDDEN.replace(HIDDEN.get() + 1) * 10,
+            // One process writes and another reads, so a step taken twice in a row ends the same.
+            (2, 1) => HIDDEN.set(s[0] + 1),
+            (2, 2) => s[2] += HIDDEN.get() * 10,
+            // Only alternates.
+            (3, 2) => s[2] += HIDDEN.replace(1 - HIDDEN.get()) * 10,
+            _ => {}
+        }
+        Status::Ran
+    }
+    fn location(s: &[usize; 3], pid: usize) -> String { format!("line {}", s[pid] % 10) }
+    fn describe(s: &[usize; 3]) -> Vec<(String, String)> { vec![("s".into(), format!("{s:?}"))] }
+    fn invariants() -> Vec<Invariant<[usize; 3]>> {
+        vec![Invariant { name: "read".into(), holds: Box::new(|s| HOW != 4 || s[0] == 0 || HIDDEN.replace(HIDDEN.get() + 1) < 20) }]
+    }
+    fn properties() -> Vec<LeadsTo<[usize; 3]>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<[usize; 3]>>> { Vec::new() }
+}
+
+#[test]
+fn a_step_that_ends_otherwise_the_second_time_gives_no_verdict() {
+    fn verdict<const HOW: u8>() -> Verdict {
+        HIDDEN.set(0);
+        let options = Options { max_states: 1000, ..Default::default() };
+        let history = History::with_settings(1 << 20, std::path::PathBuf::new(), 0);
+        let mut ex = Explorer::<Leaky<HOW>>::new("leaky", &options, history);
+        let end = ex.run(&options).unwrap();
+        let found = ex.found.take();
+        assert_eq!(found.hidden.is_some(), matches!(end, Verdict::Hidden));
+        let claims = settle(vec![(Kind::Invariant, "read".into())], &[], false, &end, found, 1, &options);
+        assert_eq!(claims.refused.is_some(), HOW != 0);
+        assert!(HOW == 0 || claims.claims.iter().all(|c| c.status == Answer::Unchecked));
+        end
+    }
+    aloud(|| {
+        assert!(matches!(verdict::<0>(), Verdict::Pass));
+        assert!(matches!(verdict::<1>(), Verdict::Hidden));
+        assert!(matches!(verdict::<2>(), Verdict::Hidden));
+        assert!(matches!(verdict::<3>(), Verdict::Hidden));
+        assert!(matches!(verdict::<4>(), Verdict::Hidden));
+    });
+}

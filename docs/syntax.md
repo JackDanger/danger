@@ -61,7 +61,11 @@ A `static` may only hold a value that nobody can change. `danger check` and `dan
 model whose Rust code has a `static mut`, a thread-local value or a `static` of another type than those
 known to be fixed, such as an atomic or a `Mutex`, since they see only `shared`, `aux` and local state.
 Files, the environment, a dependency's own statics and what a leaked or raw pointer leads to are state
-too, and nothing warns that the default checker does not see them.
+too. After its search `danger check` takes some steps again, a few for each place in the
+program, and ends in `REFUSED` with `HIDDEN STATE` if one does not end as it did before.
+This finds a counter in a file or a clock. It misses what a rare step alone reads, and a write of the
+same value each time if the checker takes it before the step that reads it, so a `PASS` does not show
+that a model has no such state. Declare what changes `shared`.
 
 **Process modifiers**
 - `daemon`: may block forever, and doesn't count as unfinished.

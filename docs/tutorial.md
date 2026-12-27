@@ -31,7 +31,7 @@ breadth first. It ends with one `RESULT` line:
 | `PASS` | Every reachable state of the model was explored, and no invariant, assertion, deadlock, leak, refinement or liveness property failed. | 0 |
 | `FAIL` | One did, and the output above it says which, then prints a shortest trace to it. | 1 |
 | `INCOMPLETE` | The search reached `--max-states` first. Nothing failed in what was explored. | 2 |
-| `REFUSED` | The program uses an ordering weaker than `seqcst` in a way the checker cannot cover (section 5). | 3 |
+| `REFUSED` | The program uses an ordering weaker than `seqcst` in a way the checker cannot cover (section 5), or a step depends on something other than the state. | 3 |
 
 A trace starts with the initial state. Each step then names the process that moved, the
 statement it moved from, the statement it stopped at, and every variable that changed, as
