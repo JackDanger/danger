@@ -1,6 +1,7 @@
 //! Searches small instances of the program for a real run that reaches a state.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use super::super::eval::Val;
 use super::super::facts::{reads, unknown, view, View};
@@ -101,8 +102,8 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         let mut pick = |sort: Sort| match sort {
             Sort::Scalar(Scalar::Bool) => Value::Word(roll() & 1),
             Sort::Scalar(_) => Value::Word(roll() % 4),
-            Sort::Array(_) => Value::Words(BTreeMap::new(), roll() % 2),
-            Sort::Map(_) => Value::Table(BTreeMap::new(), 0),
+            Sort::Array(_) => Value::Words(Arc::default(), roll() % 2),
+            Sort::Map(_) => Value::Table(Arc::default(), 0),
         };
         let mut counts: BTreeMap<usize, u64> = BTreeMap::new();
         let mut large = false;

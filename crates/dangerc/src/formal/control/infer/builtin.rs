@@ -4,6 +4,7 @@
 //! if every fact holds at a state, no step from it goes wrong, and so every fact holds after it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use super::super::eval::{Kind, Reading, Site, State, Val};
 use super::super::solver::{Halt, Solver, Verdict};
@@ -681,7 +682,7 @@ impl Search<'_, '_> {
             seed ^= seed << 17;
             match sort {
                 Sort::Scalar(_) => Value::Word(seed % 4),
-                Sort::Array(_) => Value::Words(BTreeMap::new(), 0),
+                Sort::Array(_) => Value::Words(Arc::default(), 0),
                 Sort::Map(_) => unreachable!("[`super::super::beside`] answers for such programs"),
             }
         };

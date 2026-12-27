@@ -8,32 +8,32 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-#[derive(Debug, Clone, PartialEq)]
-enum Node {
-    Atom(String),
-    List(Vec<Node>),
+/// Parts of the script, which holds the text.
+enum Node<'s> {
+    Atom(&'s str),
+    List(Vec<Node<'s>>),
 }
 
-impl Node {
-    fn atom(&self) -> &str {
+impl<'s> Node<'s> {
+    fn atom(&self) -> &'s str {
         if let Node::Atom(a) = self { a } else { "" }
     }
 
-    fn list(&self) -> &[Node] {
+    fn list(&self) -> &[Node<'s>] {
         if let Node::List(l) = self { l } else { &[] }
     }
 
     fn text(&self) -> String {
         match self {
-            Node::Atom(a) => a.clone(),
+            Node::Atom(a) => (*a).to_owned(),
             Node::List(l) => format!("({})", l.iter().map(Node::text).collect::<Vec<_>>().join(" ")),
         }
     }
 }
 
-fn parse(text: &str) -> Option<Vec<Node>> {
+fn parse(text: &str) -> Option<Vec<Node<'_>>> {
     let bytes = text.as_bytes();
-    let mut open: Vec<Vec<Node>> = vec![Vec::new()];
+    let mut open: Vec<Vec<Node<'_>>> = vec![Vec::new()];
     let mut k = 0;
     while k < bytes.len() {
         match bytes[k] {
@@ -45,12 +45,12 @@ fn parse(text: &str) -> Option<Vec<Node>> {
             c if c.is_ascii_whitespace() => {}
             quote @ (b'|' | b'"') => {
                 let end = k + 1 + bytes[k + 1..].iter().position(|b| *b == quote)?;
-                open.last_mut()?.push(Node::Atom(text[k..=end].to_owned()));
+                open.last_mut()?.push(Node::Atom(&text[k..=end]));
                 k = end;
             }
             _ => {
                 let end = k + bytes[k..].iter().position(|b| b.is_ascii_whitespace() || matches!(b, b'(' | b')')).unwrap_or(bytes.len() - k);
-                open.last_mut()?.push(Node::Atom(text[k..end].to_owned()));
+                open.last_mut()?.push(Node::Atom(&text[k..end]));
                 k = end - 1;
             }
         }
@@ -68,7 +68,7 @@ enum Sort {
     Array(u32, Option<u32>),
 }
 
-fn sort(n: &Node) -> Option<Sort> {
+fn sort(n: &Node<'_>) -> Option<Sort> {
     if n.atom() == "Bool" {
         return Some(Sort::Bool);
     }
@@ -96,7 +96,7 @@ fn range(w: u32) -> u128 {
     1 << w
 }
 
-fn value(n: &Node) -> Option<(u128, u32)> {
+fn value(n: &Node<'_>) -> Option<(u128, u32)> {
     match n {
         Node::Atom(a) => {
             let (digits, base, bits) = a.strip_prefix("#x").map(|d| (d, 16, 4)).or_else(|| a.strip_prefix("#b").map(|d| (d, 2, 1)))?;
@@ -131,9 +131,10 @@ impl Word {
     }
 }
 
+/// `'c` is how long the commands live, and `'s` the script that they are parts of.
 #[derive(Default)]
-struct Reader {
-    sorts: HashMap<String, Sort>,
+struct Reader<'c, 's> {
+    sorts: HashMap<&'s str, Sort>,
     out: String,
     fresh: usize,
     words: Vec<Word>,
@@ -144,9 +145,9 @@ struct Reader {
     /// For each divisor that is not a number, the multiples of it that a remainder leaves out.
     multiples: HashMap<String, Vec<String>>,
     /// Arrays given by what each index holds: its name and that, which a read of one looks up.
-    given: HashMap<String, (String, Node)>,
+    given: HashMap<&'s str, (&'s str, &'c Node<'s>)>,
     /// The one name that stands for an index while what it holds is read.
-    bound: Option<(String, Read)>,
+    bound: Option<(&'s str, Read)>,
     divides: bool,
 }
 
@@ -163,7 +164,7 @@ pub struct Whole {
 /// `script`, which holds every command since the last reset, over integers. None if it uses a
 /// command with no such reading.
 pub fn read(script: &str) -> Option<Whole> {
-    let mut scopes: Vec<Vec<Node>> = vec![Vec::new()];
+    let mut scopes: Vec<Vec<Node<'_>>> = vec![Vec::new()];
     for command in parse(script)? {
         match command.list().first().map_or("", Node::atom) {
             "push" => scopes.push(Vec::new()),
@@ -186,35 +187,35 @@ pub fn read(script: &str) -> Option<Whole> {
     (!(r.compared && r.even)).then_some(Whole { script: r.out, words: r.words, divides: r.divides })
 }
 
-impl Reader {
-    fn command(&mut self, c: &[Node]) -> Option<()> {
+impl<'c, 's> Reader<'c, 's> {
+    fn command(&mut self, c: &'c [Node<'s>]) -> Option<()> {
         match (c[0].atom(), c) {
-            ("set-option", _) => writeln!(self.out, "{}", Node::List(c.to_vec()).text()).ok(),
+            ("set-option", _) => writeln!(self.out, "({})", c.iter().map(Node::text).collect::<Vec<_>>().join(" ")).ok(),
             ("declare-const", [_, name, s]) => {
-                let (name, s) = (name.atom().to_owned(), sort(s)?);
-                self.declare(&name, s);
+                let (name, s) = (name.atom(), sort(s)?);
+                self.declare(name, s);
                 if let Sort::Bool | Sort::Word(_) = s {
                     let width = if let Sort::Word(w) = s { Some(w) } else { None };
-                    self.words.push(Word { given: name.clone(), whole: name.clone(), width });
+                    self.words.push(Word { given: name.to_owned(), whole: name.to_owned(), width });
                 }
                 self.sorts.insert(name, s);
                 Some(())
             }
             ("define-fun", [_, name, _, s, body]) => {
-                let (name, s) = (name.atom().to_owned(), sort(s)?);
+                let (name, s) = (name.atom(), sort(s)?);
                 if let [lambda, over, holds] = body.list() {
                     if let ("lambda", [over]) = (lambda.atom(), over.list()) {
-                        self.given.insert(name.clone(), (over.list().first()?.atom().to_owned(), holds.clone()));
+                        self.given.insert(name, (over.list().first()?.atom(), holds));
                     }
                 }
                 match self.expr(body) {
                     Some((text, is)) if is == s => writeln!(self.out, "(define-fun {name} () {} {text})", written(s)).ok()?,
                     Some(_) => return None,
-                    None => self.declare(&name, s),
+                    None => self.declare(name, s),
                 }
                 if body.list().first().is_some_and(|op| op.atom() == "select") {
                     let width = if let Sort::Word(w) = s { Some(w) } else { None };
-                    self.words.push(Word { given: name.clone(), whole: name.clone(), width });
+                    self.words.push(Word { given: name.to_owned(), whole: name.to_owned(), width });
                 }
                 self.sorts.insert(name, s);
                 Some(())
@@ -257,13 +258,13 @@ impl Reader {
         name
     }
 
-    fn expr(&mut self, e: &Node) -> Option<Read> {
+    fn expr(&mut self, e: &'c Node<'s>) -> Option<Read> {
         if let Some((n, w)) = value(e) {
             return ((1..=64).contains(&w) && n < range(w)).then(|| (n.to_string(), Sort::Word(w)));
         }
         let l = match e {
-            Node::Atom(a) if a == "true" || a == "false" => return Some((a.clone(), Sort::Bool)),
-            Node::Atom(a) => return self.bound.iter().find(|b| b.0 == *a).map(|b| b.1.clone()).or_else(|| self.sorts.get(a).map(|s| (a.clone(), *s))),
+            Node::Atom(a) if matches!(*a, "true" | "false") => return Some(((*a).to_owned(), Sort::Bool)),
+            Node::Atom(a) => return self.bound.iter().find(|b| b.0 == *a).map(|b| b.1.clone()).or_else(|| self.sorts.get(a).map(|s| ((*a).to_owned(), *s))),
             Node::List(l) => l,
         };
         let (op, rest) = l.split_first()?;
@@ -280,10 +281,10 @@ impl Reader {
             return None;
         }
         if let ("select", [Node::Atom(array), index]) = (op.atom(), rest) {
-            if let Some((name, holds)) = self.given.get(array).cloned() {
+            if let Some((name, holds)) = self.given.get(array).copied() {
                 let index = self.expr(index)?;
                 let outer = self.bound.replace((name, index));
-                let read = self.expr(&holds);
+                let read = self.expr(holds);
                 self.bound = outer;
                 return read;
             }
@@ -292,7 +293,7 @@ impl Reader {
         self.apply(op, &args)
     }
 
-    fn apply(&mut self, op: &Node, args: &[Read]) -> Option<Read> {
+    fn apply(&mut self, op: &Node<'s>, args: &[Read]) -> Option<Read> {
         let texts = || args.iter().map(|a| a.0.as_str()).collect::<Vec<_>>().join(" ");
         if let [_, name, by @ ..] = op.list() {
             let [(x, Sort::Word(w))] = args else { return None };

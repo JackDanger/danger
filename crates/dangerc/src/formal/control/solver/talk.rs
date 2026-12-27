@@ -8,7 +8,7 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use super::answers::{self, Use};
-use super::{hang_guard, Halt};
+use super::{hang_guard, pairs, Halt};
 
 pub(super) struct Talk {
     process: Option<Process>,
@@ -28,9 +28,16 @@ pub(super) struct Talk {
     /// The lines of this answer read so far.
     heard: Vec<String>,
     /// Known answers that the process gives again once it reads the questions.
-    owed: Vec<String>,
+    owed: Vec<Answer>,
     /// Held while the process works on a question.
     turn: Option<Turn>,
+}
+
+#[derive(Clone)]
+enum Answer {
+    Lines(Vec<String>),
+    /// The values of a model, without the terms that Z3 repeats before each.
+    Values(Vec<String>),
 }
 
 /// One of as many processes at work as there are processors. More of them would only slow each other.
@@ -127,6 +134,10 @@ impl Talk {
 
     /// Ends a question.
     pub fn ask(&mut self, guard: Instant) -> Result<(), Halt> {
+        self.put(guard, Answer::Lines)
+    }
+
+    fn put(&mut self, guard: Instant, answer: fn(Vec<String>) -> Answer) -> Result<(), Halt> {
         self.key = answers::key(&self.key, &self.text[self.asked..]);
         self.asked = self.text.len();
         self.heard.clear();
@@ -135,7 +146,7 @@ impl Talk {
         self.expected = if used == Use::Off { None } else { answers::find(&self.key) };
         if used == Use::On {
             if let Some(lines) = &self.expected {
-                self.owed.extend(lines.iter().cloned());
+                self.owed.push(answer(lines.clone()));
                 self.known = lines.iter().cloned().collect();
                 return Ok(());
             }
@@ -150,8 +161,10 @@ impl Talk {
         input.write_all(rest.as_bytes()).and_then(|()| input.flush()).map_err(|e| stopped(guard, &e.to_string()))?;
         self.sent = self.text.len();
         for k in 0..self.owed.len() {
-            let now = self.hear(guard)?;
-            differ(&self.owed[k], &now)?;
+            match self.owed[k].clone() {
+                Answer::Lines(lines) => lines.iter().try_for_each(|line| differ(line, &self.hear(guard)?))?,
+                Answer::Values(values) => differ(&values.join(" "), &self.model(guard)?.join(" "))?,
+            }
         }
         self.owed.clear();
         Ok(())
@@ -183,6 +196,33 @@ impl Talk {
         let line = self.hear(guard)?;
         self.heard.push(line.clone());
         Ok(line)
+    }
+
+    /// Reads the values of a model up to a line that says `end`.
+    fn model(&mut self, guard: Instant) -> Result<Vec<String>, Halt> {
+        let mut text = String::new();
+        loop {
+            let line = self.hear(guard)?;
+            if line == "end" {
+                return Ok(pairs(&text));
+            }
+            text.push_str(&line);
+            text.push(' ');
+        }
+    }
+
+    /// Ends a question for the values of `count` terms, and reads them.
+    pub fn values(&mut self, guard: Instant, count: usize) -> Result<Vec<String>, Halt> {
+        self.put(guard, Answer::Values)?;
+        if !self.known.is_empty() {
+            return Ok(std::mem::take(&mut self.known).into());
+        }
+        self.heard = self.model(guard)?;
+        if self.heard.len() != count {
+            return Err(Halt::Failed(format!("unexpected z3 model of {count} terms: {}", self.heard.join(" "))));
+        }
+        self.understood()?;
+        Ok(std::mem::take(&mut self.heard))
     }
 
     /// Says that the answer was read to its end and understood. Only such an answer is kept.

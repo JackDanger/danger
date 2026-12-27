@@ -1,6 +1,7 @@
 //! Real runs of small instances, whose states no fact may exclude.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use super::super::eval::{Reading, State};
 use super::super::facts::{reads, unknown, view, Row, View};
@@ -46,8 +47,8 @@ impl Dice {
         match sort {
             Sort::Scalar(Scalar::Bool) => Value::Word(self.roll() & 1),
             Sort::Scalar(_) => Value::Word(self.roll() % 4),
-            Sort::Array(_) => Value::Words(BTreeMap::new(), self.roll() % 2),
-            Sort::Map(_) => Value::Table(BTreeMap::new(), 0),
+            Sort::Array(_) => Value::Words(Arc::default(), self.roll() % 2),
+            Sort::Map(_) => Value::Table(Arc::default(), 0),
         }
     }
 }
@@ -139,7 +140,7 @@ impl Search<'_, '_> {
             if ended || system.shape.iter().any(|t| terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0) {
                 continue;
             }
-            let mut seen: HashSet<String> = HashSet::new();
+            let mut seen: HashSet<Vec<Option<Value>>> = HashSet::new();
             let most = steps * (round + 1) / ROUNDS;
             while taken < most {
                 taken += 1;
@@ -157,7 +158,7 @@ impl Search<'_, '_> {
                         memo.put(t, v.clone());
                         env.insert(t, v);
                     }
-                    if seen.insert(format!("{state:?}")) {
+                    if seen.insert(state.clone()) {
                         for (g, t, unreadable) in &claims {
                             if !failures.contains_key(g) && terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0 {
                                 let mut example = self.shown(&env);

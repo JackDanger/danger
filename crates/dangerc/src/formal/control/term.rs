@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 pub type T = u32;
 
@@ -669,11 +670,11 @@ fn fold(op: &str, w: u32, x: u64, y: u64) -> Option<u64> {
 }
 
 /// A concrete value, for simulation.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
     Word(u64),
-    Words(BTreeMap<u64, u64>, u64),
-    Table(BTreeMap<Vec<u64>, u64>, u64),
+    Words(Arc<BTreeMap<u64, u64>>, u64),
+    Table(Arc<BTreeMap<Vec<u64>, u64>>, u64),
 }
 
 impl Value {
@@ -681,8 +682,8 @@ impl Value {
     pub fn zero(sort: Sort) -> Self {
         match sort {
             Sort::Scalar(_) => Self::Word(0),
-            Sort::Array(_) => Self::Words(BTreeMap::new(), 0),
-            Sort::Map(_) => Self::Table(BTreeMap::new(), 0),
+            Sort::Array(_) => Self::Words(Arc::default(), 0),
+            Sort::Map(_) => Self::Table(Arc::default(), 0),
         }
     }
 
@@ -809,7 +810,7 @@ impl Terms {
                 }
             }
         }
-        env.extend(tables.into_iter().map(|(map, rows)| (map, Value::Table(rows, 0))));
+        env.extend(tables.into_iter().map(|(map, rows)| (map, Value::Table(Arc::new(rows), 0))));
         env
     }
 
@@ -830,7 +831,7 @@ impl Terms {
             Node::Var(_) => pick(*sort),
             Node::Constant(v) => {
                 let v = self.value(*v, known, pick).word();
-                if matches!(sort, Sort::Map(_)) { Value::Table(BTreeMap::new(), v) } else { Value::Words(BTreeMap::new(), v) }
+                if matches!(sort, Sort::Map(_)) { Value::Table(Arc::default(), v) } else { Value::Words(Arc::default(), v) }
             }
             Node::Lambda(bound, body) => {
                 let mut free = HashSet::new();
@@ -842,7 +843,7 @@ impl Terms {
                     here.insert(*bound, Value::Word(k));
                     (k, self.value(*body, &mut here, pick).word())
                 });
-                Value::Words(words.collect(), 0)
+                Value::Words(Arc::new(words.collect()), 0)
             }
             Node::App(op, args) => self.apply(op, args, *sort, known, pick),
         };
@@ -870,22 +871,32 @@ impl Terms {
             }
             _ => {}
         }
-        let vals: Vec<Value> = args.iter().map(|&a| self.value(a, known, pick)).collect();
+        // Nearly every operator has few arguments, and this runs millions of times.
+        let mut few = [Value::Word(0), Value::Word(0), Value::Word(0)];
+        let many: Vec<Value>;
+        let vals: &[Value] = if let Some(few) = few.get_mut(..args.len()) {
+            few.iter_mut().zip(args).for_each(|(v, &a)| *v = self.value(a, known, pick));
+            few
+        } else {
+            many = args.iter().map(|&a| self.value(a, known, pick)).collect();
+            &many
+        };
         if op == "=" {
             return Value::Word(u64::from(vals[0] == vals[1]));
         }
-        match (op, vals.as_slice()) {
+        match (op, vals) {
             ("get", [Value::Table(rows, rest), key @ ..]) => {
                 let key: Vec<u64> = key.iter().map(Value::word).collect();
                 return Value::Word(rows.get(&key).copied().unwrap_or(*rest));
             }
             ("put", [Value::Table(rows, rest), key @ .., v]) => {
                 let mut rows = rows.clone();
+                let all = Arc::make_mut(&mut rows);
                 let key = key.iter().map(Value::word).collect();
                 if v.word() == *rest {
-                    rows.remove(&key);
+                    all.remove(&key);
                 } else {
-                    rows.insert(key, v.word());
+                    all.insert(key, v.word());
                 }
                 return Value::Table(rows, *rest);
             }
@@ -894,7 +905,7 @@ impl Terms {
             }
             ("store", [Value::Words(words, rest), at, v]) => {
                 let mut words = words.clone();
-                words.insert(at.word(), v.word());
+                Arc::make_mut(&mut words).insert(at.word(), v.word());
                 return Value::Words(words, *rest);
             }
             _ => {}

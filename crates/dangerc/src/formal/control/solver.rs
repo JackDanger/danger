@@ -130,6 +130,8 @@ pub struct Solver {
     answered: &'static str,
     /// Every command since the last reset.
     script: String,
+    /// The script over integers, if it was read for this query already.
+    whole: Option<Option<whole::Whole>>,
     /// The solver that reads the same queries over integers.
     integers: Option<Box<Solver>>,
     /// Whether the last model stands in a scope of its own.
@@ -154,7 +156,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), integers: None, fixed: false })
+        Ok(Solver { talk: talk::Talk::new()?, guard, counted: 0, written: 0, answered: "", script: String::new(), whole: None, integers: None, fixed: false })
     }
 
     /// Gives up at `guard` from here on.
@@ -179,6 +181,7 @@ impl Solver {
         self.fixed = false;
         self.talk.reset();
         self.script.clear();
+        self.whole = None;
         self.counted = 0;
         Ok(())
     }
@@ -188,6 +191,7 @@ impl Solver {
             self.write("(pop)\n")?;
         }
         self.script.push_str(text);
+        self.whole = None;
         self.write(text)
     }
 
@@ -231,7 +235,8 @@ impl Solver {
     }
 
     pub fn check(&mut self, meter: &Meter) -> Result<Verdict, Halt> {
-        let divides = self.script.contains("(bvurem ") && whole::read(&self.script).is_some_and(|w| w.divides);
+        self.whole = self.script.contains("(bvurem ").then(|| whole::read(&self.script));
+        let divides = matches!(&self.whole, Some(Some(w)) if w.divides);
         self.climb(if divides { &DIVIDING } else { &LADDER }, meter)
     }
 
@@ -277,7 +282,7 @@ impl Solver {
 
     /// Asks about the integers. Their model counts only once the words agree to it.
     fn integers(&mut self, meter: &Meter, most: u64) -> Result<Verdict, Halt> {
-        let Some(whole) = whole::read(&self.script) else { return Ok(Verdict::Unknown) };
+        let Some(whole) = self.whole.take().unwrap_or_else(|| whole::read(&self.script)) else { return Ok(Verdict::Unknown) };
         let mut z3 = match self.integers.take() {
             Some(z3) => z3,
             None => Box::new(Solver::start(self.guard)?),
@@ -310,22 +315,7 @@ impl Solver {
             return Ok(Vec::new());
         }
         self.write(&format!("(get-value ({}))\n(echo \"end\")\n", terms.join(" ")))?;
-        self.flush()?;
-        let mut text = String::new();
-        loop {
-            let line = self.line()?;
-            if line == "end" {
-                break;
-            }
-            text.push_str(&line);
-            text.push(' ');
-        }
-        let out: Vec<String> = pairs(&text).into_iter().collect();
-        if out.len() != terms.len() {
-            return Err(Halt::Failed(format!("unexpected z3 model: {text}")));
-        }
-        self.talk.understood()?;
-        Ok(out)
+        self.talk.values(self.guard, terms.len())
     }
 }
 

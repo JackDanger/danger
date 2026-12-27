@@ -14,9 +14,9 @@ use std::sync::OnceLock;
 use crate::cli::toolchain::sha256_bytes;
 
 /// The size at which a file forgets the older half of its answers. There are at most 4096 files.
-const FULL: u64 = 32 * 1024;
+const FULL: u64 = 64 * 1024;
 /// An answer longer than this is not kept.
-const LONG: usize = 4 * 1024;
+const LONG: usize = 32 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Use {
@@ -52,6 +52,43 @@ fn dir() -> Option<&'static Path> {
     DIR.get_or_init(|| Some(crate::home::Home::find().ok()?.shared().join("answers"))).as_deref()
 }
 
+/// Writes each word without its leading zeros, since most words of a model are small: `#x00ff` is
+/// `#4xff`, which Z3 never writes.
+fn short(text: &str) -> String {
+    let mut out = String::new();
+    let mut parts = text.split("#x");
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let digits = part.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let (word, rest) = part.split_at(digits);
+        out.push_str(&format!("#{digits}x{}{rest}", word.trim_start_matches('0')));
+    }
+    out
+}
+
+/// What [`short`] was given. None if it cannot have written this.
+fn long(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('#') {
+        out.push_str(&rest[..=at]);
+        rest = &rest[at + 1..];
+        let count = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if count == 0 {
+            continue;
+        }
+        let digits: usize = rest[..count].parse().ok().filter(|n| *n <= 64)?;
+        rest = rest[count..].strip_prefix('x')?;
+        let kept = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+        out.push('x');
+        (kept..digits).for_each(|_| out.push('0'));
+        out.push_str(&rest[..kept]);
+        rest = &rest[kept..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 fn sum(key: &str, lines: &str) -> String {
     sha256_bytes(format!("{key} {lines}").as_bytes())[..16].to_owned()
 }
@@ -66,7 +103,7 @@ fn find_in(dir: &Path, key: &str) -> Option<Vec<String>> {
     let all = String::from_utf8_lossy(&all);
     let kept = all.lines().rev().filter_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.split_once(' '));
     let mut whole = kept.filter(|(check, lines)| *check == sum(key, lines));
-    whole.next().map(|(_, lines)| lines.split('\t').map(str::to_owned).collect())
+    whole.next().and_then(|(_, lines)| Some(long(lines)?.split('\t').map(str::to_owned).collect()))
 }
 
 /// Losing an answer costs time and nothing else, so nothing here is an error.
@@ -77,7 +114,11 @@ pub(super) fn keep(key: &str, lines: &[String]) {
 }
 
 fn keep_in(dir: &Path, key: &str, lines: &[String]) {
-    let text = lines.join("\t");
+    let given = lines.join("\t");
+    let text = short(&given);
+    if long(&text).as_ref() != Some(&given) {
+        return;
+    }
     if lines.is_empty() || text.len() > LONG || text.contains('\n') || text.matches('\t').count() + 1 != lines.len() {
         return;
     }
@@ -124,12 +165,21 @@ mod tests {
     }
 
     #[test]
+    fn words_are_written_short_and_read_back() {
+        for text in ["#x00000000000000ff", "#x0000 #b0101 ((as const (Array A B)) #x0a)", "sat", "(store #xffff #x00a #x0)", "#", "a #3 b"] {
+            assert!(long(&short(text)).is_none_or(|t| t == text), "{text}");
+        }
+        assert_eq!(short("#x00000000000000ff #x00"), "#16xff #2x");
+        assert_eq!(long("#16xff #2x").as_deref(), Some("#x00000000000000ff #x00"));
+    }
+
+    #[test]
     fn a_full_file_keeps_its_newer_answers() {
         let dir = std::env::temp_dir().join(format!("danger-answers-full-{}", std::process::id()));
-        let keys: Vec<String> = (0..600).map(|n| format!("abc{}", &key("", &n.to_string())[3..])).collect();
+        let keys: Vec<String> = (0..1500).map(|n| format!("abc{}", &key("", &n.to_string())[3..])).collect();
         keys.iter().for_each(|k| keep_in(&dir, k, &["sat".to_owned()]));
         assert!(dir.join("abc").metadata().unwrap().len() < 2 * FULL);
-        assert!(find_in(&dir, &keys[0]).is_none() && find_in(&dir, &keys[599]).is_some());
+        assert!(find_in(&dir, &keys[0]).is_none() && find_in(&dir, &keys[1499]).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
