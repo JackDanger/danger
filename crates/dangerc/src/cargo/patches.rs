@@ -33,7 +33,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("icu_locale_core", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_provider", &["2.1.1", "2.2.0", "2.3.1", "2.4.0"]),
-    ("indexmap", &["1.9.3", "2.13.0", "2.14.0", "2.14.2"]),
     ("inventory", &["0.3.25"]),
     ("iri-string", &["0.7.10"]),
     ("libm", &["0.2.16"]),
@@ -128,7 +127,7 @@ pub fn apply_owned(package: &str, text: String) -> String {
     }
     let text = match package {
         "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
-        "hcl-edit" | "indexmap" => rewrite_hcl_edit(text),
+        "hcl-edit" => rewrite_hcl_edit(text),
         "generic-array" => rewrite_generic_array_functional(text),
         "chacha20" => rewrite_chacha20_compile_error(text),
         "ndarray" => rewrite_ndarray_parts_ptr(text),
@@ -216,18 +215,6 @@ fn rewrite_hcl_edit(text: String) -> String {
     .replace(
         "cut_err(fail)",
         "cut_err(fail::<Input<'_>, _, winnow::error::ErrMode<ContextError>>)",
-    )
-    .replace(
-        "        f.debug_list().entries(self).finish()",
-        "        f.debug_list().entries(self.iter()).finish()",
-    )
-    .replace(
-        "        <[T] as PartialEq<Slice<U>>>::eq(self, other)",
-        "        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
-    )
-    .replace(
-        "        impl<T> Index<$range> for Slice<T> {\n            type Output = Self;\n\n            fn index(&self, range: $range) -> &Self::Output {",
-        "        impl<T> Index<$range> for Slice<T> {\n            type Output = Self;\n\n            fn index(&self, range: $range) -> &Self {",
     )
     .replace(
         "    digit1.try_map(|s: &str| u64::from_str(s)).parse_next(input)",
