@@ -731,12 +731,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "crate::extensions::unicode::Key::try_from_str(\"rg\").unwrap()",
                 );
             }
-            if out.contains("$crate::extensions::unicode::key!($ext_key)") {
-                out = out.replace(
-                    "$crate::extensions::unicode::key!($ext_key)",
-                    "$crate::extensions::unicode::Key::try_from_str($ext_key).unwrap()",
-                );
-            }
         }
         "icu_properties" => {
             if out.contains("impl<T: TrieValue> CodePointMapDataBorrowed<'static, T> {")
@@ -833,33 +827,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "    type EncodedStruct: ?Sized;",
                 );
             }
-            if out.contains("pub trait DynamicDataMarker: 'static {") {
-                out = out.replace(
-                    "pub trait DynamicDataMarker: 'static {",
-                    "pub trait DynamicDataMarker {",
-                );
-            }
-            if out.contains("pub fn dynamic_cast<M2>(self) -> Result<DataPayload<M2>, DataError>\n    where\n        M2: DynamicDataMarker,") {
-                out = out
-                    .replace(
-                        "    pub fn dynamic_cast<M2>(self) -> Result<DataPayload<M2>, DataError>\n    where\n        M2: DynamicDataMarker,",
-                        "    pub fn dynamic_cast<M2>(self) -> Result<DataPayload<M2>, DataError>\n    where\n        M: 'static,\n        M2: DynamicDataMarker + 'static,",
-                    )
-                    .replace(
-                        "    pub fn dynamic_cast_mut<M2>(&mut self) -> Result<&mut DataPayload<M2>, DataError>\n    where\n        M2: DynamicDataMarker,",
-                        "    pub fn dynamic_cast_mut<M2>(&mut self) -> Result<&mut DataPayload<M2>, DataError>\n    where\n        M: 'static,\n        M2: DynamicDataMarker + 'static,",
-                    )
-                    .replace(
-                        "    pub fn dynamic_cast<M2>(self) -> Result<DataResponse<M2>, DataError>\n    where\n        M2: DynamicDataMarker,",
-                        "    pub fn dynamic_cast<M2>(self) -> Result<DataResponse<M2>, DataError>\n    where\n        M: 'static,\n        M2: DynamicDataMarker + 'static,",
-                    );
-            }
-            if out.contains("pub struct ErasedMarker<DataStruct: for<'a> Yokeable<'a>>(PhantomData<DataStruct>);") {
-                out = out.replace(
-                    "pub struct ErasedMarker<DataStruct: for<'a> Yokeable<'a>>(PhantomData<DataStruct>);",
-                    "pub struct ErasedMarker<DataStruct>(PhantomData<DataStruct>);",
-                );
-            }
             if out.contains("M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,") {
                 out = out.replace(
                     "M::DataStruct: ZeroFrom<'static, <M::DataStruct as MaybeAsVarULE>::EncodedStruct>,",
@@ -875,25 +842,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "DataPayloadInner::Yoke(yoke) => yoke.try_map_project_cloned(f)?,",
                         "DataPayloadInner::Yoke(yoke) => Yoke::__dg_with_cart(unsafe { M2::DataStruct::make(f(yoke.get(), PhantomData)?) }, yoke.backing_cart().clone()),",
-                    )
-                    .replace(
-                        "        DataPayload(match self.0 {\n            DataPayloadInner::Yoke(yoke) => DataPayloadInner::Yoke(yoke),\n            DataPayloadInner::StaticRef(r) => DataPayloadInner::StaticRef(r),\n        })",
-                        "        unsafe {\n            let out = core::mem::transmute_copy::<Self, DataPayload<M2>>(&self);\n            core::mem::forget(self);\n            out\n        }",
-                    )
-                    .replace(
-                        "        let mut option_self = Some(self);\n        let mut option_out = None::<DataPayload<M2>>;\n        if let Some(x) = (&mut option_out as &mut dyn core::any::Any).downcast_mut() {\n            core::mem::swap(&mut option_self, x);\n            debug_assert!(option_out.is_some());\n            if let Some(out) = option_out {\n                return Ok(out);\n            }\n        }",
-                        "        if core::any::TypeId::of::<M>() == core::any::TypeId::of::<M2>() {\n            unsafe {\n                let out = core::mem::transmute_copy::<Self, DataPayload<M2>>(&self);\n                core::mem::forget(self);\n                return Ok(out);\n            }\n        }",
-                    )
-                    .replace(
-                        "        let this: &mut dyn core::any::Any = self;\n        if let Some(this) = this.downcast_mut() {\n            Ok(this)\n        } else {",
-                        "        if core::any::TypeId::of::<M>() == core::any::TypeId::of::<M2>() {\n            Ok(unsafe { &mut *(self as *mut Self as *mut DataPayload<M2>) })\n        } else {",
                     );
-            }
-            if out.contains("#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash, ULE)]\n#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]\n#[repr(transparent)]\npub struct DataMarkerIdHash([u8; 4]);") {
-                out = out.replace(
-                    "#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash, ULE)]\n#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]\n#[repr(transparent)]\npub struct DataMarkerIdHash([u8; 4]);",
-                    "#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash)]\n#[cfg_attr(feature = \"serde\", derive(serde::Serialize, serde::Deserialize))]\n#[repr(transparent)]\npub struct DataMarkerIdHash([u8; 4]);\nunsafe impl zerovec::ule::ULE for DataMarkerIdHash {\n    #[inline]\n    fn validate_bytes(bytes: &[u8]) -> Result<(), zerovec::ule::UleError> {\n        if bytes.len() % 4 == 0 {\n            Ok(())\n        } else {\n            Err(zerovec::ule::UleError::length::<Self>(bytes.len()))\n        }\n    }\n}",
-                );
             }
             if out.contains("pub struct DataMarkerAttributes")
                 && out.contains("unsafe { &*(s as *const str as *const Self) }") {
