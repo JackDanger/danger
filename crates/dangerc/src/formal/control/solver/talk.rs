@@ -29,6 +29,8 @@ pub(super) struct Talk {
     heard: Vec<String>,
     /// Known answers that the process gives again once it reads the questions.
     owed: Vec<Answer>,
+    /// Whether z3 had to be asked since nothing was kept.
+    pub missed: bool,
     /// Held while the process works on a question.
     turn: Option<Turn>,
 }
@@ -104,7 +106,7 @@ impl Talk {
         let named = crate::formal::z3::program().and_then(|z3| answers::name(&z3, &options));
         let process = if named.is_some() { None } else { Some(Process::start(&options)?) };
         let z3 = named.unwrap_or_default();
-        Ok(Talk { process, options, key: z3.clone(), z3, text: String::new(), sent: 0, asked: 0, known: VecDeque::new(), expected: None, heard: Vec::new(), owed: Vec::new(), turn: None })
+        Ok(Talk { process, options, key: z3.clone(), z3, text: String::new(), sent: 0, asked: 0, known: VecDeque::new(), expected: None, heard: Vec::new(), owed: Vec::new(), missed: false, turn: None })
     }
 
     /// Begins again with another process. Z3 has a `(reset)`, but settings such as
@@ -151,6 +153,7 @@ impl Talk {
                 return Ok(());
             }
         }
+        self.missed |= used == Use::On;
         let process = match &mut self.process {
             Some(process) => process,
             none => none.insert(Process::start(&self.options)?),

@@ -5,6 +5,7 @@
 //! can break. Only a round in which every remaining fact is `unsat` to break, from exactly those
 //! facts, ends the search.
 
+mod ahead;
 mod ask;
 mod builtin;
 mod directed;
@@ -15,8 +16,6 @@ mod relevance;
 mod walk;
 
 pub use ask::parts;
-use ask::Question;
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -1283,30 +1282,30 @@ impl Search<'_, '_> {
         let mut at: BTreeMap<usize, usize> = BTreeMap::new();
         let ends: Vec<T> = self.system.start_sites.iter().filter(|s| s.kind.ends()).map(|s| s.when).collect();
         let mut z3 = self.solver()?;
-        for (n, case) in [start].into_iter().chain(cases).enumerate() {
+        let all: Vec<&Case> = [start].into_iter().chain(cases).collect();
+        let mut asked_ahead = false;
+        for (n, case) in all.iter().copied().enumerate() {
+            if !asked_ahead && z3.missed() {
+                self.ask_ahead(&ahead::Checked { all: &all, alive, proving }, n);
+                asked_ahead = true;
+            }
             let step = n.checked_sub(1).map(|k| &self.system.transitions[k]);
             let mut declared = HashSet::new();
             let mut ready = false;
-            let mut order: Vec<usize> = (0..self.goals.len()).collect();
-            order.sort_by_key(|g| (case.lens(*g).is_some(), self.covers[*g].is_none()));
             let settled = self.after(case, alive, proving, true);
             let mut told = false;
-            for g in order {
+            for g in self.order(case) {
                 let goal = &self.goals[g];
                 let Some(t) = case.claims[g] else { continue };
                 if !proving[g] || out.contains_key(&g) || self.terms.as_bool(t) == Some(true) {
                     continue;
                 }
                 let mut real = step.is_none() && !self.system.start_drawn;
-                let lens = case.focus.get(g).and_then(Option::as_ref);
-                let verdict = if let Some(l) = lens {
+                let verdict = if case.lens(g).is_some() {
                     (ready, told) = (false, false);
                     let lost = out.keys().copied().collect();
                     let others = self.against(case, g, alive, proving, &lost);
-                    let known: Vec<T> = case.given.iter().chain(&l.known[g]).copied().collect();
-                    let [stated, lemmas] = [&l.stated, &l.known].map(|all| all.iter().flatten().copied().collect::<Vec<T>>());
-                    let question = Question { known: &known, others: &others, stated: &stated, lemmas: &lemmas, claim: l.claim.unwrap_or(t), skolems: &case.chosen[g].skolems };
-                    let (verdict, used) = self.judged(&mut z3, &question)?;
+                    let (verdict, used) = self.focused(&mut z3, case, g, &others)?;
                     drop(self.rested.remove(&(n, g)));
                     self.rested.extend(used.map(|used| ((n, g), used)));
                     verdict

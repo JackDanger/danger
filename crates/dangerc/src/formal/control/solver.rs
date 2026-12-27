@@ -115,6 +115,11 @@ impl Meter {
         self.guard
     }
 
+    /// What may still be spent.
+    pub fn left(&self) -> u64 {
+        self.limit - self.spent()
+    }
+
     pub fn spent(&self) -> u64 {
         self.spent.load(Relaxed).min(self.limit)
     }
@@ -184,6 +189,11 @@ impl Solver {
         self.whole = None;
         self.counted = 0;
         Ok(())
+    }
+
+    /// Whether an answer was not kept yet, though the next one will be.
+    pub fn missed(&self) -> bool {
+        self.talk.missed || self.integers.as_ref().is_some_and(|z3| z3.missed())
     }
 
     pub fn send(&mut self, text: &str) -> Result<(), Halt> {

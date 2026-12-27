@@ -47,7 +47,7 @@ enum Plain {
     Other,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Terms {
     nodes: Vec<(Node, Sort)>,
     /// How to find the word that each node stands for.
