@@ -14,7 +14,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("anymap3", &["1.1.0"]),
     ("axum", &["0.8.9"]),
     ("bytemuck", &["1.25.2"]),
-    ("cbc", &["0.1.2"]),
     ("chacha20", &["0.10.0", "0.10.2"]),
     ("clap_builder", &["4.5.60", "4.6.0", "4.6.7"]),
     ("cmov", &["0.5.4"]),
@@ -537,15 +536,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "self.into_boxed_bytes().box_bytes_of()",
                     "{ let b = self.into_boxed_bytes(); let layout = Layout::for_value(&*b); let ptr = Box::into_raw(b) as *mut u8; BoxBytes { ptr: unsafe { NonNull::new_unchecked(ptr) }, layout } }",
                 );
-            }
-        }
-        "cbc" => {
-            if out.contains("impl<'a, BS, BK> BlockBackend for Backend<'a, BS, BK>") {
-                if let Some(i1) = out.find("    #[inline(always)]\n    fn proc_par_blocks(") {
-                    if let Some(i2) = out[i1..].find("\n}\n") {
-                        out.replace_range(i1..i1 + i2, "");
-                    }
-                }
             }
         }
         "cmov" => {

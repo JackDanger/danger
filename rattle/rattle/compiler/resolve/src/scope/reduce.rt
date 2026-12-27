@@ -19,7 +19,7 @@ ghost { from RattleLemmas.Results use IfOk };
 
 use super::projection::is_at_arguments;
 use super::search::{Frame, Next, Task, Wanted, met_by};
-use super::witness::{fixed_parts, is_generic, is_same_bound};
+use super::witness::{fixed_parts, fixed_witness, is_generic, is_same_bound};
 use crate::Error;
 use crate::scope::{Fact, Scope};
 use crate::terms::{Arguments, TraitBound, are_same, out_of_binder};
@@ -67,6 +67,9 @@ impl<'a> Scope<'a> {
             let value = fixed_value(types, whole, index)?;
             return Some(self.reduce_further(types, wanted, part, value));
         }
+        if let Some(fixed) = fixed_witness_value(types, whole, index) {
+            return Some(self.reduce_further(types, wanted, part, fixed));
+        }
 
         let inner = self.part_fact(types, whole, index)?;
         if !matches!(types.head(inner.bound), Head::Bound { binds: 0, .. }) {
@@ -74,6 +77,53 @@ impl<'a> Scope<'a> {
         }
         let task = self.part_impl(types, whole, index, inner.shown())?;
         Some(stack::Step::Call(task, Frame::Projected(wanted, part)))
+    }
+
+    pub(super) fn reduce_fixed(&self, types: &mut Inference, bound: TraitBound) -> TraitBound
+        requires ready { IsReady self.now types.old }
+        requires bound { IsBound (items_of self.now) types.old.table bound }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IsBound (items_of self.now) types.new.table result }
+    {
+        let mut current = bound.ty;
+        for _ in 0..16 {
+            if types.is_too_large(current, self.items().limits()) {
+                break;
+            }
+            let mut replacement = None;
+            let mut walk = Preorder::new(current);
+            while let Some(part) = walk.next() {
+                if let Head::Part(index) = types.head(part)
+                    && types.lifetimes(part).is_empty()
+                {
+                    let witness = types.child(part, 0);
+                    if let Some(whole_bound) = self.bound_of(types, witness) {
+                        let whole = Fact::new(whole_bound, witness);
+                        let value = if self.is_type_part(whole.trait_id, index) {
+                            fixed_value(types, whole, index)
+                        } else {
+                            fixed_witness_value(types, whole, index)
+                        };
+                        if let Some(value) = value
+                            && value != part
+                        {
+                            replacement = Some((part, value));
+                            break;
+                        }
+                    }
+                }
+                walk.enter(types.children(part));
+            }
+            let Some((part, value)) = replacement else {
+                break;
+            };
+            let next = replaced(types, current, part, value);
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        bound.like(current)
     }
 
     pub(super) fn after_projected(
@@ -394,6 +444,21 @@ fn fixed_value(types: &mut Inference, fact: Fact, index: u32) -> Option<Ty>
     ensures has { HasAny types.new.table result }
 {
     let value = *fixed_parts(types, fact.bound, index).as_slice().first()?;
+    if !matches!(types.head(fact.bound), Head::Bound { binds: 0, .. }) {
+        None
+    } else if is_at_arguments(types, fact.witness) {
+        Some(out_of_binder(types, value, 0))
+    } else {
+        Some(value)
+    }
+}
+
+fn fixed_witness_value(types: &mut Inference, fact: Fact, index: u32) -> Option<Ty>
+    requires { Has types.old.table fact.bound × Has types.old.table fact.witness }
+    ensures keeps { AddsNothing types.old.table types.new.table }
+    ensures has { HasAny types.new.table result }
+{
+    let value = fixed_witness(types, fact.bound, index)?;
     if !matches!(types.head(fact.bound), Head::Bound { binds: 0, .. }) {
         None
     } else if is_at_arguments(types, fact.witness) {
