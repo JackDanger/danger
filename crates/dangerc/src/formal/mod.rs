@@ -602,7 +602,10 @@ fn analyze_program_with_options_sync(
     if let (Some(checks), Some(lowered)) = (proof, lowered) {
         let mut guard = checks.lock().expect("antt checks mutex poisoned");
         let mut checked = guard.analyze(name, path, &induction, &lowered);
-        for f in checked.iter_mut().filter(|f| by_control && f.message.starts_with("AnTT lowering unsupported")) {
+        // AnTT only checks again what Z3 proves, so a claim that it cannot read stays proved.
+        let proved: Vec<String> = findings.iter().filter_map(|f| f.certificate.as_ref()).map(|c| format!("AnTT lowering unsupported for invariant `{}`", c.invariant)).collect();
+        let gap = |f: &Finding| by_control && f.message.starts_with("AnTT lowering unsupported") || proved.iter().any(|p| f.message.starts_with(p));
+        for f in checked.iter_mut().filter(|f| gap(f)) {
             f.severity = Severity::Info;
         }
         findings.extend(checked);

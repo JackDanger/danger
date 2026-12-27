@@ -226,6 +226,23 @@ fn induction_is_opt_in_and_must_prove_the_requested_predicate() {
     }
 }
 
+/// AnTT checks some proofs of Z3 a second time. One that it cannot read is still a proof.
+#[test]
+fn a_claim_that_antt_cannot_read_stays_proved() {
+    if !super::live_z3() {
+        return;
+    }
+    let judged = |claim: &str| {
+        let program = parse_dg(&format!("shared x: u8 = 2; shared y: u8 = 0; proc p {{ store x = 1; }} proc q {{ store y = 3; }} invariant claim: {claim};"));
+        let checks = std::sync::Mutex::new(super::antt::Checks::default());
+        let report = super::analyze_program_with_options_sync("pair", Path::new("pair.dg"), &program, MemoryModel::Rc11, false, Some(&checks), None);
+        let gaps: Vec<Severity> = report.findings.iter().filter(|f| f.message.starts_with("AnTT lowering unsupported")).map(|f| f.severity).collect();
+        (report.findings.iter().any(|f| f.severity == Severity::Error), gaps)
+    };
+    assert_eq!(judged("!(y <= 0 && x < 0)"), (false, vec![Severity::Info]));
+    assert_eq!(judged("!(y <= 0 && x < 2)"), (true, vec![Severity::Error]));
+}
+
 #[test]
 fn network_analysis_reports_the_mailbox_instead_of_simulating_a_sample_node() {
     for name in ["value", "dedup_seen"] {
