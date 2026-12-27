@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher as _};
 use std::sync::Arc;
 
 pub type T = u32;
@@ -36,8 +37,9 @@ enum Node {
 #[derive(Clone, Copy)]
 enum Plain {
     Word(u64),
-    And,
-    Or,
+    /// Where its arguments are in [`Terms::parts`], and how many.
+    And(u32, u32),
+    Or(u32, u32),
     Not(T),
     Ite(T, T, T),
     Eq(T, T),
@@ -52,7 +54,11 @@ pub struct Terms {
     nodes: Vec<(Node, Sort)>,
     /// How to find the word that each node stands for.
     plain: Vec<Plain>,
-    known: HashMap<(Node, Sort), T>,
+    /// The arguments of every `and` and `or`.
+    parts: Vec<T>,
+    /// The last term with each hash, and for each term the one before it with the same hash.
+    known: HashMap<u64, T, std::hash::BuildHasherDefault<ByNumber>>,
+    earlier: Vec<Option<T>>,
     names: Vec<(T, String)>,
     /// Whether scripts have [`SHORT`] words in place of long ones. No proof may come of those.
     pub short: bool,
@@ -121,26 +127,55 @@ impl Terms {
         if self.short && is_signed && shorter(width) < width { signed(SHORT, value) as u64 & mask(width) } else { value }
     }
 
+    /// The term that is `node`, which is not an operation.
     fn add(&mut self, node: Node, sort: Sort) -> T {
-        let key = (node, sort);
-        if let Some(&t) = self.known.get(&key) {
-            return t;
+        let mut hash = ByNumber::default();
+        (&node, sort).hash(&mut hash);
+        let hash = hash.finish();
+        self.known_as(hash, |n, s| *s == sort && *n == node).unwrap_or_else(|| self.push(node, sort, hash))
+    }
+
+    /// The term that applies `op` to `args`. Most exist already, so it builds nothing to look.
+    fn app(&mut self, op: &str, args: &[T], sort: Sort) -> T {
+        let mut hash = ByNumber::default();
+        (op, args, sort).hash(&mut hash);
+        let hash = hash.finish();
+        let same = |n: &Node, s: &Sort| *s == sort && matches!(n, Node::App(o, a) if o == op && a == args);
+        self.known_as(hash, same).unwrap_or_else(|| self.push(Node::App(op.to_owned(), args.to_vec()), sort, hash))
+    }
+
+    fn known_as(&self, hash: u64, same: impl Fn(&Node, &Sort) -> bool) -> Option<T> {
+        let mut at = self.known.get(&hash).copied();
+        while let Some(t) = at {
+            let (node, sort) = &self.nodes[t as usize];
+            if same(node, sort) {
+                return at;
+            }
+            at = self.earlier[t as usize];
         }
+        None
+    }
+
+    fn push(&mut self, node: Node, sort: Sort, hash: u64) -> T {
         let t = self.nodes.len() as T;
-        self.plain.push(self.plainly(&key.0, sort));
-        self.nodes.push(key.clone());
-        self.known.insert(key, t);
+        let plain = self.plainly(&node, sort);
+        self.plain.push(plain);
+        self.nodes.push((node, sort));
+        self.earlier.push(self.known.insert(hash, t));
         t
     }
 
-    fn plainly(&self, node: &Node, sort: Sort) -> Plain {
+    fn plainly(&mut self, node: &Node, sort: Sort) -> Plain {
         let word = |t: T| matches!(self.sort(t), Sort::Scalar(_));
         match node {
             Node::Bool(b) => Plain::Word(u64::from(*b)),
             Node::Bv(_, v) => Plain::Word(*v),
             Node::App(op, args) => match (op.as_str(), &args[..]) {
-                ("and", _) => Plain::And,
-                ("or", _) => Plain::Or,
+                ("and" | "or", _) => {
+                    let (from, many) = (self.parts.len() as u32, args.len() as u32);
+                    self.parts.extend(args);
+                    if op == "and" { Plain::And(from, many) } else { Plain::Or(from, many) }
+                }
                 ("not", [a]) => Plain::Not(*a),
                 ("ite", [c, a, b]) if matches!(sort, Sort::Scalar(_)) => Plain::Ite(*c, *a, *b),
                 ("=", [a, b]) if word(*a) && word(*b) => Plain::Eq(*a, *b),
@@ -210,17 +245,17 @@ impl Terms {
                 return args[0];
             }
         }
-        self.add(Node::App("not".into(), vec![a]), BOOL)
+        self.app("not", &[a], BOOL)
     }
 
     fn junction(&mut self, op: &str, unit: bool, parts: &[T]) -> T {
         let mut flat: Vec<T> = Vec::new();
         for &p in parts {
             let inner = match &self.nodes[p as usize].0 {
-                Node::App(o, args) if o == op => args.clone(),
-                _ => vec![p],
+                Node::App(o, args) if o == op => &args[..],
+                _ => std::slice::from_ref(&p),
             };
-            for q in inner {
+            for &q in inner {
                 match self.as_bool(q) {
                     Some(b) if b == unit => {}
                     Some(_) => return self.bool(!unit),
@@ -230,17 +265,16 @@ impl Terms {
         }
         flat.sort_unstable();
         flat.dedup();
-        let present: HashSet<T> = flat.iter().copied().collect();
         for &q in &flat {
             let opposite = self.not(q);
-            if present.contains(&opposite) {
+            if flat.binary_search(&opposite).is_ok() {
                 return self.bool(!unit);
             }
         }
         match flat.len() {
             0 => self.bool(unit),
             1 => flat[0],
-            _ => self.add(Node::App(op.into(), flat), BOOL),
+            _ => self.app(op, &flat, BOOL),
         }
     }
 
@@ -270,7 +304,7 @@ impl Terms {
         }
         let sort = self.sort(a);
         assert_eq!(sort, self.sort(b), "both arms of a merge have one sort");
-        self.add(Node::App("ite".into(), vec![c, a, b]), sort)
+        self.app("ite", &[c, a, b], sort)
     }
 
     pub fn eq(&mut self, a: T, b: T) -> T {
@@ -289,7 +323,7 @@ impl Terms {
             }
         }
         let (a, b) = (a.min(b), a.max(b));
-        self.add(Node::App("=".into(), vec![a, b]), BOOL)
+        self.app("=", &[a, b], BOOL)
     }
 
     /// A same-width bit-vector operation by its SMT-LIB name.
@@ -309,7 +343,7 @@ impl Terms {
             "bvmul" | "bvudiv" if self.as_bv(b) == Some(1) => return a,
             _ => {}
         }
-        self.add(Node::App(op.into(), vec![a, b]), Sort::Scalar(Scalar::Bv(w)))
+        self.app(op, &[a, b], Sort::Scalar(Scalar::Bv(w)))
     }
 
     /// A comparison by its SMT-LIB name.
@@ -328,7 +362,7 @@ impl Terms {
                 _ => unreachable!("comparison {op}"),
             });
         }
-        self.add(Node::App(op.into(), vec![a, b]), BOOL)
+        self.app(op, &[a, b], BOOL)
     }
 
     pub fn resize(&mut self, a: T, width: u32, from_signed: bool) -> T {
@@ -347,7 +381,7 @@ impl Terms {
         } else {
             format!("(_ zero_extend {})", width - w)
         };
-        self.add(Node::App(op, vec![a]), Sort::Scalar(Scalar::Bv(width)))
+        self.app(&op, &[a], Sort::Scalar(Scalar::Bv(width)))
     }
 
     pub fn constant_array(&mut self, value: T) -> T {
@@ -379,12 +413,12 @@ impl Terms {
             }
         }
         let Sort::Array(elem) = self.sort(at) else { unreachable!("select from a scalar") };
-        self.add(Node::App("select".into(), vec![at, index]), Sort::Scalar(elem))
+        self.app("select", &[at, index], Sort::Scalar(elem))
     }
 
     pub fn store(&mut self, array: T, index: T, value: T) -> T {
         let sort = self.sort(array);
-        self.add(Node::App("store".into(), vec![array, index, value]), sort)
+        self.app("store", &[array, index, value], sort)
     }
 
     /// The operation at `t` and what it applies to.
@@ -408,8 +442,8 @@ impl Terms {
 
     pub fn put(&mut self, map: T, key: &[T], value: T) -> T {
         let sort = self.sort(map);
-        let args = [map].iter().chain(key).copied().chain([value]).collect();
-        self.add(Node::App("put".into(), args), sort)
+        let args: Vec<T> = [map].iter().chain(key).copied().chain([value]).collect();
+        self.app("put", &args, sort)
     }
 
     /// Whether two keys are the same.
@@ -435,8 +469,8 @@ impl Terms {
                 self.ite(args[0], yes, no)
             }
             _ => {
-                let args = [map].iter().chain(key).copied().collect();
-                let t = self.add(Node::App("get".into(), args), Sort::Scalar(elem));
+                let args: Vec<T> = [map].iter().chain(key).copied().collect();
+                let t = self.app("get", &args, Sort::Scalar(elem));
                 let reads = self.reads.entry(map).or_default();
                 if !reads.contains(&t) {
                     reads.push(t);
@@ -742,13 +776,19 @@ impl std::hash::Hasher for ByNumber {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.write_u32(u32::from(*b));
+        for eight in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..eight.len()].copy_from_slice(eight);
+            self.write_u64(u64::from_le_bytes(word));
         }
     }
 
     fn write_u32(&mut self, n: u32) {
-        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
     }
 }
 
@@ -756,13 +796,18 @@ pub type Env = HashMap<T, Value, std::hash::BuildHasherDefault<ByNumber>>;
 
 /// What an evaluation knows of each term.
 pub trait Known {
-    fn get(&self, t: T) -> Option<&Value>;
+    fn get(&self, t: T) -> Option<Value>;
+    fn word(&self, t: T) -> Option<u64>;
     fn put(&mut self, t: T, v: Value);
 }
 
 impl Known for Env {
-    fn get(&self, t: T) -> Option<&Value> {
-        HashMap::get(self, &t)
+    fn get(&self, t: T) -> Option<Value> {
+        HashMap::get(self, &t).cloned()
+    }
+
+    fn word(&self, t: T) -> Option<u64> {
+        HashMap::get(self, &t).map(Value::word)
     }
 
     fn put(&mut self, t: T, v: Value) {
@@ -772,18 +817,27 @@ impl Known for Env {
 
 /// Values by term number, for many evaluations in a row.
 pub struct Memo {
-    values: Vec<Option<Value>>,
+    /// A word, or where in `large` the value is. Each stands only if its stamp is of this round.
+    values: Vec<(u64, u32)>,
+    large: Vec<Value>,
+    /// Even: the stamp of a word. That of a large value is one more.
+    round: u32,
     set: Vec<T>,
     done: u64,
 }
 
 impl Memo {
     pub fn new(terms: usize) -> Self {
-        Memo { values: vec![None; terms], set: Vec::new(), done: 0 }
+        Memo { values: vec![(0, 0); terms], large: Vec::new(), round: 2, set: Vec::new(), done: 0 }
     }
 
     pub fn clear(&mut self) {
-        self.back(0);
+        self.set.clear();
+        self.large.clear();
+        self.round = self.round.checked_add(2).unwrap_or_else(|| {
+            self.values.fill((0, 0));
+            2
+        });
     }
 
     pub fn mark(&self) -> usize {
@@ -793,7 +847,7 @@ impl Memo {
     /// Forgets what came after `mark`.
     pub fn back(&mut self, mark: usize) {
         for t in self.set.drain(mark..) {
-            self.values[t as usize] = None;
+            self.values[t as usize].1 = 0;
         }
     }
 
@@ -804,13 +858,28 @@ impl Memo {
 }
 
 impl Known for Memo {
-    fn get(&self, t: T) -> Option<&Value> {
-        self.values[t as usize].as_ref()
+    fn get(&self, t: T) -> Option<Value> {
+        let (word, stamp) = self.values[t as usize];
+        if stamp == self.round {
+            Some(Value::Word(word))
+        } else {
+            (stamp == self.round + 1).then(|| self.large[word as usize].clone())
+        }
+    }
+
+    fn word(&self, t: T) -> Option<u64> {
+        let (word, stamp) = self.values[t as usize];
+        if stamp == self.round { Some(word) } else { (stamp == self.round + 1).then_some(0) }
     }
 
     fn put(&mut self, t: T, v: Value) {
         self.done += 1;
-        self.values[t as usize] = Some(v);
+        self.values[t as usize] = if let Value::Word(word) = v {
+            (word, self.round)
+        } else {
+            self.large.push(v);
+            (self.large.len() as u64 - 1, self.round + 1)
+        };
         self.set.push(t);
     }
 }
@@ -859,7 +928,7 @@ impl Terms {
     /// The value of `t` where `known` gives each constant. `pick` chooses a constant it lacks.
     pub fn value<K: Known>(&self, t: T, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> Value {
         if let Some(v) = known.get(t) {
-            return v.clone();
+            return v;
         }
         if !matches!(self.plain[t as usize], Plain::Other) {
             return Value::Word(self.word(t, known, pick));
@@ -876,7 +945,7 @@ impl Terms {
                 let mut free = HashSet::new();
                 self.variables(*body, &mut free);
                 let base: Env =
-                    free.iter().filter_map(|v| known.get(*v).map(|value| (*v, value.clone()))).collect();
+                    free.iter().filter_map(|v| known.get(*v).map(|value| (*v, value))).collect();
                 let words = (0..SAMPLED_INDEXES).map(|k| {
                     let mut here = base.clone();
                     here.insert(*bound, Value::Word(k));
@@ -892,14 +961,14 @@ impl Terms {
 
     /// [`Terms::value`] of a term that is a word or a truth value.
     pub fn word<K: Known>(&self, t: T, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> u64 {
-        if let Some(v) = known.get(t) {
-            return v.word();
+        if let Some(v) = known.word(t) {
+            return v;
         }
         let v = match self.plain[t as usize] {
             Plain::Other => return self.value(t, known, pick).word(),
             Plain::Word(v) => v,
-            Plain::And => u64::from(!self.any(t, 0, known, pick)),
-            Plain::Or => u64::from(self.any(t, 1, known, pick)),
+            Plain::And(from, many) => u64::from(!self.any(from, many, 0, known, pick)),
+            Plain::Or(from, many) => u64::from(self.any(from, many, 1, known, pick)),
             Plain::Not(a) => 1 - self.word(a, known, pick),
             Plain::Ite(c, a, b) => {
                 let taken = if self.word(c, known, pick) == 1 { a } else { b };
@@ -913,10 +982,9 @@ impl Terms {
         v
     }
 
-    /// Whether an argument of `t` is `stop`. The rest are not looked at.
-    fn any<K: Known>(&self, t: T, stop: u64, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> bool {
-        let Node::App(_, args) = &self.nodes[t as usize].0 else { return false };
-        args.iter().any(|&a| self.word(a, known, pick) == stop)
+    /// Whether one of these arguments is `stop`. Those after it are not looked at.
+    fn any<K: Known>(&self, from: u32, many: u32, stop: u64, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> bool {
+        self.parts[from as usize..(from + many) as usize].iter().any(|&a| self.word(a, known, pick) == stop)
     }
 
     fn apply<K: Known>(

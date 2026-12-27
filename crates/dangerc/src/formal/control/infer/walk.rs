@@ -165,7 +165,7 @@ impl Search<'_, '_> {
                                 if terms.word(*unreadable, &mut memo, &mut |s| dice.pick(s)) == 1 {
                                     example.push_str("\n        where reading the claim panics: an index is outside its array, or a value is missing");
                                 }
-                                let values = system.params.iter().map(|(name, t, _)| (name.clone(), Known::get(&env, *t).map_or(0, Value::word))).collect();
+                                let values = system.params.iter().map(|(name, t, _)| (name.clone(), env.get(t).map_or(0, Value::word))).collect();
                                 failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
                             }
                         }

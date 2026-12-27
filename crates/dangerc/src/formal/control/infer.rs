@@ -633,7 +633,7 @@ impl Search<'_, '_> {
                 Word::Param(_) | Word::Cell(_) | Word::Number(_) => return false,
                 _ => return true,
             };
-            let values: BTreeSet<u64> = leaf.iter().flat_map(|l| reached.iter().filter_map(|env| Known::get(env, l.0).map(Value::word))).collect();
+            let values: BTreeSet<u64> = leaf.iter().flat_map(|l| reached.iter().filter_map(|env| env.get(&l.0).map(Value::word))).collect();
             values.len() > KINDS
         };
         fact.any.iter().any(|atom| match atom {
@@ -1529,7 +1529,7 @@ impl Search<'_, '_> {
         for env in &self.reached {
             memo.clear();
             env.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
-            let places: Vec<u64> = system.state.slots.iter().map(|s| Known::get(env, s.pc).map_or(0, Value::word)).collect();
+            let places: Vec<u64> = system.state.slots.iter().map(|s| env.get(&s.pc).map_or(0, Value::word)).collect();
             let mut apply = |checks: Option<&Vec<Check>>| {
                 for fact in checks.into_iter().flatten() {
                     let here = fact.also.is_none_or(|(slot, at)| places[slot] == at);
@@ -1544,7 +1544,7 @@ impl Search<'_, '_> {
             }
             for ((family, seen), checks) in &said {
                 let map = system.world.mail.map(&system.state, *seen, *family);
-                let Some(Value::Table(rows, _)) = Known::get(env, map) else { continue };
+                let Some(Value::Table(rows, _)) = env.get(&map) else { continue };
                 for row in rows.keys().take(ENTRIES) {
                     let mark = memo.mark();
                     let key = &self.generic[&group(*family)][0];

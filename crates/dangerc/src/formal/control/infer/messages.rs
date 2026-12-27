@@ -251,7 +251,7 @@ pub fn covers(pool: &[Fact]) -> Vec<Vec<usize>> {
 pub fn arrivals(step: &Transition, system: &System<'_>, state: &impl Known, terms: &Terms) -> Vec<Vec<(T, u64)>> {
     let Some(arrival) = &step.arrival else { return Vec::new() };
     let mut out = Vec::new();
-    let known = |t: T| terms.as_bv(t).or_else(|| state.get(t).map(Value::word));
+    let known = |t: T| terms.as_bv(t).or_else(|| state.word(t));
     let took = terms.as_bool(arrival.took).is_none();
     for choice in &arrival.choices {
         let map = system.world.mail.map(&system.state, Seen::Waiting, choice.family);
