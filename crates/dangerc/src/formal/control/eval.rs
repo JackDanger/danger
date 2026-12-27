@@ -579,8 +579,8 @@ impl<'w> Eval<'w> {
 
     pub fn int(&mut self, v: Val, width: u32, line: u32) -> Result<T> {
         match v {
-            Val::Lit(n) => Ok(self.terms.bv(width, n as u64)),
-            Val::Lits(all) => Ok(self.chosen(&all, width)),
+            Val::Lit(n) => self.literal(n, width, false, line),
+            Val::Lits(all) => self.chosen(&all, width, false, line),
             Val::Int { t, .. } if self.terms.width(t) == width => Ok(t),
             Val::Never => Ok(self.terms.bv(width, 0)),
             Val::Opaque(what) => refuse(line, what),
@@ -590,8 +590,8 @@ impl<'w> Eval<'w> {
 
     pub fn coerce(&mut self, v: Val, ty: &Ty, line: u32) -> Result<Val> {
         match (v, ty) {
-            (Val::Lit(n), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.terms.bv(*w, n as u64) }),
-            (Val::Lits(all), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, *w) }),
+            (Val::Lit(n), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.literal(n, *w, *signed, line)? }),
+            (Val::Lits(all), Ty::Int(w, signed)) => Ok(Val::Int { signed: *signed, t: self.chosen(&all, *w, *signed, line)? }),
             (Val::Int { signed, t }, Ty::Int(w, declared)) if signed != *declared || self.terms.width(t) != *w => refuse(line, MISTYPED),
             (Val::Array(parts), Ty::Array(elem, len)) => {
                 let shape = self.array_len(len)?;
@@ -636,8 +636,38 @@ impl<'w> Eval<'w> {
     fn mistyped(&self, like: &Val, v: &Val) -> bool {
         match (like, v) {
             (Val::Int { signed, t }, Val::Int { signed: other, t: u }) => signed != other || self.terms.width(*t) != self.terms.width(*u),
+            (Val::Int { signed, t }, Val::Lit(n)) => !fits(*n, self.terms.width(*t), *signed),
+            (Val::Int { signed, t }, Val::Lits(all)) => all.iter().any(|(_, n)| !fits(*n, self.terms.width(*t), *signed)),
+            // `shaped` gives the literals inside the same shapes the type beside them.
+            (Val::Tuple(old), Val::Tuple(new)) | (Val::Enum { cases: old, .. }, Val::Enum { cases: new, .. }) => {
+                old.iter().zip(new).any(|(o, n)| self.mistyped(o, n))
+            }
+            (Val::Option { inner: old, .. }, Val::Option { inner, .. }) => self.mistyped(old, inner),
             _ => false,
         }
+    }
+
+    /// Whether `e` reads a local whose value is a literal with no written type, as `let x = 200;`
+    /// binds. A typed name, such as the `edge` of `if edge == 3 { 7 } else { 8 }`, does not count:
+    /// the literals beside it take the type the context expects.
+    fn literal_name(&self, e: &Expr) -> bool {
+        let mut found = false;
+        visit(e, &mut |e| {
+            if let ExprKind::Name(name) = &*e.kind {
+                let local = self.scopes.iter().rev().find_map(|s| s.get(name.as_str()))
+                    .or_else(|| self.me.and_then(|me| self.state.slots[me].locals.get(name.as_str())));
+                found |= matches!(local, Some(Val::Lit(_) | Val::Lits(_)));
+            }
+        });
+        found
+    }
+
+    /// The literal `n` as a `width`-bit word, refused when it does not fit, as rustc refuses it.
+    pub fn literal(&mut self, n: i128, width: u32, signed: bool, line: u32) -> Result<T> {
+        if !fits(n, width, signed) {
+            return refuse(line, format!("a literal {n} that does not fit a {width}-bit integer"));
+        }
+        Ok(self.terms.bv(width, n as u64))
     }
 
     fn word(&mut self, v: Val, line: u32) -> Result<T> {
@@ -657,7 +687,7 @@ impl<'w> Eval<'w> {
             }
             (Val::Int { signed, t }, Val::Lits(all)) => {
                 let w = self.terms.width(*t);
-                Val::Int { signed: *signed, t: self.chosen(&all, w) }
+                Val::Int { signed: *signed, t: self.picked(&all, w) }
             }
             (Val::Enum { cases: old, .. }, Val::Enum { name, tag, cases }) => {
                 let cases = old.iter().zip(cases).map(|(o, n)| if matches!(n, Val::Never) { o.clone() } else { self.shaped(o, n) }).collect();
@@ -687,8 +717,8 @@ impl<'w> Eval<'w> {
         }
     }
 
-    /// The literal whose conditions hold, as long as each fits every integer type: then no use can
-    /// give it a type in which it differs.
+    /// The literal whose conditions hold. Each is exact up to `u64::MAX`, and every place that
+    /// gives the choice a type checks that each one fits it, as rustc does.
     fn few(&mut self, all: Vec<(Vec<T>, i128)>, line: u32) -> Result<Val> {
         let mut by: BTreeMap<i128, Vec<T>> = BTreeMap::new();
         for (when, n) in all {
@@ -697,7 +727,7 @@ impl<'w> Eval<'w> {
                 by.entry(n).or_default().push(when);
             }
         }
-        if by.keys().any(|n| !(0..=i128::from(i8::MAX)).contains(n)) {
+        if by.keys().any(|n| !(0..=i128::from(u64::MAX)).contains(n)) {
             return refuse(line, UNWRITTEN);
         }
         let all: Vec<(T, i128)> = by.into_iter().map(|(n, when)| (self.terms.or(&when), n)).collect();
@@ -707,7 +737,16 @@ impl<'w> Eval<'w> {
         })
     }
 
-    fn chosen(&mut self, all: &[(T, i128)], width: u32) -> T {
+    /// The literal whose condition holds, as a `width`-bit word; refused when one does not fit it.
+    fn chosen(&mut self, all: &[(T, i128)], width: u32, signed: bool, line: u32) -> Result<T> {
+        if let Some((_, n)) = all.iter().find(|(_, n)| !fits(*n, width, signed)) {
+            return refuse(line, format!("a literal {n} that does not fit a {width}-bit integer"));
+        }
+        Ok(self.picked(all, width))
+    }
+
+    /// `chosen`, for a caller that has checked with `mistyped` that every literal fits.
+    fn picked(&mut self, all: &[(T, i128)], width: u32) -> T {
         let mut out = self.terms.bv(width, all.last().map_or(0, |a| a.1 as u64));
         for (when, n) in all.iter().rev().skip(1) {
             let n = self.terms.bv(width, *n as u64);
@@ -735,24 +774,24 @@ impl<'w> Eval<'w> {
             }
             (Val::Int { signed, t }, Val::Lits(all)) => {
                 let w = self.terms.width(t);
-                let u = self.chosen(&all, w);
+                let u = self.chosen(&all, w, signed, line)?;
                 Val::Int { signed, t: self.terms.ite(c, t, u) }
             }
             (Val::Lits(all), Val::Int { signed, t }) => {
                 let w = self.terms.width(t);
-                let u = self.chosen(&all, w);
+                let u = self.chosen(&all, w, signed, line)?;
                 Val::Int { signed, t: self.terms.ite(c, u, t) }
             }
             (a, b) if self.mistyped(&a, &b) => return refuse(line, MISTYPED),
             (Val::Int { signed, t }, Val::Int { t: u, .. }) => Val::Int { signed, t: self.terms.ite(c, t, u) },
             (Val::Int { signed, t }, Val::Lit(n)) => {
                 let w = self.terms.width(t);
-                let u = self.terms.bv(w, n as u64);
+                let u = self.literal(n, w, signed, line)?;
                 Val::Int { signed, t: self.terms.ite(c, t, u) }
             }
             (Val::Lit(n), Val::Int { signed, t }) => {
                 let w = self.terms.width(t);
-                let u = self.terms.bv(w, n as u64);
+                let u = self.literal(n, w, signed, line)?;
                 Val::Int { signed, t: self.terms.ite(c, u, t) }
             }
             (Val::Struct(name, a), Val::Struct(_, b)) => Val::Struct(name, self.merge_map(c, a, b, line)?),
@@ -1100,19 +1139,20 @@ impl<'w> Eval<'w> {
             (a @ (Val::Lit(_) | Val::Lits(_)), b @ (Val::Lit(_) | Val::Lits(_))) => return self.each(op, a, b, line),
             (Val::Lits(all), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
                 let w = self.terms.width(t);
-                (Val::Int { signed, t: self.chosen(&all, w) }, Val::Int { signed, t })
+                (Val::Int { signed, t: self.chosen(&all, w, signed, line)? }, Val::Int { signed, t })
             }
             (Val::Int { signed, t }, Val::Lits(all)) => {
                 let w = self.terms.width(t);
-                (Val::Int { signed, t }, Val::Int { signed, t: self.chosen(&all, w) })
+                (Val::Int { signed, t }, Val::Int { signed, t: self.chosen(&all, w, signed, line)? })
             }
             (Val::Lit(n), Val::Int { signed, t }) if !matches!(op, "<<" | ">>") => {
                 let w = self.terms.width(t);
-                (Val::Int { signed, t: self.terms.bv(w, n as u64) }, Val::Int { signed, t })
+                (Val::Int { signed, t: self.literal(n, w, signed, line)? }, Val::Int { signed, t })
             }
             (Val::Int { signed, t }, Val::Lit(n)) => {
                 let w = self.terms.width(t);
-                (Val::Int { signed, t }, Val::Int { signed, t: self.terms.bv(w, n as u64) })
+                let n = if matches!(op, "<<" | ">>") { self.terms.bv(w, n.clamp(0, i128::from(w)) as u64) } else { self.literal(n, w, signed, line)? };
+                (Val::Int { signed, t }, Val::Int { signed, t: n })
             }
             pair => pair,
         };
@@ -1144,7 +1184,7 @@ impl<'w> Eval<'w> {
     /// `op` on every pair of the literals that the operands may be.
     fn each(&mut self, op: &str, a: Val, b: Val, line: u32) -> Result<Val> {
         let (a, b) = (self.options(a), self.options(b));
-        if matches!(op, "<<" | ">>") && b.iter().any(|(_, by)| *by >= 8) {
+        if matches!(op, "<<" | ">>") && b.iter().any(|(_, by)| *by >= 64) {
             return refuse(line, UNWRITTEN);
         }
         let (mut holds, mut numbers) = (Vec::new(), Vec::new());
@@ -1218,12 +1258,24 @@ impl<'w> Eval<'w> {
             "&" => x & y,
             "|" => x | y,
             "^" => x ^ y,
-            "<<" if (0..31).contains(&y) => x << y,
-            ">>" if (0..31).contains(&y) => x >> y,
+            "<<" if (0..64).contains(&y) => x << y,
+            ">>" if (0..64).contains(&y) => x >> y,
             _ => -1,
         };
-        if x < 0 || y < 0 || !(0..=i128::from(i32::MAX)).contains(&v) {
+        // Exact in `i128` up to `u64::MAX`: rustc gives an untyped literal the type its context
+        // expects, so `1 << 32` in a `u64` function is fine, and every place a literal meets a
+        // word checks that it fits that word.
+        if x < 0 || y < 0 || !(0..=i128::from(u64::MAX)).contains(&v) {
             return refuse(line, format!("`{op}` on literals whose integer type is not written"));
+        }
+        // rustc gives each literal the type of its use, and the operation may overflow in that type
+        // before its result is checked. Every place a result meets a word checks that it fits, so
+        // that check covers each step only while results grow: an operand above `i8::MAX`, the
+        // most every integer type holds, must not exceed the result, and a shift of 0 by 8 or more
+        // is refused, since its result says nothing about the shift.
+        let shrinks = (x > i128::from(i8::MAX) && x > v) || (y > i128::from(i8::MAX) && y > v);
+        if shrinks || (matches!(op, "<<" | ">>") && y >= 8 && x == 0) {
+            return refuse(line, format!("`{op}` on literals whose integer type is not written, where a step could overflow it"));
         }
         Ok(Val::Lit(v))
     }
@@ -1338,16 +1390,16 @@ impl<'w> Eval<'w> {
                     v @ (Val::Lit(_) | Val::Lits(_)) => self.each("==", Val::Lits(all), v, line)?,
                     Val::Int { signed, t } => {
                         let w = self.terms.width(t);
-                        let u = self.chosen(&all, w);
+                        let u = self.chosen(&all, w, signed, line)?;
                         return self.equal(Val::Int { signed, t }, Val::Int { signed, t: u }, line);
                     }
                     _ => return refuse(line, UNWRITTEN),
                 };
                 return self.truth(v, line);
             }
-            (Val::Int { t, .. }, Val::Lit(n)) | (Val::Lit(n), Val::Int { t, .. }) => {
+            (Val::Int { signed, t }, Val::Lit(n)) | (Val::Lit(n), Val::Int { signed, t }) => {
                 let w = self.terms.width(t);
-                let n = self.terms.bv(w, n as u64);
+                let n = self.literal(n, w, signed, line)?;
                 self.terms.eq(t, n)
             }
             (Val::Int { t: a, .. }, Val::Int { t: b, .. }) if self.terms.width(a) == self.terms.width(b) => self.terms.eq(a, b),
@@ -1697,7 +1749,7 @@ impl<'w> Eval<'w> {
                 let untyped = matches!((&a, &b), (Val::Lit(_), Val::Lit(_)));
                 let out = self.binary(op, a, b, line)?;
                 match out {
-                    Val::Lit(n) if untyped && n > i128::from(i8::MAX) && (named(x) || named(y)) => {
+                    Val::Lit(n) if untyped && n > i128::from(i8::MAX) && (self.literal_name(x) || self.literal_name(y)) => {
                         refuse(line, format!("`{op}` on a name whose integer type is not written: annotate its `let`"))
                     }
                     out => Ok(out),
@@ -2792,12 +2844,6 @@ impl<'w> Eval<'w> {
     }
 }
 
-fn named(e: &Expr) -> bool {
-    let mut found = false;
-    visit(e, &mut |e| found |= matches!(&*e.kind, ExprKind::Name(_)));
-    found
-}
-
 pub fn scalar_of(ty: &Ty) -> Option<Scalar> {
     match ty {
         Ty::Bool => Some(Scalar::Bool),
@@ -2855,4 +2901,11 @@ pub(super) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }
         _ => {}
     }
+}
+
+/// Whether rustc accepts the literal `n` as a `width`-bit integer. `-1` stands for `MAX` of an
+/// unsigned type.
+fn fits(n: i128, width: u32, signed: bool) -> bool {
+    let width = width.min(127);
+    if signed { -(1i128 << (width - 1)) <= n && n < 1i128 << (width - 1) } else { -1 <= n && n < 1i128 << width }
 }

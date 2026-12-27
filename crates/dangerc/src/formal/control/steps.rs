@@ -1564,7 +1564,7 @@ fn like(e: &mut Eval<'_>, current: &Val, v: Val, line: u32) -> Result<Val> {
     match (current, v) {
         (Val::Int { signed, t }, Val::Lit(n)) => {
             let w = e.terms.width(*t);
-            Ok(Val::Int { signed: *signed, t: e.terms.bv(w, n as u64) })
+            Ok(Val::Int { signed: *signed, t: e.literal(n, w, *signed, line)? })
         }
         (Val::Int { signed, t }, v @ Val::Lits(_)) => {
             let ty = Ty::Int(e.terms.width(*t), *signed);

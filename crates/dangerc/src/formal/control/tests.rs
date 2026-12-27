@@ -456,7 +456,10 @@ fn a_sum_of_untyped_literals_takes_the_type_of_its_use() {
     proof(&ok);
     let report = attempt(&format!("{program}invariant bits: {count} <= 1;"), &[]).unwrap();
     assert!(!report.proved, "{:?}", report.findings);
-    refused(&format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 > a;"), 4, "integer type is not written");
+    // 300 does not fit `a`'s type, and in it `200 + 100` overflows before it is compared.
+    refused(&format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 > a;"), 4, "does not fit a 8-bit integer");
+    // The result fits, but a step on the way to it does not.
+    refused(&format!("{program}invariant bits: (if b {{ 1 }} else {{ 200 }}) + 100 - 100 >= a;"), 4, "a step could overflow");
 }
 
 /// The process that sets the flag names the cell, and later the claim itself says that there is one.
@@ -1426,3 +1429,32 @@ fn a_call_that_ends_in_return_has_the_returned_value() {
     assert!(!proves(&format!("{RETURNS}invariant wrong: f(SEGMENT, 1) == 3;"), &[]));
 }
 
+
+const WIDE: &str = "param SEGMENT: u64 = 1;
+shared started: bool = false;
+proc observe { store started = true; }
+fn plan(c: u64) -> u64 {
+    if c == 0 { return 1 | 3 << 16; }
+    2 | 1 << 32 | 5 << 44
+}
+fn narrow(c: u8) -> bool { c == 255 }
+fn pick(edge: u64) -> u64 { 1 | (if edge == 3 { 7 } else { 8 }) << 16 }
+fn far(edge: u64) -> u64 { if edge == 3 { 300 } else { 1 << 40 } }
+";
+
+#[test]
+fn an_untyped_literal_takes_the_type_its_context_expects() {
+    if !live_z3() {
+        return;
+    }
+    // `1 << 32` and `5 << 44` are `u64` here, as rustc infers them from the return type.
+    assert!(proves(&format!("{WIDE}invariant wide: plan(1) == 2 + 4294967296 + 87960930222080 && plan(0) >> 16 == 3;"), &[]));
+    assert!(!proves(&format!("{WIDE}invariant shifted: plan(1) >> 32 == 1;"), &[]));
+    // A typed name in a condition leaves the literals of the arms untyped.
+    assert!(proves(&format!("{WIDE}invariant picked: pick(3) == 458753 && pick(1) == 524289;"), &[]));
+    assert!(proves(&format!("{WIDE}invariant far_apart: far(3) == 300 && far(4) == 1099511627776;"), &[]));
+    refused(&format!("{WIDE}fn tiny(e: u64) -> u8 {{ if e == 1 {{ 200 }} else {{ 300 }} }}\ninvariant tiny_fits: tiny(SEGMENT) == 200;"), 11, "does not fit");
+    // A literal still has to fit the word it meets.
+    refused(&format!("{WIDE}invariant over: narrow(1) || SEGMENT != 1 << 64;"), 11, "`<<` on literals");
+    refused(&format!("{WIDE}fn small(c: u8) -> bool {{ c == 1 << 9 }}\ninvariant fit: small(1) == false;"), 11, "does not fit");
+}
