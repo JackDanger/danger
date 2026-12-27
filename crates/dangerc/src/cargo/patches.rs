@@ -15,7 +15,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("axum", &["0.8.9"]),
     ("bytemuck", &["1.25.2"]),
     ("chacha20", &["0.10.0", "0.10.2"]),
-    ("clap_builder", &["4.5.60", "4.6.0", "4.6.7"]),
     ("cmov", &["0.5.4"]),
     ("deadpool-postgres", &["0.14.2"]),
     ("deranged", &["0.5.8", "0.5.9"]),
@@ -2862,39 +2861,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "    type Item = <Self::Output as NdProducer>::Item;\n    type Dim = Ix1;\n    type Output = ArrayViewMut1<'a, A>;",
                 "    type Item = &'a mut A;\n    type Dim = Ix1;\n    type Output = ArrayViewMut1<'a, A>;",
-            ),
-        ],
-    },
-    CrateRewrite {
-        package: "clap_builder",
-        markers: &[
-            "pub(crate) fn of<A: ?Sized + 'static>() -> Self",
-            "pub trait TypedValueParser: Clone + Send + Sync + 'static",
-        ],
-        replacements: &[
-            (
-                "pub(crate) fn of<A: ?Sized + 'static>() -> Self",
-                "pub(crate) fn of<A: std::any::Any>() -> Self",
-            ),
-            (
-                "    type Value: Send + Sync + Clone;",
-                "    type Value: std::any::Any + Send + Sync + Clone;",
-            ),
-            (
-                "    T: Send + Sync + Clone,",
-                "    T: std::any::Any + Send + Sync + Clone,",
-            ),
-            (
-                "impl<E: crate::ValueEnum + Clone + Send + Sync + 'static> TypedValueParser for EnumValueParser<E>",
-                "impl<E: crate::ValueEnum + Clone + Send + Sync + std::any::Any> TypedValueParser for EnumValueParser<E>",
-            ),
-            (
-                "impl<T: TryFrom<i64> + Clone + Send + Sync + 'static> TypedValueParser for RangedI64ValueParser<T>",
-                "impl<T: TryFrom<i64> + Clone + Send + Sync + std::any::Any> TypedValueParser for RangedI64ValueParser<T>",
-            ),
-            (
-                "impl<T: TryFrom<u64> + Clone + Send + Sync + 'static> TypedValueParser for RangedU64ValueParser<T>",
-                "impl<T: TryFrom<u64> + Clone + Send + Sync + std::any::Any> TypedValueParser for RangedU64ValueParser<T>",
             ),
         ],
     },
