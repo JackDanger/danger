@@ -1026,48 +1026,16 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             if out.contains("let raw: *$mut str = $($smartptr)::* ::into_raw(buf);") {
                 out = out
                     .replace(
-                        "<$ty_common as PartialEq<$ty_common>>::eq(self.as_ref(), o.as_ref())",
-                        "<$ty_common as PartialEq<$ty_common>>::eq(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
-                    )
-                    .replace(
-                        "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(self.as_ref(), o.as_ref())",
-                        "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
-                    )
-                    .replace(
                         "                unsafe { &*(s as *const str as *const Self) }\n            }\n\n            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                self.as_ref()\n            }",
                         "                unsafe { &*(s as *const str as *const Self) }\n            }\n\n            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                unsafe { core::str::from_utf8_unchecked(&self.inner) }\n            }",
-                    )
-                    .replace(
-                        "            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                self.as_ref()\n            }",
-                        "            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                &self.inner\n            }",
                     )
                     .replace(
                         "        impl<S: crate::spec::Spec> AsRef<str> for $ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                &self.inner\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<$ty<S>> for $ty<S> {",
                         "        impl<S: crate::spec::Spec> AsRef<str> for $ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                unsafe { core::str::from_utf8_unchecked(&self.inner) }\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<str> for &$ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                self.as_str()\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<$ty<S>> for $ty<S> {",
                     )
                     .replace(
-                        "        impl<'a, S: crate::spec::Spec> From<&'a $ty<S>> for &'a str {\n            #[inline]\n            fn from(s: &'a $ty<S>) -> &'a str {\n                s.as_ref()\n            }\n        }",
-                        "        impl<'a, S: crate::spec::Spec> From<&'a $ty<S>> for &'a str {\n            #[inline]\n            fn from(s: &'a $ty<S>) -> &'a str {\n                s.as_str()\n            }\n        }",
-                    )
-                    .replace(
                         "        impl<'a, S: crate::spec::Spec> From<$ty<S>> for alloc::borrow::Cow<'a, $slice<S>> {\n            #[inline]\n            fn from(s: $ty<S>) -> alloc::borrow::Cow<'a, $slice<S>> {\n                alloc::borrow::Cow::Owned(s)\n            }\n        }",
                         "",
-                    )
-                    .replace(
-                        "            pub fn as_slice(&self) -> &$slice<S> {\n                self.as_ref()\n            }",
-                        "            pub fn as_slice(&self) -> &$slice<S> {\n                unsafe { $slice::<S>::new_maybe_unchecked(&self.inner) }\n            }",
-                    )
-                    .replace(
-                        "            fn borrow(&self) -> &str {\n                self.as_ref()\n            }",
-                        "            fn borrow(&self) -> &str {\n                &self.inner\n            }",
-                    )
-                    .replace(
-                        "            fn borrow(&self) -> &$slice<S> {\n                self.as_ref()\n            }",
-                        "            fn borrow(&self) -> &$slice<S> {\n                self.as_slice()\n            }",
-                    )
-                    .replace(
-                        "            fn deref(&self) -> &$slice<S> {\n                self.as_ref()\n            }",
-                        "            fn deref(&self) -> &$slice<S> {\n                self.as_slice()\n            }",
                     )
                     .replace("        impl_cmp2_as_str!(&$slice<S>, alloc::borrow::Cow<'_, $slice<T>>);", "")
                     .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $slice<S>>, $ty<T>);", "")
