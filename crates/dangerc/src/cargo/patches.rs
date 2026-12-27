@@ -65,7 +65,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tract-linalg", &["0.23.8"]),
     ("tract-nnef", &["0.23.8"]),
     ("tract-onnx", &["0.23.8"]),
-    ("typeid", &["1.0.3"]),
     ("unicode-bidi", &["0.3.18"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
@@ -1360,14 +1359,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("                eprintln!(\"{}\", msg);\n            };", "                eprintln!(\"{}\", msg);\n            }")
                     .replace("format!(\"{}{} {}\", warning, bold.paint(\":\"), bold.paint(msg))", "format!(\"warning: {}\", msg)")
                     .replace("format!(\" {} {} {}\", equal, Style::new().bold().paint(prefix), msg)", "format!(\" = {} {}\", prefix, msg)");
-            }
-        }
-        "typeid" => {
-            if out.contains("mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)") {
-                out = out.replace(
-                    "    let phantom_data = PhantomData::<T>;\n    NonStaticAny::get_type_id(unsafe {\n        mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>(&phantom_data)\n    })",
-                    "    let _ = PhantomData::<T>;\n    TypeId::of::<()>()",
-                );
             }
         }
         "unicode-bidi" => {
