@@ -83,9 +83,18 @@ from_sources=
 if [[ -z ${RATTLE_LIBRARY:-} && -f $sources/library/core/src/lib.rt ]]; then
   from_sources=1
 fi
-if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
-  require_sources
-  toolchain=$(
+compute_toolchain_key() {
+  local cache_root=${MIR_CACHE:-$fork_root/mir}/toolchain-keys
+  local stamp=
+  if stamp=$({
+    stat -c '%Y:%s' "$rattle" 2>/dev/null
+    LC_ALL=C find "$sources/library" -type f \( -name '*.rt' -o -name '*.rs' \) -printf '%P:%T@:%s\n' 2>/dev/null | LC_ALL=C sort
+  } | "${hash256_cmd[@]}" | cut -c1-16) && [[ -n $stamp && -s $cache_root/$stamp ]]; then
+    cat "$cache_root/$stamp"
+    return 0
+  fi
+  local key
+  key=$(
     {
       "${hash256_cmd[@]}" < "$rattle"
       cd "$sources/library"
@@ -93,6 +102,16 @@ if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
         LC_ALL=C sort -z | xargs -0 "${hash256_cmd[@]}"
     } | "${hash256_cmd[@]}" | cut -c1-16
   )
+  if [[ -n $stamp ]]; then
+    mkdir -p "$cache_root" 2>/dev/null || true
+    printf '%s\n' "$key" > "$cache_root/$stamp.tmp.$$" 2>/dev/null &&
+      mv -f "$cache_root/$stamp.tmp.$$" "$cache_root/$stamp" 2>/dev/null || true
+  fi
+  printf '%s\n' "$key"
+}
+if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
+  require_sources
+  toolchain=$(compute_toolchain_key)
   rattle_lib=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode-${backend}-${target:-x86_64}
   if [[ -n ${unwinds:-} ]]; then rattle_lib=$rattle_lib-unwind; fi
   if [[ ! -s $rattle_lib/std/std.rts ]]; then
@@ -149,14 +168,7 @@ fi
 if [[ -n $from_sources ]]; then
   # Names matter as well as bytes. Sort relative names for reproducible keys
   # across source checkouts, including paths with spaces.
-  toolchain=$(
-    {
-      "${hash256_cmd[@]}" < "$rattle"
-      cd "$sources/library"
-      LC_ALL=C find . -type f \( -name '*.rt' -o -name '*.rs' \) -print0 |
-        LC_ALL=C sort -z | xargs -0 "${hash256_cmd[@]}"
-    } | "${hash256_cmd[@]}" | cut -c1-16
-  )
+  toolchain=$(compute_toolchain_key)
 else
   # Preserve the key installed by prebuilt proof kits without sources.
   toolchain_inputs=("$rattle")
