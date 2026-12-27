@@ -189,12 +189,15 @@ impl Solver {
     }
 
     /// Forgets everything asserted and learned, so the next answers do not depend on earlier ones.
+    ///
+    /// Z3 counts work afresh from zero after `(reset)`, as in a new process. Asking for the count
+    /// here would start the new context, after which options such as `:produce-unsat-cores` can
+    /// no longer be set, so the count is not asked until the next query.
     pub fn reset(&mut self) -> Result<(), Halt> {
         self.fixed = false;
-        self.send("(reset)\n(get-info :rlimit)\n")?;
+        self.send("(reset)\n")?;
         self.script.clear();
-        self.flush()?;
-        self.counted = self.count()?;
+        self.counted = 0;
         Ok(())
     }
 
@@ -430,6 +433,23 @@ mod tests {
         }
         assert_eq!(Meter::new(9, Instant::now() - Duration::from_secs(1)).charge(1), Err(Halt::Clock));
         assert!(Halt::Clock.to_string().starts_with("undecided: ") && Halt::Work.to_string().starts_with("cannot prove: "));
+    }
+
+    /// Unsat cores must still be available after a reset: the searches that need them set the
+    /// option first thing after `(reset)`, and z3 refuses it once the new context has started.
+    #[test]
+    fn a_reset_solver_still_gives_unsat_cores() {
+        let _alone = super::super::alone();
+        let meter = Meter::new(u64::MAX / 2, Instant::now() + GUARD);
+        let Ok(mut z3) = Solver::start(meter.guard()) else { return };
+        z3.send("(declare-const a (_ BitVec 8))\n(assert (= a #x01))\n").unwrap();
+        assert_eq!(z3.check(&meter).unwrap(), Verdict::Sat);
+        z3.reset().unwrap();
+        z3.send("(set-option :produce-unsat-cores true)\n(declare-const b (_ BitVec 8))\n").unwrap();
+        z3.send("(assert (! (= b #x01) :named h0))\n(assert (! (= b #x02) :named h1))\n(assert (! (bvult b #xff) :named h2))\n").unwrap();
+        assert_eq!(z3.check(&meter).unwrap(), Verdict::Unsat);
+        let core = z3.core().unwrap().expect("the first tactic gives a core");
+        assert!(core.contains(&0) && core.contains(&1), "{core:?}");
     }
 
     /// Random formulas over words of one width, half that width, and arrays.
