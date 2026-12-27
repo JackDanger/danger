@@ -722,7 +722,8 @@ impl<'w> Eval<'w> {
         }
         Ok(match (a, b) {
             (Val::Never, v) | (v, Val::Never) => v,
-            (Val::Unit, _) | (_, Val::Unit) => Val::Unit,
+            (Val::Unit, Val::Unit) => Val::Unit,
+            (Val::Unit, _) | (_, Val::Unit) => return refuse(line, "a value that is `()` on one branch and not on the other"),
             (Val::Opaque(what), _) | (_, Val::Opaque(what)) => Val::Opaque(what),
             (Val::Bool(a), Val::Bool(b)) => Val::Bool(self.terms.ite(c, a, b)),
             (Val::Lit(a), Val::Lit(b)) if a == b => Val::Lit(a),
@@ -2226,6 +2227,10 @@ impl<'w> Eval<'w> {
         let (returned, value) = (self.returned, std::mem::replace(&mut self.value, flags.3));
         (self.stop, self.skip, self.returned, self.positive) = (flags.0, flags.1, flags.2, flags.4);
         let tail = tail?;
+        // A body whose type is not `()` cannot fall off its end: Rust requires that its last
+        // statement diverges, so a unit tail is unreachable. Merging it with the returned value
+        // used to collapse the call to `()`, and `() == ()` then proved any equality of two calls.
+        let tail = if matches!(tail, Val::Unit) && !matches!(f.result, Ty::Unit) { Val::Never } else { tail };
         for ((param, by_ref, _), arg) in f.params.iter().zip(args) {
             if *by_ref {
                 let v = inner[0][param].clone();

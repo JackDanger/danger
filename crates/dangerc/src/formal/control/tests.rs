@@ -1403,3 +1403,26 @@ fn a_lock_of_an_array_is_free_after_a_break() {
     assert!(proves(&source("bank[0] <= 1"), &[]));
     assert!(!proves(&source("bank[0] == 0"), &[]));
 }
+
+/// A function whose body ends in `return` leaves a unit tail that can never be reached. Merged
+/// with the returned value it used to make the call `()`, and `() == ()` proved any equality.
+const RETURNS: &str = "param SEGMENT: u64 = 1;
+shared started: bool = false;
+proc observe { store started = true; }
+fn f(s: u64, c: u64) -> u64 {
+    if s == 0 { return 1; }
+    if s == 1 { if c == 0 { return 2; } return 3; }
+    return 4;
+}
+";
+
+#[test]
+fn a_call_that_ends_in_return_has_the_returned_value() {
+    if !live_z3() {
+        return;
+    }
+    assert!(!proves(&format!("{RETURNS}invariant bogus: f(SEGMENT, 0) == f(SEGMENT, 1);"), &[]));
+    assert!(proves(&format!("{RETURNS}invariant held: f(SEGMENT, 0) != 3 && f(SEGMENT, 1) != 2;"), &[]));
+    assert!(!proves(&format!("{RETURNS}invariant wrong: f(SEGMENT, 1) == 3;"), &[]));
+}
+
