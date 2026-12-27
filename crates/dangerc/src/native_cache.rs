@@ -8,7 +8,9 @@ use std::process::Command;
 use crate::cli::toolchain::sha256_bytes;
 
 /// What a source may name that is not in its text. Such a program is always built.
-const OUTSIDE: [&str; 6] = ["include", "env!", "path", "link", "extern crate", "asm!"];
+const OUTSIDE: [&str; 4] = ["include", "env!", "extern crate", "asm!"];
+/// Attributes that name a file, as whole words, since `fastpath` names none.
+const ATTRIBUTES: [&str; 2] = ["path", "link"];
 
 pub(crate) struct Stamp {
     file: PathBuf,
@@ -20,7 +22,7 @@ impl Stamp {
     /// None if the text does not say all that `command` reads.
     pub(crate) fn of(command: &Command, source: &Path, output: &Path, dir: &Path) -> Option<Stamp> {
         let text = std::fs::read_to_string(source).ok()?;
-        if OUTSIDE.iter().any(|word| text.contains(word)) || names_a_file(&text) {
+        if !says_all(&text) {
             return None;
         }
         let compiler = Command::new(command.get_program()).arg("-vV").output().ok().filter(|o| o.status.success())?;
@@ -55,6 +57,12 @@ impl Stamp {
     }
 }
 
+/// Whether nothing but its text goes into a Rust program.
+pub(crate) fn says_all(text: &str) -> bool {
+    let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+    !OUTSIDE.iter().any(|word| text.contains(word)) && !words.any(|w| ATTRIBUTES.contains(&w)) && !names_a_file(text)
+}
+
 /// Whether the text has a `mod NAME;`, whose items are in another file.
 fn names_a_file(text: &str) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -64,6 +72,11 @@ fn names_a_file(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attribute_that_names_a_file_is_seen() {
+        assert!(!says_all("# [path = \"x.rs\"] mod a {}") && !says_all("#[link(name = \"c\")]") && says_all("fn fastpath() { linked() }"));
+    }
 
     #[test]
     fn a_module_in_another_file_is_seen() {

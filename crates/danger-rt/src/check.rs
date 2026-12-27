@@ -13,6 +13,7 @@ mod history;
 mod symmetry;
 use graph::{Flags, GoalCuts, Graph};
 #[doc(hidden)]
+pub mod erased;
 pub mod packed;
 #[cfg(test)]
 mod tests;

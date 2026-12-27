@@ -115,9 +115,10 @@ pub(crate) fn open(source: &Source, case: &Case) -> Report {
 }
 
 /// The states that an unoptimized checker explores before an optimized one is built, and how long it
-/// may take. Most models have fewer, and never wait for the optimizer.
-const QUICK: usize = 20_000;
-const SOON: Duration = Duration::from_millis(400);
+/// may take, which is about as long as the optimizer does. Most models have fewer, and never wait for
+/// the optimizer.
+const QUICK: usize = 250_000;
+const SOON: Duration = Duration::from_millis(1000);
 
 /// The checker of one generated model, built when it is first needed.
 pub(crate) struct Checker<'s> {
@@ -150,7 +151,7 @@ impl<'s> Checker<'s> {
         let binary = self.built(Tier::Optimized)?;
         let started = Instant::now();
         let output = local(binary, self.source, inv, case, show, limit, None)?.expect("nothing limits its time");
-        if started.elapsed() < SOON / 8 && output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < QUICK)) {
+        if started.elapsed() < SOON / 4 && output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < QUICK)) {
             let _ = std::fs::remove_file(self.long(case));
         }
         Ok(output)

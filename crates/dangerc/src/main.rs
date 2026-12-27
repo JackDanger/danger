@@ -5,6 +5,7 @@ mod cargo;
 mod checker_cache;
 mod claims;
 mod cli;
+mod compiler;
 mod daemon;
 mod diag;
 mod diagnose;
@@ -34,6 +35,7 @@ mod repeat_payload;
 mod single_slot;
 mod ops;
 mod parser;
+mod quick;
 mod search;
 mod sema;
 mod sugar;
@@ -306,11 +308,26 @@ struct Generated {
     weak: bool,
 }
 
+/// How long an unoptimized program runs before the optimizer would have been worth its time.
+const LONG_RUN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether the program matters less than how soon it starts.
+fn wanted_at_once(invocation: &Invocation, backend: Backend) -> bool {
+    invocation.command == "run" && backend == Backend::Rustc && !invocation.release && invocation.output.is_none()
+}
+
+/// Leaves a hint for the next run once this one has gone on for [`LONG_RUN`], even if it never ends.
+/// Losing the hint costs time and nothing else.
+fn remember_if_long(hint: PathBuf) {
+    std::thread::spawn(move || {
+        std::thread::sleep(LONG_RUN);
+        let _ = std::fs::write(hint, "");
+    });
+}
+
 const CHECKER_PROFILE: &str =
     "[profile.release]\ndebug = 1\npanic = \"unwind\"\noverflow-checks = true\n\n\
-     [profile.release.package.danger-rt]\noverflow-checks = false\n\n\
-     [profile.quick]\ninherits = \"release\"\nopt-level = 0\ndebug = 0\n\n\
-     [profile.quick.package.danger-rt]\nopt-level = 3\noverflow-checks = false\n";
+     [profile.release.package.danger-rt]\noverflow-checks = false\n";
 
 /// How well the model in a checker is compiled. What it answers is the same.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -435,13 +452,17 @@ impl Source {
         self.known_variants(&invocation.variants)?;
         let backend = invocation.backend.unwrap_or(Backend::Rustc);
         let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
+        let slow = self.crate_dir.join("slow");
+        let draft = wanted_at_once(invocation, backend) && !slow.exists();
         let output = invocation.output.clone().unwrap_or_else(|| {
             let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
             let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
             let release = if invocation.release { "-release" } else { "" };
+            let draft = if draft { "-draft" } else { "" };
             let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
-            self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, backend.name()))
+            self.home.work.join("danger-build/bin").join(&self.key).join(format!("{}{variants}-{}{target_suffix}{release}{draft}{suffix}", self.stem, backend.name()))
         });
+        let rustc = if backend == Backend::Rustc { compiler::real(&self.home.work.join("danger-build")) } else { PathBuf::from("rustc") };
         let build = backend::Build {
             source: &self.native_source(),
             project_root: None,
@@ -450,6 +471,8 @@ impl Source {
             backend,
             target,
             release: invocation.release,
+            draft,
+            rustc: &rustc,
             target_cpu: invocation.target_cpu.as_deref(),
             verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release)),
             output: &output,
@@ -463,6 +486,9 @@ impl Source {
         if invocation.command == "build" {
             println!("{}", output.display());
             return Ok(ExitCode::SUCCESS);
+        }
+        if draft {
+            remember_if_long(slow);
         }
         backend::run_program(&output, backend, target, &invocation.passthrough)
     }
@@ -534,11 +560,35 @@ impl Source {
         let target_dir = self.home.work.join("danger-build");
         let bin = format!("{}-{}-check", self.stem, self.key);
         let started = Instant::now();
-        let profile = if tier == Tier::Quick { "quick" } else { "release" };
+        if tier == Tier::Quick {
+            let (runtime, source) = (self.home.runtime(), self.crate_dir.join("src").join("check.rs"));
+            let quick = quick::Quick { runtime: &runtime, target: &target_dir, source: &source, name: &bin, variants };
+            match quick.build() {
+                quick::Built::Checker(binary, said) => {
+                    eprint!("{said}");
+                    if self.show_timings {
+                        eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
+                    }
+                    return Ok(checker_cache::executable(&self.crate_dir, binary));
+                }
+                quick::Built::Refused(said) => {
+                    let marked = self.crate_dir.join("src").join("marked.rs");
+                    let explained = self.marked(None, false).ok().and_then(|generated| {
+                        write_if_changed(&marked, &generated.checker).ok()?;
+                        let output = quick.messages(&marked)?;
+                        diagnose::explain(&self.display, &self.text, &generated.checker, &String::from_utf8_lossy(&output.stderr), &said)
+                    });
+                    if let Some(explained) = explained {
+                        return Err(explained);
+                    }
+                }
+                quick::Built::Unknown => {}
+            }
+        }
         let build = |format: &str| {
             let mut cargo = Command::new("cargo");
             cargo
-                .args(["build", "--profile", profile, "--quiet", "--bin", &bin, format, "--manifest-path"])
+                .args(["build", "--release", "--quiet", "--bin", &bin, format, "--manifest-path"])
                 .arg(self.crate_dir.join("Cargo.toml"))
                 .env("CARGO_TARGET_DIR", &target_dir);
             if !variants.is_empty() {
@@ -568,7 +618,7 @@ impl Source {
         if self.show_timings {
             eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
         }
-        let binary = target_dir.join(profile).join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+        let binary = target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
         Ok(checker_cache::executable(&self.crate_dir, binary))
     }
 }
@@ -843,11 +893,14 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         return Err("Rattle library checks do not link native code. Omit --output and --target-cpu.".into());
     }
     let home = Home::find()?;
+    let base = home.work.join("danger-build/bin").join(home::source_key(&direct.source));
+    let slow = base.join("slow");
+    let draft = wanted_at_once(invocation, backend) && !slow.exists();
+    let rustc = if backend == Backend::Rustc { compiler::real(&home.work.join("danger-build")) } else { PathBuf::from("rustc") };
     let output = invocation.output.clone().unwrap_or_else(|| {
         let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
         let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
         let release = if invocation.release { "-release" } else { "" };
-        let base = home.work.join("danger-build/bin").join(home::source_key(&direct.source));
         if library && invocation.command == "build" {
             return base.join(format!("lib{}{variants}{release}.rlib", direct.crate_name));
         }
@@ -857,7 +910,8 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
             _ if backend == Backend::Rustc => std::env::consts::EXE_SUFFIX.into(),
             _ => String::new(),
         };
-        base.join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
+        let draft = if draft { "-draft" } else { "" };
+        base.join(format!("{}{variants}-{}{target_suffix}{release}{draft}{suffix}", direct.crate_name, backend.name()))
     });
     let options: &[&str] = match invocation.command.as_str() {
         "build" if library => &["--crate-type=lib"],
@@ -874,6 +928,8 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         backend,
         target,
         release: invocation.release,
+        draft,
+        rustc: &rustc,
         target_cpu: invocation.target_cpu.as_deref(),
         verdict,
         output: &output,
@@ -913,7 +969,12 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
             eprintln!("Type check passed for {}.", invocation.file.display());
             Ok(ExitCode::SUCCESS)
         }
-        _ => backend::run_program(&output, backend, target, &invocation.passthrough),
+        _ => {
+            if draft {
+                remember_if_long(slow);
+            }
+            backend::run_program(&output, backend, target, &invocation.passthrough)
+        }
     }
 }
 

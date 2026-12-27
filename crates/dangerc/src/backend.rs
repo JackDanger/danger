@@ -104,6 +104,10 @@ pub struct Build<'a> {
     pub target: Target,
     /// Integer overflow wraps instead of panicking, as in Rust's release builds.
     pub release: bool,
+    /// Leaves the optimizer out, for a program that is wanted at once. Only rustc's back end reads it.
+    pub draft: bool,
+    /// What to call for rustc.
+    pub rustc: &'a Path,
     /// The processor the code may assume, or the back end's default.
     pub target_cpu: Option<&'a str>,
     /// Rattle proves the program safe before the build, and a failed proof fails it.
@@ -308,10 +312,10 @@ impl Build<'_> {
     }
 
     fn rustc_command(&self, edition: &str, options: &[&str]) -> Command {
-        let mut rustc = Command::new("rustc");
+        let mut rustc = Command::new(self.rustc);
         let checks = if self.release { "off" } else { "on" };
         rustc.args(["--edition", edition, "-C", "strip=debuginfo", "--crate-name", self.crate_name]);
-        if self.release || options.is_empty() {
+        if !self.draft && (self.release || options.is_empty()) {
             rustc.arg("-O");
         }
         rustc.args(options);

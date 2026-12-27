@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::ast::{Only, Verdict};
 use crate::backend::{verdict_by_default, Backend, Build, Explore, Explorer, Target};
 use crate::{lexer, model, native, parser, sema};
@@ -44,7 +46,7 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
     std::fs::write(&source, &native_rs).unwrap();
     for (variants, expected) in [(vec![], "quiet 2\n"), (vec!["loud".to_string()], "loud 2\n")] {
         let output = dir.join(format!("test{}", variants.len()));
-        Build { source: &source, project_root: None, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::host(), release: false, target_cpu: None, verdict: false, output: &output }
+        Build { source: &source, project_root: None, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::host(), release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: &output }
             .run()
             .unwrap();
         let run = std::process::Command::new(&output).output().unwrap();
@@ -57,13 +59,13 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
 fn aarch64_rattle_is_allowed_unproved_and_rejects_verdict() {
     let source = std::path::Path::new("unused.rs");
     for backend in [Backend::Rattle, Backend::RattleO3] {
-        let unproved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, target_cpu: None, verdict: false, output: source };
+        let unproved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: source };
         assert!(unproved.validate().is_ok());
-        let proved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: true, target_cpu: None, verdict: true, output: source };
+        let proved = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: true, output: source };
         assert!(proved.run().unwrap_err().contains("--verdict on aarch64"));
     }
     let foreign = if Target::host() == Target::X86_64 { Target::Aarch64 } else { Target::X86_64 };
-    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: foreign, release: false, target_cpu: None, verdict: false, output: source };
+    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: foreign, release: false, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: source };
     assert!(rustc.run().unwrap_err().contains("builds for this machine only"));
     assert_eq!(Backend::parse("rattle-o3"), Ok(Backend::RattleO3));
     assert!(Backend::parse("gcc").is_err());
@@ -78,7 +80,7 @@ fn a_release_build_for_x86_64_with_a_rattle_or_llvm_back_end_carries_a_verdict_a
     assert!(!verdict_by_default(Backend::Llvm, Target::Aarch64, true));
     assert!(!verdict_by_default(Backend::Rustc, Target::X86_64, true));
     let source = std::path::Path::new("unused.rs");
-    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, target_cpu: None, verdict: true, output: source };
+    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: true, output: source };
     assert!(rustc.run().unwrap_err().contains("rustc gives no verdict"));
 }
 
@@ -762,7 +764,7 @@ fn native_output(name: &str, source: &str, variants: &[&str], release: bool) -> 
     let output = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
     let variants: Vec<String> = variants.iter().map(|v| (*v).to_owned()).collect();
     Build { source: &path, project_root: None, crate_name: "program", variants: &variants,
-        backend: Backend::Rustc, target: Target::host(), release, target_cpu: None, verdict: false, output: &output }
+        backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: &output }
         .run().unwrap();
     let result = std::process::Command::new(output).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -930,7 +932,7 @@ fn a_range_preserves_the_actual_sender_across_receive_sites() {
     std::fs::write(&input, source).unwrap();
     Build {
         source: &input, project_root: None, crate_name: "range", variants: &[],
-        backend: Backend::Rustc, target: Target::host(), release: true, target_cpu: None,
+        backend: Backend::Rustc, target: Target::host(), release: true, draft: false, rustc: Path::new("rustc"), target_cpu: None,
         verdict: false, output: &output,
     }.run().unwrap();
     let run = std::process::Command::new(&output).output().unwrap();
@@ -1267,7 +1269,7 @@ fn interleaving_matches_scalar_execution_including_partial_groups() {
     for release in [false, true] {
         let output = dir.join(format!("run-{release}{}", std::env::consts::EXE_SUFFIX));
         Build { source: &path, project_root: None, crate_name: "independent", variants: &[],
-            backend: Backend::Rustc, target: Target::host(), release, target_cpu: None, verdict: false, output: &output }
+            backend: Backend::Rustc, target: Target::host(), release, draft: false, rustc: Path::new("rustc"), target_cpu: None, verdict: false, output: &output }
             .run().unwrap();
         let result = std::process::Command::new(output).output().unwrap();
         assert!(result.status.success());

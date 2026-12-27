@@ -39,13 +39,12 @@ Where one does not hold yet, the gap is a request below.
 - **Under 100 ms for real projects.** The README's 20 ms rebuild is for a small program. Measure an
   edit in a large Cargo project, such as gzippy, and in a package with `.dg` modules. Done when a
   benchmark in CI holds both under 100 ms.
-- **A first check in under 100 ms.** The first check of a changed small `.dg` model takes about 0.25 s,
-  nearly all of it `rustc` building the checker without optimization. A model that takes longer than
-  0.4 s to explore that way pays for a second, optimized build, about 1.1 s. Interpret small models,
-  or build the checker with the fast back end.
+- **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1 s after an edit. Of
+  that 40 ms is `rustc` reading the generated Rust, and the rest its code generation and the linker. Generate
+  less Rust, link faster, or build with the fast back end.
 - **Audit without the optimizer.** `danger audit` builds its checker optimized whatever the size of the
   model, about 3.5 CPU-seconds after an edit. `danger check` in a Cargo package does too. Done when both use
-  `search::Checker`.
+  `search::Checker` and the precompiled explorer of `quick.rs`.
 
 ### Release build
 

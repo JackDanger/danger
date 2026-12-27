@@ -193,7 +193,8 @@ In a Cargo project, use the same flags as cargo run. PATH can also be a
 The first program argument starts the argument list, as with Cargo.
 Use -- before flags or paths that look like source files or projects.
 
-  -r, --release          Enable release settings
+  -r, --release          Enable release settings. Without it, a .dg or .rs
+                         file is optimized once it has run for a second
       --bin NAME         Select a Cargo executable
   -p, --package NAME     Select a workspace member
       --variant NAME     Select a Danger variant

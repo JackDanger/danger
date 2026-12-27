@@ -124,6 +124,8 @@ pub fn generated(
     let program = &crate::messages::expand(program);
     let tracked = symbols.weak_orderings();
     let mut out = String::from(gen::LINT_ALLOWS);
+    // See `quick.rs`: the same search, already compiled in the runtime.
+    out.push_str("#![allow(unexpected_cfgs)]\n#[cfg(not(danger_quick))]\nuse danger_rt::check as __check;\n#[cfg(danger_quick)]\nuse danger_rt::check::erased::check as __check;\n");
     out.push_str("use danger_rt::{Invariant, LeadsTo, Pid, Refinement, RefinementOf, Sender, Status, Transition};\n");
     out.push_str("macro_rules! log { ($($t:tt)*) => {} }\n\n");
     out.push_str(&gen::rust_items(program, Only::Model));
@@ -295,9 +297,9 @@ pub fn generated(
         )
         .unwrap();
     }
-    writeln!(out, "            danger_rt::check::<TheModel>(\"{name}\", options)\n        }}").unwrap();
+    writeln!(out, "            __check::<TheModel>(\"{name}\", options)\n        }}").unwrap();
     for spec in &program.specs {
-        writeln!(out, "        Some(\"{0}\") => danger_rt::check::<{0}SpecModel>(\"spec {0}\", options),", spec.name).unwrap();
+        writeln!(out, "        Some(\"{0}\") => __check::<{0}SpecModel>(\"spec {0}\", options),", spec.name).unwrap();
     }
     out.push_str("        Some(other) => {\n            eprintln!(\"no spec named {other}\");\n            std::process::exit(2);\n        }\n    }\n}\n");
     Ok(out)
