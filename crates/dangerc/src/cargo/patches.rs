@@ -169,10 +169,6 @@ fn rewrite_hcl_edit(text: String) -> String {
             && !text.contains("let existing_span = lit.span().unwrap();")
             && !text.contains("preceded('#', till_line_ending)")
             && !text.contains("digit1.try_map(|s: &str| u64::from_str(s))")
-            && !text.contains("pub const fn split_at_mut_checked(&mut self, index: usize)")
-            && !text.contains("impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S>")
-            && !text.contains("impl<T> Index<$range> for Slice<T>")
-            && !text.contains("pub(super) fn from_boxed(entries: Box<[Bucket<")
             && !text.contains("EscapedMarker::Interpolation")
     {
         return text;
