@@ -78,6 +78,8 @@ pub struct Need {
     bits: u32,
     /// One more than the largest amount a step shifts by.
     shift: u32,
+    /// Whether a step negates it with `-`, which only a signed type has.
+    minus: bool,
 }
 
 impl Need {
@@ -85,18 +87,23 @@ impl Need {
     /// its own, so only the width it needs counts.
     fn step(op: &str, x: i128, y: i128, v: i128) -> Need {
         match op {
-            "<<" | ">>" => Need { bits: bits(x).max(bits(v)), shift: y as u32 + 1 },
-            _ => Need { bits: bits(x).max(bits(y)).max(bits(v)), shift: 0 },
+            "<<" | ">>" => Need { bits: bits(x).max(bits(v)), shift: y as u32 + 1, minus: false },
+            _ => Need { bits: bits(x).max(bits(y)).max(bits(v)), ..Need::default() },
         }
     }
 
     fn max(self, other: Need) -> Need {
-        Need { bits: self.bits.max(other.bits), shift: self.shift.max(other.shift) }
+        Need { bits: self.bits.max(other.bits), shift: self.shift.max(other.shift), minus: self.minus || other.minus }
+    }
+
+    /// What a range that ends at `n` needs beside this.
+    fn reaching(self, n: i128) -> Need {
+        self.max(Need { bits: bits(n), ..Need::default() })
     }
 
     /// Whether a `width`-bit integer holds every step: a signed one takes a bit more for a value.
     fn holds(self, width: u32, signed: bool) -> bool {
-        self.shift <= width && self.bits + u32::from(signed) <= width
+        (signed || !self.minus) && self.shift <= width && self.bits + u32::from(signed) <= width
     }
 }
 
@@ -1350,16 +1357,27 @@ impl<'w> Eval<'w> {
 
     /// Refuses comparing literals whose type nothing here decides, when a step that computed them
     /// needs more of that type than every integer type holds and than the values compared show:
-    /// the type holds those values, and so whatever needs no more bits than they do.
+    /// the type holds those values, and so whatever needs no more bits than they do. Where nothing
+    /// else in the program decides the type either, rustc takes `i32`, so what that cannot hold is
+    /// refused too.
     fn unseen(&mut self, op: &str, need: Need, values: &[i128], line: u32) -> Result<()> {
         if !matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
             return Ok(());
         }
+        self.defaulted(need, values, line)?;
         let shown = values.iter().map(|&n| bits(if n < 0 { -n - 1 } else { n })).max().unwrap_or(0);
         if need.holds(8, true) || need.shift.max(need.bits) <= shown {
             return Ok(());
         }
         refuse(line, format!("`{op}` on literals whose integer type is not written, where a step that computed them needs a wider type than they show"))
+    }
+
+    /// Refuses literals that nothing here gives a type, if they do not fit the `i32` of rustc.
+    fn defaulted(&mut self, need: Need, values: &[i128], line: u32) -> Result<()> {
+        if need.holds(32, true) && values.iter().all(|n| fits(*n, 32, true)) {
+            return Ok(());
+        }
+        refuse(line, "a literal whose integer type is not written, and which does not fit the `i32` that Rust then gives it: write its type, as in `1u64 << 40`")
     }
 
     /// The order that `derive(PartialOrd)` gives compound values.
@@ -1561,7 +1579,7 @@ impl<'w> Eval<'w> {
                 let n = self.literal(n, need, w, signed, line)?;
                 self.terms.eq(t, n)
             }
-            (Val::Int { t: a, .. }, Val::Int { t: b, .. }) if self.terms.width(a) == self.terms.width(b) => self.terms.eq(a, b),
+            (Val::Int { signed, t: a }, Val::Int { signed: other, t: b }) if signed == other && self.terms.width(a) == self.terms.width(b) => self.terms.eq(a, b),
             (Val::Tuple(a), Val::Tuple(b)) | (Val::Array(a), Val::Array(b)) if a.len() == b.len() => {
                 let parts = a.into_iter().zip(b).map(|(a, b)| self.equal(a, b, line)).collect::<Result<Vec<_>>>()?;
                 self.terms.and(&parts)
@@ -1653,8 +1671,15 @@ impl<'w> Eval<'w> {
             _ => Ty::Int(64, false),
         };
         let Ty::Int(w, _) = ty else { unreachable!() };
-        let (lo, hi) = (self.int(lo, w, line)?, self.int(hi, w, line)?);
-        Ok((ty, lo, hi))
+        let ends = [lo, hi].map(|end| self.coerce(end, &ty, line).and_then(|end| self.int(end, w, line)));
+        let [lo, hi] = ends;
+        Ok((ty, lo?, hi?))
+    }
+
+    /// The number that a constant word of a `signed` type or another stands for.
+    pub(super) fn constant(&self, t: T, signed: bool) -> Option<i128> {
+        let (n, w) = (i128::from(self.terms.as_bv(t)?), self.terms.width(t));
+        Some(if signed && n >> (w - 1) & 1 == 1 { n - (1 << w) } else { n })
     }
 
     pub(super) fn typed(&mut self, e: &Expr, ty: &Ty) -> Result<Val> {
@@ -1883,7 +1908,7 @@ impl<'w> Eval<'w> {
                 }
             }
             ExprKind::Unary(_, inner) => match self.expr(inner)? {
-                Val::Lit(n, need) => Ok(Val::Lit(-n, need)),
+                Val::Lit(n, need) => Ok(Val::Lit(-n, Need { minus: true, ..need })),
                 Val::Int { signed: true, t } => {
                     let w = self.terms.width(t);
                     let zero = Val::Int { signed: true, t: self.terms.bv(w, 0) };
@@ -1934,6 +1959,14 @@ impl<'w> Eval<'w> {
                 let v = self.expr(e)?;
                 let v = self.number(v, line)?;
                 let to = parse_ty(ty);
+                // `3000000000 as u64` is a `u64` from the start, but in `(1 << 40) as u64` the shift is on `i32`.
+                if !written(e) {
+                    match &v {
+                        Val::Lit(n, need) => self.defaulted(*need, &[*n], line)?,
+                        Val::Lits(all, need) => self.defaulted(*need, &all.iter().map(|(_, n)| *n).collect::<Vec<_>>(), line)?,
+                        _ => {}
+                    }
+                }
                 match (v, &to) {
                     (v @ (Val::Lit(..) | Val::Lits(..)), Ty::Int(..)) => self.coerce(v, &to, line),
                     (Val::Int { signed, t }, Ty::Int(w, s)) => Ok(Val::Int { signed: *s, t: self.terms.resize(t, *w, signed) }),
@@ -2295,13 +2328,14 @@ impl<'w> Eval<'w> {
     fn for_loop(&mut self, var: &str, range: Val, line: u32, body: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
         let Val::Range(lo, hi, inclusive) = range else { return refuse(line, "a `for` over something other than a range") };
         let (ty, lo, hi, need) = match (*lo, *hi) {
-            (Val::Lit(a, x), Val::Lit(b, y)) => (None, a, b, x.max(y)),
+            (Val::Lit(a, x), Val::Lit(b, y)) => (None, a, b, x.max(y).reaching(b)),
             (a, b) => {
                 let (ty, a, b) = self.range(a, b, line)?;
-                let (Some(a), Some(b)) = (self.terms.as_bv(a), self.terms.as_bv(b)) else {
+                let Ty::Int(_, signed) = ty else { unreachable!() };
+                let (Some(a), Some(b)) = (self.constant(a, signed), self.constant(b, signed)) else {
                     return refuse(line, "a `for` without an interleaving point whose range is not literal");
                 };
-                (Some(ty), i128::from(a), i128::from(b), Need::default())
+                (Some(ty), a, b, Need::default())
             }
         };
         let hi = hi + i128::from(inclusive);
@@ -2511,7 +2545,7 @@ impl<'w> Eval<'w> {
             }
             (Val::Int { signed, t }, _, [arg]) => {
                 let w = self.terms.width(t);
-                let arg = self.expr(arg)?;
+                let arg = self.typed(arg, &Ty::Int(w, signed))?;
                 if let Some(op) = name.strip_prefix("wrapping_") {
                     let op = match op {
                         "add" => "bvadd",
@@ -2701,19 +2735,16 @@ impl<'w> Eval<'w> {
             }
             return Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }));
         }
-        let (ty, lo, hi, inclusive) = self.bounds(&domain, line)?.unwrap();
-        let Ty::Int(w, signed) = ty else { unreachable!() };
-        if let (Some(a), Some(b)) = (self.terms.as_bv(lo), self.terms.as_bv(hi)) {
-            let b = b + u64::from(inclusive);
-            if b.saturating_sub(a) <= 256 {
+        let (ty, mut lo, mut hi, inclusive) = self.bounds(&domain, line)?.unwrap();
+        let Ty::Int(mut w, mut signed) = ty else { unreachable!() };
+        if let (Some(a), Some(b)) = (self.constant(lo, signed), self.constant(hi, signed)) {
+            let b = b + i128::from(inclusive);
+            if b - a <= 256 {
                 let (path, sure) = (self.path.len(), self.sure.len());
-                let untyped = matches!(&domain, Val::Range(lo, hi, _) if matches!((&**lo, &**hi), (Val::Lit(..), Val::Lit(..))));
-                let need = match &domain {
-                    Val::Range(lo, hi, _) => need(lo).max(need(hi)),
-                    _ => Need::default(),
-                };
+                let untyped = unwritten(&domain);
+                let need = span(&domain);
                 for n in a..b {
-                    let v = if untyped { Val::Lit(i128::from(n), need) } else { Val::Int { signed, t: self.terms.bv(w, n) } };
+                    let v = if untyped { Val::Lit(n, need) } else { Val::Int { signed, t: self.terms.bv(w, n as u64) } };
                     let hazy = self.hazy;
                     let v = self.through(all, true, |s| s.applied(var, v, body, None)).and_then(|v| self.truth(v, line));
                     let Ok(v) = v else {
@@ -2728,6 +2759,11 @@ impl<'w> Eval<'w> {
                 self.sure.truncate(sure);
                 return Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }));
             }
+        }
+        if unwritten(&domain) && !self.sized(&domain, var, body) {
+            let Val::Range(first, last, _) = domain else { unreachable!() };
+            let int = Ty::Int(32, true);
+            (lo, hi, w, signed) = (self.end(*first, &int, line)?, self.end(*last, &int, line)?, 32, true);
         }
         let Some(positive) = self.positive else { return refuse(line, INEXACT) };
         let skolem = match self.reading {
@@ -2788,6 +2824,35 @@ impl<'w> Eval<'w> {
         }
         self.seeking -= usize::from(!skolem);
         Ok(Val::Bool(if all { self.terms.and(&parts) } else { self.terms.or(&parts) }))
+    }
+
+    fn end(&mut self, v: Val, ty: &Ty, line: u32) -> Result<T> {
+        let Ty::Int(w, _) = *ty else { unreachable!() };
+        let v = self.coerce(v, ty, line)?;
+        self.int(v, w, line)
+    }
+
+    /// Whether what `body` does with `var` gives a range of untyped literals a type of 64 bits: rustc
+    /// takes `i32` for one that nothing does, and there a sum overflows sooner.
+    fn sized(&mut self, domain: &Val, var: &str, body: &Expr) -> bool {
+        let Val::Range(lo, hi, _) = domain else { return true };
+        if [lo, hi].iter().any(|end| self.coerce((***end).clone(), &Ty::Int(32, true), 0).is_err()) {
+            return true;
+        }
+        let (state, scopes, positive) = (self.state.clone(), self.scopes.clone(), self.positive);
+        let kept = (self.sites.len(), self.risks.len(), self.spared.len(), self.facts.len(), self.skolems.len());
+        let (again, flags) = (self.again.clone(), (self.drawn, self.sought, self.seeking, self.partial, self.hazy, self.depth));
+        self.positive = positive.or(Some(true));
+        let n = Val::Int { signed: true, t: self.terms.fresh(var, Sort::Scalar(Scalar::Bv(32))) };
+        let fits = self.applied(var, n, body, None).is_ok();
+        (self.state, self.scopes, self.positive, self.again) = (state, scopes, positive, again);
+        (self.drawn, self.sought, self.seeking, self.partial, self.hazy, self.depth) = flags;
+        self.sites.truncate(kept.0);
+        self.risks.truncate(kept.1);
+        self.spared.truncate(kept.2);
+        self.facts.truncate(kept.3);
+        self.skolems.truncate(kept.4);
+        !fits
     }
 
     /// A run tries the next member only if the last one, of which the body says `v`, does not settle
@@ -3063,6 +3128,28 @@ pub(super) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }
         _ => {}
     }
+}
+
+/// Whether `e` is a literal that takes the type it is cast to, or a block that ends in one.
+fn written(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Int(..) => true,
+        ExprKind::Unary('!' | '-', e) => written(e),
+        ExprKind::Block(b) => b.stmts.is_empty() && b.value.as_ref().is_some_and(written),
+        _ => false,
+    }
+}
+
+/// Whether both ends of a range are literals that say nothing of their type.
+pub(super) fn unwritten(domain: &Val) -> bool {
+    matches!(domain, Val::Range(lo, hi, _) if matches!((&**lo, &**hi), (Val::Lit(..), Val::Lit(..))))
+}
+
+/// What the literals that end a range need of the type that its members have.
+pub(super) fn span(domain: &Val) -> Need {
+    let Val::Range(lo, hi, _) = domain else { return Need::default() };
+    let of = |v: &Val| if let Val::Lit(n, need) = v { need.reaching(*n) } else { need(v) };
+    of(lo).max(of(hi))
 }
 
 /// Whether rustc accepts the literal `n` as a `width`-bit integer. `-1` stands for `MAX` of an

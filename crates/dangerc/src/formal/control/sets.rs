@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::eval::{names, parse_ty, visit, Eval, Kind, Reached, Reading, Site, State, Ty, Val, World};
+use super::eval::{names, parse_ty, span, unwritten, visit, Eval, Kind, Reached, Reading, Site, State, Ty, Val, World};
 use super::syntax::{refuse, Expr, ExprKind, Pattern, Result};
 use super::term::{Terms, T};
 use crate::ast::{Program, StmtKind, Tokens};
@@ -579,10 +579,12 @@ impl Eval<'_> {
             Val::Range(lo, hi, inclusive) => {
                 let (ty, lo, hi) = self.range((**lo).clone(), (**hi).clone(), line)?;
                 let Ty::Int(w, signed) = ty else { unreachable!() };
-                if let (Some(a), Some(b)) = (self.terms.as_bv(lo), self.terms.as_bv(hi)) {
-                    let b = b + u64::from(*inclusive);
-                    if b.saturating_sub(a) <= 256 {
-                        let all = (a..b).map(|n| Element { there: yes, value: Val::Int { signed, t: self.terms.bv(w, n) }, fails: Vec::new(), exact: true }).collect();
+                if let (Some(a), Some(b)) = (self.constant(lo, signed), self.constant(hi, signed)) {
+                    let b = b + i128::from(*inclusive);
+                    if b - a <= 256 {
+                        let need = unwritten(of).then(|| span(of));
+                        let value = |s: &mut Self, n: i128| need.map_or_else(|| Val::Int { signed, t: s.terms.bv(w, n as u64) }, |need| Val::Lit(n, need));
+                        let all = (a..b).map(|n| Element { there: yes, value: value(self, n), fails: Vec::new(), exact: true }).collect();
                         return Ok(Elements { all, exact: true });
                     }
                 }

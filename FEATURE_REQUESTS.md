@@ -312,10 +312,6 @@ Where one does not hold yet, the gap is a request below.
 - **Prove a bounded response.** `danger check` decides `P leads_to Q within K`, and `danger prove` leaves
   it out. With a counter of the steps since the oldest `P` that no `Q` has met, it is the invariant
   that the counter stays at `K` or below, so an induction can prove it. Done when `danger prove` settles one.
-- **Type literals that only meet each other.** `(1 << 40) == 0`, whose literals nothing types,
-  is proved, but rustc makes them `i32` and rejects the shift. A step whose need exceeds what the
-  compared values show is refused, so the gap is only where the values do not fit `i32` either
-  (`formal/control/eval.rs`, `unseen`). Done when such a comparison checks the type rustc infers.
 - **Prove `property` claims.** `danger prove` leaves every `property` (`eventually`, `~>`) to
   the explorer, so a protocol's liveness (SharedMergeTree `part_lifecycle.dg`: `retired`,
   `debts_drain`, `blobs_freed`) holds only at the model's size. Done when one with weak fairness

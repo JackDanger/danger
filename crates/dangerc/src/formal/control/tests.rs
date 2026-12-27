@@ -543,6 +543,61 @@ fn every_step_on_untyped_literals_fits_the_type_of_its_use() {
     refused(&format!("{}invariant wide: a == 0 || a == 1;", program("u64", "store a = 1 << (0 << 40);")), 3, "does not fit a 32-bit integer");
 }
 
+/// Literals that nothing gives a type are `i32` to rustc, which refuses those that do not fit one.
+#[test]
+fn literals_that_only_meet_each_other_are_of_the_type_that_rust_gives_them() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| format!("shared a: u8 = 0;\nshared x: i32 = 0;\nproc p {{ store a = 1; store x = -2; }}\ninvariant c: {claim};");
+    for claim in [
+        "!((1 << 40) == 0)",
+        "3000000000 > 5",
+        "(1 << 40) as u64 > 0",
+        "(if a == 1 { 3000000000 } else { 1 }) as u64 > 0",
+        "{ let big = 1 << 40; big > 0 }",
+        "(0..3).all(|n| n < 3000000000)",
+    ] {
+        refused(&source(claim), 4, "does not fit the `i32`");
+    }
+    refused(&source("a != -1"), 4, "does not fit a 8-bit integer");
+    refused(&source("(0..256).all(|n| n >= a || true)"), 4, "does not fit a 8-bit integer");
+    for claim in [
+        "!((1 << 30) == 0)",
+        "3000000000 as u64 > 5",
+        "(1 << 4) as u64 > 5",
+        "{3000000000} as u64 > 5",
+        "a != !0",
+        "x >= -2",
+        "(0..1000).all(|n| n + 2 > 1)",
+    ] {
+        assert!(proves(&source(claim), &[]), "{claim}");
+    }
+    let wraps = |claim: &str| proof(&source(claim)).arithmetic == Arithmetic::Wraps;
+    // The members are `i32`, and 2000000000 more does not fit.
+    assert!(wraps("(0..1000).all(|n| n + 2 != 1)"));
+    assert!(!wraps("(0..1000000000).all(|n| n + 2000000000 != 1)"));
+    refused(&source("(0..5).filter(|n| *n + 2147483645 == 1).count() == 0"), 4, "annotate its `let`");
+    assert!(wraps("(0..1000000000).all(|n| n + 2000000000 != 1u64)"));
+}
+
+/// A range may start below zero.
+#[test]
+fn a_range_of_negative_numbers_has_members() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| format!("shared x: i32 = 0;\naux g: u8 = 0;\nproc p {{ store x = -2; for i in -3i32..3 {{ aux {{ if i == -2 {{ g = 1; }} }} }} }}\ninvariant c: {claim};");
+    let blind = super::blind(true);
+    for claim in ["(-3i32..3i32).all(|n| n != x)", "g == 0", "(-3..x).all(|n| n != -3)", "(-3i32..3).filter(|n| *n == -1).count() == 0", "(-1000i32..x).all(|n| n != -7)"] {
+        assert!(!proves(&source(claim), &[]), "{claim}");
+    }
+    drop(blind);
+    for claim in ["(-3i32..3i32).any(|n| n == x)", "(-3i32..3).filter(|n| *n == -1).count() == 1", "(-1000i32..x).all(|n| n < 0)"] {
+        assert!(proves(&source(claim), &[]), "{claim}");
+    }
+}
+
 /// The process that sets the flag names the cell, and later the claim itself says that there is one.
 #[test]
 fn a_claim_that_some_cell_exists_in_a_range_of_any_size_is_proved() {
