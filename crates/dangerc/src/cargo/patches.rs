@@ -78,7 +78,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tract-onnx", &["0.23.8"]),
     ("typeid", &["1.0.3"]),
     ("unicode-bidi", &["0.3.18"]),
-    ("unofficial-launchdarkly-server-sdk-ai", &["0.1.1"]),
     ("winnow", &["0.7.14", "0.7.15", "1.0.2", "1.0.4"]),
     ("yoke", &["0.8.1", "0.8.2", "0.8.3", "0.8.4"]),
     ("zerocopy", &["0.8.39", "0.8.48", "0.8.52", "0.8.62", "0.8.63"]),
@@ -2027,14 +2026,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("                flags.has_isolate_controls,\n                text,", "                flags.has_isolate_controls,\n                &text,")
                     .replace("            has_isolate_controls,\n            text,", "            has_isolate_controls,\n            &text,")
                     .replace("reorder_levels(line_classes, line_levels, line_str, para.level);", "reorder_levels(line_classes, line_levels, &line_str, para.level);");
-            }
-        }
-        "unofficial-launchdarkly-server-sdk-ai" => {
-            if out.contains("#[derive(Debug, Clone)]\npub struct ManagedAgentGraph") {
-                out = out.replace(
-                    "#[derive(Debug, Clone)]\npub struct ManagedAgentGraph",
-                    "impl std::fmt::Debug for ManagedAgentGraph {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.debug_struct(\"ManagedAgentGraph\").finish_non_exhaustive()\n    }\n}\n#[derive(Clone)]\npub struct ManagedAgentGraph",
-                );
             }
         }
         "yoke" => {
