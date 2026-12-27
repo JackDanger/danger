@@ -17,7 +17,7 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("cmov", &["0.5.4"]),
     ("deadpool-postgres", &["0.14.2"]),
     ("deranged", &["0.5.8", "0.5.9"]),
-    ("digest", &["0.10.7", "0.11.3"]),
+    ("digest", &["0.11.3"]),
     ("dyn-clone", &["1.0.20"]),
     ("dyn-hash", &["1.0.0"]),
     ("erased-serde", &["0.4.10"]),
@@ -2681,7 +2681,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "rayon",
         markers: &[
             "fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
-            "impl<P> Producer for IntersperseProducer<P>",
             "C: Consumer<Vec<I::Item>>,",
             "C: Consumer<U>,",
             "C: Consumer<I::Item>,",
@@ -2719,30 +2718,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "            folder = folder.consume_iter(slice.chunk_by(pred));",
                 "            folder = slice.consume_chunk_by(pred, folder);",
-            ),
-            (
-                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer<Item: Clone + Send>,",
-                "impl<P> Producer for IntersperseProducer<P>\nwhere\n    P: Producer,\n    P::Item: Clone + Send,",
-            ),
-            (
-                "    type IntoIter = IntersperseIter<P::IntoIter>;",
-                "    type IntoIter = IntersperseIter<P::IntoIter, P::Item>;",
-            ),
-            (
-                "struct IntersperseIter<I>\nwhere\n    I: Iterator,\n{\n    base: Fuse<I>,\n    item: I::Item,",
-                "struct IntersperseIter<I, T>\nwhere\n    I: Iterator<Item = T>,\n{\n    base: Fuse<I>,\n    item: T,",
-            ),
-            (
-                "impl<I> Iterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,\n{\n    type Item = I::Item;",
-                "impl<I, T: Clone> Iterator for IntersperseIter<I, T>\nwhere\n    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,\n{\n    type Item = T;",
-            ),
-            (
-                "impl<I> DoubleEndedIterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,",
-                "impl<I, T: Clone> DoubleEndedIterator for IntersperseIter<I, T>\nwhere\n    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,",
-            ),
-            (
-                "impl<I> ExactSizeIterator for IntersperseIter<I>\nwhere\n    I: DoubleEndedIterator<Item: Clone> + ExactSizeIterator,",
-                "impl<I, T: Clone> ExactSizeIterator for IntersperseIter<I, T>\nwhere\n    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,",
             ),
         ],
     },
