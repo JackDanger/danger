@@ -3,20 +3,51 @@
 //! current and next predicates. See docs/formal-induction.md.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
-/// Returns whether `z3` is available on `PATH`, probed once per process.
+/// The solver binary the engines run: the one resolved for this process when
+/// a `--prove` run pinned it, else `z3` from `PATH` as before.
+static Z3_BINARY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Pin every solver query of this process to one binary. The first call
+/// wins; later calls leave the settled choice standing.
+pub fn set_z3_path(path: PathBuf) -> bool {
+    Z3_BINARY.set(path).is_ok()
+}
+
+/// The binary pinned for this process, when something pinned it.
+pub fn z3_path() -> Option<&'static PathBuf> {
+    Z3_BINARY.get()
+}
+
+fn solver() -> Command {
+    match Z3_BINARY.get() {
+        Some(path) => Command::new(path),
+        None => Command::new("z3"),
+    }
+}
+
+fn answers_version(binary: &Path) -> bool {
+    Command::new(binary)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Returns whether the solver starts, probed once per binary per process.
 pub fn z3_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        Command::new("z3")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    })
+    static AVAILABLE: OnceLock<(Option<PathBuf>, bool)> = OnceLock::new();
+    let binary = PathBuf::from(solver().get_program());
+    let (seen, live) = AVAILABLE.get_or_init(|| (Some(binary.clone()), answers_version(&binary)));
+    if seen.as_deref() == Some(binary.as_path()) {
+        *live
+    } else {
+        answers_version(&binary)
+    }
 }
 
 /// What Z3 may spend on one query, in units that it counts alike on every machine, so a slow or
@@ -121,7 +152,7 @@ fn run_batch(obligations: usize, script: &str) -> Option<Vec<SmtResult>> {
     if !z3_available() {
         return None;
     }
-    let Ok(mut child) = Command::new("z3")
+    let Ok(mut child) = solver()
         .args(["-in", "-smt2", WORK, GUARD])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -250,7 +281,7 @@ pub fn run_z3(smt: &str) -> SmtResult {
     let Some(query) = prepare(smt) else {
         return SmtResult::Unavailable;
     };
-    let Ok(mut child) = Command::new("z3")
+    let Ok(mut child) = solver()
         .args(["-in", "-smt2", "-model", WORK, GUARD])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

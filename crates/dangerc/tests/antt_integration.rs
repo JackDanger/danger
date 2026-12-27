@@ -20,6 +20,8 @@ pub sum : 1 + 1 ≡ 2
 sum = refl
 ";
 const HOST: &str = "cat >host-input; echo 'RESULT: PASS, 10 states'";
+/// The release `--prove` pins, which a scripted solver must claim to be.
+const Z3_PIN: &str = "4.8.12";
 
 fn home() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -65,7 +67,14 @@ impl Project {
     }
 
     fn script(&self, file: &str, body: &str) {
-        self.write(file, &format!("#!/bin/sh\n{body}\n"));
+        // A scripted z3 must answer `--version` with the pin the resolver
+        // wants; the prover refuses anything else before solving.
+        let prefix = if file == "z3" {
+            format!("if [ \"$1\" = --version ]; then echo 'Z3 version {Z3_PIN} - 64 bit'; exit 0; fi\n")
+        } else {
+            String::new()
+        };
+        self.write(file, &format!("#!/bin/sh\n{prefix}{body}\n"));
         fs::set_permissions(self.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -79,7 +88,10 @@ impl Project {
             .env("DANGER_HOME", home())
             .env("DANGER_BUILD_HOST", HOST)
             .env("DANGER_TARGET_DIR", self.0.join("target"))
-            .env("DANGER_ANTT_CACHE", self.0.join("old-cache"));
+            .env("DANGER_ANTT_CACHE", self.0.join("old-cache"))
+            // Keep the resolver inside this project: the stub, never a
+            // managed copy from an earlier run that downloaded one.
+            .env("XDG_CACHE_HOME", self.0.join("old-cache"));
         cmd
     }
 

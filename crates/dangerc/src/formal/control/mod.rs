@@ -409,6 +409,9 @@ struct Attempts<'t, 'j> {
 impl<'t, 'j> Attempts<'t, 'j> {
     fn new(job: &'t Job<'j>) -> Result<Self, Halt> {
         let guard = Instant::now() + solver::hang_guard();
+        // The proof reports the pinned solver before the first query, not a
+        // mismatched answer from one it found along the way.
+        crate::formal::z3::prepare().map_err(Halt::Failed)?;
         solver::Solver::probe(guard)?;
         let program = job.program;
         let tokens = sources(program);

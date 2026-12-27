@@ -6,6 +6,14 @@ cannot prove goes to [induction through control flow](#induction-through-control
 Run `danger check even.dg --prove` with `z3` on the executable search path.
 This example has two workers, each of which adds two to the same byte.
 
+`--prove` runs one pinned Z3 release. A `z3` of another version is
+refused, not silently used: `danger` first honors `DANGER_Z3` (an explicit
+path), then a copy it fetched from its own release page under the danger
+cache dir (for example `~/.cache/danger/z3/4.8.12`), then a `z3` on `PATH`
+that reports the pinned version, and otherwise downloads the pinned
+archive from that release, checks its `.sha256` sidecar, and unpacks it
+there.
+
 ```rust
 shared seq: u8 = 0;
 proc worker[i in 0..2] { fetch seq += 2; }
@@ -134,7 +142,9 @@ violates `x >= 1`, so that predicate fails the second check.
 Each query needs its own `unsat` answer, completion marker, successful Z3
 exit and empty diagnostic stream. Missing Z3, timeout, `unknown`, malformed
 or incomplete output, and unsupported models leave the obligation unproved.
-A `z3` that cannot start ends the run with exit code 4.
+A `z3` that cannot start ends the run with exit code 4. So does one that
+reports another version than the pin, and so does a run whose box has no
+matching `z3` and cannot fetch one.
 
 [FormalInduction.antt](../proofs/src/FormalInduction.antt), declaration
 `from_runtime_queries`, proves the rule for arbitrary concrete states,

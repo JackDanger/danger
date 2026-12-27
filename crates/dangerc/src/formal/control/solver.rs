@@ -4,7 +4,7 @@
 mod whole;
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -157,7 +157,7 @@ pub enum Ask {
 
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
-        let mut child = Command::new("z3")
+        let mut child = crate::formal::z3::command()
             .args(["-in", "-smt2", &format!("-T:{}", hang_guard().as_secs()), "-memory:1500"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

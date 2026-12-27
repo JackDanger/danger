@@ -30,6 +30,7 @@ pub mod refinement;
 mod scalar;
 pub mod session;
 pub mod translation_val;
+pub(crate) mod z3;
 #[cfg(test)]
 mod soundness;
 pub mod unbounded;
@@ -395,8 +396,7 @@ impl Analysis {
             };
         }
         if inv.prove {
-            let found = std::process::Command::new("z3").arg("--version").stdin(std::process::Stdio::null()).output();
-            found.map_err(|e| format!("--prove needs z3 on PATH, and it does not start: {e}"))?;
+            crate::formal::z3::prepare()?;
         }
         let synthesize = inv.optimize || inv.verbose;
         // The progress argument the explorer must have machine-checked for

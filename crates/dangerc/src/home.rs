@@ -34,7 +34,7 @@ fn installed_root() -> Option<PathBuf> {
     runtime_in(&root).then_some(root)
 }
 
-fn cache_dir() -> Option<PathBuf> {
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join("danger"));
     }

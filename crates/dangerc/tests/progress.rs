@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const SOLVED: &str = "cat >/dev/null; printf 'unsat\\ndone\\n'";
+/// The release `--prove` pins, which a scripted solver must claim to be.
+const Z3_PIN: &str = "4.8.12";
 
 /// The sweep under a permanently failing S3 cleanup, reduced to one property,
 /// one recovery assumption and one scalar invariant, all machine-checked.
@@ -58,7 +60,14 @@ impl Project {
 
     fn script(&self, name: &str, body: &str) {
         let file = format!("bin/{name}");
-        self.write(&file, &format!("#!/bin/sh\n{body}\n"));
+        // A scripted z3 must answer `--version` with the pin the resolver
+        // wants; the prover refuses anything else before solving.
+        let prefix = if name == "z3" {
+            format!("if [ \"$1\" = --version ]; then echo 'Z3 version {Z3_PIN} - 64 bit'; exit 0; fi\n")
+        } else {
+            String::new()
+        };
+        self.write(&file, &format!("#!/bin/sh\n{prefix}{body}\n"));
         fs::set_permissions(self.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -71,7 +80,10 @@ impl Project {
             .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
             .env("DANGER_TARGET_DIR", self.0.join("target"))
             .env("CARGO_TARGET_DIR", self.0.join("build"))
-            .env("CARGO_NET_OFFLINE", "true");
+            .env("CARGO_NET_OFFLINE", "true")
+            // Keep the resolver inside this project: the stub, never a
+            // managed copy from an earlier run that downloaded one.
+            .env("XDG_CACHE_HOME", self.0.join("cache"));
         c
     }
 

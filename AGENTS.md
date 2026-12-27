@@ -50,7 +50,9 @@ The answer is in `claims[]`. Each claim has an `outcome`, a `reason` and what to
 - **Report the scope.** `the model's values` means only the sizes you checked. `given overflow` means
   the claim holds only while nothing overflows.
 - **A `stuck` step isn't a bug.** It's a step the prover couldn't rule out, and may never happen.
-- **`danger prove` is experimental.** Use it to add to a check, not to replace one. It needs Z3.
+- **`danger prove` is experimental.** Use it to add to a check, not to replace one. It needs Z3,
+  pinned to one release: when no matching `z3` is installed, danger fetches it from Danger's own
+  release artifacts, and `DANGER_Z3` points it at a specific binary.
 
 ## Where to look
 

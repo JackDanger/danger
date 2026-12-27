@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn executable(file: &Path) -> bool {
+pub(crate) fn executable(file: &Path) -> bool {
     let Ok(meta) = file.metadata() else {
         return false;
     };
@@ -245,7 +245,7 @@ pub(crate) fn parse_latest_tag_url(url: &str) -> Result<String, String> {
     Ok(ver.to_string())
 }
 
-fn resolve_latest_version() -> Result<String, String> {
+pub(crate) fn resolve_latest_version() -> Result<String, String> {
     let output = Command::new("curl")
         .args([
             "-fsSLI",
@@ -274,6 +274,16 @@ fn resolve_latest_version() -> Result<String, String> {
 }
 
 pub(crate) fn release_urls(version: &str, target: &str) -> Result<(String, String), String> {
+    release_archive_urls("rattle", version, target)
+}
+
+/// The archive and checksum a release holds for one tagged artifact kind,
+/// `danger-<kind>-<version>-<target>.tar.gz` beside its `.sha256` sidecar.
+pub(crate) fn release_archive_urls(
+    kind: &str,
+    version: &str,
+    target: &str,
+) -> Result<(String, String), String> {
     let ver = version.strip_prefix('v').unwrap_or(version);
     if ver.is_empty()
         || !ver
@@ -283,10 +293,18 @@ pub(crate) fn release_urls(version: &str, target: &str) -> Result<(String, Strin
         return Err(format!("invalid version `{version}`"));
     }
     validate_target(target)?;
-    let name = format!("danger-rattle-{ver}-{target}.tar.gz");
+    let name = format!("danger-{kind}-{ver}-{target}.tar.gz");
     let archive_url = format!("{GITHUB_RELEASES_BASE}/v{ver}/{name}");
     let sha_url = format!("{archive_url}.sha256");
     Ok((archive_url, sha_url))
+}
+
+/// The release this binary was built for, or the newest one published.
+pub(crate) fn current_release_version() -> Result<String, String> {
+    match option_env!("DANGER_RELEASE_VERSION") {
+        Some(version) if !version.is_empty() => Ok(version.to_owned()),
+        _ => resolve_latest_version(),
+    }
 }
 
 fn validate_target(target: &str) -> Result<(), String> {
@@ -755,7 +773,7 @@ fn missing(error: &str, version: &str, target: &str) -> String {
     )
 }
 
-fn download_file(url: &str, dest: &Path) -> Result<(), String> {
+pub(crate) fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     let curl = Command::new("curl")
         .args(["-fsSL", "--proto", "=https,http", "-o"])
         .arg(dest)
@@ -827,8 +845,10 @@ pub(crate) fn validate_tar_entries(archive: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn find_extracted_root(stage: &Path) -> Result<PathBuf, String> {
-    if stage.join("bin/rattle").is_file() {
+/// The extracted root of a staged archive: the directory that holds the
+/// expected entry at its top, whether the archive wraps one directory or not.
+pub(crate) fn find_extracted_root(stage: &Path, expected: &str) -> Result<PathBuf, String> {
+    if stage.join(expected).is_file() {
         return Ok(stage.to_path_buf());
     }
     let mut dirs = Vec::new();
@@ -841,10 +861,10 @@ fn find_extracted_root(stage: &Path) -> Result<PathBuf, String> {
             dirs.push(path);
         }
     }
-    if dirs.len() == 1 && dirs[0].join("bin/rattle").is_file() {
+    if dirs.len() == 1 && dirs[0].join(expected).is_file() {
         return Ok(dirs.remove(0));
     }
-    Err("archive does not contain bin/rattle at its root".into())
+    Err(format!("archive does not contain {expected} at its root"))
 }
 
 pub(crate) fn install_from_archive(
@@ -904,7 +924,7 @@ pub(crate) fn install_from_archive(
         ));
     }
 
-    let root = find_extracted_root(&stage.path)?;
+    let root = find_extracted_root(&stage.path, "bin/rattle")?;
     let rattle_bin = root.join("bin/rattle");
     if !executable(&rattle_bin) {
         return Err(format!(
@@ -980,12 +1000,12 @@ fn unique_sibling(parent: &Path, prefix: &str) -> PathBuf {
     parent.join(format!("{prefix}.{}.{n}", std::process::id()))
 }
 
-struct TempDir {
-    path: PathBuf,
+pub(crate) struct TempDir {
+    pub(crate) path: PathBuf,
 }
 
 impl TempDir {
-    fn new(parent: &Path, prefix: &str) -> Result<Self, String> {
+    pub(crate) fn new(parent: &Path, prefix: &str) -> Result<Self, String> {
         for _ in 0..32 {
             let path = unique_sibling(parent, prefix);
             match fs::create_dir(&path) {
