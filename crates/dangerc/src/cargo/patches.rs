@@ -2131,28 +2131,13 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "type Item = <Self::Output as NdProducer>::Item;",
             "+ DimMax<<Self as Dimension>::Smaller, Output = Self>",
             "impl<'a, A, Slice: ?Sized> From<&'a Slice>",
-            "pub fn as_raw_ref_mut(&mut self) -> &mut RawRef<A, D>",
-            "indices(array.dim())",
             "res_dim.set_axis(axis, arrays.len());",
             "ArrayView::from(&[])",
-            "where P: IntoNdProducer<Dim=D>,",
             "Some(sum / aview0(&axis_length))",
-            "pub fn assign_to<P>(&self, to: P)",
             "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
+            "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Output = Self>;",
         ],
         replacements: &[
-            (
-                "        if_commutative!($commutative {\n            rhs.$mth(self)\n        } or {{\n            let mut rhs = rhs;\n            rhs.map_inplace(move |elt| {\n                *elt = self $operator *elt;\n            });\n            rhs\n        }})",
-                "        let mut rhs = rhs;\n        rhs.map_inplace(move |elt| {\n            *elt = self $operator *elt;\n        });\n        rhs",
-            ),
-            (
-                "    pub fn assign_to<P>(&self, to: P)\n    where\n        P: IntoNdProducer<Dim = D>,\n        P::Item: AssignElem<A>,",
-                "    pub fn assign_to<P>(&self, to: P)\n    where\n        P: IntoNdProducer<Dim = D>,\n        P::Output: crate::NdProducer<Dim = D, Item = P::Item>,\n        P::Item: AssignElem<A>,",
-            ),
-            (
-                "indices(array.dim())",
-                "indices(array.raw_dim())",
-            ),
             (
                 "res_dim.set_axis(axis, arrays.len());",
                 "res_dim[axis.index()] = arrays.len();",
@@ -2170,14 +2155,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "unsafe { ArrayViewMut::from_shape_ptr(0, core::ptr::NonNull::dangling().as_ptr()) }",
             ),
             (
-                "where P: IntoNdProducer<Dim=D>,",
-                "where P: IntoNdProducer<Dim=D>, P::Output: NdProducer<Dim=D>,",
-            ),
-            (
-                "                where Q: IntoNdProducer<Dim=D>,\n                      Q::Item: AssignElem<R>",
-                "                where Q: IntoNdProducer<Dim=D>,\n                      Q::Output: NdProducer<Dim=D, Item=Q::Item>,\n                      Q::Item: AssignElem<R>",
-            ),
-            (
                 "Some(sum / aview0(&axis_length))",
                 "Some(sum.mapv_into(|v| v / axis_length.clone()))",
             ),
@@ -2186,8 +2163,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "#[repr(C)]\n#[derive(Debug)]\nstruct ArrayParts<A, D, T: ?Sized>",
             ),
             (
-                "    pub fn as_raw_ref_mut(&mut self) -> &mut RawRef<A, D>\n    where S: RawDataMut<Elem = A>\n    {\n        self.as_mut()\n    }",
-                "    pub fn as_raw_ref_mut(&mut self) -> &mut RawRef<A, D>\n    where S: RawDataMut<Elem = A>\n    {\n        <Self as AsMut<RawRef<A, D>>>::as_mut(self)\n    }",
+                "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Output = Self>;",
+                "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Elem = MaybeUninit<Self::Elem>, Output = Self>;",
             ),
             (
                 "impl<'a, A, Slice: ?Sized> From<&'a Slice> for ArrayView<'a, A, Ix1>\nwhere Slice: AsRef<[A]>\n{\n    /// Create a one-dimensional read-only array view of the data in `slice`.\n    ///\n    /// **Panics** if the slice length is greater than `isize::MAX`.\n    fn from(slice: &'a Slice) -> Self\n    {\n        aview1(slice.as_ref())\n    }\n}",
