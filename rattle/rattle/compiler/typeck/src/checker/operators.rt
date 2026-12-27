@@ -224,13 +224,80 @@ impl<'src> Checker<'src> {
         Some(array)
     }
 
-    pub(super) fn raw_borrow(&mut self, span: Span, is_mutable: bool, operand: Expr) -> Expr
-        requires { HasExpr self.old.cx operand }
+    pub(super) fn raw_borrow(&mut self, span: Span, is_mutable: bool, operand: Operand) -> Expr
+        requires { HasOperand self.old.cx operand }
         ensures { Builds self.old.cx self.new.cx result }
     {
         self.is_raw_operand = false;
-        self.allow_union_field(operand);
-        let place = self.as_place(operand);
+        let expr = operand.expr;
+        if operand.is_unsized && self.cx.settings().unsized_syntax {
+            let from = self.cx.ty(expr);
+            if let Some((lang, object)) = self.cx.as_wide(from)
+                && matches!(lang, LangItem::RefDyn | LangItem::MutDyn)
+                && (!is_mutable || lang == LangItem::MutDyn)
+            {
+                let (ptr_name, helper) = match (is_mutable, lang) {
+                    (true, _) => ("MutDynPtr", "__mut_dyn_ptr_from_mut"),
+                    (false, LangItem::MutDyn) => ("ConstDynPtr", "__dyn_ptr_from_mut"),
+                    (false, _) => ("ConstDynPtr", "__dyn_ptr_from_ref"),
+                };
+                let ptr_id = base::ItemId::root("core").child("ptr").child(ptr_name);
+                if self.cx.items().find_known(ptr_id).is_some() {
+                    let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[object]);
+                    if let Some(res) = self.call_core_ptr(span, helper, &[object], expr, ptr_ty) {
+                        return res;
+                    }
+                }
+            }
+            if let Some((access, elem)) = self.cx.as_slice(from)
+                && (!is_mutable || access == Access::Unique)
+            {
+                let (ptr_name, helper) = match (is_mutable, access) {
+                    (true, _) => ("MutSlicePtr", "__mut_slice_ptr_from_mut"),
+                    (false, Access::Unique) => ("ConstSlicePtr", "__slice_ptr_from_mut"),
+                    (false, _) => ("ConstSlicePtr", "__slice_ptr_from_ref"),
+                };
+                let ptr_id = base::ItemId::root("core").child("ptr").child(ptr_name);
+                if self.cx.items().find_known(ptr_id).is_some() {
+                    let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[elem]);
+                    if let Some(res) = self.call_core_ptr(span, helper, &[elem], expr, ptr_ty) {
+                        return res;
+                    }
+                }
+            }
+            if !is_mutable && self.lang_of(from) == Some(LangItem::RefStr) {
+                let ptr_id = base::ItemId::root("core").child("ptr").child("ConstStrPtr");
+                if self.cx.items().find_known(ptr_id).is_some() {
+                    let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[]);
+                    if let Some(res) =
+                        self.call_core_ptr(span, "__str_ptr_from_ref", &[], expr, ptr_ty)
+                    {
+                        return res;
+                    }
+                }
+            }
+            if let Some((from_mut, dst, elem)) = self.cx.as_custom_dst_ref(from)
+                && (!is_mutable || from_mut)
+            {
+                let (ptr_name, helper) = match (is_mutable, from_mut) {
+                    (true, _) => ("CustomDstMutPtr", "__dst_mut_ptr_from_mut"),
+                    (false, true) => ("CustomDstConstPtr", "__dst_ptr_from_mut"),
+                    (false, false) => ("CustomDstConstPtr", "__dst_ptr_from_ref"),
+                };
+                let ptr_id = base::ItemId::root("core").child("slice").child(ptr_name);
+                if self.cx.items().find_known(ptr_id).is_some() {
+                    let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[dst, elem]);
+                    if let Some(res) =
+                        self.call_core_ptr(span, helper, &[dst, elem], expr, ptr_ty)
+                    {
+                        return res;
+                    }
+                }
+            }
+            return self.reject(span, Error::UnborrowedSlice);
+        }
+        self.allow_union_field(expr);
+        let place = self.as_place(expr);
         let ty = self
             .cx
             .make(Head::Pointer { is_mutable }, &[], &[self.cx.ty(place)]);

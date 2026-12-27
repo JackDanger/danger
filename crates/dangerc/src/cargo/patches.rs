@@ -776,11 +776,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "inventory" => {
-            if out.contains("let value_ptr = ptr::addr_of!(*node.value).cast::<T>();") {
-                out = out.replace(
-                    "let value_ptr = ptr::addr_of!(*node.value).cast::<T>();",
-                    "let value_ptr = (node.value as *const dyn ErasedNode as *const ()).cast::<T>();",
-                );
+            if out.contains("macro_rules! __do_submit") {
                 if let Some(idx) = out.find("macro_rules! __do_submit") {
                     let end = out[idx..].find("\n}\n").map(|n| idx + n + 3).unwrap_or(out.len());
                     out.replace_range(
