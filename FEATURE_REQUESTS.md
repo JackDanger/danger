@@ -94,8 +94,6 @@ Where one does not hold yet, the gap is a request below.
 - **Forget a variable when its block ends.** `danger audit` calls a break a gap if only a finished loop's
   counter differs (`break_backend_unguarded_fp0_5` in `examples/postgres_fastpath.dg`, which has to
   accept it). `danger check` counts such states apart too. Done when that `accept` can go.
-- **Break nested locks one at a time in `danger audit`.** Leaving out the outer of two nested locks can be
-  called no difference, because the inner block runs as one step.
 - **Change more of a decision in `danger audit`.** It moves `<`, `<=`, `>` and `>=` by one, and leaves out an
   `if`. It does not turn `==` into `!=` or `&&` into `||`, or change a `match` or a condition in a claim.
 - **Audit large models.** 52 of 62 breaks in `postgres_lmgr` and 50 of 62 in `postgres_group` stay

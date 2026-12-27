@@ -53,6 +53,7 @@ struct Cutter<'a> {
     breaks: Vec<Break>,
     ids: BTreeMap<String, usize>,
     extra: Vec<Hoisted>,
+    types: Vec<String>,
     orderings: usize,
 }
 
@@ -70,6 +71,7 @@ pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[S
         breaks: Vec::new(),
         ids: BTreeMap::new(),
         extra: Vec::new(),
+        types: Vec::new(),
         orderings: 0,
     };
     for (proc, info) in broken.procs.iter_mut().zip(infos) {
@@ -205,6 +207,18 @@ pub fn looked_at(guard: &str, body: &[Stmt]) -> BTreeSet<String> {
     if found.contains("") { BTreeSet::from([String::new()]) } else { found }
 }
 
+/// Whether a region does anything with the lock's value but replace the whole of it.
+fn reads(guard: &str, body: &[Stmt]) -> bool {
+    let mut any = false;
+    walk(body, &mut |s| {
+        for tokens in s.tokens().into_iter().filter(|_| !matches!(s.kind, StmtKind::Aux(_))) {
+            let replaced = matches!(&tokens[..], [star, g, set, ..] if star.is("*") && g.is(guard) && set.is("="));
+            any |= tokens.iter().skip(if replaced { 3 } else { 0 }).any(|t| t.is(guard));
+        }
+    });
+    any
+}
+
 /// The tokens with one comparison moved by one, for each comparison there is.
 fn off_by_one(tokens: &[Token]) -> Vec<(Tokens, String)> {
     let mut all = Vec::new();
@@ -245,9 +259,24 @@ impl Cutter<'_> {
         self.breaks.len()
     }
 
+    /// A number for the type. The breaks of a process share one local of each type, since only one
+    /// break is ever on, and every local makes each state larger.
+    fn typed(&mut self, ty: &str) -> usize {
+        self.types.iter().position(|t| t == ty).unwrap_or_else(|| {
+            self.types.push(ty.to_string());
+            self.types.len() - 1
+        })
+    }
+
+    fn keep(&mut self, name: String, ty: String, line: u32) {
+        if self.extra.iter().all(|h| h.name != name) {
+            self.extra.push(Hoisted { name, ty, aux: false, line });
+        }
+    }
+
     fn local(&mut self, ty: String, line: u32) -> String {
-        let name = format!("__danger_local_{}", self.breaks.len());
-        self.extra.push(Hoisted { name: name.clone(), ty, aux: false, line });
+        let name = format!("__danger_local_{}", self.typed(&ty));
+        self.keep(name.clone(), ty, line);
         name
     }
 
@@ -412,14 +441,22 @@ impl Cutter<'_> {
                     vec![statement(s.line, &format!("{source} (without the lock)"), kind)]
                 };
                 let inside = body.iter().any(Stmt::contains_interleaving_point);
-                let number = self.new_break("unlocked", lock, s.line, format!("the region of `{source}` runs without the lock"));
-                if !inside {
-                    let ty = self.symbols.mutexes[lock].0.clone();
+                let torn = |cutter: &mut Self| {
+                    let ty = cutter.symbols.mutexes[lock].0.clone();
+                    let one = cutter.typed(&ty);
                     for part in ["copy", "before"] {
-                        self.extra.push(Hoisted { name: format!("__danger_{part}_{number}"), ty: ty.clone(), aux: false, line: s.line });
+                        cutter.keep(format!("__danger_{part}_{one}"), ty.clone(), s.line);
                     }
+                    again(TORN, one)
+                };
+                let number = self.new_break("unlocked", lock, s.line, format!("the region of `{source}` runs without the lock"));
+                let without = if inside { again(UNLOCKED, number) } else { torn(self) };
+                cuts.push((number, without));
+                if inside && reads(guard, body) {
+                    let number = self.new_break("stale", lock, s.line, format!("the region of `{source}` runs without the lock, on what it read at its start"));
+                    let without = torn(self);
+                    cuts.push((number, without));
                 }
-                cuts.push((number, again(if inside { UNLOCKED } else { TORN }, number)));
                 let number = self.new_break("held", lock, s.line, format!("`{source}` never unlocks"));
                 cuts.push((number, again(HELD, number)));
                 if until.is_some() {

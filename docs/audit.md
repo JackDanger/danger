@@ -45,6 +45,7 @@ Each break stands for a mistake that real concurrent code contains.
 | `unchecked` | A compare-and-swap writes without comparing |
 | `unguarded` | An `if` on something that was just read, or that a lock protects, is always taken |
 | `unlocked`, `held` | A region runs without its lock, or never gives it back |
+| `stale` | A region with steps of its own, such as an inner lock, runs without its lock and works on what it read at its start |
 | `unsent`, `unstarted` | A message is not sent, or a process not started |
 | `reorder` | Two neighboring shared operations change places |
 | `early` | A publishing store moves ahead of the stores it publishes |

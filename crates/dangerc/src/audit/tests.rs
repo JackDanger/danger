@@ -137,6 +137,20 @@ fn an_audit_agrees_with_a_check_about_programs_that_never_end() {
 }
 
 #[test]
+fn an_audit_agrees_with_a_check_about_nested_locks() {
+    let nested = "shared a: Mutex<u8> = 0;\nshared b: Mutex<u8> = 0;\nproc p { lock x = a { lock y = b { *x += 1; *y += 1; } } }\nproc q { lock x = a { *x += 1; } }\nproc r { lock y = b { *y += 1; } }\nexpect [] => pass;\n";
+    let status = |found: &[Finding], id: &str| found.iter().find(|f| f.made.id == id).unwrap_or_else(|| panic!("{id}: {found:?}")).status.clone();
+    let found = agrees("nested", nested);
+    assert_eq!(status(&found, "break_p_unlocked_a"), Status::Same);
+    assert_eq!(status(&found, "break_p_stale_a"), Status::Unnoticed);
+    assert_eq!(status(&found, "break_p_unlocked_b"), Status::Unnoticed);
+    let ends = "p[0].done() && q[0].done() && r[0].done()";
+    let found = agrees("nested_told", &format!("{nested}invariant both: !({ends}) || *a == 2 && *b == 2;\n"));
+    assert_eq!(status(&found, "break_p_stale_a"), Status::Noticed);
+    assert_eq!(status(&found, "break_p_unlocked_b"), Status::Noticed);
+}
+
+#[test]
 fn every_kind_of_break_is_made_where_the_program_allows_it() {
     let made = breaks_of(LOCKED);
     for id in ["break_worker_unlocked_m", "break_worker_held_m", "break_worker_split_ready", "break_worker_drop_ready", "break_last_nowait_ready", "break_last_nowait_m"] {
