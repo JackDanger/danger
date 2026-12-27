@@ -76,6 +76,9 @@ impl Project {
             // Keep the resolver inside this project: the stub, never a
             // managed copy from an earlier run that downloaded one.
             .env("XDG_CACHE_HOME", self.0.join("cache"))
+            // `DANGER_Z3` outranks PATH, so an inherited one would answer
+            // in place of the scripted solver.
+            .env_remove("DANGER_Z3")
             .env("DANGER_BUILD_HOST", MIR_PASS);
         c
     }
@@ -118,9 +121,14 @@ fn result(output: Output, success: bool) -> String {
     text
 }
 
+/// The real solver: the one `DANGER_Z3` names, or else `z3` on PATH.
+fn real_z3() -> std::ffi::OsString {
+    std::env::var_os("DANGER_Z3").filter(|v| !v.is_empty()).unwrap_or_else(|| "z3".into())
+}
+
 /// CI installs Z3, so its absence there is a failure.
 fn live_z3() -> bool {
-    let live = Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success());
+    let live = Command::new(real_z3()).arg("--version").output().is_ok_and(|out| out.status.success());
     assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
     live
 }
@@ -376,9 +384,16 @@ fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
     fs::remove_file(p.0.join("bin/z3")).unwrap();
     let source = "shared x: u8 = 200; proc p { fetch x += 100; } invariant high: x >= 200;";
     p.write("high.dg", source);
-    let out = p.cmd().args(["build", "high.dg", "--release", "--prove"]).output().unwrap();
+    let build = || {
+        let mut c = p.cmd();
+        if let Some(z3) = std::env::var_os("DANGER_Z3").filter(|v| !v.is_empty()) {
+            c.env("DANGER_Z3", z3);
+        }
+        c.args(["build", "high.dg", "--release", "--prove"]).output().unwrap()
+    };
+    let out = build();
     assert!(!out.status.success());
     p.write("high.dg", &source.replace("fetch x += 100", "fetch x |= 100"));
-    let out = p.cmd().args(["build", "high.dg", "--release", "--prove"]).output().unwrap();
+    let out = build();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
