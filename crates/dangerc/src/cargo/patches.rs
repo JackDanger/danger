@@ -45,7 +45,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("num-bigint", &["0.4.8"]),
     ("ppv-lite86", &["0.2.21"]),
     ("rand", &["0.9.2", "0.9.4", "0.9.5"]),
-    ("rand_chacha", &["0.9.0"]),
     ("rayon", &["1.12.0"]),
     ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
     ("refinery-core", &["0.9.2"]),
@@ -1173,19 +1172,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "impl<T, const N: usize> Fill for [T; N]\nwhere\n    [T]: Fill,\n{\n    fn fill<R: Rng + ?Sized>(&mut self, rng: &mut R) {\n        <[T] as Fill>::fill(self, rng)\n    }\n}",
                     "impl<const N: usize> Fill for [u8; N] {\n    fn fill<R: Rng + ?Sized>(&mut self, rng: &mut R) {\n        rng.fill_bytes(self);\n    }\n}",
                 );
-            }
-        }
-        "rand_chacha" => {
-            if out.contains("Mach::u64x2x4::from_lanes([d0, d0, d0, d0])") {
-                out = out
-                    .replace(
-                        "let d0: Mach::u64x2 = m.unpack(d);\n    let incr =\n        Mach::u64x2x4::from_lanes([m.vec([0, 0]), m.vec([1, 0]), m.vec([2, 0]), m.vec([3, 0])]);\n    m.unpack((Mach::u64x2x4::from_lanes([d0, d0, d0, d0]) + incr).into())",
-                        "let incr =\n        Mach::u64x2x4::from_lanes([m.vec([0, 0]), m.vec([1, 0]), m.vec([2, 0]), m.vec([3, 0])]);\n    m.unpack((Mach::u64x2x4::from_lanes([m.unpack(d), m.unpack(d), m.unpack(d), m.unpack(d)]) + incr).into())",
-                    )
-                    .replace(
-                        "state.d = add_pos(m, sd.to_lanes()[0], 4).into();",
-                        "let [sd0, ..] = sd.to_lanes();\n    state.d = add_pos(m, m.unpack(sd0.into()), 4).into();",
-                    );
             }
         }
         "refinery-core" => {
