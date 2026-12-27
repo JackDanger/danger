@@ -666,17 +666,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "pub trait TypedCodePointTrie<'trie, T: TrieValue + 'static>: Seal {",
                 );
             }
-            if out.contains("const BMP_INV_LIST_VEC: ZeroVec<PotentialCodePoint> = zerovec!(") {
-                out = out
-                    .replace(
-                        "const BMP_INV_LIST_VEC: ZeroVec<PotentialCodePoint> = zerovec!(PotentialCodePoint; PotentialCodePoint::to_unaligned; [PotentialCodePoint::from_u24(0x0), PotentialCodePoint::from_u24(BMP_MAX + 1)]);",
-                        "const BMP_INV_LIST_VEC: ZeroVec<PotentialCodePoint> = ZeroVec::new_borrowed(&[PotentialCodePoint::from_u24(0x0).to_unaligned(), PotentialCodePoint::from_u24(BMP_MAX + 1).to_unaligned()]);",
-                    )
-                    .replace(
-                        "const ALL_VEC: ZeroVec<PotentialCodePoint> = zerovec!(PotentialCodePoint; PotentialCodePoint::to_unaligned; [PotentialCodePoint::from_u24(0x0), PotentialCodePoint::from_u24((char::MAX as u32) + 1)]);",
-                        "const ALL_VEC: ZeroVec<PotentialCodePoint> = ZeroVec::new_borrowed(&[PotentialCodePoint::from_u24(0x0).to_unaligned(), PotentialCodePoint::from_u24((char::MAX as u32) + 1).to_unaligned()]);",
-                    );
-            }
         }
         "icu_locale_core" => {
             if out.contains("fn lm_get_range(&self, range: core::ops::Range<usize>) -> Option<&Self::Slice> {") {
