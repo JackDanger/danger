@@ -2171,9 +2171,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
         package: "tract-linalg",
         markers: &[
-            "pub struct ScratchSpaceImpl<TI: LADatum> {",
-            "pub enum FusedKerSpec<TI: Copy> {",
-            "pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {",
             "    T: LADatum,",
             "PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end }",
             "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
@@ -2181,18 +2178,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "dyn_clone::clone_box(self.values[0].exotic_fact())",
         ],
         replacements: &[
-            (
-                "pub struct ScratchSpaceImpl<TI: LADatum> {",
-                "pub struct ScratchSpaceImpl<TI> {",
-            ),
-            (
-                "pub enum FusedKerSpec<TI: Copy> {",
-                "pub enum FusedKerSpec<TI> {",
-            ),
-            (
-                "pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {",
-                "pub struct DynKernel<const MR: usize, const NR: usize, Acc> {",
-            ),
             ("    T: LADatum,", "    T: LADatum + 'static,"),
             (
                 "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
