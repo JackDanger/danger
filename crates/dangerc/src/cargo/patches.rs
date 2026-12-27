@@ -816,18 +816,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "DataPayloadInner::Yoke(yoke) => Yoke::__dg_with_cart(unsafe { M2::DataStruct::make(f(yoke.get(), PhantomData)?) }, yoke.backing_cart().clone()),",
                     );
             }
-            if out.contains("pub struct DataMarkerAttributes")
-                && out.contains("unsafe { &*(s as *const str as *const Self) }") {
-                out = out
-                    .replace(
-                        "unsafe { &*(s as *const str as *const Self) }",
-                        "__DgRef_DataMarkerAttributes { value: s }",
-                    )
-                    .replace(
-                        "unsafe { &*(\"\" as *const str as *const Self) }",
-                        "__DgRef_DataMarkerAttributes { value: \"\" }",
-                    );
-            }
         }
         "inventory" => {
             if out.contains("let value_ptr = ptr::addr_of!(*node.value).cast::<T>();") {
@@ -860,37 +848,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(self.as_ref(), o.as_ref())",
                         "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
-                    )
-                    .replace(
-                        "unsafe { &*(s as *const str as *const Self) }",
-                        "unsafe { core::mem::transmute::<&str, &Self>(s) }",
-                    )
-                    .replace(
-                        "    pub fn as_str(&self) -> &str {\n        self.as_ref()\n    }",
-                        "    pub fn as_str(&self) -> &str {\n        &self.inner\n    }",
-                    )
-                    .replace(
-                        "    fn from(s: &'a UriTemplateStr) -> &'a str {\n        s.as_ref()\n    }",
-                        "    fn from(s: &'a UriTemplateStr) -> &'a str {\n        &s.inner\n    }\n}\nimpl AsRef<str> for __DgRef_UriTemplateStr<'_> {\n    #[inline]\n    fn as_ref(&self) -> &str {\n        self.inner\n    }",
-                    )
-                    .replace(
-                        "        unsafe {\n            let raw: *const str = Arc::into_raw(buf);\n            Self::from_raw(raw as *const UriTemplateStr)\n        }",
-                        "        unsafe { core::mem::transmute::<Arc<str>, Arc<UriTemplateStr>>(buf) }",
-                    )
-                    .replace(
-                        "        unsafe {\n            let raw: *mut str = Box::into_raw(buf);\n            Self::from_raw(raw as *mut UriTemplateStr)\n        }",
-                        "        unsafe { core::mem::transmute::<Box<str>, Box<UriTemplateStr>>(buf) }",
-                    )
-                    .replace(
-                        "        unsafe {\n            let raw: *const str = Rc::into_raw(buf);\n            Self::from_raw(raw as *const UriTemplateStr)\n        }",
-                        "        unsafe { core::mem::transmute::<Rc<str>, Rc<UriTemplateStr>>(buf) }",
                     );
-            }
-            if out.contains("Box::<UriTemplateStr>::from_raw(raw as *mut UriTemplateStr)") {
-                out = out.replace(
-                    "        unsafe {\n            let raw: *mut str = Box::into_raw(buf);\n            Box::<UriTemplateStr>::from_raw(raw as *mut UriTemplateStr)\n        }",
-                    "        unsafe { core::mem::transmute::<Box<str>, Box<UriTemplateStr>>(buf) }",
-                );
             }
             if out.contains("pub struct PasswordReplaced<'a, T: ?Sized, D> {") {
                 out = out
@@ -921,17 +879,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "write_with_masked_password(f, self.iri_ref.as_str(), pw_range.clone(), alt)",
                         "write_with_masked_password(f, self.iri_ref, pw_range.clone(), alt)",
-                    );
-            }
-            if out.contains("let raw: *$mut str = $($smartptr)::* ::into_raw(buf);") {
-                out = out
-                    .replace(
-                        "                unsafe { &*(s as *const str as *const Self) }\n            }\n\n            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                self.as_ref()\n            }",
-                        "                unsafe { &*(s as *const str as *const Self) }\n            }\n\n            /// Returns `&str`.\n            #[inline]\n            #[must_use]\n            pub fn as_str(&self) -> &str {\n                unsafe { core::str::from_utf8_unchecked(&self.inner) }\n            }",
-                    )
-                    .replace(
-                        "        impl<S: crate::spec::Spec> AsRef<str> for $ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                &self.inner\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<$ty<S>> for $ty<S> {",
-                        "        impl<S: crate::spec::Spec> AsRef<str> for $ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                unsafe { core::str::from_utf8_unchecked(&self.inner) }\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<str> for &$ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                self.as_str()\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<$ty<S>> for $ty<S> {",
                     );
             }
             if out.contains("pub fn mask_password(&self) -> PasswordMasked<'_, Self> {") {

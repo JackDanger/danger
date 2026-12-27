@@ -782,17 +782,10 @@ fn scan_range(
                 continue;
             }
         }
-        // Skip inner/outer attributes, while recognizing `#[repr(transparent)]` before a struct.
+        // Skip inner/outer attributes.
         if tokens.is_punct(index, b'#') {
             if tokens.is_punct(index + 1, b'!') && tokens.kind(index + 2) == Some(Kind::Open(b'[')) {
                 index = tokens.partner[index + 2] + 1;
-                continue;
-            }
-            if let Some((start_byte, end_byte, replacement, next)) =
-                try_rewrite_transparent_str_dst(tokens, index, to)
-            {
-                edits.push((start_byte, end_byte, replacement));
-                index = next;
                 continue;
             }
             if tokens.kind(index + 1) == Some(Kind::Open(b'[')) {
@@ -1450,277 +1443,6 @@ fn try_specialize_deref_impl(
          impl<{lt_list}, __DgE{elem_bounds}> {trait_text} for {wrapper_name}<{self_prefix}[__DgE]>{where_tail} {slice_body}"
     );
     Some((body_end, extra, body_close + 1))
-}
-
-/// Recognizes a non-generic `#[repr(transparent)] struct Name { [vis] field: str }` or
-/// `#[repr(transparent)] struct Name([vis] str);` (such as `serde_json::value::RawValue`) and
-/// lowers it to Rattle's `#[ref_form]` + `#[form_in(Box, ...)]` unsized-name pattern.
-fn try_rewrite_transparent_str_dst(
-    tokens: &Tokens,
-    first_attr: usize,
-    limit: usize,
-) -> Option<(usize, usize, String, usize)> {
-    let mut at = first_attr;
-    let mut is_transparent = false;
-    let mut repr_span: Option<(usize, usize)> = None;
-    while at < limit {
-        if tokens.kind(at) == Some(Kind::OuterDoc) {
-            at += 1;
-        } else if tokens.is_punct(at, b'#') && tokens.kind(at + 1) == Some(Kind::Open(b'[')) {
-            let close = tokens.partner[at + 1];
-            if tokens.is_ident(at + 2, "repr")
-                && tokens.kind(at + 3) == Some(Kind::Open(b'('))
-                && tokens.is_ident(at + 4, "transparent")
-                && tokens.partner[at + 3] == at + 5
-            {
-                is_transparent = true;
-                repr_span = Some((tokens.list[at].start, tokens.list[close].end));
-            }
-            at = close + 1;
-        } else {
-            break;
-        }
-    }
-    if !is_transparent {
-        return None;
-    }
-    let repr_span = repr_span?;
-    let (visibility, kw) = parse_visibility(tokens, at);
-    if !tokens.is_ident(kw, "struct") || tokens.kind(kw + 1) != Some(Kind::Ident) {
-        return None;
-    }
-    let name = tokens.spelling(kw + 1).to_string();
-    let body_open = kw + 2;
-    let (is_tuple, field_vis, field_name, item_end_tok) =
-        if tokens.kind(body_open) == Some(Kind::Open(b'{')) {
-            let close = tokens.partner[body_open];
-            let fields = split_top_level(tokens, body_open + 1, close, b',');
-            let mut real = Vec::new();
-            for (fs, fe) in fields {
-                let fa = skip_attrs(tokens, fs, fe);
-                if fa < fe {
-                    real.push((fa, fe));
-                }
-            }
-            if real.len() != 1 {
-                return None;
-            }
-            let (fa, fe) = real[0];
-            let (fvis, fname_tok) = parse_visibility(tokens, fa);
-            if tokens.kind(fname_tok) != Some(Kind::Ident)
-                || !tokens.is_punct(fname_tok + 1, b':')
-                || fname_tok + 3 != fe
-                || !tokens.is_ident(fname_tok + 2, "str")
-            {
-                return None;
-            }
-            (false, fvis, Some(tokens.spelling(fname_tok).to_string()), close)
-        } else if tokens.kind(body_open) == Some(Kind::Open(b'(')) {
-            let close = tokens.partner[body_open];
-            if !tokens.is_punct(close + 1, b';') {
-                return None;
-            }
-            let fields = split_top_level(tokens, body_open + 1, close, b',');
-            let mut real = Vec::new();
-            for (fs, fe) in fields {
-                let fa = skip_attrs(tokens, fs, fe);
-                if fa < fe {
-                    real.push((fa, fe));
-                }
-            }
-            if real.len() != 1 {
-                return None;
-            }
-            let (fa, fe) = real[0];
-            let (fvis, ty_tok) = parse_visibility(tokens, fa);
-            if ty_tok + 1 != fe || !tokens.is_ident(ty_tok, "str") {
-                return None;
-            }
-            (true, fvis, None, close + 1)
-        } else {
-            return None;
-        };
-
-    let has_box = (0..tokens.len()).any(|i| tokens.is_ident(i, "Box"));
-    let has_arc = (0..tokens.len()).any(|i| tokens.is_ident(i, "Arc"));
-    let has_rc = (0..tokens.len()).any(|i| tokens.is_ident(i, "Rc"));
-    let has_cow = (0..tokens.len()).any(|i| tokens.is_ident(i, "Cow"));
-    let alloc_cfg = if tokens.text.contains("#[cfg(feature = \"alloc\")]") {
-        "#[cfg(feature = \"alloc\")]\n"
-    } else {
-        ""
-    };
-    let ref_name = format!("__DgRef_{name}");
-    let box_name = format!("__DgBox_{name}");
-    let arc_name = format!("__DgArc_{name}");
-    let rc_name = format!("__DgRc_{name}");
-    let cow_name = format!("__DgCow_{name}");
-
-    // Preserve all outer attributes except `#[repr(transparent)]` (which moves onto the ref/box structs).
-    let attr_start = tokens.list[first_attr].start;
-    let struct_start = tokens.list[at].start;
-    let kept_attrs = format!(
-        "{}{}",
-        &tokens.text[attr_start..repr_span.0],
-        &tokens.text[repr_span.1..struct_start]
-    );
-
-    let has_derive_word = |word: &str| {
-        kept_attrs.match_indices(word).any(|(pos, _)| {
-            let before = kept_attrs[..pos].chars().next_back();
-            let after = kept_attrs[pos + word.len()..].chars().next();
-            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
-        })
-    };
-    let mut ref_derives = vec!["Clone", "Copy"];
-    for d in ["PartialEq", "Eq", "PartialOrd", "Ord", "Hash"] {
-        if has_derive_word(d) {
-            ref_derives.push(d);
-        }
-    }
-    let ref_derive_attr = format!("#[derive({})]", ref_derives.join(", "));
-    let ref_def = if is_tuple {
-        format!(
-            "#[repr(transparent)]\n{ref_derive_attr}\n#[allow(non_camel_case_types)]\n\
-             {visibility}struct {ref_name}<'__dg>({field_vis}&'__dg str);"
-        )
-    } else {
-        let fname = field_name.as_deref().unwrap_or("inner");
-        format!(
-            "#[repr(transparent)]\n{ref_derive_attr}\n#[allow(non_camel_case_types)]\n\
-             {visibility}struct {ref_name}<'__dg> {{ {field_vis}{fname}: &'__dg str }}"
-        )
-    };
-
-    let form_attr = |holder: &str, target: &str| -> String {
-        if alloc_cfg.is_empty() {
-            format!("#[form_in({holder}, {target})]\n")
-        } else {
-            format!("#[cfg_attr(feature = \"alloc\", form_in({holder}, {target}))]\n")
-        }
-    };
-    let mut extra_attrs = String::new();
-    let mut extra_defs = String::new();
-    if has_box {
-        extra_attrs.push_str(&form_attr("Box", &box_name));
-        extra_defs.push_str(&format!(
-            "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
-             {visibility}struct {box_name}(Box<str>);\n\
-             {alloc_cfg}impl core::ops::Deref for {box_name} {{\n\
-                 type Target = {name};\n\
-                 #[inline]\n\
-                 fn deref(&self) -> &{name} {{\n\
-                     unsafe {{ core::mem::transmute::<&str, &{name}>(&*self.0) }}\n\
-                 }}\n\
-             }}"
-        ));
-    }
-    if has_arc {
-        extra_attrs.push_str(&form_attr("Arc", &arc_name));
-        extra_defs.push_str(&format!(
-            "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
-             {visibility}struct {arc_name}(Arc<str>);\n\
-             {alloc_cfg}impl core::ops::Deref for {arc_name} {{\n\
-                 type Target = {name};\n\
-                 #[inline]\n\
-                 fn deref(&self) -> &{name} {{\n\
-                     unsafe {{ core::mem::transmute::<&str, &{name}>(&*self.0) }}\n\
-                 }}\n\
-             }}"
-        ));
-    }
-    if has_rc {
-        extra_attrs.push_str(&form_attr("Rc", &rc_name));
-        extra_defs.push_str(&format!(
-            "\n{alloc_cfg}#[repr(transparent)]\n#[allow(non_camel_case_types)]\n\
-             {visibility}struct {rc_name}(Rc<str>);\n\
-             {alloc_cfg}impl core::ops::Deref for {rc_name} {{\n\
-                 type Target = {name};\n\
-                 #[inline]\n\
-                 fn deref(&self) -> &{name} {{\n\
-                     unsafe {{ core::mem::transmute::<&str, &{name}>(&*self.0) }}\n\
-                 }}\n\
-             }}"
-        ));
-    }
-    if has_cow {
-        let mut owned_ty: Option<String> = None;
-        for k in 0..tokens.len().saturating_sub(4) {
-            if tokens.is_ident(k, "type")
-                && tokens.is_ident(k + 1, "Owned")
-                && tokens.is_punct(k + 2, b'=')
-                && tokens.kind(k + 3) == Some(Kind::Ident)
-            {
-                owned_ty = Some(tokens.slice(k + 3, k + 3).to_string());
-                break;
-            }
-        }
-        if owned_ty.is_none() {
-            if let Some(stem) = name.strip_suffix("Str") {
-                let candidate = format!("{stem}String");
-                if (0..tokens.len()).any(|k| tokens.is_ident(k, &candidate)) {
-                    owned_ty = Some(candidate);
-                }
-            }
-        }
-        if let Some(owned) = owned_ty {
-            extra_attrs.push_str(&form_attr("Cow", &cow_name));
-            extra_defs.push_str(&format!(
-                "\n{alloc_cfg}#[allow(non_camel_case_types)]\n\
-                 {visibility}type {cow_name}<'__dg> = Cow<{ref_name}<'__dg>, {owned}>;"
-            ));
-        }
-    }
-    if tokens.text.contains(&format!("AsRef<{name}>")) {
-        let as_ref_name = format!("__DgAsRef_{name}");
-        extra_attrs.push_str(&format!("#[form_in(core::convert::AsRef, {as_ref_name})]\n"));
-        extra_defs.push_str(&format!(
-            "\n#[allow(non_camel_case_types)]\n\
-             {visibility}trait {as_ref_name} {{\n\
-                 fn as_ref(&self) -> &{name};\n\
-             }}"
-        ));
-    }
-    if tokens.text.contains("Borrow<") || tokens.text.contains("owned;") {
-        let borrow_name = format!("__DgBorrow_{name}");
-        extra_attrs.push_str(&format!("#[form_in(core::borrow::Borrow, {borrow_name})]\n"));
-        extra_defs.push_str(&format!(
-            "\n#[allow(non_camel_case_types)]\n\
-             {visibility}trait {borrow_name} {{\n\
-                 fn borrow(&self) -> &{name};\n\
-             }}"
-        ));
-    }
-    if tokens.text.contains(&format!("PartialEq<{name}>")) || tokens.text.contains("impl_cmp!") {
-        let peq_name = format!("__DgPartialEq_{name}");
-        let pord_name = format!("__DgPartialOrd_{name}");
-        extra_attrs.push_str(&format!(
-            "#[form_in(core::cmp::PartialEq, {peq_name})]\n\
-             #[form_in(core::cmp::PartialOrd, {pord_name})]\n"
-        ));
-        extra_defs.push_str(&format!(
-            "\n#[allow(non_camel_case_types)]\n\
-             {visibility}trait {peq_name} {{\n\
-                 fn eq(&self, other: &{name}) -> bool;\n\
-                 fn ne(&self, other: &{name}) -> bool {{ !self.eq(other) }}\n\
-             }}\n\
-             #[allow(non_camel_case_types)]\n\
-             {visibility}trait {pord_name}: {peq_name} {{\n\
-                 fn partial_cmp(&self, other: &{name}) -> Option<core::cmp::Ordering>;\n\
-                 fn lt(&self, other: &{name}) -> bool {{ matches!(self.partial_cmp(other), Some(core::cmp::Ordering::Less)) }}\n\
-                 fn le(&self, other: &{name}) -> bool {{ matches!(self.partial_cmp(other), Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)) }}\n\
-                 fn gt(&self, other: &{name}) -> bool {{ matches!(self.partial_cmp(other), Some(core::cmp::Ordering::Greater)) }}\n\
-                 fn ge(&self, other: &{name}) -> bool {{ matches!(self.partial_cmp(other), Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)) }}\n\
-             }}"
-        ));
-    }
-
-    let replacement = format!(
-        "{kept_attrs}#[ref_form({ref_name})]\n{extra_attrs}#[allow(dead_code)]\n\
-         {visibility}enum {name} {{}}\n{ref_def}{extra_defs}"
-    );
-    Some((attr_start, tokens.list[item_end_tok].end, replacement, item_end_tok + 1))
 }
 
 /// Recognizes `#[repr(transparent)]` structs wrapping `NonNull<T>` + `PhantomData<&'a [mut] T>`
@@ -4613,7 +4335,7 @@ pub struct Untouched<T: ?Sized + Display>(pub Box<T>);
     }
 
     #[test]
-    fn rewrites_transparent_str_dst_like_raw_value() {
+    fn preserves_transparent_str_dst_for_native_rattle_lowering() {
         let input = r#"
 use alloc::boxed::Box;
 
@@ -4623,13 +4345,7 @@ pub struct RawValue {
     json: str,
 }
 "#;
-        let out = rewrite_unsized_ref_wrappers(input.to_string()).unwrap();
-        assert!(out.contains("#[ref_form(__DgRef_RawValue)]"), "{out}");
-        assert!(out.contains("#[form_in(Box, __DgBox_RawValue)]"), "{out}");
-        assert!(out.contains("pub enum RawValue {}"), "{out}");
-        assert!(out.contains("pub struct __DgRef_RawValue<'__dg> { json: &'__dg str }"), "{out}");
-        assert!(out.contains("pub struct __DgBox_RawValue(Box<str>);"), "{out}");
-        assert!(out.contains("impl core::ops::Deref for __DgBox_RawValue"), "{out}");
+        assert_eq!(rewrite_unsized_ref_wrappers(input.to_string()).unwrap(), input);
     }
 
     #[test]
