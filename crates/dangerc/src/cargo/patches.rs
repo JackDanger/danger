@@ -12,7 +12,6 @@ use super::metadata::Package;
 const PATCHED: &[(&str, &[&str])] = &[
     ("aes", &["0.8.4"]),
     ("anymap3", &["1.1.0"]),
-    ("axum", &["0.8.9"]),
     ("bytemuck", &["1.25.2"]),
     ("chacha20", &["0.10.0", "0.10.2"]),
     ("cmov", &["0.5.4"]),
@@ -489,19 +488,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "    } else if #[cfg(all(\n        any(target_arch = \"x86\", target_arch = \"x86_64\"),\n        not(aes_force_soft)\n    ))] {\n        mod autodetect;\n        mod ni;\n        pub use autodetect::*;",
                     "    } else if #[cfg(any())] {\n        mod autodetect;\n        mod ni;\n        pub use autodetect::*;",
                 );
-            }
-        }
-        "axum" => {
-            if out.contains("type Rejection = <Extension<Self> as FromRequestParts<S>>::Rejection;") {
-                out = out
-                    .replace(
-                        "type Rejection = <Extension<Self> as FromRequestParts<S>>::Rejection;",
-                        "type Rejection = crate::extract::rejection::ExtensionRejection;",
-                    )
-                    .replace(
-                        "type Service = <Extension<Self> as Layer<S>>::Service;",
-                        "type Service = crate::middleware::AddExtension<S, ConnectInfo<T>>;",
-                    );
             }
         }
         "bytemuck" => {

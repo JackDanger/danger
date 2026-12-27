@@ -3459,8 +3459,13 @@ fn scan_box_dyn_forwarding_impls(
             .map(|body_tokens| (0..body_tokens.len()).any(|k| body_tokens.is_ident(k, param)))
             .unwrap_or(true);
         if !param_remains {
+            let unsafe_kw = if i > 0 && tokens.is_ident(i - 1, "unsafe") {
+                "unsafe "
+            } else {
+                ""
+            };
             let companion = format!(
-                "\n\nimpl<'__dg> {trait_name} for Box<dyn {trait_name} + '__dg> {{{rewritten_body}}}"
+                "\n\n{unsafe_kw}impl<'__dg> {trait_name} for Box<dyn {trait_name} + '__dg> {{{rewritten_body}}}"
             );
             let insert_at = tokens.list[body_close].end;
             edits.push((insert_at, insert_at, companion));
@@ -3705,6 +3710,13 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
             let from = format!("<{param}::Target as {trait_name}>::{assoc}");
             body = body.replace(&from, &format!("__Dg{assoc}"));
         }
+        let param_remains = Tokens::lex(&body)
+            .map(|body_tokens| (0..body_tokens.len()).any(|k| body_tokens.is_ident(k, param)))
+            .unwrap_or(true);
+        if param_remains || text.contains(&format!("trait {trait_name}:")) {
+            i = body_close + 1;
+            continue;
+        }
         let mut gen_params = String::from("'__dg");
         let mut dyn_args = String::new();
         if !assoc_names.is_empty() {
@@ -3724,10 +3736,16 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
                 "\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + Sync + '__dg>> {{{body}}}"
             ));
         }
-        let ref_gen_params = format!("'__dg_ref, {gen_params}");
-        companion.push_str(&format!(
-            "\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + '__dg)> {{{body}}}\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + Send + '__dg)> {{{body}}}\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + Send + Sync + '__dg)> {{{body}}}"
-        ));
+        if !raw_body.contains("(**self).") {
+            let ref_gen_params = format!("'__dg_ref, {gen_params}");
+            companion.push_str(&format!(
+                "\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + '__dg)> {{{body}}}\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + Send + '__dg)> {{{body}}}\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + Send + Sync + '__dg)> {{{body}}}"
+            ));
+        }
+        if companion.is_empty() {
+            i = body_close + 1;
+            continue;
+        }
         let insert_at = tokens.list[body_close].end;
         edits.push((insert_at, insert_at, companion));
         i = body_close + 1;
