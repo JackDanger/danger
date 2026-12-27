@@ -138,7 +138,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = match package {
         "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
         "iced-x86" => rewrite_iced_decoder(text),
-        "clap_builder" => rewrite_clap_partial_eq(text),
         "winnow" => rewrite_winnow_bits_trace(text),
         "hcl-edit" | "indexmap" => rewrite_hcl_edit(text),
         "generic-array" => rewrite_generic_array_functional(text),
@@ -216,31 +215,6 @@ fn rewrite_iced_decoder(text: String) -> String {
         );
     }
     text
-}
-
-fn rewrite_clap_partial_eq(text: String) -> String {
-    if !text.contains("pub(crate) fn get<K: ?Sized>(&self, key: &K)")
-            && !text.contains("self.cmd.get_keymap().get(long_arg)")
-    {
-        return text;
-    }
-    let replacements = [
-        (
-            "    pub(crate) fn get<K: ?Sized>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
-            "    pub(crate) fn get<K>(&self, key: &K) -> Option<&Arg>\n    where\n        KeyType: PartialEq<K>,",
-        ),
-        (
-            "self.cmd.get_keymap().get(long_arg)",
-            "self.cmd.get_keymap().get(&long_arg)",
-        ),
-    ];
-    let mut out = text.to_string();
-    for (from, to) in replacements {
-        if out.contains(from) {
-            out = out.replace(from, to);
-        }
-    }
-    out
 }
 
 fn rewrite_winnow_bits_trace(text: String) -> String {
