@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 
-pub use self::builtin::{Builtin, Gap, Id};
+pub use self::builtin::{breaks, Builtin, Gap, Id};
 use super::cover::Cover;
 use super::eval::{Eval, Kind, Reached, Reading, Site, State, Val};
 use super::facts::{cell_choices, choices, view, watched, Atom, Cells, Fact, Keys, Order, Reader, Row, Told, View, Word};
@@ -232,25 +232,25 @@ struct Letter {
 }
 
 /// What a claim says of `state`, and where evaluating it overflows.
-struct Claim {
-    holds: T,
+pub struct Claim {
+    pub holds: T,
     /// Those that a proof must rule out or assume away.
-    overflows: Vec<Site>,
+    pub overflows: Vec<Site>,
     /// Those after which it already says nothing.
     spared: Vec<Site>,
     /// The arbitrary values of its quantifiers, and whether it says that something exists in a
     /// range. Those of an assumption are the ones that it says exist.
-    skolems: Vec<T>,
-    sought: bool,
-    partial: bool,
-    panics: Vec<Site>,
+    pub skolems: Vec<T>,
+    pub sought: bool,
+    pub partial: bool,
+    pub panics: Vec<Site>,
 }
 
 /// The messages at which a claim is read, and the values of its quantifiers from an earlier reading.
-type At<'a> = (&'a Keys, &'a [T]);
+pub type At<'a> = (&'a Keys, &'a [T]);
 
 /// `on` is a state, and for a step the one before it.
-fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>), goal: &Goal<'_>, reading: Reading, overflow: Overflow, (keys, again): At<'_>) -> Parsed<Claim> {
+pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>), goal: &Goal<'_>, reading: Reading, overflow: Overflow, (keys, again): At<'_>) -> Parsed<Claim> {
     let mut e = Eval::new(&system.world, terms, on.0.clone());
     e.old = on.1.cloned();
     e.reading = reading;

@@ -171,6 +171,11 @@ impl Solver {
         Ok(Solver { child, input, lines, guard, counted: 0, written: 0, answered: "", script: String::new(), integers: None, fixed: false })
     }
 
+    /// Gives up at `guard` from here on.
+    pub fn wait_until(&mut self, guard: Instant) {
+        self.guard = guard;
+    }
+
     /// Whether the `z3` on PATH answers as this protocol needs.
     pub fn probe(guard: Instant) -> Result<(), Halt> {
         let mut solver = Solver::start(guard)?;

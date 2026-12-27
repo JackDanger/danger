@@ -107,11 +107,20 @@ pub(crate) fn coarse_only(claims: &mut [Claim], program: &Program) {
 /// found there outranks what this says.
 pub(crate) fn confirm(findings: &mut [Finding], source: &crate::Source, inv: &crate::Invocation) {
     let mut known = BTreeMap::new();
+    let mut runs = 0;
     for finding in findings {
         let Some(about) = finding.subject.as_mut() else { continue };
         let Some(values) = about.run.clone() else { continue };
-        let broken = known.entry(values.clone()).or_insert_with(|| {
-            if inv.command == "check" && !about.elsewhere { Ok(Vec::new()) } else { crate::search::broken_at(source, inv, &values, None) }
+        let alone = values.iter().any(|(_, v)| *v > crate::search::LARGE).then(|| about.id.clone());
+        let broken = known.entry((values.clone(), alone)).or_insert_with(|| {
+            if inv.command == "check" && !about.elsewhere {
+                return Ok(Vec::new());
+            }
+            runs += 1;
+            if runs > RUNS {
+                return Err(format!("only {RUNS} such runs are tried at a time. Fix those first"));
+            }
+            crate::search::broken_at(source, inv, &values, None, Some(&about.id))
         });
         let why = match broken {
             Ok(broken) if broken.contains(&about.id) => {
@@ -133,6 +142,9 @@ pub(crate) fn confirm(findings: &mut [Finding], source: &crate::Source, inv: &cr
     }
 }
 
+/// How many runs the explorer repeats, each of which compiles a checker.
+const RUNS: usize = 8;
+
 fn unreached() -> String {
     format!("a search of up to {} states there did not reach it", crate::search::AGAIN)
 }
@@ -140,7 +152,7 @@ fn unreached() -> String {
 /// Whether the explorer finds a run with `values` that contradicts `fact`, or why it found none.
 pub(crate) fn contradicts(source: &crate::Source, inv: &crate::Invocation, values: &[(String, u64)], fact: Option<&crate::ast::Tokens>) -> Result<(), String> {
     let fact = fact.ok_or("it names a fact that was not suggested")?;
-    let broken = crate::search::broken_at(source, inv, values, Some(fact))?;
+    let broken = crate::search::broken_at(source, inv, values, Some(fact), None)?;
     if broken.iter().any(|id| id == crate::search::SUGGESTED) { Ok(()) } else { Err(unreached()) }
 }
 

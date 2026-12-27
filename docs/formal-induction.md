@@ -145,6 +145,34 @@ and Z3's answers are trusted inputs to that theorem. Run `proofs/check.sh` for t
 `cargo test -p dangerc formal::` with Z3 available for the translation
 and live solver checks.
 
+## Claims about params alone
+
+A claim that reads no shared word, no local and no `aux` state is as true in one state as in any
+other, so it takes no induction. The prover asks Z3 one question about it: is there a value of the
+params that breaks it?
+
+```rust
+param A: u64 = 3;
+param B: u64 = 5;
+shared tick: u64 = 0;
+proc idle { store tick = 1; }
+fn lowest(a: u64) -> u64 { a & 0u64.wrapping_sub(a) }
+invariant one_bit: (lowest(A) & lowest(A).wrapping_sub(1)) == 0;
+invariant part: lowest(A ^ B) <= (A ^ B);
+```
+
+Such claims are decided side by side, one solver for each core up to 16, and beside no other claim.
+
+- A `transition` compares two states, so it always takes an induction.
+- A pass covers every value that the types and the constraints allow.
+- A claim that fails names the values that break it, small ones if there are any. The explorer
+  repeats the run at those values before the claim is called broken. A param above 64 is run only if
+  it sizes nothing: no process, array, range or step reads it.
+- An overflow or a panic while the claim is evaluated leaves `overflow` or `panic` open, as in a step.
+- A claim that Z3 cannot decide within its work limit, or within 30 seconds, is `not proved` and the
+  message says so. No helper fact can help it. Split it into cases, constrain a param, or let
+  `danger check` try the values you name.
+
 ## Induction through control flow
 
 This engine follows each process's position, locals and branch conditions.

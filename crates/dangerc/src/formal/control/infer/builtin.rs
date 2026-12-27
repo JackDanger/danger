@@ -49,7 +49,7 @@ pub struct Builtin {
 }
 
 /// Whether what happens at such a site breaks the claim.
-fn breaks(kind: Kind, id: Id) -> bool {
+pub fn breaks(kind: Kind, id: Id) -> bool {
     match kind {
         Kind::Overflow => id == Id::Overflow,
         Kind::Panic | Kind::Ghost => id == Id::Panic,

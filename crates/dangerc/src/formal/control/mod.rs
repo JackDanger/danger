@@ -10,6 +10,7 @@ mod eval;
 mod facts;
 mod infer;
 mod mail;
+mod pure;
 mod saved;
 mod sets;
 mod sizes;
@@ -392,7 +393,10 @@ fn stated(program: &Program) -> Vec<Goal<'_>> {
 /// The parts of a job that every attempt shares.
 struct Attempts<'t, 'j> {
     job: &'t Job<'j>,
+    /// Those that take an induction.
     goals: Vec<Goal<'j>>,
+    /// The claims that read only params, and what became of each.
+    decided: Vec<pure::Decided<'j>>,
     offsets: Vec<String>,
     guard: Instant,
     left: u64,
@@ -408,13 +412,20 @@ impl<'t, 'j> Attempts<'t, 'j> {
         solver::Solver::probe(guard)?;
         let program = job.program;
         let tokens = sources(program);
-        let offsets = tokens
+        let offsets: Vec<String> = tokens
             .windows(2)
             .filter(|w| ["+", "-", "+=", "-="].iter().any(|op| w[0].is(op)) && program.params.iter().any(|p| w[1].is(&p.name)))
             .map(|w| w[1].text.clone())
             .collect();
         let pins = structural(program, &tokens);
-        Ok(Attempts { job, goals: stated(program), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new() })
+        let mut goals = stated(program);
+        let decided = pure::decide(job, &goals, &offsets, guard)?;
+        let mut place = 0;
+        goals.retain(|_| {
+            place += 1;
+            !decided.iter().any(|d| d.place + 1 == place)
+        });
+        Ok(Attempts { job, goals, decided, offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new() })
     }
 
     /// What the claims and `seeds` say.
@@ -431,7 +442,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut terms = Terms::default();
         let (witnesses, most) = if let Source::Witnessed(_, most) = plan.source { (true, most) } else { (false, None) };
         let asked = self.asked(seeds);
-        let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses, asked: &asked, facts: worded(program, seeds), most }, &mut terms)?;
+        let mut system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses, asked: &asked, facts: worded(program, seeds), most }, &mut terms)?;
+        for lemma in self.decided.iter().filter(|d| d.whole && d.goal.lemma) {
+            system.shape.extend(pure::known(&system, &mut terms, &lemma.goal));
+        }
         let value = |name: &String| match system.world.constants.get(name)? {
             eval::Val::Int { t, .. } => terms.as_bv(*t).map(|n| (name.clone(), n)),
             _ => None,
@@ -890,8 +904,34 @@ fn alongside(job: &Job<'_>) -> Vec<Finding> {
     Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None))
 }
 
-/// Proves the declared claims.
+/// Proves the declared claims: at once those that read only params, and the others by induction.
 fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
+    if all.decided.is_empty() {
+        return induct(all);
+    }
+    let job = all.job;
+    let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), fates: Vec::new(), offer: None, next: None };
+    let mut report = if all.goals.is_empty() && job.seeds.is_none_or(|s| s.facts.is_empty()) {
+        bare()
+    } else {
+        match induct(all) {
+            Err(halt @ (Halt::Failed(_) | Halt::Work)) if job.search == Effort::Full => {
+                let reason = if let Halt::Failed(reason) = halt { reason } else { SPENT.into() };
+                Report { findings: all.nothing(&reason).findings, proved: false, facts: None, ..bare() }
+            }
+            report => report?,
+        }
+    };
+    for d in &all.decided {
+        report.findings.insert(d.place.min(report.findings.len()), d.finding.clone());
+    }
+    report.proved &= all.decided.iter().all(|d| d.proved);
+    report.broken |= all.decided.iter().any(|d| d.refuted.as_ref().is_some_and(|f| f.real));
+    Ok(report)
+}
+
+/// Proves the claims that take an induction.
+fn induct(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     let job = all.job;
     let Pins { params: pins, needed } = all.pins.clone();
     let mut saved = Vec::new();
@@ -1003,7 +1043,7 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     let said = advice(offer.as_ref(), &line);
     for (g, failure) in tried.failed.iter().filter(|(g, f)| **g < all.goals.len() && !f.real && f.stuck.is_some()) {
         if let Some(finding) = tried.findings.get_mut(*g) {
-            *finding = stuck_at(job.module, &all.goals[*g], *g < job.program.lemmas.len(), failure, false, said.clone());
+            *finding = stuck_at(job.module, &all.goals[*g], failure, false, said.clone());
         }
     }
     let mut report = Report {
@@ -1038,11 +1078,11 @@ fn advice(offer: Option<&Offer>, line: &str) -> String {
     }
 }
 
-fn stuck_at(module: &str, goal: &Goal<'_>, lemma: bool, f: &infer::Failure, elsewhere: bool, next: String) -> Finding {
-    let (analysis, noun) = named(goal, lemma);
+fn stuck_at(module: &str, goal: &Goal<'_>, f: &infer::Failure, elsewhere: bool, next: String) -> Finding {
+    let (analysis, noun) = named(goal);
     let example = f.example.as_ref().map_or_else(String::new, |e| format!("\n{e}"));
     let finding = Finding::error(module, analysis, Some(goal.line), format!("{noun} `{}` is not proved: {}{example}\n    next: {next}", goal.name, f.reason));
-    if lemma {
+    if goal.lemma {
         return finding;
     }
     finding.about(Subject {
@@ -1058,10 +1098,10 @@ fn stuck_at(module: &str, goal: &Goal<'_>, lemma: bool, f: &infer::Failure, else
 }
 
 /// The analysis that decides `goal`, and what the source calls it.
-fn named(goal: &Goal<'_>, lemma: bool) -> (&'static str, &'static str) {
+fn named(goal: &Goal<'_>) -> (&'static str, &'static str) {
     if goal.step {
         ("transition", "transition")
-    } else if lemma {
+    } else if goal.lemma {
         ("lemma", "lemma")
     } else {
         ("unbounded", "invariant")
@@ -1305,7 +1345,7 @@ fn report(
     let scope = scope(program, system, outcome, overflow);
     let mut out = Vec::new();
     for (g, goal) in goals.iter().enumerate() {
-        let (analysis, noun) = named(goal, program.lemmas.iter().any(|l| l.name == goal.name));
+        let (analysis, noun) = named(goal);
         let line = Some(goal.line);
         out.push(match outcome.failures.get(&g) {
             None => {
@@ -1327,7 +1367,7 @@ fn report(
                     None if f.example.is_some() => format!("use `seqcst` for {}, or claim only what holds whatever they read", system.world.weak.join(", ")),
                     _ => advice(None, &command::try_line(path, selected, job.model, &["FACT"])),
                 };
-                stuck_at(module, goal, g < program.lemmas.len(), f, elsewhere, next)
+                stuck_at(module, goal, f, elsewhere, next)
             }
         });
     }

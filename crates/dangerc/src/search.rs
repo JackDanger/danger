@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use danger_rt::claims::{Answers, Claim, Kind, Scope, Status, ANSWERS};
 
-use crate::ast::{Invariant, ModelConfig, Only, Tokens, Verdict};
+use crate::ast::{Invariant, ModelConfig, Only, Program, SharedKind, Tokens, Verdict};
 use crate::backend::{code_of, ExploreOutput};
 use crate::claims::Report;
 use crate::cli::report::{Case, Outcome};
+use crate::lexer::Token;
 use crate::{Invocation, Source};
 
 /// How many states to look at before a proof. Most bugs show within them, at a fraction of the
@@ -158,8 +159,11 @@ pub(crate) fn local(
 
 /// The claims that a run breaks with `values` for the params, or why nothing could be run. A `fact`
 /// is one more claim, [`SUGGESTED`]. The checker of the model's own values is used again.
-pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u64)], fact: Option<&Tokens>) -> Result<Vec<String>, String> {
-    if let Some((name, v)) = values.iter().find(|(_, v)| *v > LARGE) {
+/// Values too large for the program run beside the claim `about` alone, if nothing else reads them.
+pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u64)], fact: Option<&Tokens>, about: Option<&str>) -> Result<Vec<String>, String> {
+    let large = |(_, v): &&(String, u64)| *v > LARGE;
+    let alone = about.filter(|_| values.iter().any(|v| large(&v)) && fact.is_none()).and_then(|id| source.program.invariants.iter().find(|i| i.name == *id));
+    if let Some((name, v)) = values.iter().filter(large).find(|(name, _)| alone.is_none_or(|claim| shapes(&source.program, claim, name))) {
         return Err(format!("{name} = {v} is too large to run. To claim nothing of such values, write `constraint {name} < 100;` in the `model {{ .. }}` block"));
     }
     let failed = |why: String| format!("the program does not run there: {}", why.lines().next().unwrap_or_default());
@@ -179,6 +183,10 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
     }
     let model = "the prover's run".to_owned();
     let mut program = source.program.clone();
+    if let Some(claim) = alone {
+        program.invariants = vec![claim.clone()];
+        program.transitions.clear();
+    }
     program.invariants.extend(fact.map(|fact| Invariant { name: SUGGESTED.into(), expr: fact.clone() }));
     let chosen = program.models.iter().find(|m| m.name == inv.model).cloned();
     let mut chosen = chosen.unwrap_or(ModelConfig { name: None, values: Vec::new(), constraints: Vec::new(), line: 0 });
@@ -203,6 +211,29 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
         facts: crate::facts::Facts::default(),
     };
     explore(&there, Some(model))
+}
+
+/// Whether the size of a run, or of what `claim` goes through in one state, may grow with the param
+/// `name`.
+fn shapes(program: &Program, claim: &Invariant, name: &str) -> bool {
+    let reads = |tokens: &[Token]| tokens.iter().any(|t| t.is(name));
+    let ranges = |tokens: &[Token]| tokens.windows(2).any(|w| (w[0].is("..") || w[0].is("..=")) && !w[1].text.starts_with(|c: char| c.is_ascii_digit()));
+    let shared = |s: &crate::ast::Shared| {
+        let (SharedKind::AtomicArray { len: more, .. } | SharedKind::Mutex { inner: more, .. }) = &s.kind else { return reads(&s.init) };
+        reads(&s.init) || reads(more) || matches!(&s.kind, SharedKind::Mutex { len: Some(len), .. } if reads(len))
+    };
+    let mut stepped = false;
+    for p in &program.procs {
+        crate::ast::walk(&p.body, &mut |s| stepped |= crate::lexer::lex(&s.source).map_or(true, |tokens| reads(&tokens)));
+        stepped |= p.mailbox.is_some() || p.index.as_ref().is_some_and(|(_, lo, hi)| reads(lo) || reads(hi));
+    }
+    let explored = [program.properties.len(), program.specs.len(), program.refinements.len(), program.monitors.len(), program.recoveries.len(), program.contracts.len()];
+    stepped
+        || explored != [0; 6]
+        || ranges(&claim.expr)
+        || program.shared.iter().any(shared)
+        || program.auxes.iter().any(|a| reads(&a.init) || reads(&a.ty))
+        || program.rust_items.iter().any(|i| reads(&i.body) || ranges(&i.body))
 }
 
 fn unanswered(report: &Report, reason: &str, next: &str) -> Answers {

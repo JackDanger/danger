@@ -1,0 +1,325 @@
+//! Claims that read nothing but the params. No step changes what they say, so each is one question
+//! for the solver, asked by itself and beside the others. Induction could add nothing to the answer.
+//! A transition compares two states, so each is for the induction.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use super::super::claims::Subject;
+use super::super::Finding;
+use super::eval::{Kind, Reading, Site};
+use super::infer::{breaks, claim, Failure, Gap, Goal, Id, Outcome, Overflow};
+use super::facts::Keys;
+use super::solver::{number, Ask, Halt, Meter, Solver, Verdict};
+use super::steps::{self, Setup, System};
+use super::term::{Env, Terms, Value, T};
+use super::{elsewhere, named, report, Job};
+
+/// What the questions about one claim may cost, in the units of [`Meter`].
+const WORK: u64 = 100_000_000;
+/// What they may cost for all claims together, as long as each still gets [`LEAST`]. A file of claims
+/// that are all too hard then ends in about a minute on eight cores.
+const ALL: u64 = 4_000_000_000;
+const LEAST: u64 = 20_000_000;
+/// The longest that one claim may take on a slow machine.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// The values below which a counterexample is easy to run, and how many it may take to find one.
+const SMALL: u64 = 64;
+const TRIED: u64 = 256;
+/// The most solvers at a time.
+const MOST: usize = 16;
+
+/// What became of a claim that reads only params.
+pub(super) struct Decided<'j> {
+    /// Its place among the goals of the program.
+    pub place: usize,
+    pub goal: Goal<'j>,
+    pub proved: bool,
+    /// It is proved, and evaluating it never overflows or panics, whatever the params.
+    pub whole: bool,
+    pub refuted: Option<Failure>,
+    pub finding: Finding,
+    /// What evaluating it may do to a run, and whether that takes other params than the model's.
+    pub gaps: Vec<(Id, Gap, bool)>,
+}
+
+/// A claim as the solver is asked about it.
+struct Question {
+    place: usize,
+    /// Some params that the constraints allow make it false before an overflow.
+    broken: T,
+    /// Where evaluating it overflows or panics.
+    sites: Vec<Site>,
+}
+
+enum Answer {
+    Never,
+    /// With these values of the params.
+    When(Vec<u64>),
+    Unknown(String),
+}
+
+struct Ruling {
+    broken: Answer,
+    /// For a kind of failure, whether evaluating the claim can end in it.
+    fails: BTreeMap<Kind, Answer>,
+}
+
+/// Decides each of `goals` that reads only params. The others are for the induction, and so is
+/// everything in a program that it refuses, since it says why.
+pub(super) fn decide<'j>(job: &Job<'j>, goals: &[Goal<'j>], offsets: &[String], guard: Instant) -> Result<Vec<Decided<'j>>, Halt> {
+    let Job { program, selected, .. } = *job;
+    let mut terms = Terms::default();
+    let setup = Setup { program, selected, pinned: &[], offsets, witnesses: false, asked: &[], most: None, facts: Vec::new() };
+    let Ok(system) = steps::build(&setup, &mut terms) else { return Ok(Vec::new()) };
+    let params: HashSet<T> = system.params.iter().map(|(_, t, _)| *t).collect();
+    let questions: Vec<Question> = goals.iter().enumerate().filter_map(|(place, goal)| question(&system, &mut terms, &params, place, goal)).collect();
+    if questions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let given: Vec<T> = system.shape.iter().copied().filter(|t| terms.free(*t).iter().all(|v| params.contains(v))).collect();
+    let yes = terms.bool(true);
+    let asker = Asker { system: &system, terms: &terms, given: &given, yes, guard };
+    let mut z3 = Solver::start(guard)?;
+    if !asker.possible(&mut z3)? {
+        return Ok(Vec::new());
+    }
+    let rulings = asker.all(&questions, z3)?;
+    Ok(questions.iter().zip(rulings).map(|(q, ruling)| concluded(job, &asker, q, goals[q.place], ruling)).collect())
+}
+
+fn question(system: &System<'_>, terms: &mut Terms, params: &HashSet<T>, place: usize, goal: &Goal<'_>) -> Option<Question> {
+    if goal.step {
+        return None;
+    }
+    let says = claim(system, terms, (&system.state, None), goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])).ok()?;
+    if says.partial || says.sought {
+        return None;
+    }
+    let sites: Vec<Site> = says.overflows.into_iter().chain(says.panics).collect();
+    let own: HashSet<T> = says.skolems.into_iter().collect();
+    let reads_state = |t: T| terms.free(t).iter().any(|v| !params.contains(v) && !own.contains(v));
+    if reads_state(says.holds) || sites.iter().any(|s| reads_state(s.when)) {
+        return None;
+    }
+    let mut either: Vec<T> = sites.iter().filter(|s| s.kind == Kind::Overflow).map(|s| s.when).collect();
+    either.push(says.holds);
+    let fine = terms.or(&either);
+    Some(Question { place, broken: terms.not(fine), sites })
+}
+
+/// What a proved lemma about params says, for the proofs that may need it.
+pub(super) fn known(system: &System<'_>, terms: &mut Terms, lemma: &Goal<'_>) -> Option<T> {
+    let says = claim(system, terms, (&system.state, None), lemma, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])).ok()?;
+    says.skolems.is_empty().then_some(says.holds)
+}
+
+struct Asker<'s, 'a> {
+    system: &'s System<'a>,
+    terms: &'s Terms,
+    /// What the program says of its params.
+    given: &'s [T],
+    yes: T,
+    guard: Instant,
+}
+
+impl Asker<'_, '_> {
+    /// Whether the constraints allow any params. If they allow none, every claim would hold.
+    fn possible(&self, z3: &mut Solver) -> Result<bool, Halt> {
+        let answer = self.ask(z3, &[self.yes], &Meter::new(WORK, self.guard))?;
+        Ok(!matches!(answer, Answer::Never))
+    }
+
+    /// The answers in the order of `questions`, which does not depend on which solver gives each.
+    fn all(&self, questions: &[Question], first: Solver) -> Result<Vec<Ruling>, Halt> {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MOST).min(questions.len());
+        let share = (ALL / questions.len().max(1) as u64).clamp(LEAST, WORK);
+        let next = AtomicUsize::new(0);
+        let spare = Mutex::new(Some(first));
+        let found: Vec<Result<Vec<(usize, Ruling)>, Halt>> = std::thread::scope(|scope| {
+            let work = || {
+                let mut z3 = spare.lock().unwrap().take();
+                let mut out = Vec::new();
+                while let Some((n, q)) = Some(next.fetch_add(1, Relaxed)).and_then(|n| Some((n, questions.get(n)?))) {
+                    out.push((n, self.rule(&mut z3, q, share)?));
+                }
+                Ok(out)
+            };
+            let all: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            all.into_iter().map(|w| w.join().unwrap_or_else(|_| Err(Halt::Failed("a proof worker panicked".into())))).collect()
+        });
+        let mut all: Vec<(usize, Ruling)> = Vec::new();
+        for part in found {
+            all.extend(part?);
+        }
+        all.sort_by_key(|(n, _)| *n);
+        Ok(all.into_iter().map(|(_, ruling)| ruling).collect())
+    }
+
+    fn rule(&self, z3: &mut Option<Solver>, q: &Question, work: u64) -> Result<Ruling, Halt> {
+        let until = (Instant::now() + PATIENCE).min(self.guard);
+        let meter = Meter::new(work, until);
+        let mut fails = BTreeMap::new();
+        for kind in q.sites.iter().map(|s| s.kind).collect::<BTreeSet<_>>() {
+            let any: Vec<T> = q.sites.iter().filter(|s| s.kind == kind).map(|s| s.when).collect();
+            fails.insert(kind, self.settle(z3, &any, &meter)?);
+        }
+        Ok(Ruling { broken: self.settle(z3, &[q.broken], &meter)?, fails })
+    }
+
+    /// Whether some params make one of `any` true. Whatever stops the solver leaves this question open
+    /// and no other.
+    fn settle(&self, z3: &mut Option<Solver>, any: &[T], meter: &Meter) -> Result<Answer, Halt> {
+        if any.iter().all(|t| self.terms.as_bool(*t) == Some(false)) {
+            return Ok(Answer::Never);
+        }
+        if let Some(values) = self.at_the_model(any) {
+            return Ok(Answer::When(values));
+        }
+        let mut solver = match z3.take() {
+            Some(solver) => solver,
+            None => Solver::start(self.guard)?,
+        };
+        solver.wait_until(meter.guard());
+        match self.ask(&mut solver, any, meter) {
+            Ok(answer) => {
+                *z3 = Some(solver);
+                Ok(answer)
+            }
+            Err(Halt::Clock) if Instant::now() > self.guard => Err(Halt::Clock),
+            Err(Halt::Clock) => Ok(Answer::Unknown(format!("z3 did not decide it in {} seconds on this machine", PATIENCE.as_secs()))),
+            Err(Halt::Work) => Ok(Answer::Unknown("z3 spent its work limit on it".into())),
+            Err(Halt::Failed(why)) => Ok(Answer::Unknown(why)),
+        }
+    }
+
+    fn ask(&self, z3: &mut Solver, any: &[T], meter: &Meter) -> Result<Answer, Halt> {
+        z3.reset()?;
+        let (mut declared, mut text) = (HashSet::new(), String::new());
+        let params: Vec<T> = self.system.params.iter().map(|(_, t, _)| *t).collect();
+        for t in params.iter().chain(self.given).chain(any) {
+            self.terms.declare(*t, &mut declared, &mut text);
+        }
+        for t in self.given {
+            text.push_str(&format!("(assert {})\n", self.terms.text(*t)));
+        }
+        let broken: Vec<String> = any.iter().map(|t| self.terms.text(*t)).collect();
+        z3.send(&format!("{text}(assert (or false {}))\n", broken.join(" ")))?;
+        Ok(match z3.check_alone(Ask::Full, meter)? {
+            Verdict::Unsat => Answer::Never,
+            Verdict::Unknown => Answer::Unknown("z3 gave up on it".into()),
+            Verdict::Sat => {
+                let names: Vec<String> = params.iter().map(|t| self.terms.text(*t)).collect();
+                let values: Option<Vec<u64>> = z3.values(&names)?.iter().map(|v| number(v)).collect();
+                let values = values.ok_or_else(|| Halt::Failed("unexpected z3 model".into()))?;
+                Answer::When(self.smaller(any).unwrap_or(values))
+            }
+        })
+    }
+
+    fn with(&self, values: &[u64]) -> Env {
+        self.system.params.iter().zip(values).map(|((_, t, _), v)| (*t, Value::Word(*v))).collect()
+    }
+
+    /// Whether `t` is true with these params. None if it reads something else.
+    fn truth(&self, t: T, values: &[u64]) -> Option<bool> {
+        let mut unknown = false;
+        let value = self.terms.value(t, &mut self.with(values), &mut |sort| {
+            unknown = true;
+            Value::zero(sort)
+        });
+        (!unknown).then(|| value.word() == 1)
+    }
+
+    /// Whether the constraints allow `values`, and they make one of `any` true.
+    fn shows(&self, any: &[T], values: &[u64]) -> bool {
+        self.given.iter().all(|t| self.truth(*t, values) == Some(true)) && any.iter().any(|t| self.truth(*t, values) == Some(true))
+    }
+
+    /// The model's own values, if they make one of `any` true. A check of the model shows the same.
+    fn at_the_model(&self, any: &[T]) -> Option<Vec<u64>> {
+        let values: Vec<u64> = self.system.params.iter().map(|(_, _, v)| *v).collect::<Option<_>>()?;
+        self.shows(any, &values).then_some(values)
+    }
+
+    /// Small values that make one of `any` true, which the explorer can run and a reader can follow.
+    /// `any` is known to be possible.
+    fn smaller(&self, any: &[T]) -> Option<Vec<u64>> {
+        let count = self.system.params.len() as u32;
+        let base = (2..=SMALL).rev().find(|base| base.checked_pow(count).is_some_and(|all| all <= TRIED))?;
+        let digits = |n: u64| (0..count).map(|k| n / base.pow(k) % base).collect::<Vec<u64>>();
+        (0..base.pow(count)).map(digits).find(|values| self.shows(any, values))
+    }
+
+    /// Whether the program starts with these params, rather than panic or overflow before it does.
+    fn starts(&self, values: &[u64]) -> bool {
+        let ends = self.system.start_sites.iter().filter(|s| s.kind.ends());
+        !self.system.start_drawn && ends.into_iter().all(|s| self.truth(s.when, values) == Some(false))
+    }
+
+    fn named(&self, values: &[u64]) -> Vec<(String, u64)> {
+        self.system.params.iter().zip(values).map(|((name, _, _), v)| (name.clone(), *v)).collect()
+    }
+}
+
+fn shown(values: &[(String, u64)]) -> String {
+    let lines: Vec<String> = values.iter().map(|(name, v)| format!("{name} = {v}")).collect();
+    format!("    the params\n        {}", lines.join("\n        "))
+}
+
+fn concluded<'j>(job: &Job<'j>, asker: &Asker<'_, '_>, q: &Question, goal: Goal<'j>, ruling: Ruling) -> Decided<'j> {
+    let mut gaps = Vec::new();
+    let mut open = BTreeSet::new();
+    for (kind, answer) in &ruling.fails {
+        if matches!(answer, Answer::Never) {
+            continue;
+        }
+        let line = q.sites.iter().find(|s| s.kind == *kind).map_or(goal.line, |s| s.line);
+        open.insert((line, *kind));
+        let what = if *kind == Kind::Overflow { "overflows" } else { "panics" };
+        let (real, reason, values) = match answer {
+            Answer::When(values) => (asker.starts(values), format!("evaluating `{}` {what}", goal.name), asker.named(values)),
+            Answer::Unknown(why) => (false, format!("whether evaluating `{}` {what} is open: {why}", goal.name), Vec::new()),
+            Answer::Never => continue,
+        };
+        let example = (!values.is_empty()).then(|| shown(&values));
+        let elsewhere = real && elsewhere(asker.system, &values);
+        let gap = Gap { line: Some(line), kind: Some(*kind), real, pumped: false, reason, example, values };
+        gaps.extend([Id::Panic, Id::Overflow].into_iter().filter(|id| breaks(*kind, *id)).map(|id| (id, gap.clone(), elsewhere)));
+    }
+    let (overflow, whole) = (if open.is_empty() { Overflow::Wraps } else { Overflow::Excluded }, open.is_empty());
+    let mut outcome = Outcome { failures: BTreeMap::new(), helpers: Vec::new(), open, facts: None, builtins: Vec::new() };
+    let place = q.place;
+    let decided = |proved: bool, refuted, finding, gaps| Decided { place, goal, proved, whole: proved && whole, refuted, finding, gaps };
+    match ruling.broken {
+        Answer::Never => {}
+        Answer::When(values) => {
+            let (real, values) = (asker.starts(&values), asker.named(&values));
+            let reason = if real { "it is false for some params, whatever the program does" } else { "it is false for some params, though a panic or overflow at the start may keep any run from them" };
+            let example = Some(shown(&values));
+            let failure = Failure { round: 0, real, reached: real, reason: reason.into(), example, values, stuck: None };
+            outcome.failures.insert(0, failure);
+        }
+        Answer::Unknown(why) => return decided(false, None, undecided(job, &goal, &why), gaps),
+    }
+    let refuted = outcome.failures.get(&0).cloned();
+    let finding = report(job, &[goal], asker.system, &outcome, overflow, "").swap_remove(0);
+    decided(refuted.is_none(), refuted, finding, gaps)
+}
+
+/// What to say of a claim that the solver leaves open. No fact about a run would help.
+fn undecided(job: &Job<'_>, goal: &Goal<'_>, why: &str) -> Finding {
+    let reason = format!("{why}, and it reads only params, so no induction or helper fact can help");
+    let next = format!("split `{}` into claims about fewer cases or simpler functions, limit the params with a `constraint`, or rely on `danger check` for the model's values", goal.name);
+    let (analysis, noun) = named(goal);
+    let finding = Finding::error(job.module, analysis, Some(goal.line), format!("{noun} `{}` is not proved: {reason}\n    next: {next}", goal.name));
+    if goal.lemma {
+        return finding;
+    }
+    finding.about(Subject { kind: danger_rt::claims::Kind::Invariant, id: goal.name.to_owned(), reason, stuck: None, elsewhere: false, run: None, declined: false, next })
+}

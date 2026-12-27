@@ -1,0 +1,171 @@
+use super::super::super::{live_z3, Severity};
+use super::super::{alone, prove, Job, BUDGET};
+use crate::ast::Only;
+use crate::{lexer, parser};
+
+/// An expression over two bytes, as the source writes it and as this test reads it.
+#[derive(Clone)]
+enum Byte {
+    A,
+    B,
+    Number(u8),
+    Method(&'static str, Box<Byte>, Box<Byte>),
+    Bits(&'static str, Box<Byte>, Box<Byte>),
+    Shift(&'static str, Box<Byte>, u8),
+    If(Box<Truth>, Box<Byte>, Box<Byte>),
+}
+
+#[derive(Clone)]
+enum Truth {
+    Compare(&'static str, Byte, Byte),
+    Not(Box<Truth>),
+    Both(Box<Truth>, Box<Truth>),
+    Either(Box<Truth>, Box<Truth>),
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+
+    fn of(&mut self, all: &[&'static str]) -> &'static str {
+        all[self.roll(all.len() as u64) as usize]
+    }
+
+    fn byte(&mut self, deep: u32) -> Byte {
+        if deep == 0 {
+            return match self.roll(5) {
+                0 => Byte::Number([0, 1, 2, 127, 128, 255, 15, 60][self.roll(8) as usize]),
+                n if n % 2 == 0 => Byte::A,
+                _ => Byte::B,
+            };
+        }
+        let mut part = || Box::new(self.byte(deep - 1));
+        let (x, y) = (part(), part());
+        match self.roll(4) {
+            0 => Byte::Method(self.of(&["wrapping_add", "wrapping_sub", "wrapping_mul"]), x, y),
+            1 => Byte::Bits(self.of(&["&", "|", "^"]), x, y),
+            2 => Byte::Shift(self.of(&["<<", ">>"]), x, self.roll(8) as u8),
+            _ => Byte::If(Box::new(self.truth(deep - 1)), x, y),
+        }
+    }
+
+    fn truth(&mut self, deep: u32) -> Truth {
+        let kind = if deep == 0 { 9 } else { self.roll(8) };
+        let mut part = || Box::new(self.truth(deep - 1));
+        match kind {
+            0 => Truth::Not(part()),
+            1 => Truth::Both(part(), part()),
+            2 => Truth::Either(part(), part()),
+            _ => Truth::Compare(self.of(&["==", "!=", "<", "<=", ">", ">="]), self.byte(deep), self.byte(deep)),
+        }
+    }
+}
+
+impl Byte {
+    fn text(&self) -> String {
+        match self {
+            Byte::A => "a".into(),
+            Byte::B => "b".into(),
+            Byte::Number(n) => format!("{n}u8"),
+            Byte::Method(op, x, y) => format!("({}).{op}({})", x.text(), y.text()),
+            Byte::Bits(op, x, y) => format!("({} {op} {})", x.text(), y.text()),
+            Byte::Shift(op, x, n) => format!("({} {op} {n})", x.text()),
+            Byte::If(c, x, y) => format!("(if {} {{ {} }} else {{ {} }})", c.text(), x.text(), y.text()),
+        }
+    }
+
+    fn value(&self, a: u8, b: u8) -> u8 {
+        let of = |x: &Byte| x.value(a, b);
+        match self {
+            Byte::A => a,
+            Byte::B => b,
+            Byte::Number(n) => *n,
+            Byte::Method("wrapping_add", x, y) => of(x).wrapping_add(of(y)),
+            Byte::Method("wrapping_sub", x, y) => of(x).wrapping_sub(of(y)),
+            Byte::Method(_, x, y) => of(x).wrapping_mul(of(y)),
+            Byte::Bits("&", x, y) => of(x) & of(y),
+            Byte::Bits("|", x, y) => of(x) | of(y),
+            Byte::Bits(_, x, y) => of(x) ^ of(y),
+            Byte::Shift("<<", x, n) => of(x) << n,
+            Byte::Shift(_, x, n) => of(x) >> n,
+            Byte::If(c, x, y) => if c.holds(a, b) { of(x) } else { of(y) },
+        }
+    }
+}
+
+impl Truth {
+    fn text(&self) -> String {
+        match self {
+            Truth::Compare(op, x, y) => format!("({} {op} {})", x.text(), y.text()),
+            Truth::Not(x) => format!("(!{})", x.text()),
+            Truth::Both(x, y) => format!("({} && {})", x.text(), y.text()),
+            Truth::Either(x, y) => format!("({} || {})", x.text(), y.text()),
+        }
+    }
+
+    fn holds(&self, a: u8, b: u8) -> bool {
+        match self {
+            Truth::Compare(op, x, y) => {
+                let (x, y) = (x.value(a, b), y.value(a, b));
+                match *op {
+                    "==" => x == y,
+                    "!=" => x != y,
+                    "<" => x < y,
+                    "<=" => x <= y,
+                    ">" => x > y,
+                    _ => x >= y,
+                }
+            }
+            Truth::Not(x) => !x.holds(a, b),
+            Truth::Both(x, y) => x.holds(a, b) && y.holds(a, b),
+            Truth::Either(x, y) => x.holds(a, b) || y.holds(a, b),
+        }
+    }
+}
+
+/// `DANGER_SOUNDNESS_SEED` tries other claims.
+#[test]
+fn random_pure_claims_get_the_answer_that_every_input_gives() {
+    if !live_z3() {
+        return;
+    }
+    let seed = std::env::var("DANGER_SOUNDNESS_SEED").map_or(7, |v| v.parse().unwrap());
+    let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(2 * seed + 1));
+    let mut claims: Vec<Truth> = (0..160).map(|k| dice.truth(1 + k % 3)).collect();
+    claims.extend((0..80).map(|k| {
+        let (one, other) = (dice.byte(1 + k % 3), dice.byte(1));
+        let (low, high) = if k % 2 == 0 { ("<=", ">=") } else { ("==", "!=") };
+        let again = |op, x: &Byte, y: &Byte| Truth::Compare(op, Byte::Method("wrapping_add", Box::new(x.clone()), Box::new(Byte::Number(0))), y.clone());
+        Truth::Either(Box::new(again(low, &one, &other)), Box::new(again(high, &one, &other)))
+    }));
+    let mut source = "param A: u8 = 3; param B: u8 = 5; shared t: u8 = 0; proc idle { store t = 1; }\n".to_owned();
+    for (k, claim) in claims.iter().enumerate() {
+        source.push_str(&format!("fn f{k}(a: u8, b: u8) -> bool {{ {} }}\ninvariant c{k}: f{k}(A, B);\n", claim.text()));
+    }
+    let program = parser::parse(lexer::lex(&source).unwrap()).unwrap().for_build(Only::Model);
+    let _alone = alone();
+    let report = prove(&Job::new("test", &program, &[], BUDGET)).map_err(|halt| halt.to_string()).unwrap();
+    let (mut valid, mut broken) = (0, 0);
+    for (k, claim) in claims.iter().enumerate() {
+        let counter = (0..=255u8).flat_map(|a| (0..=255u8).map(move |b| (a, b))).find(|(a, b)| !claim.holds(*a, *b));
+        let name = format!("c{k}");
+        let proved = report.findings.iter().any(|f| f.severity == Severity::Pass && f.certificate.as_ref().is_some_and(|c| c.invariant == name));
+        assert_eq!(proved, counter.is_none(), "seed {seed}: {} at {counter:?}", claim.text());
+        if proved {
+            valid += 1;
+            continue;
+        }
+        broken += 1;
+        let about = report.findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.id == name).unwrap();
+        let values = about.run.as_ref().unwrap_or_else(|| panic!("no counterexample: {}", claim.text()));
+        let of = |name: &str| values.iter().find(|(n, _)| n == name).unwrap().1 as u8;
+        assert!(!claim.holds(of("A"), of("B")), "{values:?} does not break {}", claim.text());
+    }
+    assert!(valid >= 40 && broken >= 40, "too few to mean anything: {valid} hold, {broken} do not");
+}

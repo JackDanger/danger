@@ -14,7 +14,8 @@ use super::saved::Seeds;
 use super::solver::{Halt, Meter, SPENT};
 use super::steps::{self, Setup};
 use super::term::Terms;
-use super::{elsewhere, other_model, stated, Attempts, Job};
+use super::pure::Decided;
+use super::{elsewhere, other_model, Attempts, Job};
 use crate::ast::Program;
 
 /// The share of the budget for these claims.
@@ -88,6 +89,17 @@ impl Answers {
                         *known = vec![answer];
                     }
                 }
+            }
+        }
+    }
+
+    /// A claim that reads only params is judged by itself, but the explorer evaluates it at every state,
+    /// so one that may panic or overflow there leaves that claim of the program open.
+    fn lacks(&mut self, decided: &[Decided<'_>]) {
+        for (id, gap, elsewhere) in decided.iter().flat_map(|d| &d.gaps) {
+            let known = self.0.entry(About::Every(*id)).or_default();
+            if !known.iter().any(|a| a.proof.as_ref().is_err_and(|g| g.real || !gap.real)) {
+                *known = vec![Answer { about: About::Every(*id), proof: Err(gap.clone()), elsewhere: *elsewhere }];
             }
         }
     }
@@ -208,22 +220,25 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
 /// declared one that came with them.
 pub(super) fn settle(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Vec<Finding> {
     let Job { module, program, selected, .. } = *all.job;
-    all.goals = stated(program);
     all.refuted.clear();
     let (found, halt) = match beside(all, seeds) {
-        Ok(found) => (found, Halt::Failed(SPENT.into())),
+        Ok(mut found) => {
+            found.lacks(&all.decided);
+            (found, Halt::Failed(SPENT.into()))
+        }
         Err(halt) => (Answers::default(), halt),
     };
     let mut findings = every(module, program, selected, &found, &halt);
     for (about, answers) in &found.0 {
         let About::Goal(g) = about else { continue };
         let goal = &all.goals[*g];
-        if *g >= program.lemmas.len() {
+        if !goal.lemma {
             let kind = if goal.step { claims::Kind::Transition } else { claims::Kind::Invariant };
             let proofs = answers.iter().filter_map(|a| a.proof.as_ref().ok());
             findings.extend(proofs.map(|covers| proof(module, program, selected, kind, goal.name, Some(goal.line), covers)));
         }
     }
+    findings.extend(all.decided.iter().filter(|d| d.proved && !d.goal.lemma).map(|d| d.finding.clone()));
     findings
 }
 
