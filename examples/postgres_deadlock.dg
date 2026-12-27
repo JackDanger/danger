@@ -77,10 +77,19 @@
 //     matters inside the C's constraint DFS, which at two procs has one soft edge to try),
 //     and the deadlockDetails traces (the checker's own violating traces serve).
 //
-// Sizing notes: BACKENDS = 2, OBJECTS = 2, every (object, mode) choice and every interleaving,
-// coarse and fine; the detector runs under the same one-partition lock the base model uses.
+// Sizing notes: BACKENDS = 2, OBJECTS = 2, both objects, three of the eight modes (MODES) and
+// every interleaving, coarse and fine; the detector runs under the same one-partition lock the
+// base model uses. The three are the weakest mode, one in the middle that conflicts with itself
+// and the strongest: AccessShare, ShareUpdateExclusive, AccessExclusive. A pass says nothing about
+// the other five. MODES = 8 checks them all, but had no end after 80 million states.
 //
-//   danger check examples/postgres_deadlock.dg    unbounded exhaustive exploration
+// The waits end only under strong fairness, declared above the expectations. A backend that polls
+// takes the partition lock again and again, and by default nothing says that the other one ever
+// gets it in between. PostgreSQL does not promise that either: an LWLock queues its waiters, but a
+// newcomer can overtake them. So read `wait0_leaves` and `wait1_leaves` as "if each backend gets
+// the partition lock in the end". examples/fairness_probe.dg is the same in a few lines.
+//
+//   danger check examples/postgres_deadlock.dg    exhaustive exploration, about 3 million states
 //   danger test  examples/postgres_deadlock.dg    both atomicity modes + the variant
 
 use std::sync::Mutex;
@@ -88,7 +97,8 @@ use std::sync::Mutex;
 param BACKENDS: u64 = 2;            // native run: two backends
 param ROUNDS: u64 = 4;              // native run: transactions per backend
 param DEADLOCK_TIMEOUT: u64 = 8;    // native run: deadlock_timeout, in wait polls
-model   { BACKENDS = 2; ROUNDS = 1; DEADLOCK_TIMEOUT = 2; }   // the checker: two backends, one short transaction
+param MODES: u64 = 8;               // native run: every lock mode
+model   { BACKENDS = 2; ROUNDS = 1; DEADLOCK_TIMEOUT = 2; MODES = 3; }   // the checker: two backends, one short transaction, three modes
 
 // ---- indexes ------------------------------------------------------------------------------
 const NONE: i64 = -1;
@@ -131,6 +141,11 @@ shared local_holds: [u64; 36] = [0; 36];
 // cycle through the leaving proc. Model-private state; the transitions below read them.
 shared last_verdict: u64 = 3;        // 0 = ran, no wait edge used; 1 = hard leave; 2 = soft reorder + stay; 3 = no edge to judge
 shared verdict_hard_cycle: bool = false;
+
+// The mode that the k-th choice stands for. Fewer than all eight are a sample of them.
+fn mode_of(k: u64) -> u64 {
+    if MODES == 8 { k + 1 } else { [1, 4, 8][k as usize % 3] }
+}
 
 // lock.c:61, LockConflicts[] verbatim (the same table examples/postgres_lmgr.dg:150 copies).
 fn conflict_tab(mode: u64) -> u64 {
@@ -270,7 +285,7 @@ proc backend[p in 0..BACKENDS] {
 
         // ---- first acquisition: LockAcquireExtended(w0, m0) ----
         w0 = choose(0..2);
-        m0 = choose(1..9);
+        m0 = mode_of(choose(0..MODES));
         dies0 = false;
         got1 = false;
         label acquire0;
@@ -527,7 +542,7 @@ proc backend[p in 0..BACKENDS] {
         if more == 1 && !dies0 {
             got1 = true;
             w1 = choose(0..2);
-            m1 = choose(1..9);
+            m1 = mode_of(choose(0..MODES));
             label acquire1;
             let mut queued1: bool = false;
             lock g = part {
@@ -947,7 +962,9 @@ property wait0_leaves for p in 0..BACKENDS:
 property wait1_leaves for p in 0..BACKENDS:
     backend[p].at(wait_entry1) leads_to backend[p].at(wait_done1);
 
-#[slow]
+// Each backend gets the partition lock in the end, however often the other one takes it.
+fair strong backend;
+
 expect [] => pass;
 // no negative variant in this file yet: the D1 design's hard_edge_skipped idea needed waits
 // that never end, and PostgreSQL never guarantees that — the cancel path (proc.c:1876)
