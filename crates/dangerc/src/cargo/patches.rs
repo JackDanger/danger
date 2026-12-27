@@ -31,7 +31,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("hybrid-array", &["0.4.10", "0.4.15"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_locale_core", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
-    ("icu_normalizer", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_provider", &["2.1.1", "2.2.0", "2.3.1", "2.4.0"]),
     ("indexmap", &["1.9.3", "2.13.0", "2.14.0", "2.14.2"]),
@@ -837,19 +836,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
         }
-        "icu_normalizer" => {
-            if out.contains("const EMPTY_U16: &ZeroSlice<u16> = zeroslice![];") {
-                out = out
-                    .replace(
-                        "const EMPTY_U16: &ZeroSlice<u16> = zeroslice![];",
-                        "const EMPTY_U16: &ZeroSlice<u16> = core::slice::CustomDstRef(&[], core::marker::PhantomData);",
-                    )
-                    .replace(
-                        "const EMPTY_CHAR: &ZeroSlice<char> = zeroslice![];",
-                        "const EMPTY_CHAR: &ZeroSlice<char> = core::slice::CustomDstRef(&[], core::marker::PhantomData);",
-                    );
-            }
-        }
         "icu_properties" => {
             if out.contains("impl<T: TrieValue> CodePointMapDataBorrowed<'static, T> {")
                 && out.contains("CodePointMapDataBorrowed { map: T::SINGLETON }") {
@@ -1305,12 +1291,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "nom" => {
-            if out.contains("pub fn fill<'a, I, E, F>(") {
-                out = out.replace(
-                    "where\n  I: Clone,\n  F: Parser<I, Error = E> + 'a,\n  E: ParseError<I>,\n{\n  Fill { parser, buf }\n}",
-                    "where\n  I: Clone,\n  F: Parser<I, Error = E> + 'a,\n  <F as Parser<I>>::Output: 'a,\n  E: ParseError<I>,\n{\n  Fill { parser, buf }\n}",
-                );
-            }
             if out.contains("map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ())") {
                 out = out.replace(
                     "  recognize(\n    tuple((\n      opt(alt((char('+'), char('-')))),\n      alt((\n        map(tuple((digit1, opt(pair(char('.'), opt(digit1))))), |_| ()),\n        map(tuple((char('.'), digit1)), |_| ())\n      )),\n      opt(tuple((\n        alt((char('e'), char('E'))),\n        opt(alt((char('+'), char('-')))),\n        cut(digit1)\n      )))\n    ))\n  )(input)",

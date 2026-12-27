@@ -682,7 +682,130 @@ impl<'src> Checker<'src> {
     fn holds_pointer(&self, relaxed: &[u32], ty: Ty) -> bool
         requires { HasTy self.now.cx ty }
     {
-        !self.cx.ends_with_parameter(relaxed, ty) && self.mentions_any(relaxed, ty)
+        if self.cx.ends_with_parameter(relaxed, ty) || !self.mentions_any(relaxed, ty) {
+            return false;
+        }
+        self.may_hold_pointer_to(relaxed, ty, 0)
+    }
+
+    fn may_hold_pointer_to(&self, relaxed: &[u32], ty: Ty, depth: u32) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        if !self.mentions_any(relaxed, ty) {
+            return false;
+        }
+        if depth >= 8 {
+            return true;
+        }
+        let head = self.cx.head(ty);
+        if is_among(relaxed, head) {
+            return true;
+        }
+        if let Head::Named(id) = head {
+            let item = self.cx.item(id);
+            if item.lang() == Some(LangItem::PhantomData) {
+                return false;
+            }
+            if let ItemKind::Type(def) = item.kind() {
+                let args = self.cx.children(ty);
+                let table = item.own_table();
+                let mut used_params = SmallVec::<u32>::new();
+                for variant in def.variants() {
+                    for field in variant.fields() {
+                        if !self.collect_non_phantom_params(table, field.ty(), &mut used_params, 0)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                for &param_idx in used_params.as_slice() {
+                    if let Some(&arg) = args.get(param_idx as usize)
+                        && self.may_hold_pointer_to(relaxed, arg, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Collects type parameter indices used outside `PhantomData`. Returns `false` if unsure.
+    fn collect_non_phantom_params(
+        &self,
+        table: &types::Table,
+        ty: Ty,
+        out: &mut SmallVec<u32>,
+        depth: u32,
+    ) -> bool {
+        if !table.has(ty) || depth >= 8 {
+            return false;
+        }
+        match table.head_at(ty) {
+            Head::Parameter(index) => {
+                if !out.as_slice().contains(&index) {
+                    out.push(index);
+                }
+                true
+            }
+            Head::Named(id) => {
+                let Some(item) = self.cx.items().find(id) else {
+                    return false;
+                };
+                if item.lang() == Some(LangItem::PhantomData) {
+                    return true;
+                }
+                if let ItemKind::Type(def) = item.kind()
+                    && !def.variants().is_empty()
+                {
+                    let inner_table = item.own_table();
+                    let mut inner_used = SmallVec::<u32>::new();
+                    let mut all_known = true;
+                    for variant in def.variants() {
+                        for field in variant.fields() {
+                            if !self.collect_non_phantom_params(
+                                inner_table,
+                                field.ty(),
+                                &mut inner_used,
+                                depth + 1,
+                            ) {
+                                all_known = false;
+                                break;
+                            }
+                        }
+                        if !all_known {
+                            break;
+                        }
+                    }
+                    if all_known {
+                        let children = table.children_at(ty);
+                        for &p in inner_used.as_slice() {
+                            if let Some(&child) = children.get(p as usize)
+                                && !self.collect_non_phantom_params(table, child, out, depth + 1)
+                            {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                for &child in table.children_at(ty) {
+                    if !self.collect_non_phantom_params(table, child, out, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => {
+                for &child in table.children_at(ty) {
+                    if !self.collect_non_phantom_params(table, child, out, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
     }
 
     fn mentions_any(&self, relaxed: &[u32], ty: Ty) -> bool
