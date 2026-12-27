@@ -2121,19 +2121,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "pub unsafe trait EncodeAsVarULE<T: ?Sized>",
                 );
             }
-            if out.contains("ZeroSlice::<P>::from_ule_slice(self.as_ule_slice())") {
-                out = out.replace(
-                    "ZeroSlice::<P>::from_ule_slice(self.as_ule_slice())",
-                    "unsafe { core::mem::transmute(self) }",
-                );
-            }
-            if out.contains("Ok(unsafe { Self::from_bytes_unchecked(bytes) })")
-                && out.contains("macro_rules! impl_const_constructors") {
-                out = out.replace(
-                    "Ok(unsafe { Self::from_bytes_unchecked(bytes) })",
-                    "Ok(unsafe { core::slice::CustomDstRef(core::slice::from_raw_parts(bytes.as_ptr().cast(), len / $size), core::marker::PhantomData) })",
-                );
-            }
             if out.contains("macro_rules! tuple_varule")
                 && out.contains("ZeroFrom <'a, $name<$($T,)+ Format>>") {
                 if let (Some(idx), Some(end)) = (
@@ -2156,21 +2143,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "        let bytesvec = self.as_bytes().to_owned().into_boxed_slice();\n        let bytesvec = mem::ManuallyDrop::new(bytesvec);\n        unsafe {\n            // Get the pointer representation\n            let ptr: *mut Self = Self::from_bytes_unchecked(&bytesvec) as *const Self as *mut Self;\n            assert_eq!(Layout::for_value(&*ptr), Layout::for_value(&**bytesvec));\n            // Transmute the pointer to an owned pointer\n            Box::from_raw(ptr)\n        }",
                         "        unreachable!(\"VarULE::to_boxed\")",
-                    );
-            }
-            if out.contains("self.as_zerovec().eq(&other.as_zerovec())") {
-                out = out
-                    .replace(
-                        "self.as_zerovec().eq(&other.as_zerovec())",
-                        "self.as_bytes() == other.as_bytes()",
-                    )
-                    .replace(
-                        "self.as_zerovec().eq(other)",
-                        "self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
-                    )
-                    .replace(
-                        "self.eq(&other.as_zerovec())",
-                        "self.as_bytes() == other.as_bytes()",
                     );
             }
             if out.contains("assert_eq!(size_of::<*const V>(), size_of::<(*const u8, usize)>());") {
