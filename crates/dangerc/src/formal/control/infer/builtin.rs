@@ -689,7 +689,7 @@ impl Search<'_, '_> {
         for env in &self.reached {
             let mut now = env.clone();
             let whole = system.world.procs.iter().enumerate().filter(|(_, p)| p.symbolic).all(|(set, shape)| {
-                let mut end = |t: T| self.terms.value(t, &mut now, &mut pick).word();
+                let mut end = |t: T| self.terms.word(t, &mut now, &mut pick);
                 let shown = system.state.slots.iter().filter(|s| s.set == set).count() as u64;
                 end(shape.hi).saturating_sub(end(shape.lo)) <= shown
             });
@@ -711,17 +711,17 @@ impl Search<'_, '_> {
         let values: Vec<(String, u64)> = system.params.iter().map(|(name, t, _)| (name.clone(), env.get(t).map_or(0, Value::word))).collect();
         let values = || values.clone();
         for stop in &system.stops {
-            if !stop.here.iter().all(|t| self.terms.value(*t, &mut env, pick).word() == 1) {
+            if !stop.here.iter().all(|t| self.terms.word(*t, &mut env, pick) == 1) {
                 continue;
             }
             let set = system.state.slots[stop.slot].set;
-            moves |= self.guesses(stop.enabled) || self.terms.value(stop.enabled, &mut env, pick).word() == 1;
-            waits |= !system.daemons[set] || self.terms.value(stop.locked, &mut env, pick).word() == 1;
+            moves |= self.guesses(stop.enabled) || self.terms.word(stop.enabled, &mut env, pick) == 1;
+            waits |= !system.daemons[set] || self.terms.word(stop.locked, &mut env, pick) == 1;
             let mut drawn = env.clone();
-            if stop.drawn || stop.facts.iter().any(|t| self.guesses(*t)) || !stop.facts.iter().all(|t| self.terms.value(*t, &mut drawn, pick).word() == 1) {
+            if stop.drawn || stop.facts.iter().any(|t| self.guesses(*t)) || !stop.facts.iter().all(|t| self.terms.word(*t, &mut drawn, pick) == 1) {
                 continue;
             }
-            let hit = stop.sites.iter().find(|s| s.kind.ends() && !self.guesses(s.when) && self.terms.value(s.when, &mut drawn, pick).word() == 1);
+            let hit = stop.sites.iter().find(|s| s.kind.ends() && !self.guesses(s.when) && self.terms.word(s.when, &mut drawn, pick) == 1);
             let Some(site) = hit else { continue };
             reached.entry(if site.kind == Kind::Overflow { Id::Overflow } else { Id::Panic }).or_insert_with(|| Gap {
                 line: Some(site.line),

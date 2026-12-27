@@ -124,7 +124,7 @@ impl Search<'_, '_> {
             for slot in &system.state.slots {
                 let shape = &system.world.procs[slot.set];
                 if shape.symbolic {
-                    let mut value = |t| terms.value(t, &mut memo, &mut |s| dice.pick(s)).word();
+                    let mut value = |t| terms.word(t, &mut memo, &mut |s| dice.pick(s));
                     let (lo, hi) = (value(shape.lo), value(shape.hi));
                     let k = counts.entry(slot.set).or_default();
                     let index = lo.wrapping_add(*k);
@@ -136,8 +136,8 @@ impl Search<'_, '_> {
             memo.clear();
             fixed.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
             system.state.slots.iter().for_each(|s| memo.put(s.pc, Value::Word(0)));
-            let ended = system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut |s| dice.pick(s)).word() == 1);
-            if ended || system.shape.iter().any(|t| terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0) {
+            let ended = system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut |s| dice.pick(s)) == 1);
+            if ended || system.shape.iter().any(|t| terms.word(*t, &mut memo, &mut |s| dice.pick(s)) == 0) {
                 continue;
             }
             let mut seen: HashSet<Vec<Option<Value>>> = HashSet::new();
@@ -160,9 +160,9 @@ impl Search<'_, '_> {
                     }
                     if seen.insert(state.clone()) {
                         for (g, t, unreadable) in &claims {
-                            if !failures.contains_key(g) && terms.value(*t, &mut memo, &mut |s| dice.pick(s)).word() == 0 {
+                            if !failures.contains_key(g) && terms.word(*t, &mut memo, &mut |s| dice.pick(s)) == 0 {
                                 let mut example = self.shown(&env);
-                                if terms.value(*unreadable, &mut memo, &mut |s| dice.pick(s)).word() == 1 {
+                                if terms.word(*unreadable, &mut memo, &mut |s| dice.pick(s)) == 1 {
                                     example.push_str("\n        where reading the claim panics: an index is outside its array, or a value is missing");
                                 }
                                 let values = system.params.iter().map(|(name, t, _)| (name.clone(), Known::get(&env, *t).map_or(0, Value::word))).collect();
@@ -178,7 +178,7 @@ impl Search<'_, '_> {
                     let mut next = None;
                     for n in 0..order.len() {
                         let slot = order[n];
-                        let at = terms.value(system.state.slots[slot].pc, &mut memo, &mut |s| dice.pick(s)).word();
+                        let at = terms.word(system.state.slots[slot].pc, &mut memo, &mut |s| dice.pick(s));
                         let Some(all) = moves.get(&(slot, at)) else { continue };
                         let turn = dice.roll() as usize;
                         for k in 0..all.len() {
@@ -189,8 +189,8 @@ impl Search<'_, '_> {
                             chosen.iter().flat_map(|c| &arrivals[*c]).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
                             let mut pick = |s| dice.pick(s);
                             let runs = !step.drawn
-                                && step.when.iter().all(|t| terms.value(*t, &mut memo, &mut pick).word() == 1)
-                                && !step.sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut pick).word() == 1);
+                                && step.when.iter().all(|t| terms.word(*t, &mut memo, &mut pick) == 1)
+                                && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut pick) == 1);
                             if runs {
                                 if matches!(schedule, Schedule::Bursts) {
                                     order[..=n].rotate_right(1);

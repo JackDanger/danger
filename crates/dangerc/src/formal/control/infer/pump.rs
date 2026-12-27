@@ -75,7 +75,7 @@ impl Search<'_, '_> {
         for s in &system.state.slots {
             let shape = &system.world.procs[s.set];
             if shape.symbolic {
-                let (lo, hi) = (self.terms.value(shape.lo, &mut fixed, &mut zero).word(), self.terms.value(shape.hi, &mut fixed, &mut zero).word());
+                let (lo, hi) = (self.terms.word(shape.lo, &mut fixed, &mut zero), self.terms.word(shape.hi, &mut fixed, &mut zero));
                 let k = counts.entry(s.set).or_default();
                 fixed.insert(s.index, Value::Word(lo.wrapping_add(*k)));
                 fixed.insert(s.exists, Value::Word(u64::from(lo.wrapping_add(*k) < hi)));
@@ -83,7 +83,7 @@ impl Search<'_, '_> {
             }
         }
         let mut memo = fixed.clone();
-        let mut now: Vec<u64> = first.iter().map(|t| self.terms.value(*t, &mut memo, &mut zero).word()).collect();
+        let mut now: Vec<u64> = first.iter().map(|t| self.terms.word(*t, &mut memo, &mut zero)).collect();
         let mut run: Vec<Taken> = Vec::new();
         while run.len() < STEPS {
             let mut env = fixed.clone();
@@ -94,10 +94,10 @@ impl Search<'_, '_> {
                     let t = &system.transitions[*k];
                     let mut here = env.clone();
                     let mut pick = |_: Sort| Value::Word(draw);
-                    let runs = t.when.iter().all(|w| self.terms.value(*w, &mut here, &mut pick).word() == 1)
-                        && !t.sites.iter().any(|s| s.kind.ends() && self.terms.value(s.when, &mut here, &mut pick).word() == 1);
+                    let runs = t.when.iter().all(|w| self.terms.word(*w, &mut here, &mut pick) == 1)
+                        && !t.sites.iter().any(|s| s.kind.ends() && self.terms.word(s.when, &mut here, &mut pick) == 1);
                     if runs {
-                        let after: Vec<u64> = next.iter().map(|t| self.terms.value(*t, &mut here, &mut pick).word()).collect();
+                        let after: Vec<u64> = next.iter().map(|t| self.terms.word(*t, &mut here, &mut pick)).collect();
                         let drew = here.iter().filter(|(t, _)| self.terms.is_constant(**t) && !env.contains_key(t));
                         let mut drew: Vec<(T, u64)> = drew.map(|(t, v)| (*t, v.word())).collect();
                         drew.sort_unstable();
@@ -158,11 +158,11 @@ impl Search<'_, '_> {
                     Value::Word(0)
                 };
                 let step = &self.system.transitions[taken.step];
-                let runs = step.when.iter().all(|t| self.terms.value(*t, &mut env, &mut pick).word() == 1);
-                let hit = step.sites.iter().find(|s| s.kind.ends() && self.terms.value(s.when, &mut env, &mut pick).word() == 1);
+                let runs = step.when.iter().all(|t| self.terms.word(*t, &mut env, &mut pick) == 1);
+                let hit = step.sites.iter().find(|s| s.kind.ends() && self.terms.word(s.when, &mut env, &mut pick) == 1);
                 let hit = hit.map(|s| (s.kind, s.line));
                 let next = |v: usize| if n + 1 == round.len() { at(0, v, k.wrapping_add(1)) } else { at(n + 1, v, k) };
-                let leads = hit.is_some() || (0..vars.len()).all(|v| self.terms.value(nexts[&taken.step][v], &mut env, &mut pick).word() == next(v));
+                let leads = hit.is_some() || (0..vars.len()).all(|v| self.terms.word(nexts[&taken.step][v], &mut env, &mut pick) == next(v));
                 if !runs || !leads || unknown {
                     return None;
                 }

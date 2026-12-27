@@ -32,9 +32,26 @@ enum Node {
     Lambda(T, T),
 }
 
+/// An operator on words, for simulation, which looks at nothing else in most terms.
+#[derive(Clone, Copy)]
+enum Plain {
+    Word(u64),
+    And,
+    Or,
+    Not(T),
+    Ite(T, T, T),
+    Eq(T, T),
+    Less(T, T),
+    AtMost(T, T),
+    /// Anything else, which [`Terms::value`] looks up.
+    Other,
+}
+
 #[derive(Default)]
 pub struct Terms {
     nodes: Vec<(Node, Sort)>,
+    /// How to find the word that each node stands for.
+    plain: Vec<Plain>,
     known: HashMap<(Node, Sort), T>,
     names: Vec<(T, String)>,
     /// Whether scripts have [`SHORT`] words in place of long ones. No proof may come of those.
@@ -110,9 +127,29 @@ impl Terms {
             return t;
         }
         let t = self.nodes.len() as T;
+        self.plain.push(self.plainly(&key.0, sort));
         self.nodes.push(key.clone());
         self.known.insert(key, t);
         t
+    }
+
+    fn plainly(&self, node: &Node, sort: Sort) -> Plain {
+        let word = |t: T| matches!(self.sort(t), Sort::Scalar(_));
+        match node {
+            Node::Bool(b) => Plain::Word(u64::from(*b)),
+            Node::Bv(_, v) => Plain::Word(*v),
+            Node::App(op, args) => match (op.as_str(), &args[..]) {
+                ("and", _) => Plain::And,
+                ("or", _) => Plain::Or,
+                ("not", [a]) => Plain::Not(*a),
+                ("ite", [c, a, b]) if matches!(sort, Sort::Scalar(_)) => Plain::Ite(*c, *a, *b),
+                ("=", [a, b]) if word(*a) && word(*b) => Plain::Eq(*a, *b),
+                ("bvult", [a, b]) => Plain::Less(*a, *b),
+                ("bvule", [a, b]) => Plain::AtMost(*a, *b),
+                _ => Plain::Other,
+            },
+            _ => Plain::Other,
+        }
     }
 
     pub fn sort(&self, t: T) -> Sort {
@@ -824,10 +861,12 @@ impl Terms {
         if let Some(v) = known.get(t) {
             return v.clone();
         }
+        if !matches!(self.plain[t as usize], Plain::Other) {
+            return Value::Word(self.word(t, known, pick));
+        }
         let (node, sort) = &self.nodes[t as usize];
         let v = match node {
-            Node::Bool(b) => Value::Word(u64::from(*b)),
-            Node::Bv(_, v) => Value::Word(*v),
+            Node::Bool(_) | Node::Bv(..) => unreachable!("a plain word"),
             Node::Var(_) => pick(*sort),
             Node::Constant(v) => {
                 let v = self.value(*v, known, pick).word();
@@ -851,6 +890,35 @@ impl Terms {
         v
     }
 
+    /// [`Terms::value`] of a term that is a word or a truth value.
+    pub fn word<K: Known>(&self, t: T, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> u64 {
+        if let Some(v) = known.get(t) {
+            return v.word();
+        }
+        let v = match self.plain[t as usize] {
+            Plain::Other => return self.value(t, known, pick).word(),
+            Plain::Word(v) => v,
+            Plain::And => u64::from(!self.any(t, 0, known, pick)),
+            Plain::Or => u64::from(self.any(t, 1, known, pick)),
+            Plain::Not(a) => 1 - self.word(a, known, pick),
+            Plain::Ite(c, a, b) => {
+                let taken = if self.word(c, known, pick) == 1 { a } else { b };
+                self.word(taken, known, pick)
+            }
+            Plain::Eq(a, b) => u64::from(self.word(a, known, pick) == self.word(b, known, pick)),
+            Plain::Less(a, b) => u64::from(self.word(a, known, pick) < self.word(b, known, pick)),
+            Plain::AtMost(a, b) => u64::from(self.word(a, known, pick) <= self.word(b, known, pick)),
+        };
+        known.put(t, Value::Word(v));
+        v
+    }
+
+    /// Whether an argument of `t` is `stop`. The rest are not looked at.
+    fn any<K: Known>(&self, t: T, stop: u64, known: &mut K, pick: &mut dyn FnMut(Sort) -> Value) -> bool {
+        let Node::App(_, args) = &self.nodes[t as usize].0 else { return false };
+        args.iter().any(|&a| self.word(a, known, pick) == stop)
+    }
+
     fn apply<K: Known>(
         &self,
         op: &str,
@@ -859,17 +927,9 @@ impl Terms {
         known: &mut K,
         pick: &mut dyn FnMut(Sort) -> Value,
     ) -> Value {
-        match op {
-            "and" | "or" => {
-                let stop = u64::from(op == "or");
-                let hit = args.iter().any(|&a| self.value(a, known, pick).word() == stop);
-                return Value::Word(if hit { stop } else { 1 - stop });
-            }
-            "ite" => {
-                let taken = if self.value(args[0], known, pick).word() == 1 { args[1] } else { args[2] };
-                return self.value(taken, known, pick);
-            }
-            _ => {}
+        if op == "ite" {
+            let taken = if self.word(args[0], known, pick) == 1 { args[1] } else { args[2] };
+            return self.value(taken, known, pick);
         }
         // Nearly every operator has few arguments, and this runs millions of times.
         let mut few = [Value::Word(0), Value::Word(0), Value::Word(0)];
@@ -911,9 +971,6 @@ impl Terms {
             _ => {}
         }
         let x = vals[0].word();
-        if op == "not" {
-            return Value::Word(1 - x);
-        }
         let w = match self.sort(args[0]) {
             Sort::Scalar(Scalar::Bv(w)) => w,
             _ => 1,
@@ -931,12 +988,70 @@ impl Terms {
         let y = vals[1].word();
         let (p, q) = (signed(w, x), signed(w, y));
         let v = match op {
-            "bvult" => u64::from(x < y),
-            "bvule" => u64::from(x <= y),
             "bvslt" => u64::from(p < q),
             "bvsle" => u64::from(p <= q),
             _ => fold(op, w, x, y).unwrap_or(if op == "bvudiv" { u64::MAX } else { x }),
         };
         Value::Word(v & out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % sides
+        }
+    }
+
+    /// Builds a term over `leaves`, and draws the same numbers whatever they are.
+    fn build(terms: &mut Terms, leaves: &[T], dice: &mut Dice, depth: u32) -> T {
+        if depth == 0 {
+            return leaves[dice.roll(leaves.len() as u64) as usize];
+        }
+        let a = build(terms, leaves, dice, depth - 1);
+        let b = build(terms, leaves, dice, depth - 1);
+        let what = dice.roll(8);
+        let op = ["bvadd", "bvsub", "bvmul", "bvand", "bvor", "bvxor", "bvshl", "bvlshr"][dice.roll(8) as usize];
+        let by = ["bvult", "bvule", "bvslt", "bvsle"][dice.roll(4) as usize];
+        if what < 4 {
+            return terms.bin(op, a, b);
+        }
+        let (less, same) = (terms.cmp(by, a, b), terms.eq(a, b));
+        let holds = match what {
+            4 => less,
+            5 => terms.and(&[less, same]),
+            6 => terms.or(&[less, same]),
+            _ => terms.not(same),
+        };
+        terms.ite(holds, a, b)
+    }
+
+    #[test]
+    fn a_word_in_a_run_is_what_the_term_folds_to() {
+        for seed in 1..2000 {
+            let mut terms = Terms::default();
+            let mut dice = Dice(seed * 0x9e37_79b9);
+            let given: Vec<u64> = (0..3).map(|_| [0, 1, 2, 127, 128, 255][dice.roll(6) as usize]).collect();
+            let start = dice.0;
+            let vars: Vec<T> = (0..3).map(|_| terms.fresh("v", Sort::Scalar(Scalar::Bv(8)))).collect();
+            let open = build(&mut terms, &vars, &mut Dice(start), 4);
+            let numbers: Vec<T> = given.iter().map(|v| terms.bv(8, *v)).collect();
+            let folded = build(&mut terms, &numbers, &mut Dice(start), 4);
+            let mut memo = Memo::new(terms.len());
+            vars.iter().zip(&given).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
+            let mut pick = |_| panic!("every constant is given");
+            assert_eq!(Some(terms.word(open, &mut memo, &mut pick)), terms.as_bv(folded), "seed {seed}: {}", terms.inline(open));
+            memo.clear();
+            vars.iter().zip(&given).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
+            assert_eq!(terms.value(open, &mut memo, &mut pick), Value::Word(terms.as_bv(folded).unwrap()));
+        }
     }
 }

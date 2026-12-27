@@ -110,7 +110,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         for slot in &system.state.slots {
             let shape = &system.world.procs[slot.set];
             if shape.symbolic {
-                let (lo, hi) = (terms.value(shape.lo, &mut fixed, &mut pick).word(), terms.value(shape.hi, &mut fixed, &mut pick).word());
+                let (lo, hi) = (terms.word(shape.lo, &mut fixed, &mut pick), terms.word(shape.hi, &mut fixed, &mut pick));
                 let k = counts.entry(slot.set).or_default();
                 fixed.insert(slot.index, Value::Word(lo.wrapping_add(*k)));
                 fixed.insert(slot.exists, Value::Word(u64::from(lo.wrapping_add(*k) < hi)));
@@ -119,12 +119,12 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         }
         for v in system.state.globals.values().chain(system.state.slots.iter().flat_map(|s| s.locals.values())) {
             if let Val::Words { len, .. } = v {
-                large |= terms.value(*len, &mut fixed, &mut pick).word() > EXACT;
+                large |= terms.word(*len, &mut fixed, &mut pick) > EXACT;
             }
         }
         let mut memo = fixed.clone();
         memo.extend(system.state.slots.iter().map(|s| (s.pc, Value::Word(0))));
-        large |= system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut memo, &mut pick).word() == 1);
+        large |= system.start_drawn || system.start_sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut memo, &mut pick) == 1);
         if large {
             continue;
         }
@@ -139,7 +139,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         }
         let mut here = fixed.clone();
         here.extend(vars.iter().zip(&start).filter_map(|(var, v)| Some(((*var)?, v.clone()?))));
-        if system.shape.iter().any(|t| terms.value(*t, &mut here, &mut pick).word() == 0) {
+        if system.shape.iter().any(|t| terms.word(*t, &mut here, &mut pick) == 0) {
             continue;
         }
         let mut seen: HashSet<String> = HashSet::from([format!("{start:?}")]);
@@ -157,7 +157,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
                 unsure = true;
                 pick(s)
             };
-            if terms.value(bad, &mut env.clone(), &mut guess).word() == 1 && !unsure {
+            if terms.word(bad, &mut env.clone(), &mut guess) == 1 && !unsure {
                 return Some(retrace(terms, system, names, &nodes, n, &steps, &env));
             }
             for (k, (step, after)) in steps.iter().enumerate() {
@@ -168,8 +168,8 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
                         drew = true;
                         pick(s)
                     };
-                    let runs = step.when.iter().all(|t| terms.value(*t, &mut here, &mut choose).word() == 1)
-                        && !step.drawn && !step.sites.iter().any(|s| s.kind.ends() && terms.value(s.when, &mut here, &mut choose).word() == 1);
+                    let runs = step.when.iter().all(|t| terms.word(*t, &mut here, &mut choose) == 1)
+                        && !step.drawn && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut here, &mut choose) == 1);
                     if runs && nodes.len() < STATES {
                         let state: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut here, &mut choose))).collect();
                         if seen.insert(format!("{state:?}")) {
@@ -210,7 +210,7 @@ fn retrace(terms: &Terms, system: &System<'_>, names: &Names, nodes: &[Node], en
     let mut none = |_: Sort| Value::Word(0);
     let ends = stuck::state(terms, system, names, &mut |t| {
         let lacks = terms.is_constant(t) && !env.contains_key(&t);
-        (!lacks).then(|| terms.value(t, &mut known, &mut none).word())
+        (!lacks).then(|| terms.word(t, &mut known, &mut none))
     });
     let values = system.params.iter().map(|(n, t, _)| (n.clone(), env.get(t).map_or(0, Value::word))).collect();
     Run { values, steps: taken, ends }

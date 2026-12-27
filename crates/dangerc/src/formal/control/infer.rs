@@ -661,7 +661,7 @@ impl Search<'_, '_> {
         for env in reached {
             memo.clear();
             env.iter().for_each(|(t, v)| memo.put(*t, v.clone()));
-            if self.terms.value(holds, &mut memo, &mut Value::zero).word() == 0 {
+            if self.terms.word(holds, &mut memo, &mut Value::zero) == 0 {
                 return Ok(false);
             }
             self.meter.charge(memo.work())?;
@@ -1534,7 +1534,7 @@ impl Search<'_, '_> {
             let mut apply = |checks: Option<&Vec<Check>>| {
                 for fact in checks.into_iter().flatten() {
                     let here = fact.also.is_none_or(|(slot, at)| places[slot] == at);
-                    if keep[fact.guess] && here && self.terms.value(fact.holds, &mut memo, &mut pick).word() == 0 {
+                    if keep[fact.guess] && here && self.terms.word(fact.holds, &mut memo, &mut pick) == 0 {
                         keep[fact.guess] = false;
                     }
                 }
@@ -1552,7 +1552,7 @@ impl Search<'_, '_> {
                     key.iter().zip(row).for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
                     for fact in checks {
                         let here = fact.also.is_none_or(|(slot, at)| places[slot] == at);
-                        if keep[fact.guess] && here && self.terms.value(fact.holds, &mut memo, &mut pick).word() == 0 {
+                        if keep[fact.guess] && here && self.terms.word(fact.holds, &mut memo, &mut pick) == 0 {
                             keep[fact.guess] = false;
                         }
                     }
@@ -1573,7 +1573,7 @@ impl Search<'_, '_> {
         let mut known = env.clone();
         let lines = stuck::state(&self.terms, self.system, &self.names, &mut |t| {
             let lacks = self.terms.is_constant(t) && !env.contains_key(&t);
-            (!lacks).then(|| self.terms.value(t, &mut known, &mut |_| Value::Word(0)).word())
+            (!lacks).then(|| self.terms.word(t, &mut known, &mut |_| Value::Word(0)))
         });
         format!("    the state\n        {}", lines.join("\n        "))
     }

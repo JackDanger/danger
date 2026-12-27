@@ -793,7 +793,7 @@ fn covers(search: &mut Search<'_, '_>, now: &View, kinds: &Kinds, spans: &[Word]
             let (mut said, mut outside) = (0, BTreeSet::new());
             let mut reached = std::mem::take(&mut search.reached);
             let true_there = reached.iter_mut().all(|env| {
-                let mut value = |t: T| search.terms.value(t, env, &mut pick).word();
+                let mut value = |t: T| search.terms.word(t, env, &mut pick);
                 let (from, to) = (value(from), value(to));
                 let mine = holders.iter().map(|(e, pc, l)| (value(*e), value(*pc), value(*l))).filter(|(e, pc, _)| *e == 1 && !away.contains(pc));
                 let (held, other): (Vec<_>, Vec<_>) = mine.partition(|h| (from..to).contains(&h.2));
@@ -979,7 +979,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         let mut pick = Value::zero;
         let points: Vec<Env> = std::mem::take(&mut search.reached);
         for mut env in points {
-            let values: Vec<u64> = seen.asked.iter().map(|(t, _)| search.terms.value(*t, &mut env, &mut pick).word()).collect();
+            let values: Vec<u64> = seen.asked.iter().map(|(t, _)| search.terms.word(*t, &mut env, &mut pick)).collect();
             learn(&mut families, &seen.point(&search.terms, &values, &live));
         }
         families.iter_mut().for_each(|f| f.reached = f.real.len());

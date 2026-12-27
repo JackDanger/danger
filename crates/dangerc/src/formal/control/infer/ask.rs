@@ -120,7 +120,7 @@ impl Search<'_, '_> {
         let mut env = self.terms.environment(&known);
         let mut broken: Vec<(usize, T)> = Vec::new();
         for t in left {
-            if self.terms.value(*t, &mut env, &mut Value::zero).word() == 0 {
+            if self.terms.word(*t, &mut env, &mut Value::zero) == 0 {
                 broken.push((self.terms.size(*t), *t));
             }
         }
