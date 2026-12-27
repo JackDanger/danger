@@ -1614,8 +1614,14 @@ fn a_shared_struct_is_used_only_through_its_atomic_fields() {
 fn an_array_of_locks_remembers_the_element_it_locked() {
     let program = |body: &str| format!("shared ms: [Mutex<u64>; 2] = [0; 2];\nshared m: Mutex<u64> = 0;\nproc p {{ let mut i: usize = 0;\n{body}\n}}");
     let (native_rs, model_rs) = compiles(&program("lock g = ms[i] { i = 1; *g = 2; }"));
-    assert!(native_rs.contains("let __dg_at_1: usize = ( i ) as usize;") && native_rs.contains("__g.ms[__dg_at_1].lock()"), "{native_rs}");
+    assert!(native_rs.contains("let __at_g: usize = ( i ) as usize;") && native_rs.contains("__g.ms[__at_g].lock()"), "{native_rs}");
     assert!(model_rs.contains("0 => { g.m__owner = None; }") && model_rs.contains("1 => { g.ms__owner[lock / 2] = None; }"), "{model_rs}");
+    let (native_rs, _) = compiles(&program("lock g = ms[i] { *g = 1; } lock g = ms[1 - i] { *g = 2; } lock g_2 = ms[i] { *g_2 = 3; }"));
+    for name in ["__at_g", "__at_g_2", "__at_g_2_2"] {
+        assert!(native_rs.contains(&format!("__g.ms[{name}].lock()")), "{name}: {native_rs}");
+    }
+    let (native_rs, _) = compiles(&format!("{}\nproc q {{ lock g = ms[1] {{ *g = 3; }} }}", program("lock g = ms[i] { *g = 1; }")));
+    assert!(!native_rs.contains("__at_g_2"), "{native_rs}");
     rejected_with(&program("lock g = ms { }"), "`ms` is an array of locks: index it");
     rejected_with(&program("lock g = m[0] { }"), "`m` is not an array");
     rejected_with("shared ms: [Mutex<u64>; 2] level 1 = [0; 2];\nproc p { lock a = ms[0] { lock b = ms[1] { } } }", "must have a strictly lower level");

@@ -234,9 +234,6 @@ Where one does not hold yet, the gap is a request below.
 - **Notice that a loop runs at least once.** `moments.rs` follows a `while` as if its condition could
   fail at once, so `examples/paxos.dg` gets steps it does not need: 6,855,668 states, not 4,725,817.
   Done when the count is back.
-- **Name the index of a held lock in a fact.** `lock g = bank[i]` keeps `i` in a local that proofs print as
-  `transfer[a].__dg_at_1`, which says nothing to a reader and changes when a lock is added above it.
-  Done when a fact names it by its guard.
 - **Say which process starves in a fair cycle, and why.** `examples/fairness_probe.dg` breaks `released`
   because the waiter's lock disables `holder` once in each round, but the report only says that the
   program never reaches the goal, which reads as a fault of the checker. Done when it names each process

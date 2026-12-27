@@ -300,6 +300,8 @@ An array of locks has one claim to hold per lock. `lock g = bank[i]` reads `i` o
 lock. The engine names the holder of each lock in an array of up to 8 locks whose length is a literal.
 In a longer one `deadlock` may stay open. A claim reads the data as `bank[0]`, and a lemma asks
 `locked(bank[0])`. `examples/bank.dg` proves transfers between any two accounts.
+In a saved fact, `transfer[a].__at_source` is the index that `lock source = bank[..]` read in process
+`a`. If the process has several locks named `source`, the second is `__at_source_2`.
 
 It refuses these by line: `if let`, dormant processes, unwinding, contracts and a claim over more than
 two processes of a set of unknown size. A refusal proves nothing. For an `exists` over a range

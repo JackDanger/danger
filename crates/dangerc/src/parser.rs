@@ -26,6 +26,8 @@ struct Parser {
     functions: Rc<Functions>,
     /// Every name in the file, which an inlined function's locals must not take.
     names: BTreeSet<String>,
+    /// The locals of this process that hold the index of a lock it takes.
+    lock_indexes: BTreeSet<String>,
     inline: Option<Inline>,
     not_inlined: Vec<Error>,
 }
@@ -699,6 +701,7 @@ impl Parser {
     }
 
     fn proc_header(&mut self, line: u32) -> Result<Proc> {
+        self.lock_indexes.clear();
         let name = self.ident()?;
         let index = self.index_range()?;
         let mut proc = Proc {
@@ -1498,8 +1501,7 @@ impl Parser {
                     let inner = self.balanced()?;
                     let (temps, value) = self.hoister(line).hoist(&inner[1..inner.len() - 1])?;
                     before = temps;
-                    self.fresh += 1;
-                    let at = format!("__dg_at_{}", self.fresh);
+                    let at = self.lock_index(&guard);
                     let mut cast = toks("(", line);
                     cast.extend(value);
                     cast.extend(toks(") as usize", line));
@@ -1746,6 +1748,18 @@ impl Parser {
             }
             Ok(stmts)
         })
+    }
+
+    /// A name after the guard, which a reader meets in proofs. Locks elsewhere do not change it.
+    fn lock_index(&mut self, guard: &str) -> String {
+        let first = format!("__at_{guard}");
+        let mut name = first.clone();
+        let mut nth = 2;
+        while !self.lock_indexes.insert(name.clone()) {
+            name = format!("{first}_{nth}");
+            nth += 1;
+        }
+        name
     }
 
     /// Parses `tokens` in place of this parser's own, sharing its fresh names.
