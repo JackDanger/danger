@@ -893,19 +893,14 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 }
             }
             if out.contains("pub fn encode_to_uri(&self) -> MappedToUri<'_, Self> {") {
-                out = out
-                    .replace(
-                        "            pub fn encode_to_uri(&self) -> MappedToUri<'_, Self> {\n                MappedToUri::from(self)\n            }",
-                        "            pub fn encode_to_uri(&self) -> MappedToUri<'_, $ty_borrowed_iri> {\n                MappedToUri::from(self)\n            }",
-                    )
-                    .replace("<$ty_borrowed_uri>::new(self.as_str()).is_ok()", "true")
-                    .replace("<$ty_borrowed_iri>::new(self.as_str()).is_ok()", "true")
-                    .replace("<$ty_borrowed_uri>::new(s.as_str()).is_ok()", "true");
+                out = out.replace(
+                    "            pub fn encode_to_uri(&self) -> MappedToUri<'_, Self> {\n                MappedToUri::from(self)\n            }",
+                    "            pub fn encode_to_uri(&self) -> MappedToUri<'_, $ty_borrowed_iri> {\n                MappedToUri::from(self)\n            }",
+                );
             }
             if out.contains("RiReferenceComponents::<S>::from(iri.as_ref())")
                 || out.contains("RiReferenceComponents::from(base.as_ref())")
                 || out.contains("fragment.map(AsRef::as_ref)")
-                || out.contains("::<S>::new(buf).is_ok()")
             {
                 out = out
                     .replace(
@@ -919,11 +914,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "fragment.map(AsRef::as_ref)",
                         "match fragment { Some(f) => Some(f.as_str()), None => None }",
-                    )
-                    .replace("RiAbsoluteStr::<S>::new(buf).is_ok()", "true")
-                    .replace("RiStr::<S>::new(buf).is_ok()", "true")
-                    .replace("RiReferenceStr::<S>::new(buf).is_ok()", "true")
-                    .replace("RiRelativeStr::<S>::new(buf).is_ok()", "true");
+                    );
             }
         }
         "litemap" => {
