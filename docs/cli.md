@@ -80,11 +80,14 @@ danger check counter.dg --variant racy
 - `--no-liveness` omits liveness checks. Only use it when that narrower question is intentional.
 - `--no-symmetry` makes the local checker explore every relabeling of [interchangeable processes](explorer.md#interchangeable-processes). The verdict is the same.
 
-For large local searches, Danger keeps recent states in RAM and writes
-older discovery records to a private temporary file. To use a specific
-volume, set `DANGER_STATE_DIR` to an existing directory on that volume.
-`DANGER_STATE_MEMORY_MB` sets the approximate budget for the visited index
-and snapshot cache in MiB (default 256). Liveness graphs, the model,
+For large local searches, Danger keeps the visited states in RAM as long
+as a quarter of the machine, or 1 GiB, would stay free. It asks again each
+time they double, and a limit on the process's control group counts too.
+After that it writes older discovery records to a private temporary file.
+To use a specific volume, set `DANGER_STATE_DIR` to an existing directory
+on it. `DANGER_STATE_MEMORY_MB` sets a fixed approximate budget for the
+visited index and snapshot cache in MiB instead. On Windows, where Danger
+does not read the free memory, the budget is 256. Liveness graphs, the model,
 replay paths and compiler memory are additional. `DANGER_STATE_DISK_MB`
 optionally caps the temporary file in MiB. Set it to 0 to forbid spilling.
 The checker checks for 4 GiB of free space before each batch. If storage

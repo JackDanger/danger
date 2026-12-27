@@ -184,8 +184,10 @@ links become immutable and the oldest blocks go to a temporary file.
 Each bucket keeps three bits per hash in a shared 64-bit mask. A
 missing bit rules out a match before any disk read. Set bits alone
 never qualify a state as visited.
-Each file record uses 33 bytes. Only the two most recent blocks stay
-in RAM alongside the bucket heads and a cache of recent states.
+Each file record uses 41 bytes. The two most recent blocks stay in RAM
+alongside the bucket heads and a cache of recent states. When both are
+full and nothing has spilled, the blocks double if the machine has room,
+as `memory.rs` decides. A record's number never changes.
 
 When an unexpanded state would leave that cache, generated programs
 start sharing repeated values across snapshots. Each row stores the

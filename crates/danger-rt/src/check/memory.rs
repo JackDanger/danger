@@ -1,0 +1,111 @@
+//! How much memory a search may still take without hurting the machine it runs on.
+
+const GIB: u64 = 1 << 30;
+
+/// Whether `more` bytes fit twice over while a quarter of the machine, or 1 GiB, stays free. Searches
+/// that run side by side each ask again before they grow. `false` where the system does not say.
+pub(super) fn has_room_for(more: u64) -> bool {
+    free().is_some_and(|free| fits(more, free))
+}
+
+/// What is free now, and out of how much.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Free {
+    bytes: u64,
+    of: u64,
+}
+
+fn fits(more: u64, free: Free) -> bool {
+    more.saturating_mul(2).saturating_add((free.of / 4).max(GIB)) <= free.bytes
+}
+
+#[cfg(target_os = "linux")]
+fn free() -> Option<Free> {
+    use std::path::Path;
+    let machine = of_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let path = groups.lines().find_map(|l| l.strip_prefix("0::/")).unwrap_or_default();
+    let root = Path::new("/sys/fs/cgroup");
+    let limits = Path::new(path).ancestors().filter_map(|group| of_group(&root.join(group)));
+    limits.chain([machine]).min_by_key(|free| free.bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn free() -> Option<Free> {
+    let said = |command: &str, args: &[&str]| {
+        let out = std::process::Command::new(command).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let of = said("/usr/sbin/sysctl", &["-n", "hw.memsize"])?.trim().parse().ok()?;
+    of_vm_stat(&said("/usr/bin/vm_stat", &[])?, of)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn free() -> Option<Free> {
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn of_meminfo(text: &str) -> Option<Free> {
+    let kib = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_suffix("kB")?.trim().parse::<u64>().ok());
+    Some(Free { bytes: kib("MemAvailable:")? * 1024, of: kib("MemTotal:")? * 1024 })
+}
+
+/// What a control group leaves below its limit. File cache that nothing has used lately is free.
+#[cfg(any(target_os = "linux", test))]
+fn of_group(dir: &std::path::Path) -> Option<Free> {
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+    let of: u64 = read("memory.max")?.trim().parse().ok()?;
+    let used: u64 = read("memory.current")?.trim().parse().ok()?;
+    let cache = read("memory.stat")
+        .and_then(|stat| stat.lines().find_map(|l| l.strip_prefix("inactive_file ")?.parse::<u64>().ok()))
+        .unwrap_or(0);
+    Some(Free { bytes: of.saturating_sub(used.saturating_sub(cache)), of })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn of_vm_stat(text: &str, of: u64) -> Option<Free> {
+    let size: u64 = text.split_once("page size of ")?.1.split(' ').next()?.parse().ok()?;
+    let pages = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.trim().trim_end_matches('.').parse::<u64>().ok());
+    let free = pages("Pages free:")? + pages("Pages inactive:")? + pages("Pages speculative:").unwrap_or(0);
+    Some(Free { bytes: free * size, of })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quarter_of_the_machine_stays_free() {
+        let free = |bytes, of| Free { bytes: bytes * GIB, of: of * GIB };
+        assert!(fits(GIB, free(6, 16)));
+        assert!(!fits(GIB + 1, free(6, 16)));
+        assert!(!fits(1, free(1, 2)), "1 GiB stays free on a small machine");
+        assert!(!fits(u64::MAX, free(6, 16)));
+    }
+
+    #[test]
+    fn each_system_is_read_in_its_own_words() {
+        let linux = "MemTotal:       16384 kB\nMemFree:          100 kB\nMemAvailable:    4096 kB\n";
+        assert_eq!(of_meminfo(linux), Some(Free { bytes: 4096 << 10, of: 16384 << 10 }));
+        assert_eq!(of_meminfo("MemTotal: 5 kB\n"), None);
+        let mac = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      10.\nPages active:    99.\nPages inactive:  20.\nPages speculative:  3.\n";
+        assert_eq!(of_vm_stat(mac, 7), Some(Free { bytes: 33 * 16384, of: 7 }));
+        assert_eq!(of_vm_stat("no such thing", 7), None);
+    }
+
+    #[test]
+    fn a_control_group_counts_its_idle_file_cache_as_free() {
+        let dir = std::env::temp_dir().join(format!("danger-memory-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        write("memory.max", "max\n");
+        write("memory.current", "700\n");
+        assert_eq!(of_group(&dir), None, "no limit");
+        write("memory.max", "1000\n");
+        assert_eq!(of_group(&dir), Some(Free { bytes: 300, of: 1000 }));
+        write("memory.stat", "anon 5\ninactive_file 200\n");
+        assert_eq!(of_group(&dir), Some(Free { bytes: 500, of: 1000 }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

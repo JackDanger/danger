@@ -10,6 +10,7 @@ use std::rc::Rc;
 pub mod audit;
 mod graph;
 mod history;
+mod memory;
 mod symmetry;
 use graph::{Flags, GoalCuts, Graph};
 #[doc(hidden)]
@@ -164,10 +165,13 @@ pub(crate) mod words {
 
     #[inline(never)]
     pub fn slow_storage(states: usize, spilled: usize) {
-        let mibs = std::env::var_os("DANGER_STATE_MEMORY_MB").and_then(|v| v.to_str().and_then(|s| s.parse::<u64>().ok())).unwrap_or(256);
+        let now = match std::env::var("DANGER_STATE_MEMORY_MB") {
+            Ok(mibs) => format!("now {mibs} MiB"),
+            Err(_) => "by default, what leaves a quarter of the machine free".to_owned(),
+        };
         say!("stopped after {states} states, {spilled} of them spilled to the state file");
         say!(
-            "  Re-reading older states from the state file now dominates the run: each\n  new state costs about 19\u{b5}s of disk reading, so finishing would take more than a\n  minute. Raise DANGER_STATE_MEMORY_MB (currently {mibs} MiB) so the visited set stays\n  in memory, shrink the model's bounds, or pass --allow-slow-storage to keep going."
+            "  Re-reading older states from the state file now dominates the run: each\n  new state costs about 19\u{b5}s of disk reading, so finishing would take more than a\n  minute. Raise DANGER_STATE_MEMORY_MB ({now}) so the visited set stays\n  in memory, shrink the model's bounds, or pass --allow-slow-storage to keep going."
         );
     }
 

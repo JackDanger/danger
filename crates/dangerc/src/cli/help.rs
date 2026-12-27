@@ -264,9 +264,9 @@ Exit codes of check and test for models
   3  the checker refuses the program
   4  the input or command line is not valid, or a tool is missing
 
-For large local models, older state records spill to temporary storage.
-DANGER_STATE_DIR chooses the directory. DANGER_STATE_MEMORY_MB sets an
-approximate index and snapshot budget (256 MiB by default).
+For large local models, older state records spill to temporary storage
+once memory runs short. DANGER_STATE_DIR chooses the directory.
+DANGER_STATE_MEMORY_MB sets a fixed index and snapshot budget instead.
 DANGER_STATE_DISK_MB limits scratch space. Use 0 to stop before spilling.
 
 Examples

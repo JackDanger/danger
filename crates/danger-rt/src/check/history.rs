@@ -3,7 +3,7 @@
 //! to older records, so spilled blocks never need to be rewritten.
 //! Matching a hash *always* requires an equality check by the caller.
 
-use super::ROOT;
+use super::{memory, ROOT};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::mem::size_of;
@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 const MIB: usize = 1 << 20;
 const RECORD_BYTES: usize = 41;
+/// Past about 130M states a chain is still below eight links on average with this many.
+const MOST_HEADS: usize = 1 << 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Record {
@@ -121,6 +123,8 @@ pub(super) struct History {
     block: usize,
     buckets: usize,
     snapshot_bytes: usize,
+    /// Asked before the records in memory double. A search with a budget of its own never grows.
+    may_take: fn(u64) -> bool,
     disk: Option<File>,
     graph_bytes: u64,
     rows: Option<SnapshotFile>,
@@ -146,7 +150,7 @@ fn mib(name: &str, default: u64) -> io::Result<u64> {
 /// log takes the remainder rounded down to a power of two.
 fn split_budget(bytes: usize) -> (usize, usize, usize, usize) {
     let per_block = 2 * size_of::<Record>();
-    let buckets = 1usize << (bytes / 32).ilog2().min(24);
+    let buckets = 1usize << (bytes / 32).ilog2().min(MOST_HEADS.ilog2());
     let cache = (bytes / 3).min(32 * MIB);
     let room = bytes - cache - buckets * size_of::<Bucket>();
     let fit = room / per_block;
@@ -177,13 +181,16 @@ impl History {
         let mut history = Self::with_settings(block, directory, limit);
         history.buckets = buckets;
         history.snapshot_bytes = snapshot;
+        if std::env::var_os("DANGER_STATE_MEMORY_MB").is_none() {
+            history.may_take = memory::has_room_for;
+        }
         Ok(history)
     }
 
     pub(super) fn with_settings(block: usize, directory: PathBuf, limit: u64) -> Self {
         Self {
             heads: vec![Bucket::EMPTY; block.min(1024)],
-            previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32,
+            previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32, may_take: |_| false,
             disk: None, graph_bytes: 0, rows: None, rows_disabled: limit == 0, directory, limit, reserve: 4096 * MIB as u64,
         }
     }
@@ -287,12 +294,14 @@ impl History {
             return Err(io::Error::other("state IDs no longer fit the host address width"));
         }
         if self.current.len() == self.block {
-            if !self.previous.is_empty() {
+            if self.previous.is_empty() {
+                std::mem::swap(&mut self.current, &mut self.previous);
+            } else if !self.grow() {
                 self.spill()?;
+                std::mem::swap(&mut self.current, &mut self.previous);
             }
-            std::mem::swap(&mut self.current, &mut self.previous);
         }
-        if self.spilled == 0 && id >= self.heads.len() {
+        if self.spilled == 0 && id >= self.heads.len() && self.heads.len() < self.buckets.max(MOST_HEADS) {
             self.rehash(self.heads.len() * 2)?;
         }
         self.current.try_reserve(1).map_err(io::Error::other)?;
@@ -393,13 +402,30 @@ impl History {
         Ok(start)
     }
 
+    /// Doubles the records kept in memory if the machine has room for them: both blocks become the
+    /// previous one, so no record moves to another number.
+    fn grow(&mut self) -> bool {
+        let block = self.block * 2;
+        if self.spilled > 0 || !(self.may_take)((block * size_of::<Record>()) as u64) {
+            return false;
+        }
+        let mut next = Vec::new();
+        if next.try_reserve_exact(block).is_err() || self.previous.try_reserve_exact(self.current.len()).is_err() {
+            return false;
+        }
+        self.previous.append(&mut self.current);
+        self.current = next;
+        self.block = block;
+        true
+    }
+
     fn spill(&mut self) -> io::Result<()> {
         let bytes = (self.previous.len() as u64).checked_mul(RECORD_BYTES as u64)
             .ok_or_else(|| io::Error::other("state file block too large"))?;
         self.require_space(bytes)?;
         if self.disk.is_none() {
             // One last rehash before the links in old records become immutable.
-            self.rehash(self.buckets)?;
+            self.rehash(self.buckets.max(self.heads.len()))?;
             self.disk = Some(scratch(&self.directory)?);
             eprintln!("danger: storing older states in a temporary file in {}", self.directory.display());
         }
@@ -582,6 +608,29 @@ mod tests {
         }
         log.disk.as_mut().unwrap().set_len(0)?;
         assert!(log.find(0, 0, |id| Ok(id == 0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn records_stay_in_memory_while_there_is_room_and_keep_their_numbers() -> io::Result<()> {
+        for (room, spills) in [(0u64, true), (100, true), (u64::MAX, false)] {
+            let mut log = History::with_test_disk(16, u64::MAX);
+            log.may_take = match room {
+                0 => |_| false,
+                100 => |bytes| bytes <= (64 * size_of::<Record>()) as u64,
+                _ => |_| true,
+            };
+            for id in 0usize..1000 {
+                log.push((id % 9) as u64, id as u64, id.wrapping_sub(1), id % 64, id)?;
+            }
+            assert_eq!(log.spilled > 0, spills, "{room}");
+            assert_eq!(log.len(), 1000);
+            for id in 0usize..1000 {
+                assert_eq!(log.find((id % 9) as u64, id as u64, |found| Ok(found == id))?, Some(id));
+                let node = log.record(id)?;
+                assert_eq!((node.parent, node.choice, node.pid as usize), (id.wrapping_sub(1), id, id % 64));
+            }
+        }
         Ok(())
     }
 
