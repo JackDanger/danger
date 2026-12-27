@@ -323,3 +323,12 @@ Where one does not hold yet, the gap is a request below.
   verdict is matched.
 - **Bounded response.** "retired within k steps of the last release" has no claim form. Done when
   a bounded `leads_to` can be checked and proved.
+- **Keep the proved scope when a model has a `constraint`.** A `constraint N <= 1e6;` in the
+  `model` block makes `check --prove --json` report every claim at `scope=model`, although
+  `danger prove` proves them for every value. Done when the JSON scope is the scope the proof
+  reached, and names the constraint only where the proof used it.
+- **Seed `--generate` with known facts.** A fresh `danger prove` does not rediscover facts that a
+  saved `.proof` has, so regenerating one file's proof fails where replaying it passes. Done when
+  `prove` can start from an existing `.proof` or `--try` facts and keep the ones that still hold.
+- **List reserved names.** `me` is reserved but `danger help language` does not say so; the
+  refusal is the only way to find out. Done when the language page lists every reserved name.
