@@ -274,3 +274,52 @@ Where one does not hold yet, the gap is a request below.
   took 4 when it covered one size. Done when finding takes under 10 s and checking under 1 s.
 - **Prove a whole package.** `danger prove` takes one file, so CI needs a loop to run `--check` on
   every `.proof` in a project.
+- **Say when z3 is older than the one CI uses.** With z3 4.8.12, `gzippy_ring.dg` is proved only
+  with `SLOTS = 2` and a range `exists` only with `K = 3`, where z3 5.5.0 proves both for every
+  value; two `formal::` tests fail and nothing says why. Done when `danger doctor` and `danger
+  prove` name the z3 version and warn below the one `ci.yml` installs.
+- **Prove a large file's claims in parallel.** `GUARD` in `solver.rs` stops a `danger prove` after
+  15 minutes. A file of 115 claims about 108 pure decisions (each one call of a function over free
+  `u64` params) runs out on a loaded 8-core machine, and half the file does too, because each
+  unsettled claim gets a share of one budget and earlier claims are proved again beside later ones.
+  `DANGER_PROVE_GUARD` now raises the guard; done when claims that share no state are proved
+  independently on separate cores.
+- **Prove a claim about pure functions as one query.** `invariant f_decides: spec(f(A, B), A, B);`
+  over free params touches no shared state, so it holds in every run exactly when one bit-vector
+  formula is valid. `danger prove` still proves it by induction over the model's steps, searches
+  for helper facts, and proves it again beside every later claim, so 111 such claims take longer
+  than 15 minutes where z3 answers each in about a second. Done when a claim that reads no shared
+  state, local or `aux` is decided by a single validity query, before any induction.
+- **Check a proof with a second solver.** A proof that a project builds on rests on one z3 build.
+  Done when `danger prove --check --solver cvc5` (or a second z3 version) replays a `.proof` file's
+  queries, and a claim counts as proved only when both say `unsat`.
+- **Record the solver in a `.proof` file.** Two z3 versions give different scopes for the same
+  file, and the file does not say which one proved it. Done when a `.proof` file names the z3
+  version and `--check` warns when the running one differs.
+- **Make claims about another file's functions.** A project that keeps its decisions in one `.dg`
+  file and its claims in another has to paste the functions in front of the claims with a script,
+  and check by hand that the pasted bodies are the ones that ship. Done when a claims file can
+  `use decisions::{f, g};` from another `.dg` file and `check`, `prove` and `.proof` files follow it.
+- **Mutate the bodies of named functions.** `danger audit` leaves comparisons alone, so a project
+  measures its claims with its own mutation script: each comparison, `&&`/`||`, boolean and integer
+  literal of a decision changed once, and every mutant must break a claim. Done when `danger audit
+  --mutate f,g` does this, runs the explorer before the prover so most mutants die in seconds,
+  takes `// equivalent: SITE REASON` lines, and reports killed, survived and equivalent per site.
+- **Destructure tuples in `let`.** `let (a, b): (u64, u64) = ...;` is refused by the prover, which
+  leaves a whole model unproved for one helper. Done when tuple patterns lower like two `let`s.
+- **Prove a finite deterministic loop.** A single process that walks a literal range, such as a
+  truth-table driver `loop { ..; if i == 127 { break; } i = i + 1; }`, is refused as "a loop that
+  can repeat without an interleaving point", although the explorer runs it to the end. Done when
+  such a loop with literal bounds is unrolled or summarized instead of refused.
+- **State a cost budget as one claim.** `budget reads <= c * acked + d;` over ghost counters is
+  what a protocol's performance shape needs. Today it has to be split into linear invariants by
+  hand, because z3 gives up on the nonlinear amortized lemma. Done when a budget form proves
+  amortized bounds over `aux` counters, ideally without the "until the first overflow" scope.
+- **Fold `if VARIANT` inside a process for the prover.** The relation folds variant branches only
+  in some positions, so a candidate design written as a variant must act through function values.
+  Done when any `if variant` in a process body selects one side in the proof.
+- **Match every broken claim in `expect`.** `expect [v] => violates a, b;` checks only the first
+  failure, so a design comparison needs `danger check` per claim. Done when each named claim's
+  verdict is matched.
+- **Bounded response.** "retired within k steps of the last release" has no claim form. Done when
+  a bounded `leads_to` can be checked and proved.
