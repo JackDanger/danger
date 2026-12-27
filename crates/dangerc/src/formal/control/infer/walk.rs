@@ -7,7 +7,7 @@ use super::super::eval::{Reading, State};
 use super::super::facts::{reads, unknown, view, Row, View};
 use super::super::solver::Halt;
 use super::super::steps::Transition;
-use super::super::term::{Env, Known, Memo, Scalar, Sort, Value, T};
+use super::super::term::{Env, Known, Memo, Numbered, Scalar, Sort, Value, T};
 use super::{messages, words, Failure, Keys, Search};
 
 const LENGTH: usize = 240;
@@ -140,7 +140,7 @@ impl Search<'_, '_> {
             if ended || system.shape.iter().any(|t| terms.word(*t, &mut memo, &mut |s| dice.pick(s)) == 0) {
                 continue;
             }
-            let mut seen: HashSet<Vec<Option<Value>>> = HashSet::new();
+            let mut seen: HashSet<Vec<Option<Value>>, Numbered> = HashSet::default();
             let most = steps * (round + 1) / ROUNDS;
             while taken < most {
                 taken += 1;

@@ -792,7 +792,8 @@ impl std::hash::Hasher for ByNumber {
     }
 }
 
-type Numbered = std::hash::BuildHasherDefault<ByNumber>;
+/// Hashes what the prover makes itself, which nobody chooses in order to collide.
+pub type Numbered = std::hash::BuildHasherDefault<ByNumber>;
 /// Terms, in no order.
 pub type Set = HashSet<T, Numbered>;
 /// Something for each of some terms.

@@ -8,12 +8,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
 
 use super::super::cover::{positions, Cover, LONG};
 use super::super::facts::{choices, view, Arith, Atom, Cells, Fact, Leaves, Order, Shape, View, Who, Word};
 use super::super::solver::{number, Halt, Solver, Verdict};
 use super::super::steps::System;
-use super::super::term::{Env, Set, Terms, Value, T};
+use super::super::term::{Known as _, Memo, Numbered, Set, Terms, Value, T};
 use super::plain::spans;
 use super::relevance::{Kinds, Live};
 use super::{all_instances, shown, Case, Search, PAIRED, WORKERS};
@@ -264,7 +265,7 @@ struct Family {
     real: Vec<Bits>,
     /// How many of those a run reaches. The rest are allowed only for want of a cheap clause.
     reached: usize,
-    seen: HashSet<Bits>,
+    seen: HashSet<Bits, Numbered>,
     /// The rows that ruled out some clause: those most likely to rule out the next.
     telling: Vec<usize>,
 }
@@ -512,12 +513,13 @@ impl Family {
         Some(Bits { holds: holds.into(), known: known.into() })
     }
 
+    fn cells(&self, point: &Point) -> Vec<u64> {
+        self.cell.map_or_else(|| vec![0], |array| point.arrays[array].1.keys().copied().collect())
+    }
+
     /// The point as every choice of processes and cell sees it.
     fn sights(&self, point: &Point) -> Vec<Bits> {
-        let cells: Vec<u64> = match self.cell {
-            None => vec![0],
-            Some(array) => point.arrays[array].1.keys().copied().collect(),
-        };
+        let cells = self.cells(point);
         let mut out: Vec<Bits> = Vec::new();
         for picked in &self.picks {
             for cell in &cells {
@@ -529,6 +531,57 @@ impl Family {
             }
         }
         out
+    }
+
+    /// The words of a state that some atom depends on.
+    fn sources(&self) -> Vec<Read> {
+        let mut used = vec![false; self.reads.len()];
+        for test in &self.tests {
+            match *test {
+                Test::Here(..) => {}
+                Test::Is(w) => used[w] = true,
+                Test::Compare(_, a, b) => (used[a], used[b]) = (true, true),
+            }
+        }
+        for k in (0..used.len()).rev() {
+            if let (true, Read::Op(_, a, b)) = (used[k], self.reads[k]) {
+                (used[a], used[b]) = (true, true);
+            }
+        }
+        let own = |k: &usize| used[*k] && !matches!(self.reads[*k], Read::Number(_) | Read::Op(..));
+        (0..used.len()).filter(own).map(|k| self.reads[k]).collect()
+    }
+
+    /// Adds what is seen at `points` to the states that every clause must allow. Many points differ
+    /// only in words that no atom here depends on, so each choice of the others is looked at once.
+    fn learn(&mut self, points: &[Point]) {
+        let sources = self.sources();
+        let mut met: HashSet<Vec<Option<u64>>, Numbered> = HashSet::default();
+        let mut key = Vec::new();
+        for point in points {
+            let cells = self.cells(point);
+            for picked in &self.picks {
+                let Some(slots) = picked.iter().map(|k| point.slots[*k].as_ref()).collect::<Option<Vec<&Spot>>>() else { continue };
+                for cell in &cells {
+                    key.clear();
+                    key.extend(slots.iter().map(|s| s.0));
+                    key.extend(sources.iter().map(|read| match *read {
+                        Read::Global(k) => point.globals[k],
+                        Read::Local(role, k) => slots[role].1[k],
+                        Read::Element(k) => point.arrays[k].1.get(cell).copied(),
+                        Read::Cell | Read::Number(_) | Read::Op(..) => Some(*cell),
+                    }));
+                    if met.contains(&key) {
+                        continue;
+                    }
+                    met.insert(key.clone());
+                    let Some(sight) = self.bits(point, picked, *cell) else { continue };
+                    if self.seen.insert(sight.clone()) {
+                        self.real.push(sight);
+                    }
+                }
+            }
+        }
     }
 
     fn denied(&self, cube: &Cube, sight: &Bits) -> bool {
@@ -976,13 +1029,24 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             scopes.into_iter().map(|(who, cell)| Family::new(system, &vocabulary, who, cell, &linked)).filter(|f| !f.picks.is_empty()).collect();
         let at: Vec<T> = (0..SEEN).map(|k| search.terms.bv(64, k)).collect();
         let seen = layout(&mut search.terms, system, &now, &now, &at);
-        let mut pick = Value::zero;
-        let points: Vec<Env> = std::mem::take(&mut search.reached);
-        for mut env in points {
-            let values: Vec<u64> = seen.asked.iter().map(|(t, _)| search.terms.word(*t, &mut env, &mut pick)).collect();
-            learn(&mut families, &seen.point(&search.terms, &values, &live));
-        }
-        families.iter_mut().for_each(|f| f.reached = f.real.len());
+        let mut memo = Memo::new(search.terms.len());
+        let points = std::mem::take(&mut search.reached).into_iter().map(|env| {
+            memo.clear();
+            env.into_iter().for_each(|(t, v)| memo.put(t, v));
+            let values: Vec<u64> = seen.asked.iter().map(|(t, _)| search.terms.word(*t, &mut memo, &mut Value::zero)).collect();
+            seen.point(&search.terms, &values, &live)
+        });
+        let points: Vec<Point> = points.collect();
+        let left = Mutex::new(families.iter_mut());
+        std::thread::scope(|scope| {
+            for _ in 0..std::thread::available_parallelism().map_or(1, usize::from).min(BATCH) {
+                scope.spawn(|| loop {
+                    let Some(family) = left.lock().unwrap().next() else { return };
+                    family.learn(&points);
+                    family.reached = family.real.len();
+                });
+            }
+        });
         let claims = (0..search.goals.len()).filter(|g| !search.goals[*g].helper && proving[*g]).collect();
         Ok(Directed {
             claims,
@@ -1562,16 +1626,5 @@ fn plus(a: &Word, b: &Word) -> Word {
     match (a, b) {
         (Word::Number(a), Word::Number(b)) => Word::Number(a.wrapping_add(*b)),
         _ => Word::Op(Arith::Plus, Box::new(a.clone()), Box::new(b.clone())),
-    }
-}
-
-/// Adds what is seen at `point` to the states that every clause must allow.
-fn learn(families: &mut [Family], point: &Point) {
-    for family in families {
-        for sight in family.sights(point) {
-            if family.seen.insert(sight.clone()) {
-                family.real.push(sight);
-            }
-        }
     }
 }
