@@ -1032,19 +1032,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "        impl<S: crate::spec::Spec> AsRef<str> for $ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                &self.inner\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<$ty<S>> for $ty<S> {",
                         "        impl<S: crate::spec::Spec> AsRef<str> for $ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                unsafe { core::str::from_utf8_unchecked(&self.inner) }\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<str> for &$ty<S> {\n            #[inline]\n            fn as_ref(&self) -> &str {\n                self.as_str()\n            }\n        }\n\n        impl<S: crate::spec::Spec> AsRef<$ty<S>> for $ty<S> {",
-                    )
-                    .replace(
-                        "        impl<'a, S: crate::spec::Spec> From<$ty<S>> for alloc::borrow::Cow<'a, $slice<S>> {\n            #[inline]\n            fn from(s: $ty<S>) -> alloc::borrow::Cow<'a, $slice<S>> {\n                alloc::borrow::Cow::Owned(s)\n            }\n        }",
-                        "",
-                    )
-                    .replace("        impl_cmp2_as_str!(&$slice<S>, alloc::borrow::Cow<'_, $slice<T>>);", "")
-                    .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $slice<S>>, $ty<T>);", "")
-                    .replace("        impl_cmp2_as_str!($from_slice<S>, alloc::borrow::Cow<'_, $to_slice<T>>);", "")
-                    .replace("        impl_cmp2_as_str!(&$from_slice<S>, alloc::borrow::Cow<'_, $to_slice<T>>);", "")
-                    .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $from_slice<S>>, $to_slice<T>);", "")
-                    .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $from_slice<S>>, &$to_slice<T>);", "")
-                    .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $from_slice<S>>, $to_owned<T>);", "")
-                    .replace("        impl_cmp2_as_str!($from_owned<S>, alloc::borrow::Cow<'_, $to_slice<T>>);", "");
+                    );
             }
             if out.contains("pub fn mask_password(&self) -> PasswordMasked<'_, Self> {") {
                 for ty in ["RiAbsoluteStr", "RiStr", "RiReferenceStr", "RiRelativeStr"] {
