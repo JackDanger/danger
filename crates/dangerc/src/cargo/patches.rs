@@ -1165,10 +1165,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "",
                     )
                     .replace(
-                        "AsRef::<$from_slice<S>>::as_ref(self).as_ref()",
-                        "unsafe { $to_slice::<S>::new_maybe_unchecked(self.as_str()) }",
-                    )
-                    .replace(
                         "            pub fn as_slice(&self) -> &$slice<S> {\n                self.as_ref()\n            }",
                         "            pub fn as_slice(&self) -> &$slice<S> {\n                unsafe { $slice::<S>::new_maybe_unchecked(&self.inner) }\n            }",
                     )
@@ -1183,10 +1179,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "            fn deref(&self) -> &$slice<S> {\n                self.as_ref()\n            }",
                         "            fn deref(&self) -> &$slice<S> {\n                self.as_slice()\n            }",
-                    )
-                    .replace(
-                        "            fn from(s: &'a $from_slice<S>) -> &'a $to_slice<S> {\n                s.as_ref()\n            }",
-                        "            fn from(s: &'a $from_slice<S>) -> &'a $to_slice<S> {\n                unsafe { $to_slice::<S>::new_maybe_unchecked(s.as_str()) }\n            }",
                     )
                     .replace("        impl_cmp2_as_str!(&$slice<S>, alloc::borrow::Cow<'_, $slice<T>>);", "")
                     .replace("        impl_cmp2_as_str!(alloc::borrow::Cow<'_, $slice<S>>, $ty<T>);", "")
@@ -1218,33 +1210,12 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("<$ty_borrowed_iri>::new(self.as_str()).is_ok()", "true")
                     .replace("<$ty_borrowed_uri>::new(s.as_str()).is_ok()", "true");
             }
-            if out.contains("AsRef::<$borrowed_uri>::as_ref(self).as_ref()") {
-                out = out.replace(
-                    "AsRef::<$borrowed_uri>::as_ref(self).as_ref()",
-                    "unsafe { <$borrowed_iri>::new_maybe_unchecked(self.as_str()) }",
-                );
-            }
-            if out.contains("AuthorityComponents::from_iri(self.as_ref())")
-                || out.contains("password_range_to_hide(self.as_ref())")
-                || out.contains("password_range_to_hide(self.as_slice().as_ref())")
-                || out.contains("RiReferenceComponents::<S>::from(iri.as_ref())")
+            if out.contains("RiReferenceComponents::<S>::from(iri.as_ref())")
                 || out.contains("RiReferenceComponents::from(base.as_ref())")
-                || out.contains("FixedBaseResolver::new(base).resolve(self.as_ref())")
                 || out.contains("fragment.map(AsRef::as_ref)")
-                || out.contains("::<S>::new(buf).is_ok()") {
+                || out.contains("::<S>::new(buf).is_ok()")
+            {
                 out = out
-                    .replace(
-                        "AuthorityComponents::from_iri(self.as_ref())",
-                        "AuthorityComponents::from_iri(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
-                    )
-                    .replace(
-                        "password_range_to_hide(self.as_ref())",
-                        "password_range_to_hide(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
-                    )
-                    .replace(
-                        "password_range_to_hide(self.as_slice().as_ref())",
-                        "password_range_to_hide(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
-                    )
                     .replace(
                         "RiReferenceComponents::<S>::from(iri.as_ref())",
                         "RiReferenceComponents::<S>::from(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(iri.as_str()) })",
@@ -1252,10 +1223,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "RiReferenceComponents::from(base.as_ref())",
                         "RiReferenceComponents::from(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(base.as_str()) })",
-                    )
-                    .replace(
-                        "FixedBaseResolver::new(base).resolve(self.as_ref())",
-                        "FixedBaseResolver::new(base).resolve(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
                     )
                     .replace(
                         "fragment.map(AsRef::as_ref)",
