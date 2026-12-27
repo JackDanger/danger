@@ -38,7 +38,10 @@ const SHORT: usize = 3;
 /// Goes through the cases of a few clauses, and simplifies each case.
 const SPLIT: &str = "(check-sat-using (then simplify propagate-values solve-eqs (repeat (then split-clause simplify propagate-values solve-eqs) 4) smt))";
 const SMT: &str = "(check-sat-using smt)";
-const BIT_BLAST: &str = "(check-sat-using (then simplify propagate-values solve-eqs simplify bit-blast sat))";
+/// Reads of an array at literal places after stores and `ite`s are expanded before anything else: a
+/// step function over long fixed arrays unrolls into exactly those, and without the expansion z3
+/// blasts every whole array.
+const BIT_BLAST: &str = "(check-sat-using (then (using-params simplify :expand_select_store true :expand_select_ite true) propagate-values solve-eqs (using-params simplify :expand_select_store true :expand_select_ite true) bit-blast sat))";
 const INTEGERS: &str = "integers";
 /// What it may take to try a model of the integers on the words.
 const TRIAL: u64 = 300_000;
