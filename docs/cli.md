@@ -101,6 +101,8 @@ resorting to that flag.
 
 `danger prove FILE.dg` proves every invariant, lemma and transition by induction and saves the facts it needs in `FILE.proof`. `--try 'FACT'` tests a suggestion, `--check` asks only whether the saved proof is current, `--fresh` starts over and `--json` prints one object. It exits 0 when every claim is settled, 1 when a real run breaks one, 2 when a claim or fact is not proved or a proof rests on something open such as `overflow`, 3 on a refusal and 4 on invalid input. With `--check` it exits 0 when the file is current, even if a claim stays open. See [saved facts](formal-induction.md#saved-facts).
 
+A proof gives up after 15 minutes of wall-clock time and reports the claim undecided. The work limit, not the clock, decides every verdict, so on a slow or busy machine `DANGER_PROVE_GUARD=SECONDS` lets the same proof finish.
+
 ### Model modules in a Rust package
 
 Start with `danger`. It inspects the current package without invoking Cargo or contacting a host. An otherwise ordinary Rust file saved as `.dg` does not count as a model. A virtual workspace has no root package. Run `danger` inside a member or select a package with `-p NAME`.

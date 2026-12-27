@@ -31,7 +31,7 @@ use self::beside::{Answer, Answers};
 use self::eval::Kind;
 use self::infer::{Goal, Offers, Overflow, Plan, Say, Source};
 use self::saved::{command, Book, ByClaim, Fact, Seeds, MOST_FACTS};
-use self::solver::{Halt, Meter, GUARD, SPENT};
+use self::solver::{Halt, Meter, SPENT};
 use self::steps::Setup;
 use self::term::Terms;
 use super::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
@@ -408,7 +408,7 @@ struct Attempts<'t, 'j> {
 
 impl<'t, 'j> Attempts<'t, 'j> {
     fn new(job: &'t Job<'j>) -> Result<Self, Halt> {
-        let guard = Instant::now() + GUARD;
+        let guard = Instant::now() + solver::hang_guard();
         solver::Solver::probe(guard)?;
         let program = job.program;
         let tokens = sources(program);

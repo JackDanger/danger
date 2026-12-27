@@ -47,6 +47,12 @@ const TRIAL: u64 = 300_000;
 /// may come of it, never a verdict.
 pub const GUARD: Duration = Duration::from_secs(900);
 
+/// [`GUARD`], or the seconds in `DANGER_PROVE_GUARD` for a machine too slow or busy for it. The
+/// work limit still decides every verdict, so a longer guard only lets the same answer arrive.
+pub fn hang_guard() -> Duration {
+    std::env::var("DANGER_PROVE_GUARD").ok().and_then(|s| s.trim().parse().ok()).filter(|&n: &u64| n > 0).map_or(GUARD, Duration::from_secs)
+}
+
 pub const SPENT: &str = "the search for helper facts spent its work limit";
 
 /// Why a search ended without an answer.
@@ -75,8 +81,8 @@ impl std::fmt::Display for Halt {
         match self {
             Halt::Clock => write!(
                 f,
-                "undecided: time ran out on this machine after {} minutes, before the search spent its work. A faster or less busy machine may decide it",
-                GUARD.as_secs() / 60
+                "undecided: time ran out on this machine after {} minutes, before the search spent its work. A faster or less busy machine may decide it, or a longer DANGER_PROVE_GUARD (in seconds)",
+                hang_guard().as_secs() / 60
             ),
             Halt::Work => write!(f, "cannot prove: {SPENT}"),
             Halt::Failed(reason) => write!(f, "cannot prove: {reason}"),
@@ -152,7 +158,7 @@ pub enum Ask {
 impl Solver {
     pub fn start(guard: Instant) -> Result<Self, Halt> {
         let mut child = Command::new("z3")
-            .args(["-in", "-smt2", &format!("-T:{}", GUARD.as_secs()), "-memory:1500"])
+            .args(["-in", "-smt2", &format!("-T:{}", hang_guard().as_secs()), "-memory:1500"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
