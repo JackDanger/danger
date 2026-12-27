@@ -56,7 +56,8 @@ chmod +x "$rattle" "$mir_llvm/library.sh"
   [[ $rattle_lib == "$MIR_CACHE"/*/release-rattle-o3-x86_64 ]]
   [[ ${named[0]} == "core=$rattle_lib/core/core.rti" ]]
   for crate in core std; do
-    for ext in rti rtc rtg rts; do [[ -s $rattle_lib/$crate/$crate.$ext ]]; done
+    # An O3 or ARM64 build reads the library's bodies as well as its x86-64 code.
+    for ext in rti rtc rtb rtg rts; do [[ -s $rattle_lib/$crate/$crate.$ext ]]; done
   done
   [[ $(grep -c '^object -O3 .*--no-debug-assertions' "$rattle.steps") == 7 ]]
   [[ ${#lib_flags[@]} == 14 && ${#target_flags[@]} == 0 ]]

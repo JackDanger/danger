@@ -136,7 +136,6 @@ if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
         "$rattle" bodies "${flags[@]}" --output "$tmp/$c/$c.rtb" "$lib_root"
         "$rattle" export "${flags[@]}" --output "$tmp/$c/$c.rtg" "$tmp/$c/$c.rtb"
         "$rattle" object ${opt_flags[@]+"${opt_flags[@]}"} "${flags[@]}" --output "$tmp/$c/$c.rts" "$tmp/$c/$c.rtb" ${exports[@]+"${exports[@]}"}
-        rm -f "$tmp/$c/$c.rtb"
       done
       if mv -T "$tmp" "$rattle_lib" 2>/dev/null; then
         :
