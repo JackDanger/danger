@@ -322,7 +322,7 @@ fn spilled_read_budget_refuses_the_check_until_it_is_allowed() {
             max_states: 24,
             check_liveness: false,
             allow_slow_storage: allow,
-            slow_storage_records: 3,
+            slow_storage: |_, _| true,
             ..Default::default()
         };
         let history = History::with_test_disk(4, u64::MAX);
@@ -332,6 +332,14 @@ fn spilled_read_budget_refuses_the_check_until_it_is_allowed() {
     assert!(matches!(spill, Verdict::SlowStorage), "{spill:?}");
     let full = run(true).expect("the allowed check finishes");
     assert!(matches!(full, Verdict::Pass), "{full:?}");
+}
+
+#[test]
+fn only_reads_that_took_over_a_minute_and_most_of_the_time_stop_a_search() {
+    let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds)).expect("the machine has been up for longer");
+    assert!(reads_dominate(Duration::from_secs(61), ago(100)));
+    assert!(!reads_dominate(Duration::from_secs(61), ago(130)));
+    assert!(!reads_dominate(Duration::from_secs(59), ago(60)));
 }
 
 #[test]

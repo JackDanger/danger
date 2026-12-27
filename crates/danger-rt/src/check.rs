@@ -22,7 +22,7 @@ use history::History;
 use symmetry::Symmetry;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::claims::{Answers, Claim, Growing, Kind, Scope, Status as Answer, ANSWERS};
 use crate::oracle::{Oracle, StepLimit, STEP_FUEL};
@@ -52,7 +52,7 @@ fn tell(line: std::fmt::Arguments<'_>) {
 
 /// The words of a report, which are the same for every model.
 pub(crate) mod words {
-    use super::{evidence, tell, STEP_FUEL};
+    use super::{evidence, tell, Duration, STEP_FUEL};
 
     #[inline(never)]
     pub fn listed(names: &[String]) -> String {
@@ -164,15 +164,11 @@ pub(crate) mod words {
     }
 
     #[inline(never)]
-    pub fn slow_storage(states: usize, spilled: usize) {
-        let now = match std::env::var("DANGER_STATE_MEMORY_MB") {
-            Ok(mibs) => format!("now {mibs} MiB"),
-            Err(_) => "by default, what leaves a quarter of the machine free".to_owned(),
-        };
-        say!("stopped after {states} states, {spilled} of them spilled to the state file");
-        say!(
-            "  Re-reading older states from the state file now dominates the run: each\n  new state costs about 19\u{b5}s of disk reading, so finishing would take more than a\n  minute. Raise DANGER_STATE_MEMORY_MB ({now}) so the visited set stays\n  in memory, shrink the model's bounds, or pass --allow-slow-storage to keep going."
-        );
+    pub fn slow_storage(states: usize, spilled: usize, reading: Duration) {
+        say!("stopped after {states} states, {spilled} of them only on disk");
+        say!("  Reading those back has taken {} s, more than half of the time so far. Lower the values in the", reading.as_secs());
+        say!("  model's bounds, give the search more memory with DANGER_STATE_MEMORY_MB, or pass");
+        say!("  --allow-slow-storage to go on.");
     }
 
     #[inline(never)]
@@ -636,16 +632,17 @@ pub struct Options {
     pub trace: Option<PathBuf>,
     /// `--allow-slow-storage`: keep exploring once older states are gone from memory.
     pub allow_slow_storage: bool,
-    /// The storage check refuses at this many spilled records unless allowed above.
-    pub slow_storage_records: usize,
+    /// Whether to stop, from the time spent on reading states back and when the search began.
+    pub slow_storage: fn(Duration, Instant) -> bool,
     /// `--first-failure`: end the search at the first claim that breaks.
     pub first_failure: bool,
 }
 
-/// Spilled records are read back at a measured ~19µs each on the pg-lock
-/// models (12.4M spilled cost ~236s of reads); 3M therefore marks about a
-/// minute of state-file reading, past which the check is disk-bound.
-pub const SPILL_MINUTE_RECORDS: usize = 3_000_000;
+/// Whether reading older states back from disk has taken over a minute and most of the time since
+/// `begun`. One read costs far more on some machines than on others, so it is measured.
+fn reads_dominate(reading: Duration, begun: Instant) -> bool {
+    reading > Duration::from_secs(60) && reading * 2 > begun.elapsed()
+}
 
 impl Default for Options {
     fn default() -> Self {
@@ -655,7 +652,7 @@ impl Default for Options {
             symmetry: true,
             trace: None,
             allow_slow_storage: false,
-            slow_storage_records: SPILL_MINUTE_RECORDS,
+            slow_storage: reads_dominate,
             first_failure: false,
         }
     }
@@ -932,9 +929,9 @@ fn conclude(verdict: &Verdict, why: Option<String>, started: Instant) -> ! {
             "No verdict. Check for a long local loop or reduce the work between interleaving points.",
         ),
         Verdict::SlowStorage => (
-            "INCOMPLETE, spilled-state reads would exceed a minute",
+            "INCOMPLETE, reading older states back from disk took most of the time",
             2,
-            "No verdict. The state file holds more spilled records than the checker will re-read by default. Raise DANGER_STATE_MEMORY_MB, shrink the model's bounds, or pass --allow-slow-storage.",
+            "No verdict. Raise DANGER_STATE_MEMORY_MB, shrink the model's bounds, or pass --allow-slow-storage.",
         ),
         Verdict::Storage => (
             "INCOMPLETE, state storage unavailable",
@@ -994,7 +991,7 @@ fn settle(
             "shorten or bound the local loop at the line the search names above".to_owned(),
         ),
         Verdict::SlowStorage => (
-            format!("the search stopped after {states} states, where reading older ones back from disk would take over a minute"),
+            format!("the search stopped after {states} states, when reading older ones back from disk had taken over a minute and most of the time"),
             "lower the values in the `model { .. }` block, or check again with --allow-slow-storage".to_owned(),
         ),
         Verdict::Storage => (
@@ -1530,6 +1527,7 @@ impl<M: Model> Explorer<M> {
         }
 
         self.remember(init, 0)?;
+        let begun = Instant::now();
         let mut cursor = 0;
         let mut transitions: u64 = 0;
         let mut cut = 0;
@@ -1639,9 +1637,10 @@ impl<M: Model> Explorer<M> {
                     if known.is_none() {
                         self.remember(next, cursor)?;
                         if !options.allow_slow_storage
-                            && self.history.spilled_records() >= options.slow_storage_records
+                            && self.history.spilled_records() > 0
+                            && (options.slow_storage)(self.history.reading(), begun)
                         {
-                            words::slow_storage(self.history.len(), self.history.spilled_records());
+                            words::slow_storage(self.history.len(), self.history.spilled_records(), self.history.reading());
                             return Ok(Verdict::SlowStorage);
                         }
                     }

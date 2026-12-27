@@ -93,12 +93,10 @@ optionally caps the temporary file in MiB. Set it to 0 to forbid spilling.
 The checker checks for 4 GiB of free space before each batch. If storage
 is unavailable it returns `INCOMPLETE`. See [state storage](explorer.md#local-state-storage).
 
-Once three million records have spilled, a search is disk-bound: each new
-state then costs on the order of 19µs of state-file reading, so finishing
-would take more than a minute. The checker stops there with `INCOMPLETE`
-and a nonzero exit unless you pass `--allow-slow-storage`. Raise
-`DANGER_STATE_MEMORY_MB` to keep more of the visited set in memory before
-resorting to that flag.
+A search that has to read older states back from disk can become slow. The
+checker measures that. Once those reads have taken over a minute and more
+than half of the time so far, it stops with `INCOMPLETE` and a nonzero
+exit. `--allow-slow-storage` makes it go on.
 
 ### Prove a model
 

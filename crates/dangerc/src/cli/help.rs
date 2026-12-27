@@ -246,9 +246,9 @@ Model options
   --no-liveness     Skip liveness checks for a model
   --no-symmetry     Explore every relabeling of interchangeable processes (local)
   --allow-slow-storage
-                    Explore past 3M disk-spilled records. Below that
-                    budget the checker stops instead of spending a
-                    minute or more re-reading older states.
+                    Go on when reading older states back from disk has
+                    taken over a minute and most of the time. The
+                    checker stops there otherwise.
   --json            Emit one result for a model, Cargo or standalone type check
   -v, --verbose     Show compiler timings
 
@@ -315,7 +315,7 @@ Model options
   --no-liveness     Skip liveness checks for a model
   --no-symmetry     Explore every relabeling of interchangeable processes (local)
   --allow-slow-storage
-                    Explore past the default limit of disk-spilled reads.
+                    Go on when reading states back from disk takes most of the time
   --json            Emit one JSON object with all results and counts
   -v, --verbose     Show compiler and test timings
 

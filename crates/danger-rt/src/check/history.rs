@@ -4,10 +4,12 @@
 //! Matching a hash *always* requires an equality check by the caller.
 
 use super::{memory, ROOT};
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const MIB: usize = 1 << 20;
 const RECORD_BYTES: usize = 41;
@@ -125,6 +127,8 @@ pub(super) struct History {
     snapshot_bytes: usize,
     /// Asked before the records in memory double. A search with a budget of its own never grows.
     may_take: fn(u64) -> bool,
+    /// The time spent on reading states back from disk.
+    reading: Cell<Duration>,
     disk: Option<File>,
     graph_bytes: u64,
     rows: Option<SnapshotFile>,
@@ -190,7 +194,7 @@ impl History {
     pub(super) fn with_settings(block: usize, directory: PathBuf, limit: u64) -> Self {
         Self {
             heads: vec![Bucket::EMPTY; block.min(1024)],
-            previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32, may_take: |_| false,
+            previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32, may_take: |_| false, reading: Cell::default(),
             disk: None, graph_bytes: 0, rows: None, rows_disabled: limit == 0, directory, limit, reserve: 4096 * MIB as u64,
         }
     }
@@ -227,12 +231,23 @@ impl History {
         self.read_cold(id)
     }
 
+    pub fn reading(&self) -> Duration {
+        self.reading.get()
+    }
+
+    fn timed<T>(&self, read: impl FnOnce() -> T) -> T {
+        let begun = Instant::now();
+        let out = read();
+        self.reading.set(self.reading.get() + begun.elapsed());
+        out
+    }
+
     #[inline(never)]
     fn read_cold(&self, id: usize) -> io::Result<Record> {
         let file = self.disk.as_ref().expect("spilled states have a backing file");
         let mut bytes = [0u8; RECORD_BYTES];
         let offset = id as u64 * RECORD_BYTES as u64;
-        read_at(file, &mut bytes, offset)?;
+        self.timed(|| read_at(file, &mut bytes, offset))?;
         let record = Record::decode(&bytes);
         if (record.link != ROOT && record.link >= id)
             || (id == 0 && record.parent != ROOT)
@@ -365,7 +380,8 @@ impl History {
     }
 
     pub fn archived_row(&self, id: usize) -> Option<Vec<u16>> {
-        self.rows.as_ref()?.read(id)
+        let rows = self.rows.as_ref()?;
+        self.timed(|| rows.read(id))
     }
 
     // Discovery records and liveness edges are necessary for a verdict.
