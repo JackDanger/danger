@@ -392,6 +392,16 @@ constants, so it never excludes just the one value of a counterexample. Each
 command adds one fact, and after six there are no more suggestions. When
 `next:` ends in `--try 'FACT'`, the reason has to come from you.
 
+Two shapes write `it holds, but does not complete the proof` and deserve a
+second look before they join a claim set. A suggestion is read against the
+default model only. A broken `variant`'s run can violate it earlier than it
+violates the claim the variant's own `expect` line names, so the case then
+matches nothing: check every variant run before lifting the fact to an
+`invariant`. And a suggestion that the runs tried cannot contradict may still
+be false at runs that nothing here tries - one that reads a counter the model
+drives across many rounds reads its own loop, not its bound. Measure both
+before the fact becomes a claim.
+
 A fact that a reader should see belongs in the source as a `lemma`. A `lemma`
 is explored by the checker too, so it cannot use the forms in the table above.
 

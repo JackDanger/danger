@@ -77,6 +77,14 @@ source, where a review sees it.
 An acceptance speaks for the default case, where it must still be needed. A run of a `variant` or a
 named `model` never calls it stale, and `--spec` does not read it.
 
+"Needed" is per engine. A claim whose `checked` search the default `check` run settles may still sit
+open under `--prove` (a scalar induction whose step relation wraps unbounded arithmetic does not
+prove `overflow`, however far the search is from reaching it). An acceptance of such a claim errors
+the plain check as stale, because the claim is settled there; the proof that needs it records the
+open clause in its `given` and a `.proof` file says it, and the acceptance goes where the gap actually
+is. Where an acceptance is wanted for the prove tier alone, name it only in what the proof itself
+cites, so no run of another tier is asked to need it.
+
 `danger audit` reads two more ids: a break that no claim notices, and a `variant` that no `expect`
 line runs. See [Auditing claims](audit.md#accepting-a-gap).
 
