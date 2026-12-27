@@ -61,12 +61,14 @@ line number, so it survives edits elsewhere in the file.
 - **unread**: shared state gets values it never had, or a process stands at a label or finishes with
   shared state it never had there. No process reads the difference, but a claim can. This is a gap.
 - **fewer**: nothing new happens, but some ends of the program are out of reach, as when a message is
-  not sent and the program may lose it anyway. No claim about every run can notice this. Make the end
-  certain and claim it with a `property`, or accept the break.
+  not sent and the program may lose it anyway. In a program that never ends, a shared value or a
+  label counts too if no run reaches it any more, or if a run can come to where it is out of reach
+  for good. No claim about every run can notice this. Make what is lost certain and claim it with a
+  `property`, or accept the break.
 - **unreceived**: only messages that nobody receives differ. No claim can name them.
 - **undecided**: the search stopped at its bound. The break is never counted as noticed.
-- **refused**: the checker gives the broken program no pass, because its weak accesses race or a
-  `leads_to` is never triggered.
+- **refused**: the checker gives the broken program no pass, because its weak accesses race, a
+  `leads_to` is never triggered or a process goes around forever between two steps.
 - **same**: the broken program shows nothing that the original does not.
 - **never run**: the model never reaches the statement, so no claim is tested on it.
 
@@ -88,6 +90,8 @@ A break is unnoticed only if the broken program does at least one of these:
 - The run ends with shared or `aux` state, or with locals, that it never ended with.
 - A process can stay unfinished, or away from a label, forever, where every fair run used to bring
   it there.
+- In a program that never ends, a shared value can stay away forever, where every fair run used to
+  come back to it. `always eventually` notices this.
 
 A failed round of a loop that only looks, or tries a compare-and-swap, until one works does not
 count: what it read is thrown away. Its last round does. The result of a `fetch` or a `swap` that the
@@ -99,7 +103,8 @@ The comparison is approximate in these ways:
 - States are compared by 64-bit hashes. A collision could hide a difference. It cannot invent one.
 - A break that only changes the order of steps, with every value, label and end as before, is the
   same.
-- A lost end is found only in a program that ends, and only by its shared state.
+- A lost end is found only in a program that ends, and only by its shared state. In one that never
+  ends, lost values are found one cell at a time, among cells with up to 1,024 of them.
 - With four or more processes, two of them and all of them are compared, but not groups of three.
 - An unlock that a process has yet to do is not among the values it has.
 

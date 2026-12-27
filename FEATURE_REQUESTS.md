@@ -138,11 +138,6 @@ Where one does not hold yet, the gap is a request below.
 - **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
   and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
   run per bug there.
-- **Say when a break only takes behavior away.** `danger audit` calls a broken program the same if it
-  reaches nothing new. With `proc a[i in 0..2] { loop { let mine: u8 = fetch t ^= 1; } }` it reports
-  that dropping the `fetch` makes no difference and says STRONG, though `t` then never changes. Done
-  when shared values that an endless program no longer reaches are reported, with a `property` that
-  notices.
 - **Settle every claim past the first break.** After the first broken invariant the local checker
   searches only about 20,000 more states, and every claim it has not broken by then is `unchecked`
   (SharedMergeTree `shapes/retire_at_cover.dg`, `--variant no_fence --model grow`: `space` broken, the

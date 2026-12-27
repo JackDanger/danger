@@ -233,11 +233,11 @@ fn progress<M: Audited>(original: &Original<M::State>, gaps: &[(u32, Gap<M::Stat
         .into_iter()
         .enumerate()
         .map(|(k, (goal, breaks))| {
-            let members: Vec<usize> = (0..original.processes).filter(|&p| set(p) == set(goal.pid)).collect();
-            let everyone = members.len() > 1 && members.iter().all(|&pid| original.seen.progress.contains(&Goal { pid, ..goal }));
+            let members: Vec<usize> = (0..original.processes).filter(|&p| goal.pid().is_some_and(|pid| set(p) == set(pid))).collect();
+            let everyone = members.len() > 1 && members.iter().all(|&pid| original.seen.progress.contains(&goal.of(pid)));
             let expr = goal.expr::<M>();
             let (name, expr) = match (everyone, expr.split_once(']')) {
-                (true, Some((_, rest))) => (format!("suggested_{} for i in 0..{}", k + 1, members.len()), format!("{}[i]{rest}", set(goal.pid))),
+                (true, Some((_, rest))) => (format!("suggested_{} for i in 0..{}", k + 1, members.len()), format!("{}[i]{rest}", set(members[0]))),
                 _ => (format!("suggested_{}", k + 1), expr),
             };
             Claim { kind: "property", name, expr: format!("always eventually {expr}"), breaks, spare: false }

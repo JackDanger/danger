@@ -50,6 +50,7 @@ fn verdict_of(binary: &Path, number: usize) -> &'static str {
         Some(1) => "fail",
         Some(3) => "refused",
         Some(2) if String::from_utf8_lossy(&output.stdout).contains("RESULT: VACUOUS") => "refused",
+        Some(2) if String::from_utf8_lossy(&output.stdout).contains("local step limit reached") => "refused",
         code => panic!("break {number} ended with {code:?}: {}", String::from_utf8_lossy(&output.stdout)),
     }
 }
@@ -122,6 +123,17 @@ fn an_audit_agrees_with_a_check_about_locks_waits_and_progress() {
     assert_eq!(status("break_worker_split_ready"), Status::Noticed);
     assert_eq!(status("break_worker_held_m"), Status::Noticed);
     assert_eq!(status("break_last_nowait_ready"), Status::Noticed);
+}
+
+#[test]
+fn an_audit_agrees_with_a_check_about_programs_that_never_end() {
+    let toggle = "shared t: u8 = 0;\nshared u: u8 = 0;\nproc a[i in 0..2] { loop { let mine: u8 = fetch t ^= 1; } }\nproc b { loop { store u = 1; } }\nproc c { loop { load t; if (choose(0..2)) == 1 { store u = 1; } else { store u = 0; } } }\nexpect [] => pass;\n";
+    let found = agrees("toggle", toggle);
+    let of = |id: &str| found.iter().find(|f| f.made.id == id).unwrap_or_else(|| panic!("{id}: {found:?}"));
+    assert_eq!(of("break_a_drop_t").status, Status::Unnoticed);
+    assert_eq!(of("break_b_drop_u").status, Status::Refused);
+    let noticed = agrees("toggled", &format!("{toggle}property turns: always eventually t == 1;\n"));
+    assert!(noticed.iter().any(|f| f.made.id == "break_a_drop_t" && f.status == Status::Noticed), "{noticed:?}");
 }
 
 #[test]

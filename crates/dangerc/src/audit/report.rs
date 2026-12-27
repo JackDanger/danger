@@ -180,13 +180,13 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
         told.extend(its);
     }
     for (status, how) in [
-        (Status::Fewer, "Some ends of the program are lost with these, and nothing new happens. No claim about every run can notice that:"),
+        (Status::Fewer, "Some of what the program can do is lost with these, and nothing new happens. No claim about every run can notice that:"),
         (Status::Unreceived, "Only messages that nobody receives differ with these. No claim can name them:"),
     ] {
         let its: Vec<usize> = gaps.iter().copied().filter(|&k| audit.findings[k].status == status).collect();
         if !its.is_empty() {
             println!("\n{how}");
-            its.iter().for_each(|&k| println!("  {}  {file}:{}: {}", audit.findings[k].made.id, audit.findings[k].made.line, audit.findings[k].made.what));
+            its.iter().for_each(|&k| gap(request, &audit.findings[k]));
             println!("  next: make what is lost certain and state it as a `property`, or accept each with a line like\n        `accept {}: \"REASON\";`", audit.findings[its[0]].made.id);
             told.extend(its);
         }
@@ -236,7 +236,7 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     if audit.stopped.is_none() {
         let accepted = audit.findings.iter().filter(|f| f.accepted.is_some()).count();
         println!(
-            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} unnoticed that no process reads, {} that only lose ends or messages, {} undecided, {}{} refused by the checker, {} make no difference, {} never run",
+            "\n{} breaks of {} states: {} noticed, {} unnoticed, {} unnoticed that no process reads, {} that only lose behavior or messages, {} undecided, {}{} refused by the checker, {} make no difference, {} never run",
             audit.findings.len(),
             audit.states,
             count(audit, Status::Noticed),

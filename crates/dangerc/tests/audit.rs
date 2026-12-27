@@ -415,3 +415,31 @@ fn each_mutant_of_a_function_is_killed_survives_or_is_reached_by_no_claim() {
     }
     assert!(text.contains("\"totals\":{\"killed\":3,\"survived\":2,\"equivalent\":1,\"undecided\":0,\"invalid\":0,\"unreached\":3}"), "{text}");
 }
+
+#[test]
+fn a_program_that_never_ends_and_loses_a_value_is_not_strong() {
+    let suite = Suite::new("takes");
+    let toggle = "shared t: u8 = 0;\nproc a[i in 0..2] { loop { let mine: u8 = fetch t ^= 1; } }\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(toggle, &["--json"]);
+    assert_eq!((code, status(&text, "break_a_drop_t").as_str()), (2, "unnoticed"), "{text}");
+    let line = "property suggested_1: always eventually t == 1;";
+    assert!(text.contains(line), "{text}");
+    let (code, text) = suite.audit(&format!("{toggle}{line}\n"), &[]);
+    assert_eq!(code, 0, "{text}");
+
+    let maybe = "shared t: u8 = 0;\nproc a { loop { load t; if (choose(0..2)) == 1 { store t = 1; } else { store t = 0; } } }\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(maybe, &["--json"]);
+    assert_eq!((code, status(&text, "break_a_drop_t").as_str()), (2, "fewer"), "{text}");
+    assert!(text.contains("`t` is never 1, which it could be before"), "{text}");
+    assert_eq!(status(&text, "break_a_drop_t_2"), "fewer", "{text}");
+    assert!(text.contains("where `t == 0` is out of reach for good"), "{text}");
+}
+
+#[test]
+fn a_break_that_leaves_a_loop_of_choices_is_undecided_soon() {
+    let suite = Suite::new("choices");
+    let model = "shared t: u8 = 0;\nproc a { loop { if (choose(0..2)) == 1 { store t = 1; } else { store t = 0; } } }\nexpect [] => pass;\n";
+    let (code, text) = suite.audit(model, &["--json"]);
+    assert_eq!((code, status(&text, "break_a_drop_t").as_str()), (2, "undecided"), "{text}");
+    assert!(text.contains("one step has too many outcomes"), "{text}");
+}
