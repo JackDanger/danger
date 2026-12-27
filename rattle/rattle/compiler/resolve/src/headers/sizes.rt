@@ -236,9 +236,15 @@ pub(super) fn unsized_deref<'a>(
         && !scope.has_unsized_self
         && scope.settings().unsized_syntax
         && let Some(&idx_ty) = types.children(bound.ty).get(1)
-        && let Some(mut_bound) = index_mut_custom_dst_to(scope, types, self_ty, idx_ty)?
     {
-        return Ok(Some(mut_bound));
+        if let Some(mut_bound) = index_mut_custom_dst_to(scope, types, self_ty, idx_ty)? {
+            return Ok(Some(mut_bound));
+        }
+        if !scope.definitions().is_last_resort()
+            && !has_index_impl(scope.definitions(), types, self_ty, idx_ty)
+        {
+            return Err((span, Error::Unavailable));
+        }
     }
 
     if lang == Some(LangItem::Deref)
@@ -550,8 +556,20 @@ fn index_mut_custom_dst_to<'a>(
         if children.len() < 4 || !may_match(table, children[1], types, idx_ty) {
             continue;
         }
-        let dst = crate::terms::Arguments::new().apply(types, table, children[2]);
-        let elem = crate::terms::Arguments::new().apply(types, table, children[3]);
+        let mut args = crate::terms::Arguments::new();
+        let param_count = impl_item.generics().parameters().len();
+        let mut captured = vec![types.leaf(Head::Error); param_count];
+        capture_pattern_args(
+            table,
+            items.present_impl(impl_id).self_ty(),
+            types,
+            self_ty,
+            &mut captured,
+        );
+        capture_pattern_args(table, children[1], types, idx_ty, &mut captured);
+        args.terms = base::SmallVec::from_slice(&captured);
+        let dst = args.apply(types, table, children[2]);
+        let elem = args.apply(types, table, children[3]);
         return Ok(Some(TraitBound::new(
             scope.items(),
             types,
@@ -560,6 +578,58 @@ fn index_mut_custom_dst_to<'a>(
         )));
     }
     Ok(None)
+}
+
+fn capture_pattern_args(
+    table: &types::Table,
+    pattern: Ty,
+    types: &Inference,
+    actual: Ty,
+    out: &mut [Ty],
+) {
+    let mut walk = Preorder::new((pattern, actual));
+    while let Some((pat, ty)) = walk.next() {
+        if !table.has(pat) {
+            continue;
+        }
+        if let Head::Parameter(index) = table.head_at(pat) {
+            if let Some(slot) = out.get_mut(index as usize) {
+                *slot = ty;
+            }
+            continue;
+        }
+        let pat_children = table.children_at(pat);
+        let ty_children = types.children(ty);
+        if pat_children.len() == ty_children.len() {
+            walk.enter_pairs(pat_children, ty_children);
+        }
+    }
+}
+
+fn has_index_impl(definitions: &Definitions, types: &Inference, self_ty: Ty, idx_ty: Ty) -> bool
+    requires { HasBoth types.now.table self_ty idx_ty }
+{
+    let Some(trait_id) = definitions.items().lang(LangItem::Index) else {
+        return false;
+    };
+    let (items, impls) = (
+        definitions.items(),
+        definitions.impls(Some(trait_id), types.head(self_ty)),
+    );
+    for &id in impls.as_slice() {
+        let table = items.present(id).own_table();
+        let Some(header) = items.present_impl(id).implements() else {
+            continue;
+        };
+        let children = table.children_at(header);
+        if children.len() >= 2
+            && may_match(table, items.present_impl(id).self_ty(), types, self_ty)
+            && may_match(table, children[1], types, idx_ty)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_impl(definitions: &Definitions, types: &Inference, lang: LangItem, ty: Ty) -> bool

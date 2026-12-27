@@ -250,18 +250,6 @@ fn rewrite_hcl_edit(text: String) -> String {
         "        f.debug_list().entries(self.iter()).finish()",
     )
     .replace(
-        "        <Self as PartialEq<[_]>>::eq(self, other)",
-        "        self.len() == other.len() && self.iter().zip(other.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1 == v2)",
-    )
-    .replace(
-        "        <[_] as PartialEq<_>>::eq(self, other)",
-        "        self.len() == other.len() && self.iter().zip(other.iter()).all(|((k1, v1), (k2, v2))| k1 == k2 && v1 == v2)",
-    )
-    .replace(
-        "        <Self as PartialEq<[U]>>::eq(self, other)",
-        "        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
-    )
-    .replace(
         "        <[T] as PartialEq<Slice<U>>>::eq(self, other)",
         "        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
     )
@@ -270,28 +258,12 @@ fn rewrite_hcl_edit(text: String) -> String {
         "        unsafe { core::mem::transmute(entries) }",
     )
     .replace(
-        "        unsafe { Box::from_raw(Box::into_raw(self) as *mut [Bucket<K, V>]) }",
-        "        unsafe { core::mem::transmute(self) }",
-    )
-    .replace(
-        "        unsafe { Box::from_raw(Box::into_raw(self) as *mut [Bucket<T>]) }",
-        "        unsafe { core::mem::transmute(self) }",
-    )
-    .replace(
         "        Slice::from_boxed(self.entries.to_vec().into_boxed_slice())",
         "        Slice::from_boxed(self.as_entries().to_vec().into_boxed_slice())",
     )
     .replace(
         "        impl<T> Index<$range> for Slice<T> {\n            type Output = Self;\n\n            fn index(&self, range: $range) -> &Self::Output {",
         "        impl<T> Index<$range> for Slice<T> {\n            type Output = Self;\n\n            fn index(&self, range: $range) -> &Self {",
-    )
-    .replace(
-        "        impl<K, V, S> IndexMut<$range> for IndexMap<K, V, S> {\n            fn index_mut(&mut self, range: $range) -> &mut Self::Output {\n                Slice::from_mut_slice(&mut self.as_entries_mut()[range])\n            }\n        }",
-        "        impl<K, V, S> core::ops::IndexMutCustomDst<$range, Slice<K, V>, Bucket<K, V>> for IndexMap<K, V, S> {\n            fn index_mut(&mut self, range: $range) -> &mut Slice<K, V> {\n                Slice::from_mut_slice(&mut self.as_entries_mut()[range])\n            }\n        }",
-    )
-    .replace(
-        "    pub const fn split_at_mut_checked(&mut self, index: usize) -> Option<(&mut Self, &mut Self)> {",
-        "    pub fn split_at_mut_checked(&mut self, index: usize) -> Option<(&mut Self, &mut Self)> {",
     )
     .replace(
         "    digit1.try_map(|s: &str| u64::from_str(s)).parse_next(input)",
