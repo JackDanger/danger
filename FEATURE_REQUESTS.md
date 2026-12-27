@@ -278,18 +278,10 @@ Where one does not hold yet, the gap is a request below.
   with `SLOTS = 2` and a range `exists` only with `K = 3`, where z3 5.5.0 proves both for every
   value; two `formal::` tests fail and nothing says why. Done when `danger doctor` and `danger
   prove` name the z3 version and warn below the one `ci.yml` installs.
-- **Prove a large file's claims in parallel.** `GUARD` in `solver.rs` stops a `danger prove` after
-  15 minutes. A file of 115 claims about 108 pure decisions (each one call of a function over free
-  `u64` params) runs out on a loaded 8-core machine, and half the file does too, because each
-  unsettled claim gets a share of one budget and earlier claims are proved again beside later ones.
-  `DANGER_PROVE_GUARD` now raises the guard; done when claims that share no state are proved
-  independently on separate cores.
-- **Prove a claim about pure functions as one query.** `invariant f_decides: spec(f(A, B), A, B);`
-  over free params touches no shared state, so it holds in every run exactly when one bit-vector
-  formula is valid. `danger prove` still proves it by induction over the model's steps, searches
-  for helper facts, and proves it again beside every later claim, so 111 such claims take longer
-  than 15 minutes where z3 answers each in about a second. Done when a claim that reads no shared
-  state, local or `aux` is decided by a single validity query, before any induction.
+- **Prove claims that read state in parallel.** Claims about params alone are now decided side by
+  side, but invariants that read shared state still share one budget, and each is proved again
+  beside later ones. Done when claims over disjoint state are proved independently on separate
+  cores.
 - **Check a proof with a second solver.** A proof that a project builds on rests on one z3 build.
   Done when `danger prove --check --solver cvc5` (or a second z3 version) replays a `.proof` file's
   queries, and a claim counts as proved only when both say `unsat`.
