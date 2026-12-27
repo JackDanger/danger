@@ -1727,3 +1727,10 @@ fn processes_that_can_learn_their_index_are_not_interchangeable() {
     assert!(!relabels("put(i as u64);", "fn put(v: u64) { store x = v; }"));
     assert!(relabels("store f[i] = 1;", "model { constraint x == 0; }"));
 }
+
+#[test]
+fn a_param_may_have_any_name_but_the_two_that_mean_a_process() {
+    for name in ["me", "pid"] {
+        rejected_with(&format!("param {name}: u64 = 1;\nshared n: u64 = 0;\nproc p {{ store n = {name}; }}\ninvariant s: n < 9;"), "call the param something else");
+    }
+}

@@ -130,7 +130,7 @@ pub fn generated(
     out.push_str(&gen::envelope(program, symbols));
     out.push_str(&gen::pid_module(program));
     out.push_str(&location_module(program));
-    writeln!(out, "const DONE: u32 = {DONE};\n").unwrap();
+    writeln!(out, "const __DONE: u32 = {DONE};\n").unwrap();
 
     let dormant = program.procs.iter().any(|p| p.dormant);
     out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct Globals {\n");
@@ -326,7 +326,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     out.push_str("}\n\n");
 
     writeln!(out, "impl {n}Locals {{").unwrap();
-    out.push_str("    pub fn done(&self) -> bool { self.pc == DONE }\n");
+    out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE }\n");
     writeln!(out, "    pub fn started(&self) -> bool {{ self.pc != {entry} }}").unwrap();
     out.push_str("    pub fn panicked(&self) -> bool { false }\n");
 
@@ -373,11 +373,11 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
             writeln!(out, "        {id} => \"line {}: {}\",", b.line, escape_str(&b.describe)).unwrap();
         }
     }
-    out.push_str("        DONE => \"done\",\n        _ => \"(inside a step)\",\n    }\n}\n\n");
+    out.push_str("        __DONE => \"done\",\n        _ => \"(inside a step)\",\n    }\n}\n\n");
 
     writeln!(
         out,
-        "fn step_{n}(L: &mut {n}Locals, __g: &mut Globals, __net: &mut danger_rt::Net<__Message>, __me: usize, __o: &mut danger_rt::Oracle) -> Status {{"
+        "fn step_{n}(__L: &mut {n}Locals, __g: &mut Globals, __net: &mut danger_rt::Net<__Message>, __me: usize, __o: &mut danger_rt::Oracle) -> Status {{"
     )
     .unwrap();
     if proc.dormant {
@@ -385,12 +385,12 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     }
     writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
     out.push_str(
-        "    if !L.__pending.is_empty() {\n        match L.__pending.remove(0) {\n            danger_rt::Pending::Send(to, message) => __deliver(__net, to, __me, message, __o),\n            danger_rt::Pending::Unlock(lock) => __unlock(__g, lock, __me),\n        }\n        return Status::Ran;\n    }\n",
+        "    if !__L.__pending.is_empty() {\n        match __L.__pending.remove(0) {\n            danger_rt::Pending::Send(to, message) => __deliver(__net, to, __me, message, __o),\n            danger_rt::Pending::Unlock(lock) => __unlock(__g, lock, __me),\n        }\n        return Status::Ran;\n    }\n",
     );
-    out.push_str("    if L.pc == DONE { return Status::Done; }\n    let mut __pc = L.pc;\n    let mut __step_acquired: u64 = 0;\n");
+    out.push_str("    if __L.pc == __DONE { return Status::Done; }\n    let mut __pc = __L.pc;\n    let mut __step_acquired: u64 = 0;\n");
     for h in &info.hoisted {
         let unwrap = if saved_type(&h.ty) == h.ty { "" } else { ".0" };
-        writeln!(out, "    {2}let mut {0}: {1} = std::mem::take(&mut L.{0}){unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
+        writeln!(out, "    {2}let mut {0}: {1} = std::mem::take(&mut __L.{0}){unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
     }
     out.push_str("    let mut __first = true;\n    let __status = 'run: loop {\n        __o.tick();\n        match __pc {\n");
     for (id, b) in lowerer.blocks.iter().enumerate() {
@@ -424,16 +424,16 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
             Term::Open => "unreachable!()".to_string(),
             Term::Goto(t) => format!("__pc = {t}; continue 'run;"),
             Term::Branch(cond, t, e) => format!("if {cond} {{ __pc = {t}; }} else {{ __pc = {e}; }} continue 'run;"),
-            Term::Done => "__pc = DONE; break 'run Status::Ran;".to_string(),
+            Term::Done => "__pc = __DONE; break 'run Status::Ran;".to_string(),
         };
         writeln!(out, "                    {term}\n                }}\n            }}").unwrap();
     }
-    out.push_str("            _ => unreachable!(),\n        }\n    };\n    L.pc = __pc;\n");
+    out.push_str("            _ => unreachable!(),\n        }\n    };\n    __L.pc = __pc;\n");
     for h in &info.hoisted {
         if saved_type(&h.ty) == h.ty {
-            writeln!(out, "    L.{0} = {0};", h.name).unwrap();
+            writeln!(out, "    __L.{0} = {0};", h.name).unwrap();
         } else {
-            writeln!(out, "    L.{0} = danger_rt::Outcome({0});", h.name).unwrap();
+            writeln!(out, "    __L.{0} = danger_rt::Outcome({0});", h.name).unwrap();
         }
     }
     out.push_str("    __status\n}\n\n");
@@ -623,9 +623,9 @@ impl Lowerer<'_> {
                 let first_failure = if access.is_empty() {
                     String::new()
                 } else {
-                    format!("if !L.__waited {{ {access}L.__waited = true; break 'run Status::Ran; }} ")
+                    format!("if !__L.__waited {{ {access}__L.__waited = true; break 'run Status::Ran; }} ")
                 };
-                let waited = if access.is_empty() { "" } else { "L.__waited = false; " };
+                let waited = if access.is_empty() { "" } else { "__L.__waited = false; " };
                 format!(
                     "let __seen = {}; if !{{ let {name} = __seen; {} }} {{ {first_failure}break 'run Status::Blocked; }} {waited}{access}{assign}{}",
                     self.loaded(place),
@@ -702,7 +702,7 @@ impl Lowerer<'_> {
             }
         }
         format!(
-            "if danger_rt::fine() || (danger_rt::splits_locks() && {taken_here}) {{ L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __unlock(__g, {index}, __me); }}{forget}"
+            "if danger_rt::fine() || (danger_rt::splits_locks() && {taken_here}) {{ __L.__pending.push(danger_rt::Pending::Unlock({index})); }} else {{ __unlock(__g, {index}, __me); }}{forget}"
         )
     }
 
@@ -1075,7 +1075,7 @@ impl Lowerer<'_> {
                 gen::target(target, &self.symbols.procs),
                 render(message),
                 if self.remembers.0 { "if __remembers_sent(&__message) { __net.note_sent(__to, __me, &__message); } " } else { "" },
-                if *apart { "" } else { "if danger_rt::fine() { L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else " }
+                if *apart { "" } else { "if danger_rt::fine() { __L.__pending.push(danger_rt::Pending::Send(__to, __message)); } else " }
             ),
             StmtKind::Start { proc, member } => format!(
                 "{{ let __pid = {}; assert!(!__g.__started[__pid], \"{} was started twice\"); __g.__started[__pid] = true; }}",
@@ -1188,7 +1188,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     out.push_str("        false\n    }\n\n    fn is_done(s: &State, pid: usize) -> bool {\n");
     out.push_str(&dispatch(&|p| {
         let unstarted = if p.dormant { "!s.g.__started[pid] || " } else { "" };
-        format!("return {unstarted}(s.{0}[k].pc == DONE && s.{0}[k].__pending.is_empty());", p.name)
+        format!("return {unstarted}(s.{0}[k].pc == __DONE && s.{0}[k].__pending.is_empty());", p.name)
     }));
     out.push_str("    }\n\n    fn location(s: &State, pid: usize) -> String {\n");
     out.push_str(&dispatch(&|p| format!("return location_{0}(s.{0}[k].pc).to_string();", p.name)));

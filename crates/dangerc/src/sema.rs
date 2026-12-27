@@ -160,6 +160,9 @@ fn symbols(program: &Program) -> Result<Symbols> {
         symbols.auxes.insert(a.name.clone(), render(&a.ty));
     }
     for p in &program.params {
+        if ["me", "pid"].contains(&p.name.as_str()) {
+            return Err(Error::at(p.line, format!("`{}` is a name that Danger gives to a process: call the param something else", p.name)));
+        }
         declare(&p.name, p.line)?;
         symbols.params.insert(p.name.clone(), render(&p.ty));
     }

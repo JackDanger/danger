@@ -31,8 +31,8 @@ fn step_tokens(text: &str, index: Option<&str>) -> Option<Vec<Token>> {
     let body = &text[start + text[start..].find('{')?..];
     let mut own: Vec<String> = OWN_LINES.iter().map(|line| line.to_string()).collect();
     if let Some(index) = index {
-        own.push(format!("let mut {index}: usize = std::mem::take(&mut L.{index});"));
-        own.push(format!("L.{index} = {index};"));
+        own.push(format!("let mut {index}: usize = std::mem::take(&mut __L.{index});"));
+        own.push(format!("__L.{index} = {index};"));
     }
     let kept: Vec<&str> = body
         .lines()
@@ -143,11 +143,11 @@ fn set<'a>(program: &'a Program, infos: &'a [ProcInfo], steps: &[String], k: usi
     let printed = messages(&tokens);
     for (at, token) in tokens.iter().enumerate() {
         if token.kind == Kind::Literal {
-            let names_it = [index.as_str(), "me", "__me", "L", "__g"].iter().any(|name| token.text.contains(&format!("{{{name}")));
+            let names_it = [index.as_str(), "me", "__me", "__L", "__g"].iter().any(|name| token.text.contains(&format!("{{{name}")));
             if names_it && !printed.contains(&at) {
                 return None;
             }
-        } else if token.is("me") || (token.is("L") && follows(&tokens, at + 1, &[".", index])) {
+        } else if token.is("me") || (token.is("__L") && follows(&tokens, at + 1, &[".", index])) {
             return None;
         } else if token.is("__me") {
             let taken = precedes(&tokens, at, &["=", "Some", "("]);
