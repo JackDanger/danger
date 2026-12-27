@@ -148,6 +148,16 @@ Where one does not hold yet, the gap is a request below.
   that dropping the `fetch` makes no difference and says STRONG, though `t` then never changes. Done
   when shared values that an endless program no longer reaches are reported, with a `property` that
   notices.
+- **Switch a claim on or off by variant.** A design comparison whose variants change what a
+  budget should be has to restate the claim under another name and `accept` it elsewhere. Done when
+  `invariant [v] name: ..;` holds only in variant `v`.
+- **Warn when `aux` after a lock is its own step.** `lock m { .. } aux { ghost += 1; }` lets
+  another process run between the two, so a ghost counter drifts from the state it counts
+  (SharedMergeTree `part_lifecycle.dg` needed the `aux` moved inside the lock). Done when `check`
+  says the `aux` is not atomic with the block before it.
+- **Finish checking a `spec` whose actions are unbounded.** A standalone `spec` with an action
+  that can always fire never ends, so `part_lifecycle_design.dg` adds a guard only to stop it.
+  Done when the explorer bounds a spec by the implementation it is refined from.
 
 ### Prover
 
@@ -295,7 +305,8 @@ Where one does not hold yet, the gap is a request below.
 - **Prove a finite deterministic loop.** A single process that walks a literal range, such as a
   truth-table driver `loop { ..; if i == 127 { break; } i = i + 1; }`, is refused as "a loop that
   can repeat without an interleaving point", although the explorer runs it to the end. Done when
-  such a loop with literal bounds is unrolled or summarized instead of refused.
+  such a loop with literal bounds is unrolled or summarized instead of refused. A pure function
+  whose loop bound is a parameter is refused the same way.
 - **State a cost budget as one claim.** `budget reads <= c * acked + d;` over ghost counters is
   what a protocol's performance shape needs. Today it has to be split into linear invariants by
   hand, because z3 gives up on the nonlinear amortized lemma. Done when a budget form proves
@@ -322,3 +333,21 @@ Where one does not hold yet, the gap is a request below.
 - **Show every unproved claim in a long `prove --json`.** A caller that keeps the tail of the
   output (a 4000-character window) loses most claims' reasons. Done when `prove` prints a short
   one-line-per-claim summary after the JSON, or the JSON leads with the failures.
+- **Prove `property` claims.** `danger prove` leaves every `property` (`eventually`, `~>`) to
+  the explorer, so a protocol's liveness (SharedMergeTree `part_lifecycle.dg`: `retired`,
+  `debts_drain`, `blobs_freed`) holds only at the model's size. Done when one with weak fairness
+  proves for every length, as `leads_to` above asks for counts of processes.
+- **Prove a file with `refines` or `spec`.** Both are explore-only, and in the same file `panic`
+  stays unproved. Done when the refinement is checked by the explorer and the rest still proves.
+- **Take several `--try` facts together.** Facts each accepted alone are refused together as
+  "given facts could not be checked"; written as `lemma`s they work. Done when `--try A --try B`
+  behaves like the two lemmas.
+- **Keep linear steps linear beside a product.** With `2 * exc` in context, z3 gave up on
+  additive ghost updates that it settles without it, and the outcome changed from run to run
+  (SharedMergeTree `shapes/lifecycle.dg`, counters rewritten additively). Done when a step's query
+  omits products it does not read, and a fixed seed makes the outcome repeatable.
+- **Fold a decision called with constants.** A pure function called with literal arguments inside
+  a step is encoded again in every query; computing it once before the loop made the same proof
+  several times faster (not measured exactly). Done when such a call folds to its value.
+- **Shift by a variable.** `x << k` with `k` a local is refused, though the explorer runs it.
+  Done when a shift by a value proved below the width lowers to a bit-vector shift.
