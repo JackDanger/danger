@@ -34,7 +34,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("icu_provider", &["2.1.1", "2.2.0", "2.3.1", "2.4.0"]),
     ("inventory", &["0.3.25"]),
     ("iri-string", &["0.7.10"]),
-    ("libm", &["0.2.16"]),
     ("litemap", &["0.8.1", "0.8.2", "0.8.3"]),
     ("mozjpeg", &["0.10.13"]),
     ("ndarray", &["0.17.2"]),
@@ -1734,22 +1733,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         ],
     },
     CrateRewrite {
-        package: "libm",
-        markers: &[
-            "rlo.signed().wrapping_neg().unsigned()",
-        ],
-        replacements: &[
-            (
-                "rlo = rlo.signed().wrapping_neg().unsigned();",
-                "rlo = rlo.wrapping_neg();",
-            ),
-            (
-                "rhi = rhi.signed().wrapping_neg().unsigned() - IntTy::<F>::from(rlo != zero);",
-                "rhi = rhi.wrapping_neg() - IntTy::<F>::from(rlo != zero);",
-            ),
-        ],
-    },
-    CrateRewrite {
         package: "notify",
         markers: &[
             "Box<RefCell<dyn ScanEventHandler>>",
@@ -2348,12 +2331,7 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_libm_tokio_redb_and_unicode_segmentation() {
-        let libm = "rlo = rlo.signed().wrapping_neg().unsigned();";
-        let libm_out = patch_table("libm", libm.to_string());
-        assert!(libm_out.contains("rlo = rlo.wrapping_neg();"));
-        assert_eq!(patch_table("libm", libm_out.clone()), libm_out);
-
+    fn rewrites_redb() {
         let redb = "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
         let redb_out = patch_table("redb", redb.to_string());
         assert!(redb_out.contains("SAVEPOINT_TABLE.name().to_string()"));
