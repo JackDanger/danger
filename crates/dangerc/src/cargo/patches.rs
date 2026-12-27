@@ -1199,14 +1199,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "<$ty_common as PartialOrd<$ty_common>>::partial_cmp(AsRef::<$ty_common>::as_ref(self), AsRef::<$ty_common>::as_ref(o))",
                     )
                     .replace(
-                        "PartialEq::eq(self.as_str(), o.as_str())",
-                        "self.as_str() == o.as_str()",
-                    )
-                    .replace(
-                        "PartialOrd::partial_cmp(self.as_str(), o.as_str())",
-                        "Some(self.as_str().cmp(o.as_str()))",
-                    )
-                    .replace(
                         "                unsafe {\n                    let raw: *$mut str = $($smartptr)::* ::into_raw(buf);\n                    $($smartptr)::* ::<$ty<S>>::from_raw(raw as *$mut $ty<S>)\n                }",
                         "                unsafe { core::mem::transmute::<$($smartptr)::*<str>, $($smartptr)::*<$ty<S>>>(buf) }",
                     )
