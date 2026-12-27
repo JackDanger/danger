@@ -1559,8 +1559,7 @@ fn run_dg_checks(
         let inv = make_model_invocation("check", path, variants, model_name, spec_name, fine, false, false, json, verbose, &passthrough);
         let _lock = crate::home::lock(&source.crate_dir)?;
         source.generate(model_name)?;
-        let bin = source.build_checker(variants)?;
-        let mut output = search::local(&bin, &source, &inv, &Case::selected(&inv), search::Show::Nothing, None)?;
+        let mut output = search::Checker::new(&source, variants).explore(&inv, &Case::selected(&inv), search::Show::Nothing, None)?;
         let outcome = Outcome::for_run(&inv, "local", &mut output);
         let status = CheckStatus::read(outcome.status);
         overall = overall.max(status);
@@ -1636,8 +1635,7 @@ fn run_mixed_go_check_json(
         let inv = make_model_invocation("check", path, &[], None, None, fine, false, false, true, false, &passthrough);
         let _lock = crate::home::lock(&source.crate_dir)?;
         source.generate(None)?;
-        let bin = source.build_checker(&[])?;
-        let mut output = search::local(&bin, &source, &inv, &Case::selected(&inv), search::Show::Nothing, None)?;
+        let mut output = search::Checker::new(&source, &[]).explore(&inv, &Case::selected(&inv), search::Show::Nothing, None)?;
         let result = Outcome::for_run(&inv, "local", &mut output);
         let status = CheckStatus::read(result.status);
         overall = overall.max(status);

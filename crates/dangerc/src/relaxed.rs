@@ -140,10 +140,9 @@ pub(crate) fn judge(output: &mut ExploreOutput, inv: &Invocation, source: &Sourc
 fn robust(inv: &Invocation, source: &Source, case: &Case) -> Result<bool, String> {
     let _lock = crate::home::lock(&source.crate_dir)?;
     source.generate(case.model.as_deref())?;
-    let binary = source.build_checker(&case.variants)?;
     let mut local = inv.clone();
     local.passthrough = vec!["--no-liveness".into()];
-    let output = search::local(&binary, source, &local, case, search::Show::Nothing, None)?;
+    let output = search::Checker::new(source, &case.variants).explore(&local, case, search::Show::Nothing, None)?;
     match Outcome::read(&output).status {
         "pass" => Ok(true),
         "refused" | "fail" => Ok(false),

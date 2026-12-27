@@ -84,7 +84,7 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     };
     let build = |index: usize, variants: &[String]| match &packaged {
         Some(paths) => Ok(paths[index].clone()),
-        None => source.build_checker(variants),
+        None => source.build_checker(variants, crate::Tier::Quick),
     };
     let safe = check(&build(0, &[])?, Verdict::Pass)?;
     let states = safe.lines().find_map(|line| {

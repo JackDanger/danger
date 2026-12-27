@@ -336,6 +336,11 @@ impl Build<'_> {
         Build { source, ..*self }.rustc_command("2021", &[]).args(extra).output().map_err(Self::no_rustc)
     }
 
+    /// Tells whether [`Build::rustc_output`] would make the program that is already there.
+    pub fn stamp(&self, dir: &Path) -> Option<crate::native_cache::Stamp> {
+        crate::native_cache::Stamp::of(&self.rustc_command("2021", &[]), self.source, self.output, dir)
+    }
+
     fn no_rustc(e: std::io::Error) -> String {
         format!("cannot run rustc: {e}. Install Rust from https://rustup.rs and put rustc on PATH.")
     }

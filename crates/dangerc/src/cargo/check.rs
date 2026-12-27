@@ -161,10 +161,11 @@ pub(crate) fn check(
         };
         let (source, id) = plan.as_ref().map_err(Clone::clone)?;
         let (binary, _) = batch.binary(id, source)?;
+        let checker = crate::search::Checker::ready(source, binary);
         let (case, show) = (Case::selected(request), crate::search::Show::Nothing);
         match analysis.as_ref().filter(|a| a.proves()) {
-            Some(proof) => crate::search::with_proof(binary, source, request, &case, show, true, || Ok(proof.answers(Some(models::label(name))))),
-            None => crate::search::local(binary, source, request, &case, show, None),
+            Some(proof) => crate::search::with_proof(&checker, request, &case, show, true, || Ok(proof.answers(Some(models::label(name))))),
+            None => checker.explore(request, &case, show, None),
         }
     }))
 }

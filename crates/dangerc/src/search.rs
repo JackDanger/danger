@@ -1,9 +1,11 @@
 //! Runs an explorer and turns what it found into an answer for every claim.
 
+use std::cell::OnceCell;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use danger_rt::claims::{Answers, Claim, Kind, Scope, Status, ANSWERS};
 
@@ -12,7 +14,7 @@ use crate::backend::{code_of, ExploreOutput};
 use crate::claims::Report;
 use crate::cli::report::{Case, Outcome};
 use crate::lexer::Token;
-use crate::{Invocation, Source};
+use crate::{Invocation, Source, Tier};
 
 /// How many states to look at before a proof. Most bugs show within them, at a fraction of the
 /// time a proof takes.
@@ -112,10 +114,112 @@ pub(crate) fn open(source: &Source, case: &Case) -> Report {
     Report::of(&program, &source.display, case.spec.as_deref(), default)
 }
 
-/// Explores one case with the checker built for it.
-pub(crate) fn local(
-    binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>,
-) -> Result<ExploreOutput, String> {
+/// The states that an unoptimized checker explores before an optimized one is built, and how long it
+/// may take. Most models have fewer, and never wait for the optimizer.
+const QUICK: usize = 20_000;
+const SOON: Duration = Duration::from_millis(400);
+
+/// The checker of one generated model, built when it is first needed.
+pub(crate) struct Checker<'s> {
+    pub(crate) source: &'s Source,
+    variants: Vec<String>,
+    quick: OnceCell<PathBuf>,
+    optimized: OnceCell<PathBuf>,
+}
+
+impl<'s> Checker<'s> {
+    /// The checker of what `source` last generated.
+    pub(crate) fn new(source: &'s Source, variants: &[String]) -> Self {
+        Checker { source, variants: variants.to_vec(), quick: OnceCell::new(), optimized: OnceCell::new() }
+    }
+
+    /// One that is already built.
+    pub(crate) fn ready(source: &'s Source, binary: &Path) -> Self {
+        Checker { source, variants: Vec::new(), quick: OnceCell::new(), optimized: OnceCell::from(binary.to_owned()) }
+    }
+
+    /// Explores one case, with at most `limit` states if there is one.
+    pub(crate) fn explore(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<ExploreOutput, String> {
+        if self.optimized.get().is_none() && inv.trace.is_none() && !self.long(case).exists() {
+            if let Some(output) = self.quickly(inv, case, show, limit)? {
+                return Ok(output);
+            }
+            // Only a hint, so a cache that cannot be written costs time and nothing else.
+            let _ = std::fs::write(self.long(case), "");
+        }
+        let binary = self.built(Tier::Optimized)?;
+        let started = Instant::now();
+        let output = local(binary, self.source, inv, case, show, limit, None)?.expect("nothing limits its time");
+        if started.elapsed() < SOON / 8 && output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < QUICK)) {
+            let _ = std::fs::remove_file(self.long(case));
+        }
+        Ok(output)
+    }
+
+    /// One build serves every case of the same model and variants.
+    fn built(&self, tier: Tier) -> Result<&Path, String> {
+        let cell = if tier == Tier::Quick { &self.quick } else { &self.optimized };
+        if cell.get().is_none() {
+            let _ = cell.set(self.source.build_checker(&self.variants, tier)?);
+        }
+        Ok(cell.get().expect("it was just built"))
+    }
+
+    /// What an unoptimized checker finds, if it comes to an end soon.
+    fn quickly(&self, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>) -> Result<Option<ExploreOutput>, String> {
+        let binary = self.built(Tier::Quick)?;
+        let asked = limit.or_else(|| bound(inv));
+        let most = asked.map_or(QUICK, |n| n.min(QUICK));
+        let Some(output) = local(binary, self.source, inv, case, Show::Nothing, Some(most), Some(SOON))? else { return Ok(None) };
+        // A search that goes on past a failure does not say that the bound then stopped it.
+        let ended = output.report.is_some() && crate::cli::report::interrupted(output.exit_code).is_none()
+            && (asked == Some(most) || output.report.as_ref().is_some_and(|r| !r.stopped_at_bound() && r.states().is_some_and(|n| n < most)));
+        if ended && show == Show::Everything {
+            eprint!("{}", output.stderr);
+            relay_text(&output.stdout);
+        }
+        Ok(ended.then_some(output))
+    }
+
+    /// Present once the case took an optimized checker, which the next run then starts with.
+    fn long(&self, case: &Case) -> PathBuf {
+        let names = [self.variants.join("+"), case.model.clone().unwrap_or_default(), case.spec.clone().unwrap_or_default(), case.mode.to_string()];
+        self.source.crate_dir.join(format!("long-{}", names.join("-")))
+    }
+}
+
+/// Runs `cmd` to its end, or gives up and stops it after `time`.
+fn within(mut cmd: Command, time: Duration) -> std::io::Result<Option<ExploreOutput>> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let all = |from: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = from.expect("the output is piped").read_to_end(&mut text);
+            String::from_utf8_lossy(&text).into_owned()
+        })
+    };
+    let stdout = all(child.stdout.take().map(|s| Box::new(s) as _));
+    let stderr = all(child.stderr.take().map(|s| Box::new(s) as _));
+    let end = Instant::now() + time;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() > end {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let text = |t: std::thread::JoinHandle<String>| t.join().unwrap_or_default();
+    Ok(Some(ExploreOutput { exit_code: code_of(status), stdout: text(stdout), stderr: text(stderr), report: None }))
+}
+
+/// Explores one case with the checker built for it. None if that takes longer than `time`.
+fn local(
+    binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, limit: Option<usize>, time: Option<Duration>,
+) -> Result<Option<ExploreOutput>, String> {
     let slip = Slip::new(source)?;
     let mut cmd = Command::new(binary);
     cmd.args(options(inv, limit)).env(ANSWERS, &slip.0).env_remove("DANGER_CHECK_PROGRESS").env_remove("DANGER_SPEC");
@@ -134,6 +238,10 @@ pub(crate) fn local(
     }
     let failed = |e| format!("cannot run the checker built for {}: {e}", source.display);
     let mut output: ExploreOutput = match show {
+        _ if time.is_some() => match within(cmd, time.unwrap_or_default()).map_err(failed)? {
+            Some(output) => output,
+            None => return Ok(None),
+        },
         Show::Nothing => cmd.output().map_err(failed)?.into(),
         Show::Progress => cmd.env("DANGER_CHECK_PROGRESS", "1").stderr(Stdio::inherit()).output().map_err(failed)?.into(),
         Show::Everything => {
@@ -144,7 +252,7 @@ pub(crate) fn local(
         }
     };
     if inv.trace.is_some() {
-        return Ok(output);
+        return Ok(Some(output));
     }
     let mut report = open(source, case);
     if let Some(answers) = slip.read() {
@@ -154,7 +262,7 @@ pub(crate) fn local(
         report.searched(&unanswered(&report, why, "give the params smaller values in the `model { .. }` block, and check again"));
         output.report = Some(Box::new(report));
     }
-    Ok(output)
+    Ok(Some(output))
 }
 
 /// The claims that a run breaks with `values` for the params, or why nothing could be run. A `fact`
@@ -170,9 +278,8 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
     let explore = |there: &Source, model: Option<String>| -> Result<Vec<String>, String> {
         let _lock = crate::home::lock(&there.crate_dir).map_err(failed)?;
         there.generate(model.as_deref()).map_err(failed)?;
-        let binary = there.build_checker(&inv.variants).map_err(failed)?;
         let case = Case { mode: if inv.fine { "fine" } else { "coarse" }, variants: inv.variants.clone(), model, spec: None, expected: Verdict::Pass };
-        let output = local(&binary, there, inv, &case, Show::Nothing, Some(AGAIN)).map_err(failed)?;
+        let output = Checker::new(there, &inv.variants).explore(inv, &case, Show::Nothing, Some(AGAIN)).map_err(failed)?;
         Ok(output.report.map_or_else(Vec::new, |report| report.broken()))
     };
     let mut own = source.program.clone();
@@ -248,13 +355,13 @@ fn answer(kind: Kind, id: &str, status: Status, reason: &str, next: &str) -> Cla
 /// A short search, then the proof, then with `on` the rest of the search if it could still settle
 /// something.
 pub(crate) fn with_proof(
-    binary: &Path, source: &Source, inv: &Invocation, case: &Case, show: Show, on: bool,
+    checker: &Checker<'_>, inv: &Invocation, case: &Case, show: Show, on: bool,
     prove: impl FnOnce() -> Result<Vec<Claim>, String>,
 ) -> Result<ExploreOutput, String> {
     let quiet = if show == Show::Everything { Show::Nothing } else { show };
     let most = bound(inv);
     let first = most.map_or(FIRST, |most| most.min(FIRST));
-    let mut early = local(binary, source, inv, case, quiet, Some(first))?;
+    let mut early = checker.explore(inv, case, quiet, Some(first))?;
     let say = |output: &ExploreOutput| {
         if show == Show::Everything {
             eprint!("{}", output.stderr);
@@ -278,7 +385,7 @@ pub(crate) fn with_proof(
         say(&early);
         return Ok(early);
     }
-    let mut rest = local(binary, source, inv, case, show, Some(most.unwrap_or(REST)))?;
+    let mut rest = checker.explore(inv, case, show, Some(most.unwrap_or(REST)))?;
     if let Some(report) = &mut rest.report {
         report.proved(&proofs);
     }

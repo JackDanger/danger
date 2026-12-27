@@ -1,7 +1,7 @@
 //! Build a test plan with one exact expected verdict per case and explorer.
 use crate::backend::Explore;
 use crate::cli::report::{Case, Report};
-use crate::search::{self, Show};
+use crate::search::{self, Checker, Show};
 use crate::{cargo, relaxed, Explorer, Invocation, Source, Verdict};
 use danger_rt::claims::Claim;
 use std::path::{Path, PathBuf};
@@ -158,7 +158,7 @@ fn local_package(
                 weak |= is_weak;
                 let started = Instant::now();
                 let progress = report.checking(&case);
-                let output = local_check(binary, &source, inv, &case, progress.0)?;
+                let output = local_check(&Checker::ready(&source, binary), inv, &case, progress.0)?;
                 drop(progress);
                 report.record(Some(label), &case, output, started.elapsed());
             }
@@ -228,7 +228,7 @@ fn file_cases(
     }
     let mut weak = false;
     let mut previous: Option<&Case> = None;
-    let mut binary = PathBuf::new();
+    let mut checker = Checker::new(source, &[]);
     for case in &cases {
         let started = Instant::now();
         let progress = report.checking(case);
@@ -241,10 +241,10 @@ fn file_cases(
             if previous
                 .is_none_or(|last| last.model != case.model || last.variants != case.variants)
             {
-                binary = source.build_checker(&case.variants)?;
+                checker = Checker::new(source, &case.variants);
             }
             previous = Some(case);
-            local_check(&binary, source, inv, case, progress.0)?
+            local_check(&checker, inv, case, progress.0)?
         };
         drop(progress);
         report.record(module, case, output, started.elapsed());
@@ -278,17 +278,16 @@ fn weak_note(weak: bool, inv: &Invocation) {
 
 /// One case, with a proof if it expects one.
 pub(crate) fn local_check(
-    binary: &Path,
-    source: &Source,
+    checker: &Checker<'_>,
     inv: &Invocation,
     case: &Case,
     progress: bool,
 ) -> Result<crate::backend::ExploreOutput, String> {
     let show = if progress { Show::Progress } else { Show::Nothing };
     if !matches!(case.expected, Verdict::Proved { .. }) {
-        return search::local(binary, source, inv, case, show, None);
+        return checker.explore(inv, case, show, None);
     }
-    search::with_proof(binary, source, inv, case, show, false, || proofs(source, inv, case))
+    search::with_proof(checker, inv, case, show, false, || proofs(checker.source, inv, case))
 }
 
 /// The prover's answers for a case that expects one.

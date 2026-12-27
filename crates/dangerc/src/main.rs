@@ -26,6 +26,7 @@ mod flow;
 mod fields;
 mod fold;
 mod native;
+mod native_cache;
 mod reduction;
 mod relaxed;
 mod rename;
@@ -307,7 +308,17 @@ struct Generated {
 
 const CHECKER_PROFILE: &str =
     "[profile.release]\ndebug = 1\npanic = \"unwind\"\noverflow-checks = true\n\n\
-     [profile.release.package.danger-rt]\noverflow-checks = false\n";
+     [profile.release.package.danger-rt]\noverflow-checks = false\n\n\
+     [profile.quick]\ninherits = \"release\"\nopt-level = 0\ndebug = 0\n\n\
+     [profile.quick.package.danger-rt]\nopt-level = 3\noverflow-checks = false\n";
+
+/// How well the model in a checker is compiled. What it answers is the same.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// Built several times sooner, and slow to explore.
+    Quick,
+    Optimized,
+}
 
 /// A parsed `.dg` file and where its generated crate lives.
 struct Source {
@@ -459,10 +470,24 @@ impl Source {
     /// Builds the native program with rustc, whose errors are told as errors in the `.dg` file.
     fn compile_native(&self, build: &backend::Build, verbose: bool) -> Result<(), String> {
         let started = Instant::now();
+        let stamp = build.stamp(&self.crate_dir);
+        if stamp.as_ref().is_some_and(|s| s.is_current()) {
+            if verbose {
+                eprintln!("danger: nothing changed since the last build");
+            }
+            return Ok(());
+        }
+        if let Some(stamp) = &stamp {
+            stamp.forget();
+        }
         let output = build.rustc_output(build.source, &[])?;
         let rendered = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             eprint!("{rendered}");
+            // A warning is worth saying again, so such a build is not remembered.
+            if let Some(stamp) = stamp.filter(|_| rendered.is_empty()) {
+                stamp.built();
+            }
             if verbose {
                 eprintln!("danger: rustc back end {:.2} s", started.elapsed().as_secs_f64());
             }
@@ -503,16 +528,17 @@ impl Source {
         hidden::refuse(&program.for_build(ast::Only::Model)).map_err(located)
     }
 
-    fn build_checker(&self, variants: &[String]) -> Result<PathBuf, String> {
+    fn build_checker(&self, variants: &[String], tier: Tier) -> Result<PathBuf, String> {
         self.shows_its_state()?;
         self.known_variants(variants)?;
         let target_dir = self.home.work.join("danger-build");
         let bin = format!("{}-{}-check", self.stem, self.key);
         let started = Instant::now();
+        let profile = if tier == Tier::Quick { "quick" } else { "release" };
         let build = |format: &str| {
             let mut cargo = Command::new("cargo");
             cargo
-                .args(["build", "--release", "--quiet", "--bin", &bin, format, "--manifest-path"])
+                .args(["build", "--profile", profile, "--quiet", "--bin", &bin, format, "--manifest-path"])
                 .arg(self.crate_dir.join("Cargo.toml"))
                 .env("CARGO_TARGET_DIR", &target_dir);
             if !variants.is_empty() {
@@ -542,7 +568,7 @@ impl Source {
         if self.show_timings {
             eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
         }
-        let binary = target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+        let binary = target_dir.join(profile).join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
         Ok(checker_cache::executable(&self.crate_dir, binary))
     }
 }
@@ -1026,15 +1052,15 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
         return source.drive_native(invocation);
     }
     cli::report::local_intro(invocation, &source);
-    let binary = source.build_checker(&invocation.variants)?;
+    let checker = search::Checker::new(&source, &invocation.variants);
     let case = cli::report::Case::selected(invocation);
     let show = if invocation.json { search::Show::Nothing } else { search::Show::Everything };
     if !invocation.prove {
-        let output = search::local(&binary, &source, invocation, &case, show, None)?;
+        let output = checker.explore(invocation, &case, show, None)?;
         return Ok(cli::report::checked_model(invocation, "local", output, analysis));
     }
     let mut proof = None;
-    let output = search::with_proof(&binary, &source, invocation, &case, show, true, || {
+    let output = search::with_proof(&checker, invocation, &case, show, true, || {
         if let Some(done) = analysis {
             return Ok(done.answers(None));
         }
