@@ -1397,65 +1397,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "pub fn __dg_with_cart(yokeable: Y, cart: C) -> Self {\n        Self { yokeable: KindaSortaDangling::new(yokeable), cart }\n    }\n    pub fn backing_cart(&self) -> &C {",
                 );
             }
-            if out.contains("unsafe impl<'a, T: 'static + ?Sized> Yokeable<'a> for &'static T {")
-                && !out.contains("Yokeable<'a> for &'static [T]") {
-                let marker = "unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }\n    }\n}\n\n#[cfg(feature = \"alloc\")]\n// Safety: Vec<T: 'static> never borrows.";
-                if out.contains(marker) {
-                    let slice_and_str_impls = r#"unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }
-            }
-        }
-
-        unsafe impl<'a, T: 'static> Yokeable<'a> for &'static [T] {
-            type Output = &'a [T];
-            #[inline]
-            fn transform(&'a self) -> &'a &'a [T] {
-                self
-            }
-            #[inline]
-            fn transform_owned(self) -> &'a [T] {
-                self
-            }
-            #[inline]
-            unsafe fn make(from: &'a [T]) -> Self {
-                unsafe { mem::transmute(from) }
-            }
-            #[inline]
-            fn transform_mut<F>(&'a mut self, f: F)
-            where
-                F: 'static + for<'b> FnOnce(&'b mut Self::Output),
-            {
-                unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }
-            }
-        }
-
-        unsafe impl<'a> Yokeable<'a> for &'static str {
-            type Output = &'a str;
-            #[inline]
-            fn transform(&'a self) -> &'a &'a str {
-                self
-            }
-            #[inline]
-            fn transform_owned(self) -> &'a str {
-                self
-            }
-            #[inline]
-            unsafe fn make(from: &'a str) -> Self {
-                unsafe { mem::transmute(from) }
-            }
-            #[inline]
-            fn transform_mut<F>(&'a mut self, f: F)
-            where
-                F: 'static + for<'b> FnOnce(&'b mut Self::Output),
-            {
-                unsafe { f(mem::transmute::<&'a mut Self, &'a mut Self::Output>(self)) }
-            }
-        }
-
-        #[cfg(feature = "alloc")]
-        // Safety: Vec<T: 'static> never borrows."#;
-                    out = out.replace(marker, slice_and_str_impls);
-                }
-            }
         }
         "zerocopy" => {
             if out.contains("Zerocopy makes zero-cost memory manipulation effortless.")
