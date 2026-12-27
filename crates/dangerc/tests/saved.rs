@@ -273,3 +273,27 @@ fn the_proofs_beside_the_examples_are_current() {
         assert!(out.status.success(), "run `danger prove {}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout));
     }
 }
+
+const DEADLOCK: &str = "shared x: Mutex<u8> = 1;
+shared y: Mutex<u8> = 1;
+proc p { lock a = x { lock b = y { *a = 1; } } }
+proc q { lock b = y { lock a = x { *b = 1; } } }
+invariant one: *x == 1;
+";
+
+#[test]
+fn a_run_that_deadlocks_is_the_answer_though_every_claim_has_a_proof() {
+    let dir = Dir::new("deadlock", DEADLOCK);
+    let text = dir.prove(&[], 1);
+    assert!(text.contains("`deadlock` is broken") && text.contains("next: danger check m.dg") && !text.contains("every claim is proved"), "{text}");
+    dir.prove(&["--check"], 0);
+    dir.write("m.dg", &format!("{DEADLOCK}accept deadlock: \"the test wants it\";\n"));
+    dir.prove(&[], 0);
+}
+
+#[test]
+fn the_names_that_generated_code_once_used_are_free() {
+    let dir = Dir::new("names", "param L: u64 = 1;\nparam DONE: u64 = 2;\nshared n: u64 = 0;\nproc p { store n = L + DONE; }\ninvariant small: n <= 3;\n");
+    let (code, text) = dir.run("check", &[]);
+    assert_eq!(code, 0, "{text}");
+}

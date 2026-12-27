@@ -176,6 +176,15 @@ fn answer(request: &Request) -> Result<Answer, String> {
     if out.code == BROKEN && !out.findings.iter().any(|f| f.subject.as_ref().is_some_and(|about| about.run.is_some())) {
         out.code = UNDECIDED;
     }
+    if !request.check && matches!(out.code, SETTLED | UNDECIDED) {
+        let accepted = |id: &str| program.acceptances.iter().any(|a| a.claim == id);
+        let broken = out.findings.iter().filter_map(|f| f.subject.as_ref()).find(|about| about.run.is_some() && !accepted(&about.id));
+        if let Some(about) = broken {
+            out.code = BROKEN;
+            out.headline = format!("`{}` is broken: {}", about.id, about.reason);
+            out.next = Some(again(&request.file, &request.variants).replacen("danger prove", "danger check", 1));
+        }
+    }
     Ok(out)
 }
 
