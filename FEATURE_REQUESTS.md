@@ -233,10 +233,6 @@ Where one does not hold yet, the gap is a request below.
 - **Notice that a loop runs at least once.** `moments.rs` follows a `while` as if its condition could
   fail at once, so `examples/paxos.dg` gets steps it does not need: 6,855,668 states, not 4,725,817.
   Done when the count is back.
-- **Say which process starves in a fair cycle, and why.** `examples/fairness_probe.dg` breaks `released`
-  because the waiter's lock disables `holder` once in each round, but the report only says that the
-  program never reaches the goal, which reads as a fault of the checker. Done when it names each process
-  that could have moved, the step of the cycle that stops it, and `fair strong NAME;` if that settles it.
 - **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
   known holder for each. In a longer one, or one whose length is a param, `deadlock` stays open.
 - **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or

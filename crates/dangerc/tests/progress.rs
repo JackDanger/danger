@@ -187,3 +187,38 @@ fn variants_no_longer_block_the_induction() {
     assert!(out.contains(r#""analysis":"unbounded","severity":"pass""#), "{out}");
     assert!(!out.contains(r#""analysis":"progress""#), "{out}");
 }
+
+/// The advice of a broken liveness claim names who waits, and the claim holds once it is followed.
+#[test]
+fn a_run_that_starves_a_process_names_it_and_what_settles_it() {
+    let lock = "shared part: Mutex<u64> = 0;\n";
+    let waiter = |goal: u64| {
+        format!("proc waiter {{ let mut v: u64 = 0; loop {{ lock g = part {{ v = *g; }} if v == {goal} {{ break; }} label poll; }} label done; }}\nproperty ends: eventually waiter.at(done);\nexpect [] => pass;\n")
+    };
+    let one = format!("{lock}proc holder {{ lock g = part {{ *g = 1; }} }}\n{}", waiter(1));
+    let two = format!("{lock}proc holder[i in 0..2] {{ lock g = part {{ *g += 1; }} }}\n{}", waiter(2));
+    let either = format!("{lock}proc holder[i in 0..2] {{ if i == 1 {{ lock g = part {{ *g = 1; }} }} }}\n{}", waiter(1));
+    let always = format!("{lock}proc holder {{ lock g = part {{ *g = 1; }} }}\nproc spin {{ let mut v: u64 = 0; loop {{ lock g = part {{ v = *g; }} label again; }} }}\nproperty set: eventually always *part == 1;\nexpect [] => pass;\n");
+    let unfair = "shared x: Atomic<u64> = 0;\nproc setter unfair { store x = 1; }\nproc spin { loop { let v = load x; if v == 1 { break; } } label done; }\nproperty ends: eventually spin.at(done);\nexpect [] => pass;\n".to_string();
+    let cases = [
+        ("one", &one, "write `fair strong holder;`", format!("{one}fair strong holder;\n")),
+        ("two", &two, "write `fair strong holder;`", format!("{two}fair strong holder;\n")),
+        ("either", &either, "write `fair strong holder[1];`", format!("{either}fair strong holder[1];\n")),
+        ("always", &always, "write `fair strong holder;`", format!("{always}fair strong holder;\n")),
+        ("unfair", &unfair, "drop `unfair` on `setter`", unfair.replace(" unfair", "")),
+    ];
+    let run = |name: &str, source: &str| {
+        let output = Project::new(name, source).cmd().args(["check", "sweep.dg"]).output().unwrap();
+        String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()
+    };
+    let check = |(name, source, advice, fixed): &(&str, &String, &str, String)| {
+        let out = run(&format!("starves-{name}"), source);
+        assert!(out.contains("WAITS: `") && out.contains("next: change the program so that") && out.contains(advice), "{name}: {out}");
+        let out = run(&format!("starves-{name}-fixed"), fixed);
+        assert!(out.contains("RESULT: PASS"), "{name}, fixed: {out}");
+    };
+    std::thread::scope(|s| cases.iter().for_each(|case| drop(s.spawn(|| check(case)))));
+    let loops = "shared x: Atomic<u64> = 0;\nproc a { loop { store x = 1; store x = 2; } }\nproc b { loop { let v = load x; if v == 3 { break; } } label done; }\nproperty ends: eventually b.at(done);\nexpect [] => pass;\n";
+    let out = run("starves-nobody", loops);
+    assert!(out.contains("No `fair` line settles this") && out.contains("next: fix the program") && !out.contains("WAITS"), "{out}");
+}

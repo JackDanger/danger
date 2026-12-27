@@ -250,6 +250,36 @@ pub(crate) mod words {
         say!("\nLIVENESS VIOLATED: `{name}`: {how}");
         say!("  {why}");
     }
+
+    /// A process that never moves in the cycle just printed, though it could. `stop` is the step
+    /// after which it cannot, and who takes it.
+    #[inline(never)]
+    pub fn waits(who: &str, stop: Option<(usize, String)>, always: bool) {
+        match stop {
+            Some((step, by)) => {
+                say!("\n  WAITS: `{who}` never moves in the cycle. It can before step {step}, and that step, by `{by}`, stops it.");
+                say!("  It is never able to move for good, so weak fairness does not promise it a turn.");
+            }
+            None if always => {
+                say!("\n  WAITS: `{who}` can move throughout the cycle, but it is `unfair`, so nothing says that it ever does.");
+            }
+            None => {}
+        }
+    }
+
+    #[inline(never)]
+    pub fn settles(claim: &str, how: &str) {
+        say!("  No explored cycle breaks `{claim}` {how}: the search was run again to check.");
+        say!("  That is an assumption about the real locks and scheduler. A std Mutex does not promise a turn.");
+    }
+
+    #[inline(never)]
+    pub fn loops(nobody_waits: bool) {
+        if nobody_waits {
+            say!("\n  Every process that can move in the cycle does, so no process waits for a turn.");
+        }
+        say!("  No `fair` line settles this: the program itself can run for ever without reaching the goal.");
+    }
 }
 
 fn evidence() -> String {
@@ -1689,15 +1719,18 @@ impl<M: Model> Explorer<M> {
         }
         for k in 0..self.properties.len() + self.persistence.len() {
             evidence();
-            let (name, held) = match k.checked_sub(self.properties.len()) {
+            let (name, broken) = match k.checked_sub(self.properties.len()) {
                 None => (self.properties[k].name.clone(), self.check_leads_to(k)?),
                 Some(k) => (self.persistence[k].name.clone(), self.check_eventually_always(k)?),
             };
-            if held {
-                self.found.borrow_mut().held.insert(family(&name).to_owned());
-            } else {
-                self.broke(Kind::LeadsTo, family(&name), None, "a fair run never reaches what it promises".into());
+            if let Some(waits) = broken {
+                self.broke(Kind::LeadsTo, family(&name), None, format!("a fair run never reaches what it promises{}", waits.reason));
+                if let Some(claim) = self.found.get_mut().broken.last_mut() {
+                    claim.next = waits.next;
+                }
                 verdict = Verdict::Fail;
+            } else {
+                self.found.borrow_mut().held.insert(family(&name).to_owned());
             }
         }
         Ok(verdict)
@@ -1850,7 +1883,7 @@ impl<M: Model> Explorer<M> {
         Ok(())
     }
 
-    fn check_leads_to(&self, k: usize) -> io::Result<bool> {
+    fn check_leads_to(&self, k: usize) -> io::Result<Option<Waits>> {
         let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
         let name = &self.properties[k].name;
         let (p, q) = (&live.p[k], &live.q[k]);
@@ -1860,7 +1893,7 @@ impl<M: Model> Explorer<M> {
         // avoiding the goal, including the path back after a return.
         if triggers == 0 || (live.goals_at_rest[k] && live.cuts.covers_returns(k)) {
             words::holds(name, Some(triggers));
-            return Ok(true);
+            return Ok(None);
         }
         let pending = live.edges.pending(p, q, None)?;
         let prefix_to = |entry: usize| -> io::Result<Vec<(usize, usize)>> {
@@ -1902,7 +1935,7 @@ impl<M: Model> Explorer<M> {
                     } else {
                         say!("  (only processes without fairness can move, and they may never do so)");
                     }
-                    return Ok(false);
+                    return Ok(Some(Waits::default()));
                 }
             }
         }
@@ -1915,23 +1948,23 @@ impl<M: Model> Explorer<M> {
                 steps.push((pid as usize, to));
             }
             self.print_behavior(&steps, Some(loop_from))?;
-            return Ok(false);
+            return self.who_waits(name, entry, &steps, loop_from, &|id| pending.get(id), None).map(Some);
         }
         words::holds(name, Some(triggers));
-        Ok(true)
+        Ok(None)
     }
 }
 
 impl<M: Model> Explorer<M> {
     /// `eventually always P` fails when some fair behavior leaves `P` infinitely often, or stops in
     /// a state outside `P`.
-    fn check_eventually_always(&self, k: usize) -> io::Result<bool> {
+    fn check_eventually_always(&self, k: usize) -> io::Result<Option<Waits>> {
         let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
         let name = &self.persistence[k].name;
         let goal = &live.persistent[k];
         if live.persistent_at_rest[k] && live.edges.cycle_goals_hold(goal) {
             words::holds(name, None);
-            return Ok(true);
+            return Ok(None);
         }
         let outside_p = |id| !goal.get(id);
         if !live.persistent_at_rest[k] {
@@ -1942,7 +1975,7 @@ impl<M: Model> Explorer<M> {
                 if live.edges.row(id)?.permits_stutter(live.fair) {
                     words::liveness(name, "the system may stop where it does not hold", "The trace ends in a state where it is false and no fair process can move again.");
                     self.print_behavior(&self.path_from_root(id)?, None)?;
-                    return Ok(false);
+                    return Ok(Some(Waits::default()));
                 }
             }
         }
@@ -1955,25 +1988,151 @@ impl<M: Model> Explorer<M> {
                 steps.push((pid as usize, to));
             }
             self.print_behavior(&steps, Some(loop_from))?;
-            return Ok(false);
+            return self.who_waits(name, entry, &steps, loop_from, &|_| true, Some(&outside_p)).map(Some);
         }
         words::holds(name, None);
-        Ok(true)
+        Ok(None)
     }
 }
 
+/// What a broken liveness claim adds to its reason, and what to do about it.
+#[derive(Default)]
+struct Waits {
+    reason: String,
+    next: String,
+}
+
+impl<M: Model> Explorer<M> {
+    /// Says which processes the printed cycle keeps waiting and what stops them, then searches again
+    /// with more fairness for them, so that a `fair` line is offered only where it settles the claim.
+    fn who_waits(
+        &self, claim: &str, entry: usize, steps: &[(usize, usize)], loop_from: usize,
+        inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
+    ) -> io::Result<Waits> {
+        let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
+        let cycle = &steps[loop_from..];
+        let moving = cycle.iter().fold(0u64, |mask, (pid, _)| mask | 1 << pid);
+        let mut before = live.edges.row(entry)?.offers();
+        let mut able = 0u64;
+        let mut always = !0u64;
+        let mut stopped: HashMap<usize, usize> = HashMap::new();
+        for (k, &(_, to)) in cycle.iter().enumerate() {
+            let after = live.edges.row(to)?.offers();
+            able |= before;
+            always &= before;
+            for pid in bits(before & !after & !moving) {
+                stopped.entry(pid).or_insert(loop_from + k);
+            }
+            before = after;
+        }
+        let waiting: Vec<usize> = bits(able & !moving).collect();
+        for &pid in &waiting {
+            let stop = stopped.get(&pid).map(|&k| (k + 1, M::process_name(steps[k].0)));
+            words::waits(&M::process_name(pid), stop, always & 1 << pid != 0);
+        }
+        let Some((weak, strong)) = live.edges.fairness_that_settles(live.fair, inside, required)? else {
+            words::loops(waiting.is_empty());
+            return Ok(Waits::default());
+        };
+        let (weak, strong) = (self.named(weak), self.named(strong));
+        let phrased = |off: &str, on: &str| {
+            let mut parts = Vec::new();
+            if !weak.is_empty() {
+                parts.push(format!("{off} `unfair` on {}", weak.iter().map(|w| format!("`{w}`")).collect::<Vec<_>>().join(" and ")));
+            }
+            if !strong.is_empty() {
+                parts.push(format!("{on} `{}`", strong.iter().map(|w| format!("fair strong {w};")).collect::<Vec<_>>().join(" ")));
+            }
+            parts.join(" and ")
+        };
+        let who: Vec<String> = weak.iter().chain(&strong).map(|w| format!("`{w}`")).collect();
+        let (who, one) = (who.join(" and "), who.len() == 1);
+        words::settles(claim, &phrased("without", "with"));
+        Ok(Waits {
+            reason: format!(": {who} {} for ever", if one { "waits" } else { "wait" }),
+            next: format!(
+                "change the program so that {who} {} a turn, or {} if the real locks and scheduler promise that",
+                if one { "gets" } else { "get" },
+                phrased("drop", "write"),
+            ),
+        })
+    }
+
+    /// The processes in `mask`, with a set that is there whole under its own name.
+    fn named(&self, mask: u64) -> Vec<String> {
+        let names: Vec<String> = (0..self.processes).map(M::process_name).collect();
+        let mut out: Vec<String> = Vec::new();
+        for pid in bits(mask) {
+            let set = family(&names[pid]);
+            let whole = (0..names.len()).all(|other| family(&names[other]) != set || mask & 1 << other != 0);
+            let name = if whole { set } else { &names[pid] };
+            if out.last().is_none_or(|last| last != name) {
+                out.push(name.to_owned());
+            }
+        }
+        out
+    }
+}
+
+fn bits(mask: u64) -> impl Iterator<Item = usize> {
+    (0..64).filter(move |pid| mask & 1 << pid != 0)
+}
+
 impl Graph {
+    /// The processes to make weakly and strongly fair so that no fair behavior stays `inside`, with
+    /// none that could be left out. `None` if no fairness does it.
+    fn fairness_that_settles(
+        &self, fair: u64, inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
+    ) -> io::Result<Option<(u64, u64)>> {
+        let (mut weak, mut strong) = (0u64, 0u64);
+        while let Some((component, members)) = self.fair_component_with(fair | weak | strong, strong, inside, required)? {
+            let (mut able, mut always, mut moving) = (0u64, !0u64, 0u64);
+            for &s in &component {
+                let row = self.row(s)?;
+                able |= row.offers();
+                always &= row.offers();
+                moving |= row.iter().filter(|e| !e.spurious && members.contains(&e.to)).fold(0, |mask, e| mask | 1 << e.pid);
+            }
+            let waiting = able & !moving;
+            let (more_weak, more_strong) = (waiting & always & !fair & !weak, waiting & !always & !strong);
+            if more_weak | more_strong == 0 {
+                return Ok(None);
+            }
+            weak |= more_weak;
+            strong |= more_strong;
+        }
+        weak &= !strong;
+        for pid in bits(weak | strong) {
+            let (w, s) = (weak & !(1 << pid), strong & !(1 << pid));
+            if self.fair_component_with(fair | w | s, s, inside, required)?.is_none() {
+                (weak, strong) = (w, s);
+            }
+        }
+        Ok(Some((weak, strong)))
+    }
+
+    fn fair_component(
+        &self, fair: u64, inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
+    ) -> io::Result<Option<Component>> {
+        self.fair_component_with(fair, 0, inside, required)
+    }
+
     /// Finds a strongly connected set of `inside` states that a fair behavior can stay in forever:
     /// weak fairness for each fair process, and strong fairness for receiving from each sender.
     /// Streett-style: a component that starves some receive action loses the states where that
-    /// action is enabled, and what remains is searched again.
-    fn fair_component(
-        &self, fair: u64, inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
+    /// action is enabled, and what remains is searched again. The processes in `strong` are strongly
+    /// fair here even if the model does not say so.
+    fn fair_component_with(
+        &self, fair: u64, strong: u64, inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
     ) -> io::Result<Option<Component>> {
         // Removing vertices cannot join two different components. Search
         // their remainders together in the next pass, freeing the previous
         // traversal and never recursing on the process stack.
         let mut remaining: Option<HashSet<usize>> = None;
+        let action_of = |edge: Edge| {
+            let process = !edge.spurious && strong & 1 << edge.pid != 0;
+            edge.strong_action().or(process.then_some((edge.pid, STRONG_PROCESS)))
+        };
         loop {
             let keep = |id| remaining.as_ref().map_or_else(|| inside(id), |set| set.contains(&id));
             let mut rest = HashSet::new();
@@ -1994,12 +2153,12 @@ impl Graph {
                         if edge.spurious {
                             continue;
                         }
-                        if let Some(action) = edge.strong_action() {
+                        if let Some(action) = action_of(edge) {
                             offered.insert(action);
                         }
                         if members.contains(&edge.to) {
                             stepped |= 1 << edge.pid;
-                            if let Some(action) = edge.strong_action() {
+                            if let Some(action) = action_of(edge) {
                                 taken.insert(action);
                             }
                         }
@@ -2017,7 +2176,7 @@ impl Graph {
                 }
                 for &s in &component {
                     let offers_starved = self.row(s)?.iter()
-                        .filter_map(Edge::strong_action)
+                        .filter_map(action_of)
                         .any(|action| starved.contains(&action));
                     if !offers_starved {
                         rest.insert(s);

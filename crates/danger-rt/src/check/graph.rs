@@ -230,6 +230,11 @@ impl Row {
         self.iter().fold(0, |mask, e| mask | (1 << e.pid))
     }
 
+    /// The processes with a step that is not only a spurious failure.
+    pub fn offers(&self) -> u64 {
+        self.iter().filter(|e| !e.spurious).fold(0, |mask, e| mask | (1 << e.pid))
+    }
+
     pub fn permits_stutter(&self, fair: u64) -> bool {
         self.iter().all(|e| fair & (1 << e.pid) == 0 && e.sender == NO_SENDER)
     }

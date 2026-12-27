@@ -347,7 +347,9 @@ impl Report {
                 claim.line = answers[0].line.or(claim.line);
             }
             (_, Outcome::Broken) => {
-                claim.next = format!("fix the program so that no run breaks `{id}`: the trace is a real run");
+                if claim.next.is_empty() {
+                    claim.next = format!("fix the program so that no run breaks `{id}`: the trace is a real run");
+                }
             }
             (Status::Proved { given, .. }, _) if !given.is_empty() => {
                 let given: Vec<&str> = given.iter().map(String::as_str).collect();

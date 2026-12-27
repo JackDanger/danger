@@ -62,6 +62,17 @@ settles nothing.
 | 3 | The checker refuses the program | Read the reason. It may have behaviors the checker does not explore |
 | 4 | The input or command line is not valid, or a tool is missing | Fix that first. No claim was tried |
 
+## A process that waits for ever
+
+By default a process is weakly fair: it moves if it stays able to. One that needs a lock which another
+keeps taking is able to again and again, but never for good, so a `leads_to` or `eventually` claim that
+needs it to move is broken. Below the trace, `WAITS` names the process and the step that stops it.
+
+`next` gives a `fair strong NAME;` line, or an `unfair` to drop, only after a second search in which
+nothing breaks the claim with that change. The line is an assumption about the real program. Write it
+where the lock hands out turns, as one with a queue does. Otherwise change the program, for example so
+that the waiter reads an atomic. If no `fair` line would settle the claim, the report says so.
+
 ## Accepting a gap
 
 ```rust
