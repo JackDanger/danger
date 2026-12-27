@@ -81,6 +81,13 @@ fn running(pid: u32) -> bool {
     processes().iter().any(|(p, _, state, _)| *p == pid && !state.starts_with('Z'))
 }
 
+/// Whether the program is a checker. The `rustc` that builds one names it too, as an argument, and
+/// on a busy machine runs for as long as a checker that has settled.
+fn is_checker(command: &str) -> bool {
+    let program = command.split(' ').next().unwrap_or_default();
+    Path::new(program).file_name().is_some_and(|name| name.to_string_lossy().contains("-check"))
+}
+
 /// The checker that `client` runs once it has run for a while, past the short first try.
 fn checker_of(project: &Project, command: &str, client: &mut Child) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(300);
@@ -91,7 +98,7 @@ fn checker_of(project: &Project, command: &str, client: &mut Child) -> u32 {
             panic!("`danger {command}` ended with {status} before its checker had run for long:\n{said}");
         }
         let now = processes().into_iter().find(|(_, parent, state, command)| {
-            *parent == client.id() && !state.starts_with('Z') && command.contains("-check")
+            *parent == client.id() && !state.starts_with('Z') && is_checker(command)
         });
         match (now, seen) {
             (Some((pid, ..)), Some((was, since))) if pid == was && since.elapsed() > Duration::from_secs(2) => return pid,
