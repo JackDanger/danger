@@ -154,7 +154,8 @@ fn a_shipped_variant_that_breaks_an_invariant_is_never_proved() {
         include_str!("../../../../../examples/three_counters.dg"),
     ] {
         for expected in &model(source).expectations {
-            let Verdict::Violates(name) = &expected.verdict else { continue };
+            let Verdict::Violates(names) = &expected.verdict else { continue };
+            let name = &names[0];
             let program = model(source);
             if !program.invariants.iter().any(|i| i.name == *name) {
                 continue;

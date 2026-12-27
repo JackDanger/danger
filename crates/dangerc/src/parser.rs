@@ -215,15 +215,13 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
             program.properties.push(hot_property(proc));
         }
     }
-    if program.expectations.iter().any(|e| e.local_verdict.is_some()) {
-        check_local_expectations(&program)?;
-    }
+    check_expected_verdicts(&program)?;
     crate::claims::distinct(&program)?;
     Ok(program)
 }
 
 // Validate before choosing an explorer, including in a read-only test plan.
-fn check_local_expectations(program: &Program) -> Result<()> {
+fn check_expected_verdicts(program: &Program) -> Result<()> {
     let mut cases = std::collections::BTreeMap::new();
     for e in &program.expectations {
         let variants = e.variants.iter().collect::<std::collections::BTreeSet<_>>();
@@ -238,13 +236,14 @@ fn check_local_expectations(program: &Program) -> Result<()> {
                 )));
             }
         }
-        if let Some(Verdict::Violates(name)) = &e.local_verdict {
+        for (name, local) in e.verdict.violated().map(|n| (n, false)).chain(e.local_verdict.iter().flat_map(Verdict::violated).map(|n| (n, true))) {
             let known = program.invariants.iter().chain(&program.transitions).any(|p| p.name == *name)
                 || program.properties.iter().any(|p| p.name == *name)
                 || program.monitors.iter().any(|m| m.name == *name)
                 || program.refinements.iter().any(|r| r.spec == *name);
             if !known {
-                return Err(Error::at(e.line, format!("unknown rule `{name}` in `#[expect_local(violates({name}))]`")));
+                let place = if local { "#[expect_local(violates(..))]" } else { "expect" };
+                return Err(Error::at(e.line, format!("unknown rule `{name}` in `{place}`: `violates` takes the name of a claim in this file")));
             }
         }
     }
@@ -1275,9 +1274,9 @@ impl Parser {
                         if !attr.eat("(") {
                             return Err(Error::at(at, "name a rule with `#[expect_local(violates(NAME))]`"));
                         }
-                        let name = attr.ident()?;
+                        let names = attr.violated()?;
                         attr.expect(")")?;
-                        Verdict::Violates(name)
+                        Verdict::Violates(names)
                     } else {
                         attr.verdict()?
                     });
@@ -1305,17 +1304,30 @@ impl Parser {
         Ok(Expectation { variants, model, verdict, local_verdict, slow, line })
     }
 
+    /// The claims after `violates`.
+    fn violated(&mut self) -> Result<Vec<String>> {
+        let mut claims: Vec<String> = Vec::new();
+        loop {
+            let line = self.line();
+            let claim = self.ident()?;
+            if matches!(claim.as_str(), "assertion" | "overflow" | "deadlock" | "leak" | "barrier") {
+                return Err(Error::at(line, format!("`{claim}` is a verdict of its own: write `=> {claim}`. `violates` takes the name of a claim")));
+            }
+            if claims.contains(&claim) {
+                return Err(Error::at(line, format!("`{claim}` is named twice in this `violates`")));
+            }
+            claims.push(claim);
+            if !self.eat(",") {
+                return Ok(claims);
+            }
+        }
+    }
+
     fn verdict(&mut self) -> Result<Verdict> {
         let line = self.line();
         Ok(match self.ident()?.as_str() {
             "pass" => Verdict::Pass,
-            "violates" => {
-                let claim = self.ident()?;
-                if matches!(claim.as_str(), "assertion" | "overflow" | "deadlock" | "leak" | "barrier") {
-                    return Err(Error::at(line, format!("`{claim}` is a verdict of its own: write `=> {claim}`. `violates` takes the name of a claim")));
-                }
-                Verdict::Violates(claim)
-            }
+            "violates" => Verdict::Violates(self.violated()?),
             "assertion" => Verdict::Assertion,
             "overflow" => Verdict::Overflow,
             "deadlock" => Verdict::Deadlock,

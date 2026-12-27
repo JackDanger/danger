@@ -227,3 +227,29 @@ fn interchangeable_processes_are_explored_once_with_the_same_verdicts() {
         }
     }
 }
+
+#[test]
+fn an_expect_confirms_every_claim_that_it_names() {
+    expectations_hold("two_broken.dg");
+    let source = std::fs::read_to_string(fixture("two_broken.dg")).unwrap();
+    let dir = std::env::temp_dir().join(format!("danger-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let test = |from: &str, to: &str| {
+        let path = dir.join("model.dg");
+        assert!(source.contains(from), "{from}");
+        std::fs::write(&path, source.replacen(from, to, 1)).unwrap();
+        let output = danger(&["test", path.to_str().unwrap()]);
+        let text = [output.stdout, output.stderr].map(|s| String::from_utf8(s).unwrap()).concat();
+        (output.status.code(), text)
+    };
+    let (code, text) = test("[twice] => violates at_most_one, done_means_one", "[twice] => violates at_most_one, never_three");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("expected violates at_most_one, never_three, got violates at_most_one"), "{text}");
+    assert!(text.contains("No run that this search made breaks `never_three`"), "{text}");
+    let (code, text) = test("[twice] => violates at_most_one", "[twice] => violates at_most");
+    assert_eq!(code, Some(4), "{text}");
+    assert!(text.contains("unknown rule `at_most` in `expect`"), "{text}");
+    let (_, text) = test("[twice] => violates at_most_one", "[twice] => violates at_most_one, at_most_one");
+    assert!(text.contains("named twice"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

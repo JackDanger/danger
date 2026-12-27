@@ -245,9 +245,16 @@ fn local(
     if case.mode == "fine" || (case.spec.is_some() && inv.fine) {
         cmd.arg("--fine");
     }
-    // An expected failure is one failure, so there is nothing to find past it.
-    if !matches!(case.expected, Verdict::Pass | Verdict::Proved { .. }) && inv.trace.is_none() {
-        cmd.arg("--first-failure");
+    // There is nothing to find past the failures that a case expects.
+    match &case.expected {
+        _ if inv.trace.is_some() => {}
+        Verdict::Pass | Verdict::Proved { .. } => {}
+        Verdict::Violates(names) => {
+            cmd.args(["--until", &names.join(",")]);
+        }
+        _ => {
+            cmd.arg("--first-failure");
+        }
     }
     if let Some(spec) = &case.spec {
         cmd.env("DANGER_SPEC", spec);
@@ -445,7 +452,7 @@ pub(crate) fn mir(output: &mut ExploreOutput, inv: &Invocation, source: Option<(
         }
         "fail" => {
             let kind = match &read.verdict {
-                Some(Verdict::Violates(name)) => report.ids().find(|(_, id)| *id == name).map(|(kind, id)| (kind, id.to_owned())),
+                Some(Verdict::Violates(names)) => report.ids().find(|(_, id)| names.iter().any(|n| n == id)).map(|(kind, id)| (kind, id.to_owned())),
                 Some(Verdict::Assertion) => Some((Kind::Panic, Kind::Panic.slug().to_owned())),
                 Some(Verdict::Overflow) => Some((Kind::Overflow, Kind::Overflow.slug().to_owned())),
                 Some(Verdict::Deadlock) => Some((Kind::Deadlock, Kind::Deadlock.slug().to_owned())),

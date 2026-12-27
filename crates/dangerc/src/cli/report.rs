@@ -987,6 +987,17 @@ impl<'a> Report<'a> {
                 outcome.verdict = Some(case.expected.clone());
             }
         }
+        // The run's own verdict is the first failure. The search goes on, so the report has the rest.
+        let broken = output.report.as_ref().map(|r| r.broken()).unwrap_or_default();
+        let mut unbroken = Vec::new();
+        if let (Verdict::Violates(named), Some(Verdict::Violates(first))) = (&case.expected, &outcome.verdict) {
+            if first.iter().all(|f| named.contains(f)) {
+                unbroken = named.iter().filter(|n| !first.contains(n) && !broken.contains(n)).cloned().collect();
+                if unbroken.is_empty() {
+                    outcome.verdict = Some(case.expected.clone());
+                }
+            }
+        }
         let ok = outcome.verdict.as_ref() == Some(&case.expected);
         self.total += 1;
         if !ok {
@@ -1036,6 +1047,12 @@ impl<'a> Report<'a> {
         };
         println!("  {mark}  {name:<12}  {mode:<6}  {verdict}{states}{timing}");
         if !ok {
+            for name in &unbroken {
+                match self.explorer_of(module) {
+                    "mir" => println!("    `{name}` wasn't tested: the MIR explorer stops at its first failure. Give `{name}` an `expect` of its own, on a variant that breaks it alone."),
+                    _ => println!("    No run that this search made breaks `{name}`."),
+                }
+            }
             if outcome.retry_limit.is_none() || self.inv.verbose {
                 let combined = format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());
                 for line in excerpt(&combined) {

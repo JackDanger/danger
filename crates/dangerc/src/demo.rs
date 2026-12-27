@@ -92,7 +92,7 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     excerpt(&source.text, atomic, accent, reset);
     let trace = check(
         &build(1, &["racy".to_string()])?,
-        Verdict::Violates("nothing_lost".to_string()),
+        Verdict::Violates(vec!["nothing_lost".to_string()]),
     )?;
     if let Some(race) = Race::from_trace(&trace) {
         println!(

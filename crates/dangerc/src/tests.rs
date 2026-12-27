@@ -1216,11 +1216,11 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
 fn verdict_of_handles_mir_explorer_outputs() {
     assert_eq!(
         crate::verdict_of("INVARIANT VIOLATED: `peterson::__dg_invariant__mutual_exclusion`"),
-        Some(Verdict::Violates("mutual_exclusion".to_string()))
+        Some(Verdict::Violates(vec!["mutual_exclusion".to_string()]))
     );
     assert_eq!(
         crate::verdict_of("LIVENESS VIOLATED: `peterson::__dg_from__no_starvation__0,peterson::__dg_to__no_starvation__0`"),
-        Some(Verdict::Violates("no_starvation".to_string()))
+        Some(Verdict::Violates(vec!["no_starvation".to_string()]))
     );
     assert_eq!(crate::verdict_of("BARRIER ABORT: linear value live"), Some(Verdict::Barrier));
     assert_eq!(

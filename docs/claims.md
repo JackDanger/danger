@@ -41,8 +41,8 @@ or at 20,000 if that is more.
   settled until it is fixed.
 - An invariant that panics is not asked again. It stays undecided, as does whichever of `panic` and
   `overflow` is not broken yet.
-- `danger test` stops at the first failure of a case that expects one, and compares that one. The MIR
-  explorer always stops there.
+- `danger test` stops once each failure that a case expects has been found, or as soon as the first
+  one is another. The MIR explorer always stops at its first failure.
 
 ## A search that cannot end
 

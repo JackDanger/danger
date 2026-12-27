@@ -118,7 +118,7 @@ monitor     := "monitor" IDENT "observes" type "{" {mvar | state} "}"
 model       := "model" [IDENT] "{" {IDENT "=" expr ";" | "constraint" expr ";"} "}"
 expect      := "expect" "[" [IDENT {"," IDENT}] "]" ["model" IDENT] "=>" verdict ";"
 accept      := "accept" IDENT ":" STRING ";"
-verdict     := "proved" IDENT ["given" IDENT {"," IDENT}] | "pass" | "violates" IDENT | "assertion" | "deadlock" | "race" | "leak"
+verdict     := "proved" IDENT ["given" IDENT {"," IDENT}] | "pass" | "violates" IDENT {"," IDENT} | "assertion" | "deadlock" | "race" | "leak"
 
 clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "total_if" antt | ..
 ```

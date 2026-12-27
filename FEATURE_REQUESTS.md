@@ -349,9 +349,6 @@ Where one does not hold yet, the gap is a request below.
 - **Fold `if VARIANT` inside a process for the prover.** The relation folds variant branches only
   in some positions, so a candidate design written as a variant must act through function values.
   Done when any `if variant` in a process body selects one side in the proof.
-- **Match every broken claim in `expect`.** `expect [v] => violates a, b;` checks only the first
-  failure, so a design comparison needs `danger check` per claim. Done when each named claim's
-  verdict is matched.
 - **Bounded response.** "retired within k steps of the last release" has no claim form. Done when
   a bounded `leads_to` can be checked and proved.
 - **Keep the proved scope when a model has a `constraint`.** A `constraint N <= 1e6;` in the

@@ -615,7 +615,7 @@ fn a_search_for_the_first_failure_says_nothing_of_the_other_claims() {
             let maze = Maze::random(seed);
             let least = maze.breaks().into_values().min();
             MAZE.set(maze);
-            let (_, all) = lost(&Options { first_failure: true, ..Options::default() });
+            let (_, all) = lost(&Options { until: Some(Vec::new()), ..Options::default() });
             if least.is_some() {
                 let broken = all.claims.iter().filter(|c| matches!(c.status, Answer::Broken { .. })).count();
                 assert!(broken >= 1 && all.claims.iter().all(|c| !matches!(c.status, Answer::Checked { .. })), "{seed}");

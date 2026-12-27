@@ -364,7 +364,8 @@ pub struct ModelConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
-    Violates(String),
+    /// A failure of one of these claims, and a run that breaks each of the others.
+    Violates(Vec<String>),
     Assertion,
     Overflow,
     Deadlock,
@@ -374,11 +375,19 @@ pub enum Verdict {
     Proved { claim: String, given: Vec<String> },
 }
 
+impl Verdict {
+    /// The claims that a `violates` names.
+    pub fn violated(&self) -> impl Iterator<Item = &String> {
+        let names: &[String] = if let Verdict::Violates(names) = self { names } else { &[] };
+        names.iter()
+    }
+}
+
 impl std::fmt::Display for Verdict {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Verdict::Pass => write!(f, "pass"),
-            Verdict::Violates(name) => write!(f, "violates {name}"),
+            Verdict::Violates(claims) => write!(f, "violates {}", claims.join(", ")),
             Verdict::Assertion => write!(f, "assertion"),
             Verdict::Overflow => write!(f, "overflow"),
             Verdict::Deadlock => write!(f, "deadlock"),

@@ -642,8 +642,9 @@ pub struct Options {
     pub allow_slow_storage: bool,
     /// Whether to stop, from the time spent on reading states back and when the search began.
     pub slow_storage: fn(Duration, Instant) -> bool,
-    /// `--first-failure`: end the search at the first claim that breaks.
-    pub first_failure: bool,
+    /// `--until A,B`: end the search once a run has broken each of these claims, or once the first
+    /// claim to break is another one. With no names, as in `--first-failure`, any claim ends it.
+    pub until: Option<Vec<String>>,
 }
 
 /// Whether reading older states back from disk has taken over a minute and most of the time since
@@ -661,7 +662,7 @@ impl Default for Options {
             trace: None,
             allow_slow_storage: false,
             slow_storage: reads_dominate,
-            first_failure: false,
+            until: None,
         }
     }
 }
@@ -683,7 +684,7 @@ pub fn splits_locks() -> bool {
 }
 
 const CHECKER_OPTIONS: &str =
-    "the checker takes --max-states N, --no-liveness, --no-symmetry, --fine, --first-failure, --trace PATH and --allow-slow-storage";
+    "the checker takes --max-states N, --no-liveness, --no-symmetry, --fine, --first-failure, --until NAMES, --trace PATH and --allow-slow-storage";
 
 fn refuse_option(message: String) -> ! {
     eprintln!("error: {message}; {CHECKER_OPTIONS}");
@@ -707,7 +708,11 @@ impl Options {
                 "--no-liveness" => options.check_liveness = false,
                 "--no-symmetry" => options.symmetry = false,
                 "--allow-slow-storage" => options.allow_slow_storage = true,
-                "--first-failure" => options.first_failure = true,
+                "--first-failure" => options.until = Some(Vec::new()),
+                "--until" => {
+                    let names = args.next().unwrap_or_else(|| refuse_option("--until needs the names of claims".to_owned()));
+                    options.until = Some(names.split(',').map(str::to_owned).collect());
+                }
                 "--fine" => FINE.store(true, std::sync::atomic::Ordering::Relaxed),
                 "--trace" => {
                     let value = args.next().unwrap_or_default();
@@ -1171,6 +1176,7 @@ struct Explorer<M: Model> {
     refinements: Vec<Box<dyn Refinement<M::State>>>,
     persistence: Vec<Invariant<M::State>>,
     constraints: Vec<Invariant<M::State>>,
+    until: Option<Vec<String>>,
     history: History,
     /// Consecutive snapshots ending at history.len(). The log, rather
     /// than the cache, determines which states must still be expanded.
@@ -1230,6 +1236,7 @@ impl<M: Model> Explorer<M> {
             asked_refinements: Vec::new(),
             again: again::Again::new(),
             limit: options.max_states,
+            until: options.until.clone(),
             widths: Widths::default(),
             invariants: M::invariants(),
             properties,
@@ -1253,10 +1260,17 @@ impl<M: Model> Explorer<M> {
     /// Records the claim that the lines just printed show to be broken.
     fn broke(&mut self, kind: Kind, id: &str, line: Option<u32>, reason: String) {
         let found = self.found.get_mut();
-        if found.broken.is_empty() {
+        if found.broken.is_empty() && self.until.is_none() {
             self.limit = self.limit.min(self.history.len().saturating_mul(2).max(PAST_FAILURE));
         }
         found.broke(kind, id, line, reason);
+    }
+
+    /// Whether the search has found what `--until` asked of it.
+    fn found_enough(&self) -> bool {
+        let Some(sought) = &self.until else { return false };
+        let found = self.found.borrow();
+        found.broken.first().is_some_and(|first| !sought.contains(&first.id) || sought.iter().all(|id| found.has(id)))
     }
 
     fn knows(&self, id: &str) -> bool {
@@ -1556,7 +1570,7 @@ impl<M: Model> Explorer<M> {
                 }
             }
         }
-        if options.first_failure && self.failed() {
+        if self.found_enough() {
             return Ok(Verdict::Fail);
         }
 
@@ -1625,7 +1639,7 @@ impl<M: Model> Explorer<M> {
                             self.print_trace(current, None)?;
                             words::panic_end(&who, &at);
                             self.broke(claim, claim.slug(), line_of(&at), format!("{who}: {message}"));
-                            if options.first_failure {
+                            if self.found_enough() {
                                 return Ok(Verdict::Fail);
                             }
                             continue;
@@ -1656,7 +1670,7 @@ impl<M: Model> Explorer<M> {
                                 return Ok(Verdict::Fail);
                             }
                             self.ask_invariants(&next, id, transitions)?;
-                            if options.first_failure && self.failed() {
+                            if self.found_enough() {
                                 return Ok(Verdict::Fail);
                             }
                             if self.history.len().is_multiple_of(1_000_000) {
@@ -1666,7 +1680,7 @@ impl<M: Model> Explorer<M> {
                         }
                     };
                     self.ask_refinements(state, raw.as_ref().unwrap_or(&next), current, (pid, target, choice))?;
-                    if options.first_failure && self.failed() {
+                    if self.found_enough() {
                         return Ok(Verdict::Fail);
                     }
                     if known.is_none() {
@@ -1717,7 +1731,7 @@ impl<M: Model> Explorer<M> {
                     self.print_trace(current, None)?;
                     self.broke(Kind::Leak, Kind::Leak.slug(), None, why);
                 }
-                if options.first_failure && self.failed() {
+                if self.found_enough() {
                     return Ok(Verdict::Fail);
                 }
             }

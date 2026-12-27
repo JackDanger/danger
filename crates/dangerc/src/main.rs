@@ -1186,7 +1186,7 @@ fn verdict_of(output: &str) -> Option<Verdict> {
                     },
                     None => name,
                 };
-                return Some(Verdict::Violates(name.to_string()));
+                return Some(Verdict::Violates(vec![name.to_string()]));
             }
         }
         // MIR reports the barrier before printing the panic site. An
