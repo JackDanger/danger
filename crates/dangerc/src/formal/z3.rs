@@ -194,7 +194,7 @@ fn fetch() -> Result<PathBuf, String> {
         .ok_or("neither XDG_CACHE_HOME nor HOME is set, so there is nowhere to cache one")?;
     let release = toolchain::current_release_version()?;
     let target = toolchain::host_target();
-    let (archive_url, sha_url) = toolchain::release_archive_urls("z3", &release, &target)
+    let (archive_url, sha_url) = toolchain::release_archive_urls("z3", &release, target)
         .map_err(|e| format!("the pinned z3 archive cannot be named: {e}"))?;
     let name = archive_url.rsplit('/').next().unwrap_or("danger-z3.tar.gz").to_owned();
     let pinned = cache.join("z3").join(Z3_REQUIRED_VERSION);
@@ -231,7 +231,7 @@ fn fetch() -> Result<PathBuf, String> {
     let binary = root.join("bin").join(format!("z3{}", std::env::consts::EXE_SUFFIX));
     make_executable(&binary)?;
     match examine(&binary) {
-        Ok(found) if says_pin(&found) => install(&root, &pinned, &target),
+        Ok(found) if says_pin(&found) => install(&root, &pinned, target),
         Ok(found) => Err(format!(
             "release {release} packages a z3 that reports {found}, not {Z3_REQUIRED_VERSION}: \
              refusing to use it as the pinned solver"

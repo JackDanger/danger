@@ -688,8 +688,9 @@ fn only_a_word_that_moves_one_way_at_every_point_counts() {
     assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20], [1, 2, 3, 4, 5]], true), Some(("c".into(), Some("c < 2".into()))));
 }
 
-// The F4 shape: a process parks one statement before the release that ends another's wait.
-// Weak process fairness must schedule the parked statement, so the waiter's property holds.
+// The F4 shape without its lock: a process parks one statement before the release that ends
+// another's wait. The statement is enabled in every state, so weak process fairness must schedule
+// it and the waiter's property holds. `LockedRelease` is the shape of examples/fairness_probe.dg.
 // State: (part, holder_pc, waiter_pc, waiter_v); parts: 0 idle, 1 armed, 2 released.
 struct ParkedRelease;
 
@@ -742,4 +743,52 @@ fn a_parked_release_still_releases_a_fair_waiter() {
     ex.keep = 4;
     let verdict = ex.run(&options).expect("the parked-release probe runs");
     assert!(matches!(verdict, Verdict::Pass), "{verdict:?}");
+}
+
+// The same with the lock that both take in examples/fairness_probe.dg. The waiter holds it in one
+// state of each round, so the parked statement is not enabled throughout: weak fairness owes the
+// holder nothing, and strong fairness does. State: (part, holder_pc, waiter_pc).
+struct LockedRelease<const STRONG: bool>;
+
+impl<const STRONG: bool> Model for LockedRelease<STRONG> {
+    type State = (u64, u64, u64);
+    fn init() -> Self::State { (0, 0, 0) }
+    fn processes(_: &Self::State) -> usize { 2 }
+    fn process_name(p: usize) -> String { if p == 0 { "holder".into() } else { "waiter".into() } }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_strong(p: usize) -> bool { STRONG && p == 0 }
+    fn is_done(s: &Self::State, p: usize) -> bool { if p == 0 { s.1 == 1 } else { s.2 == 3 } }
+    fn step(s: &mut Self::State, p: usize, _: &mut Oracle) -> Status {
+        match (p, s.1, s.2) {
+            (0, 0, 2) => return Status::Blocked,
+            (0, 0, _) => (s.0, s.1) = (2, 1),
+            (1, _, 0) => s.2 = 1,
+            (1, _, 1) => s.2 = 2,
+            (1, _, 2) => s.2 = if s.0 == 2 { 3 } else { 1 },
+            _ => return Status::Done,
+        }
+        Status::Ran
+    }
+    fn location(_: &Self::State, p: usize) -> String { Self::process_name(p) }
+    fn describe(s: &Self::State) -> Vec<(String, String)> { vec![("part".into(), s.0.to_string())] }
+    fn invariants() -> Vec<Invariant<Self::State>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<Self::State>> {
+        vec![LeadsTo { name: "released".into(), p: Box::new(|s: &Self::State| s.2 == 1), q: Box::new(|s: &Self::State| s.2 == 3) }]
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
+}
+
+#[test]
+fn a_release_behind_a_contended_lock_needs_strong_fairness() {
+    fn verdict<M: Model>() -> Verdict {
+        let options = Options { max_states: 64, check_liveness: true, ..Default::default() };
+        let mut ex = Explorer::<M>::new("locked", &options, History::with_settings(8, std::path::PathBuf::new(), 0));
+        ex.keep = 4;
+        ex.run(&options).expect("the locked-release probe runs")
+    }
+    let weak = verdict::<LockedRelease<false>>();
+    assert!(!matches!(weak, Verdict::Pass), "{weak:?}");
+    let strong = verdict::<LockedRelease<true>>();
+    assert!(matches!(strong, Verdict::Pass), "{strong:?}");
 }
