@@ -2319,23 +2319,11 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         replacements: &[
             (
                 "pub type Box<T> = alloc::boxed::Box<T>;",
-                "pub use alloc::boxed::Box;\n    #[doc(hidden)]\n    pub use crate::sealed::Private;",
+                "pub type Box<T> = alloc::boxed::Box<T>;\n    #[doc(hidden)]\n    pub use crate::sealed::Private;",
             ),
             (
                 "        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                $crate::clone_box(&**self)\n            }\n        }\n\n        #[allow(unknown_lints, non_local_definitions)]\n        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + $crate::__private::Send + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                $crate::clone_box(&**self)\n            }\n        }\n\n        #[allow(unknown_lints, non_local_definitions)]\n        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + $crate::__private::Sync + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                $crate::clone_box(&**self)\n            }\n        }\n\n        #[allow(unknown_lints, non_local_definitions)]\n        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + $crate::__private::Send + $crate::__private::Sync + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                $crate::clone_box(&**self)\n            }\n        }",
                 "        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                let mut fat_ptr: *mut (dyn $($path)* + 'clone) = (&**self) as *const (dyn $($path)* + 'clone) as *mut (dyn $($path)* + 'clone);\n                unsafe {\n                    let data_ptr = core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ();\n                    *data_ptr = $crate::DynClone::__clone_box(&**self, $crate::__private::Private);\n                    $crate::__private::Box::from_raw(fat_ptr)\n                }\n            }\n        }",
-            ),
-            (
-                "    impl Sealed for str {}\n    impl<T: Clone> Sealed for [T] {}",
-                "",
-            ),
-            (
-                "impl DynClone for str {\n    fn __clone_box(&self, _: Private) -> *mut () {\n        Box::<str>::into_raw(Box::from(self)) as *mut ()\n    }\n}",
-                "",
-            ),
-            (
-                "impl<T> DynClone for [T]\nwhere\n    T: Clone,\n{\n    fn __clone_box(&self, _: Private) -> *mut () {\n        Box::<[T]>::into_raw(self.iter().cloned().collect()) as *mut ()\n    }\n}",
-                "",
             ),
         ],
     },
