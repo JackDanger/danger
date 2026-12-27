@@ -2108,19 +2108,9 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
         package: "libm",
         markers: &[
-            "self.to_bits().signed()",
             "rlo.signed().wrapping_neg().unsigned()",
-            "type SignedInt: Int\n",
         ],
         replacements: &[
-            (
-                "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
-                "    type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;",
-            ),
-            (
-                "self.to_bits().signed()",
-                "Self::SignedInt::from_unsigned(self.to_bits())",
-            ),
             (
                 "rlo = rlo.signed().wrapping_neg().unsigned();",
                 "rlo = rlo.wrapping_neg();",
@@ -2128,15 +2118,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "rhi = rhi.signed().wrapping_neg().unsigned() - IntTy::<F>::from(rlo != zero);",
                 "rhi = rhi.wrapping_neg() - IntTy::<F>::from(rlo != zero);",
-            ),
-            (
-                "let mut i: F::SignedInt = rhi.signed();",
-                "let mut i: F::SignedInt = F::SignedInt::from_unsigned(rhi);",
-            ),
-            ("i = iu.signed();", "i = F::SignedInt::from_unsigned(iu);"),
-            (
-                "i = (((rhi >> d) | sticky) << d).signed();",
-                "i = F::SignedInt::from_unsigned(((rhi >> d) | sticky) << d);",
             ),
         ],
     },
@@ -2847,10 +2828,9 @@ fn nonstatic_typeid<T: ?Sized>() -> TypeId {
 
     #[test]
     fn rewrites_libm_tokio_redb_and_unicode_segmentation() {
-        let libm = "    type SignedInt: Int\n        + MinInt<OtherSign = Self::Int, Unsigned = Self::Int>\n        + ops::Neg<Output = Self::SignedInt>;\n        self.to_bits().signed()";
+        let libm = "rlo = rlo.signed().wrapping_neg().unsigned();";
         let libm_out = patch_table("libm", libm.to_string());
-        assert!(libm_out.contains("type SignedInt: Int<OtherSign = Self::Int, Unsigned = Self::Int>"));
-        assert!(libm_out.contains("Self::SignedInt::from_unsigned(self.to_bits())"));
+        assert!(libm_out.contains("rlo = rlo.wrapping_neg();"));
         assert_eq!(patch_table("libm", libm_out.clone()), libm_out);
 
         let redb = "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
