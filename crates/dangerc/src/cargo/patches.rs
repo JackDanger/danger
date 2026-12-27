@@ -702,14 +702,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "VarZeroVec < 'zf , ZeroSlice < Script > > as zerofrom ::",
                         "VarZeroVec < 'zf , &'static [u8] > as zerofrom ::",
-                    )
-                    .replace(
-                        "Self::InversionList(ref t) => ZeroFrom::zero_from(t),",
-                        "Self::InversionList(ref t) => <CodePointInversionList<'_> as ZeroFrom<_>>::zero_from(t),",
-                    )
-                    .replace(
-                        "Self::CPInversionListStrList(ref t) => ZeroFrom::zero_from(t),",
-                        "Self::CPInversionListStrList(ref t) => <CodePointInversionListAndStringList<'_> as ZeroFrom<_>>::zero_from(t),",
                     );
             }
             if out.contains("self.map.get(usize::try_from(prop).ok()?)") {
