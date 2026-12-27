@@ -22,7 +22,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("dyn-hash", &["1.0.0"]),
     ("erased-serde", &["0.4.10"]),
     ("flagset", &["0.4.7"]),
-    ("generic-array", &["0.14.7"]),
     ("half", &["2.7.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
     ("hcl-rs", &["0.19.10", "0.19.8", "0.19.9", "0.20.0", "0.20.1", "0.20.2"]),
@@ -127,7 +126,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
     let text = match package {
         "tokio" | "tokio-util" => rewrite_nonstatic_try_transmute(text),
         "hcl-edit" => rewrite_hcl_edit(text),
-        "generic-array" => rewrite_generic_array_functional(text),
         "chacha20" => rewrite_chacha20_compile_error(text),
         "half" => rewrite_half_zerocopy(text),
         _ => text,
@@ -334,31 +332,6 @@ fn rewrite_hcl_edit(text: String) -> String {
         "            |(mut elements, (line_ending, line_ending_span))| {",
         "            |(mut elements, (line_ending, line_ending_span)): (Vec<Element>, (&str, core::ops::Range<usize>))| {",
     )
-}
-
-fn rewrite_generic_array_functional(text: String) -> String {
-    if text.contains("unsafe trait MappedGenericSequence<T, U>") {
-        return text
-            .replace(
-                "<S as GenericSequence<T>>::Length: ArrayLength<U>,\n{",
-                "<S as GenericSequence<T>>::Length: ArrayLength<U>,\n    <S as MappedGenericSequence<T, U>>::Mapped: GenericSequence<U, Length = <S as GenericSequence<T>>::Length>,\n{",
-            )
-            .replace(
-                "<S as GenericSequence<T>>::Length: ArrayLength<U>,\r\n{",
-                "<S as GenericSequence<T>>::Length: ArrayLength<U>,\r\n    <S as MappedGenericSequence<T, U>>::Mapped: GenericSequence<U, Length = <S as GenericSequence<T>>::Length>,\r\n{",
-            );
-    }
-    if text.contains("impl<T, N> FunctionalSequence<T> for GenericArray<T, N>") {
-        return text.replace(
-            "        Self: MappedGenericSequence<T, U>,\r\n        F: FnMut(T) -> U,",
-            "        Self: MappedGenericSequence<T, U>,\r\n        F: FnMut(Self::Item) -> U,",
-        )
-        .replace(
-            "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(T) -> U,",
-            "        Self: MappedGenericSequence<T, U>,\n        F: FnMut(Self::Item) -> U,",
-        );
-    }
-    text
 }
 
 fn rewrite_chacha20_compile_error(text: String) -> String {
@@ -2311,7 +2284,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "Some(sum / aview0(&axis_length))",
             "pub fn assign_to<P>(&self, to: P)",
             "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
-            "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Output = Self>;",
         ],
         replacements: &[
             (
@@ -2381,10 +2353,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
                 "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize; 0]>;",
-            ),
-            (
-                "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Output = Self>;",
-                "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Elem = MaybeUninit<Self::Elem>, Output = Self>;",
             ),
             (
                 "type Output = <IxDynImpl as Index<usize>>::Output;",
