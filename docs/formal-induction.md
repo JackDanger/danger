@@ -258,9 +258,13 @@ in which nothing was shown to step.
 
 The three stay open in a program with mailboxes or with a set as `aux` state.
 
-It refuses these by line: `if let`, arrays of locks, dormant
-processes, unwinding, contracts and a claim over more than two processes of a
-set of unknown size. A refusal proves nothing. For an `exists` over a range
+An array of locks has one claim to hold per lock. `lock g = bank[i]` reads `i` once, when it takes the
+lock. The engine names the holder of each lock in an array of up to 8 locks whose length is a literal.
+In a longer one `deadlock` may stay open. A claim reads the data as `bank[0]`, and a lemma asks
+`locked(bank[0])`. `examples/bank.dg` proves transfers between any two accounts.
+
+It refuses these by line: `if let`, dormant processes, unwinding, contracts and a claim over more than
+two processes of a set of unknown size. A refusal proves nothing. For an `exists` over a range
 whose bounds are not literals, the proof tries the cells that the step and the
 state before it name.
 
@@ -350,12 +354,13 @@ Two questions have separate answers.
 
 | Question | Command | Exits 0 when |
 |---|---|---|
-| Is every claim settled? | `danger prove lock.dg` or `danger check lock.dg --prove` | Each claim is proved, and so is everything its proof rests on |
+| Is every claim settled? | `danger prove lock.dg` or `danger check lock.dg --prove` | Each claim is proved, so is everything its proof rests on, and no run was found that breaks `panic`, `overflow` or `deadlock` |
 | Is the saved proof current? | `danger prove lock.dg --check` | The saved facts alone prove every claim, given no more and no less than the file says, and none is stale |
 
 Once the declared claims are proved, `danger prove` also reports `panic`,
-`overflow`, `deadlock` and `leak`. They do not change its exit code unless a declared
-claim rests on one. Take two `u8` counters `a` and `b` that a loop raises in
+`overflow`, `deadlock` and `leak`. If a real run breaks one, that is the answer: it exits 1,
+unless the program says `accept deadlock: "REASON";`. One that merely stays open does not change the
+exit code unless a declared claim rests on it. Take two `u8` counters `a` and `b` that a loop raises in
 turn, and the claim `b <= a`. It holds only up to the first overflow. `danger prove` saves
 that proof, names the claim and `overflow` in an `open:` line and exits 2, since
 [a proof reaches no further than what it rests on](claims.md). `--check` exits

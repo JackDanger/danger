@@ -331,7 +331,10 @@ impl Writer<'_, '_> {
                 if !matches!(**index, Word::Cell(k) if self.fact.cells.get(k) == Some(array)) {
                     self.when.push(format!("{at} < {base}.len()"));
                 }
-                format!("{base}[{at}]{rest}")
+                match base.strip_suffix(" is locked") {
+                    Some(lock) => format!("locked({lock}[{at}])"),
+                    None => format!("{base}[{at}]{rest}"),
+                }
             }
             Word::Number(n) => number(beside?, *n),
             Word::Param(name) => name.clone(),

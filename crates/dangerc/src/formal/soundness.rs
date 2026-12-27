@@ -528,6 +528,15 @@ fn sets_and_messages_mean_the_same_in_every_place() {
 /// A process may take a lock at once when another releases it, before that one goes on.
 #[test]
 fn proofs_hold_right_after_a_release() {
+    right_after_a_release(regions::Program::source);
+}
+
+#[test]
+fn proofs_about_an_array_of_locks_hold_right_after_a_release() {
+    right_after_a_release(regions::Program::arrays);
+}
+
+fn right_after_a_release(written: fn(&regions::Program) -> String) {
     let _alone = control::alone();
     let count = setting("DANGER_SOUNDNESS_REGIONS", 80);
     let first = setting("DANGER_SOUNDNESS_SEED", 4000);
@@ -535,7 +544,7 @@ fn proofs_hold_right_after_a_release() {
     let (mut proved, mut lies, mut hidden) = (0, 0, 0);
     for seed in first..first + count {
         let program = regions::Program::random(&mut Rng::new(seed));
-        let source = program.source();
+        let source = written(&program);
         let (Some(seen), Some(coarse)) = (program.run(true, 60_000), program.run(false, 60_000)) else { continue };
         lies += seen.broken.iter().filter(|b| **b).count() as u64;
         hidden += seen.broken.iter().zip(&coarse.broken).filter(|(fine, coarse)| **fine && !**coarse).count() as u64;

@@ -49,6 +49,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             let name = file.file_stem().unwrap_or_default().to_string_lossy();
             let description = match name.as_ref() {
                 "counter" => "Atomic increments and a lost update",
+                "bank" => "Transfers between accounts, each with its own lock",
                 "peterson" => "Mutual exclusion and starvation",
                 "alternating_bit" => "Reliable delivery over a lossy channel",
                 "epoch_reclamation" => "Concurrent memory reclamation",

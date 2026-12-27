@@ -8,7 +8,7 @@ pub(super) mod witness;
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::witness::{Graph, Witnesses};
-use super::eval::{parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, UNWRITTEN};
+use super::eval::{Guard, parse_ty, vague, Eval, Function, Kept, Place as Position, ProcShape, Site, Slot, State, Ty, Val, Variant, World, UNWRITTEN};
 use super::mail::{Arrival, Mail};
 use super::saved::written::standing;
 use super::sets::Sets;
@@ -26,7 +26,7 @@ const PATHS: usize = 4096;
 
 enum Code<'a> {
     Stmt(&'a Stmt),
-    Unlock(String),
+    Unlock(Guard),
     Start { var: String, from: Tokens, to: Tokens, line: u32 },
     Next { var: String, line: u32 },
     /// Runs the arm that takes the message, in the same step.
@@ -46,7 +46,8 @@ enum Term {
 enum Head<'a> {
     None,
     Op(&'a Op, Option<String>),
-    Lock { lock: String, until: Option<&'a Tokens> },
+    /// Takes the lock that the last of the location's guards names.
+    Lock { until: Option<&'a Tokens> },
     Receive { defers: &'a [Tokens], timeout: bool },
 }
 
@@ -56,11 +57,19 @@ pub struct Location<'a> {
     head: Head<'a>,
     pub boundary: bool,
     label: Option<String>,
-    guards: Vec<(String, String)>,
+    guards: Vec<Guard>,
     /// The `receive` arms around it, whose patterns bind names here.
     arms: Vec<(usize, &'a ReceiveArm)>,
     code: Vec<Code<'a>>,
     term: Term,
+}
+
+impl Location<'_> {
+    /// The locks that a process has before it steps from here.
+    pub fn holds(&self) -> &[Guard] {
+        let taken = self.guards.len() - usize::from(matches!(self.head, Head::Lock { .. }));
+        &self.guards[..taken]
+    }
 }
 
 struct Loop {
@@ -72,7 +81,7 @@ struct Loop {
 #[derive(Default)]
 struct Builder<'a> {
     at: Vec<Location<'a>>,
-    guards: Vec<(String, String)>,
+    guards: Vec<Guard>,
     arms: Vec<(usize, &'a ReceiveArm)>,
     loops: Vec<Loop>,
 }
@@ -111,8 +120,8 @@ impl<'a> Builder<'a> {
 
     fn unlock_beyond(&mut self, at: usize, keep: usize) {
         for k in (keep..self.guards.len()).rev() {
-            let lock = self.guards[k].1.clone();
-            self.at[at].code.push(Code::Unlock(lock));
+            let guard = self.guards[k].clone();
+            self.at[at].code.push(Code::Unlock(guard));
         }
     }
 
@@ -133,14 +142,13 @@ impl<'a> Builder<'a> {
                     cur = self.step(cur, s, Head::None);
                     self.at[cur].label = Some(name.clone());
                 }
-                StmtKind::Lock { index: Some(_), .. } => return refuse(s.line, "an array of locks, for which it needs a name for each lock"),
-                StmtKind::Lock { guard, lock, until, body, .. } => {
-                    let head = Head::Lock { lock: lock.clone(), until: until.as_ref() };
-                    self.guards.push((guard.clone(), lock.clone()));
-                    let acquired = self.step(cur, s, head);
+                StmtKind::Lock { guard, lock, index, until, body } => {
+                    let guard = Guard { name: guard.clone(), lock: lock.clone(), at: index.as_ref().map(|i| render(i)) };
+                    self.guards.push(guard.clone());
+                    let acquired = self.step(cur, s, Head::Lock { until: until.as_ref() });
                     let last = self.lower(body, acquired)?;
                     self.guards.pop();
-                    self.at[last].code.push(Code::Unlock(lock.clone()));
+                    self.at[last].code.push(Code::Unlock(guard));
                     cur = last;
                 }
                 StmtKind::If { cond, then, otherwise } => {
@@ -202,6 +210,7 @@ impl<'a> Builder<'a> {
                     }
                     if let Some(pause) = stmts.next_if(|s| matches!(s.kind, StmtKind::Pause)) {
                         cur = self.step(cur, pause, Head::None);
+                        self.at[cur].guards.truncate(keep);
                     }
                     self.goto(cur, to);
                     cur = self.plain(s.line);
@@ -673,11 +682,14 @@ fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<P
 fn linked(program: &Program) -> Vec<BTreeSet<String>> {
     let outside: BTreeSet<&str> =
         program.shared.iter().map(|s| s.name.as_str()).chain(program.auxes.iter().map(|a| a.name.as_str())).collect();
+    let claims = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions);
+    let claimed: BTreeSet<String> = claims.flat_map(|c| c.expr.windows(2)).filter(|w| w[0].is(".") && w[1].is_ident()).map(|w| w[1].text.clone()).collect();
     let of = |proc: &crate::ast::Proc| {
-        let (mut guards, mut found) = (BTreeSet::new(), BTreeSet::new());
+        let (mut guards, mut found) = (BTreeSet::new(), claimed.clone());
         crate::ast::walk(&proc.body, &mut |s| {
-            if let StmtKind::Lock { guard, .. } = &s.kind {
+            if let StmtKind::Lock { guard, index, .. } = &s.kind {
                 guards.insert(guard.clone());
+                found.extend(index.iter().flatten().filter(|t| t.is_ident()).map(|t| t.text.clone()));
             }
         });
         found.extend(proc.index.iter().map(|(var, _, _)| var.clone()));
@@ -891,7 +903,7 @@ fn initial(
     let mut e = Eval::new(world, terms, State { globals: BTreeMap::new(), slots });
     for s in &program.shared {
         let ty = match &s.kind {
-            SharedKind::Mutex { len: Some(_), .. } => return refuse(s.line, "an array of locks, for which it needs a name for each lock"),
+            SharedKind::Mutex { inner, len: Some(len) } => Ty::Array(Box::new(parse_ty(&render(inner))), render(len)),
             SharedKind::Mutex { inner, len: None } => parse_ty(&render(inner)),
             SharedKind::Atomic { prim } => parse_ty(prim),
             SharedKind::AtomicArray { prim, len } => Ty::Array(Box::new(parse_ty(prim)), render(len)),
@@ -905,9 +917,16 @@ fn initial(
         }
         let v = e.typed_tokens(&s.init, &ty, s.line)?;
         e.state.globals.insert(s.name.clone(), v);
-        if matches!(s.kind, SharedKind::Mutex { .. }) {
-            let free = e.terms.bool(false);
-            e.state.globals.insert(held(&s.name), Val::Bool(free));
+        if let SharedKind::Mutex { len, .. } = &s.kind {
+            let ty = len.as_ref().map_or(Ty::Bool, |len| Ty::Array(Box::new(Ty::Bool), render(len)));
+            match e.zero(&ty, &s.name) {
+                Val::Array(each) => {
+                    let each = each.into_iter().enumerate().map(|(k, v)| (held(&element(&s.name, k)), v));
+                    e.state.globals.extend(each);
+                }
+                v @ (Val::Bool(_) | Val::Words { .. }) => drop(e.state.globals.insert(held(&s.name), v)),
+                _ => return refuse(s.line, format!("the number of locks in `{}`", s.name)),
+            }
         }
     }
     world.mail.open(world, e.terms, &mut e.state);
@@ -954,6 +973,86 @@ fn initial(
 
 pub fn held(lock: &str) -> String {
     format!("{lock} is locked")
+}
+
+pub fn element(array: &str, at: usize) -> String {
+    format!("{array}[{at}]")
+}
+
+/// Which words say who has the locks of one mutex or array.
+pub enum Locks {
+    One(T),
+    Each(Vec<T>),
+    Long { words: T, len: T },
+}
+
+impl Locks {
+    pub fn of(state: &State, lock: &str) -> Option<Locks> {
+        match state.globals.get(&held(lock)) {
+            Some(Val::Bool(t)) => return Some(Locks::One(*t)),
+            Some(Val::Words { len, words, .. }) => return Some(Locks::Long { words: *words, len: *len }),
+            _ => {}
+        }
+        let each: Vec<T> = (0..)
+            .map_while(|k| match state.globals.get(&held(&element(lock, k))) {
+                Some(Val::Bool(t)) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        if each.is_empty() { None } else { Some(Locks::Each(each)) }
+    }
+
+    /// Whether some process has the lock at `at`. Nobody has one that is out of range.
+    pub fn taken(&self, terms: &mut Terms, at: Option<T>) -> Option<T> {
+        Some(match (self, at) {
+            (Locks::One(t), None) => *t,
+            (Locks::Each(each), Some(at)) => {
+                let any: Vec<T> = each.iter().enumerate().map(|(k, t)| {
+                    let k = terms.bv(64, k as u64);
+                    let here = terms.eq(at, k);
+                    terms.and(&[here, *t])
+                }).collect();
+                terms.or(&any)
+            }
+            (Locks::Long { words, len }, Some(at)) => {
+                let (inside, t) = (terms.cmp("bvult", at, *len), terms.select(*words, at));
+                terms.and(&[inside, t])
+            }
+            _ => return None,
+        })
+    }
+
+    pub fn inside(&self, terms: &mut Terms, at: T) -> T {
+        let len = match self {
+            Locks::One(_) => terms.bv(64, 1),
+            Locks::Each(each) => terms.bv(64, each.len() as u64),
+            Locks::Long { len, .. } => *len,
+        };
+        terms.cmp("bvult", at, len)
+    }
+}
+
+/// Takes the lock that `guard` names, or frees it.
+fn give(e: &mut Eval<'_>, guard: &Guard, taken: bool, line: u32) -> Result<()> {
+    let to = e.terms.bool(taken);
+    let at = e.place_of(guard, line)?;
+    match (Locks::of(&e.state, &guard.lock), at) {
+        (Some(Locks::One(_)), None) => drop(e.state.globals.insert(held(&guard.lock), Val::Bool(to))),
+        (Some(Locks::Each(each)), Some(at)) => {
+            for (k, was) in each.into_iter().enumerate() {
+                let n = e.terms.bv(64, k as u64);
+                let here = e.terms.eq(at, n);
+                let now = e.terms.ite(here, to, was);
+                e.state.globals.insert(held(&element(&guard.lock, k)), Val::Bool(now));
+            }
+        }
+        (Some(Locks::Long { words, len }), Some(at)) => {
+            let words = e.terms.store(words, at, to);
+            e.state.globals.insert(held(&guard.lock), Val::Words { elem: Ty::Bool, len, words });
+        }
+        _ => return refuse(line, format!("the lock `{}`", guard.lock)),
+    }
+    Ok(())
 }
 
 /// A state about which nothing is known, in the shape of the initial one.
@@ -1064,10 +1163,13 @@ impl Run<'_, '_> {
         let arrival = self.head(&mut e, location, &mut when)?;
         let enabled = if self.waits_unseen(location) { e.terms.bool(false) } else { e.terms.and(&when) };
         let locked = match &location.head {
-            Head::Lock { lock, .. } => match state.globals[&held(lock)] {
-                Val::Bool(taken) => taken,
-                _ => unreachable!(),
-            },
+            Head::Lock { .. } => {
+                let guard = location.guards.last().expect("a lock step names its lock");
+                let now = std::mem::replace(&mut e.state, state.clone());
+                let taken = e.taken(guard, location.line)?;
+                e.state = now;
+                taken
+            }
             _ => e.terms.bool(false),
         };
         let mut pending = vec![Path { at: from, when, state: std::mem::take(&mut e.state), visits: BTreeMap::new() }];
@@ -1214,8 +1316,13 @@ impl Run<'_, '_> {
         let line = l.line;
         match &l.head {
             Head::None | Head::Receive { .. } => Ok(()),
-            Head::Lock { lock, until } => {
-                let Val::Bool(taken) = e.state.globals[&held(lock)] else { unreachable!() };
+            Head::Lock { until } => {
+                let guard = l.guards.last().expect("a lock step names its lock");
+                if let Some(at) = e.place_of(guard, line)? {
+                    let inside = Locks::of(&e.state, &guard.lock).map(|all| all.inside(e.terms, at));
+                    e.require(inside.expect("sema checked the lock"), line);
+                }
+                let taken = e.taken(guard, line)?;
                 when.push(e.terms.not(taken));
                 e.path.clone_from(when);
                 if let Some(until) = until {
@@ -1223,9 +1330,7 @@ impl Run<'_, '_> {
                     when.push(e.truth(v, line)?);
                     e.path.clone_from(when);
                 }
-                let yes = e.terms.bool(true);
-                e.state.globals.insert(held(lock), Val::Bool(yes));
-                Ok(())
+                give(e, guard, true, line)
             }
             Head::Op(op, target) => {
                 let out = self.op(e, op, line, when)?;
@@ -1368,10 +1473,12 @@ impl Run<'_, '_> {
     fn code(&self, e: &mut Eval<'_>, code: &Code<'_>) -> Result<()> {
         match code {
             Code::Stmt(s) => e.structured(s, true, self.types),
-            Code::Unlock(lock) => {
-                let no = e.terms.bool(false);
-                e.state.globals.insert(held(lock), Val::Bool(no));
-                Ok(())
+            Code::Unlock(guard) => {
+                give(e, guard, false, 0)?;
+                match &guard.at {
+                    Some(at) => e.set_local(at, Val::Lit(0), 0),
+                    None => Ok(()),
+                }
             }
             Code::Dispatch { arms, timeout, line } => e.dispatch(arms, *timeout, *line, self.types),
             Code::Pick { id, arms, line } => {

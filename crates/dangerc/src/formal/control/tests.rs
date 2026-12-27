@@ -1355,3 +1355,51 @@ fn a_choice_has_the_type_of_what_takes_it() {
         assert!(!proves(&program(&body, "x < 2"), &[]), "{body}");
     }
 }
+
+const TABLE: &str = "param N: usize = 2;
+param L: usize = 2;
+model { constraint L > 0; constraint L < 1000; }
+shared n: u32 = 0;
+shared table: [Mutex<u32>; L] = [0; L];
+proc p[k in 0..N] {
+    let i: usize = k % L;
+    lock g = table[i] { *g = 1; store n = 7; *g = 0; }
+}
+invariant apart: forall a in p { forall b in p { a.k == b.k || !(a.at(\"store n = 7\") && b.at(\"store n = 7\")) || a.i != b.i } };";
+
+/// The index of a lock is read once, when it is taken.
+#[test]
+fn a_lock_of_an_array_keeps_out_those_that_want_the_same_one() {
+    if !live_z3() {
+        return;
+    }
+    assert!(proves(TABLE, &[]));
+    assert!(proves(&TABLE.replace("store n = 7; *g", "i = i; store n = 7; *g").replace("let i", "let mut i"), &[]));
+    assert!(!proves(&TABLE.replace(" || a.i != b.i", ""), &[]));
+    let three = |source: &str| source.replace("param L: usize = 2;\nmodel { constraint L > 0; constraint L < 1000; }\n", "").replace("L]", "3]").replace("% L", "% 3");
+    assert!(proves(&three(TABLE), &[]));
+    assert!(!proves(&three(TABLE).replace(" || a.i != b.i", ""), &[]));
+}
+
+#[test]
+fn the_index_of_a_lock_may_be_out_of_range_or_move_while_it_is_held() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| format!("shared bank: [Mutex<u8>; 2] = [0, 0]; shared n: u8 = 0; proc p {{ let mut i: usize = 0; lock g = bank[i] {{ i = 1; store n = 1; *g = 5; }} }} invariant c: {claim};");
+    assert!(proves(&source("bank[1] == 0"), &[]));
+    assert!(!proves(&source("bank[0] == 0"), &[]));
+    let found = findings(&model("shared bank: [Mutex<u8>; 2] = [0, 0]; proc p[k in 0..3] { lock g = bank[k] { *g = 1; } } invariant c: bank[0] <= 1;"), BUDGET);
+    assert!(found.iter().filter_map(|f| f.subject.as_ref()).any(|s| s.id == "panic" && s.run.is_some()), "{found:?}");
+}
+
+/// `break` gives a lock back before the step that follows it.
+#[test]
+fn a_lock_of_an_array_is_free_after_a_break() {
+    if !live_z3() {
+        return;
+    }
+    let source = |claim: &str| format!("shared bank: [Mutex<u8>; 2] = [0, 0]; shared n: u8 = 0; proc p[k in 0..2] {{ loop {{ lock g = bank[0] {{ *g = 1; store n = 1; *g = 0; if k < 9 {{ break; }} }} }} store n = 2; }} invariant c: {claim};");
+    assert!(proves(&source("bank[0] <= 1"), &[]));
+    assert!(!proves(&source("bank[0] == 0"), &[]));
+}

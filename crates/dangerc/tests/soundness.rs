@@ -188,7 +188,7 @@ fn the_checker_sees_the_moment_after_a_release() {
             continue;
         }
         kinds[kind] += 1;
-        let source = program.source();
+        let source = if kinds[kind] % 2 == 0 { program.arrays() } else { program.source() };
         std::fs::write(&path, &source).unwrap();
         for fine in [false, true] {
             let out = Command::new(env!("CARGO_BIN_EXE_danger")).arg("check").arg(&path).args(fine.then_some("--fine")).output().unwrap();

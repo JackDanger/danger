@@ -226,8 +226,14 @@ Where one does not hold yet, the gap is a request below.
 - **Notice that a loop runs at least once.** `moments.rs` follows a `while` as if its condition could
   fail at once, so `examples/paxos.dg` gets steps it does not need: 6,855,668 states, not 4,725,817.
   Done when the count is back.
-- **Prove programs with an array of locks.** `bank: [Mutex<i64>; 3]` is refused, and the same bank with
-  three named locks is proved.
+- **Name the index of a held lock in a fact.** `lock g = bank[i]` keeps `i` in a local that proofs print as
+  `transfer[a].__dg_at_1`, which says nothing to a reader and changes when a lock is added above it.
+  Done when a fact names it by its guard.
+- **Bound a local that only a claim about `done()` reads.** `let i: usize = choose(0..2);` in a set of
+  any size does not prove `forall a in p { !a.done() || a.i < 2 }`, though `forall a in p { a.i < 2 }`
+  is proved at once, and so is the first claim for three processes.
+- **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
+  known holder for each. In a longer one, or one whose length is a param, `deadlock` stays open.
 - **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or
   a `&mut` parameter, is refused by name. So is `let (from, to) = if down { (high, low) } else { (low, high) };`,
   the natural way to write a transfer between two locks.

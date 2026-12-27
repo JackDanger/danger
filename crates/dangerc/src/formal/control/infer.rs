@@ -526,6 +526,7 @@ impl Search<'_, '_> {
         let pool = match &plan.source {
             Source::Plain => {
                 let mut pool = plain::guesses(&mut self.terms, system, false);
+                pool.extend(builtin::exclusion(system));
                 self.walk(FEW, &mut failures)?;
                 #[cfg(test)]
                 if super::BLIND.load(std::sync::atomic::Ordering::Relaxed) {
@@ -548,6 +549,7 @@ impl Search<'_, '_> {
             Source::Given(facts) => facts.clone(),
             Source::Witnessed(facts, _) => {
                 let mut pool = plain::guesses(&mut self.terms, system, false);
+                pool.extend(builtin::exclusion(system));
                 pool.extend(builtin::witnessed(&mut self.terms, system));
                 pool.retain(|g| builtin::telling(system, g, overflow));
                 self.walk(FEW, &mut failures)?;

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use super::super::eval::{Kind, Reading, Site, State, Val};
 use super::super::solver::{Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
-use super::super::steps::System;
+use super::super::steps::{element, held, Locks, System};
 use super::super::term::{Env, Sort, Terms, Value, T};
 use super::super::facts::{view, Atom, Fact, Keys, Order, Shape, Who, Word};
 use super::{all_instances, claim, Case, Goal, Overflow, Search};
@@ -68,6 +68,68 @@ fn what(kind: Kind) -> &'static str {
 
 const BOUNDS: [Order; 5] = [Order::Eq, Order::Ne, Order::Le, Order::Lt, Order::Ge];
 
+/// The locks of arrays that a process of `set` has at `at`, each with the local that keeps its index.
+fn regions<'s>(system: &'s System<'_>, set: usize, at: u64) -> impl Iterator<Item = (&'s str, Word)> {
+    let holds = system.locations[set].get(at as usize).map_or(&[][..], |l| l.holds());
+    holds.iter().filter_map(|g| Some((g.lock.as_str(), Word::Local(0, g.at.clone()?))))
+}
+
+/// One name for each explicit process, and one for each set of unknown size.
+fn whos(system: &System<'_>) -> Vec<(usize, Who)> {
+    let mut seen = BTreeSet::new();
+    let who = |(k, set): (usize, usize)| (set, if system.world.procs[set].symbolic { Who::Any(set) } else { Who::Slot(k) });
+    system.state.slots.iter().map(|s| s.set).enumerate().map(who).filter(|w| seen.insert(*w)).collect()
+}
+
+fn places(system: &System<'_>, set: usize) -> Vec<u64> {
+    let boundary = system.locations[set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
+    boundary.chain([system.world.procs[set].done]).collect()
+}
+
+/// A process has the locks of its regions, and no two have the same lock of an array.
+pub(super) fn exclusion(system: &System<'_>) -> Vec<Fact> {
+    let mut out = Vec::new();
+    let mut put = |who: &[Who], at: &[u64], any: &[Atom]| {
+        let places = at.iter().enumerate().map(|(role, at)| Atom::Here(role, *at, false));
+        out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(any.iter().cloned()).collect()));
+    };
+    let whos = whos(system);
+    let places = |set: usize| places(system, set);
+    for (set, who) in &whos {
+        for at in places(*set) {
+            let mine: Vec<(&str, Word)> = regions(system, *set, at).collect();
+            for (k, (lock, index)) in mine.iter().enumerate() {
+                match Locks::of(&system.state, lock) {
+                    Some(Locks::Each(each)) => {
+                        put(std::slice::from_ref(who), &[at], &[Atom::Compare(Order::Lt, index.clone(), Word::Number(each.len() as u64))]);
+                        for n in 0..each.len() {
+                            let other = Atom::Compare(Order::Ne, index.clone(), Word::Number(n as u64));
+                            put(std::slice::from_ref(who), &[at], &[other, Atom::Is(Word::Global(held(&element(lock, n))), true)]);
+                        }
+                    }
+                    Some(Locks::Long { .. }) => {
+                        let taken = Word::At(format!("{}[]", held(lock)), Box::new(index.clone()));
+                        put(std::slice::from_ref(who), &[at], &[Atom::Is(taken, true)]);
+                    }
+                    _ => {}
+                }
+                for (_, inner) in mine[k + 1..].iter().filter(|(l, _)| l == lock) {
+                    put(std::slice::from_ref(who), &[at], &[Atom::Compare(Order::Ne, index.clone(), inner.clone())]);
+                }
+                for (other, beside) in whos.iter().filter(|(_, w)| w != who || matches!(w, Who::Any(_))) {
+                    for by in places(*other).into_iter().filter(|by| other != set || at <= *by) {
+                        for theirs in regions(system, *other, by).filter(|(l, _)| l == lock).map(|(_, w)| w) {
+                            let Word::Local(_, theirs) = theirs else { continue };
+                            put(&[*who, *beside], &[at, by], &[Atom::Compare(Order::Ne, index.clone(), Word::Local(1, theirs))]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Guesses about the numbers that the program mentions, and about the witnesses that [`super::super::steps::witness`] adds.
 pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
     let mut out = Vec::new();
@@ -77,15 +139,8 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
         out.push(Fact::new(who.to_vec(), Vec::new(), places.chain(any.iter().cloned()).collect()));
     };
     let sets = system.world.procs.len();
-    let whos: Vec<(usize, Who)> = {
-        let mut seen = BTreeSet::new();
-        let who = |(k, set): (usize, usize)| (set, if system.world.procs[set].symbolic { Who::Any(set) } else { Who::Slot(k) });
-        system.state.slots.iter().map(|s| s.set).enumerate().map(who).filter(|w| seen.insert(*w)).collect()
-    };
-    let places = |set: usize| -> Vec<u64> {
-        let boundary = system.locations[set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
-        boundary.chain([system.world.procs[set].done]).collect()
-    };
+    let whos = whos(system);
+    let places = |set: usize| places(system, set);
     let word = |state: &State, name: &str| match state.globals.get(name) {
         Some(Val::Int { t, .. }) => Some(*t),
         _ => None,
@@ -193,7 +248,12 @@ pub(super) fn witnessed(terms: &mut Terms, system: &System<'_>) -> Vec<Fact> {
                 let mut unless = vec![guard.clone()];
                 unless.extend(absent(pointer, *set));
                 for at in places(*set) {
-                    put(std::slice::from_ref(who), &[at], &unless);
+                    let here = regions(system, *set, at).flat_map(|(lock, index)| {
+                        let same = (0..).take_while(|n| system.state.globals.contains_key(&held(&element(lock, *n))));
+                        let same = same.filter(|n| held(&element(lock, *n)) == pointer.word);
+                        same.map(move |n| Atom::Compare(Order::Eq, index.clone(), Word::Number(n as u64))).collect::<Vec<_>>()
+                    });
+                    put(std::slice::from_ref(who), &[at], &unless.iter().cloned().chain(here).collect::<Vec<_>>());
                 }
             }
         }

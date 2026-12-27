@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::eval::{Eval, State, Val, World};
 use super::super::term::{Terms, T};
-use super::{held, Head, Location, Term};
+use super::{element, held, Head, Location, Locks, Term};
 use crate::ast::{FetchOp, Op, Program, SharedKind};
 
 /// Starts the name of everything here, which no source name can.
@@ -185,7 +185,13 @@ impl Witnesses {
         let mut waited: BTreeSet<String> = BTreeSet::new();
         for l in locations.iter().flatten() {
             match &l.head {
-                Head::Lock { lock, .. } => drop(waited.insert(held(lock))),
+                Head::Lock { .. } => {
+                    let Some(guard) = l.guards.last() else { continue };
+                    match Locks::of(init, &guard.lock) {
+                        Some(Locks::Each(each)) => waited.extend((0..each.len()).map(|k| held(&element(&guard.lock, k)))),
+                        _ => drop(waited.insert(held(&guard.lock))),
+                    }
+                }
                 Head::Op(Op::Load { place, until: Some(_), .. }, _) if place.index.is_none() => drop(waited.insert(place.name.clone())),
                 _ => {}
             }

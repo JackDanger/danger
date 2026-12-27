@@ -429,6 +429,28 @@ impl Program {
         }
     }
 
+    /// The same program with its two locks in one array, which each process indexes with a local that
+    /// it changes as soon as it has the lock.
+    pub fn arrays(&self) -> String {
+        let mut out = String::new();
+        for line in self.source().lines() {
+            let code = line.trim_start();
+            let gap = &line[..line.len() - code.len()];
+            let lock = LOCKS.iter().enumerate().find_map(|(k, name)| Some((k, code.strip_prefix(&format!("lock v{k} = {name}"))?)));
+            if let Some((k, rest)) = lock {
+                writeln!(out, "{gap}at = {k};\n{gap}lock v{k} = bank[at]{rest}\n{gap}    at = {};", 1 - k).unwrap();
+            } else if code == "shared m: Mutex<u8> = 0;" {
+                out.push_str("shared bank: [Mutex<u8>; 2] = [0, 0];\n");
+            } else if code != "shared k: Mutex<u8> = 0;" {
+                writeln!(out, "{line}").unwrap();
+            }
+            if code == "let mut b: u8 = 0;" {
+                writeln!(out, "{gap}let mut at: usize = 0;").unwrap();
+            }
+        }
+        out
+    }
+
     pub fn source(&self) -> String {
         let mut out = String::from("use std::sync::Mutex;\nshared m: Mutex<u8> = 0;\nshared k: Mutex<u8> = 0;\nshared x: u8 = 0;\nshared y: u8 = 0;\naux g: u8 = 0;\n");
         if let Some((ghost, word)) = self.receiver {

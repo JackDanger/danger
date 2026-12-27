@@ -321,7 +321,7 @@ impl Family {
         };
         let few = view.globals.len() <= PAIRED;
         for (k, (name, (t, shape))) in view.globals.iter().enumerate() {
-            if few && vocabulary.moduli.is_empty() || !name.contains('[') {
+            if few && vocabulary.moduli.is_empty() || !name.contains('[') || name.ends_with(" is locked") {
                 out.word(Word::Global(name.clone()), *shape, kinds.word(*t), Read::Global(k));
             }
         }

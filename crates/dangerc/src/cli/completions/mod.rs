@@ -41,7 +41,7 @@ fn names() -> String {
 }
 
 const SHELLS: &str = "bash zsh fish powershell";
-const EXAMPLES: &str = "counter alternating_bit epoch_reclamation even gzippy_ring lemma_decomposition mpmc_queue paxos peterson postgres_fastpath postgres_group postgres_lmgr postgres_releaseprocess quorum_ack s3_cleanup stale_generation termination three_counters two_phase_commit unwind_linear unwind_worker";
+const EXAMPLES: &str = "counter bank alternating_bit epoch_reclamation even gzippy_ring lemma_decomposition mpmc_queue paxos peterson postgres_fastpath postgres_group postgres_lmgr postgres_releaseprocess quorum_ack s3_cleanup stale_generation termination three_counters two_phase_commit unwind_linear unwind_worker";
 const CARGO: &str = "--cargo --go --manifest-path --package --bin --features --no-default-features --all-features --locked --offline --frozen --target-dir --quiet --verbose --release";
 const BUILD: &str = "--backend --target --target-cpu --edition --output --variant --verdict --trust-deps --unproved --prove";
 const CHECK: &str = "--explorer --module --fine --max-states --no-liveness --no-symmetry --allow-slow-storage --json --lib --edition --workspace --all-targets";

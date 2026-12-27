@@ -204,13 +204,22 @@ pub enum Reading {
     Assume(Vec<T>),
 }
 
+/// A name for the data of a lock while a process has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guard {
+    pub name: String,
+    pub lock: String,
+    /// The local that keeps the index of the lock, if it is one of an array.
+    pub at: Option<String>,
+}
+
 pub struct Eval<'w> {
     pub world: &'w World,
     pub terms: &'w mut Terms,
     pub state: State,
     pub old: Option<State>,
     pub me: Option<usize>,
-    pub guards: Vec<(String, String)>,
+    pub guards: Vec<Guard>,
     pub path: Vec<T>,
     pub sites: Vec<Site>,
     /// Some value here stands for any of several, so one choice of it does not make a real run.
@@ -822,8 +831,8 @@ impl<'w> Eval<'w> {
             if self.world.sets.derived.contains_key(name) {
                 return self.derived(name, line);
             }
-            if let Some((_, lock)) = self.guards.iter().rev().find(|(g, _)| g == name) {
-                return Ok(self.state.globals[lock].clone());
+            if let Some(guard) = self.guards.iter().rev().find(|g| g.name == name).cloned() {
+                return self.guarded(&guard, line);
             }
             if let Some(v) = self.me.and_then(|me| self.state.slots[me].locals.get(name)) {
                 return Ok(v.clone());
@@ -849,12 +858,58 @@ impl<'w> Eval<'w> {
         }
     }
 
+    fn is_locked(&mut self, lock: &str, at: Option<&Expr>, line: u32) -> Result<Val> {
+        let Some(all) = super::steps::Locks::of(&self.state, lock) else {
+            return refuse(line, format!("`locked({lock})`, which is not a mutex"));
+        };
+        let at = match at {
+            Some(at) => {
+                let at = self.expr(at)?;
+                let at = self.int(at, 64, line)?;
+                let inside = all.inside(self.terms, at);
+                self.require(inside, line);
+                Some(at)
+            }
+            None => None,
+        };
+        match all.taken(self.terms, at) {
+            Some(taken) => Ok(Val::Bool(taken)),
+            None => refuse(line, format!("`locked({lock})`: name one lock of an array, and index nothing else")),
+        }
+    }
+
+    /// The index of the lock that `guard` names, if it is one of an array.
+    pub(super) fn place_of(&mut self, guard: &Guard, line: u32) -> Result<Option<T>> {
+        let Some(at) = &guard.at else { return Ok(None) };
+        match self.me.and_then(|me| self.state.slots[me].locals.get(at)) {
+            Some(Val::Int { t, .. }) => Ok(Some(*t)),
+            _ => refuse(line, format!("the index of the lock that `{}` names", guard.name)),
+        }
+    }
+
+    /// Whether some process has the lock that `guard` names.
+    pub(super) fn taken(&mut self, guard: &Guard, line: u32) -> Result<T> {
+        let at = self.place_of(guard, line)?;
+        let taken = super::steps::Locks::of(&self.state, &guard.lock).and_then(|all| all.taken(self.terms, at));
+        taken.map_or_else(|| refuse(line, format!("the lock `{}`", guard.lock)), Ok)
+    }
+
+    /// The data that `guard` names. The step that took the lock found its index in range.
+    fn guarded(&mut self, guard: &Guard, line: u32) -> Result<Val> {
+        let all = self.state.globals[&guard.lock].clone();
+        let Some(at) = self.place_of(guard, line)? else { return Ok(all) };
+        let before = self.sites.len();
+        let v = self.index(all, Val::Int { signed: false, t: at }, line);
+        self.sites.truncate(before);
+        v
+    }
+
     /// Whether `name` is a mutable reference: a lock's data, or a `&mut` parameter.
     fn refers(&self, name: &str) -> bool {
         match self.scopes.iter().rposition(|s| s.contains_key(name)) {
             Some(0) if self.in_function > 0 => self.borrowed.last().is_some_and(|b| b.contains(name)),
             Some(_) => false,
-            None => self.in_function == 0 && self.guards.iter().any(|(g, _)| g == name),
+            None => self.in_function == 0 && self.guards.iter().any(|g| g.name == name),
         }
     }
 
@@ -873,8 +928,15 @@ impl<'w> Eval<'w> {
             return Ok(());
         }
         if self.in_function == 0 {
-            if let Some((_, lock)) = self.guards.iter().rev().find(|(g, _)| g == name).cloned() {
-                self.state.globals.insert(lock, v);
+            if let Some(guard) = self.guards.iter().rev().find(|g| g.name == name).cloned() {
+                let v = match self.place_of(&guard, line)? {
+                    Some(at) => {
+                        let all = self.state.globals[&guard.lock].clone();
+                        self.updated(all, &[Step::Index(Val::Int { signed: false, t: at })], v, line)?
+                    }
+                    None => v,
+                };
+                self.state.globals.insert(guard.lock, v);
                 return Ok(());
             }
             if let Some(me) = self.me {
@@ -2122,9 +2184,10 @@ impl<'w> Eval<'w> {
         let world = self.world;
         let Some(f) = world.functions.get(name) else {
             return match (name, args.iter().map(|a| &*a.kind).collect::<Vec<_>>().as_slice()) {
-                ("locked", [ExprKind::Name(lock)]) => match self.state.globals.get(&super::steps::held(lock)) {
-                    Some(held) => Ok(held.clone()),
-                    None => refuse(line, format!("`locked({lock})`, which is not a mutex")),
+                ("locked", [ExprKind::Name(lock)]) => self.is_locked(lock, None, line),
+                ("locked", [ExprKind::Index(array, at)]) => match &*array.kind {
+                    ExprKind::Name(lock) => self.is_locked(lock, Some(at), line),
+                    _ => refuse(line, "`locked(..)` of something other than a lock"),
                 },
                 ("total", [ExprKind::Name(word)]) => self.total(word, line),
                 _ => refuse(line, format!("the call `{name}(..)`")),
