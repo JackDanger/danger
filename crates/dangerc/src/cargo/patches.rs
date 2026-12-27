@@ -67,7 +67,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tokio-postgres", &["0.7.18"]),
     ("tokio-tungstenite", &["0.26.2"]),
     ("tokio-util", &["0.7.18", "0.7.20"]),
-    ("tracing", &["0.1.44"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
     ("tract-hir", &["0.23.8"]),
@@ -1768,19 +1767,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace(
                         "    let f = handshake::server_handshake(stream, move |allow_std| {\n        tungstenite::accept_hdr_with_config(allow_std, callback, config)\n    });\n    f.await.map_err(|e| match e {\n        HandshakeError::Failure(e) => e,\n        e => WsError::Io(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),\n    })",
                         "    handshake::server_handshake_direct(stream, callback, config).await",
-                    );
-            }
-        }
-        "tracing" => {
-            if out.contains("macro_rules! valueset {") {
-                out = out
-                    .replace(
-                        "    // === base case ===\n    (@ $fields:expr, { $(,)* $(($field:expr, $val:expr)),* $(,)* } $(,)*) => {{\n        &[\n            $((\n                $fields.field($field).as_ref().unwrap_or(&$crate::__macro_support::FAKE_FIELD),\n                $crate::__macro_support::Option::Some(&$val as &dyn $crate::field::Value),\n            ),)*\n        ]\n    }};",
-                        "    // === base case ===\n    (@ $fields:expr, { $(,)* $(($field:expr, $val:expr)),* $(,)* } $(,)*) => {\n        &[\n            $((\n                $fields.field($field).as_ref().unwrap_or(&$crate::__macro_support::FAKE_FIELD),\n                $crate::__macro_support::Option::Some(&$val as &dyn $crate::field::Value),\n            ),)*\n        ]\n    };",
-                    )
-                    .replace(
-                        "    // === entry ===\n    ($fields:expr, $($kvs:tt)+) => {\n        {\n            #[allow(unused_imports)]\n            // This import statement CANNOT be removed as it will break existing use cases.\n            // See #831, #2332, #3424 for the last times we tried.\n            use $crate::field::{debug, display, Value};\n            $fields.value_set_all($crate::valueset_all!(\n                @ { },\n                $($kvs)+\n            ))\n        }\n    };\n    ($fields:expr,) => {\n        {\n            $fields.value_set_all(&[])\n        }\n    };",
-                        "    // === entry ===\n    ($fields:expr, $($kvs:tt)+) => {\n        $fields.value_set_all($crate::valueset_all!(\n            @ { },\n            $($kvs)+\n        ))\n    };\n    ($fields:expr,) => {\n        $fields.value_set_all(&[])\n    };",
                     );
             }
         }
