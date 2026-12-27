@@ -17,8 +17,10 @@ case ${1:-} in
             name=$(basename "$file" .rs)
             [[ " ${long[*]} " == *" $name "* ]] || tests+=("--test=$name")
         done
-        cargo_test -p dangerc --no-fail-fast "${tests[@]}"
-        cargo_test --workspace --exclude dangerc
+        code=0
+        cargo_test -p dangerc --no-fail-fast "${tests[@]}" || code=$?
+        cargo_test --workspace --exclude dangerc || code=$?
+        exit "$code"
         ;;
     *) echo "usage: scripts/test-part.sh prover|units|long|rest" >&2; exit 2 ;;
 esac
