@@ -1,4 +1,4 @@
-use crate::ast::Tokens;
+use crate::ast::{Program, Tokens};
 use crate::diag::{Error, Result};
 use crate::lexer::{lex, Kind, Token};
 
@@ -233,4 +233,34 @@ pub fn matching_close(tokens: &[Token], open: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Reads `P.LOCAL` as `P[0].LOCAL` in every predicate, where `P` has no index and so is one process.
+pub fn members(program: &mut Program) {
+    let single: Vec<String> = program.procs.iter().filter(|p| p.index.is_none()).map(|p| p.name.clone()).collect();
+    if single.is_empty() {
+        return;
+    }
+    let claims = program.invariants.iter_mut().chain(&mut program.lemmas).map(|c| &mut c.expr);
+    let fields = program.refinements.iter_mut().flat_map(|r| &mut r.fields).map(|(_, e)| e);
+    let formulas = program.properties.iter_mut().flat_map(|p| p.formula.parts_mut());
+    for expr in claims.chain(fields).chain(formulas) {
+        *expr = member(expr, &single);
+    }
+}
+
+fn member(tokens: &Tokens, single: &[String]) -> Tokens {
+    let is = |i: Option<usize>, any: &[&str]| i.and_then(|i| tokens.get(i)).is_some_and(|t| any.iter().any(|text| t.is(text)));
+    let binds = |i: usize| is(i.checked_sub(1), &["|", ",", "(", "&", "let", "mut", ":"]) && is(Some(i + 1), &["|", ",", ")", "=", ":", "}"]);
+    let named = |i: usize| tokens[i].is_ident() && single.contains(&tokens[i].text) && !is(i.checked_sub(1), &[".", "::"]);
+    let hidden: Vec<&str> = (0..tokens.len()).filter(|&i| named(i) && binds(i)).map(|i| tokens[i].text.as_str()).collect();
+    let mut out = Tokens::new();
+    for (i, t) in tokens.iter().enumerate() {
+        out.push(t.clone());
+        let local = is(Some(i + 1), &["."]) && tokens.get(i + 2).is_some_and(Token::is_ident) && !is(Some(i + 3), &["("]);
+        if local && named(i) && !hidden.contains(&t.text.as_str()) {
+            out.extend(toks("[0]", t.line));
+        }
+    }
+    out
 }

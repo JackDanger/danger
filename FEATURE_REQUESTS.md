@@ -256,8 +256,6 @@ Where one does not hold yet, the gap is a request below.
 - **Guess facts about a process's own long arrays.** `let s: [u8; 20] = [0; 20]; store a = s[0];` never
   makes `a` other than 0, but the search tries no fact about an array of more than 16 elements, or of
   a length that a param gives, unless a claim names it.
-- **Read `server.seen` alike everywhere.** `danger prove` takes `server.seen` as the local of a set with
-  one process, and `danger check` refuses it and asks for `server[0].seen`.
 - **Prove Paxos.** `examples/paxos.dg` with 23 lemmas about its messages spends the work limit at
   three acceptors and two proposers. It is stuck at the acceptor's handlers: the solver does not settle
   that `votes.iter().all(|(b, _, a)| *b <= acceptor[*a].promised)`, and that another value voted for at a

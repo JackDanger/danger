@@ -225,6 +225,7 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
     }
     check_expected_verdicts(&program)?;
     crate::claims::distinct(&program)?;
+    crate::sugar::members(&mut program);
     Ok(program)
 }
 

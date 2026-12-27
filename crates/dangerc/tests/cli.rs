@@ -2870,9 +2870,14 @@ fn a_model_written_from_the_language_page_gets_answers_it_can_use() {
     p.file("mail.dg", &mail("x < 2 && adder[0].seen < 2"));
     let (code, text) = said(&["check", "mail.dg", "--json"]);
     assert!(code == Some(0) && text.contains(r#""not_checked":"`helps` is a lemma"#), "{text}");
-    p.file("set.dg", &mail("adder.seen < 2"));
-    let (code, text) = said(&["check", "set.dg"]);
-    assert!(code == Some(4) && text.contains("write `adder[0].seen`"), "{text}");
+    p.file("alone.dg", &mail("x < 2 && adder.seen < 2"));
+    let (code, text) = said(&["check", "alone.dg"]);
+    assert_eq!(code, Some(0), "{text}");
+    p.file("set.dg", "shared x: u8 = 0; proc p[i in 0..1] { let mut seen: u8 = 0; seen = load x; store x = seen; } invariant c: p.seen < 2;");
+    for command in ["check", "prove"] {
+        let (code, text) = said(&[command, "set.dg"]);
+        assert!(code != Some(0) && text.contains("write `p[0].seen`"), "{text}");
+    }
 
     let (_, page) = said(&["help", "agents"]);
     assert!(page.contains("](https://github.com/JackDanger/danger/blob/main/docs/") && !page.contains("](docs/") && !page.contains("CONTRIBUTING"));

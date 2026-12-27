@@ -1964,7 +1964,11 @@ impl<'w> Eval<'w> {
                         Some(v) => Ok(v.clone()),
                         None => refuse(line, format!("the process local `{field}`")),
                     },
-                    Val::Procs(set) if !self.world.procs[set].symbolic => {
+                    Val::Procs(set) if self.world.procs[set].domain.is_some() => {
+                        let name = &self.world.procs[set].name;
+                        refuse(line, format!("`{name}.{field}`: `{name}` names a set of processes, even if it has one: write `{name}[0].{field}`"))
+                    }
+                    Val::Procs(set) => {
                         let mut mine = self.state.slots.iter().filter(|s| s.set == set);
                         match (mine.next(), mine.next()) {
                             (Some(slot), None) if slot.locals.contains_key(field) => Ok(slot.locals[field].clone()),
@@ -2467,7 +2471,7 @@ impl<'w> Eval<'w> {
             let set = *set;
             let mine: Vec<usize> = (0..self.state.slots.len()).filter(|k| self.state.slots[*k].set == set).collect();
             return match mine.as_slice() {
-                [one] if !self.world.procs[set].symbolic => self.located(*one, name, line),
+                [one] if self.world.procs[set].domain.is_none() => self.located(*one, name, line),
                 _ => refuse(line, format!("`.{name}()` on the whole set `{}`", self.world.procs[set].name)),
             };
         }

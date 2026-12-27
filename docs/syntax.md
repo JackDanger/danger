@@ -194,7 +194,9 @@ its own to check.
 - They also see each process set as a slice of its processes' locals: `node[0].active`,
   `worker[1].at(cs)`, `consumer[0].done()`, and `node[1].started()`, which holds once the process has
   taken its first step. `at(cs)` is checked at compile time, so a misspelled
-  label is an error.
+  label is an error. A `proc` without an index is one process, so `consumer.pos` and
+  `consumer.done()` mean `consumer[0].pos` and `consumer[0].done()`. A set that has an index needs it
+  even with one member.
 - They can ask [which messages were sent](#claims-about-messages), received or still wait.
 - A `transition` sees only `shared` and `ghost` state, because a process's locals change at a
   granularity that depends on the atomicity mode, and the two modes must agree.
