@@ -679,13 +679,40 @@ fn positions(all: &[Location<'_>], labels: &BTreeMap<String, Vec<u64>>) -> Vec<P
         .collect()
 }
 
+const ASSIGNS: [&str; 9] = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="];
+
+/// `names` and every local that `proc` computes one of them from.
+fn sources(proc: &crate::ast::Proc, mut names: BTreeSet<String>) -> BTreeSet<String> {
+    let mut assigned: Vec<(String, Vec<String>)> = Vec::new();
+    crate::ast::walk(&proc.body, &mut |s| {
+        let tokens = crate::lexer::lex(&s.source).unwrap_or_default();
+        let name = match &s.kind {
+            StmtKind::Let { name, .. } | StmtKind::Assign { name, .. } => name,
+            StmtKind::Rust(_) if tokens.len() > 2 && tokens[0].is_ident() && ASSIGNS.iter().any(|op| tokens[1].is(op)) => &tokens[0].text,
+            _ => return,
+        };
+        assigned.push((name.clone(), named(&tokens).into_iter().map(|t| t.text.clone()).collect()));
+    });
+    loop {
+        let before = names.len();
+        for (name, from) in &assigned {
+            if names.contains(name) {
+                names.extend(from.iter().cloned());
+            }
+        }
+        if names.len() == before {
+            return names;
+        }
+    }
+}
+
 fn linked(program: &Program) -> Vec<BTreeSet<String>> {
     let outside: BTreeSet<&str> =
         program.shared.iter().map(|s| s.name.as_str()).chain(program.auxes.iter().map(|a| a.name.as_str())).collect();
     let claims = program.invariants.iter().chain(&program.lemmas).chain(&program.transitions);
     let claimed: BTreeSet<String> = claims.flat_map(|c| c.expr.windows(2)).filter(|w| w[0].is(".") && w[1].is_ident()).map(|w| w[1].text.clone()).collect();
     let of = |proc: &crate::ast::Proc| {
-        let (mut guards, mut found) = (BTreeSet::new(), claimed.clone());
+        let (mut guards, mut found) = (BTreeSet::new(), sources(proc, claimed.clone()));
         crate::ast::walk(&proc.body, &mut |s| {
             if let StmtKind::Lock { guard, index, .. } = &s.kind {
                 guards.insert(guard.clone());

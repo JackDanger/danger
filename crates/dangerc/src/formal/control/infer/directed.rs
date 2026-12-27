@@ -899,7 +899,7 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
             let (before, after) = (layout(terms, system, &now, &pre, &case.at), layout(terms, system, &now, &post, &case.at));
             stages.push(Stage { before, after, pre, post });
         }
-        let claims: Vec<T> = cases.iter().flat_map(|c| c.known.iter().flatten()).copied().collect();
+        let claims: Vec<T> = cases.iter().flat_map(|c| c.known.iter().chain(&c.claims).flatten()).copied().collect();
         let (kinds, mut live) = (Kinds::new(&search.terms, system, &claims), Live::new(&search.terms, system, &claims));
         let mut spans = spans(&search.terms, system);
         let base = spans.clone();

@@ -228,7 +228,8 @@ impl Kinds {
     }
 }
 
-/// The locals of each slot that something still reads, by position. Claims read everywhere.
+/// The locals of each slot that something still reads, by position. Claims read everywhere, also of
+/// a process that has finished, and so does what the locals they name are computed from.
 pub struct Live {
     at: Vec<HashMap<u64, BTreeSet<String>>>,
     always: Vec<BTreeSet<String>>,
@@ -237,16 +238,18 @@ pub struct Live {
 impl Live {
     pub fn new(terms: &Terms, system: &System<'_>, claims: &[T]) -> Self {
         let now = view(terms, &system.state);
-        let mut always = Vec::new();
         let claimed: HashSet<T> = claims.iter().flat_map(|t| terms.free(*t)).collect();
-        for slot in &now.slots {
-            always.push(slot.locals.iter().filter(|(n, l)| claimed.contains(&l.0) || n.starts_with("__added_")).map(|l| l.0.clone()).collect::<BTreeSet<String>>());
+        let mut by_set: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        for (slot, of) in now.slots.iter().zip(&system.state.slots) {
+            let named = slot.locals.iter().filter(|(n, l)| claimed.contains(&l.0) || n.starts_with("__added_"));
+            by_set.entry(of.set).or_default().extend(named.map(|l| l.0.clone()));
         }
-        let at = (0..system.state.slots.len()).map(|slot| Self::slot(terms, system, &now, slot)).collect();
+        let always: Vec<BTreeSet<String>> = system.state.slots.iter().map(|s| by_set[&s.set].clone()).collect();
+        let at = (0..system.state.slots.len()).map(|slot| Self::slot(terms, system, &now, slot, &always[slot])).collect();
         Live { at, always }
     }
 
-    fn slot(terms: &Terms, system: &System<'_>, now: &View, slot: usize) -> HashMap<u64, BTreeSet<String>> {
+    fn slot(terms: &Terms, system: &System<'_>, now: &View, slot: usize, always: &BTreeSet<String>) -> HashMap<u64, BTreeSet<String>> {
         let set = system.state.slots[slot].set;
         let names: BTreeMap<T, &String> = now.slots[slot].locals.iter().map(|(n, l)| (l.0, n)).collect();
         let reads = |t: T| -> BTreeSet<String> { terms.free(t).iter().filter_map(|v| names.get(v)).map(|n| (*n).clone()).collect() };
@@ -278,7 +281,7 @@ impl Live {
             for (from, to, used, copies) in &steps {
                 let mut here = used.clone();
                 for (name, from) in copies {
-                    if to.iter().any(|to| live.get(to).is_some_and(|l| l.contains(name))) {
+                    if always.contains(name) || to.iter().any(|to| live.get(to).is_some_and(|l| l.contains(name))) {
                         here.extend(from.iter().cloned());
                     }
                 }

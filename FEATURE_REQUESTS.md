@@ -233,9 +233,6 @@ Where one does not hold yet, the gap is a request below.
 - **Name the index of a held lock in a fact.** `lock g = bank[i]` keeps `i` in a local that proofs print as
   `transfer[a].__dg_at_1`, which says nothing to a reader and changes when a lock is added above it.
   Done when a fact names it by its guard.
-- **Bound a local that only a claim about `done()` reads.** `let i: usize = choose(0..2);` in a set of
-  any size does not prove `forall a in p { !a.done() || a.i < 2 }`, though `forall a in p { a.i < 2 }`
-  is proved at once, and so is the first claim for three processes.
 - **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
   known holder for each. In a longer one, or one whose length is a param, `deadlock` stays open.
 - **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or

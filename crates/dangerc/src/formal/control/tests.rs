@@ -444,6 +444,27 @@ fn a_claim_that_every_number_of_a_range_is_held_is_proved_and_bounds_it() {
     assert!(!report.proved, "{:?}", report.findings);
 }
 
+/// No step starts where a process has finished, so what such a claim reads is looked for in what
+/// the last step leaves, and followed back through the locals that it was computed from.
+#[test]
+fn a_claim_about_the_locals_of_a_finished_process_is_proved() {
+    if !live_z3() {
+        return;
+    }
+    let bodies = [
+        "let c: usize = choose(0..2); store n = 1;",
+        "let a: usize = choose(0..2); store n = 1; let b: usize = a; store n = 2; let c: usize = b; store n = 3;",
+        "let a: usize = choose(0..2); store n = 1; let mut c: usize = 5; c = a; store n = 2;",
+    ];
+    for body in bodies {
+        let program = format!("param N: usize = 2;\nshared n: u32 = 0;\nproc p[k in 0..N] {{ {body} }}\n");
+        let certificate = proof(&format!("{program}invariant few: forall a in p {{ !a.done() || a.c < 2 }};"));
+        assert_eq!(certificate.params, [("N".to_owned(), ParamScope::Every)], "{body}");
+        let report = attempt(&format!("{program}invariant few: forall a in p {{ !a.done() || a.c < 1 }};"), &[]).unwrap();
+        assert!(!report.proved, "{body}: {:?}", report.findings);
+    }
+}
+
 /// Two literals that a condition tells apart have the type of what they are compared with.
 #[test]
 fn a_sum_of_untyped_literals_takes_the_type_of_its_use() {
