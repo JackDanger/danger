@@ -687,3 +687,59 @@ fn only_a_word_that_moves_one_way_at_every_point_counts() {
     assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20]], true), Some(("w[0].k".into(), None)));
     assert_eq!(run(&[[0; 5], [0, 5, 10, 15, 20], [1, 2, 3, 4, 5]], true), Some(("c".into(), Some("c < 2".into()))));
 }
+
+// The F4 shape: a process parks one statement before the release that ends another's wait.
+// Weak process fairness must schedule the parked statement, so the waiter's property holds.
+// State: (part, holder_pc, waiter_pc, waiter_v); parts: 0 idle, 1 armed, 2 released.
+struct ParkedRelease;
+
+impl Model for ParkedRelease {
+    type State = (u64, u64, u64, u64);
+    fn init() -> Self::State { (0, 0, 0, 0) }
+    fn processes(_: &Self::State) -> usize { 2 }
+    fn process_name(p: usize) -> String { if p == 0 { "holder".into() } else { "waiter".into() } }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_done(s: &Self::State, p: usize) -> bool { p == 0 && s.1 == 2 }
+    fn step(s: &mut Self::State, p: usize, _: &mut Oracle) -> Status {
+        if p == 0 {
+            match s.1 {
+                0 => { s.0 = 1; s.1 = 1; }
+                1 => { s.0 = 2; s.1 = 2; }
+                _ => return Status::Done,
+            }
+            Status::Ran
+        } else {
+            match s.2 {
+                0 => { s.3 = 0; s.2 = 1; }
+                1 => { s.3 = s.0; s.2 = 2; }
+                2 => s.2 = 1,
+                _ => return Status::Done,
+            }
+            Status::Ran
+        }
+    }
+    fn location(_: &Self::State, p: usize) -> String { if p == 0 { "arm/released".into() } else { "poll".into() } }
+    fn describe(s: &Self::State) -> Vec<(String, String)> {
+        vec![("part".into(), s.0.to_string()), ("v".into(), s.3.to_string())]
+    }
+    fn invariants() -> Vec<Invariant<Self::State>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<Self::State>> {
+        vec![LeadsTo {
+            name: "released".into(),
+            p: Box::new(|s: &Self::State| s.2 == 1),
+            q: Box::new(|s: &Self::State| s.2 == 3 || s.3 == 2),
+        }]
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
+}
+
+#[test]
+fn a_parked_release_still_releases_a_fair_waiter() {
+    let options = Options { max_states: 64, check_liveness: true, ..Default::default() };
+    let history = History::with_settings(8, std::path::PathBuf::new(), 0);
+    let mut ex = Explorer::<ParkedRelease>::new("parked", &options, history);
+    ex.keep = 4;
+    let verdict = ex.run(&options).expect("the parked-release probe runs");
+    assert!(matches!(verdict, Verdict::Pass), "{verdict:?}");
+}
