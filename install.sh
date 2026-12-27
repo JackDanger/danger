@@ -62,8 +62,8 @@ else
   done
 fi
 # Pin the default hosted manifest independently of the archive download.
-if [ -z "$archive" ] && [ -z "${DANGER_RELEASE_URL:-}" ] && [ "$version" = 0.1.27 ]; then
-  [ "$(digest "$tmp/SHA256SUMS")" = "750748f2be9e32da9f57707d51aea3dcee041f8713cef77b0759d0d8883401ae" ] || fail "unexpected checksum manifest"
+if [ -z "$archive" ] && [ -z "${DANGER_RELEASE_URL:-}" ] && [ "$version" = 0.1.28 ]; then
+  [ "$(digest "$tmp/SHA256SUMS")" = "88bfd7514dc911281f1aa8308228658466efd5a0f6b35b9c57eccb85059579fa" ] || fail "unexpected checksum manifest"
 fi
 expected=$(awk -v file="$file" '$2==file || $2=="*"file {print $1}' "$tmp/SHA256SUMS")
 [ -n "$expected" ] && [ "$(digest "$tmp/$file")" = "$expected" ] || fail "checksum mismatch for $file"

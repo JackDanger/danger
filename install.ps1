@@ -37,6 +37,9 @@ param(
             if ($Version -eq '0.1.27' -and (Get-FileHash -Algorithm SHA256 -LiteralPath $Manifest).Hash -ne '750748f2be9e32da9f57707d51aea3dcee041f8713cef77b0759d0d8883401ae') {
                 throw 'Unexpected checksum manifest.'
             }
+            if ($Version -eq '0.1.28' -and (Get-FileHash -Algorithm SHA256 -LiteralPath $Manifest).Hash -ne '88bfd7514dc911281f1aa8308228658466efd5a0f6b35b9c57eccb85059579fa') {
+                throw 'Unexpected checksum manifest.'
+            }
             Invoke-WebRequest -UseBasicParsing -Uri "$Base/$File" -OutFile $Tarball
         }
         $Pattern = '^([a-fA-F0-9]{64})\s+\*?' + [Regex]::Escape($File) + '$'
