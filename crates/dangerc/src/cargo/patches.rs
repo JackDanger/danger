@@ -254,10 +254,6 @@ fn rewrite_hcl_edit(text: String) -> String {
         "        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)",
     )
     .replace(
-        "        unsafe { Box::from_raw(Box::into_raw(entries) as *mut Self) }",
-        "        unsafe { core::mem::transmute(entries) }",
-    )
-    .replace(
         "        Slice::from_boxed(self.entries.to_vec().into_boxed_slice())",
         "        Slice::from_boxed(self.as_entries().to_vec().into_boxed_slice())",
     )
