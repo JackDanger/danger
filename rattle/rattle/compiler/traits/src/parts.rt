@@ -30,7 +30,7 @@ use crate::{Error, Impls, Pretense, Progress};
 use base::{ItemId, SmallVec, checked};
 use limits::Limit;
 use types::proved::Inference;
-use types::{Edits, Goal, Head, Item, ItemKind, Items, LangItem, Part, Table, Ty, UnknownKind};
+use types::{Edits, Goal, Head, Item, ItemKind, Items, LangItem, Lifetime, Part, Table, Ty, UnknownKind};
 use walk::{Postorder, Seen, Step};
 
 /// Stores in an impl the witnesses of its supertraits and of its associated types' bounds, for the
@@ -200,7 +200,24 @@ impl<'a> Solver<'a> {
             Head::Error => Some(witness),
             Head::Impl(id) => {
                 let (item, arguments) = (self.items().known(id), SmallVec::from_slice(children));
-                let part = self.part_of_impl(inference, item, witness, arguments, index, next);
+                let taken = SmallVec::from_slice(inference.lifetimes(ty));
+                let part = if taken
+                    .as_slice()
+                    .iter()
+                    .any(|it| matches!(it, Lifetime::HigherRanked { .. }))
+                {
+                    self.part_of_impl_at(
+                        inference,
+                        item,
+                        witness,
+                        arguments,
+                        index,
+                        taken.as_slice(),
+                        next,
+                    )
+                } else {
+                    self.part_of_impl(inference, item, witness, arguments, index, next)
+                };
                 let ready_part = match &part {
                     Some(Outcome::Ready(r)) => Some(*r),
                     _ => None,
@@ -269,6 +286,50 @@ impl<'a> Solver<'a> {
             next,
         );
         Some(Outcome::Ready(part?))
+    }
+
+    fn part_of_impl_at(
+        &self,
+        inference: &mut Inference,
+        item: &Item,
+        witness: Ty,
+        arguments: SmallVec<Ty>,
+        index: u32,
+        taken: &[Lifetime],
+        next: &mut Vec<Goal>,
+    ) -> Option<PartOfImpl<'a>>
+        requires ready { IsReady self.now inference.old }
+        requires item { IsImplIn self.now.items.now item.now }
+        requires has { Has inference.old.table witness }
+        requires arguments { HasAll inference.old.table arguments × AreEnough item.now arguments }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+        ensures has { IfSome result (IsPart self.now.items.now inference.new.table) }
+    {
+        if let Some((trait_id, header)) = implemented(item)
+            && let Some(Part::Type(_)) = self
+                .items()
+                .known_trait(trait_id)
+                .parts()
+                .get(index as usize)
+        {
+            let table = item.table();
+            let written = if index == 0 {
+                first_part(table, header)
+            } else {
+                written_part(item, header, index)?
+            };
+            let resolved = inference.instantiate_with_lifetimes(
+                table,
+                written,
+                table.lifetimes_at(header),
+                taken,
+                arguments.as_slice(),
+                next,
+            );
+            return Some(Outcome::Ready(resolved));
+        }
+        self.part_of_impl(inference, item, witness, arguments, index, next)
     }
 
     /// A type is as the header says, and a witness gets a search.

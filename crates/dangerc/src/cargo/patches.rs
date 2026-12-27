@@ -1389,11 +1389,9 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "yoke" => {
-            if out.contains("pub fn attach_to_cart_badly(") && out.contains("pub fn map_project_with_explicit_capture") {
+            if out.contains("pub fn attach_to_cart_badly(") {
                 out = out
                     .replace("f: for<'de> fn(", "f: impl for<'de> FnOnce(")
-                    .replace("f: for<'a> fn(", "f: impl for<'a> FnOnce(")
-                    .replace("            capture: T,\n", "            T,\n")
                     .replacen("\n    yokeable: KindaSortaDangling<Y>,\n", "\n    pub(crate) yokeable: KindaSortaDangling<Y>,\n", 1)
                     .replacen("\n    cart: C,\n", "\n    pub(crate) cart: C,\n", 1);
             }

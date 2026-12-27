@@ -320,13 +320,104 @@ impl Inference {
         ensures has { Has self.new.table result }
     {
         match (from.head_for(ty, children), from.lifetimes_at(ty)) {
-            (Head::Part(index), _) => {
+            (Head::Part(index), lifetimes) => {
                 let witness = self.argument(children, 0);
-                self.part(witness, index, goals)
+                if lifetimes
+                    .iter()
+                    .any(|it| matches!(it, Lifetime::HigherRanked { .. }))
+                {
+                    self.part_at(witness, index, erased(lifetimes).as_slice(), goals)
+                } else {
+                    self.part(witness, index, goals)
+                }
             }
             (head, []) => self.push(head, &[], children),
             (head, &[lifetime]) => self.push(head, &[erase(lifetime)], children),
             (head, lifetimes) => self.push(head, erased(lifetimes).as_slice(), children),
+        }
+    }
+
+    pub fn part_at(
+        &mut self,
+        witness: Ty,
+        index: u32,
+        lifetimes: &[Lifetime],
+        goals: &mut Vec<Goal>,
+    ) -> Ty
+        requires { Has self.old.table witness }
+        ensures known { AddsNothing self.old.table self.new.table }
+        ensures goals { AddsGoals self.new.table goals.old goals.new }
+        ensures has { Has self.new.table result }
+    {
+        self.has_bound_lifetimes = true;
+        let ty = self.unknowns.push(&mut self.table, UnknownKind::Any, lifetimes);
+        goals.push(Goal::Part { witness, index, ty });
+        ty
+    }
+
+    pub fn instantiate_with_lifetimes(
+        &mut self,
+        from: &Table,
+        ty: Ty,
+        header_lifetimes: &[Lifetime],
+        taken: &[Lifetime],
+        arguments: &[Ty],
+        goals: &mut Vec<Goal>,
+    ) -> Ty
+        requires has { Has from.now ty }
+        requires count { Cover from.now arguments.now }
+        requires arguments { HasAll self.old.table arguments.now }
+        ensures known { AddsFrom self.old.table self.new.table from.now }
+        ensures goals { AddsGoals self.new.table goals.old goals.new }
+        ensures has { Has self.new.table result }
+    {
+        let mut walk = Postorder::new((ty, 0u32));
+        'parts: loop {
+            match walk.step() {
+                Step::Enter((part, binders)) => {
+                    if let Some(leaf) = self.instantiate_leaf(from, part, arguments) {
+                        walk.finish(leaf);
+                        continue;
+                    }
+                    let head = from.head_at(part);
+                    let next_binders = if matches!(head, Head::Function { .. } | Head::Bound { .. })
+                    {
+                        binders.saturating_add(1)
+                    } else {
+                        binders
+                    };
+                    walk.open_with((part, binders), from.children_at(part), next_binders);
+                }
+                Step::Leave((part, binders)) => {
+                    let children = walk.results();
+                    let head = from.head_for(part, children);
+                    let mut lifetimes = SmallVec::new();
+                    for &lifetime in from.lifetimes_at(part) {
+                        let mapped = map_header_lifetime(lifetime, header_lifetimes, taken, binders);
+                        if matches!(mapped, Lifetime::HigherRanked { .. }) {
+                            self.has_bound_lifetimes = true;
+                        }
+                        lifetimes.push(mapped);
+                    }
+                    let instance = match head {
+                        Head::Part(index) => {
+                            let witness = self.argument(children, 0);
+                            if lifetimes
+                                .as_slice()
+                                .iter()
+                                .any(|it| matches!(it, Lifetime::HigherRanked { .. }))
+                            {
+                                self.part_at(witness, index, lifetimes.as_slice(), goals)
+                            } else {
+                                self.part(witness, index, goals)
+                            }
+                        }
+                        _ => self.push(head, lifetimes.as_slice(), children),
+                    };
+                    walk.finish(instance);
+                }
+                Step::Done => return walk.result(),
+            }
         }
     }
 
@@ -729,6 +820,22 @@ fn erase(lifetime: Lifetime) -> Lifetime {
         Lifetime::HigherRanked { .. } => lifetime,
         _ => Lifetime::Inferred,
     }
+}
+
+fn map_header_lifetime(
+    lifetime: Lifetime,
+    header_lifetimes: &[Lifetime],
+    taken: &[Lifetime],
+    binders: u32,
+) -> Lifetime {
+    if matches!(lifetime, Lifetime::Declared(_)) {
+        for index in 0..header_lifetimes.len() {
+            if header_lifetimes[index] == lifetime && index < taken.len() {
+                return taken[index].under(binders);
+            }
+        }
+    }
+    erase(lifetime)
 }
 
 fn names_parameter_from(table: &Table, ty: Ty, first: usize) -> bool
