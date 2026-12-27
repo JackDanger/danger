@@ -21,10 +21,23 @@ Everything you need to hack on Danger lives in this single repository — no sub
 You only need [stable Rust](https://rustup.rs) and a native linker. Root `Cargo.toml` excludes `rattle/`, so building and testing the CLI is fast:
 
 ```sh
-cargo test
+scripts/test.sh
 ./danger demo
 ./danger check examples/peterson.dg
 ```
+
+`scripts/test.sh` runs what `cargo test` runs, with its parts side by side, and prints only what
+fails. It needs `z3` and `go` on `PATH`. While you work on one thing, ask for less:
+
+| You changed | Run |
+|---|---|
+| The prover (`crates/dangerc/src/formal/control/`) | `scripts/test-part.sh prover` |
+| Anything else in `crates/dangerc/src/` | `cargo test -p dangerc --bins -- <module>` |
+| A command's output | `cargo test -p dangerc --test <file in crates/dangerc/tests/>` |
+| The explorer (`crates/danger-rt/`) | `cargo test -p danger-rt` |
+
+What Z3 answered is kept in `target/shared`, so the second run of a prover test is much faster than
+the first. `DANGER_PROVE_ANSWERS=off` asks Z3 again.
 
 ## Working on the Rattle fork (`rattle/`)
 
