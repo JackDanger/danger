@@ -503,12 +503,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "type Service = crate::middleware::AddExtension<S, ConnectInfo<T>>;",
                     );
             }
-            if out.contains("( $self_:ident, mut $inner:ident => { $($stmt:stmt)* } ) => {") {
-                out = out.replace(
-                    "( $self_:ident, mut $inner:ident => { $($stmt:stmt)* } ) => {",
-                    "( $self_:ident, mut $inner:ident => { $($stmt:tt)* } ) => {",
-                );
-            }
         }
         "bytemuck" => {
             if out.contains("pub unsafe trait TransparentWrapper<Inner: ?Sized>") {
