@@ -684,6 +684,7 @@ fn refuse_option(message: String) -> ! {
 
 impl Options {
     pub fn from_args() -> Self {
+        crate::lifeline::follow();
         let mut options = Options::default();
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {

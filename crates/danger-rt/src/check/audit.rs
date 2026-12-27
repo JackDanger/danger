@@ -1439,6 +1439,7 @@ struct Options {
 
 impl Options {
     fn from_args() -> Self {
+        crate::lifeline::follow();
         let mut options = Options { states: 400_000, fresh: 100_000, wide: false, quick: false, only: None, suggest: true };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {

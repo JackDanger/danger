@@ -80,6 +80,15 @@ Where one does not hold yet, the gap is a request below.
 
 ### Checker
 
+- **Every child ends with its `danger`.** A checker follows `danger_rt::lifeline` and stops within
+  milliseconds of its `danger` ending (`crates/dangerc/tests/lifeline.rs`). Z3 under `danger prove`
+  runs on to its `-T:` guard, up to 600 s; the Go backend's checkers run on; on Windows there is no
+  lifeline. Not measured. Done when each ends within a second: a job object on Windows, and the
+  pipe or a small wrapper for Z3 and Go.
+- **Two checks of one file run side by side.** `drive` holds the crate's `.danger.lock` for the whole
+  check (`main.rs`, `home::lock(&source.crate_dir)`), so a second `danger check` of the same file prints
+  "Waiting for another Danger build" until the first one's search ends, for hours on a large model.
+  Done when the lock covers only building the checker and writing the cache.
 - **Judge programs that use `relaxed`.** Both explorers refuse correct code that hands over
   `relaxed` data through a release and acquire pair. Done when the MIR explorer runs `relaxed` as
   the memory model defines it.

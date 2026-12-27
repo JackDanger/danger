@@ -134,6 +134,9 @@ fn launch(command: &mut Command, tool: &str) -> Result<ExitCode, String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // The lifeline's write end closes at the exec, so a checker under the new program would
+        // stop at once.
+        command.env_remove(danger_rt::lifeline::VAR);
         Err(missing(command.exec()))
     }
     #[cfg(not(unix))]
