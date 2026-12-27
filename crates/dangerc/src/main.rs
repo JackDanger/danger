@@ -1,3 +1,4 @@
+mod apart;
 mod ast;
 mod audit;
 mod backend;

@@ -657,3 +657,16 @@ fn a_model_may_name_its_types_like_those_of_the_generated_code() {
         assert!(!run.text.contains("error") && run.code != 4, "{verb:?}: {}", run.text);
     }
 }
+
+#[test]
+fn aux_code_behind_a_lock_is_called_a_step_of_its_own() {
+    let project = Project::new("apart");
+    let source = "shared m: Mutex<u8> = 0;\naux ghost: u8 = 0;\nproc p[i in 0..2] {\n    lock g = m { *g += 1; INSIDE }\n    BEHIND\n}\ninvariant counted: *m == ghost;\n";
+    let behind = source.replace("INSIDE", "").replace("BEHIND", "aux { ghost += 1; }");
+    let run = project.run(&behind, &["check"]);
+    assert!(run.code == 1 && run.text.contains("warning: m.dg:5: this `aux` is not atomic with the `lock m` block of line 4"), "{}", run.text);
+    let run = project.run(&behind, &["check", "--json"]);
+    assert!(run.text.contains(r#""warnings":[{"line":5,"text":"this `aux` is not atomic"#), "{}", run.text);
+    let run = project.run(&source.replace("INSIDE", "aux { ghost += 1; }").replace("BEHIND", ""), &["check"]);
+    assert!(run.code == 0 && !run.text.contains("warning: m.dg"), "{}", run.text);
+}

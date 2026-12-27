@@ -160,10 +160,6 @@ Where one does not hold yet, the gap is a request below.
 - **Switch a claim on or off by variant.** A design comparison whose variants change what a
   budget should be has to restate the claim under another name and `accept` it elsewhere. Done when
   `invariant [v] name: ..;` holds only in variant `v`.
-- **Warn when `aux` after a lock is its own step.** `lock m { .. } aux { ghost += 1; }` lets
-  another process run between the two, so a ghost counter drifts from the state it counts
-  (SharedMergeTree `part_lifecycle.dg` needed the `aux` moved inside the lock). Done when `check`
-  says the `aux` is not atomic with the block before it.
 - **Finish checking a `spec` whose actions are unbounded.** A standalone `spec` with an action
   that can always fire never ends, so `part_lifecycle_design.dg` adds a guard only to stop it.
   Done when the explorer bounds a spec by the implementation it is refined from.

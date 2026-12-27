@@ -203,6 +203,8 @@ pub(crate) struct Report {
     spec: bool,
     /// The lemmas, which a search does not read.
     lemmas: Vec<String>,
+    /// Faults in how the model is written, each with its line, that break no claim by themselves.
+    warnings: Vec<(u32, String)>,
 }
 
 /// A claim as a reader sees it: one status, one reason, one thing to do.
@@ -220,6 +222,9 @@ impl Report {
     pub(crate) fn of(program: &Program, file: &str, spec: Option<&str>, default: bool) -> Self {
         let mut report = Report { file: file.to_owned(), default: default && spec.is_none(), spec: spec.is_some(), ..Report::default() };
         report.lemmas = program.lemmas.iter().map(|l| l.name.clone()).collect();
+        if spec.is_none() {
+            report.warnings = crate::apart::warnings(program);
+        }
         for mut claim in declared(program, spec) {
             if spec.is_none() {
                 claim.accepted = program.acceptances.iter().find(|a| a.claim == claim.id).map(|a| a.reason.clone());
@@ -474,6 +479,9 @@ impl Report {
         if let Some(unread) = self.unread() {
             out.push_str(&format!("\nnot checked: {unread}\n"));
         }
+        for (line, warning) in &self.warnings {
+            out.push_str(&format!("\nwarning: {}:{line}: {warning}\n", self.file));
+        }
         for id in self.stale() {
             out.push_str(&format!("\nerror: `accept {id}` accepts a gap that this run closes\n  next: delete the `accept {id}` line\n"));
         }
@@ -524,6 +532,10 @@ impl Report {
         }
         if let Some(unread) = self.unread() {
             out.push_str(&format!(",\"not_checked\":{}", quoted(&unread)));
+        }
+        if !self.warnings.is_empty() {
+            let warnings: Vec<String> = self.warnings.iter().map(|(line, text)| format!("{{\"line\":{line},\"text\":{}}}", quoted(text))).collect();
+            out.push_str(&format!(",\"warnings\":[{}]", warnings.join(",")));
         }
         out
     }

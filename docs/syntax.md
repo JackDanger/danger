@@ -259,6 +259,8 @@ to the next, so these moments are the ones another process could act in:
   belongs to the step of the release, so a region without one inside is one step. The code behind
   the release stays in that step only where nobody can tell: it cannot panic, and it
   touches nothing but locals that no claim reads. Two releases in a row are one.
+- **`aux` code behind a `lock` block** is no part of the block's step. To count what the block does, write the
+  `aux` inside it. `danger check` warns where a claim reads both the lock and what such code changes.
 - **The end of a process** is no step: `done()` holds once the process's last step is over.
 
 ## Specs and refinement
