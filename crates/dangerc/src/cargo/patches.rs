@@ -1224,8 +1224,7 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "unsafe { <$borrowed_iri>::new_maybe_unchecked(self.as_str()) }",
                 );
             }
-            if out.contains("AsRef::<RiReferenceStr<S>>::as_ref(self)")
-                || out.contains("AuthorityComponents::from_iri(self.as_ref())")
+            if out.contains("AuthorityComponents::from_iri(self.as_ref())")
                 || out.contains("password_range_to_hide(self.as_ref())")
                 || out.contains("password_range_to_hide(self.as_slice().as_ref())")
                 || out.contains("RiReferenceComponents::<S>::from(iri.as_ref())")
@@ -1234,10 +1233,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 || out.contains("fragment.map(AsRef::as_ref)")
                 || out.contains("::<S>::new(buf).is_ok()") {
                 out = out
-                    .replace(
-                        "AsRef::<RiReferenceStr<S>>::as_ref(self)",
-                        "unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) }",
-                    )
                     .replace(
                         "AuthorityComponents::from_iri(self.as_ref())",
                         "AuthorityComponents::from_iri(unsafe { RiReferenceStr::<S>::new_maybe_unchecked(self.as_str()) })",
