@@ -116,12 +116,14 @@ fn always_if(holds: bool) -> Condition
 }
 
 /// The bounds that have to hold for a rule to apply.
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 enum Needs<'a> {
     Contents(ItemId),
     Itself(ItemId),
     /// The index of an argument, and its trait.
     Arguments(&'a [(u32, ItemId)]),
+    /// Direct field types of a named type when a marker assumption on a named type is in scope.
+    Fields(ItemId, SmallVec<Ty>),
 }
 
 /// A rule that applies, and the witnesses so far of the bounds that it needs.
@@ -143,18 +145,19 @@ impl Requiring<'_> {
         }
     {
         let (ty, index) = (self.self_ty, self.witnesses.len());
-        match self.needs {
-            Needs::Contents(needed) if matches!(inference.head(ty), Head::Tuple) => Some((
+        match &self.needs {
+            &Needs::Contents(needed) if matches!(inference.head(ty), Head::Tuple) => Some((
                 needed,
                 *inference.children(ty).get(index)?,
             )),
-            Needs::Contents(needed) if index == 0 => Some((needed, inference.child(ty, 0))),
-            Needs::Itself(needed) if index == 0 => Some((needed, ty)),
+            &Needs::Contents(needed) if index == 0 => Some((needed, inference.child(ty, 0))),
+            &Needs::Itself(needed) if index == 0 => Some((needed, ty)),
             Needs::Contents(_) | Needs::Itself(_) => None,
-            Needs::Arguments(conditions) => {
+            &Needs::Arguments(conditions) => {
                 let &(argument, needed) = conditions.get(index)?;
                 Some((needed, inference.child(ty, argument as usize)))
             }
+            Needs::Fields(needed, fields) => Some((*needed, *fields.as_slice().get(index)?)),
         }
     }
 
@@ -181,7 +184,7 @@ impl Requiring<'_> {
         self.witnesses.push(witness);
 
         // A failed try is rewound and spends no budget, so two at each level would never end.
-        if matches!(self.needs, Needs::Arguments(_)) {
+        if matches!(self.needs, Needs::Arguments(_) | Needs::Fields(_, _)) {
             self.at_once = None;
         }
     }
@@ -218,13 +221,59 @@ impl<'a> Solver<'a> {
             }
             Condition::Contents(needed) => Needs::Contents(needed),
             Condition::Itself(needed) => Needs::Itself(needed),
-            Condition::Declared(id) => Needs::Arguments(
-                self.items()
+            Condition::Declared(id) => {
+                let conditions = self
+                    .items()
                     .known_definition(id)
-                    .marker_conditions(trait_id)?,
-            ),
+                    .marker_conditions(trait_id)?;
+                if !conditions.is_empty()
+                    && self.has_named_marker_assumption(inference, trait_id)
+                    && let Some(fields) = self.marker_field_types(inference, id, ty, next)
+                {
+                    Needs::Fields(trait_id, fields)
+                } else {
+                    Needs::Arguments(conditions)
+                }
+            }
         };
         Some(self.require(inference, asked, needs, next))
+    }
+
+    fn has_named_marker_assumption(&self, inference: &Inference, trait_id: ItemId) -> bool {
+        let sync = self.items().lang(LangItem::Sync);
+        for assumed in self.assumed() {
+            if (assumed.trait_id() == trait_id || Some(assumed.trait_id()) == sync)
+                && matches!(inference.head(assumed.subject()), Head::Named(_))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn marker_field_types(
+        &self,
+        inference: &mut Inference,
+        id: ItemId,
+        ty: Ty,
+        next: &mut Vec<Goal>,
+    ) -> Option<SmallVec<Ty>> {
+        let item = self.items().known(id);
+        let definition = self.items().known_definition(id);
+        let arguments = SmallVec::from_slice(inference.children(ty));
+        let table = item.table();
+        let mut fields = SmallVec::new();
+        for variant in definition.variants() {
+            for field in variant.fields() {
+                if table.any_part(field.ty(), |part| table.head_at(part) == Head::Named(id)) {
+                    return None;
+                }
+                let field_ty =
+                    inference.instantiate_counting(item, field.ty(), arguments.as_slice(), next);
+                fields.push(field_ty);
+            }
+        }
+        Some(fields)
     }
 
     fn condition(&self, inference: &Inference, rule: Rule, trait_id: ItemId, ty: Ty) -> Condition
@@ -328,7 +377,9 @@ impl<'a> Solver<'a> {
         }
 
         let mut parts = SmallVec::from_slice(&[requiring.self_ty]);
-        parts.extend_from_slice(requiring.witnesses.as_slice());
+        if !matches!(requiring.needs, Needs::Fields(_, _)) {
+            parts.extend_from_slice(requiring.witnesses.as_slice());
+        }
         let head = Head::BuiltIn(requiring.trait_id);
         Outcome::Ready(inference.make(head, &[], parts.as_slice()))
     }
