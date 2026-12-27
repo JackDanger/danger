@@ -130,7 +130,6 @@ pub fn apply_owned(package: &str, text: String) -> String {
         "hcl-edit" => rewrite_hcl_edit(text),
         "generic-array" => rewrite_generic_array_functional(text),
         "chacha20" => rewrite_chacha20_compile_error(text),
-        "ndarray" => rewrite_ndarray_parts_ptr(text),
         "half" => rewrite_half_zerocopy(text),
         _ => text,
     };
@@ -148,26 +147,6 @@ fn rewrite_half_zerocopy(text: String) -> String {
             continue;
         }
         out.push_str(line);
-    }
-    out
-}
-
-fn rewrite_ndarray_parts_ptr(text: String) -> String {
-    if !text.contains(".parts.ptr") {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len() + 64);
-    for line in text.split_inclusive('\n') {
-        if line.contains("ArrayPartsSized::new(self.parts.ptr")
-            || line.contains("array.parts.ptr = owned.parts.ptr;")
-            || line.contains(".parts.ptr =")
-            || line.contains(".parts.ptr.cast(")
-            || line.contains(".parts.ptr.cast::<")
-        {
-            out.push_str(line);
-        } else {
-            out.push_str(&line.replace(".parts.ptr", ".parts.ptr.cast()"));
-        }
     }
     out
 }
@@ -2414,78 +2393,30 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
         package: "ndarray",
         markers: &[
-            "pub struct ArrayBase<S, D, A = <S as RawData>::Elem>",
             "type Output = <IxDynImpl as Index<usize>>::Output;",
             "type Output = <[Ix] as Index<J>>::Output;",
             "pub trait AsArray<'a, A: 'a, D = Ix1>: Into<ArrayView<'a, A, D>>",
             "type Item = <Self::Output as NdProducer>::Item;",
             "+ DimMax<<Self as Dimension>::Smaller, Output = Self>",
             "impl<'a, A, Slice: ?Sized> From<&'a Slice>",
-            "S: RawDataSubst<A, Elem = MaybeUninit<A>>,",
-            "let parts: &ArrayPartsUnsized<S::Elem, D> = &self.parts;",
-            "ArrayPartsSized::new(ptr, Ix1(0), Ix1(1))",
-            "self_.parts.ptr = rvec.as_nonnull_mut().offset(our_off);",
-            ".reserve(len_to_append)",
-            "self.parts.ptr = self.data.clone_from_with_ptr(&other.data, other.parts.ptr);",
             "pub fn as_raw_ref_mut(&mut self) -> &mut RawRef<A, D>",
-            "unsafe { NonNull::new_unchecked(x as *const A as *mut A) }",
-            "let (data, ptr) = self.data.clone_with_ptr(self.parts.ptr);",
             "indices(array.dim())",
             "res_dim.set_axis(axis, arrays.len());",
             "ArrayView::from(&[])",
             "where P: IntoNdProducer<Dim=D>,",
             "Some(sum / aview0(&axis_length))",
-            "fn into_ptr(self) -> Self::Ptr",
-            "self.parts\n            .ptr",
-            "S: DataOwned<Elem=A> + DataMut,",
             "pub fn assign_to<P>(&self, to: P)",
-            "is_aligned(self.parts.ptr.as_ptr())",
-            "let ptr_re: *mut T = self.parts.ptr.as_ptr().cast();",
+            "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
+            "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Output = Self>;",
         ],
         replacements: &[
-            (
-                "is_aligned(self.parts.ptr.as_ptr())",
-                "is_aligned(self.parts.ptr.cast::<A>().as_ptr())",
-            ),
-            (
-                "let ptr_re: *mut T = self.parts.ptr.as_ptr().cast();",
-                "let ptr_re: *mut T = self.parts.ptr.cast::<T>().as_ptr();",
-            ),
             (
                 "        if_commutative!($commutative {\n            rhs.$mth(self)\n        } or {{\n            let mut rhs = rhs;\n            rhs.map_inplace(move |elt| {\n                *elt = self $operator *elt;\n            });\n            rhs\n        }})",
                 "        let mut rhs = rhs;\n        rhs.map_inplace(move |elt| {\n            *elt = self $operator *elt;\n        });\n        rhs",
             ),
             (
-                "self.parts\n            .ptr",
-                "self.parts.ptr.cast()",
-            ),
-            (
-                "    S: DataOwned<Elem=A> + DataMut,",
-                "    S: DataOwned<Elem=A> + DataMut,\n    S::MaybeUninit: crate::RawDataSubst<A, Elem = std::mem::MaybeUninit<A>, Output = S>,",
-            ),
-            (
-                "    S2: DataOwned<Elem=B> + DataMut,",
-                "    S2: DataOwned<Elem=B> + DataMut,\n    S2::MaybeUninit: crate::RawDataSubst<B, Elem = std::mem::MaybeUninit<B>, Output = S2>,",
-            ),
-            (
                 "    pub fn assign_to<P>(&self, to: P)\n    where\n        P: IntoNdProducer<Dim = D>,\n        P::Item: AssignElem<A>,",
                 "    pub fn assign_to<P>(&self, to: P)\n    where\n        P: IntoNdProducer<Dim = D>,\n        P::Output: crate::NdProducer<Dim = D, Item = P::Item>,\n        P::Item: AssignElem<A>,",
-            ),
-            (
-                "unsafe { NonNull::new_unchecked(x as *const A as *mut A) }",
-                "unsafe { NonNull::new_unchecked(x as *const A as *mut ()) }",
-            ),
-            (
-                "unsafe { NonNull::new_unchecked(xs.as_ptr() as *mut A) }",
-                "unsafe { NonNull::new_unchecked(xs.as_ptr() as *mut ()) }",
-            ),
-            (
-                "parts: ArrayPartsSized::new(ptr, dim, strides),",
-                "parts: ArrayPartsSized::new(ptr.cast(), dim, strides),",
-            ),
-            (
-                "parts: ArrayPartsSized::new(ptr, self.parts.dim.clone(), self.parts.strides.clone()),",
-                "parts: ArrayPartsSized::new(ptr.cast(), self.parts.dim.clone(), self.parts.strides.clone()),",
             ),
             (
                 "indices(array.dim())",
@@ -2516,64 +2447,16 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "                where Q: IntoNdProducer<Dim=D>,\n                      Q::Output: NdProducer<Dim=D, Item=Q::Item>,\n                      Q::Item: AssignElem<R>",
             ),
             (
-                "                where\n                    S: DataOwned<Elem = R>,",
-                "                where\n                    S: DataOwned<Elem = R>,\n                    S::MaybeUninit: crate::RawDataSubst<R, Elem = std::mem::MaybeUninit<R>, Output = S>,",
-            ),
-            (
                 "Some(sum / aview0(&axis_length))",
                 "Some(sum.mapv_into(|v| v / axis_length.clone()))",
-            ),
-            (
-                "        self.parts\n    }\n\n    fn layout(&self) -> Layout",
-                "        crate::ArrayPartsSized::new(self.parts.ptr.cast(), self.parts.dim, self.parts.strides)\n    }\n\n    fn layout(&self) -> Layout",
             ),
             (
                 "#[derive(Debug)]\nstruct ArrayParts<A, D, T: ?Sized>",
                 "#[repr(C)]\n#[derive(Debug)]\nstruct ArrayParts<A, D, T: ?Sized>",
             ),
             (
-                "ArrayPartsSized::new(ptr, Ix1(0), Ix1(1))",
-                "ArrayPartsSized::new(ptr.cast(), Ix1(0), Ix1(1))",
-            ),
-            (
-                "let parts: &ArrayPartsUnsized<S::Elem, D> = &self.parts;\n        let ptr = (parts as *const ArrayPartsUnsized<S::Elem, D>) as *const ArrayRef<S::Elem, D>;",
-                "let ptr = (&self.parts as *const ArrayPartsSized<(), D>) as *const ArrayRef<S::Elem, D>;",
-            ),
-            (
-                "let parts: &mut ArrayPartsUnsized<S::Elem, D> = &mut self.parts;\n        let ptr = (parts as *mut ArrayPartsUnsized<S::Elem, D>) as *mut ArrayRef<S::Elem, D>;",
-                "let ptr = (&mut self.parts as *mut ArrayPartsSized<(), D>) as *mut ArrayRef<S::Elem, D>;",
-            ),
-            (
-                "let parts: &ArrayPartsUnsized<S::Elem, D> = &self.parts;\n        let ptr = (parts as *const ArrayPartsUnsized<S::Elem, D>) as *const RawRef<S::Elem, D>;",
-                "let ptr = (&self.parts as *const ArrayPartsSized<(), D>) as *const RawRef<S::Elem, D>;",
-            ),
-            (
-                "let parts: &mut ArrayPartsUnsized<S::Elem, D> = &mut self.parts;\n        let ptr = (parts as *mut ArrayPartsUnsized<S::Elem, D>) as *mut RawRef<S::Elem, D>;",
-                "let ptr = (&mut self.parts as *mut ArrayPartsSized<(), D>) as *mut RawRef<S::Elem, D>;",
-            ),
-            (
-                "let parts: &ArrayPartsUnsized<S::Elem, D> = &self.parts;\n        let ptr = (parts as *const ArrayPartsUnsized<S::Elem, D>) as *const LayoutRef<S::Elem, D>;",
-                "let ptr = (&self.parts as *const ArrayPartsSized<(), D>) as *const LayoutRef<S::Elem, D>;",
-            ),
-            (
-                "let parts: &mut ArrayPartsUnsized<S::Elem, D> = &mut self.parts;\n        let ptr = (parts as *mut ArrayPartsUnsized<S::Elem, D>) as *mut LayoutRef<S::Elem, D>;",
-                "let ptr = (&mut self.parts as *mut ArrayPartsSized<(), D>) as *mut LayoutRef<S::Elem, D>;",
-            ),
-            (
                 "    pub fn as_raw_ref_mut(&mut self) -> &mut RawRef<A, D>\n    where S: RawDataMut<Elem = A>\n    {\n        self.as_mut()\n    }",
                 "    pub fn as_raw_ref_mut(&mut self) -> &mut RawRef<A, D>\n    where S: RawDataMut<Elem = A>\n    {\n        <Self as AsMut<RawRef<A, D>>>::as_mut(self)\n    }",
-            ),
-            (
-                "self_.parts.ptr = rvec.as_nonnull_mut().offset(our_off);",
-                "self_.parts.ptr = rvec.as_nonnull_mut().offset(our_off).cast();",
-            ),
-            (
-                "            self.parts.ptr = self\n                .data\n                .reserve(len_to_append)\n                .offset(data_to_array_offset);",
-                "            self.parts.ptr = self\n                .data\n                .reserve(len_to_append)\n                .offset(data_to_array_offset)\n                .cast();",
-            ),
-            (
-                "self.parts.ptr = self.data.clone_from_with_ptr(&other.data, other.parts.ptr);",
-                "self.parts.ptr = self.data.clone_from_with_ptr(&other.data, other.parts.ptr.cast()).cast();",
             ),
             (
                 "impl<'a, A, Slice: ?Sized> From<&'a Slice> for ArrayView<'a, A, Ix1>\nwhere Slice: AsRef<[A]>\n{\n    /// Create a one-dimensional read-only array view of the data in `slice`.\n    ///\n    /// **Panics** if the slice length is greater than `isize::MAX`.\n    fn from(slice: &'a Slice) -> Self\n    {\n        aview1(slice.as_ref())\n    }\n}",
@@ -2588,24 +2471,16 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "impl<'a, A> From<&'a [A]> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a [A]) -> Self { Self::from(ArrayView1::<A>::from(slice)) }\n}\nimpl<'a, A> From<&'a Vec<A>> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a Vec<A>) -> Self { Self::from(ArrayView1::<A>::from(slice.as_slice())) }\n}\nimpl<'a, A, const N: usize> From<&'a [A; N]> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a [A; N]) -> Self { Self::from(ArrayView1::<A>::from(slice.as_slice())) }\n}",
             ),
             (
-                "impl<A, S, D> ArrayBase<S, D>\nwhere\n    S: RawDataSubst<A, Elem = MaybeUninit<A>>,\n    D: Dimension,\n{",
-                "impl<S, D> ArrayBase<S, D>\nwhere\n    S: RawData,\n    D: Dimension,\n{",
-            ),
-            (
-                "    pub unsafe fn assume_init(self) -> ArrayBase<<S as RawDataSubst<A>>::Output, D>",
-                "    pub unsafe fn assume_init<A>(self) -> ArrayBase<<S as RawDataSubst<A>>::Output, D>\n    where S: RawDataSubst<A, Elem = MaybeUninit<A>>,",
-            ),
-            (
                 "    + DimMax<Ix0, Output = Self>\n    + DimMax<Self, Output = Self>\n    + DimMax<IxDyn, Output = IxDyn>\n    + DimMax<<Self as Dimension>::Smaller, Output = Self>\n    + DimMax<<Self as Dimension>::Larger, Output = <Self as Dimension>::Larger>\n    + DimAdd<Self>\n    + DimAdd<<Self as Dimension>::Smaller>\n    + DimAdd<<Self as Dimension>::Larger>\n    + DimAdd<Ix0, Output = Self>\n    + DimAdd<Ix1, Output = <Self as Dimension>::Larger>\n    + DimAdd<IxDyn, Output = IxDyn>",
                 "",
             ),
             (
-                "pub struct ArrayBase<S, D, A = <S as RawData>::Elem>\nwhere S: RawData<Elem = A>\n{\n    /// Data buffer / ownership information. (If owned, contains the data\n    /// buffer; if borrowed, contains the lifetime and mutability.)\n    data: S,\n    /// The dimension, strides, and pointer to inside of `data`\n    parts: ArrayPartsSized<A, D>,\n}",
-                "pub struct ArrayBase<S, D>\n{\n    data: S,\n    parts: ArrayPartsSized<(), D>,\n}",
-            ),
-            (
                 "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
                 "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize; 0]>;",
+            ),
+            (
+                "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Output = Self>;",
+                "type MaybeUninit: DataOwned<Elem = MaybeUninit<Self::Elem>> + RawDataSubst<Self::Elem, Elem = MaybeUninit<Self::Elem>, Output = Self>;",
             ),
             (
                 "type Output = <IxDynImpl as Index<usize>>::Output;",
