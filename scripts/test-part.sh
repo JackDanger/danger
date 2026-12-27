@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Runs one part of `cargo test`, so that CI can run the parts side by side.
+# `rest` takes every test file that no other part names, so a new one is never left out.
+set -euo pipefail
+root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+long=(claims soundness audit)
+cargo_test() { cargo test --manifest-path "$root/Cargo.toml" "$@"; }
+case ${1:-} in
+    prover) cargo_test -p dangerc --bins -- formal::control ;;
+    units) cargo_test -p dangerc --bins -- --skip formal::control ;;
+    long) cargo_test -p dangerc "${long[@]/#/--test=}" ;;
+    rest)
+        tests=()
+        for file in "$root"/crates/dangerc/tests/*.rs; do
+            name=$(basename "$file" .rs)
+            [[ " ${long[*]} " == *" $name "* ]] || tests+=("--test=$name")
+        done
+        cargo_test -p dangerc --no-fail-fast "${tests[@]}"
+        cargo_test --workspace --exclude dangerc
+        ;;
+    *) echo "usage: scripts/test-part.sh prover|units|long|rest" >&2; exit 2 ;;
+esac
