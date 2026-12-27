@@ -222,9 +222,6 @@ Where one does not hold yet, the gap is a request below.
 - **Notice that a loop runs at least once.** `moments.rs` follows a `while` as if its condition could
   fail at once, so `examples/paxos.dg` gets steps it does not need: 6,855,668 states, not 4,725,817.
   Done when the count is back.
-- **Generate typed Rust in the nightly soundness runs.** Their random programs have no signed or narrow
-  integers from `choose`, no casts and no `&mut` parameters. Both false proofs found by hand on
-  2026-12-26 needed one of these. Compare `danger prove` and `danger check` claim by claim.
 - **Prove programs with an array of locks.** `bank: [Mutex<i64>; 3]` is refused, and the same bank with
   three named locks is proved.
 - **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or

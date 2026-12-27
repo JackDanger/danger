@@ -17,6 +17,9 @@ mod telling;
 #[path = "support/regions.rs"]
 mod regions;
 
+#[path = "support/typed.rs"]
+mod typed;
+
 use programs::{Outcome, Program, Rng};
 use std::process::Command;
 
@@ -282,5 +285,51 @@ fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
                 _ => {}
             }
         }
+    }
+}
+
+#[test]
+fn proofs_about_typed_rust_hold_in_the_checker() {
+    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("typed_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let path = dir.join("random.dg");
+    let (wanted, first) = (setting("DANGER_SOUNDNESS_TYPED", 6), setting("DANGER_SOUNDNESS_SEED", 1));
+    let (mut tried, mut proved, mut refuted) = (0, 0, 0);
+    for seed in first..first + 20 * wanted {
+        if tried == wanted {
+            break;
+        }
+        let source = typed::source(&mut Rng::new(seed));
+        std::fs::write(&path, &source).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json"]).arg(&path).output().unwrap();
+        let seen = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !seen.contains("\"id\":\"c0\"") || seen.contains("\"outcome\":\"error\"") {
+            continue;
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["prove", "--fresh"]).arg(&path).output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if said.contains("cannot prove") {
+            continue;
+        }
+        tried += 1;
+        let stops = ["panic", "overflow"].iter().any(|id| outcome(&seen, id) == "broken");
+        for k in 0..typed::CLAIMS {
+            let of = outcome(&seen, &format!("c{k}"));
+            let says = |what: &str| said.lines().any(|line| line.contains(&format!("invariant `c{k}`{what}")));
+            if says(": proved") || says(" proved") {
+                proved += 1;
+                assert_ne!(of, "broken", "seed {seed}: `c{k}` is proved, and a run breaks it\n{said}\n{source}");
+            } else if says(" is not proved: a run reaches") {
+                refuted += 1;
+                assert!(stops || of != "settled", "seed {seed}: no run breaks `c{k}`\n{said}\n{source}");
+            }
+        }
+    }
+    assert!(tried == wanted && proved > 0 && refuted > 0, "{tried} programs, {proved} proved and {refuted} refuted claims compare too little");
+    println!("{tried} programs: {proved} proved and {refuted} refuted claims compared");
+    for name in ["random.dg", "Cargo.toml"] {
+        std::fs::remove_file(dir.join(name)).unwrap();
     }
 }
