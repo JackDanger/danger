@@ -573,59 +573,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     .replace("\n        + Index<Range<usize>>", "")
                     .replace("\n        + IndexMut<Range<usize>>", "");
             }
-            if out.contains("U: ArraySize<ArrayType<T> = [T; N]>") {
-                out = out
-                    .replace(
-                        "impl<T, U, const N: usize> Array<T, U>\nwhere\n    U: ArraySize<ArrayType<T> = [T; N]>,\n{",
-                        "impl<T, U> Array<T, U>\nwhere\n    U: ArraySize,\n{",
-                    )
-                    .replace("pub const fn cast_from_core(", "pub const fn cast_from_core<const N: usize>(")
-                    .replace("pub const fn cast_from_core_mut(", "pub const fn cast_from_core_mut<const N: usize>(")
-                    .replace("pub const fn cast_slice_from_core(", "pub const fn cast_slice_from_core<const N: usize>(")
-                    .replace("pub const fn cast_slice_from_core_mut(", "pub const fn cast_slice_from_core_mut<const N: usize>(")
-                    .replace("pub const fn cast_slice_to_core(", "pub const fn cast_slice_to_core<const N: usize>(")
-                    .replace("pub const fn cast_slice_to_core_mut(", "pub const fn cast_slice_to_core_mut<const N: usize>(")
-                    .replace(
-                        "U: ArraySize<ArrayType<T> = [T; N]>,",
-                        "U: ArraySize, [T; N]: AssocArraySize<Size = U>,",
-                    )
-                    .replace(
-                        "U: ArraySize<ArrayType<T> = [T; N]>",
-                        "U: ArraySize, [T; N]: AssocArraySize<Size = U>",
-                    )
-                    .replace(
-                        "    fn as_ref(&self) -> &[T; N] {\n        &self.0\n    }",
-                        "    fn as_ref(&self) -> &[T; N] {\n        unsafe { &*(&self.0 as *const _ as *const [T; N]) }\n    }",
-                    )
-                    .replace(
-                        "    fn as_mut(&mut self) -> &mut [T; N] {\n        &mut self.0\n    }",
-                        "    fn as_mut(&mut self) -> &mut [T; N] {\n        unsafe { &mut *(&mut self.0 as *mut _ as *mut [T; N]) }\n    }",
-                    )
-                    .replace(
-                        "    fn borrow(&self) -> &[T; N] {\n        &self.0\n    }",
-                        "    fn borrow(&self) -> &[T; N] {\n        unsafe { &*(&self.0 as *const _ as *const [T; N]) }\n    }",
-                    )
-                    .replace(
-                        "    fn borrow_mut(&mut self) -> &mut [T; N] {\n        &mut self.0\n    }",
-                        "    fn borrow_mut(&mut self) -> &mut [T; N] {\n        unsafe { &mut *(&mut self.0 as *mut _ as *mut [T; N]) }\n    }",
-                    )
-                    .replace(
-                        "    fn from(arr: [T; N]) -> Array<T, U> {\n        Array(arr)\n    }",
-                        "    fn from(arr: [T; N]) -> Array<T, U> {\n        unsafe { let out = core::mem::transmute_copy::<[T; N], Self>(&arr); core::mem::forget(arr); out }\n    }",
-                    )
-                    .replace(
-                        "    fn from(arr: Array<T, U>) -> [T; N] {\n        arr.0\n    }",
-                        "    fn from(arr: Array<T, U>) -> [T; N] {\n        unsafe { let out = core::mem::transmute_copy::<Array<T, U>, [T; N]>(&arr); core::mem::forget(arr); out }\n    }",
-                    )
-                    .replace("        self.0.eq(other)", "        self.as_slice() == other.as_slice()")
-                    .replace("        self.eq(&other.0)", "        self.as_slice() == other.as_slice()");
-            }
-            if out.contains("U: ArraySize<ArrayType<T> = Self>,") {
-                out = out.replace(
-                    "U: ArraySize<ArrayType<T> = Self>,",
-                    "U: ArraySize, Self: AssocArraySize<Size = U>,",
-                );
-            }
         }
         "icu_collections" => {
             if out.contains(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionList") {
