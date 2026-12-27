@@ -201,7 +201,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     for m in &program.monitors {
         program.auxes.push(AuxGlobal {
             name: m.name.clone(),
-            ty: toks(&format!("{}Monitor", m.name), m.line),
+            ty: toks(&format!("__{}Monitor", m.name), m.line),
             init: toks("Default::default()", m.line),
             line: m.line,
         });
@@ -1214,7 +1214,7 @@ impl Parser {
         }
         monitor.start = start.unwrap_or(0);
         let names: Vec<String> = monitor.states.iter().map(|s| s.name.clone()).collect();
-        let state_enum = format!("{}State", monitor.name);
+        let state_enum = format!("__{}State", monitor.name);
         for state in &mut monitor.states {
             for handler in &mut state.handlers {
                 handler.body = monitor_gotos(&handler.body, &names, &state_enum)?;

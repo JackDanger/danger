@@ -186,17 +186,17 @@ pub fn code(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraint
         return String::new();
     }
 
-    let mut out = String::from("    fn interchangeable(s: &State) -> Vec<std::ops::Range<usize>> {\n        let mut all = Vec::new();\n");
+    let mut out = String::from("    fn interchangeable(s: &__State) -> Vec<std::ops::Range<usize>> {\n        let mut all = Vec::new();\n");
     for set in &sets {
         let n = &set.proc.name;
         let fits: String = set.arrays.iter().map(|a| format!(" && s.g.{a}.len() >= pid::count_{n}()")).collect();
         writeln!(out, "        if true{fits} {{ all.push(pid::base_{n}()..pid::base_{n}() + pid::count_{n}()); }}").unwrap();
     }
-    out.push_str("        all\n    }\n\n    fn permute(s: &State, to: &[usize]) -> State {\n        let mut n = s.clone();\n");
+    out.push_str("        all\n    }\n\n    fn permute(s: &__State, to: &[usize]) -> __State {\n        let mut n = s.clone();\n");
     for set in &sets {
         let (n, i) = (&set.proc.name, set.index);
         writeln!(out, "        for k in 0..pid::count_{n}() {{\n            let t = to[pid::base_{n}() + k] - pid::base_{n}();\n            if t == k {{ continue; }}").unwrap();
-        writeln!(out, "            n.{n}[t] = {n}Locals {{ {i}: s.{n}[t].{i}, ..s.{n}[k].clone() }};").unwrap();
+        writeln!(out, "            n.{n}[t] = __{n}Locals {{ {i}: s.{n}[t].{i}, ..s.{n}[k].clone() }};").unwrap();
         for a in &set.arrays {
             writeln!(out, "            n.g.{a}[t] = s.g.{a}[k].clone();").unwrap();
         }
@@ -205,7 +205,7 @@ pub fn code(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraint
     for name in symbols.mutexes.keys() {
         writeln!(out, "        n.g.{name}__owner = s.g.{name}__owner.map(|p| to[p]);").unwrap();
     }
-    out.push_str("        n\n    }\n\n    fn process_key(s: &State, pid: usize) -> u64 {\n        use std::hash::{Hash, Hasher};\n        let mut h = danger_rt::check::key_hasher();\n");
+    out.push_str("        n\n    }\n\n    fn process_key(s: &__State, pid: usize) -> u64 {\n        use std::hash::{Hash, Hasher};\n        let mut h = danger_rt::check::key_hasher();\n");
     for set in &sets {
         let n = &set.proc.name;
         writeln!(out, "        if pid >= pid::base_{n}() && pid < pid::base_{n}() + pid::count_{n}() {{\n            let k = pid - pid::base_{n}();\n            let l = &s.{n}[k];\n            (l.pc, &l.__pending).hash(&mut h);").unwrap();

@@ -141,9 +141,6 @@ Where one does not hold yet, the gap is a request below.
 - **Answer an agent in fewer words.** One round of `test`, `audit` and `prove` with `--json` on a model of
   70 lines printed about 40 KB. A `--brief` form could give each claim's outcome and `next`, and leave
   traces and states to a second call.
-- **Allow a type named `State` in a model.** `enum State { Idle }` ends in 39 Rust errors about
-  generated code, because the generated checker has a `State` of its own. `Globals` is taken in the same
-  way (read in `src/check.rs`, not tried). Done when generated names cannot collide with the model's.
 - **Show Danger's own errors for whole projects.** A type error in a project check can still point
   at generated Rust (`crates/dangerc/src/cargo/checkers.rs`).
 - **Say when a break only takes behavior away.** `danger audit` calls a broken program the same if it
@@ -318,8 +315,6 @@ Where one does not hold yet, the gap is a request below.
 - **Seed `--generate` with known facts.** A fresh `danger prove` does not rediscover facts that a
   saved `.proof` has, so regenerating one file's proof fails where replaying it passes. Done when
   `prove` can start from an existing `.proof` or `--try` facts and keep the ones that still hold.
-- **List reserved names.** `me` is reserved but `danger help language` does not say so; the
-  refusal is the only way to find out. Done when the language page lists every reserved name.
 - **Type literals that only meet each other.** `(1 << 40) == 0`, whose literals nothing types,
   is proved, but rustc makes them `i32` and rejects the shift. A step whose need exceeds what the
   compared values show is refused, so the gap is only where the values do not fit `i32` either

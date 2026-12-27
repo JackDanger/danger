@@ -51,7 +51,7 @@ pub struct ProcInfo {
     pub real_locals: BTreeSet<String>,
 }
 
-pub const RESERVED: &[&str] = &["me", "pc", "State", "Globals", "Status", "View"];
+pub const RESERVED: &[&str] = &["me", "pc"];
 
 pub fn analyze(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
     analyzed(program).map_err(|mut e| {

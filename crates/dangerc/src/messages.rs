@@ -523,7 +523,7 @@ impl Remembered {
             }
         }
         if self.waiting {
-            out.push_str("/// What was sent and not received, including the sends that `--fine` has yet to perform.\nfn __waiting(s: &State) -> Vec<(usize, usize, &__Message)> {\n    let mut all: Vec<(usize, usize, &__Message)> = Vec::new();\n");
+            out.push_str("/// What was sent and not received, including the sends that `--fine` has yet to perform.\nfn __waiting(s: &__State) -> Vec<(usize, usize, &__Message)> {\n    let mut all: Vec<(usize, usize, &__Message)> = Vec::new();\n");
             out.push_str("    for (to, mailbox) in s.net.boxes.iter().enumerate() { all.extend(mailbox.iter().map(|(from, m)| (to, *from, m))); }\n");
             for p in &program.procs {
                 writeln!(

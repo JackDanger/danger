@@ -146,7 +146,7 @@ fn labels(proc: &Proc) -> Vec<String> {
 
 /// The `Audited` implementation and the `main` of an audit's checker.
 pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSet<String>) -> String {
-    let mut out = format!("fn {ASK}(number: u32) -> bool {{ danger_rt::audit::broken(number) }}\n\nimpl danger_rt::audit::Audited for TheModel {{\n    const BREAKS: u32 = {breaks};\n\n");
+    let mut out = format!("fn {ASK}(number: u32) -> bool {{ danger_rt::audit::broken(number) }}\n\nimpl danger_rt::audit::Audited for __TheModel {{\n    const BREAKS: u32 = {breaks};\n\n");
     let per_process = |otherwise: &str, body: &dyn Fn(usize) -> String| -> String {
         let mut text = String::new();
         for (k, proc) in program.procs.iter().enumerate() {
@@ -162,7 +162,7 @@ pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSe
         text
     };
     let local = |k: usize| format!("let l = &s.{0}[pid - pid::base_{0}()];", program.procs[k].name);
-    out.push_str("    fn view<H: std::hash::Hasher>(s: &State, pid: usize, h: &mut H) -> Option<()> {\n        use std::hash::Hash;\n");
+    out.push_str("    fn view<H: std::hash::Hasher>(s: &__State, pid: usize, h: &mut H) -> Option<()> {\n        use std::hash::Hash;\n");
     out.push_str(&per_process("None", &|k| {
         let proc = &program.procs[k];
         let mut set = std::collections::BTreeSet::new();
@@ -175,37 +175,37 @@ pub fn code(program: &Program, infos: &[ProcInfo], breaks: usize, words: &HashSe
             .collect();
         format!("{} if broken_{}(l.pc) {{ return None; }} l.pc.hash(h);{hashes} return Some(());", local(k), proc.name)
     }));
-    out.push_str("    fn place<H: std::hash::Hasher>(s: &State, pid: usize, h: &mut H) {\n        use std::hash::Hash;\n");
+    out.push_str("    fn place<H: std::hash::Hasher>(s: &__State, pid: usize, h: &mut H) {\n        use std::hash::Hash;\n");
     out.push_str(&per_process("", &|k| format!("{} l.pc.hash(h);", local(k))));
-    out.push_str("    fn retry(s: &State, pid: usize) -> u32 {\n");
+    out.push_str("    fn retry(s: &__State, pid: usize) -> u32 {\n");
     out.push_str(&per_process("0", &|k| format!("{} return retry_{}(l.pc);", local(k), program.procs[k].name)));
-    out.push_str("    fn memory<H: std::hash::Hasher>(s: &State, h: &mut H) {\n        use std::hash::Hash;\n");
+    out.push_str("    fn memory<H: std::hash::Hasher>(s: &__State, h: &mut H) {\n        use std::hash::Hash;\n");
     for name in program.shared.iter().map(|s| &s.name).chain(program.auxes.iter().map(|a| &a.name)) {
         writeln!(out, "        s.g.{name}.hash(h);").unwrap();
     }
-    out.push_str("    }\n\n    fn mail<H: std::hash::Hasher>(s: &State, h: &mut H) {\n        use std::hash::Hash;\n        s.net.hash(h);\n    }\n\n    fn labels(s: &State, pid: usize) -> u64 {\n");
+    out.push_str("    }\n\n    fn mail<H: std::hash::Hasher>(s: &__State, h: &mut H) {\n        use std::hash::Hash;\n        s.net.hash(h);\n    }\n\n    fn labels(s: &__State, pid: usize) -> u64 {\n");
     out.push_str(&per_process("0", &|k| {
         let bits: String = labels(&program.procs[k]).iter().enumerate().map(|(b, l)| format!(" | (u64::from(l.at_{l}()) << {b})")).collect();
         format!("{} return 0{bits};", local(k))
     }));
     out.push_str("    fn label_names(pid: usize) -> Vec<&'static str> {\n");
     out.push_str(&per_process("Vec::new()", &|k| format!("return vec!{:?};", labels(&program.procs[k]))));
-    out.push_str("    fn bytes(s: &State) -> usize {\n        std::mem::size_of_val(s)");
+    out.push_str("    fn bytes(s: &__State) -> usize {\n        std::mem::size_of_val(s)");
     for proc in &program.procs {
         write!(out, " + std::mem::size_of_val(&s.{}[..])", proc.name).unwrap();
     }
     out.push_str("\n    }\n\n");
     let values = each_value(program, infos, words);
-    out.push_str("    fn cells(s: &State) -> Vec<danger_rt::audit::Cell> {\n        use danger_rt::audit::{Anything, Cell, Look, Number, What};\n        let mut all = Vec::new();\n");
+    out.push_str("    fn cells(s: &__State) -> Vec<danger_rt::audit::Cell> {\n        use danger_rt::audit::{Anything, Cell, Look, Number, What};\n        let mut all = Vec::new();\n");
     out.push_str("        macro_rules! emit { ($n:expr, $e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { { let expr = $e; all.push(Cell { nameable: $n, of: expr.clone(), expr, ty: (&Look($v)).ty(), coded: (&Look($v)).coded(), member: $m, element: $i, what: $w }) } } }\n");
     out.push_str("        #[allow(unused_macros)]\n        macro_rules! ask { ($n:expr, $e:expr, $of:expr, $v:expr, $m:expr) => { all.push(Cell { nameable: $n, of: $of, expr: $e, ty: \"bool\", coded: false, member: $m, element: None, what: What::Local }) } }\n");
-    write!(out, "{values}        all\n    }}\n\n    fn values(s: &State, out: &mut Vec<i64>) {{\n        use danger_rt::audit::{{Anything, Look, Number}};\n").unwrap();
+    write!(out, "{values}        all\n    }}\n\n    fn values(s: &__State, out: &mut Vec<i64>) {{\n        use danger_rt::audit::{{Anything, Look, Number}};\n").unwrap();
     out.push_str("        macro_rules! emit { ($n:expr, $e:expr, $v:expr, $m:expr, $i:expr, $w:expr) => { out.push((&Look($v)).look()) } }\n");
     out.push_str("        #[allow(unused_macros)]\n        macro_rules! ask { ($n:expr, $e:expr, $of:expr, $v:expr, $m:expr) => { out.push(i64::from($v)) } }\n");
     write!(out, "{values}    }}\n\n    fn params() -> Vec<(&'static str, &'static str, i64)> {{\n        use danger_rt::audit::{{Anything, Look, Number}};\n        vec![").unwrap();
     for p in &program.params {
         write!(out, "(\"{0}\", (&Look(&{0})).ty(), (&Look(&{0})).look()), ", p.name).unwrap();
     }
-    out.push_str("]\n    }\n}\n\nfn main() {\n    danger_rt::audit::run::<TheModel>();\n}\n");
+    out.push_str("]\n    }\n}\n\nfn main() {\n    danger_rt::audit::run::<__TheModel>();\n}\n");
     out
 }

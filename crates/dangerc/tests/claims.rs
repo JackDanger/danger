@@ -636,3 +636,24 @@ fn a_release_ends_a_step_only_where_somebody_can_tell() {
     assert!(of("a = 1;", "p[0].a <= 1") > plain, "a claim reads `a`");
     assert!(of("a = 1; assert!(a == 1);", "*m <= 1") > plain, "the assertion can fail");
 }
+
+/// The checker, the audit and the native build have types of their own, and a model may use the names.
+#[test]
+fn a_model_may_name_its_types_like_those_of_the_generated_code() {
+    let names = ["State", "Globals", "View", "Status", "Invariant", "LeadsTo", "Refinement", "RefinementOf", "Transition", "TheModel", "pLocals", "WatchState", "WatchMonitor", "CounterSpecModel"];
+    let types: String = names.iter().map(|n| format!("#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]\nenum {n} {{ Idle, Busy }}\n")).collect();
+    let uses: String = names.iter().map(|n| format!("    let l{n}: {n} = if a == 0 {{ {n}::Idle }} else {{ {n}::Busy }};\n")).collect();
+    let after: String = names.iter().map(|n| format!("    assert!((l{n} == {n}::Idle) == (a == 0));\n")).collect();
+    let source = format!(
+        "{types}#[derive(Clone)]\nstruct Put {{ v: u64 }}\nshared x: Atomic<u64> = 0;\n\
+         proc p[i in 0..2] {{\n    let a: u64 = load x;\n{uses}    store x = 1;\n{after}    aux {{ announce(Put {{ v: a }}); }}\n}}\n\
+         monitor Watch observes Put {{ start state Low {{ on Put {{ v }} if v > 1 => {{ assert!(false); }} }} }}\n\
+         spec Counter {{ var n: u64 = 0; action up() {{ n = 1; }} }}\nrefines Counter {{ n: x }}\n\
+         invariant small: x <= 1;\ntransition grows: old.x <= x;\nproperty ends: eventually p[0].done();\nexpect [] => pass;\n"
+    );
+    let project = Project::new("names");
+    for verb in [&["check"][..], &["audit"], &["run"]] {
+        let run = project.with(&source, verb, &[]);
+        assert!(!run.text.contains("error") && run.code != 4, "{verb:?}: {}", run.text);
+    }
+}

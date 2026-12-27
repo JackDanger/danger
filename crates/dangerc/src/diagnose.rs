@@ -20,7 +20,7 @@ fn origin(generated: &str, line: usize, column: usize) -> Option<u32> {
 /// the processes of its set.
 fn of_a_set(text: &str) -> Option<String> {
     let (field, on) = text.strip_prefix("no field `")?.split_once("` on type `&Vec<")?;
-    let set = on.strip_suffix("Locals>`")?;
+    let set = on.strip_prefix("__")?.strip_suffix("Locals>`")?;
     Some(format!(". `{set}` names a set of processes, even if it has one: write `{set}[0].{field}`"))
 }
 
@@ -60,7 +60,7 @@ mod tests {
 
     #[test]
     fn a_local_of_a_set_is_read_from_one_process() {
-        let hint = of_a_set("no field `seen` on type `&Vec<serverLocals>`").unwrap();
+        let hint = of_a_set("no field `seen` on type `&Vec<__serverLocals>`").unwrap();
         assert!(hint.ends_with("write `server[0].seen`"), "{hint}");
         assert_eq!(of_a_set("no field `x` on type `u64`"), None);
     }

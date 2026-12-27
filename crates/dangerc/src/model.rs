@@ -126,7 +126,7 @@ pub fn generated(
     let mut out = String::from(gen::LINT_ALLOWS);
     // See `quick.rs`: the same search, already compiled in the runtime.
     out.push_str("#![allow(unexpected_cfgs)]\n#[cfg(not(danger_quick))]\nuse danger_rt::check as __check;\n#[cfg(danger_quick)]\nuse danger_rt::check::erased::check as __check;\n");
-    out.push_str("use danger_rt::{Invariant, LeadsTo, Pid, Refinement, RefinementOf, Sender, Status, Transition};\n");
+    out.push_str("use danger_rt::{Invariant as __Invariant, LeadsTo as __LeadsTo, Pid, Refinement as __Refinement, RefinementOf as __RefinementOf, Sender, Status as __Status, Transition as __Transition};\n");
     out.push_str("macro_rules! log { ($($t:tt)*) => {} }\n\n");
     out.push_str(&gen::rust_items(program, Only::Model));
     out.push_str(&gen::envelope(program, symbols));
@@ -135,7 +135,7 @@ pub fn generated(
     writeln!(out, "const __DONE: u32 = {DONE};\n").unwrap();
 
     let dormant = program.procs.iter().any(|p| p.dormant);
-    out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct Globals {\n");
+    out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct __Globals {\n");
     for s in &program.shared {
         match &s.kind {
             SharedKind::Mutex { inner, len } => {
@@ -165,7 +165,7 @@ pub fn generated(
     if tracked {
         out.push_str("    pub __hb: danger_rt::hb::Hb,\n");
     }
-    out.push_str("}\n\nimpl Globals {\n    fn new() -> Self {\n        Globals {\n");
+    out.push_str("}\n\nimpl __Globals {\n    fn new() -> Self {\n        __Globals {\n");
     for s in &program.shared {
         let init = render(&s.init);
         let value = match &s.kind {
@@ -213,13 +213,13 @@ pub fn generated(
     out.push_str("        }\n    }\n}\n\n");
     for s in program.shared.iter().filter(|s| s.havoc) {
         if let SharedKind::AtomicArray { .. } = s.kind {
-            writeln!(out, "fn __havoc_init_{0}(g: &mut Globals) {{ if g.{0}__written.is_empty() {{ g.{0}__written = g.{0}.iter().map(|v| [*v].into_iter().collect()).collect(); }} }}", s.name).unwrap();
+            writeln!(out, "fn __havoc_init_{0}(g: &mut __Globals) {{ if g.{0}__written.is_empty() {{ g.{0}__written = g.{0}.iter().map(|v| [*v].into_iter().collect()).collect(); }} }}", s.name).unwrap();
         }
     }
 
     // A lock's number is its position among the locks, plus their count for each element before it.
     let locks = symbols.mutexes.len().max(1);
-    writeln!(out, "fn __unlock(g: &mut Globals, lock: usize, __me: usize) {{\n    match lock % {locks} {{").unwrap();
+    writeln!(out, "fn __unlock(g: &mut __Globals, lock: usize, __me: usize) {{\n    match lock % {locks} {{").unwrap();
     for (k, name) in symbols.mutexes.keys().enumerate() {
         let (at, element) = if symbols.lock_arrays.contains(name) { (format!("[lock / {locks}]"), format!("lock / {locks}")) } else { (String::new(), "0".into()) };
         let hb = if tracked { format!(" g.__hb.unlock(__me, loc::{name}({element}));") } else { String::new() };
@@ -254,14 +254,14 @@ pub fn generated(
     let steps = program.procs.iter().zip(infos).map(|(proc, info)| process(audit.is_some(), proc, info, symbols, remembers)).collect::<Result<Vec<_>>>()?;
     out.extend(steps.iter().map(String::as_str));
 
-    out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct State {\n    pub g: Globals,\n");
+    out.push_str("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct __State {\n    pub g: __Globals,\n");
     for proc in &program.procs {
-        writeln!(out, "    pub {0}: Vec<{0}Locals>,", proc.name).unwrap();
+        writeln!(out, "    pub {0}: Vec<__{0}Locals>,", proc.name).unwrap();
     }
     out.push_str("    pub net: danger_rt::Net<__Message>,\n}\n\n");
-    out.push_str("danger_rt::model_snapshots!(__Snapshots, State, Globals, __Message, {\n");
+    out.push_str("danger_rt::model_snapshots!(__Snapshots, __State, __Globals, __Message, {\n");
     for proc in &program.procs {
-        writeln!(out, "    {0}: {0}Locals,", proc.name).unwrap();
+        writeln!(out, "    {0}: __{0}Locals,", proc.name).unwrap();
     }
     out.push_str("});\n\n");
 
@@ -269,11 +269,11 @@ pub fn generated(
     out.push_str(&helpers);
     let symmetry = if audit.is_some() { String::new() } else { crate::symmetry::code(program, symbols, infos, constraints, &steps) };
     out.push_str(&model_impl(program, symbols, infos, constraints, &symmetry, &remembered));
-    out.push_str("fn __is_initial(s: &State) -> bool {\n    static INITIAL: std::sync::OnceLock<State> = std::sync::OnceLock::new();\n    s == INITIAL.get_or_init(<TheModel as danger_rt::Model>::init)\n}\n\n");
+    out.push_str("fn __is_initial(s: &__State) -> bool {\n    static INITIAL: std::sync::OnceLock<__State> = std::sync::OnceLock::new();\n    s == INITIAL.get_or_init(<__TheModel as danger_rt::Model>::init)\n}\n\n");
     for r in &program.refinements {
         let view = gen::state_view(program, symbols, "__s");
         let fields: Vec<String> = r.fields.iter().map(|(f, e)| format!("{f}: {{ {} }}", render(e))).collect();
-        writeln!(out, "fn refmap_{0}(__s: &State) -> {0} {{\n{view}{0} {{ {1} }}\n}}", r.spec, fields.join(", ")).unwrap();
+        writeln!(out, "fn refmap_{0}(__s: &__State) -> {0} {{\n{view}{0} {{ {1} }}\n}}", r.spec, fields.join(", ")).unwrap();
         writeln!(out, "fn refinit_{0}(a: &{0}) -> bool {{ *a == {0}::init() }}", r.spec).unwrap();
         writeln!(out, "fn refnext_{0}(a: &{0}, b: &{0}) -> bool {{ a.successors().contains(b) }}\n", r.spec).unwrap();
     }
@@ -297,9 +297,9 @@ pub fn generated(
         )
         .unwrap();
     }
-    writeln!(out, "            __check::<TheModel>(\"{name}\", options)\n        }}").unwrap();
+    writeln!(out, "            __check::<__TheModel>(\"{name}\", options)\n        }}").unwrap();
     for spec in &program.specs {
-        writeln!(out, "        Some(\"{0}\") => __check::<{0}SpecModel>(\"spec {0}\", options),", spec.name).unwrap();
+        writeln!(out, "        Some(\"{0}\") => __check::<__{0}SpecModel>(\"spec {0}\", options),", spec.name).unwrap();
     }
     out.push_str("        Some(other) => {\n            eprintln!(\"no spec named {other}\");\n            std::process::exit(2);\n        }\n    }\n}\n");
     Ok(out)
@@ -316,7 +316,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     let mut out = String::new();
     writeln!(
         out,
-        "#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]\npub struct {n}Locals {{\n    pub pc: u32,\n    pub __pending: Vec<danger_rt::Pending<__Message>>,"
+        "#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]\npub struct __{n}Locals {{\n    pub pc: u32,\n    pub __pending: Vec<danger_rt::Pending<__Message>>,"
     )
     .unwrap();
     for h in &info.hoisted {
@@ -327,7 +327,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     }
     out.push_str("}\n\n");
 
-    writeln!(out, "impl {n}Locals {{").unwrap();
+    writeln!(out, "impl __{n}Locals {{").unwrap();
     out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE }\n");
     writeln!(out, "    pub fn started(&self) -> bool {{ self.pc != {entry} }}").unwrap();
     out.push_str("    pub fn panicked(&self) -> bool { false }\n");
@@ -348,7 +348,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     out.push_str("}\n\n");
     if proc.index.is_none() {
         // A bare label reference to an unindexed proc (`p.at(LABEL)` in an invariant or
-        // property) renders the proc's one-element set — `Vec<{n}Locals>` — because that is
+        // property) renders the proc's one-element set — `Vec<__{n}Locals>` — because that is
         // what the view binds and what keeps explicit `p[0]` accesses working on the same
         // name. The labels have to be reachable through the set for those references to
         // compile; the set carries them through to its single instance. Indexed procs keep
@@ -356,7 +356,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
         let methods: Vec<String> = labels.iter().map(|(label, _)| format!("at_{label}")).chain(["started".into(), "done".into(), "panicked".into()]).collect();
         let signatures: String = methods.iter().map(|m| format!("    fn {m}(&self) -> bool;\n")).collect();
         let bodies: String = methods.iter().map(|m| format!("    fn {m}(&self) -> bool {{ self.first().unwrap().{m}() }}\n")).collect();
-        writeln!(out, "pub trait {n}_Labels {{\n{signatures}}}\n\nimpl {n}_Labels for Vec<{n}Locals> {{\n{bodies}}}\n\n").unwrap();
+        writeln!(out, "pub trait {n}_Labels {{\n{signatures}}}\n\nimpl {n}_Labels for Vec<__{n}Locals> {{\n{bodies}}}\n\n").unwrap();
     }
 
     if audit {
@@ -379,17 +379,17 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
 
     writeln!(
         out,
-        "fn step_{n}(__L: &mut {n}Locals, __g: &mut Globals, __net: &mut danger_rt::Net<__Message>, __me: usize, __o: &mut danger_rt::Oracle) -> Status {{"
+        "fn step_{n}(__L: &mut __{n}Locals, __g: &mut __Globals, __net: &mut danger_rt::Net<__Message>, __me: usize, __o: &mut danger_rt::Oracle) -> __Status {{"
     )
     .unwrap();
     if proc.dormant {
-        out.push_str("    if !__g.__started[__me] { return Status::Blocked; }\n");
+        out.push_str("    if !__g.__started[__me] { return __Status::Blocked; }\n");
     }
     writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
     out.push_str(
-        "    if !__L.__pending.is_empty() {\n        match __L.__pending.remove(0) {\n            danger_rt::Pending::Send(to, message) => __deliver(__net, to, __me, message, __o),\n            danger_rt::Pending::Unlock(lock) => __unlock(__g, lock, __me),\n        }\n        return Status::Ran;\n    }\n",
+        "    if !__L.__pending.is_empty() {\n        match __L.__pending.remove(0) {\n            danger_rt::Pending::Send(to, message) => __deliver(__net, to, __me, message, __o),\n            danger_rt::Pending::Unlock(lock) => __unlock(__g, lock, __me),\n        }\n        return __Status::Ran;\n    }\n",
     );
-    out.push_str("    if __L.pc == __DONE { return Status::Done; }\n    let mut __pc = __L.pc;\n    let mut __step_acquired: u64 = 0;\n");
+    out.push_str("    if __L.pc == __DONE { return __Status::Done; }\n    let mut __pc = __L.pc;\n    let mut __step_acquired: u64 = 0;\n");
     for h in &info.hoisted {
         let unwrap = if saved_type(&h.ty) == h.ty { "" } else { ".0" };
         writeln!(out, "    {2}let mut {0}: {1} = std::mem::take(&mut __L.{0}){unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
@@ -398,7 +398,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     for (id, b) in lowerer.blocks.iter().enumerate() {
         writeln!(out, "            {id} => {{").unwrap();
         if b.boundary {
-            out.push_str("                if !__first { break 'run Status::Ran; }\n                __first = false;\n");
+            out.push_str("                if !__first { break 'run __Status::Ran; }\n                __first = false;\n");
         }
         if !b.prologue.is_empty() {
             writeln!(out, "                {}", b.prologue).unwrap();
@@ -426,7 +426,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
             Term::Open => "unreachable!()".to_string(),
             Term::Goto(t) => format!("__pc = {t}; continue 'run;"),
             Term::Branch(cond, t, e) => format!("if {cond} {{ __pc = {t}; }} else {{ __pc = {e}; }} continue 'run;"),
-            Term::Done => "__pc = __DONE; break 'run Status::Ran;".to_string(),
+            Term::Done => "__pc = __DONE; break 'run __Status::Ran;".to_string(),
         };
         writeln!(out, "                    {term}\n                }}\n            }}").unwrap();
     }
@@ -525,7 +525,7 @@ impl Lowerer<'_> {
         }
         let source = escape_str(&format!("{op} {}{}", place.name, place.index.as_ref().map_or(String::new(), |i| format!("[{}]", render(i)))));
         format!(
-            "if let Some(__other) = __g.__hb.access(__me, loc::{}({}), danger_rt::hb::Access {{ reads: {reads}, writes: {writes}, weak: {}, acquire: {}, release: {} }}) {{ danger_rt::hb::report(format!(\"`{source}` by {{}} races with an access by {{}}, and one of the two is weaker than seqcst\", <TheModel as danger_rt::Model>::process_name(__me), <TheModel as danger_rt::Model>::process_name(__other))); }} ",
+            "if let Some(__other) = __g.__hb.access(__me, loc::{}({}), danger_rt::hb::Access {{ reads: {reads}, writes: {writes}, weak: {}, acquire: {}, release: {} }}) {{ danger_rt::hb::report(format!(\"`{source}` by {{}} races with an access by {{}}, and one of the two is weaker than seqcst\", <__TheModel as danger_rt::Model>::process_name(__me), <__TheModel as danger_rt::Model>::process_name(__other))); }} ",
             place.name,
             index_of(place),
             order != Ordering::SeqCst,
@@ -625,11 +625,11 @@ impl Lowerer<'_> {
                 let first_failure = if access.is_empty() {
                     String::new()
                 } else {
-                    format!("if !__L.__waited {{ {access}__L.__waited = true; break 'run Status::Ran; }} ")
+                    format!("if !__L.__waited {{ {access}__L.__waited = true; break 'run __Status::Ran; }} ")
                 };
                 let waited = if access.is_empty() { "" } else { "__L.__waited = false; " };
                 format!(
-                    "let __seen = {}; if !{{ let {name} = __seen; {} }} {{ {first_failure}break 'run Status::Blocked; }} {waited}{access}{assign}{}",
+                    "let __seen = {}; if !{{ let {name} = __seen; {} }} {{ {first_failure}break 'run __Status::Blocked; }} {waited}{access}{assign}{}",
                     self.loaded(place),
                     render(cond),
                     read(target.unwrap_or_default(), "&__seen"),
@@ -655,7 +655,7 @@ impl Lowerer<'_> {
         let block = if timeout {
             String::new()
         } else {
-            format!("if !__net.has_eligible(__me, {wanted}) {{ break 'run Status::Blocked; }} ")
+            format!("if !__net.has_eligible(__me, {wanted}) {{ break 'run __Status::Blocked; }} ")
         };
         let saw = self.saw(line, "receives", "", "__m");
         let saw = if saw.is_empty() { saw } else { format!(" if let Some((_, __m)) = &{target} {{{saw} }}") };
@@ -782,7 +782,7 @@ impl Lowerer<'_> {
                     let (hold, until) = holds(until.as_deref());
                     let held = Guard { name: guard.clone(), lock: lock.clone(), index: element.clone(), hold: hold.clone() };
                     let condition = match until {
-                        Some(cond) => format!("if !{{ let {guard} = &__g.{lock}{at}; {} }} {{ break 'run Status::Blocked; }} ", render(cond)),
+                        Some(cond) => format!("if !{{ let {guard} = &__g.{lock}{at}; {} }} {{ break 'run __Status::Blocked; }} ", render(cond)),
                         None => String::new(),
                     };
                     let hb = if self.tracked() { format!(" __g.__hb.lock(__me, loc::{lock}({}));", element.as_deref().unwrap_or("0")) } else { String::new() };
@@ -794,7 +794,7 @@ impl Lowerer<'_> {
                     };
                     let free = matches!(hold, Hold::Ignored | Hold::Torn(..));
                     let head = if free { condition } else { format!(
-                        "if __g.{lock}__owner{at}.is_some() {{ break 'run Status::BlockedOnLock; }} {condition}__g.{lock}__owner{at} = Some(__me);{hb}{noted}"
+                        "if __g.{lock}__owner{at}.is_some() {{ break 'run __Status::BlockedOnLock; }} {condition}__g.{lock}__owner{at} = Some(__me);{hb}{noted}"
                     ) };
                     let looks: String = crate::audit::breaks::looked_at(guard, body)
                         .iter()
@@ -1142,20 +1142,20 @@ fn top_level_range(iter: &[Token]) -> Option<usize> {
 
 
 fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens], symmetry: &str, remembered: &Remembered) -> String {
-    let mut out = String::from("pub struct TheModel;\n\nimpl danger_rt::Model for TheModel {\n    type State = State;\n\n");
-    out.push_str("    fn snapshots() -> Option<Box<dyn danger_rt::check::packed::Codec<State>>> {\n        Some(Box::new(__Snapshots::default()))\n    }\n\n");
-    out.push_str("    fn init() -> State {\n        State {\n            g: Globals::new(),\n");
+    let mut out = String::from("pub struct __TheModel;\n\nimpl danger_rt::Model for __TheModel {\n    type State = __State;\n\n");
+    out.push_str("    fn snapshots() -> Option<Box<dyn danger_rt::check::packed::Codec<__State>>> {\n        Some(Box::new(__Snapshots::default()))\n    }\n\n");
+    out.push_str("    fn init() -> __State {\n        __State {\n            g: __Globals::new(),\n");
     for proc in &program.procs {
         let n = &proc.name;
         let index = match &proc.index {
             Some((var, _, _)) => format!("{var}: {} + k, ", gen::index_start(proc)),
             None => String::new(),
         };
-        writeln!(out, "            {n}: (0..pid::count_{n}()).map(|k| {n}Locals {{ {index}..Default::default() }}).collect(),").unwrap();
+        writeln!(out, "            {n}: (0..pid::count_{n}()).map(|k| __{n}Locals {{ {index}..Default::default() }}).collect(),").unwrap();
     }
     let open = if remembered.any(Seen::Sent) || remembered.any(Seen::Received) { "remembering" } else { "new" };
     write!(out, "            net: danger_rt::Net::{open}(pid::total()),\n        }}\n    }}\n\n").unwrap();
-    out.push_str("    fn processes(_: &State) -> usize { pid::total() }\n\n");
+    out.push_str("    fn processes(_: &__State) -> usize { pid::total() }\n\n");
 
     let dispatch = |body: &dyn Fn(&Proc) -> String| -> String {
         let mut text = String::new();
@@ -1187,19 +1187,19 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
             None => writeln!(out, "        if pid >= pid::base_{0}() && pid < pid::base_{0}() + pid::count_{0}() {{ return true; }}", f.proc).unwrap(),
         }
     }
-    out.push_str("        false\n    }\n\n    fn is_done(s: &State, pid: usize) -> bool {\n");
+    out.push_str("        false\n    }\n\n    fn is_done(s: &__State, pid: usize) -> bool {\n");
     out.push_str(&dispatch(&|p| {
         let unstarted = if p.dormant { "!s.g.__started[pid] || " } else { "" };
         format!("return {unstarted}(s.{0}[k].pc == __DONE && s.{0}[k].__pending.is_empty());", p.name)
     }));
-    out.push_str("    }\n\n    fn location(s: &State, pid: usize) -> String {\n");
+    out.push_str("    }\n\n    fn location(s: &__State, pid: usize) -> String {\n");
     out.push_str(&dispatch(&|p| format!("return location_{0}(s.{0}[k].pc).to_string();", p.name)));
-    out.push_str("    }\n\n    fn step(s: &mut State, pid: usize, o: &mut danger_rt::Oracle) -> Status {\n");
-    out.push_str("        let State { g, net, .. } = s;\n");
+    out.push_str("    }\n\n    fn step(s: &mut __State, pid: usize, o: &mut danger_rt::Oracle) -> __Status {\n");
+    out.push_str("        let __State { g, net, .. } = s;\n");
     out.push_str(&dispatch(&|p| format!("return step_{0}(&mut s.{0}[k], g, net, pid, o);", p.name)));
     out.push_str("    }\n\n");
 
-    out.push_str("    fn describe(s: &State) -> Vec<(String, String)> {\n        let mut d = Vec::new();\n");
+    out.push_str("    fn describe(s: &__State) -> Vec<(String, String)> {\n        let mut d = Vec::new();\n");
     for sh in &program.shared {
         writeln!(out, "        d.push((\"{0}\".to_string(), format!(\"{{:?}}\", s.g.{0})));", sh.name).unwrap();
         if matches!(sh.kind, SharedKind::Mutex { len: Some(_), .. }) {
@@ -1246,46 +1246,46 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     out.push_str("        d\n    }\n\n");
 
     let view = gen::state_view(program, symbols, "__s");
-    out.push_str("    fn invariants() -> Vec<Invariant<State>> {\n        vec![\n");
+    out.push_str("    fn invariants() -> Vec<__Invariant<__State>> {\n        vec![\n");
     for inv in &program.invariants {
         writeln!(
             out,
-            "            Invariant {{ name: \"{}\".to_string(), holds: Box::new(|__s: &State| {{ {view} {} }}) }},",
+            "            __Invariant {{ name: \"{}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},",
             inv.name,
             render(&inv.expr)
         )
         .unwrap();
     }
-    out.push_str("        ]\n    }\n\n    fn constraints() -> Vec<Invariant<State>> {\n        vec![\n");
+    out.push_str("        ]\n    }\n\n    fn constraints() -> Vec<__Invariant<__State>> {\n        vec![\n");
     for (k, c) in constraints.iter().enumerate() {
-        writeln!(out, "            Invariant {{ name: \"constraint {k}\".to_string(), holds: Box::new(|__s: &State| {{ {view} {} }}) }},", render(c)).unwrap();
+        writeln!(out, "            __Invariant {{ name: \"constraint {k}\".to_string(), holds: Box::new(|__s: &__State| {{ {view} {} }}) }},", render(c)).unwrap();
     }
-    out.push_str("        ]\n    }\n\n    fn properties() -> Vec<LeadsTo<State>> {\n        let mut all = Vec::new();\n");
-    out.push_str(&properties_code(&program.properties, &view, "State"));
+    out.push_str("        ]\n    }\n\n    fn properties() -> Vec<__LeadsTo<__State>> {\n        let mut all = Vec::new();\n");
+    out.push_str(&properties_code(&program.properties, &view, "__State"));
     for m in &program.monitors {
         if m.states.iter().any(|s| s.hot) {
             writeln!(
                 out,
-                "        all.push(LeadsTo {{ name: \"{0}\".to_string(), p: Box::new(|_: &State| true), q: Box::new(|__s: &State| !__s.g.{0}.hot()) }});",
+                "        all.push(__LeadsTo {{ name: \"{0}\".to_string(), p: Box::new(|_: &__State| true), q: Box::new(|__s: &__State| !__s.g.{0}.hot()) }});",
                 m.name
             )
             .unwrap();
         }
     }
-    out.push_str("        all\n    }\n\n    fn persistence() -> Vec<Invariant<State>> {\n        let mut all = Vec::new();\n");
-    out.push_str(&persistence_code(&program.properties, &view, "State"));
-    out.push_str("        all\n    }\n\n    fn leaked(s: &State) -> Option<String> {\n");
+    out.push_str("        all\n    }\n\n    fn persistence() -> Vec<__Invariant<__State>> {\n        let mut all = Vec::new();\n");
+    out.push_str(&persistence_code(&program.properties, &view, "__State"));
+    out.push_str("        all\n    }\n\n    fn leaked(s: &__State) -> Option<String> {\n");
     out.push_str("        for (p, mailbox) in s.net.boxes.iter().enumerate() {\n            if let Some((_, m)) = mailbox.iter().find(|(_, m)| m.is_linear()) {\n                return Some(format!(\"{} holds the linear message {:?}, and no process can move to receive it\", Self::process_name(p), m));\n            }\n        }\n        None\n    }\n\n");
     out.push_str(symmetry);
     if symbols.weak_orderings() {
         let decides = crate::relaxed::places(program).is_empty();
         writeln!(out, "    fn weak_orderings() -> bool {{ true }}\n\n    fn mir_decides() -> bool {{ {decides} }}\n").unwrap();
     }
-    out.push_str("    fn refinements() -> Vec<Box<dyn Refinement<State>>> {\n        vec![\n");
+    out.push_str("    fn refinements() -> Vec<Box<dyn __Refinement<__State>>> {\n        vec![\n");
     for t in &program.transitions {
         writeln!(
             out,
-            "            Box::new(Transition {{ name: \"{}\".to_string(), holds: Box::new(|__old: &State, __s: &State| {{ {view} let old = View::of(__old); {} }}) }}),",
+            "            Box::new(__Transition {{ name: \"{}\".to_string(), holds: Box::new(|__old: &__State, __s: &__State| {{ {view} let old = __View::of(__old); {} }}) }}),",
             t.name,
             render(&t.expr)
         )
@@ -1294,7 +1294,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
     for r in &program.refinements {
         writeln!(
             out,
-            "            Box::new(RefinementOf::<State, {0}> {{ name: \"{0}\".to_string(), map: refmap_{0}, init: refinit_{0}, next: refnext_{0} }}),",
+            "            Box::new(__RefinementOf::<__State, {0}> {{ name: \"{0}\".to_string(), map: refmap_{0}, init: refinit_{0}, next: refnext_{0} }}),",
             r.spec
         )
         .unwrap();
@@ -1338,7 +1338,7 @@ fn properties_code(properties: &[Property], view: &str, state: &str) -> String {
         let (open, close, label) = instances(prop);
         writeln!(
             out,
-            "        {open} all.push(LeadsTo {{ name: {label}, p: Box::new(move |__s: &{state}| {{ {view} {p} }}), q: Box::new(move |__s: &{state}| {{ {view} {q} }}) }}); {close}"
+            "        {open} all.push(__LeadsTo {{ name: {label}, p: Box::new(move |__s: &{state}| {{ {view} {p} }}), q: Box::new(move |__s: &{state}| {{ {view} {q} }}) }}); {close}"
         )
         .unwrap();
     }
@@ -1352,7 +1352,7 @@ fn persistence_code(properties: &[Property], view: &str, state: &str) -> String 
         let (open, close, label) = instances(prop);
         writeln!(
             out,
-            "        {open} all.push(Invariant {{ name: {label}, holds: Box::new(move |__s: &{state}| {{ {view} {} }}) }}); {close}",
+            "        {open} all.push(__Invariant {{ name: {label}, holds: Box::new(move |__s: &{state}| {{ {view} {} }}) }}); {close}",
             render(p)
         )
         .unwrap();
@@ -1365,8 +1365,8 @@ fn persistence_code(properties: &[Property], view: &str, state: &str) -> String 
 fn monitor_code(m: &Monitor) -> String {
     let n = &m.name;
     let names: Vec<&str> = m.states.iter().map(|s| s.name.as_str()).collect();
-    let mut out = format!("#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]\npub enum {n}State {{ {} }}\n\n", names.join(", "));
-    out.push_str(&format!("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct {n}Monitor {{\n    pub state: {n}State,\n"));
+    let mut out = format!("#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]\npub enum __{n}State {{ {} }}\n\n", names.join(", "));
+    out.push_str(&format!("#[derive(Clone, PartialEq, Eq, Hash, Debug)]\npub struct __{n}Monitor {{\n    pub state: __{n}State,\n"));
     for v in &m.vars {
         writeln!(out, "    pub {}: {},", v.name, render(&v.ty)).unwrap();
     }
@@ -1374,16 +1374,16 @@ fn monitor_code(m: &Monitor) -> String {
     let inits: String = m.vars.iter().map(|v| format!(" {}: {},", v.name, render(&v.init))).collect();
     writeln!(
         out,
-        "impl Default for {n}Monitor {{\n    fn default() -> Self {{ {n}Monitor {{ state: {n}State::{},{inits} }} }}\n}}\n",
+        "impl Default for __{n}Monitor {{\n    fn default() -> Self {{ __{n}Monitor {{ state: __{n}State::{},{inits} }} }}\n}}\n",
         names[m.start]
     )
     .unwrap();
-    let hot: Vec<String> = m.states.iter().filter(|s| s.hot).map(|s| format!("{n}State::{}", s.name)).collect();
+    let hot: Vec<String> = m.states.iter().filter(|s| s.hot).map(|s| format!("__{n}State::{}", s.name)).collect();
     let hot = if hot.is_empty() { "false".to_string() } else { format!("matches!(self.state, {})", hot.join(" | ")) };
-    writeln!(out, "impl {n}Monitor {{\n    pub fn hot(&self) -> bool {{ {hot} }}\n").unwrap();
+    writeln!(out, "impl __{n}Monitor {{\n    pub fn hot(&self) -> bool {{ {hot} }}\n").unwrap();
     writeln!(
         out,
-        "    pub fn observe(&mut self, __event: &dyn std::any::Any) {{\n        let Some(__event) = __event.downcast_ref::<{}>() else {{ return; }};\n        let __event = __event.clone();\n        let mut __goto: Option<{n}State> = None;",
+        "    pub fn observe(&mut self, __event: &dyn std::any::Any) {{\n        let Some(__event) = __event.downcast_ref::<{}>() else {{ return; }};\n        let __event = __event.clone();\n        let mut __goto: Option<__{n}State> = None;",
         render(&m.observes)
     )
     .unwrap();
@@ -1400,7 +1400,7 @@ fn monitor_code(m: &Monitor) -> String {
                 format!("{}{guard} => {{ {} }} ", render(&h.pattern), render(&h.body))
             })
             .collect();
-        writeln!(out, "            {n}State::{} => match __event {{ {handlers}_ => {{}} }},", state.name).unwrap();
+        writeln!(out, "            __{n}State::{} => match __event {{ {handlers}_ => {{}} }},", state.name).unwrap();
     }
     out.push_str("        }\n");
     for v in &m.vars {
@@ -1459,7 +1459,7 @@ fn spec_code(spec: &Spec) -> Result<String> {
         })
         .collect();
     let list = |f: &dyn Fn(&Action) -> String| spec.actions.iter().map(f).collect::<Vec<_>>().join(", ");
-    writeln!(out, "pub struct {n}SpecModel;\n\nimpl danger_rt::Model for {n}SpecModel {{\n    type State = {n};").unwrap();
+    writeln!(out, "pub struct __{n}SpecModel;\n\nimpl danger_rt::Model for __{n}SpecModel {{\n    type State = {n};").unwrap();
     writeln!(out, "    fn init() -> {n} {{ {n}::init() }}").unwrap();
     writeln!(out, "    fn processes(_: &{n}) -> usize {{ {} }}", spec.actions.len()).unwrap();
     writeln!(out, "    fn process_name(pid: usize) -> String {{ [{}][pid].to_string() }}", list(&|a| format!("\"{}\"", a.name))).unwrap();
@@ -1471,26 +1471,26 @@ fn spec_code(spec: &Spec) -> Result<String> {
     let arms: String = spec.actions.iter().enumerate().map(|(k, a)| format!("{k} => s.action_{}(), ", a.name)).collect();
     writeln!(
         out,
-        "    fn step(s: &mut {n}, pid: usize, o: &mut danger_rt::Oracle) -> Status {{\n        let next = match pid {{ {arms}_ => unreachable!() }};\n        if next.is_empty() {{ return Status::Blocked; }}\n        let k = if next.len() == 1 {{ 0 }} else {{ o.choose(next.len()) }};\n        *s = next.into_iter().nth(k).unwrap();\n        Status::Ran\n    }}"
+        "    fn step(s: &mut {n}, pid: usize, o: &mut danger_rt::Oracle) -> __Status {{\n        let next = match pid {{ {arms}_ => unreachable!() }};\n        if next.is_empty() {{ return __Status::Blocked; }}\n        let k = if next.len() == 1 {{ 0 }} else {{ o.choose(next.len()) }};\n        *s = next.into_iter().nth(k).unwrap();\n        __Status::Ran\n    }}"
     )
     .unwrap();
     writeln!(out, "    fn location(_: &{n}, _: usize) -> String {{ String::new() }}").unwrap();
     let describe: String = spec.vars.iter().map(|v| format!("(\"{0}\".to_string(), format!(\"{{:?}}\", s.{0})), ", v.name)).collect();
     writeln!(out, "    fn describe(s: &{n}) -> Vec<(String, String)> {{ vec![{describe}] }}").unwrap();
-    out.push_str("    fn invariants() -> Vec<Invariant<Self::State>> {\n        vec![\n");
+    out.push_str("    fn invariants() -> Vec<__Invariant<Self::State>> {\n        vec![\n");
     for inv in &spec.invariants {
         writeln!(
             out,
-            "            Invariant {{ name: \"{}\".to_string(), holds: Box::new(|__s: &{n}| {{ {view}{} }}) }},",
+            "            __Invariant {{ name: \"{}\".to_string(), holds: Box::new(|__s: &{n}| {{ {view}{} }}) }},",
             inv.name,
             render(&inv.expr)
         )
         .unwrap();
     }
-    out.push_str("        ]\n    }\n    fn properties() -> Vec<LeadsTo<Self::State>> {\n        let mut all = Vec::new();\n");
+    out.push_str("        ]\n    }\n    fn properties() -> Vec<__LeadsTo<Self::State>> {\n        let mut all = Vec::new();\n");
     let props = properties_code(&spec.properties, &view, n).replace("__is_initial(__s)", &format!("*__s == {n}::init()"));
     out.push_str(&props);
-    out.push_str("        all\n    }\n    fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }\n}\n\n");
+    out.push_str("        all\n    }\n    fn refinements() -> Vec<Box<dyn __Refinement<Self::State>>> { Vec::new() }\n}\n\n");
     Ok(out)
 }
 

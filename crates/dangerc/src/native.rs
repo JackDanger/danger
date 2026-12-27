@@ -210,7 +210,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
             writeln!(out, "#[repr(align({align}))]\npub struct __Aligned_{}<T>(pub T);", s.name).unwrap();
         }
     }
-    out.push_str("\npub struct Globals {\n");
+    out.push_str("\npub struct __Globals {\n");
     for s in &program.shared {
         let ty = match &s.kind {
             SharedKind::Atomic { prim } => atomic_type(prim),
@@ -227,7 +227,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
             writeln!(out, "    pub {}__released: {},", s.name, gen::array_of("std::sync::Condvar".into(), len)).unwrap();
         }
     }
-    out.push_str("}\n\nimpl Globals {\n    fn new() -> Self {\n        Globals {\n");
+    out.push_str("}\n\nimpl __Globals {\n    fn new() -> Self {\n        __Globals {\n");
     for s in &program.shared {
         let init = render(&s.init);
         let value = match &s.kind {
@@ -308,7 +308,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
         let index = proc.index.as_ref().map(|(var, _, _)| format!(", {var}: usize")).unwrap_or_default();
         writeln!(
             out,
-            "fn proc_{}(__g: &'static Globals{params}, __me: usize{index}) {{",
+            "fn proc_{}(__g: &'static __Globals{params}, __me: usize{index}) {{",
             proc.name
         )
         .unwrap();
@@ -342,7 +342,7 @@ pub fn generate(program: &Program, symbols: &Symbols, facts: &Facts, name: &str)
     }
 
     out.push_str("fn main() {\n    let started = std::time::Instant::now();\n");
-    out.push_str("    let globals: &'static Globals = Box::leak(Box::new(Globals::new()));\n");
+    out.push_str("    let globals: &'static __Globals = Box::leak(Box::new(__Globals::new()));\n");
     if mail {
         writeln!(out, "    let mailboxes: &'static danger_rt::native::{transport}<__Message> = Box::leak(Box::new(danger_rt::native::{transport}::new(pid::total())));").unwrap();
     }

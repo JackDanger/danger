@@ -313,7 +313,7 @@ pub fn view_struct(program: &Program, symbols: &Symbols) -> String {
         push_field(&mut fields, &mut inits, name, ty, !is_copy_prim(ty));
     }
     format!(
-        "pub struct View<'a> {{\n{fields}}}\n\nimpl<'a> View<'a> {{\n    pub fn of(__s: &'a State) -> Self {{ View {{ {inits}}} }}\n}}\n\n"
+        "pub struct __View<'a> {{\n{fields}}}\n\nimpl<'a> __View<'a> {{\n    pub fn of(__s: &'a __State) -> Self {{ __View {{ {inits}}} }}\n}}\n\n"
     )
 }
 

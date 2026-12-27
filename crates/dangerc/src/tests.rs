@@ -255,7 +255,7 @@ fn aux_code_is_erased_from_the_native_build_and_kept_in_the_model() {
 #[test]
 fn every_atomic_operation_begins_a_step_and_local_code_joins_it() {
     let (_, model_rs) = compiles("shared x: u64 = 0;\nproc p { let a = load x; let b = a + 1; store x = b; }");
-    let boundaries = model_rs.matches("if !__first { break 'run Status::Ran; }").count();
+    let boundaries = model_rs.matches("if !__first { break 'run __Status::Ran; }").count();
     assert_eq!(boundaries, 3, "entry, load and store should each start a step:\n{model_rs}");
 }
 
@@ -263,7 +263,7 @@ fn every_atomic_operation_begins_a_step_and_local_code_joins_it() {
 fn operations_are_expressions_on_any_place() {
     let (native_rs, model_rs) = compiles("shared x: [u64; 2] = [0, 0];\nproc p { if load x[0] + load x[1] == 0 { store x[1] = load x[0] + 1; } }");
     assert!(native_rs.contains("__g.x[(0) as usize].load(std::sync::atomic::Ordering::SeqCst)"), "{native_rs}");
-    assert_eq!(model_rs.matches("if !__first { break 'run Status::Ran; }").count(), 5, "{model_rs}");
+    assert_eq!(model_rs.matches("if !__first { break 'run __Status::Ran; }").count(), 5, "{model_rs}");
 }
 
 #[test]
@@ -447,7 +447,7 @@ fn an_arm_on_a_linear_message_may_not_discard_fields() {
 fn linear_messages_left_queued_are_reported_as_a_leak() {
     let (_, model_rs) = compiles(&format!("{LINEAR}{MESSAGES}proc p daemon mailbox<Job> {{ }}\nproc q mailbox<Msg> {{ send to p: Job::Stop; }}"));
     assert!(model_rs.contains("__Message::__0(_) => true, __Message::__1(_) => false"), "Job is linear and Msg is not:\n{model_rs}");
-    assert!(model_rs.contains("fn leaked(s: &State)"), "{model_rs}");
+    assert!(model_rs.contains("fn leaked(s: &__State)"), "{model_rs}");
 }
 
 #[test]
@@ -552,7 +552,7 @@ fn a_bare_label_reference_reaches_the_single_instance_of_an_unindexed_proc() {
         invariant one_starts: p.at(started) || p.at(wrapped);";
     let (_, model) = compiles(source);
     assert!(
-        model.contains("impl p_Labels for Vec<pLocals>"),
+        model.contains("impl p_Labels for Vec<__pLocals>"),
         "the bare proc name must reach its single instance through the procs Vec:\n{model}"
     );
 }
