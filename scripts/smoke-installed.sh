@@ -102,7 +102,7 @@ if "$cli" c broken.rs --json > type-error.json; then
   echo "accepted a Rust type error" >&2
   exit 1
 else
-  [[ $? == 2 ]]
+  [[ $? == 4 ]]
 fi
 grep -F '"outcome":"error"' type-error.json >/dev/null
 grep -F 'E0308' type-error.json >/dev/null
