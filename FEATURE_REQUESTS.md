@@ -279,10 +279,6 @@ Where one does not hold yet, the gap is a request below.
   took 4 when it covered one size. Done when finding takes under 10 s and checking under 1 s.
 - **Prove a whole package.** `danger prove` takes one file, so CI needs a loop to run `--check` on
   every `.proof` in a project.
-- **Say when z3 is older than the one CI uses.** With z3 4.8.12, `gzippy_ring.dg` is proved only
-  with `SLOTS = 2` and a range `exists` only with `K = 3`, where z3 5.5.0 proves both for every
-  value; two `formal::` tests fail and nothing says why. Done when `danger doctor` and `danger
-  prove` name the z3 version and warn below the one `ci.yml` installs.
 - **Prove claims that read state in parallel.** Claims about params alone are now decided side by
   side, but invariants that read shared state still share one budget, and each is proved again
   beside later ones. Done when claims over disjoint state are proved independently on separate

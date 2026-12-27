@@ -21,7 +21,7 @@ sum = refl
 ";
 const HOST: &str = "cat >host-input; echo 'RESULT: PASS, 10 states'";
 /// The release `--prove` pins, which a scripted solver must claim to be.
-const Z3_PIN: &str = "4.8.12";
+const Z3_PIN: &str = "5.5.0";
 
 fn home() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")

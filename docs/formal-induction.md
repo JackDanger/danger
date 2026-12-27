@@ -9,7 +9,7 @@ This example has two workers, each of which adds two to the same byte.
 `--prove` runs one pinned Z3 release. A `z3` of another version is
 refused, not silently used: `danger` first honors `DANGER_Z3` (an explicit
 path), then a copy it fetched from its own release page under the danger
-cache dir (for example `~/.cache/danger/z3/4.8.12`), then a `z3` on `PATH`
+cache dir (for example `~/.cache/danger/z3/5.5.0`), then a `z3` on `PATH`
 that reports the pinned version, and otherwise downloads the pinned
 archive from that release, checks its `.sha256` sidecar, and unpacks it
 there.

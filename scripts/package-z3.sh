@@ -9,11 +9,11 @@ Packages the pinned z3 that \`--prove\` runs as one release archive:
 
 Archive layout:
   bin/z3            the pinned z3 binary, and the libz3.* it cannot run without
-  LICENSE.txt       Z3's MIT license, from its release archive or its sources
+  LICENSE.txt       Z3's MIT license, from the sources of the pinned version
 
 The pinned version is Z3_REQUIRED_VERSION in crates/dangerc/src/formal/z3.rs; --z3-version
-overrides it. Where Z3 publishes a prebuilt for this target (x86_64 Linux, macOS and Windows),
-that archive is fetched from the Z3Prover/z3 release for the pinned version; elsewhere, such as
+overrides it. Where Z3 publishes a prebuilt for this target (x86_64 Linux and Windows, macOS),
+its Python wheel is fetched from the Z3Prover/z3 release for the pinned version; elsewhere, such as
 aarch64, the pinned tag is built with cmake. The packed binary must report the pinned version:
 the resolver refuses an archive whose z3 does not.
 
@@ -50,7 +50,7 @@ if [ -z "$z3_version" ]; then
   [ -n "$z3_version" ] || fail "no Z3_REQUIRED_VERSION found in $pin_file; pass --z3-version"
 fi
 [[ $z3_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || fail "--z3-version takes three numbers such as 4.8.12, not \`$z3_version\`"
+  || fail "--z3-version takes three numbers such as 5.5.0, not \`$z3_version\`"
 
 if [ -z "$target" ]; then
   case "$(uname -s)-$(uname -m)" in
@@ -94,13 +94,15 @@ if [ -n "$z3" ]; then
 elif [ -f "$stage/bin/z3" ]; then
   :
 else
-  # The one prebuilt per target from the Z3Prover/z3 release, else the same
-  # tag built here. Both are verified before anything is packed.
+  # The wheel for each target in the Z3Prover/z3 release holds the program, built
+  # for older systems than the zip beside it. Without one, the same tag is
+  # built here. Both are verified before anything is packed.
   builtin_src=
   case $target in
-    x86_64-unknown-linux-gnu) builtin_src="z3-$z3_version-x64-glibc-2.31.zip" ;;
-    x86_64-apple-darwin) builtin_src="z3-$z3_version-x64-osx-10.15.7.zip" ;;
-    x86_64-pc-windows-msvc) builtin_src="z3-$z3_version-x64-win.zip" ;;
+    x86_64-unknown-linux-gnu) builtin_src="z3_solver-$z3_version.0-py3-none-manylinux_2_27_x86_64.whl" ;;
+    x86_64-apple-darwin) builtin_src="z3_solver-$z3_version.0-py3-none-macosx_13_0_x86_64.whl" ;;
+    aarch64-apple-darwin) builtin_src="z3_solver-$z3_version.0-py3-none-macosx_13_0_arm64.whl" ;;
+    x86_64-pc-windows-msvc) builtin_src="z3_solver-$z3_version.0-py3-none-win_amd64.whl" ;;
   esac
   mkdir -p "$work/unpack"
   if [ -n "$builtin_src" ]; then
@@ -113,12 +115,14 @@ else
     z3_dir=$(find "$work/unpack" -type f -path '*/bin/z3*' | head -1 | xargs dirname 2>/dev/null) \
       || fail "$builtin_src holds no bin/z3"
     [ -n "$z3_dir" ] || fail "$builtin_src holds no bin/z3"
-    cp -- "$z3_dir/bin/z3" "$stage/bin/" 2>/dev/null || cp -- "$z3_dir/bin/z3.exe" "$stage/bin/z3.exe"
-    for lib in "$z3_dir"/bin/libz3.*; do
+    cp -- "$z3_dir/z3" "$stage/bin/" 2>/dev/null || cp -- "$z3_dir/z3.exe" "$stage/bin/z3.exe"
+    for lib in "$z3_dir"/libz3.*; do
       [ -e "$lib" ] || continue
       cp -- "$lib" "$stage/bin/"
     done
-    cp -- "$z3_dir"/*.txt "$stage/" 2>/dev/null || true
+    license="https://raw.githubusercontent.com/Z3Prover/z3/z3-$z3_version/LICENSE.txt"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$stage/LICENSE.txt" "$license" \
+      || fail "could not fetch $license"
   else
     url="https://github.com/Z3Prover/z3/archive/refs/tags/z3-$z3_version.tar.gz"
     echo "package-z3.sh: build z3-$z3_version from source with cmake" >&2

@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 
 const SOLVED: &str = "cat >/dev/null; printf 'unsat\\ndone\\n'";
 /// The release `--prove` pins, which a scripted solver must claim to be.
-const Z3_PIN: &str = "4.8.12";
+const Z3_PIN: &str = "5.5.0";
 
 /// The sweep under a permanently failing S3 cleanup, reduced to one property,
 /// one recovery assumption and one scalar invariant, all machine-checked.

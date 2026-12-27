@@ -21,7 +21,7 @@ invariant within: at < 8;
 expect [] => pass;";
 const SOLVED: &str = "cat >/dev/null; printf 'unsat\\ndone\\n'";
 /// The release `--prove` pins, which a scripted solver must claim to be.
-const Z3_PIN: &str = "4.8.12";
+const Z3_PIN: &str = "5.5.0";
 const MIR_PASS: &str = "cat > host-input; echo 'RESULT: PASS, 10 states'";
 
 struct Project(PathBuf);

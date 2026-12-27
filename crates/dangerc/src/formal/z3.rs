@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use crate::cli::toolchain;
 
 /// The one version of Z3 that a proof trusts, as `z3 --version` reports it.
-pub(crate) const Z3_REQUIRED_VERSION: &str = "4.8.12";
+pub(crate) const Z3_REQUIRED_VERSION: &str = "5.5.0";
 
 /// The solver path this process settled on, and whether it resolved at all.
 pub(crate) fn prepare() -> Result<PathBuf, String> {
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn an_explicit_override_at_another_version_is_refused_by_name() {
         let dir = std::env::temp_dir().join(format!("danger-z3-refused-{}", std::process::id()));
-        let other = solver(&dir.join("env"), "Z3 version 5.5.0");
+        let other = solver(&dir.join("env"), "Z3 version 4.8.12");
         let err = find(
             Some(other.clone()),
             || panic!("unreached"),
@@ -418,7 +418,7 @@ mod tests {
             || panic!("unreached"),
         )
         .unwrap_err();
-        assert!(err.contains("--prove pins Z3") && err.contains("5.5.0"), "{err}");
+        assert!(err.contains("--prove pins Z3") && err.contains("4.8.12"), "{err}");
         assert!(err.contains("DANGER_Z3"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
