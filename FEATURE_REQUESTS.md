@@ -267,8 +267,6 @@ Where one does not hold yet, the gap is a request below.
   added 2.5 to 8 s to `danger prove` on a machine at load 40, and under 1 s after. A run that lies
   deeper leaves the claim `unproved` though it is broken, as with five free counters and `a < 40`.
   Done when an interpreter that shares nothing with the prover takes the run's own steps in 10 ms.
-- **Say which params a limited proof covers.** The ticket lock's `exclusion` holds for
-  `N <= 4294967296`, and the text report says "the model's values". Only the JSON `reason` has the limit.
 - **Prove fine-grained runs that use locks or mailboxes.** `check --fine --prove` withdraws proofs
   for them, because a proof joins an unlock to the step before it, and also a `send` where
   `crates/dangerc/src/moments.rs` finds that nobody can tell. Done when the proof counts.
@@ -351,10 +349,6 @@ Where one does not hold yet, the gap is a request below.
   Done when any `if variant` in a process body selects one side in the proof.
 - **Bounded response.** "retired within k steps of the last release" has no claim form. Done when
   a bounded `leads_to` can be checked and proved.
-- **Keep the proved scope when a model has a `constraint`.** A `constraint N <= 1e6;` in the
-  `model` block makes `check --prove --json` report every claim at `scope=model`, although
-  `danger prove` proves them for every value. Done when the JSON scope is the scope the proof
-  reached, and names the constraint only where the proof used it.
 - **Seed `--generate` with known facts.** A fresh `danger prove` does not rediscover facts that a
   saved `.proof` has, so regenerating one file's proof fails where replaying it passes. Done when
   `prove` can start from an existing `.proof` or `--try` facts and keep the ones that still hold.

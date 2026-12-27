@@ -103,7 +103,7 @@ fn a_constraint_on_a_param_is_part_of_the_proof() {
         )
     };
     let kept = proof(&source("constraint N < 3;"));
-    assert_eq!((kept.params, kept.assumptions.len()), (vec![("N".to_owned(), ParamScope::Every)], 1));
+    assert_eq!((kept.params, kept.bounds.len()), (vec![("N".to_owned(), ParamScope::Every)], 1));
     assert!(!proves(&source("constraint N < 5;"), &[]));
 }
 
@@ -229,7 +229,14 @@ fn a_proof_states_the_overflow_the_constraint_and_the_panic_it_stops_at() {
     let ordered = proof("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a;");
     assert_eq!(ordered.arithmetic, Arithmetic::UntilOverflow);
     let bounded = proof("param N: u8 = 200; model { N = 3; constraint N <= 5; } shared a: u8 = 0; proc p { store a = N; } invariant small: a <= 5;");
-    assert_eq!(bounded.assumptions.len(), 1);
+    assert_eq!((bounded.assumptions.len(), bounded.bounds), (0, vec!["N <= 5".to_owned()]));
+    let unneeded = proof("param N: u8 = 200; model { N = 3; constraint N <= 5; } shared a: u8 = 0; proc p { store a = 5; } invariant small: a <= 5;");
+    assert!(unneeded.assumptions.is_empty() && unneeded.bounds.is_empty(), "{unneeded:?}");
+    let resting = model("param N: u8 = 200; model { N = 3; constraint N <= 5; } shared a: u8 = 0; shared b: u8 = 0; proc p { store a = N; let v = load a; store b = v; } invariant small: a <= 5; invariant rests: b <= 5; invariant alone: b == 0 || b == N;");
+    let limits: Vec<usize> = findings(&resting, BUDGET).iter().filter_map(|f| f.certificate.as_ref()).filter(|c| c.kind == danger_rt::claims::Kind::Invariant).map(|c| c.bounds.len()).collect();
+    assert_eq!(limits, [1, 1, 0], "a claim that rests on a limited one has its limit");
+    let outside = proof("param N: u8 = 200; model { N = 7; constraint N <= 5; } shared a: u8 = 0; proc p { store a = N; } invariant small: a <= 5;");
+    assert_eq!((outside.assumptions, outside.bounds.len()), (vec!["N <= 5".to_owned()], 0));
     let panics = proof("shared a: u8 = 0; shared l: [u8; 2] = [0, 0]; proc p { let k: usize = choose(0..9); store l[k] = 1; store a = k as u8; } invariant small: a <= 1;");
     assert!(!panics.outlives_panics);
 }

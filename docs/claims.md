@@ -24,7 +24,8 @@ the built-in ones that no declaration asks for: no `panic`, no `overflow`, no `d
 - Proofs that rest on each other settle nothing until something else settles one of them.
 
 The scope of a settled claim is `every` for every value of the params, `model` for the model's
-values, or `constrained` for the states that the model's `constraint`s allow. A proof joins an unlock
+values, `limited` for every value of the params within the limits that `reason` names, which includes the
+model's, or `constrained` for the states that the model's `constraint`s allow. A proof joins an unlock
 or a send to the step before it. `--fine` is there to test that joining, so with it a proof does not count
 for a model with locks or mailboxes: the search has to settle the claim, and otherwise `next` says to check
 again without `--fine`.

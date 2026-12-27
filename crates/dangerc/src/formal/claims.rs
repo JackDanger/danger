@@ -51,13 +51,18 @@ pub(crate) fn status(proof: &Certificate, program: &Program, variants: &[String]
     let free = |name: &str| proof.params.iter().any(|(n, scope)| n == name && *scope == ParamScope::Every);
     let scope = if !proof.assumptions.is_empty() {
         Scope::Constrained
-    } else if proof.bounds.is_empty() && program.params.iter().all(|p| free(&p.name)) {
+    } else if !program.params.iter().all(|p| free(&p.name)) {
+        Scope::Model
+    } else if proof.bounds.is_empty() {
         Scope::Every
     } else {
-        Scope::Model
+        Scope::Limited
     };
     Ok(Status::Proved { scope, given })
 }
+
+/// What comes before the limits on the params in the reason of a claim.
+pub(crate) const WHERE: &str = ", for every value of the params where ";
 
 pub(super) fn covers(proof: &Certificate, program: &Program) -> String {
     let mut out = "proved for runs of every length".to_owned();
@@ -77,7 +82,7 @@ pub(super) fn covers(proof: &Certificate, program: &Program) -> String {
         out.push_str(&format!(", only where {}", proof.assumptions.join(" and ")));
     }
     if !proof.bounds.is_empty() {
-        out.push_str(&format!(", for every value of the params where {}", proof.bounds.join(" and ")));
+        out.push_str(&format!("{WHERE}{}", proof.bounds.join(" and ")));
     }
     if proof.order == MemoryOrder::Weaker {
         out.push_str(", whatever value a read weaker than `seqcst` returns");
@@ -257,7 +262,8 @@ mod tests {
         assert_eq!(proved(&held).0, Scope::Model);
         assert_eq!(proved(&Certificate { params: Vec::new(), ..whole() }).0, Scope::Model, "a param the proof does not mention");
         assert_eq!(proved(&Certificate { assumptions: vec!["N <= 5".into()], ..whole() }).0, Scope::Constrained);
-        assert_eq!(proved(&Certificate { bounds: vec!["N <= 9".into()], ..whole() }).0, Scope::Model);
+        assert_eq!(proved(&Certificate { bounds: vec!["N <= 9".into()], ..whole() }).0, Scope::Limited);
+        assert_eq!(proved(&Certificate { bounds: vec!["N <= 9".into()], ..held }).0, Scope::Model);
         let other = Certificate { variants: vec!["bug".into()], ..whole() };
         assert!(status(&other, &program(""), &[]).is_err());
         let weak = Certificate { order: MemoryOrder::Weaker, ..whole() };

@@ -320,6 +320,8 @@ pub struct System<'a> {
     pub indexes: Vec<String>,
     /// Limits on the params that the model's values meet.
     pub bounds: Vec<String>,
+    /// How many of `shape` are the model's constraints on its params.
+    pub stated: usize,
     /// Predicates that only the explorer judges, but whose evaluation must not fail either.
     pub watched: Vec<(String, Tokens)>,
     /// Declarations that only the explorer evaluates.
@@ -392,7 +394,12 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
     items(program, &mut world);
     let (mut constraints, mut opening) = (Vec::new(), Vec::new());
     let params = constants(setup, &mut world, terms, &mut constraints, &mut opening)?;
-    let (mut shape, mut assumed): (Vec<T>, Vec<String>) = constraints.into_iter().unzip();
+    let (mut shape, mut assumed, mut bounds) = (Vec::new(), Vec::new(), Vec::new());
+    for (holds, text) in constraints {
+        shape.push(holds);
+        if met(terms, &params, holds) { &mut bounds } else { &mut assumed }.push(text);
+    }
+    let stated = shape.len();
 
     let mut locations = Vec::new();
     for proc in &program.procs {
@@ -439,7 +446,6 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         });
         locations.push(b.at);
     }
-    let mut bounds = Vec::new();
     if let Some(most) = setup.most {
         for (proc, set) in program.procs.iter().zip(&world.procs).filter(|(_, set)| set.symbolic) {
             let (count, limit) = (terms.bin("bvsub", set.hi, set.lo), terms.bv(64, most));
@@ -449,13 +455,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
             let count = if terms.as_bv(set.lo) == Some(0) { render(hi) } else { format!("({}) - ({})", render(hi), render(lo)) };
             if terms.as_bool(few) != Some(true) {
                 shape.push(few);
-                let mut known: Env = params.iter().filter_map(|(_, t, v)| Some((*t, Value::Word((*v)?)))).collect();
-                let mut unknown = false;
-                let met = terms.value(few, &mut known, &mut |_| {
-                    unknown = true;
-                    Value::Word(0)
-                });
-                let list = if met.word() == 1 && !unknown { &mut bounds } else { &mut assumed };
+                let list = if met(terms, &params, few) { &mut bounds } else { &mut assumed };
                 list.push(format!("{count} <= {most}"));
             }
         }
@@ -599,6 +599,7 @@ pub fn build<'a>(setup: &Setup<'a>, terms: &mut Terms) -> Result<System<'a>> {
         linked,
         stepped: stepped(program),
         assumed,
+        stated,
         bounds,
         watched: watched(program),
         unread: unread(program),
@@ -876,6 +877,17 @@ fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &m
         }
     }
     Ok(symbolic)
+}
+
+/// Whether `t` holds at the model's values of the params.
+fn met(terms: &Terms, params: &[(String, T, Option<u64>)], t: T) -> bool {
+    let mut known: Env = params.iter().filter_map(|(_, t, v)| Some((*t, Value::Word((*v)?)))).collect();
+    let mut unknown = false;
+    let holds = terms.value(t, &mut known, &mut |_| {
+        unknown = true;
+        Value::Word(0)
+    });
+    holds.word() == 1 && !unknown
 }
 
 /// `holds`, or one of `sites` ends the run before that is known.

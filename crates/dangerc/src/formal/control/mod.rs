@@ -307,6 +307,8 @@ struct Tried {
     facts: Found,
     /// Each fact that the last attempt started from.
     fates: Vec<(Fact, Fate)>,
+    /// The model has a constraint on its params.
+    limited: bool,
     answers: Vec<Answer>,
 }
 
@@ -407,6 +409,8 @@ struct Attempts<'t, 'j> {
     refuted: BTreeMap<usize, infer::Failure>,
     /// What proved the declared claims, beyond the given facts.
     helpers: Vec<facts::Fact>,
+    /// Leave out the model's constraints on its params.
+    unlimited: bool,
 }
 
 impl<'t, 'j> Attempts<'t, 'j> {
@@ -431,7 +435,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new() })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false })
     }
 
     /// What the claims and `seeds` say.
@@ -449,6 +453,11 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let (witnesses, most) = if let Source::Witnessed(_, most) = plan.source { (true, most) } else { (false, None) };
         let asked = self.asked(seeds);
         let mut system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses, asked: &asked, facts: worded(program, seeds), most }, &mut terms)?;
+        let limited = system.stated > 0;
+        if self.unlimited {
+            system.shape.drain(..system.stated);
+            (system.stated, system.assumed, system.bounds) = (0, Vec::new(), Vec::new());
+        }
         for lemma in self.decided.iter().filter(|d| d.whole && d.goal.lemma) {
             system.shape.extend(pure::known(&system, &mut terms, &lemma.goal));
         }
@@ -502,6 +511,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             helpers: outcome.helpers.clone(),
             facts,
             fates,
+            limited,
             answers: beside::answers(program, self.goals.len(), &system, &outcome, overflow),
         })
     }
@@ -526,9 +536,37 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 let wrapping = self.once(pinned, &Plan { source, say: Say::First, ..*plan }, Overflow::Wraps, seeds, &meter);
                 self.left -= meter.spent();
                 match wrapping {
-                    Ok(wrapping) if wrapping.missed == 0 => return Ok(wrapping),
+                    Ok(wrapping) if wrapping.missed == 0 => return self.widened(pinned, wrapping, Overflow::Wraps, seeds),
                     Err(Halt::Clock) => return Err(Halt::Clock),
                     _ => {}
+                }
+            }
+        }
+        self.widened(pinned, tried, Overflow::Excluded, seeds)
+    }
+
+    /// `tried`, where each claim that needs no constraint on the params is proved without them.
+    fn widened(&mut self, pinned: &[String], mut tried: Tried, overflow: Overflow, seeds: Option<&Seeds>) -> Result<Tried, Halt> {
+        if !tried.limited || tried.missed > 0 {
+            return Ok(tried);
+        }
+        let meter = Meter::new(self.left.min(UPGRADE), self.guard);
+        let plan = Plan { source: Source::Given(tried.helpers.clone()), reduce: None, say: Say::Names };
+        self.unlimited = true;
+        let wide = self.once(pinned, &plan, overflow, seeds, &meter);
+        self.unlimited = false;
+        self.left -= meter.spent();
+        match wide {
+            Err(Halt::Clock) => return Err(Halt::Clock),
+            Err(_) => {}
+            Ok(wide) => {
+                for (now, wide) in tried.findings.iter_mut().zip(wide.findings).take(self.goals.len()) {
+                    let within = |a: &Certificate, b: &Certificate| {
+                        (b.outlives_panics || !a.outlives_panics) && (b.arithmetic == Arithmetic::Wraps || a.arithmetic != Arithmetic::Wraps)
+                    };
+                    if now.certificate.as_ref().zip(wide.certificate.as_ref()).is_some_and(|(a, b)| within(a, b)) {
+                        *now = wide;
+                    }
                 }
             }
         }
@@ -817,6 +855,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             findings,
             facts: Found::default(),
             fates: Vec::new(),
+            limited: false,
             answers: Vec::new(),
         }
     }

@@ -207,13 +207,33 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
         let tried = all.once(pinned, &Plan { source, reduce: None, say: Say::Steps }, overflow, seeds, &meter);
         all.left -= meter.spent();
         match tried {
-            Ok(tried) => found.add(tried.answers),
+            Ok(tried) => {
+                found.add(tried.answers);
+                if tried.limited {
+                    found.add(unlimited(all, pinned, overflow, most, seeds)?);
+                }
+            }
             Err(Halt::Clock) => return Err(Halt::Clock),
             Err(Halt::Work) => {}
             Err(halt) => last = Err(halt),
         }
     }
     if found.0.is_empty() { last } else { Ok(found) }
+}
+
+/// The claims that need none of the model's constraints on its params.
+fn unlimited(all: &mut Attempts<'_, '_>, pinned: &[String], overflow: Overflow, most: Option<u64>, seeds: Option<&Seeds>) -> Result<Vec<Answer>, Halt> {
+    let meter = Meter::new(all.left / 4, all.guard);
+    let plan = Plan { source: Source::Witnessed(all.helpers.clone(), most.filter(|_| overflow == Overflow::Wraps)), reduce: None, say: Say::Names };
+    all.unlimited = true;
+    let tried = all.once(pinned, &plan, overflow, seeds, &meter);
+    all.unlimited = false;
+    all.left -= meter.spent();
+    match tried {
+        Ok(tried) => Ok(tried.answers.into_iter().filter(|a| a.proof.is_ok()).collect()),
+        Err(Halt::Clock) => Err(Halt::Clock),
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 /// What to say of the built-in claims once the declared ones are decided, and each proof of a

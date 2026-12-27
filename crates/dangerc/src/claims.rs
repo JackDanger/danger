@@ -432,7 +432,9 @@ impl Report {
                 (Status::Proved { scope, given }, _) => {
                     let given: Vec<&str> = given.iter().map(String::as_str).collect();
                     let given = if given.is_empty() { String::new() } else { format!(", given {}", listed(&given)) };
-                    format!("proved, {}{given}", runs(*scope))
+                    let limits = claim.reason.split_once(crate::formal::claims::WHERE).filter(|_| *scope == Scope::Limited);
+                    let limits = limits.map(|(_, all)| format!(" where {}", all.split(", ").next().unwrap_or(all)));
+                    format!("proved, {}{}{given}", if limits.is_some() { runs(Scope::Every) } else { runs(*scope) }, limits.unwrap_or_default())
                 }
                 (Status::Checked { scope }, _) => format!("checked, {}", runs(*scope)),
                 (status, _) => status.slug().to_owned(),
@@ -545,6 +547,7 @@ fn runs(scope: Scope) -> &'static str {
     match scope {
         Scope::Every => "every value of the params",
         Scope::Model => "the model's values",
+        Scope::Limited => "more values of the params than the model's",
         Scope::Constrained => "only within the model's constraints",
     }
 }

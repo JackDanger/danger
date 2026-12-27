@@ -157,7 +157,9 @@ mod tests {
         assert!(licenses(&capped("", "", "9"), none));
         assert!(licenses(&capped("param N: u8 = 200; model { N = 2; }", "", "N"), none));
         assert!(licenses("shared x: u8 = 1; proc p { fetch x |= 1; } invariant low: x >= 1;", none));
-        assert!(!licenses(&capped("param N: u8 = 200; model { N = 2; constraint N <= 5; }", "", "N"), none), "a param bound");
+        let bounded = capped("param N: u8 = 200; model { N = 2; constraint N <= 5; }", "", "N");
+        assert!(licenses(&bounded, none), "a param bound that the proof does not need");
+        assert!(!licenses(&bounded.replace("most: x <= N", "most: x <= 5"), none), "a param bound");
         assert!(!licenses("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a;", none), "no overflow");
         assert!(!licenses("shared a: u8 = 0; shared b: u8 = 0; proc p { loop { fetch a += 1; fetch b += 1; } } invariant lag: b <= a; accept overflow: \"it wraps too rarely to matter\";", none), "an accepted overflow");
         assert!(!licenses("shared x: u8 = 1; proc p { fetch@relaxed x |= 1; } invariant low: x >= 1;", none), "a weak ordering");

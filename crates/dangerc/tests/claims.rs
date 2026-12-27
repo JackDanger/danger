@@ -189,6 +189,24 @@ fn a_constraint_narrows_what_is_settled() {
 }
 
 #[test]
+fn a_proof_within_a_constraint_on_a_param_says_so_and_only_where_it_needs_it() {
+    if !live_z3() {
+        return;
+    }
+    let p = Project::new("limited");
+    let source = "param N: u64 = 2;\nmodel { N = 2; constraint N <= 1000000; }\nshared x: u64 = 0;\n\
+                  proc p[i in 0..2] { store x = N; }\ninvariant small: x <= 1000000;\ninvariant set: x == 0 || x == N;";
+    let run = p.run(source, &["check", "--prove"]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    let line = |id: &str| run.text.lines().find(|l| l.contains(&format!("ok        {id} "))).unwrap_or_else(|| panic!("{}", run.text));
+    assert!(line("small").contains("proved, every value of the params where N <= 1000000"), "{}", run.text);
+    assert!(line("set").contains("proved, every value of the params  "), "{}", run.text);
+    let json = p.run(source, &["check", "--prove", "--json"]);
+    assert_eq!(json.text.matches(r#""scope":"limited""#).count(), 1, "{}", json.text);
+    assert!(!json.text.contains(r#""scope":"model""#), "{}", json.text);
+}
+
+#[test]
 fn an_acceptance_excuses_a_gap_and_goes_stale_with_it() {
     let p = Project::new("accept");
     let accepts: String = ["small", "panic", "overflow", "deadlock", "leak"].map(|id| format!("accept {id}: \"why {id}\";\n")).concat();
