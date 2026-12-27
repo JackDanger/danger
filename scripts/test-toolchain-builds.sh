@@ -3,6 +3,7 @@
 # toolchain, and on x86-64 build it for ARM64 too, which takes the library that the scripts keep.
 set -euo pipefail
 danger=${1:?usage: test-toolchain-builds.sh DANGER}
+values=$(dirname "${BASH_SOURCE[0]}")/large-values.rs
 work=$(mktemp -d)
 trap 'find "$work" -depth -delete' EXIT
 cat > "$work/smoke.rs" <<'RS'
@@ -29,6 +30,12 @@ for backend in rattle rattle-o3; do
     if [[ $(cat "$work/out") != "2 lock" ]] || ! grep -q 'index out of bounds' "$work/err"; then
       echo "$backend $mode: the program did not build, or ran wrong" >&2
       cat "$work/out" "$work/err" >&2
+      exit 1
+    fi
+    # shellcheck disable=SC2086
+    sums=$("$danger" run "$values" --backend "$backend" $mode)
+    if [[ $sums != "860570201654474912 16777402497033199385 11959985408107848477 13785849589095411510" ]]; then
+      echo "$backend $mode: large values changed: $sums" >&2
       exit 1
     fi
     echo "$backend ${mode:-debug}: ok"

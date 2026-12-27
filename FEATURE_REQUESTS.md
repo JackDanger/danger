@@ -63,10 +63,10 @@ Where one does not hold yet, the gap is a request below.
 
 ### Every architecture
 
-- **Share stack slots in the ARM64 back end.** `compile_function` in `backend/arm64/src/emit.rt` gives
-  each local variable its own slot, so frames of the compiler average 2.5 KB and reach 377 KB. A
-  recursive program runs out of stack far sooner than on x86-64. Done when `tools/stack-depth` bounds
-  the ARM64 compiler too.
+- **Share more stack slots in the ARM64 back end.** `backend/arm64/src/homes.rt` shares them among
+  variables of more than 64 bytes. The compiler's frames still average 2.2 KB and reach 158 KB. Variables
+  that `promote` left out of a register, and those of a coroutine, still have slots of their own. Done when
+  `tools/stack-depth` bounds the ARM64 compiler too.
 - **Say in the program that the stack ran out.** `danger run` says so, but a program started directly ends
   in a bare `Trace/breakpoint trap`. On ARM64 a panic ends in the same trap, after its message. Done
   when the runtime prints it.

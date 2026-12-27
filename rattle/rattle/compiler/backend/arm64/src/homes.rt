@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Stack slots for large variables, which share one when no run needs both at once.
+//!
+//! A MIR variable has no address, and is written whole. So its value matters only from a write to the
+//! reads that follow it, and only a loop runs a statement again. Statements are numbered in preorder,
+//! where each jump but a loop's goes forward. A life is a range of those numbers. It covers a loop that
+//! may carry the value from one turn to the next.
+//!
+//! The variables that `promote` keeps in registers have slots of their own.
+
+use mir::{Body, Local, Statement};
+use mir_optimizer::{Table, add_mentions, add_reads};
+
+/// The most bytes that `promote` keeps in registers.
+pub const LARGEST_PROMOTED: u64 = 64;
+
+const NONE: usize = usize::MAX;
+
+/// A variable that wants a slot.
+#[derive(Clone, Copy)]
+pub struct Large {
+    pub local: Local,
+    pub size: u64,
+    pub align: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Life {
+    first: usize,
+    last: usize,
+    /// The body that starts with a write of the whole variable, if its first mention is one.
+    body: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Mention {
+    index: usize,
+    at: usize,
+    /// The outermost loop around it, and the outermost of those that start after the first mention.
+    outer: usize,
+    inner: usize,
+}
+
+#[derive(Drop)]
+struct Walk<'l> {
+    /// The index in `lives` of each local, or `NONE`.
+    index: &'l [usize],
+    lives: Vec<Life>,
+    mentions: Vec<Mention>,
+    /// Where each body and each loop ends.
+    bodies: Vec<usize>,
+    loops: Vec<(usize, usize)>,
+    around: Vec<usize>,
+    next: usize,
+}
+
+impl<'l> Walk<'l> {
+    #[partial]
+    fn mention(&mut self, local: Local, body: usize, at: usize) {
+        let Some(&index) = self.index.get(local as usize) else { return; };
+        let Some(life) = self.lives.get_mut(index) else { return; };
+        if life.first == NONE {
+            life.first = at;
+            life.body = body;
+        }
+        let first = life.first;
+        let mut inner = NONE;
+        for &l in &self.around {
+            if self.loops.get(l).map(|x| x.0 > first).unwrap_or(false) {
+                inner = l;
+                break;
+            }
+        }
+        let outer = self.around.first().copied().unwrap_or(NONE);
+        self.mentions.push(Mention { index, at, outer, inner });
+    }
+
+    #[partial]
+    fn body(&mut self, statements: &Body<'_>) {
+        let id = self.bodies.len();
+        self.bodies.push(NONE);
+        for statement in statements.clone() {
+            let at = self.next;
+            self.next = at.wrapping_add(1);
+            // A read before the write, or by the same statement, may need a value from an earlier turn.
+            let mut named: Table<Local> = Table::new();
+            add_reads(&statement, &mut named);
+            for &local in named.as_slice() {
+                self.mention(local, NONE, at);
+            }
+            let mut named: Table<Local> = Table::new();
+            add_mentions(&statement, &mut named);
+            for &local in named.as_slice() {
+                self.mention(local, id, at);
+            }
+            match statement {
+                Statement::Cond(_, t, f) => {
+                    self.body(&t);
+                    self.body(&f);
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    for arm in arms.clone() {
+                        self.body(&arm.body);
+                    }
+                    self.body(&otherwise);
+                }
+                Statement::Block(inner)
+                | Statement::WithStorage(_, _, inner)
+                | Statement::WithWitness(_, _, _, _, inner) => self.body(&inner),
+                Statement::Loop(inner) => {
+                    let l = self.loops.len();
+                    self.loops.push((at, NONE));
+                    self.around.push(l);
+                    self.body(&inner);
+                    let _ = self.around.pop();
+                    let end = self.next;
+                    if let Some(it) = self.loops.get_mut(l) {
+                        it.1 = end;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = self.next;
+        if let Some(it) = self.bodies.get_mut(id) {
+            *it = end;
+        }
+    }
+
+    /// Widens each life over the loops that may carry its value.
+    #[partial]
+    fn finish(&mut self) {
+        let mut fresh: Vec<bool> = Vec::new();
+        for life in &self.lives {
+            fresh.push(life.body != NONE);
+        }
+        for m in &self.mentions {
+            let end = self.lives.get(m.index).and_then(|l| self.bodies.get(l.body)).copied();
+            if end.map(|e| m.at >= e).unwrap_or(true) {
+                if let Some(it) = fresh.get_mut(m.index) {
+                    *it = false;
+                }
+            }
+        }
+        for m in &self.mentions {
+            let around = if fresh.get(m.index).copied().unwrap_or(false) { m.inner } else { m.outer };
+            let (start, end) = self.loops.get(around).copied().unwrap_or((m.at, m.at));
+            if let Some(life) = self.lives.get_mut(m.index) {
+                life.first = life.first.min(start);
+                life.last = life.last.max(end);
+            }
+        }
+    }
+}
+
+fn align_up(v: u64, align: u64) -> u64 {
+    let over = v.checked_rem(align).unwrap_or(0);
+    if over == 0 { v } else { v.wrapping_add(align.wrapping_sub(over)) }
+}
+
+/// The depth of each variable's slot, all of them past `base`, and the depth where the last one ends.
+#[partial]
+pub fn share(body: &Body<'_>, large: &[Large], locals: usize, base: u64) -> (Vec<u64>, u64) {
+    let mut index = vec![NONE; locals];
+    let mut lives: Vec<Life> = Vec::new();
+    for v in large {
+        if let Some(it) = index.get_mut(v.local as usize) {
+            *it = lives.len();
+        }
+        lives.push(Life { first: NONE, last: 0, body: NONE });
+    }
+    let mut walk = Walk {
+        index: &index,
+        lives,
+        mentions: Vec::new(),
+        bodies: Vec::new(),
+        loops: Vec::new(),
+        around: Vec::new(),
+        next: 0,
+    };
+    walk.body(body);
+    walk.finish();
+
+    let mut order: Vec<(usize, usize)> = Vec::new();
+    for i in 0..walk.lives.len() {
+        order.push((walk.lives.get(i).map(|l| l.first).unwrap_or(NONE), i));
+    }
+    order.sort_unstable();
+    let mut depths = vec![base; large.len()];
+    let mut deepest = base;
+    // The slots in use, by depth: where each starts and ends, and when its life does.
+    let mut used: Vec<(u64, u64, usize)> = Vec::new();
+    for &(first, i) in &order {
+        let (Some(v), Some(life)) = (large.get(i), walk.lives.get(i)) else { continue; };
+        used.retain(|u| u.2 >= first);
+        let mut low = base;
+        let mut place = used.len();
+        for k in 0..used.len() {
+            let Some(&(start, end, _)) = used.get(k) else { break; };
+            if align_up(low.wrapping_add(v.size), v.align) <= start {
+                place = k;
+                break;
+            }
+            low = end;
+        }
+        let depth = align_up(low.wrapping_add(v.size), v.align);
+        used.insert(place, (low, depth, life.last));
+        deepest = deepest.max(depth);
+        if let Some(it) = depths.get_mut(i) {
+            *it = depth;
+        }
+    }
+    (depths, deepest)
+}

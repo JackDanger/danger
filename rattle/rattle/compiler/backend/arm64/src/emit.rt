@@ -7,6 +7,7 @@
 use crate::arm64::*;
 use crate::buf::*;
 use crate::data::Interner;
+use crate::homes::{LARGEST_PROMOTED, Large, share};
 use crate::ops::*;
 use crate::runtime::{is_word_type, rt_key};
 use base::ItemId;
@@ -2753,6 +2754,9 @@ pub fn compile_function(
             is_word: is_word_type(types, c),
         });
     }
+    // Code that a coroutine resumes can start inside any body, so its variables share nothing.
+    let shares = !matches!(func.entry, Entry::Resume(..));
+    let mut large: Vec<Large> = Vec::new();
     for vty in func.variables.clone() {
         let c = env
             .resolve(vty)
@@ -2762,7 +2766,11 @@ pub fn compile_function(
             .map_err(|_| String::from("arm64: local layout failed"))?;
         let sz = l.size();
         let al = l.align().max(8).min(16);
-        cursor = align_up(cursor.wrapping_add(sz.max(8)), al);
+        if shares && sz > LARGEST_PROMOTED {
+            large.push(Large { local: homes.len() as Local, size: sz, align: al });
+        } else {
+            cursor = align_up(cursor.wrapping_add(sz.max(8)), al);
+        }
         homes.push(Home {
             depth: cursor,
             size: sz,
@@ -2770,6 +2778,15 @@ pub fn compile_function(
             ty: c,
             is_word: is_word_type(types, c),
         });
+    }
+    if !large.is_empty() {
+        let (depths, deepest) = share(&func.body, &large, homes.len(), cursor);
+        for (v, depth) in large.iter().zip(depths) {
+            if let Some(home) = homes.get_mut(v.local as usize) {
+                home.depth = depth;
+            }
+        }
+        cursor = deepest;
     }
 
     // Reserve 16-byte scratch slot right after homes
