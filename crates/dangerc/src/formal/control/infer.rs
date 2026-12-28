@@ -645,18 +645,22 @@ impl Search<'_, '_> {
                 self.walk(FEW, &mut failures)?;
                 for some in [&mut pool, &mut more] {
                     some.retain(|g| builtin::telling(system, g, overflow));
-                    self.unrefuted(some)?;
                 }
-                if mail {
-                    let known: BTreeSet<&Fact> = sifted.iter().flatten().collect();
-                    let (mut sure, mut rest): (Vec<Fact>, Vec<Fact>) = pool.into_iter().partition(|g| known.contains(g));
+                self.unrefuted(&mut more)?;
+                // No run refutes what is proved.
+                let known: BTreeSet<&Fact> = sifted.iter().flatten().collect();
+                let (mut sure, mut rest): (Vec<Fact>, Vec<Fact>) = pool.into_iter().partition(|g| known.contains(g));
+                // The same attempt would refute the others again.
+                if sifted.is_none() || overflow == Overflow::Excluded || most.is_some() {
                     let settled = sure.len();
-                    // The same attempt would refute the others again.
-                    if sifted.is_none() || overflow == Overflow::Excluded || most.is_some() {
-                        sure.append(&mut rest);
+                    self.unrefuted(&mut rest)?;
+                    sure.append(&mut rest);
+                    if mail {
                         self.sift(&mut sure, overflow, settled)?;
                     }
-                    pool = sure;
+                }
+                pool = sure;
+                if mail {
                     firm = pool.len();
                 }
                 pool.extend(more);
