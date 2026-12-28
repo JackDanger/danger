@@ -139,7 +139,7 @@ fn a_break_that_no_process_can_see_is_left_out_and_an_open_one_is_not_called_not
     let unread = "shared turn: u8 = 0;\nproc only { store turn = 0; }\nexpect [] => pass;\n";
     let (code, text) = suite.audit(unread, &[]);
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("0 noticed, 0 unnoticed, ") && text.contains("1 make no difference"), "{text}");
+    assert!(text.contains("0 noticed, 0 unnoticed, ") && text.contains("2 make no difference"), "{text}");
     let endless = "shared n: u64 = 0;\nproc p { loop { if load n >= 9 { break; } fetch n += 1; } }\nproc q { cas n: 3 => 3; }\ninvariant small: n <= 9;\nexpect [] => pass;\n";
     let (code, text) = suite.audit(endless, &["--max-states", "5"]);
     assert_eq!(code, 2, "{text}");
@@ -152,9 +152,9 @@ fn danger_test_says_when_claims_are_weak_and_stays_quiet_when_they_are_not() {
     let (_, _) = suite.audit(&format!("{COUNTER}expect [] => pass;\n"), &[]);
     let (code, text) = suite.run(&["test", "m.dg"]);
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("weak claims: 2 of 2 ways to break this program go unnoticed") && text.contains("next: run `danger audit m.dg`"), "{text}");
+    assert!(text.contains("weak claims: 2 of 3 ways to break this program go unnoticed") && text.contains("next: run `danger audit m.dg`"), "{text}");
     let (_, text) = suite.run(&["test", "m.dg", "--json"]);
-    assert!(text.contains("\"audit\":{\"outcome\":\"weak\",\"breaks\":2,\"unnoticed\":[\"break_worker_split_count\",\"break_worker_drop_count\"]"), "{text}");
+    assert!(text.contains("\"audit\":{\"outcome\":\"weak\",\"breaks\":3,\"unnoticed\":[\"break_worker_split_count\",\"break_worker_drop_count\"]"), "{text}");
     std::fs::write(suite.0.join("m.dg"), format!("{COUNTER}{EXACT}expect [] => pass;\n")).unwrap();
     let (code, text) = suite.run(&["test", "m.dg"]);
     assert_eq!(code, 0, "{text}");
@@ -453,4 +453,37 @@ fn three_of_many_processes_that_never_knew_this_together_show_the_break() {
     for k in 0..3 {
         assert!(text.contains(&format!("a[{k}].won = true")), "{text}");
     }
+}
+
+/// The model with the operation at the start of `line` made `relaxed`.
+fn relaxed(model: &str, line: usize) -> String {
+    let weaken = |text: &str| {
+        let word = ["load", "store", "fetch", "cas", "swap"].into_iter().filter_map(|w| Some((text.find(&format!("{w} ")).or(text.find(&format!("{w}@")))?, w))).min().unwrap().1;
+        let (before, after) = text.split_once(word).unwrap();
+        let after = after.strip_prefix('@').map_or(after, |rest| rest.split_once(' ').map_or("", |(_, rest)| rest));
+        format!("{before}{word}@relaxed {}", after.trim_start())
+    };
+    model.lines().enumerate().map(|(k, text)| if k + 1 == line { weaken(text) } else { text.to_string() } + "\n").collect()
+}
+
+#[test]
+fn a_weaker_ordering_is_refused_exactly_where_the_checker_refuses_it() {
+    let suite = Suite::new("relaxed");
+    let handoff = "shared data: u8 = 0;\nshared ready: bool = false;\nshared tries: u8 = 0;\nshared m: Mutex<u8> = 0;\nshared inside: u8 = 0;\nproc p {\n    store data = 1;\n    store ready = true;\n    lock g = m {\n        store inside = 1;\n        *g += 1;\n    }\n}\nproc q {\n    load ready until |r| r;\n    let v = load data;\n    aux { assert!(v == 1); }\n    lock g = m {\n        let i = load inside;\n        *g += i;\n    }\n    cas tries: 0 => 1;\n    fetch tries += 1;\n}\nexpect [] => pass;\n";
+    let array = "shared slot: [u8; 2] = [0; 2];\nshared turn: u8 = 0;\nproc w[i in 0..2] {\n    store slot[i] = 1;\n    cas turn: 0 => i as u8 + 1;\n    let mine = load slot[i];\n    aux { assert!(mine == 1); }\n}\nexpect [] => pass;\n";
+    let mut answers = Vec::new();
+    for model in [handoff, array] {
+        let (_, text) = suite.audit(model, &["--json"]);
+        for part in text.split("{\"id\":\"").filter(|part| part.contains("becomes `relaxed`")) {
+            let id = part.split('"').next().unwrap();
+            let line: usize = part.split("\"line\":").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+            let answer = status(&text, id);
+            std::fs::write(suite.0.join("weak.dg"), relaxed(model, line)).unwrap();
+            let (code, said) = suite.run(&["check", "weak.dg"]);
+            let expected = if answer == "refused" { 3 } else { 0 };
+            assert_eq!(code, expected, "{id} is {answer}, but a check says {said}");
+            answers.push(answer);
+        }
+    }
+    assert_eq!((answers.iter().filter(|a| *a == "refused").count(), answers.len()), (3, 11), "{answers:?}");
 }

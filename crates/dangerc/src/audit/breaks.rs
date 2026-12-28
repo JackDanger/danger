@@ -36,8 +36,8 @@ pub struct Broken {
     /// The breaks that turn around a comparison in a claim, each with the claim's name. An
     /// assertion has none.
     pub claims: Vec<(usize, String)>,
-    /// Operations written with an ordering that could be weakened.
-    pub orderings: usize,
+    /// The breaks that only weaken an ordering, each with the [`site`] of its operation.
+    pub orderings: Vec<(usize, u64)>,
 }
 
 /// A break of the statements `first..=last` of one block.
@@ -62,7 +62,7 @@ struct Cutter<'a> {
     ids: BTreeMap<String, usize>,
     extra: Vec<Hoisted>,
     types: Vec<String>,
-    orderings: usize,
+    orderings: Vec<(usize, u64)>,
 }
 
 /// The program with every break in it, all off. `infos` gains the locals the breaks need. The breaks
@@ -81,7 +81,7 @@ pub fn all(program: &Program, symbols: &Symbols, infos: &mut [ProcInfo], on: &[S
         ids: BTreeMap::new(),
         extra: Vec::new(),
         types: Vec::new(),
-        orderings: 0,
+        orderings: Vec::new(),
     };
     let mut turned = Vec::new();
     let shared: BTreeSet<&str> = symbols.atomics.keys().chain(symbols.mutexes.keys()).chain(symbols.auxes.keys()).map(String::as_str).collect();
@@ -243,6 +243,20 @@ fn comparisons(tokens: &[Token], state: &dyn Fn(&str) -> bool) -> Vec<(usize, St
         Some((at, place, format!("`{}` becomes `{to}`", t.text)))
     };
     tokens.iter().enumerate().filter_map(one).collect()
+}
+
+/// A number for an operation of a process, the same in the original and in what the audit makes of it.
+pub fn site(proc: &str, line: u32, op: &Op) -> u64 {
+    let kind = match op {
+        Op::Load { .. } => "load",
+        Op::Store { .. } => "store",
+        Op::Swap { .. } => "swap",
+        Op::Fetch { .. } => "fetch",
+        Op::Cas { .. } => "cas",
+        Op::Fence | Op::Choose(_) => "",
+    };
+    let text = format!("{proc} {line} {kind} {} {:?}", op.place().map_or(String::new(), shown), op.orderings());
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 pub fn asks(cond: &[Token]) -> bool {
@@ -527,8 +541,11 @@ impl Cutter<'_> {
         let mut cuts = Vec::new();
         let source = source_of(s);
         if let Some(op) = s.op() {
-            self.orderings += op.orderings().iter().filter(|o| **o != Ordering::Relaxed).count().min(1);
             let Some(place) = op.place().cloned() else { return cuts };
+            if op.orderings().iter().any(|o| *o != Ordering::Relaxed) && !self.symbols.havoc.contains(&place.name) {
+                let number = self.new_break("relaxed", &place.name, s.line, format!("`{source}` becomes `relaxed`"));
+                self.orderings.push((number, site(&self.proc, s.line, op)));
+            }
             let (line, name) = (s.line, shown(&place));
             let prim = self.symbols.atomics.get(&place.name).map(|(p, _)| p.clone()).unwrap_or_default();
             let load = |order: Ordering| Op::Load { place: place.clone(), order, until: None };

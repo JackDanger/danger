@@ -52,6 +52,7 @@ Each break stands for a mistake that real concurrent code contains.
 | `bound`, `short` | A comparison is off by one, or a loop ends one round early |
 | `equal`, `either` | `==` and `!=`, or `&&` and `\|\|`, are exchanged in a condition |
 | `arm` | A case of a `match` is taken for the `_` case, or a case or a received message does nothing |
+| `relaxed` | The ordering of an operation becomes `relaxed` |
 | `turned` | A comparison in an invariant, a transition or an `assert!` is turned around. The program stays as it is |
 
 An id is `break_PROCESS_KIND_PLACE`, with a number when there are several. It does not contain a
@@ -118,11 +119,15 @@ The comparison is approximate in these ways:
 
 ## Memory orderings
 
-The audit does not weaken orderings. The local checker explores sequentially consistent runs. It
-refuses a program whose weak accesses race, and a program without such races behaves the same under
-the weaker ordering, so a weakened ordering is never passed in silence there. A model that is
-judged by `--explorer mir`, such as one that relies on acquire and release, is refused by the
-audit, and nothing measures its claims.
+The audit makes each operation `relaxed` that is not, one at a time. The local checker refuses a program
+whose weak accesses race, and one without such races runs as it did before. So the answer is **refused** if
+another process can come to a conflicting operation on the same location at the same time, and the ordering
+matters. Otherwise it is **same**, and the report lists the line as one that could be `relaxed`. The checker may
+still refuse that program if only a message puts the two accesses in order, because it does not follow
+messages.
+
+Neither answer says that a claim would notice a wrong ordering. A model that is judged by `--explorer mir`,
+such as one that relies on acquire and release, is refused by the audit, and nothing measures its claims.
 
 ## Claims and variants
 

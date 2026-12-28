@@ -27,6 +27,7 @@ mod suggest;
 thread_local! {
     static ON: Slot<u32> = const { Slot::new(0) };
     static ASKED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static TOUCHED: RefCell<Vec<Touch>> = const { RefCell::new(Vec::new()) };
     static SAW: RefCell<Vec<Saw>> = const { RefCell::new(Vec::new()) };
     /// The text of each value read on this thread, by its site and hash.
     static TEXTS: RefCell<HashMap<(u64, u64), String>> = RefCell::new(HashMap::new());
@@ -38,6 +39,21 @@ struct Saw {
     site: u64,
     value: u64,
     what: &'static str,
+}
+
+/// An operation on shared state that is a process's next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Touch {
+    location: usize,
+    writes: bool,
+    site: u64,
+}
+
+/// Tells the audit that the running step begins with an operation, also when it cannot go on.
+pub fn touch(location: usize, writes: bool, site: u64) {
+    if ON.with(Slot::get) == 0 {
+        TOUCHED.with(|all| all.borrow_mut().push(Touch { location, writes, site }));
+    }
 }
 
 /// Characters that a report shows of a value that was read.
@@ -169,6 +185,8 @@ pub trait Audited: Model {
     const BREAKS: u32;
     /// For a break of a claim, the claim's name, which is empty for an assertion.
     fn claim(number: u32) -> Option<&'static str>;
+    /// For a break that makes one operation `relaxed`, the site of that.
+    fn weaker(number: u32) -> Option<u64>;
     /// Everything the process can see of itself: where it stands and its locals, but for those that
     /// a loop it is still in will set again.
     /// `None` inside a broken statement, where the original has no such position.
@@ -249,9 +267,27 @@ struct Seen {
     /// wherever it is.
     endless: Option<Reach>,
     possible: Vec<Goal>,
+    /// The sites of the operations that some process came to, and of those that were next at the same
+    /// time as one of another process on the same location, one of the two a write. That is what
+    /// a race is under sequential consistency, where only a weak access can race.
+    touched: HashSet<u64>,
+    raced: HashMap<u64, String>,
 }
 
 impl Seen {
+    /// Notes what each process could do next in one state.
+    fn next(&mut self, all: &[(usize, Touch)], name: impl Fn(usize) -> String) {
+        for (k, (pid, one)) in all.iter().enumerate() {
+            self.touched.insert(one.site);
+            for (other, two) in &all[k + 1..] {
+                if pid != other && one.location == two.location && (one.writes || two.writes) {
+                    self.raced.entry(one.site).or_insert_with(|| name(*other));
+                    self.raced.entry(two.site).or_insert_with(|| name(*pid));
+                }
+            }
+        }
+    }
+
     fn stood(&mut self, all: &[Standing]) {
         for group in groups(all, self.three) {
             self.places.insert(group.places);
@@ -628,6 +664,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
             let outside = at != 0 && !claims.within(&state);
             all.outside.push(outside);
             let first = all.links.len();
+            let mut touches: Vec<(usize, Touch)> = Vec::new();
             for pid in 0..processes {
                 ASKED.with(|a| a.borrow_mut().clear());
                 forget();
@@ -665,6 +702,11 @@ impl<S: Clone + Eq + Hash> Original<S> {
                         all.links.push(Link { to, pid: pid as u8, sender: next.sender, spurious: next.spurious });
                     }
                 }
+                for touch in TOUCHED.with(|all| std::mem::take(&mut *all.borrow_mut())) {
+                    if !touches.contains(&(pid, touch)) {
+                        touches.push((pid, touch));
+                    }
+                }
                 let mut set = ASKED.with(|a| a.borrow().clone());
                 set.sort_unstable();
                 set.dedup();
@@ -676,6 +718,7 @@ impl<S: Clone + Eq + Hash> Original<S> {
                 all.asked.push(set);
                 all.rows.push(all.links.len() as u32);
             }
+            all.seen.next(&touches, M::process_name);
             if first == all.links.len() && !outside {
                 if let Some((claim, why)) = stopped::<M>(&state, processes) {
                     return Err(fail(claim, why));
@@ -707,6 +750,17 @@ impl<S: Clone + Eq + Hash> Original<S> {
             all.seen.endless = Some(Reach::of::<M>(all.states.iter(), processes));
         }
         Ok(all)
+    }
+
+    /// What the checker says of the program with the operation at `site` made `relaxed`: it refuses it
+    /// if that races, and a program without a race runs as before.
+    fn relaxed(&self, site: u64) -> Answer<S> {
+        match self.seen.raced.get(&site) {
+            Some(other) => Answer::Refused(format!("it then races with an access by {other}")),
+            None if !self.complete() => Answer::Undecided(TOO_MANY.into()),
+            None if self.seen.touched.contains(&site) => Answer::Same,
+            None => Answer::Unreached,
+        }
     }
 
     /// Whether the claim of that name, which a break has changed, still holds.
@@ -1727,6 +1781,10 @@ where
     let numbers: Vec<u32> = options.only.clone().unwrap_or_else(|| (1..=M::BREAKS).collect());
     let answers = in_parallel(numbers.len(), || Claims::of::<M>(), |claims, k| {
         ON.with(|on| on.set(numbers[k]));
+        if let Some(site) = M::weaker(numbers[k]) {
+            ON.with(|on| on.set(0));
+            return original.relaxed(site);
+        }
         let search = Search::<M> {
             original: &original,
             claims,

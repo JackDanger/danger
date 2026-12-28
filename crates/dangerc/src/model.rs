@@ -686,7 +686,23 @@ impl Lowerer<'_> {
         format!(" danger_rt::audit::saw({site}, \"line {line} {}\", {value});", escape_str(what))
     }
 
+    /// Tells an audit where an operation works, whether or not it can go on.
+    fn touch(&self, line: u32, op: &Op) -> String {
+        let Some(place) = op.place().filter(|p| self.audit && self.broken == 0 && !self.havoc(p)) else { return String::new() };
+        let writes = match op {
+            Op::Load { .. } => "false".to_string(),
+            Op::Cas { old, .. } => format!("{} == ({})", place_model(place), render(old)),
+            _ => "true".to_string(),
+        };
+        let site = crate::audit::breaks::site(&self.proc.name, line, op);
+        format!("danger_rt::audit::touch(loc::{}({}), {writes}, {site}); ", place.name, index_of(place))
+    }
+
     fn head_for(&self, line: u32, op: &Op, target: Option<&str>) -> String {
+        format!("{}{}", self.touch(line, op), self.head_of(line, op, target))
+    }
+
+    fn head_of(&self, line: u32, op: &Op, target: Option<&str>) -> String {
         let read = |target: &str, value: &str| match op.place() {
             Some(place) => self.saw(line, &format!("reads `{}`", place.name), target, value),
             None => String::new(),

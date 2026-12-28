@@ -260,8 +260,10 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
             count(audit, Status::Same),
             count(audit, Status::Unreached),
         );
-        if audit.orderings > 0 {
-            println!("Weaker orderings are not tried: {ORDERINGS}.");
+        let free: std::collections::BTreeSet<u32> = audit.findings.iter().filter(|f| f.status == Status::Same && f.made.id.contains("_relaxed_")).map(|f| f.made.line).collect();
+        if !free.is_empty() {
+            let lines: Vec<String> = free.iter().map(u32::to_string).collect();
+            println!("No access races with the one at these lines, so its ordering could be `relaxed`: {}", lines.join(", "));
         }
     }
     if request.verbose {
@@ -269,8 +271,6 @@ fn text(request: &Request, audit: &Audit, outcome: &str) {
     }
     println!("RESULT: {} ({:.2}s)", outcome.to_uppercase(), audit.build_seconds + audit.run_seconds);
 }
-
-const ORDERINGS: &str = "the local checker refuses any program whose weak accesses race, and one without such races runs the same";
 
 fn gap(request: &Request, f: &Finding) {
     println!("  {}  {}:{}: {}\n    {}", f.made.id, request.file.display(), f.made.line, f.made.what, f.detail);
@@ -334,7 +334,7 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         format!("{{\"status\":{},\"claim\":{},\"reason\":{},\"next\":{}}}", quoted(how), quoted(claim), quoted(why), quoted(&format!("run `{}` and fix that first", command(request, audit, "check"))))
     });
     format!(
-        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"stale_acceptances\":{},\"orderings\":{{\"count\":{},\"reason\":{}}},\"seconds\":{:.2}}}",
+        "{{\"version\":1,\"command\":\"audit\",\"file\":{},\"variants\":{},\"model\":{},\"outcome\":\"{outcome}\",\"exit_code\":{code},\"states\":{},\"complete\":{},\"original\":{stopped},\"breaks\":{},\"claims\":{},\"stale_acceptances\":{},\"seconds\":{:.2}}}",
         quoted(&request.file.to_string_lossy()),
         list(audit.variants.iter().map(|v| quoted(v)).collect()),
         text(&audit.model),
@@ -343,8 +343,6 @@ fn json(request: &Request, audit: &Audit, outcome: &str, code: u8) -> String {
         list(findings),
         list(remarks),
         list(audit.stale.iter().map(|(id, line, why)| format!("{{\"id\":{},\"line\":{line},\"reason\":{}}}", quoted(id), quoted(why))).collect()),
-        audit.orderings,
-        quoted(ORDERINGS),
         audit.build_seconds + audit.run_seconds,
     )
 }

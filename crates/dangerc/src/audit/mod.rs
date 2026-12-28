@@ -93,7 +93,6 @@ pub struct Audit {
     pub states: usize,
     /// What stopped the search of the original before its end: `states` or `memory`.
     pub cut: Option<String>,
-    pub orderings: usize,
     pub findings: Vec<Finding>,
     pub suggestions: Vec<Suggestion>,
     /// Claims to try for a break whose suggestion does not stand.
@@ -389,14 +388,13 @@ fn lowered(source: &Source, audit: &mut Audit, claims: &[Suggestion]) -> Result<
     let constraints = program.apply_model(audit.model.as_deref()).map_err(at)?;
     let (symbols, mut infos) = sema::analyze(&program).map_err(at)?;
     let broken = breaks::all(&program, &symbols, &mut infos, &audit.variants, claims.is_empty());
-    audit.orderings = broken.orderings;
     audit.findings = broken
         .breaks
         .iter()
         .map(|made| Finding { made: made.clone(), status: Status::Undecided, detail: String::new(), run: Vec::new(), hint: String::new(), accepted: None })
         .collect();
     let words = lexer::lex(&source.text).map_err(at)?.into_iter().map(|t| t.text).collect();
-    let code = gen::code(&program, &infos, broken.breaks.len(), &broken.claims, &words);
+    let code = gen::code(&program, &infos, &broken, &words);
     crate::model::generated(&broken.program, &symbols, &infos, &constraints, &source.stem, Some(&code)).map_err(at)
 }
 
