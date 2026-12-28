@@ -80,11 +80,9 @@ Where one does not hold yet, the gap is a request below.
 
 ### Checker
 
-- **Every child ends with its `danger`.** A checker follows `danger_rt::lifeline` and stops within
-  milliseconds of its `danger` ending (`crates/dangerc/tests/lifeline.rs`). Z3 under `danger prove`
-  runs on to its `-T:` guard, up to 600 s; the Go backend's checkers run on; on Windows there is no
-  lifeline. Not measured. Done when each ends within a second: a job object on Windows, and the
-  pipe or a small wrapper for Z3 and Go.
+- **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
+  (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
+  on Windows kills a `danger` and sees its checker end within a second.
 - **Judge programs that use `relaxed`.** Both explorers refuse correct code that hands over
   `relaxed` data through a release and acquire pair. Done when the MIR explorer runs `relaxed` as
   the memory model defines it.

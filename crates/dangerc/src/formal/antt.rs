@@ -362,10 +362,7 @@ impl Checker {
             }
         }
         let jobs = antt_jobs().to_string();
-        let output = Command::new(&self.bin)
-            .args(["report", "--declared", "--no-cache", "-j", &jobs])
-            .arg(&src)
-            .output()
+        let output = danger_rt::lifeline::output(Command::new(&self.bin).args(["report", "--declared", "--no-cache", "-j", &jobs]).arg(&src))
             .map_err(|e| format!("failed to run AnTT at {}: {e}", self.bin.display()))?;
         report::check(output, &dir.0, name, files, source)
     }

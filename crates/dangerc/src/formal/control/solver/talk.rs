@@ -69,6 +69,8 @@ struct Process {
     /// None once nothing more will be said.
     input: Option<ChildStdin>,
     lines: Receiver<String>,
+    /// Dropped once the child is reaped.
+    _watched: danger_rt::lifeline::Watched,
 }
 
 impl Drop for Process {
@@ -82,6 +84,7 @@ impl Process {
     fn start(options: &[String]) -> Result<Process, String> {
         let failed = |e| format!("cannot run `z3`: {e}. Install it and put it on PATH");
         let mut child = crate::formal::z3::command().args(options).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(failed)?;
+        let watched = danger_rt::lifeline::watch(&child);
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("the output is piped"));
         let (answers, lines) = channel();
@@ -92,7 +95,7 @@ impl Process {
                 }
             }
         });
-        Ok(Process { child, input, lines })
+        Ok(Process { child, input, lines, _watched: watched })
     }
 }
 

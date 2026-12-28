@@ -1,5 +1,5 @@
 //! A checker ends with the `danger` that started it, however that `danger` ends, and a checker of
-//! another `danger` running beside it goes on.
+//! another `danger` running beside it goes on. So does a program that knows nothing of `danger`.
 
 #![cfg(unix)]
 
@@ -169,4 +169,58 @@ fn a_checker_ends_with_the_danger_that_started_it() {
     signal(second.id(), "TERM");
     let _ = second.wait();
     assert!(ends_within(two, Duration::from_secs(1)));
+}
+
+/// A stand-in for Z3 or the checker for Go: it answers `--version`, and runs for minutes otherwise.
+fn script(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'Z3 version 5.5.0 - 64 bit'; else exec sleep 611; fi\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_solver_and_a_go_checker_end_with_their_danger() {
+    let project = Project::new("others");
+    // The checker for Go is looked for beside `danger`.
+    let danger = project.0.join("danger");
+    fs::copy(env!("CARGO_BIN_EXE_danger"), &danger).unwrap();
+    script(&project.0.join("danger-go-check"));
+    script(&project.0.join("z3"));
+    fs::write(project.0.join("m.dg"), "shared n: u64 = 0;\nproc p[i in 0..2] { fetch n += 1; }\ninvariant small: n <= 2;\n").unwrap();
+    fs::write(project.0.join("m.go"), "package main\n\nfunc main() {}\n").unwrap();
+    for (command, file) in [("prove", "m.dg"), ("check", "m.go")] {
+        for sig in ["KILL", "INT"] {
+            let mut client = Command::new(&danger)
+                .env("DANGER_HOME", project.0.join("runtime"))
+                .env("DANGER_Z3", project.0.join("z3"))
+                .env("DANGER_PROVE_ANSWERS", "off")
+                .env_remove("DANGER_LIFELINE")
+                .current_dir(&project.0)
+                .args([command, file])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let _client = Reap(client.id());
+            let children = |named: &str| -> Vec<u32> {
+                processes().into_iter().filter(|(_, parent, _, line)| *parent == client.id() && line.contains(named)).map(|(pid, ..)| pid).collect()
+            };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while children("sleep 611").is_empty() {
+                assert!(Instant::now() < deadline, "`danger {command} {file}` started nothing");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let (started, guard) = (children("sleep 611"), children(danger.to_str().unwrap()));
+            let _reap: Vec<Reap> = started.iter().chain(&guard).map(|&pid| Reap(pid)).collect();
+            // A Ctrl-C goes to the guard as well.
+            guard.iter().filter(|_| sig == "INT").for_each(|&pid| signal(pid, sig));
+            signal(client.id(), sig);
+            let _ = client.wait();
+            for pid in started.into_iter().chain(guard) {
+                assert!(ends_within(pid, Duration::from_secs(1)), "`danger {command} {file}` got SIG{sig}, and {pid} runs on");
+            }
+        }
+    }
 }

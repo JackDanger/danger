@@ -9,6 +9,17 @@
 //! [`VAR`] holds `FD:DEV:INODE`. A checker follows the descriptor only if it is still that pipe, so
 //! a program in between that closed it and opened something else at the same number is never
 //! mistaken for the pipe.
+//!
+//! Z3 and the checker for Go know nothing of the pipe. For them `danger` starts a second copy of
+//! itself, the guard, at the first call of [`watch`], and tells it through its standard input which
+//! children run. That input ends with `danger` too, and the guard then kills those that are left. A
+//! child is missed only if `danger` is killed in the microseconds between starting and naming it.
+//!
+//! On Windows `danger` puts itself into a job object that ends with its last handle, which only
+//! `danger` has. All that it starts is in the job, so [`follow`] and [`watch`] have nothing to do.
+
+use std::io;
+use std::process::{Child, Command, ExitStatus, Output};
 
 /// The environment variable that names the pipe.
 pub const VAR: &str = "DANGER_LIFELINE";
@@ -41,10 +52,166 @@ pub fn hold() {
     let _ = reader.into_raw_fd();
     let _ = writer.into_raw_fd();
     std::env::set_var(VAR, format!("{fd}:{}:{}", meta.dev(), meta.ino()));
+    let _ = guard::HELD.set(());
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn hold() {
+    job::enter();
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn hold() {}
+
+/// Makes this process the guard if `danger` started it as one, and does not return then. Call it
+/// first in `danger`'s `main`.
+pub fn stand_guard() {
+    #[cfg(unix)]
+    if std::env::var_os(guard::VAR).is_some() {
+        guard::stand();
+    }
+}
+
+/// Has `child` killed when this process ends, until the value is dropped. Does nothing in a process
+/// that never called [`hold`].
+#[must_use]
+pub fn watch(child: &Child) -> Watched {
+    #[cfg(unix)]
+    guard::tell('+', child.id());
+    Watched(child.id())
+}
+
+pub struct Watched(u32);
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        guard::tell('-', self.0);
+        #[cfg(not(unix))]
+        let _ = self.0;
+    }
+}
+
+/// [`Command::status`] for a child that must end with this process.
+pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
+    let mut child = command.spawn()?;
+    let _watched = watch(&child);
+    child.wait()
+}
+
+/// [`Command::output`] for a child that must end with this process.
+pub fn output(command: &mut Command) -> io::Result<Output> {
+    use std::process::Stdio;
+    let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let _watched = watch(&child);
+    child.wait_with_output()
+}
+
+#[cfg(unix)]
+mod guard {
+    use std::io::{BufRead, Write};
+    use std::process::{ChildStdin, Command, Stdio};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    pub const VAR: &str = "DANGER_GUARD";
+
+    /// Set in a `danger` process alone, since only that program can stand guard.
+    pub static HELD: OnceLock<()> = OnceLock::new();
+
+    pub fn tell(sign: char, pid: u32) {
+        static GUARD: OnceLock<Option<Mutex<ChildStdin>>> = OnceLock::new();
+        if HELD.get().is_none() {
+            return;
+        }
+        if let Some(input) = GUARD.get_or_init(start) {
+            let mut input = input.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = input.write_all(format!("{sign}{pid}\n").as_bytes());
+        }
+    }
+
+    fn start() -> Option<Mutex<ChildStdin>> {
+        let mut command = Command::new(std::env::current_exe().ok()?);
+        command.env(VAR, "1").env_remove(super::VAR).current_dir("/");
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+        child.stdin.take().map(Mutex::new)
+    }
+
+    pub fn stand() -> ! {
+        // SAFETY: SIG_IGN is 1 and SIGKILL is 9, and SIGHUP, SIGINT, SIGQUIT and SIGTERM have these
+        // numbers, on every Unix. A Ctrl-C reaches the guard too, which must outlive `danger`.
+        unsafe {
+            [1, 2, 3, 15].into_iter().for_each(|number| {
+                signal(number, 1);
+            });
+        }
+        let mut watched: Vec<i32> = Vec::new();
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let Some(pid) = line.get(1..).and_then(|pid| pid.parse().ok()).filter(|&pid| pid > 1) else { continue };
+            watched.retain(|&other| other != pid);
+            if line.starts_with('+') {
+                watched.push(pid);
+            }
+        }
+        for pid in watched {
+            // SAFETY: each is a child that `danger` had not seen the end of.
+            unsafe { kill(pid, 9) };
+        }
+        std::process::exit(0)
+    }
+
+    extern "C" {
+        fn signal(number: i32, handler: usize) -> usize;
+        fn kill(pid: i32, number: i32) -> i32;
+    }
+}
+
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        least_memory: usize,
+        most_memory: usize,
+        processes: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+        transfers: [u64; 6],
+        process_memory: usize,
+        job_memory: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const EXTENDED_LIMITS: i32 = 9;
+
+    pub fn enter() {
+        let limits = Limits { flags: KILL_ON_JOB_CLOSE, ..Limits::default() };
+        // SAFETY: the calls get a job that this process just made and a structure of the size they
+        // are told. The handle is never closed, so it closes when this process ends.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() && SetInformationJobObject(job, EXTENDED_LIMITS, (&raw const limits).cast(), size_of::<Limits>() as u32) != 0 {
+                AssignProcessToJobObject(job, GetCurrentProcess());
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, limits: *const c_void, size: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+}
 
 /// Exits this process when the `danger` that started it ends. Does nothing without [`VAR`], or
 /// when it names a descriptor that is no longer the pipe.

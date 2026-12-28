@@ -898,10 +898,7 @@ fn drive_go_file(cmd: &str, file: &Path, args: &[OsString]) -> Result<ExitCode, 
                 i += 1;
             }
             let checker = ensure_go_checker(verbose)?;
-            let status = Command::new(&checker)
-                .args(&checker_args)
-                .arg(file)
-                .status()
+            let status = danger_rt::lifeline::status(Command::new(&checker).args(&checker_args).arg(file))
                 .map_err(|e| format!("cannot run {}: {e}", checker.display()))?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
@@ -1019,10 +1016,7 @@ fn drive_go_dir(cmd: &str, dir: &Path, args: &[OsString]) -> Result<ExitCode, St
                 i += 1;
             }
             let checker = ensure_go_checker(verbose)?;
-            let status = Command::new(&checker)
-                .args(&checker_args)
-                .arg(&abs_dir)
-                .status()
+            let status = danger_rt::lifeline::status(Command::new(&checker).args(&checker_args).arg(&abs_dir))
                 .map_err(|e| format!("cannot run {}: {e}", checker.display()))?;
             Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
         }
@@ -1411,10 +1405,7 @@ fn drive_go_module(
             };
 
             if !run_dg {
-                let status = Command::new(&checker)
-                    .args(&checker_args)
-                    .arg(&target_dir)
-                    .status()
+                let status = danger_rt::lifeline::status(Command::new(&checker).args(&checker_args).arg(&target_dir))
                     .map_err(|e| format!("cannot run {}: {e}", checker.display()))?;
                 return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
             }
@@ -1448,10 +1439,7 @@ fn drive_go_module(
                 max_states.as_deref(),
             )?;
             println!("\nChecking Go packages:");
-            let go_status = Command::new(&checker)
-                .args(&checker_args)
-                .arg(&target_dir)
-                .status()
+            let go_status = danger_rt::lifeline::status(Command::new(&checker).args(&checker_args).arg(&target_dir))
                 .map_err(|e| format!("cannot run {}: {e}", checker.display()))?;
             let go_code = go_status.code().unwrap_or(1) as u8;
             if dg_status == CheckStatus::Pass || go_code == 1 {
@@ -1647,10 +1635,7 @@ fn run_mixed_go_check_json(
         ));
     }
 
-    let go_out = Command::new(checker)
-        .args(checker_args)
-        .arg(target_dir)
-        .output()
+    let go_out = danger_rt::lifeline::output(Command::new(checker).args(checker_args).arg(target_dir))
         .map_err(|e| format!("cannot run {}: {e}", checker.display()))?;
     // Exit 2 can mean either a state cutoff or a checker error.
     let stdout = String::from_utf8_lossy(&go_out.stdout);

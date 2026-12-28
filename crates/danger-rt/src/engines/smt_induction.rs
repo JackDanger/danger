@@ -161,6 +161,7 @@ fn run_batch(obligations: usize, script: &str) -> Option<Vec<SmtResult>> {
     else {
         return None;
     };
+    let _watched = crate::lifeline::watch(&child);
     let mut input = child.stdin.take().expect("piped z3 stdin");
     let output = std::thread::scope(|scope| {
         let writer = scope.spawn(move || input.write_all(script.as_bytes()));
@@ -290,6 +291,7 @@ pub fn run_z3(smt: &str) -> SmtResult {
     else {
         return SmtResult::Unavailable;
     };
+    let _watched = crate::lifeline::watch(&child);
     let mut input = child.stdin.take().expect("piped z3 stdin");
     // Drain both streams while writing, even if Z3 rejects a large script.
     let output = std::thread::scope(|scope| {

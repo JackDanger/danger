@@ -288,6 +288,7 @@ fn stop_with_the_reader() {
 }
 
 fn main() -> ExitCode {
+    danger_rt::lifeline::stand_guard();
     stop_with_the_reader();
     // Every checker this run starts ends when it does (danger_rt::lifeline).
     danger_rt::lifeline::hold();
