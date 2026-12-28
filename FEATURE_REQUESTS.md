@@ -77,12 +77,15 @@ Where one does not hold yet, the gap is a request below.
 - **Finish RISC-V.** `--target riscv64` builds with the LLVM back end and has run only under `qemu`. It has no
   verdict, no unwinding, no foreign code and no stack probes, and nobody has checked its fences against the
   memory model. `docs/new-target.md` has the list. Done when its table has no gap for RISC-V.
-- **Emit NEON instructions for the aarch64 intrinsics.** `library/core/src/arch/aarch64.rt` answers 42
-  NEON intrinsics (the `vaddvq`/`vaddw`/pairwise/widen/`vtbl`/`uzp`/`zip`/`rev`/`tst`/`bsl` ones that
-  `httparse`, `simd-adler32` and `vsimd` reach for) as lane arithmetic over the portable `simd_*`
+- **Emit NEON instructions for the aarch64 intrinsics.** `library/core/src/arch/aarch64.rt` answers the
+  NEON intrinsics that `httparse`, `simd-adler32` and `vsimd` reach for (lane-wise add/sub/compare,
+  min/max both by lane and across the vector, saturating add/sub, widen, the pairwise `v*` family,
+  `vtbl2`/`vqtbl2` lookups, `vuzp`/`vzip` in their 64- and 128-bit forms, `vld1q_dup`, the `x2`
+  pair loads and stores, and the rev/hadd/tst/bsl ones) as bodies over the portable `simd_*`
   operations, which the back end lowers opcode by opcode. `interface` passes with
-  `--target aarch64-linux`. Done when each body maps to its instruction (or a small family), checked
-  by comparing `qemu-aarch64` runs of `bench/` and the same program through the LLVM back end.
+  `--target aarch64-linux`, and the workspace reach got past `vsimd` once the pair types landed.
+  Done when each body maps to its instruction (or a small family), checked by comparing
+  `qemu-aarch64` runs of `bench/` and the same program through the LLVM back end.
 
 ### Checker
 
