@@ -93,8 +93,9 @@ On top of the x86-64 LLVM list, an AArch64 verdict trusts:
   access, and an access that no read reaches through `addr`, `data` or `ctrl` happens whatever the
   read returned ([proof-track.md](proof-track.md)). The `seq_cst`-as-`volatile` obligation, open on
   both targets.
-- **Evidence from qemu only:** `qemu-aarch64` runs threads with x86-64's ordering, so no test has
-  yet exercised AArch64's weaker ordering on hardware.
+- **Tests of the ordering on hardware.** `scripts/arm-hardware.sh` runs on GitHub's ARM machines
+  (Neoverse), where plain accesses show the reordering and no build shows one that its orderings forbid. That is
+  evidence and no proof. Every other AArch64 test runs under `qemu-aarch64`, which orders memory as x86-64 does.
 
 The standalone and Cargo verdict scripts check for the AArch64 runtime converters before linking.
 Standalone LLVM verdict records include the target in their keys and provenance.

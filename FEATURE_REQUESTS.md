@@ -69,8 +69,10 @@ Where one does not hold yet, the gap is a request below.
   the source nests, so a deep enough source ends the compiler for lack of stack. They are the last lines of
   `compiler/cli/tests/recursion/arm64.txt`, and `library.txt` lacks them. Done when each is a loop or has a
   limit that an error names, and `tools/stack-depth` passes for x86-64 again.
-- **Run on real ARM hardware.** AArch64 output has run only under `qemu`, which orders memory as
-  x86-64 does, so no test has seen ARM's weaker ordering (`docs/power.md`).
+- **Run every test program on the ARM64 back end.** Nothing runs `rattle/rattle/tests` there. Upcasting a trait
+  object recurses until the stack ends (`tests/dialect/upcasts`), `TypeId` and `type_name` give a stand-in
+  (`dyn_ids`, `type_names`), and `boxed_number`, `objects`, `unions` and `first_programs/bank` do not compile.
+  Done when a script compares each program with its `expected.txt` under `qemu-aarch64` and all agree.
 - **More targets.** Only x86-64 and AArch64 are supported. Name what a new target must supply, then
   add RISC-V as the test of that list.
 

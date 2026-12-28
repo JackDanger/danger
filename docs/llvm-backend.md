@@ -594,8 +594,11 @@ when Rattle's build fails too. An interpreter that runs out of steps or time cou
 
 **qemu cannot test memory ordering.** `qemu-aarch64` runs a guest's threads with the host's
 x86-64 ordering, which is stronger than AArch64's, so a missing `dmb` or a plain `ldr` in place
-of an `ldar` passes under it. The AArch64 lane checks values and control flow only. Ordering on
-AArch64 rests on the mapping table under "Atomics" until the tests run on real hardware.
+of an `ldar` passes under it. The AArch64 lane checks values and control flow only. qemu also
+drops the order between an `stlr` and a later `ldar` of another address, which AArch64 keeps. Ordering on
+AArch64 rests on the mapping table under "Atomics" and on `scripts/arm-hardware.sh`, which `backends.yml` runs
+daily on an ARM machine: `tests/litmus/ordering.rs` fails there if a forbidden outcome shows, or if its
+controls, which race plain accesses, show none.
 
 | Program | Covers |
 |---|---|
@@ -794,7 +797,7 @@ proved.
 | `runtime.c` | ~600 lines of C | syscalls, threads and their teardown, futex, TLS, guard pages and the overflow handler, `fmod`, bit operations and SHA-256 steps, outside `logic/semantics` |
 | `runtime/compiler-rt/` | ~2,000 lines of C | LLVM's own 128-bit division and float-conversion builtins, unchanged |
 | `library.sh` | ~80 lines of Bash | builds the release standard library with the steps Bazel runs, without debug assertions |
-| `qemu-aarch64` | | AArch64 evidence so far comes from emulation, not hardware |
+| `qemu-aarch64` | | AArch64 values and control flow are tested under emulation; only `scripts/arm-hardware.sh` runs on hardware |
 | kernel syscall tables | | `system_calls.rs` is generated from the host's headers |
 
 The layout port is the riskiest piece: a mismatch would corrupt data silently. The differential
