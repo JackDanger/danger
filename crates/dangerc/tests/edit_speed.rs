@@ -1,0 +1,333 @@
+//! Holds an edit of a large package, in Rust or with `.dg` modules, to the time that Danger promises.
+//!
+//! It needs a Rattle toolchain and a quiet machine, so it runs only when asked:
+//! `cargo test --release --test edit_speed -- --ignored --nocapture`.
+
+#[path = "support/start.rs"]
+mod start;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// From starting `danger fast` to its end.
+const PROMISED: Duration = Duration::from_millis(100);
+const EDITS: u32 = 15;
+
+const RUST: &str = r#"//! One of many modules that are alike.
+
+use std::collections::HashMap;
+
+macro_rules! doubled {
+    ($e:expr) => {
+        $e.wrapping_add($e)
+    };
+}
+
+const fn table() -> [u32; 256] {
+    let (mut all, mut i) = ([0u32; 256], 0);
+    while i < 256 {
+        let (mut c, mut k) = (i as u32 ^ @N@, 0);
+        while k < 8 {
+            c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        all[i] = c;
+        i += 1;
+    }
+    all
+}
+
+pub static TABLE: [u32; 256] = table();
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    Empty,
+    Circle { radius: u32 },
+    Boxed(Box<Shape>, u32),
+}
+
+#[derive(Debug)]
+pub struct Store<T> {
+    items: Vec<T>,
+    names: HashMap<String, usize>,
+}
+
+pub trait Measure {
+    fn size(&self) -> u64;
+    fn larger(&self, other: &Self) -> bool {
+        self.size() > other.size()
+    }
+}
+
+impl Measure for Shape {
+    fn size(&self) -> u64 {
+        match self {
+            Shape::Empty => 0,
+            Shape::Circle { radius } => u64::from(*radius) * 3,
+            Shape::Boxed(inner, extra) => inner.size() + u64::from(*extra),
+        }
+    }
+}
+
+impl<T: Measure + Clone> Store<T> {
+    pub fn new() -> Self {
+        Store { items: Vec::new(), names: HashMap::new() }
+    }
+
+    pub fn add(&mut self, name: &str, item: T) -> usize {
+        let at = self.items.len();
+        self.items.push(item);
+        self.names.insert(name.to_string(), at);
+        at
+    }
+
+    pub fn find(&self, name: &str) -> Option<&T> {
+        self.items.get(*self.names.get(name)?)
+    }
+
+    pub fn largest(&self) -> Option<T> {
+        let mut best: Option<&T> = None;
+        for item in &self.items {
+            if best.map_or(true, |found| item.larger(found)) {
+                best = Some(item);
+            }
+        }
+        best.cloned()
+    }
+}
+
+/// An error with where it happened.
+#[derive(Debug)]
+pub enum Failure {
+    Short { at: usize },
+    Mismatch(u32, u32),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Short { at } => write!(f, "the input ends at {at}"),
+            Failure::Mismatch(a, b) => write!(f, "expected {a:08x}, found {b:08x}"),
+        }
+    }
+}
+
+pub fn checksum(bytes: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &byte in bytes {
+        c = TABLE[((c ^ u32::from(byte)) & 0xFF) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+pub fn read_u32(bytes: &[u8], at: usize) -> Result<u32, Failure> {
+    let end = at + 4;
+    if end > bytes.len() {
+        return Err(Failure::Short { at: bytes.len() });
+    }
+    let mut value = 0;
+    for &byte in &bytes[at..end] {
+        value = value << 8 | u32::from(byte);
+    }
+    Ok(value)
+}
+
+pub fn verify(bytes: &[u8], expected: u32) -> Result<(), Failure> {
+    let found = checksum(bytes);
+    if found == expected { Ok(()) } else { Err(Failure::Mismatch(expected, found)) }
+}
+
+pub fn plain(seed: u64) -> u64 {
+    let mut store = Store::new();
+    for i in 0..4u32 {
+        let shape = if i % 2 == 0 { Shape::Circle { radius: i } } else { Shape::Boxed(Box::new(Shape::Empty), i) };
+        store.add(&format!("shape {i}"), shape);
+    }
+    let found = store.largest().map_or(0, |shape| shape.size());
+    doubled!(found).wrapping_mul(31).wrapping_add(seed).wrapping_add(1000)
+}
+
+pub fn nested(bytes: &[u8]) -> u64 {
+    const LIMIT: usize = 16;
+    fn step(sum: u64, byte: u8) -> u64 {
+        sum.rotate_left(5) ^ u64::from(byte)
+    }
+    let mut sum = 2000;
+    for &byte in bytes.iter().take(LIMIT) {
+        sum = step(sum, byte);
+    }
+    sum
+}
+
+pub fn run(seed: u64) -> u64 {
+    let bytes = seed.to_le_bytes();
+    let first = read_u32(&bytes, 0).map_or(0, u64::from);
+    let is_right = verify(&bytes, checksum(&bytes)).is_ok();
+    plain(first).wrapping_add(nested(&bytes)).wrapping_add(u64::from(is_right))
+}
+"#;
+
+const DANGER: &str = r#"// Counts work that some threads hand in and others finish.
+
+variant finish_early;
+param ITEMS: u64 = 2;
+
+shared submitted: u64 = 0;
+shared completed: u64 = 0;
+
+pub fn submit(n: u64) {
+    let mut left = n;
+    while left > 0 {
+        let _ = fetch submitted += 1;
+        left -= 1;
+    }
+}
+
+pub fn complete(n: u64) {
+    let mut left = n;
+    while left > 0 {
+        let cur = load completed;
+        if !finish_early {
+            let _ = load submitted until |s| s > cur;
+        }
+        let _ = fetch completed += 1;
+        left -= 1;
+    }
+}
+
+pub fn run(seed: u64) -> u64 {
+    submit(3);
+    complete(2);
+    let left = load submitted - load completed;
+    left.wrapping_mul(7).wrapping_add(seed).wrapping_add(1000)
+}
+
+invariant conservation: completed <= submitted;
+
+proc Producer {
+    submit(ITEMS);
+}
+
+proc Consumer {
+    complete(ITEMS);
+}
+
+expect [] => pass;
+expect [finish_early] => violates conservation;
+"#;
+
+struct Package {
+    dir: PathBuf,
+}
+
+impl Package {
+    /// The modules in Rust are `m0`, `m1` and so on, and those in Danger `d0`, `d1` and so on.
+    fn new(name: &str, rust: usize, danger: usize) -> Self {
+        let dir = std::env::temp_dir().join(format!("speed-{name}-{}", std::process::id()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")).unwrap();
+        // A crate with a build script is copied before it is built, as most large ones are.
+        fs::write(dir.join("build.rs"), "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n").unwrap();
+        let write = |file: String, text: String| fs::write(dir.join("src").join(file), text).unwrap();
+        let mut names = Vec::new();
+        for n in 0..rust {
+            write(format!("m{n}.rs"), RUST.replace("@N@", &n.to_string()));
+            names.push(format!("m{n}"));
+        }
+        for n in 0..danger {
+            write(format!("d{n}.dg"), DANGER.into());
+            names.push(format!("d{n}"));
+        }
+        let modules: String = names.iter().map(|name| format!("mod {name};\n")).collect();
+        let runs: String = names.iter().map(|name| format!("    {name}::run,\n")).collect();
+        let count = names.len();
+        write(
+            "main.rs".into(),
+            format!("{modules}\nstatic RUNS: [fn(u64) -> u64; {count}] = [\n{runs}];\n\nfn main() {{\n    let mut sum = 1u64;\n    for run in RUNS {{\n        sum = run(sum);\n    }}\n    println!(\"{{sum}}\");\n}}\n"),
+        );
+        Self { dir }
+    }
+
+    fn lines(&self) -> usize {
+        fs::read_dir(self.dir.join("src")).unwrap().flatten().map(|file| fs::read_to_string(file.path()).unwrap().lines().count()).sum()
+    }
+
+    fn danger(&self, args: &[&str]) -> (Duration, String) {
+        let mut command = start::with_toolchain();
+        command.args(args).current_dir(&self.dir).env("DANGER_TARGET_DIR", self.dir.join("t")).env("MIR_CACHE", Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mir"));
+        let started = Instant::now();
+        let out = command.output().unwrap();
+        let taken = started.elapsed();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (taken, String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn build(&self) -> (Duration, String) {
+        let (taken, program) = self.danger(&["fast"]);
+        let out = std::process::Command::new(program.lines().last().unwrap()).output().unwrap();
+        (taken, String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// The middle one of many edits, each of which has to change what the program prints.
+    fn edit(&self, file: &str, old: &str, new: impl Fn(u32) -> String) -> Duration {
+        let path = self.dir.join("src").join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(old).count(), 1, "{old}");
+        let (mut last, mut times) = (self.build().1, Vec::new());
+        for n in 1..=EDITS {
+            fs::write(&path, text.replace(old, &new(n))).unwrap();
+            let (taken, printed) = self.build();
+            assert_ne!(printed, last, "{file}: an edit was missed");
+            last = printed;
+            times.push(taken);
+        }
+        fs::write(&path, &text).unwrap();
+        times.sort();
+        times[times.len() / 2]
+    }
+}
+
+impl Drop for Package {
+    fn drop(&mut self) {
+        let _ = start::with_toolchain().args(["daemon", "stop"]).current_dir(&self.dir).env("DANGER_TARGET_DIR", self.dir.join("t")).output();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+#[ignore = "needs a Rattle toolchain and a quiet machine"]
+fn an_edit_of_a_large_package_is_quick() {
+    let mut slow = Vec::new();
+    let rust = Package::new("large", 600, 0);
+    let danger = Package::new("mixed", 200, 100);
+    for (package, name, edits) in [
+        (
+            &rust,
+            "Rust",
+            &[
+                ("a function", "m300.rs", "wrapping_add(1000)", "wrapping_add(@)"),
+                ("a function with items in its body", "m301.rs", "let mut sum = 2000;", "let mut sum = @;"),
+                ("a function in the root", "main.rs", "let mut sum = 1u64;", "let mut sum = @u64;"),
+            ][..],
+        ),
+        (
+            &danger,
+            "Rust with Danger",
+            &[
+                ("a function in Danger", "d50.dg", "wrapping_add(1000)", "wrapping_add(@)"),
+                ("a function in Rust", "m100.rs", "wrapping_add(1000)", "wrapping_add(@)"),
+            ][..],
+        ),
+    ] {
+        println!("{name}, {} lines: built in {:.1?}", package.lines(), package.build().0);
+        for (what, file, old, new) in edits {
+            let taken = package.edit(file, old, |n| new.replace('@', &(3000 + n).to_string()));
+            println!("  {what}: {taken:.1?}");
+            if taken > PROMISED {
+                slow.push(format!("{name}, {what}: {taken:.1?}"));
+            }
+        }
+    }
+    assert!(slow.is_empty(), "slower than {PROMISED:?}: {slow:#?}");
+}

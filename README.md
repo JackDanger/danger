@@ -5,7 +5,8 @@
 **Danger is Rust with its concurrency checked.** Keep your Cargo or Go project, write the parts that share state as `.dg` models, and `danger check` explores their schedules and shows you the exact one that breaks a rule. `danger build` compiles the same source.
 
 - **Checked:** invariants, deadlocks, progress and refinement, over every schedule of a finite model. `danger check --prove` goes further for simple atomic invariants and proves them for any number of steps.
-- **Fast to iterate:** `danger fast` rebuilds a small program in about 20 ms after an edit.
+- **Fast to iterate:** `danger fast` rebuilds a small program in about 20 ms after an edit, and a
+  package of 90,000 lines in under 100 ms.
 - **Fast to run:** what the model shows is unobservable, the compiler can remove. [Measurements](#native-performance) below.
 - **Proved memory-safe on request:** `danger build --verdict` proves the compiled program safe or fails. Builds without it say `(unproved)`.
 

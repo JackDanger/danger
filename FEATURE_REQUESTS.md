@@ -36,9 +36,13 @@ Where one does not hold yet, the gap is a request below.
 
 ### Fast build
 
-- **Under 100 ms for real projects.** The README's 20 ms rebuild is for a small program. Measure an
-  edit in a large Cargo project, such as gzippy, and in a package with `.dg` modules. Done when a
-  benchmark in CI holds both under 100 ms.
+- **Resolve only what an edit of a constant reaches.** `danger fast` resolves the whole crate again when
+  an edit changes a constant, a `const fn`, an item in a function's body, or a function whose own macro
+  writes items. In gzippy that takes about 150 ms, against 20 ms for other edits. Done when
+  `tests/edit_speed.rs` holds such an edit to 100 ms.
+- **Search less below a function with many callees.** The fast back end decides what to inline by
+  searching all that a function reaches. A `main` that calls 24 functions, each of which calls 25 more,
+  takes about 170 ms to make again after any edit below it. Done when that takes under 50 ms.
 - **A `.dg` edit in under 50 ms.** On a small model `check` and `run` take about 0.1 s after an edit. Of
   that 40 ms is `rustc` reading the generated Rust, and the rest its code generation and the linker. Generate
   less Rust, link faster, or build with the fast back end.
