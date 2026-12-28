@@ -676,7 +676,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         package: "ndarray",
         markers: &[
             "+ DimMax<<Self as Dimension>::Smaller, Output = Self>",
-            "impl<'a, A, Slice: ?Sized> From<&'a Slice>",
             "Some(sum / aview0(&axis_length))",
             "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
         ],
@@ -684,18 +683,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "Some(sum / aview0(&axis_length))",
                 "Some(sum.mapv_into(|v| v / axis_length.clone()))",
-            ),
-            (
-                "impl<'a, A, Slice: ?Sized> From<&'a Slice> for ArrayView<'a, A, Ix1>\nwhere Slice: AsRef<[A]>\n{\n    /// Create a one-dimensional read-only array view of the data in `slice`.\n    ///\n    /// **Panics** if the slice length is greater than `isize::MAX`.\n    fn from(slice: &'a Slice) -> Self\n    {\n        aview1(slice.as_ref())\n    }\n}",
-                "impl<'a, A> From<&'a [A]> for ArrayView<'a, A, Ix1> {\n    fn from(slice: &'a [A]) -> Self { aview1(slice) }\n}\nimpl<'a, A> From<&'a Vec<A>> for ArrayView<'a, A, Ix1> {\n    fn from(slice: &'a Vec<A>) -> Self { aview1(slice.as_slice()) }\n}\nimpl<'a, A, const N: usize> From<&'a [A; N]> for ArrayView<'a, A, Ix1> {\n    fn from(slice: &'a [A; N]) -> Self { aview1(slice.as_slice()) }\n}",
-            ),
-            (
-                "impl<'a, A, Slice: ?Sized> From<&'a mut Slice> for ArrayViewMut<'a, A, Ix1>\nwhere Slice: AsMut<[A]>\n{\n    /// Create a one-dimensional read-write array view of the data in `slice`.\n    ///\n    /// **Panics** if the slice length is greater than `isize::MAX`.\n    fn from(slice: &'a mut Slice) -> Self\n    {\n        let xs = slice.as_mut();\n        if mem::size_of::<A>() == 0 {\n            assert!(\n                xs.len() <= isize::MAX as usize,\n                \"Slice length must fit in `isize`.\",\n            );\n        }\n        unsafe { Self::from_shape_ptr(xs.len(), xs.as_mut_ptr()) }\n    }\n}",
-                "impl<'a, A> From<&'a mut [A]> for ArrayViewMut<'a, A, Ix1> {\n    fn from(xs: &'a mut [A]) -> Self {\n        if mem::size_of::<A>() == 0 {\n            assert!(xs.len() <= isize::MAX as usize, \"Slice length must fit in `isize`.\");\n        }\n        unsafe { Self::from_shape_ptr(xs.len(), xs.as_mut_ptr()) }\n    }\n}\nimpl<'a, A> From<&'a mut Vec<A>> for ArrayViewMut<'a, A, Ix1> {\n    fn from(slice: &'a mut Vec<A>) -> Self { Self::from(slice.as_mut_slice()) }\n}\nimpl<'a, A, const N: usize> From<&'a mut [A; N]> for ArrayViewMut<'a, A, Ix1> {\n    fn from(slice: &'a mut [A; N]) -> Self { Self::from(slice.as_mut_slice()) }\n}",
-            ),
-            (
-                "impl<'a, A, Slice: ?Sized> From<&'a Slice> for CowArray<'a, A, Ix1>\nwhere Slice: AsRef<[A]>\n{\n    /// Create a one-dimensional clone-on-write view of the data in `slice`.\n    ///\n    /// **Panics** if the slice length is greater than [`isize::MAX`].\n    ///\n    /// ```\n    /// use ndarray::{array, CowArray};\n    ///\n    /// let array = CowArray::from(&[1., 2., 3., 4.]);\n    /// assert!(array.is_view());\n    /// assert_eq!(array, array![1., 2., 3., 4.]);\n    /// ```\n    fn from(slice: &'a Slice) -> Self\n    {\n        Self::from(ArrayView1::from(slice))\n    }\n}",
-                "impl<'a, A> From<&'a [A]> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a [A]) -> Self { Self::from(ArrayView1::<A>::from(slice)) }\n}\nimpl<'a, A> From<&'a Vec<A>> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a Vec<A>) -> Self { Self::from(ArrayView1::<A>::from(slice.as_slice())) }\n}\nimpl<'a, A, const N: usize> From<&'a [A; N]> for CowArray<'a, A, Ix1> {\n    fn from(slice: &'a [A; N]) -> Self { Self::from(ArrayView1::<A>::from(slice.as_slice())) }\n}",
             ),
             (
                 "    + DimMax<Ix0, Output = Self>\n    + DimMax<Self, Output = Self>\n    + DimMax<IxDyn, Output = IxDyn>\n    + DimMax<<Self as Dimension>::Smaller, Output = Self>\n    + DimMax<<Self as Dimension>::Larger, Output = <Self as Dimension>::Larger>\n    + DimAdd<Self>\n    + DimAdd<<Self as Dimension>::Smaller>\n    + DimAdd<<Self as Dimension>::Larger>\n    + DimAdd<Ix0, Output = Self>\n    + DimAdd<Ix1, Output = <Self as Dimension>::Larger>\n    + DimAdd<IxDyn, Output = IxDyn>",

@@ -371,14 +371,20 @@ impl<'a, 's> Collector<'a, 's> {
                     foreign: None,
                 });
                 if (self.extension == Extension::Rs || self.is_rs_root)
-                    && let Some(param_name) = unsized_ref_param(it)
+                    && let Some((param_name, elem_param)) = unsized_ref_param(it)
                 {
-                    for twin in [UnsizedTwin::Str, UnsizedTwin::Slice] {
+                    let twins: &[UnsizedTwin] = if elem_param.is_some() {
+                        &[UnsizedTwin::Slice]
+                    } else {
+                        &[UnsizedTwin::Str, UnsizedTwin::Slice]
+                    };
+                    for &twin in twins {
                         let twin_path = self.fresh_path(module, &impl_name(it));
                         self.found.unsized_twins.push((
                             twin_path.id(),
                             param_name.to_string(),
                             twin,
+                            elem_param.map(str::to_string),
                         ));
                         self.declare(Declared {
                             item,
@@ -884,7 +890,7 @@ fn namespaces_of(fields: Fields<'_>) -> &'static [Namespace] {
     }
 }
 
-fn unsized_ref_param<'s>(written: syntax::Impl<'s>) -> Option<&'s str> {
+fn unsized_ref_param<'s>(written: syntax::Impl<'s>) -> Option<(&'s str, Option<&'s str>)> {
     let trait_path = written.trait_path()?;
     let (param, found_is_self_ref) = if let syntax::TypeKind::Reference { target, .. } =
         written.self_type().kind()
@@ -919,7 +925,9 @@ fn unsized_ref_param<'s>(written: syntax::Impl<'s>) -> Option<&'s str> {
     };
 
     let mut has_question_sized = false;
+    let mut slice_elem: Option<&'s str> = None;
     let mut found_param = false;
+    let mut param_index = 0usize;
     let generics = written.generics();
     for index in 0..generics.len() {
         let generic = generics.element(index);
@@ -933,7 +941,8 @@ fn unsized_ref_param<'s>(written: syntax::Impl<'s>) -> Option<&'s str> {
             return None;
         }
         found_param = true;
-        if !check_unsized_only_bounds(bounds, &mut has_question_sized) {
+        param_index = index;
+        if !check_unsized_only_bounds(bounds, &mut has_question_sized, &mut slice_elem) {
             return None;
         }
     }
@@ -953,19 +962,34 @@ fn unsized_ref_param<'s>(written: syntax::Impl<'s>) -> Option<&'s str> {
         if let syntax::TypeKind::Path(subj_path) = ty.kind()
             && let Some(ident) = subj_path.as_ident()
             && ident.as_str() == param
-            && !check_unsized_only_bounds(bounds, &mut has_question_sized)
+            && !check_unsized_only_bounds(bounds, &mut has_question_sized, &mut slice_elem)
         {
             return None;
         }
     }
+    if let Some(elem_name) = slice_elem {
+        let mut elem_before_param = false;
+        for index in 0..param_index {
+            let generic = generics.element(index);
+            if matches!(generic.kind(), syntax::GenericKind::Type { .. })
+                && generic.name().as_str() == elem_name
+            {
+                elem_before_param = true;
+                break;
+            }
+        }
+        if !elem_before_param {
+            return None;
+        }
+    }
     if !found_is_self_ref
-        && (!only_ref_in_predicates(written.predicates(), param)
+        && (!only_ref_in_predicates(written.predicates(), param, slice_elem.is_some())
             || members_mention_param(written.members(), param))
     {
         return None;
     }
     if has_question_sized {
-        Some(param)
+        Some((param, slice_elem))
     } else {
         None
     }
@@ -999,8 +1023,26 @@ fn contains_ident(haystack: &str, ident: &str) -> bool {
         return false;
     }
     let mut i = 0;
-    while i + n.len() <= h.len() {
-        if &h[i..i + n.len()] == n {
+    while i < h.len() {
+        if h[i] == b'"' {
+            i += 1;
+            while i < h.len() && h[i] != b'"' {
+                if h[i] == b'\\' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < h.len() && h[i] == b'/' && h[i + 1] == b'/' {
+            while i < h.len() && h[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + n.len() <= h.len() && &h[i..i + n.len()] == n {
             let before_ok = i == 0 || !is_ident_byte(h[i - 1]);
             let after_ok = i + n.len() == h.len() || !is_ident_byte(h[i + n.len()]);
             if before_ok && after_ok {
@@ -1019,10 +1061,19 @@ fn is_ident_byte(b: u8) -> bool {
 fn only_ref_in_predicates(
     predicates: syntax::List<'_, syntax::Predicate<'_>>,
     param: &str,
+    allow_param_subject: bool,
 ) -> bool {
     for index in 0..predicates.len() {
         if let syntax::Predicate::Bounded { subject, bounds, .. } = predicates.element(index) {
-            if let syntax::GenericArgument::Type(ty) = subject
+            let is_bare_param = allow_param_subject
+                && matches!(
+                    subject,
+                    syntax::GenericArgument::Type(ty)
+                        if matches!(ty.kind(), syntax::TypeKind::Path(p)
+                            if p.as_ident().is_some_and(|id| id.as_str() == param))
+                );
+            if !is_bare_param
+                && let syntax::GenericArgument::Type(ty) = subject
                 && !only_ref_in_type(ty, param, false)
             {
                 return false;
@@ -1087,9 +1138,10 @@ fn only_ref_in_path(path: syntax::Path<'_>, param: &str, under_ref: bool) -> boo
     true
 }
 
-fn check_unsized_only_bounds(
-    bounds: syntax::List<'_, syntax::Bound<'_>>,
+fn check_unsized_only_bounds<'s>(
+    bounds: syntax::List<'s, syntax::Bound<'s>>,
     has_question_sized: &mut bool,
+    slice_elem: &mut Option<&'s str>,
 ) -> bool {
     for index in 0..bounds.len() {
         match bounds.element(index) {
@@ -1104,6 +1156,35 @@ fn check_unsized_only_bounds(
                     && segments.element(segments.len() - 1).name().as_str() == "Sized"
                 {
                     *has_question_sized = true;
+                } else {
+                    return false;
+                }
+            }
+            syntax::Bound::Trait {
+                is_optional: false,
+                path,
+                ..
+            } => {
+                let segments = path.segments();
+                if segments.len() > 0
+                    && matches!(
+                        segments.element(segments.len() - 1).name().as_str(),
+                        "AsRef" | "AsMut"
+                    )
+                    && let syntax::SegmentArguments::Angle(args) =
+                        segments.element(segments.len() - 1).arguments()
+                    && args.len() == 1
+                    && let syntax::GenericArgument::Type(arg_ty) = args.element(0)
+                    && let syntax::TypeKind::Slice(elem_ty) = arg_ty.kind()
+                    && let syntax::TypeKind::Path(elem_path) = elem_ty.kind()
+                    && let Some(elem_ident) = elem_path.as_ident()
+                {
+                    if let Some(prev) = *slice_elem
+                        && prev != elem_ident.as_str()
+                    {
+                        return false;
+                    }
+                    *slice_elem = Some(elem_ident.as_str());
                 } else {
                     return false;
                 }
