@@ -1323,6 +1323,54 @@ impl<'w> Eval<'w> {
         Ok(())
     }
 
+    /// What is true of the network where the process in `slot` waits at a `receive` that nothing ends:
+    /// each message to it that waits is one that it defers. The messages are read at `known`.
+    pub fn unanswered(&mut self, slot: usize, defers: &[Tokens], timeout: bool, line: u32, known: &Keys) -> Result<Vec<T>> {
+        if timeout {
+            return Ok(vec![self.terms.bool(false)]);
+        }
+        let world = self.world;
+        let (set, me) = (self.state.slots[slot].set, self.state.slots[slot].index);
+        let zero = self.terms.bv(64, 0);
+        let mut patterns = Vec::new();
+        for defer in defers {
+            patterns.push(message_pattern(defer, line)?);
+        }
+        let mut out = Vec::new();
+        for (family, f) in world.mail.families.iter().enumerate().filter(|(_, f)| f.to == set) {
+            let mut keys = known.get(&group(family)).cloned().unwrap_or_default();
+            let mine: Vec<T> = sorts(world, f).into_iter().map(|s| self.terms.fresh("any message", Sort::Scalar(s))).collect();
+            let kept = keys.len();
+            keys.push(mine);
+            for (n, key) in keys.iter().enumerate() {
+                let mut parts = key[HEADER..].iter().copied();
+                let mut values = Vec::new();
+                for (_, ty) in &f.fields {
+                    values.push(self.unflatten(ty, &mut parts, line)?);
+                }
+                let message = self.message(f, values);
+                let mut deferred = Vec::new();
+                for pattern in &patterns {
+                    deferred.push(self.fits(pattern, &message, &mut BTreeMap::new(), line)?);
+                }
+                let deferred = self.terms.or(&deferred);
+                if n < kept {
+                    let count = self.terms.get(world.mail.map(&self.state, Seen::Waiting, family), key);
+                    let (none, here) = (self.terms.eq(count, zero), self.terms.eq(key[0], me));
+                    let elsewhere = self.terms.not(here);
+                    out.push(self.terms.or(&[elsewhere, none, deferred]));
+                } else if self.terms.as_bool(deferred) == Some(false) {
+                    let total = world.mail.tracked.iter().position(|t| (t.family, t.seen, t.keep.as_slice()) == (family, Seen::Waiting, &[0]));
+                    if let Some(total) = total {
+                        let all = world.mail.read(world, self.terms, &self.state, total, &[me]);
+                        out.push(self.terms.eq(all, zero));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn message(&mut self, f: &Family, values: Vec<Val>) -> Val {
         let name = f.path.split("::").next().unwrap_or_default();
         match f.variant {

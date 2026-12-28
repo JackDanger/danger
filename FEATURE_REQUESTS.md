@@ -194,9 +194,6 @@ Where one does not hold yet, the gap is a request below.
 - **Search for the facts that built-in claims need.** `panic`, `overflow` and `deadlock` are proved
   from fixed guesses and the facts that the declared claims needed, in `formal/control/infer/builtin.rs`.
   Work back from the step that is stuck, as for a declared claim, and save those facts in the `.proof`.
-- **Prove the built-in claims beside messages and sets.** `two_phase_commit.dg` proves its declared claims
-  and leaves `panic`, `overflow` and `deadlock` open, as does any program with a mailbox or with a set as
-  `aux` state. Read each step's sites at every message it can take, and decide when a `receive` can go on.
 - **Prove `leads_to` for every number of processes.** `peterson.dg` settles `no_starvation` by
   search, for the model's values only. Rank the states under weak fairness.
 - **Show more overflows that need billions of steps.** The engine follows one process that repeats a
@@ -220,6 +217,10 @@ Where one does not hold yet, the gap is a request below.
   that `votes.iter().all(|(b, _, a)| *b <= acceptor[*a].promised)`, and that another value voted for at a
   lower ballot can no longer win, survive them, and spends two thirds of the limit there. Done when
   agreement is proved for every number of ballots, and the example has the lemmas.
+- **Prove that `two_phase_commit.dg` neither panics nor gets stuck.** `check --prove` shows that nothing
+  overflows there, and leaves `panic` and `deadlock` to the search. Both rest on who was asked and who was
+  told, which the counters of the coordinator's loops say only until the loop ends. Done when a few
+  lemmas about messages settle both.
 - **Prove what depends on the order of messages.** A proof lets messages in an ordered mailbox
   overtake each other. After `send A; send B` to a default mailbox, `check` settles that B is not
   received first, and `--prove` does not. Done when a proof knows which of two messages from one

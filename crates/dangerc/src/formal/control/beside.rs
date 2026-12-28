@@ -20,6 +20,8 @@ use crate::ast::Program;
 
 /// The share of the budget for these claims.
 const SHARE: u64 = 4;
+/// The same where a program has messages or sets.
+const WIDE: u64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum About {
@@ -119,6 +121,11 @@ impl Answers {
         })
     }
 
+    /// Whether a proof that holds no param but `pinned` shows that nothing overflows.
+    fn rules_out_overflow(&self, pinned: &[String]) -> bool {
+        self.of(Id::Overflow).iter().any(|a| a.proof.as_ref().is_ok_and(|c| c.held.iter().all(|p| pinned.contains(p))))
+    }
+
     fn overflows(&self) -> bool {
         self.of(Id::Overflow).iter().any(|a| a.proof.as_ref().is_err_and(|gap| gap.real))
     }
@@ -165,18 +172,19 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     let mut found = Answers::default();
     let Job { program, selected, budget, .. } = *all.job;
     all.left = budget / SHARE;
-    let partial = || Halt::Failed("the prover reads mailboxes and sets only in part, which can hide a panic, an overflow or a deadlock".into());
-    if program.procs.iter().any(|p| p.mailbox.is_some()) {
-        return Err(partial());
-    }
     let build = |witnesses: bool, terms: &mut Terms| steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &all.offsets, witnesses, asked: &[], most: None, facts: Vec::new() }, terms);
     let meter = Meter::new(all.left / 4, all.guard);
     let mut terms = Terms::default();
     let system = build(false, &mut terms)?;
-    if system.partial() {
-        return Err(partial());
+    if !system.world.sets.derived.is_empty() {
+        return Err(Halt::Failed("the prover reads a set that is computed from the state only in part, which can hide a panic, an overflow or a deadlock".into()));
     }
-    match infer::pumped(&system, terms, &meter) {
+    let partial = system.partial();
+    if partial {
+        all.left = budget / WIDE;
+    }
+    let pumped = if partial { Ok(None) } else { infer::pumped(&system, terms, &meter) };
+    match pumped {
         Ok(Some(gap)) => found.add(vec![Answer { about: About::Every(Id::Overflow), proof: Err(gap), elsewhere: false }]),
         Ok(None) | Err(Halt::Work) => {}
         Err(halt) => return Err(halt),
@@ -199,7 +207,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     }
     let mut last = Err(Halt::Failed(SPENT.into()));
     for (turn, (pinned, overflow)) in plan.into_iter().enumerate() {
-        if found.finished(narrow.is_some() && turn > 1) || (overflow == Overflow::Excluded && found.overflows()) {
+        if found.finished(narrow.is_some() && turn > 1) || (overflow == Overflow::Excluded && (found.overflows() || (partial && found.rules_out_overflow(pinned)))) {
             continue;
         }
         let meter = Meter::new(all.left / 2, all.guard);

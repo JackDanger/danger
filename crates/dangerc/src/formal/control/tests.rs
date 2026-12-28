@@ -1554,18 +1554,41 @@ fn a_walk_says_nothing_of_a_word_it_cannot_follow() {
     }
 }
 
-/// A proof knows a network or a set only at what a step names, so nothing vouches for the rest.
+/// A step is read at every message that it can take, and a `receive` waits only for one that it does not defer.
 #[test]
-fn builtin_claims_stay_open_beside_messages_and_sets() {
+fn builtin_claims_are_settled_beside_messages_and_sets() {
     if !live_z3() {
         return;
     }
-    let sets = "shared n: u8 = 0;\naux seen: BTreeSet<u8> = BTreeSet::new();\nproc p { store n = 1; aux { seen.insert(1); } }\ninvariant small: n <= 1;";
-    for source in [include_str!("../../../../../examples/two_phase_commit.dg"), sets] {
-        for id in ["panic", "overflow", "deadlock"] {
-            let said = settled(source, id);
-            assert!(said.contains("only in part"), "`{id}`: {said}");
+    let sets = |check: &str| {
+        format!(
+            "shared n: u8 = 0;\naux seen: BTreeSet<u8> = BTreeSet::new();\nproc p {{ store n = 1; aux {{ seen.insert(1); }} }}\n\
+             proc q {{ let v = load n; aux {{ {check} }} }}\ninvariant small: n <= 1;\ninvariant one: !seen.contains(&2);"
+        )
+    };
+    let played = |kind: &str, first: &str, takes: &str| {
+        format!(
+            "#[derive(Clone, Copy)]\nenum Msg {{ Ping {{ n: u8 }}, Pong {{ n: u8 }} }}\n\
+             proc a mailbox<Msg>{kind} {{ let mut k: u8 = 0; loop {{ send to b: Msg::Ping {{ n: {first} }}; receive {{ Msg::Pong {{ n }} => {{ assert!(n == k); }} _ => {{ panic!(); }} }} k = (k + 1) % 4; }} }}\n\
+             proc b mailbox<Msg> {{ loop {{ receive {{ {takes} }} }} }}\ninvariant fine: true;"
+        )
+    };
+    let back = "Msg::Ping { n } => { send to a: Msg::Pong { n: n }; } _ => { panic!(); }";
+    let every = ["panic", "overflow", "deadlock"];
+    for source in [sets(""), sets("assert!(!seen.contains(&2));"), played("", "k", back)] {
+        for id in every {
+            assert_eq!(settled(&source, id), "whole", "`{id}`\n{source}");
         }
+    }
+    for (source, id) in [
+        (sets("assert!(!seen.contains(&1));"), "panic"),
+        (sets("assert!(seen.iter().all(|j| *j - 2 < 9));"), "overflow"),
+        (played("", "1", back), "panic"),
+        (played("(lossy)", "k", back), "deadlock"),
+        (played("", "k", "Msg::Pong { .. } => {} defer Msg::Ping { .. };"), "deadlock"),
+        (played("", "k", "Msg::Ping { n } if n == 0 => { send to a: Msg::Pong { n: n }; } Msg::Ping { .. } => {} _ => {}"), "deadlock"),
+    ] {
+        assert_ne!(settled(&source, id), "whole", "`{id}`\n{source}");
     }
 }
 

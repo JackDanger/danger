@@ -41,6 +41,9 @@ use crate::ast::Tokens;
 use crate::lexer::Token;
 use crate::messages::{Asked, How};
 
+/// Up to this many guesses about a program with messages, those that nobody takes for granted are tried
+/// for the built-in claims too.
+const EVERY: usize = 1500;
 const WORKERS: usize = 4;
 /// How many members that one assumption says exist a claim may try as what it asks for.
 const WITNESSES: usize = 8;
@@ -559,12 +562,23 @@ impl Search<'_, '_> {
             }
             Source::Given(facts) => facts.clone(),
             Source::Witnessed(facts, _) => {
-                let mut pool = plain::guesses(&mut self.terms, system, false);
-                pool.extend(builtin::exclusion(system));
-                pool.extend(builtin::witnessed(&mut self.terms, system));
-                pool.retain(|g| builtin::telling(system, g, overflow));
+                let mail = !system.world.mail.families.is_empty();
+                let mut pool = plain::guesses(&mut self.terms, system, mail);
+                if mail && pool.len() > EVERY {
+                    pool.retain(|g| messages::obvious(system, &self.terms, g));
+                }
+                let mut more = builtin::exclusion(system);
+                more.extend(builtin::witnessed(&mut self.terms, system));
+                more.extend(builtin::answered(system));
                 self.walk(FEW, &mut failures)?;
-                self.unrefuted(&mut pool)?;
+                for some in [&mut pool, &mut more] {
+                    some.retain(|g| builtin::telling(system, g, overflow));
+                    self.unrefuted(some)?;
+                }
+                if mail {
+                    self.sift(&mut pool, overflow)?;
+                }
+                pool.extend(more);
                 pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
                 pool
             }
@@ -632,6 +646,17 @@ impl Search<'_, '_> {
         };
         let helpers = pool.into_iter().zip(alive).filter(|(_, alive)| *alive).map(|(fact, _)| fact).collect();
         Ok(Outcome { failures, helpers, open, facts, builtins })
+    }
+
+    /// Keeps the guesses that hold with no claim's help.
+    fn sift(&mut self, pool: &mut Vec<Fact>, overflow: Overflow) -> Result<(), Halt> {
+        let (cases, start) = (self.cases(pool, overflow, true)?, self.start(pool, overflow)?);
+        let covers = messages::covers(pool);
+        let mut alive = vec![true; pool.len()];
+        self.settle(&start, &cases, &mut alive, &covers, &vec![false; self.goals.len()])?;
+        let mut alive = alive.into_iter();
+        pool.retain(|_| alive.next() == Some(true));
+        Ok(())
     }
 
     /// Whether `fact` rules out a single value of a word that counts. The next value would only ask for

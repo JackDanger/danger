@@ -632,34 +632,54 @@ fn right_after_a_release(written: fn(&regions::Program) -> String) {
     assert!(proved * 10 > count && fine * 10 > count && hidden * 20 > count, "too few to mean anything: {proved}, {hidden} of {count}");
 }
 
-/// A proof knows a network only at the messages that a step names, so a panic, an overflow or a
-/// deadlock may hide behind the rest.
+/// A proof knows a set or a network only at the members and messages that it names, so a panic, an
+/// overflow or a deadlock may hide behind the rest. What it says of them must hold in every run.
 #[test]
-fn no_builtin_claim_is_proved_beside_a_mailbox() {
-    let open = |what: &str, source: &str| {
-        let findings = control::findings(&parse(source), 1_000_000);
-        for kind in [Kind::Panic, Kind::Overflow, Kind::Deadlock] {
-            assert!(!findings.iter().filter_map(|f| f.certificate.as_ref()).any(|c| c.kind == kind), "{what}: {kind:?} is proved\n{source}");
-            let why = findings.iter().filter_map(|f| f.subject.as_ref()).find(|s| s.kind == kind);
-            assert!(why.is_some_and(|s| s.reason.contains("only in part") && s.run.is_none()), "{what}: {why:?}\n{source}");
-        }
+fn builtin_claims_hold_beside_sets_and_messages() {
+    let count = setting("DANGER_SOUNDNESS_BESIDE", 18);
+    let first = setting("DANGER_SOUNDNESS_SEED", 4000);
+    let budget = setting("DANGER_SOUNDNESS_BUDGET", 20_000_000);
+    let (mut proved, mut broken) = ([0; 3], [0; 3]);
+    let slot = |kind: Kind| [Kind::Panic, Kind::Overflow, Kind::Deadlock].iter().position(|k| *k == kind);
+    let certificates = |source: &str| {
+        let mut parsed = parse(source);
+        parsed.apply_model(None).unwrap();
+        control::findings(&parsed, budget).into_iter().filter_map(|f| f.certificate).collect::<Vec<_>>()
     };
-    for seed in 1..=40 {
-        open(&format!("messages {seed}"), &messages::Program::random(&mut Rng::new(seed), seed % 2 == 0).source());
-        let telling = telling::Telling::random(&mut Rng::new(seed)).source();
-        if telling.contains("mailbox") {
-            open(&format!("telling {seed}"), &telling);
+    for seed in first..first + count {
+        let mut rng = Rng::new(seed);
+        let mut program = messages::Program::random(&mut rng, seed % 2 == 0);
+        for _ in 0..if seed % 3 == 0 { 0 } else { 12 } {
+            if !program.faults(2_000).1 {
+                break;
+            }
+            program = messages::Program::random(&mut rng, seed % 2 == 0);
+        }
+        let (panics, stuck) = program.faults(20_000);
+        let faults = [panics, false, stuck];
+        let source = program.patient();
+        (0..3).for_each(|k| broken[k] += u64::from(faults[k]));
+        for proof in certificates(&source) {
+            let Some(k) = slot(proof.kind) else { continue };
+            proved[k] += 1;
+            assert!(!faults[k], "messages, seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
+        }
+        let telling = telling::Telling::random(&mut Rng::new(seed));
+        let (Some(here), Some(anywhere)) = (telling.faults(true, 50_000), telling.faults(false, 50_000)) else { continue };
+        let source = telling.source();
+        broken[0] += u64::from(anywhere.0 != telling::Broken::default());
+        broken[1] += u64::from(anywhere.1);
+        for proof in certificates(&source) {
+            let Some(k) = slot(proof.kind) else { continue };
+            let held = proof.params.iter().any(|(_, scope)| *scope != ParamScope::Every);
+            let (panics, overflows) = if held { here } else { anywhere };
+            let faults = [panics.despite(proof.arithmetic != Arithmetic::Wraps), overflows, false];
+            proved[k] += u64::from(k < 2);
+            assert!(!faults[k], "telling, seed {seed}: {proof:?} is proved, and a run breaks it\n{source}");
         }
     }
-    let examples = [
-        ("alternating_bit", include_str!("../../../../examples/alternating_bit.dg")),
-        ("paxos", include_str!("../../../../examples/paxos.dg")),
-        ("termination", include_str!("../../../../examples/termination.dg")),
-        ("two_phase_commit", include_str!("../../../../examples/two_phase_commit.dg")),
-    ];
-    for (name, source) in examples {
-        open(name, source);
-    }
+    println!("built-in claims beside sets and messages: {count} programs of each kind, {proved:?} proved of no panic, no overflow and no deadlock, {broken:?} broken");
+    assert!(proved.iter().all(|n| *n > 0) && broken.iter().all(|n| *n > 0), "too few to mean anything: {proved:?}, {broken:?} of {count}");
 }
 
 /// The programs that `mir_agrees` runs are what `covered` lists, except for claims about messages.

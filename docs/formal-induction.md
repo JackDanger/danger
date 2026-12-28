@@ -301,7 +301,11 @@ What stays open is named in the `given` of the rest.
 State the missing fact as a `lemma` when one of these stays open. A deadlock report shows the state
 in which nothing was shown to step.
 
-The three stay open in a program with mailboxes or with a set as `aux` state.
+Beside mailboxes and sets as `aux` state the engine reads each step at any message that it can take. A
+process that waits at a `receive` can go on when a message to it waits that the `receive` does not
+defer, or when it has an `else` arm. So `deadlock` needs to know who has a message: a lemma such as
+`!sent(Msg::Ask to server) || waiting(Msg::Ask to server) > 0 || server[0].busy` tells it. The three
+stay open beside a set that a claim or a step computes from the rest of the state.
 
 An array of locks has one claim to hold per lock. `lock g = bank[i]` reads `i` once, when it takes the
 lock. The engine names the holder of each lock in an array of up to 8 locks whose length is a literal.

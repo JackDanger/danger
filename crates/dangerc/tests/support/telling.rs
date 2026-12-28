@@ -483,6 +483,14 @@ impl Ghost {
     }
 }
 
+/// Whether all of them run. If not, `ends` learns why.
+fn runs(all: &[Ghost], next: &mut State, v: u64, ends: &mut Vec<Ended>) -> bool {
+    let why = all.iter().try_for_each(|g| g.run(next, v)).err();
+    let ran = why.is_none();
+    ends.extend(why);
+    ran
+}
+
 fn ghosts(all: &[Ghost]) -> String {
     if all.is_empty() {
         return String::new();
@@ -634,7 +642,43 @@ impl Telling {
         Some(broken)
     }
 
+    /// Whether a run panics, up to the first overflow or after it, and whether one overflows, in the code or
+    /// in a claim. The limits are those of [`Self::broken`].
+    #[allow(dead_code)]
+    pub fn faults(&self, pinned: bool, most: usize) -> Option<(Broken, bool)> {
+        let (mut panic, mut overflow) = (Broken::default(), false);
+        let sizes = if pinned || !self.many { 2..=2 } else { 1..=3 };
+        for n in sizes {
+            let start = self.start(n);
+            let mut seen = HashSet::from([start.clone()]);
+            let mut left = VecDeque::from([start]);
+            while let Some(mut state) = left.pop_front() {
+                let mut ends: Vec<Ended> = self.claims.iter().filter_map(|c| c.holds(&mut Env { state: &state, v: 0, bound: Vec::new() }).err()).collect();
+                state.over |= ends.contains(&Ended::Overflow);
+                for next in self.steps(&state, &mut ends) {
+                    if seen.insert(next.clone()) {
+                        left.push_back(next);
+                    }
+                }
+                overflow |= ends.contains(&Ended::Overflow);
+                if ends.contains(&Ended::Panic) {
+                    panic.early |= !state.over;
+                    panic.late |= state.over;
+                }
+                if seen.len() > most {
+                    return None;
+                }
+            }
+        }
+        Some((panic, overflow))
+    }
+
     fn next(&self, state: &State) -> Vec<State> {
+        self.steps(state, &mut Vec::new())
+    }
+
+    /// The states after one step, and in `ends` why the steps that lead to none fail.
+    fn steps(&self, state: &State, ends: &mut Vec<Ended>) -> Vec<State> {
         let mut out = Vec::new();
         for (at, (pc, v)) in state.senders.iter().enumerate() {
             let Some((step, ghost)) = self.steps.get(*pc) else { continue };
@@ -668,7 +712,7 @@ impl Telling {
             }
             for mut next in every {
                 let v = next.senders[at].1;
-                if ghost.iter().all(|g| g.run(&mut next, v).is_ok()) {
+                if runs(ghost, &mut next, v, ends) {
                     out.push(next);
                 }
             }
@@ -691,8 +735,9 @@ impl Telling {
                 };
                 match takes {
                     Ok(false) => continue,
-                    Ok(true) if arm.ghost.iter().all(|g| g.run(&mut next, message.1).is_ok()) => out.push(next.clone()),
-                    _ => {}
+                    Ok(true) if runs(&arm.ghost, &mut next, message.1, ends) => out.push(next.clone()),
+                    Ok(true) => {}
+                    Err(why) => ends.push(why),
                 }
                 break;
             }

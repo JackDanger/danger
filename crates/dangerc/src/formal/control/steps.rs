@@ -73,6 +73,11 @@ pub struct Location<'a> {
 }
 
 impl Location<'_> {
+    /// What a `receive` here leaves for later, and whether it gives up after a time.
+    pub fn receive(&self) -> Option<(&[Tokens], bool)> {
+        if let Head::Receive { defers, timeout } = &self.head { Some((defers, *timeout)) } else { None }
+    }
+
     /// The locks that a process has before it steps from here.
     pub fn holds(&self) -> &[Guard] {
         let taken = self.guards.len() - usize::from(matches!(self.head, Head::Lock { .. }));

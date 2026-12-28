@@ -655,18 +655,46 @@ impl Program {
         }
     }
 
+    /// Whether some run panics, and whether one ends with a process that waits, if none is a daemon. Runs
+    /// that a limit cuts short show neither.
+    #[allow(dead_code)]
+    pub fn faults(&self, limit: usize) -> (bool, bool) {
+        let codes = self.codes();
+        let (mut panics, mut stuck) = (false, false);
+        self.steps(limit, &mut |_, _| true, &mut |s, moves| {
+            stuck |= !moves && s.procs.iter().zip(&codes).any(|(p, code)| p.0 < code.len());
+        }, &mut panics);
+        (panics, stuck)
+    }
+
+    /// The program where a process that waits forever is an error.
+    #[allow(dead_code)]
+    pub fn patient(&self) -> String {
+        self.source().replace(" daemon mailbox", " mailbox")
+    }
+
     /// Visits every state, with its distance from the first, until `visit` says to stop. Returns whether some process panicked, or nothing if a
     /// limit left states out.
     fn explore(&self, limit: usize, visit: &mut dyn FnMut(&State, usize) -> bool) -> Option<bool> {
+        let mut stopped = false;
+        let whole = self.steps(limit, visit, &mut |_, _| {}, &mut stopped);
+        whole.then_some(stopped)
+    }
+
+    /// The same, where `after` hears whether a state has a step, and `stopped` says whether one panics as
+    /// soon as it is known. Returns whether no state was left out.
+    fn steps(&self, limit: usize, visit: &mut dyn FnMut(&State, usize) -> bool, after: &mut dyn FnMut(&State, bool), stopped: &mut bool) -> bool {
         let codes = self.codes();
         let mut seen = HashSet::from([self.first()]);
         let mut open = VecDeque::from([(self.first(), 0)]);
-        let (mut stopped, mut cut) = (false, false);
+        let mut cut = false;
         while let Some((state, depth)) = open.pop_front() {
             if !visit(&state, depth) || seen.len() > limit {
-                return None;
+                return false;
             }
             let mut next = Vec::new();
+            let mut ends = false;
+            let before = std::mem::take(&mut cut);
             for (me, code) in codes.iter().enumerate() {
                 match code.get(state.procs[me].0) {
                     Some(Code::Do(_)) => self.finish(me, code, state.clone(), true, &mut next, &mut cut),
@@ -689,7 +717,7 @@ impl Program {
                                 fits
                             });
                             let Some(arm) = arm else {
-                                stopped = true;
+                                (*stopped, ends) = (true, true);
                                 continue;
                             };
                             if let Some(Stmt::Reply(..)) = arms[arm].body.first() {
@@ -707,9 +735,11 @@ impl Program {
                     _ => {}
                 }
             }
+            after(&state, ends || cut || !next.is_empty());
+            cut |= before;
             open.extend(next.into_iter().filter(|s| seen.insert(s.clone())).map(|s| (s, depth + 1)));
         }
-        (!cut).then_some(stopped)
+        !cut
     }
 
     fn stmts(&self, stmts: &[Stmt], pad: usize, out: &mut String) {

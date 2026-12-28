@@ -6,17 +6,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::super::eval::{Kind, Reading, Site, State, Val};
+use super::super::eval::{Eval, Kind, Reading, Site, State, Val};
+use super::super::mail::{group, Seen};
 use super::super::solver::{Halt, Solver, Verdict};
 use super::super::steps::witness::{count_name, ghostly, inside, size, INDEX};
-use super::super::steps::{element, held, Locks, System};
+use super::super::steps::{element, held, Locks, Stop, System};
 use super::super::term::{Env, Scalar, Set, Sort, Terms, Value, T};
-use super::super::facts::{view, Atom, Fact, Keys, Order, Shape, Who, Word};
-use super::{all_instances, claim, Case, Goal, Overflow, Search};
+use super::super::facts::{view, watched, Atom, Fact, Keys, Order, Shape, Who, Word};
+use super::{all_instances, claim, instances, Assumed, Case, Goal, Overflow, Search};
 
 /// Orders of two processes that a stuck state must show beside the one that waits.
 const BESIDE: usize = 2;
 const PICKS: usize = 4;
+/// The most guesses that relate a process waiting for a message to another.
+const PAIRS: usize = 4000;
+/// The most places and counts in a guess about all processes.
+const TOGETHER: usize = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Id {
@@ -352,7 +357,96 @@ struct Known<'k> {
     proving: &'k [bool],
 }
 
+/// The places where a process waits for a message with nothing else to do.
+fn receives(system: &System<'_>, set: usize) -> Vec<u64> {
+    let waits = |at: &u64| system.locations[set].get(*at as usize).and_then(|l| l.receive()).is_some_and(|(_, timeout)| !timeout);
+    places(system, set).into_iter().filter(waits).collect()
+}
+
+/// That a process which waits for a message has one to take while another is at a certain place, or
+/// that the other has one, and that they do not all wait at once.
+pub(super) fn answered(system: &System<'_>) -> Vec<Fact> {
+    let mail = &system.world.mail;
+    let slots: Vec<usize> = (0..system.state.slots.len()).filter(|k| !system.world.procs[system.state.slots[*k].set].symbolic).collect();
+    let some = |role: usize, set: usize| -> Vec<Atom> {
+        let mine = mail.tracked.iter().enumerate().filter(|(_, t)| mail.families[t.family].to == set && t.seen == Seen::Waiting && t.keep == [0]);
+        mine.map(|(k, _)| Atom::Compare(Order::Ne, Word::Local(role, mail.beside(&system.world, k)), Word::Number(0))).collect()
+    };
+    let mut out = Vec::new();
+    for &a in &slots {
+        let set = system.state.slots[a].set;
+        for at in receives(system, set) {
+            for &b in slots.iter().filter(|b| **b != a) {
+                let other = system.state.slots[b].set;
+                let waits = receives(system, other);
+                for by in places(system, other).into_iter().filter(|by| a < b || !waits.contains(by)) {
+                    let mut any = vec![Atom::Here(0, at, false), Atom::Here(1, by, false)];
+                    any.extend(some(0, set));
+                    if by != system.world.procs[other].done {
+                        any.extend(some(1, other));
+                    }
+                    out.push(Fact::new(vec![Who::Slot(a), Who::Slot(b)], Vec::new(), any));
+                }
+            }
+        }
+    }
+    out.truncate(PAIRS);
+    let mut any = Vec::new();
+    for (role, &k) in slots.iter().enumerate() {
+        let set = system.state.slots[k].set;
+        let (waits, done) = (receives(system, set), system.world.procs[set].done);
+        any.extend(places(system, set).into_iter().filter(|at| *at != done && !waits.contains(at)).map(|at| Atom::Here(role, at, true)));
+        any.extend(some(role, set));
+    }
+    if slots.len() == system.state.slots.len() && slots.len() > 2 && any.len() <= TOGETHER {
+        for (role, &k) in slots.iter().enumerate() {
+            for at in receives(system, system.state.slots[k].set) {
+                let mut any = any.clone();
+                any.push(Atom::Here(role, at, false));
+                out.push(Fact::new(slots.iter().map(|k| Who::Slot(*k)).collect(), Vec::new(), any));
+            }
+        }
+    }
+    out
+}
+
 impl Search<'_, '_> {
+    /// Like [`Self::holds`] where only some messages and members of sets are looked at: those that
+    /// `roots` or the message that `mover` takes name, and those that what is known of them names. It
+    /// says less than what is true, never more. Those messages are left in `keys`.
+    fn around(&mut self, state: &State, mover: Option<&Stop>, known: &Known<'_>, roots: &[T], overflow: Overflow, keys: &mut Keys) -> Result<Vec<T>, Halt> {
+        let system = self.system;
+        if !system.partial() {
+            return self.holds(state, known, roots);
+        }
+        let groups = system.world.mail.groups(state);
+        for (group, more) in &self.generic {
+            keys.entry(group.clone()).or_default().extend(more.iter().cloned());
+        }
+        let step = mover.and_then(|m| system.transitions.iter().find(|t| (t.slot, t.from) == (m.slot, m.from)));
+        for choice in step.iter().filter_map(|s| s.arrival.as_ref()).flat_map(|a| &a.choices) {
+            keys.entry(group(choice.family)).or_default().push(choice.key.clone());
+        }
+        let mut out = system.shape.clone();
+        for slot in (0..state.slots.len()).filter(|k| mover.is_none_or(|m| m.slot == *k)) {
+            out.extend(self.working_on(state, slot, keys)?);
+        }
+        super::named(&self.terms, &groups, roots, keys);
+        let mut at = self.places(roots, &[]);
+        at.extend(self.cells());
+        let Assumed { known: claims, network, .. } = self.assumed(state, roots, keys, &at, overflow)?;
+        out.extend(network);
+        out.extend(claims.into_iter().zip(known.proving).filter(|(_, proving)| **proving).filter_map(|(claim, _)| claim));
+        let now = watched(&mut self.terms, system, state);
+        for (guess, _) in known.pool.iter().zip(known.alive).filter(|(_, alive)| **alive) {
+            out.extend(instances(&mut self.terms, system, (&now, state), guess, &at, keys).into_iter().flatten());
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|t| self.terms.as_bool(*t) != Some(true));
+        Ok(out)
+    }
+
     /// Everything proved of `state`, with the claims' quantifiers read at the indexes in `roots`.
     fn holds(&mut self, state: &State, known: &Known<'_>, roots: &[T]) -> Result<Vec<T>, Halt> {
         let system = self.system;
@@ -435,7 +529,7 @@ impl Search<'_, '_> {
             here.slots[stop.slot].pc = self.terms.bv(16, stop.from as u64);
             let mut roots: Vec<T> = stop.sites.iter().map(|s| s.when).collect();
             roots.extend(&stop.facts);
-            let mut given = self.holds(&here, &known, &roots)?;
+            let mut given = self.around(&here, Some(stop), &known, &roots, overflow, &mut Keys::new())?;
             given.extend(stop.here.iter().chain(&stop.facts));
             self.passes(given, &stop.sites, true, overflow, &mut gaps)?;
         }
@@ -452,7 +546,7 @@ impl Search<'_, '_> {
         }
         let stuck = match reached.get(&Id::Deadlock) {
             Some(gap) => vec![gap.clone()],
-            None => self.stuck(&known)?,
+            None => self.stuck(&known, overflow)?,
         };
         out.push(Builtin { id: Id::Deadlock, gaps: stuck, trivial: false });
         Ok(out)
@@ -470,7 +564,7 @@ impl Search<'_, '_> {
         let mut evaluated: BTreeSet<Kind> = cases.iter().flat_map(|c| c.risky.iter().map(|(_, s)| s.kind)).collect();
         for (g, goal) in self.goals.iter().enumerate().filter(|(_, goal)| !goal.step && !goal.helper) {
             let c = claim(system, &mut self.terms, (&state, None), goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[]))?;
-            let shown = known.proving[g];
+            let shown = known.proving[g] && !system.partial();
             evaluated.extend(c.panics.iter().chain(&c.overflows).map(|s| s.kind));
             if !shown {
                 sites.extend(c.panics);
@@ -493,17 +587,21 @@ impl Search<'_, '_> {
         evaluated.extend(sites.iter().map(|s| s.kind));
         if !sites.is_empty() {
             let roots: Vec<T> = sites.iter().map(|s| s.when).collect();
-            let given = self.holds(&state, known, &roots)?;
+            let given = self.around(&state, None, known, &roots, overflow, &mut Keys::new())?;
             for site in sites {
                 self.passes(given.clone(), &[site], true, overflow, gaps)?;
             }
+        }
+        for site in cases.iter().flat_map(|c| &c.presumed) {
+            let reason = format!("{}, and only some of the messages or members that the claim here speaks of are tried", what(site.kind));
+            gaps.push(Gap { line: Some(site.line), kind: Some(site.kind), real: false, pumped: false, reason, example: None, values: Vec::new() });
         }
         let steps = system.transitions.iter().map(|s| s.when.as_slice());
         for (case, when) in std::iter::once(start).chain(cases).zip(std::iter::once(system.starts.as_slice()).chain(steps)) {
             let risky: Vec<Site> = case
                 .risky
                 .iter()
-                .filter(|(g, _)| !known.proving[*g])
+                .filter(|(g, _)| !known.proving[*g] || system.partial())
                 .map(|(_, site)| site)
                 .chain(&case.spilled)
                 .cloned()
@@ -519,7 +617,7 @@ impl Search<'_, '_> {
     }
 
     /// Shows that no state satisfying what is known leaves every process waiting.
-    fn stuck(&mut self, known: &Known<'_>) -> Result<Vec<Gap>, Halt> {
+    fn stuck(&mut self, known: &Known<'_>, overflow: Overflow) -> Result<Vec<Gap>, Halt> {
         let system = self.system;
         let state = system.state.clone();
         let mut given = Vec::new();
@@ -530,7 +628,9 @@ impl Search<'_, '_> {
             given.push(self.terms.not(steps));
         }
         let roots = given.clone();
-        given.extend(self.holds(&state, known, &roots)?);
+        let mut keys = Keys::new();
+        given.extend(self.around(&state, None, known, &roots, overflow, &mut keys)?);
+        given.extend(self.unanswered(&state, &keys)?);
         given.extend(system.witnesses.single(&mut self.terms, &state));
         let mut z3 = self.solver()?;
         let mut gaps = Vec::new();
@@ -580,6 +680,21 @@ impl Search<'_, '_> {
         }
         self.solvers.lock().unwrap().push(z3);
         Ok(gaps)
+    }
+
+    /// What a state in which no process can step says of the messages in `keys`, and of how many wait.
+    fn unanswered(&mut self, state: &State, keys: &Keys) -> Result<Vec<T>, Halt> {
+        let system = self.system;
+        let mut out = Vec::new();
+        for stop in &system.stops {
+            let location = &system.locations[system.state.slots[stop.slot].set][stop.from];
+            let Some((defers, timeout)) = location.receive() else { continue };
+            let mut e = Eval::new(&system.world, &mut self.terms, state.clone());
+            let all = e.unanswered(stop.slot, defers, timeout, location.line, keys)?;
+            let (here, all) = (self.terms.and(&stop.here), self.terms.and(&all));
+            out.push(self.terms.implies(here, all));
+        }
+        Ok(out)
     }
 
     /// Adds what a stuck state says of the counts: a set none of whose processes can be outside
@@ -672,7 +787,7 @@ impl Search<'_, '_> {
     /// The claims that a state of a small real run breaks.
     fn walked(&self) -> BTreeMap<Id, Gap> {
         let (system, mut reached) = (self.system, BTreeMap::new());
-        if !system.world.weak.is_empty() {
+        if !system.world.weak.is_empty() || system.partial() {
             return reached;
         }
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -684,7 +799,7 @@ impl Search<'_, '_> {
                 Sort::Scalar(Scalar::Bool) => Value::Word(seed & 1),
                 Sort::Scalar(_) => Value::Word(seed % 4),
                 Sort::Array(_) => Value::Words(Arc::default(), 0),
-                Sort::Map(_) => unreachable!("[`super::super::beside`] answers for such programs"),
+                Sort::Map(_) => unreachable!("no walk is asked about a program with messages"),
             }
         };
         for state in self.reached.iter() {
