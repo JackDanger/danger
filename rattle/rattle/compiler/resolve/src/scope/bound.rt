@@ -181,6 +181,9 @@ impl<'a> Scope<'a> {
         if let Some(custom) = self.custom_dst_bound(types, subject, path, lifetimes)? {
             return Ok(custom);
         }
+        if let Some(slice_idx) = self.slice_index_bound(types, subject, path, lifetimes)? {
+            return Ok(slice_idx);
+        }
         if let Some(deref_bound) = self.deref_unsized_bound(types, subject, path, lifetimes)? {
             return Ok(deref_bound);
         }
@@ -190,6 +193,92 @@ impl<'a> Scope<'a> {
             trait_id: bound.item.id(),
             ty: self.resolve(types, Task::Bound(bound, inside))?,
         })
+    }
+
+    fn slice_index_bound(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+        path: Path<'a>,
+        lifetimes: Option<List<'a, Ident<'a>>>,
+    ) -> Outcome<Option<TraitBound>>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. IfSome it (IsBound (items_of self.old) types.new.table)) }
+    {
+        if !self.settings().unsized_syntax {
+            return Ok(None);
+        }
+        let Subject::Written(_, subject_ty) = subject else {
+            return Ok(None);
+        };
+        let syntax::TypeKind::Slice(elem_written) = subject_ty.kind() else {
+            return Ok(None);
+        };
+        let is_shadowed = self
+            .parameter_named(path.segments().element(0).name().as_str())
+            .is_some();
+        if is_shadowed {
+            return Ok(None);
+        }
+        let Ok(Target::Item(id)) = self.whole_path(path, Namespace::Types) else {
+            return Ok(None);
+        };
+        if self.items().lang(LangItem::Index) != Some(id)
+            && self.items().lang(LangItem::IndexMut) != Some(id)
+        {
+            return Ok(None);
+        }
+        let target_id = ItemId::root("core")
+            .child("slice")
+            .child("index")
+            .child("SliceIndexOf");
+        if self.items().find_known(target_id).is_none() {
+            return Ok(None);
+        }
+        let segment = last_segment(path);
+        let SegmentArguments::Angle(written) = segment.arguments() else {
+            return Ok(None);
+        };
+        let mut idx_written = None;
+        let mut output_written = None;
+        for i in 0..written.len() {
+            match written.element(i) {
+                GenericArgument::Type(arg) if idx_written.is_none() => idx_written = Some(arg),
+                GenericArgument::AssociatedType { name, ty } if name.as_str() == "Output" => {
+                    output_written = Some(ty);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(idx_written) = idx_written else {
+            return Ok(None);
+        };
+        let binder = self.open_binder(path.span(), lifetimes)?;
+        let idx = self.ty(types, idx_written)?;
+        let elem = self.ty(types, elem_written)?;
+        let mut arguments = Arguments::new();
+        arguments.extend(&[idx, elem]);
+        if let Some(out_written) = output_written {
+            let out_ty = self.ty(types, out_written)?;
+            if let Some(part) = self.definitions().part_named(target_id, "Output") {
+                let binding = types.make(Head::Binding(part), &[], &[out_ty]);
+                arguments.extend(&[binding]);
+            }
+        }
+        let open = OpenBound {
+            item: at(path.span(), self.item(target_id))?,
+            is_form: true,
+            path,
+            binder,
+            is_in_dyn: false,
+            has_inner_bounds: false,
+        };
+        Ok(Some(TraitBound {
+            trait_id: target_id,
+            ty: self.close_bound(types, open, &arguments)?,
+        }))
     }
 
     fn custom_dst_bound(

@@ -12,12 +12,9 @@ use super::metadata::Package;
 const PATCHED: &[(&str, &[&str])] = &[
     ("anymap3", &["1.1.0"]),
     ("bytemuck", &["1.25.2"]),
-    ("digest", &["0.11.3"]),
     ("dyn-hash", &["1.0.0"]),
     ("half", &["2.7.1"]),
     ("hcl-edit", &["0.10.0", "0.10.1", "0.9.6", "0.9.7", "0.9.8", "0.9.9"]),
-    ("hmac", &["0.13.0"]),
-    ("hybrid-array", &["0.4.10", "0.4.15"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_locale_core", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
@@ -172,113 +169,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "self.into_boxed_bytes().box_bytes_of()",
                     "{ let b = self.into_boxed_bytes(); let layout = Layout::for_value(&*b); let ptr = Box::into_raw(b) as *mut u8; BoxBytes { ptr: unsafe { NonNull::new_unchecked(ptr) }, layout } }",
                 );
-            }
-        }
-        "digest" => {
-            if out.contains("BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;")
-                && out.contains("SmallBlockSizeUser") {
-                out = out
-                    .replace(
-                        "BlockBuffer<<S as BlockSizeUser>::BlockSize, <S as BufferKindUser>::BufferKind>;",
-                        "BlockBuffer<<S as SmallBlockSizeUser>::_BlockSize, <S as BufferKindUser>::BufferKind>;",
-                    )
-                    .replace(
-                        "impl<T> EagerHash for T\nwhere\n    T: CoreProxy + SmallBlockSizeUser + Digest + Clone,\n    <T as CoreProxy>::Core: HashMarker\n        + UpdateCore\n        + FixedOutputCore\n        + SmallBlockSizeUser<_BlockSize = <T as SmallBlockSizeUser>::_BlockSize>\n        + BufferKindUser<BufferKind = Eager>\n        + Default\n        + Clone,\n{\n    type Core = T::Core;\n}",
-                        "impl<T, C> EagerHash for T\nwhere\n    T: CoreProxy<Core = C> + SmallBlockSizeUser + Digest + Clone,\n    C: HashMarker\n        + UpdateCore\n        + FixedOutputCore\n        + SmallBlockSizeUser<_BlockSize = <T as SmallBlockSizeUser>::_BlockSize>\n        + BufferKindUser<BufferKind = Eager>\n        + Default\n        + Clone,\n{\n    type Core = C;\n}",
-                    )
-                    .replace("    fn compose(core: Self::Core, buffer: Buffer<Self::Core>) -> Self;", "")
-                    .replace("    fn decompose(self) -> (Self::Core, Buffer<Self::Core>);", "");
-            }
-            if out.contains("fn compose(core: Self::Core, buffer: $crate::block_api::Buffer<Self::Core>) -> Self {") {
-                out = out.replace(
-                    "            fn compose(core: Self::Core, buffer: $crate::block_api::Buffer<Self::Core>) -> Self {\n                Self { core, buffer }\n            }\n            fn decompose(self) -> (Self::Core, $crate::block_api::Buffer<Self::Core>) {\n                let Self { core, buffer } = self;\n                (core, buffer)\n            }",
-                    "",
-                );
-            }
-            if out.contains("impl<T, OutSize> BlockSizeUser for CtOutWrapper<T, OutSize>") {
-                out = out
-                    .replace(
-                        "        buffer: &mut Buffer<Self>,\n        out: &mut Array<u8, Self::OutputSize>,",
-                        "        buffer: &mut block_buffer::BlockBuffer<<T as super::SmallBlockSizeUser>::_BlockSize, T::BufferKind>,\n        out: &mut Array<u8, OutSize>,",
-                    )
-                    .replace(
-                        "        self.inner.update_blocks(blocks);",
-                        "        self.inner.update_blocks(unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast(), blocks.len()) });",
-                    );
-            }
-            if out.contains("self.finalize_fixed().as_slice().ct_eq(tag)") {
-                out = out
-                    .replace("self.finalize_fixed().as_slice().ct_eq(tag)", "self.finalize_fixed().as_slice().ct_eq(&tag)")
-                    .replace("self.finalize_fixed_reset().as_slice().ct_eq(tag)", "self.finalize_fixed_reset().as_slice().ct_eq(&tag)")
-                    .replace("self.finalize_fixed()[..n].ct_eq(tag)", "(&self.finalize_fixed()[..n]).ct_eq(&tag)")
-                    .replace("self.finalize_fixed()[m..].ct_eq(tag)", "(&self.finalize_fixed()[m..]).ct_eq(&tag)")
-                    .replace("self.bytes.ct_eq(&other.bytes).into()", "self.bytes.as_slice().ct_eq(&other.bytes.as_slice()).into()");
-            }
-            if out.contains("$crate::block_api::UpdateCore::update_blocks(core, blocks)") {
-                out = out
-                    .replace(
-                        "$crate::block_api::UpdateCore::update_blocks(core, blocks)",
-                        "$crate::block_api::UpdateCore::update_blocks(core, unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast(), blocks.len()) })",
-                    )
-                    .replace(
-                        "$crate::block_api::FixedOutputCore::finalize_fixed_core(core, buffer, out);",
-                        "$crate::block_api::FixedOutputCore::finalize_fixed_core(core, unsafe { &mut *(buffer as *mut _ as *mut _) }, out);",
-                    );
-            }
-        }
-        "hmac" => {
-            if out.contains("type BlockSize = <<D as EagerHash>::Core as BlockSizeUser>::BlockSize;") {
-                out = out
-                    .replace(
-                        "type BlockSize = <<D as EagerHash>::Core as BlockSizeUser>::BlockSize;",
-                        "type BlockSize = <<D as EagerHash>::Core as digest::block_api::SmallBlockSizeUser>::_BlockSize;",
-                    )
-                    .replace(
-                        "buffer: &mut Buffer<Self>, out: &mut Output<Self>",
-                        "buffer: &mut Buffer<D::Core>, out: &mut Output<D::Core>",
-                    );
-            }
-            if out.contains("digest.update_blocks(slice::from_ref(&buf));")
-                && out.contains("opad_digest.update_blocks(slice::from_ref(&buf));") {
-                out = out
-                    .replace(
-                        "digest.update_blocks(slice::from_ref(&buf));",
-                        "digest.update_blocks(unsafe { slice::from_raw_parts((&buf as *const _).cast(), 1) });",
-                    )
-                    .replace(
-                        "opad_digest.update_blocks(slice::from_ref(&buf));",
-                        "opad_digest.update_blocks(unsafe { slice::from_raw_parts((&buf as *const _).cast(), 1) });",
-                    )
-                    .replace(
-                        "self.digest.update_blocks(blocks);",
-                        "self.digest.update_blocks(unsafe { slice::from_raw_parts(blocks.as_ptr().cast(), blocks.len()) });",
-                    )
-                    .replace(
-                        "self.digest.finalize_fixed_core(buffer, &mut hash);",
-                        "self.digest.finalize_fixed_core(unsafe { &mut *(buffer as *mut _ as *mut _) }, &mut hash);",
-                    )
-                    .replace(
-                        "buffer.digest_blocks(&hash, |b| h.update_blocks(b));",
-                        "buffer.digest_blocks(&hash, |b| h.update_blocks(unsafe { slice::from_raw_parts(b.as_ptr().cast(), b.len()) }));",
-                    )
-                    .replace(
-                        "h.finalize_fixed_core(buffer, out);",
-                        "h.finalize_fixed_core(unsafe { &mut *(buffer as *mut _ as *mut _) }, out);",
-                    );
-            }
-        }
-        "hybrid-array" => {
-            if out.contains("impl<T, I, U> Index<I> for Array<T, U>\nwhere\n    [T]: Index<I>,") {
-                out = out
-                    .replace(
-                        "impl<T, I, U> Index<I> for Array<T, U>\nwhere\n    [T]: Index<I>,\n    U: ArraySize,\n{\n    type Output = <[T] as Index<I>>::Output;\n\n    #[inline]\n    fn index(&self, index: I) -> &Self::Output {\n        Index::index(self.as_slice(), index)\n    }\n}\n\nimpl<T, I, U> IndexMut<I> for Array<T, U>\nwhere\n    [T]: IndexMut<I>,\n    U: ArraySize,\n{\n    #[inline]\n    fn index_mut(&mut self, index: I) -> &mut Self::Output {\n        IndexMut::index_mut(self.as_mut_slice(), index)\n    }\n}",
-                        "impl<T, U: ArraySize> Index<usize> for Array<T, U> {\n    type Output = T;\n\n    #[inline]\n    fn index(&self, index: usize) -> &T {\n        &self.as_slice()[index]\n    }\n}\n\nimpl<T, U: ArraySize> IndexMut<usize> for Array<T, U> {\n    #[inline]\n    fn index_mut(&mut self, index: usize) -> &mut T {\n        &mut self.as_mut_slice()[index]\n    }\n}",
-                    );
-            }
-            if out.contains("type ArrayType<T>: AssocArraySize<Size = Self>") {
-                out = out
-                    .replace("\n        + Index<Range<usize>>", "")
-                    .replace("\n        + IndexMut<Range<usize>>", "");
             }
         }
         "icu_collections" => {
@@ -1205,7 +1095,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
         package: "ndarray",
         markers: &[
-            "type Output = <[Ix] as Index<J>>::Output;",
             "pub trait AsArray<'a, A: 'a, D = Ix1>: Into<ArrayView<'a, A, D>>",
             "+ DimMax<<Self as Dimension>::Smaller, Output = Self>",
             "impl<'a, A, Slice: ?Sized> From<&'a Slice>",
@@ -1263,10 +1152,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize]>;",
                 "type ArrayPartsUnsized<A, D> = ArrayParts<A, D, [usize; 0]>;",
-            ),
-            (
-                "impl<J> Index<J> for IxDynImpl\nwhere [Ix]: Index<J>\n{\n    type Output = <[Ix] as Index<J>>::Output;\n    fn index(&self, index: J) -> &Self::Output\n    {\n        &self.0[index]\n    }\n}\n\nimpl<J> IndexMut<J> for IxDynImpl\nwhere [Ix]: IndexMut<J>\n{\n    fn index_mut(&mut self, index: J) -> &mut Self::Output\n    {\n        &mut self.0[index]\n    }\n}",
-                "impl Index<usize> for IxDynImpl {\n    type Output = Ix;\n    fn index(&self, index: usize) -> &Ix { &self.0[index] }\n}\nimpl IndexMut<usize> for IxDynImpl {\n    fn index_mut(&mut self, index: usize) -> &mut Ix { &mut self.0[index] }\n}",
             ),
             (
                 "pub trait AsArray<'a, A: 'a, D = Ix1>: Into<ArrayView<'a, A, D>>\nwhere D: Dimension",
