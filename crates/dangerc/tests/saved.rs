@@ -1,8 +1,10 @@
 //! `danger prove` and the file of facts it keeps, through the real command and a real Z3.
 
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 const PETERSON: &str = include_str!("../../../examples/peterson.dg");
 const TICKET: &str = "param N: usize = 8;
@@ -37,10 +39,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str, source: &str) -> Dir {
-        assert!(
-            Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()),
-            "install z3 and put it on PATH: without it this test checks nothing"
-        );
+        start::needs_z3();
         let dir = std::env::temp_dir().join(format!("danger-saved-{name}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("m.dg"), source).unwrap();
@@ -57,7 +56,7 @@ impl Dir {
     }
 
     fn run(&self, command: &str, args: &[&str]) -> (i32, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).current_dir(&self.0).args([command, "m.dg"]).args(args).output().unwrap();
+        let out = start::prover().current_dir(&self.0).args([command, "m.dg"]).args(args).output().unwrap();
         (out.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 
@@ -269,7 +268,7 @@ fn the_proofs_beside_the_examples_are_current() {
     assert!(!all.is_empty());
     for proof in all {
         let model = proof.with_extension("dg");
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).arg("prove").arg(&model).arg("--check").output().unwrap();
+        let out = start::prover().arg("prove").arg(&model).arg("--check").output().unwrap();
         assert!(out.status.success(), "run `danger prove {}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout));
     }
 }

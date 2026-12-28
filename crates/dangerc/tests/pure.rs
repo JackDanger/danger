@@ -1,9 +1,11 @@
 //! Claims that read only params, through the real commands and a real Z3: how long they take, and
 //! that a false one never passes.
 
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 const CENSUS: &str = include_str!("fixtures/pure_census.dg");
@@ -14,10 +16,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str, source: &str) -> Dir {
-        assert!(
-            Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()),
-            "install z3 and put it on PATH: without it this test checks nothing"
-        );
+        start::needs_z3();
         let dir = std::env::temp_dir().join(format!("danger-pure-{name}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("m.dg"), source).unwrap();
@@ -28,7 +27,7 @@ impl Dir {
     /// The exit code, what the command printed, and how long it took.
     fn run(&self, args: &[&str]) -> (i32, String, Duration) {
         let started = Instant::now();
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).current_dir(&self.0).args(args).output().unwrap();
+        let out = start::prover().current_dir(&self.0).args(args).output().unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         (out.status.code().unwrap(), text, started.elapsed())
     }

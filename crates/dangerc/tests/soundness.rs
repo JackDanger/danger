@@ -1,6 +1,8 @@
 //! The checker agrees with the exhaustive runs that `formal/soundness.rs`
 //! holds the proofs against, and never breaks a claim that `--prove` accepts.
 
+#[path = "support/start.rs"]
+mod start;
 #[path = "support/programs.rs"]
 mod programs;
 #[path = "support/faults.rs"]
@@ -21,10 +23,9 @@ mod regions;
 mod typed;
 
 use programs::{Outcome, Program, Rng};
-use std::process::Command;
 
 fn check(path: &std::path::Path, prove: bool) -> (bool, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_danger"));
+    let mut command = start::prover();
     command.arg("check").arg(path);
     if prove {
         command.arg("--prove");
@@ -40,10 +41,7 @@ fn setting(name: &str, default: u64) -> u64 {
 
 #[test]
 fn proofs_hold_in_the_checker() {
-    assert!(
-        Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()),
-        "install z3 and put it on PATH: without it this test checks nothing"
-    );
+    start::needs_z3();
     let dir = std::env::temp_dir().join(format!("danger_soundness_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -191,7 +189,7 @@ fn the_checker_sees_the_moment_after_a_release() {
         let source = if kinds[kind] % 2 == 0 { program.arrays() } else { program.source() };
         std::fs::write(&path, &source).unwrap();
         for fine in [false, true] {
-            let out = Command::new(env!("CARGO_BIN_EXE_danger")).arg("check").arg(&path).args(fine.then_some("--fine")).output().unwrap();
+            let out = start::prover().arg("check").arg(&path).args(fine.then_some("--fine")).output().unwrap();
             let report = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             assert!(report.contains("RESULT:"), "seed {seed}: the checker did not run\n{report}\n{source}");
             assert_eq!(out.status.success(), !fails(&seen), "seed {seed}, fine {fine}: {seen:?}\n{report}\n{source}");
@@ -208,7 +206,7 @@ fn outcome<'t>(report: &'t str, id: &str) -> &'t str {
 
 #[test]
 fn the_checker_finds_the_faults_that_a_plain_run_finds() {
-    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH");
+    start::needs_z3();
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("faults");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -226,7 +224,7 @@ fn the_checker_finds_the_faults_that_a_plain_run_finds() {
         tried += 1;
         let source = program.source();
         std::fs::write(&path, &source).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json"]).args(if tried % 2 == 0 { &["--prove"][..] } else { &[] }).arg(&path).output().unwrap();
+        let out = start::prover().args(["check", "--json"]).args(if tried % 2 == 0 { &["--prove"][..] } else { &[] }).arg(&path).output().unwrap();
         let report = String::from_utf8_lossy(&out.stdout).into_owned();
         if report.contains("this operation will panic at runtime") {
             continue;
@@ -250,7 +248,7 @@ fn the_checker_finds_the_faults_that_a_plain_run_finds() {
 
 #[test]
 fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
-    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH");
+    start::needs_z3();
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("places");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -266,7 +264,7 @@ fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
         }
         let source = placed.source();
         std::fs::write(&path, &source).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json", "--prove"]).arg(&path).output().unwrap();
+        let out = start::prover().args(["check", "--json", "--prove"]).arg(&path).output().unwrap();
         let report = String::from_utf8_lossy(&out.stdout).into_owned();
         if report.contains("\"outcome\":\"error\"") {
             continue;
@@ -290,7 +288,7 @@ fn the_checker_agrees_with_a_plain_run_wherever_an_expression_stands() {
 
 #[test]
 fn proofs_about_typed_rust_hold_in_the_checker() {
-    assert!(Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()), "install z3 and put it on PATH");
+    start::needs_z3();
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("typed_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
@@ -303,12 +301,12 @@ fn proofs_about_typed_rust_hold_in_the_checker() {
         }
         let source = typed::source(&mut Rng::new(seed));
         std::fs::write(&path, &source).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["check", "--json"]).arg(&path).output().unwrap();
+        let out = start::prover().args(["check", "--json"]).arg(&path).output().unwrap();
         let seen = String::from_utf8_lossy(&out.stdout).into_owned();
         if !seen.contains("\"id\":\"c0\"") || seen.contains("\"outcome\":\"error\"") {
             continue;
         }
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).args(["prove", "--fresh"]).arg(&path).output().unwrap();
+        let out = start::prover().args(["prove", "--fresh"]).arg(&path).output().unwrap();
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         if said.contains("cannot prove") {
             continue;

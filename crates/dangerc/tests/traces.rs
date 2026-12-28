@@ -2,6 +2,9 @@
 //! through the real CLI. The expected first-illegal-transition reports come
 //! from the traces under examples/traces/.
 #![cfg(unix)]
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,7 +28,7 @@ impl Suite {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
+        let mut c = start::danger();
         c.env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
             .env("DANGER_TARGET_DIR", self.0.join("target"))
             .env("CARGO_TARGET_DIR", self.0.join("build"))

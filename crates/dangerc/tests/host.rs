@@ -1,6 +1,8 @@
 #![cfg(unix)]
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
-use std::process::Command;
 
 #[test]
 fn standalone_rattle_input_is_transferred_verbatim_and_host_command_stays_private() {
@@ -9,7 +11,7 @@ fn standalone_rattle_input_is_transferred_verbatim_and_host_command_stays_privat
     let source = root.join("source file.rt");
     let text = "// __DANGER_END_OF_TEXT__\nfn main() {}";
     fs::write(&source, text).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+    let out = start::danger()
         .arg("build")
         .arg(&source)
         .env("DANGER_TARGET_DIR", &root)

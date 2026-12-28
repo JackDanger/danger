@@ -1,6 +1,8 @@
 //! Compares the MIR explorer with an exhaustive run of random programs that has every moment a claim
 //! speaks of. It needs a Rattle toolchain, so it runs only when asked:
 //! `DANGER_TOOLCHAIN=.. cargo test --release --test mir_agrees -- --ignored`.
+#[path = "support/start.rs"]
+mod start;
 #[path = "support/messages.rs"]
 #[allow(dead_code)]
 mod messages;
@@ -14,7 +16,6 @@ mod programs;
 mod regions;
 
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn setting(name: &str, default: u64) -> u64 {
@@ -26,7 +27,7 @@ const KINDS: [&str; 4] = ["regions", "messages", "liveness and specs", "acquire 
 
 /// The exit code and the output of a check that explores a bounded number of states.
 fn checked(file: &Path, target: &Path, explorer: &str, mode: &[&str]) -> (Option<i32>, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+    let out = start::with_toolchain()
         .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .env("DANGER_TARGET_DIR", target)
         .args(["check", "--explorer", explorer, "--max-states", &setting("DANGER_MIR_STATES", 60_000).to_string()])

@@ -6,6 +6,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -72,7 +75,7 @@ impl Project {
     }
 
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
+        let mut c = start::danger();
         let path = std::env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(self.0.join("bin")).chain(std::env::split_paths(&path));
         c.current_dir(&self.0)

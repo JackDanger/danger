@@ -1,13 +1,12 @@
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn danger_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_danger"))
-}
 
 fn temp_dir() -> PathBuf {
     // Leave room for the daemon's socket name on both Linux and macOS.
@@ -26,7 +25,7 @@ fn has_local_rattle_toolchain() -> bool {
     if std::env::var("DANGER_BUILD_HOST").is_ok_and(|host| !host.trim().is_empty()) {
         return false;
     }
-    let out = Command::new(danger_bin())
+    let out = start::with_toolchain()
         .args(["doctor", "--json"])
         .output();
     let Ok(out) = out else { return false };
@@ -42,7 +41,7 @@ fn shared_mir_cache() -> PathBuf {
 }
 
 fn run_danger(args: &[&str], cwd: &Path, target_dir: &Path, extra_env: &[(&str, &str)]) -> std::process::Output {
-    let mut cmd = Command::new(danger_bin());
+    let mut cmd = start::with_toolchain();
     cmd.args(args)
         .current_dir(cwd)
         .env("DANGER_TARGET_DIR", target_dir)
@@ -115,7 +114,7 @@ fn watch_rebuilds_live_on_edit() {
     let out_bin = dir.join("live-bin");
     fs::write(&src, "fn main() { println!(\"watch-v1\"); }\n").unwrap();
 
-    let mut child = Command::new(danger_bin())
+    let mut child = start::with_toolchain()
         .args(["build", "--watch", "-o"])
         .arg(&out_bin)
         .arg(&src)
@@ -337,7 +336,7 @@ done
         }
 
         fn cmd(&self) -> Command {
-            let mut cmd = Command::new(danger_bin());
+            let mut cmd = start::with_toolchain();
             cmd.current_dir(self.0.join("app"))
                 .env_remove("DANGER_BUILD_HOST").env_remove("DANGER_TOOLCHAIN")
                 .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))

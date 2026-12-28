@@ -3,6 +3,9 @@
 //! tests demonstrates that AnTT itself can reject the obligation.
 #![cfg(unix)]
 
+#[path = "support/start.rs"]
+mod start;
+
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -79,7 +82,7 @@ impl Project {
     }
 
     fn cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_danger"));
+        let mut cmd = start::danger();
         let path = env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(self.0.clone()).chain(env::split_paths(&path));
         cmd.current_dir(&self.0)

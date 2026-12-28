@@ -1,8 +1,10 @@
 //! Every claim gets its own answer, and nothing undecided is shown as settled.
 #![cfg(unix)]
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct Project(PathBuf);
 
@@ -39,7 +41,7 @@ impl Project {
     }
 
     fn execute(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
-        let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+        let out = start::prover()
             .current_dir(&self.0)
             .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
             .env("DANGER_TARGET_DIR", self.0.join("cache"))
@@ -71,13 +73,6 @@ impl Run {
         };
         format!("{} {}", field("outcome"), field("status"))
     }
-}
-
-/// CI installs Z3, so its absence there is a failure.
-fn live_z3() -> bool {
-    let live = Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success());
-    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
-    live
 }
 
 const COUNTER: &str = "shared x: u8 = 0;
@@ -190,7 +185,7 @@ fn a_constraint_narrows_what_is_settled() {
 
 #[test]
 fn a_proof_within_a_constraint_on_a_param_says_so_and_only_where_it_needs_it() {
-    if !live_z3() {
+    if !start::live_z3() {
         return;
     }
     let p = Project::new("limited");
@@ -224,7 +219,7 @@ fn an_acceptance_excuses_a_gap_and_goes_stale_with_it() {
 
 #[test]
 fn a_proof_past_an_endless_search_names_what_is_still_open() {
-    if !live_z3() {
+    if !start::live_z3() {
         return;
     }
     let p = Project::new("ticket");
@@ -245,7 +240,7 @@ fn a_proof_past_an_endless_search_names_what_is_still_open() {
 
 #[test]
 fn an_accepted_overflow_settles_nothing_that_rests_on_it() {
-    if !live_z3() {
+    if !start::live_z3() {
         return;
     }
     let p = Project::new("resting");
@@ -271,7 +266,7 @@ fn an_endless_search_names_the_word_that_grows_and_a_step_that_ends_it() {
     assert_eq!(cut.code, 2, "{}", cut.text);
     assert!(cut.text.contains("`next` kept growing, to ") && cut.text.contains(r#""next":"check again with --prove, "#), "{}", cut.text);
     assert!(!cut.text.contains(r#""next":"check again with --max-states"#), "{}", cut.text);
-    if !live_z3() {
+    if !start::live_z3() {
         return;
     }
     // The prover cannot read `leading_zeros`, so the search is all there is.
@@ -290,7 +285,7 @@ fn an_endless_search_names_the_word_that_grows_and_a_step_that_ends_it() {
 
 #[test]
 fn a_run_at_other_params_keeps_a_searched_claim_open() {
-    if !live_z3() {
+    if !start::live_z3() {
         return;
     }
     let p = Project::new("elsewhere");
@@ -305,7 +300,7 @@ fn a_run_at_other_params_keeps_a_searched_claim_open() {
 
 #[test]
 fn a_run_that_the_explorer_does_not_reach_is_not_called_one() {
-    if !live_z3() {
+    if !start::live_z3() {
         return;
     }
     let p = Project::new("unreached");
@@ -321,7 +316,7 @@ fn a_run_that_the_explorer_does_not_reach_is_not_called_one() {
 
 #[test]
 fn a_proof_of_coarse_steps_does_not_count_for_fine_ones() {
-    if !live_z3() {
+    if !start::live_z3() {
         return;
     }
     let p = Project::new("fine");
@@ -511,7 +506,7 @@ fn a_claim_about_messages_is_judged_before_and_after_each_send() {
             let run = project.run(&source, args);
             assert!(run.claim("c").starts_with("broken"), "{what}, {args:?}: {}", run.text);
         }
-        if live_z3() {
+        if start::live_z3() {
             let run = project.run(&source, &["prove", "--fresh"]);
             assert!(run.code != 0 && !run.text.contains("invariant `c`: proved"), "{what}: {}", run.text);
         }
@@ -631,7 +626,7 @@ fn another_process_can_take_a_lock_as_soon_as_it_is_released() {
             let run = project.run(&claimed, args);
             assert!(run.claim("c").starts_with("broken"), "{what}, {args:?}: {}", run.text);
         }
-        if live_z3() {
+        if start::live_z3() {
             let run = project.run(&claimed, &["prove", "--fresh"]);
             assert!(run.code != 0 && !run.text.contains("invariant `c`: proved"), "{what}: {}", run.text);
             let run = project.run(&watched, &["check", "--prove", "--json"]);

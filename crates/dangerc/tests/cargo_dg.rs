@@ -1,3 +1,6 @@
+#[path = "support/start.rs"]
+mod start;
+
 use std::{fs, process::Command};
 
 #[test]
@@ -18,7 +21,7 @@ fn declared_port_explains_the_default_without_changing_cargo_output() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+        let out = start::danger()
             .current_dir(&dir)
             .env("CARGO_TARGET_DIR", dir.join("out"))
             .env("CARGO_NET_OFFLINE", "true")
@@ -33,7 +36,7 @@ fn declared_port_explains_the_default_without_changing_cargo_output() {
     assert!(welcome.contains("danger build --release --backend rattle-o3"));
     assert!(welcome.contains("danger build --release --backend llvm"));
     for args in [&["build", "--release"][..], &["build", ".", "--release"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+        let out = start::danger()
             .current_dir(&dir)
             .env("CARGO_TARGET_DIR", dir.join("out"))
             .env("CARGO_NET_OFFLINE", "true")
@@ -62,7 +65,7 @@ fn declared_port_explains_the_default_without_changing_cargo_output() {
         format!("{package}# [package.metadata.danger.rattle]\n"),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+    let out = start::danger()
         .current_dir(&dir)
         .env("CARGO_TARGET_DIR", dir.join("out"))
         .env("CARGO_NET_OFFLINE", "true")
@@ -98,7 +101,7 @@ fn explicit_dg_roots_can_use_cargo_without_ignoring_mixed_modules() {
         .unwrap()
         .success());
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_danger"))
+        start::danger()
             .current_dir(&dir)
             .args(["run", "."])
             .output()
@@ -139,7 +142,7 @@ fn host_build_accepts_virtual_workspaces_and_cargo_flags() {
         vec!["build", "--workspace", "--offline"],
         vec!["build", ".", "-p", "app", "--locked"],
     ] {
-        assert!(Command::new(env!("CARGO_BIN_EXE_danger"))
+        assert!(start::danger()
             .current_dir(&dir)
             .env("CARGO_TARGET_DIR", dir.join("out"))
             .args(args)
@@ -193,7 +196,7 @@ fn danger_owns_build_help_and_backend_selection() {
     let dir = std::env::temp_dir().join(format!("danger-help-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let build = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_danger"))
+        start::danger()
             .current_dir(&dir)
             .arg("build")
             .args(args)
@@ -253,7 +256,7 @@ fn danger_owns_build_help_and_backend_selection() {
             arm_elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
             arm_elf[18..20].copy_from_slice(&183_u16.to_le_bytes());
             fs::write(dir.join("arm-elf"), arm_elf).unwrap();
-            let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+            let out = start::danger()
                 .current_dir(&dir)
                 .env("DANGER_BUILD_HOST", "cat > arm-request && cat arm-elf")
                 .env("DANGER_TARGET_DIR", dir.join("cache"))
@@ -297,7 +300,7 @@ fn virtual_workspace_fast_watch_and_output_list_member_packages() {
     fs::write(dir.join("beta/src/main.rs"), "fn main() {}\n").unwrap();
 
     // --watch on a multi-member virtual workspace asks for a single -p package.
-    let watch_out = Command::new(env!("CARGO_BIN_EXE_danger"))
+    let watch_out = start::danger()
         .current_dir(&dir)
         .args(["fast", "--watch"])
         .output()
@@ -310,7 +313,7 @@ fn virtual_workspace_fast_watch_and_output_list_member_packages() {
     );
 
     // --output on a multi-member virtual workspace asks for a single -p package.
-    let output_out = Command::new(env!("CARGO_BIN_EXE_danger"))
+    let output_out = start::danger()
         .current_dir(&dir)
         .args(["fast", "-o", "out"])
         .output()
@@ -323,7 +326,7 @@ fn virtual_workspace_fast_watch_and_output_list_member_packages() {
     );
 
     // --bin targeting a nonexistent binary lists available workspace packages.
-    let bad_bin = Command::new(env!("CARGO_BIN_EXE_danger"))
+    let bad_bin = start::danger()
         .current_dir(&dir)
         .args(["fast", "--bin", "missing"])
         .output()

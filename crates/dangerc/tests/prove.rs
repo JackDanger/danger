@@ -1,6 +1,9 @@
 //! Exercise routing through the real CLI. A scripted solver makes these
 //! independent of a local Z3 installation. The live solver tests are in formal.
 #![cfg(unix)]
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -61,7 +64,7 @@ impl Project {
     }
 
     fn cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
+        let mut c = start::danger();
         let path = std::env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(self.0.join("bin")).chain(std::env::split_paths(&path));
         c.current_dir(&self.0)
@@ -76,9 +79,6 @@ impl Project {
             // Keep the resolver inside this project: the stub, never a
             // managed copy from an earlier run that downloaded one.
             .env("XDG_CACHE_HOME", self.0.join("cache"))
-            // `DANGER_Z3` outranks PATH, so an inherited one would answer
-            // in place of the scripted solver.
-            .env_remove("DANGER_Z3")
             .env("DANGER_BUILD_HOST", MIR_PASS);
         c
     }
@@ -119,18 +119,6 @@ fn result(output: Output, success: bool) -> String {
         assert!(!text.contains("RESULT: PASS"), "{text}");
     }
     text
-}
-
-/// The real solver: the one `DANGER_Z3` names, or else `z3` on PATH.
-fn real_z3() -> std::ffi::OsString {
-    std::env::var_os("DANGER_Z3").filter(|v| !v.is_empty()).unwrap_or_else(|| "z3".into())
-}
-
-/// CI installs Z3, so its absence there is a failure.
-fn live_z3() -> bool {
-    let live = Command::new(real_z3()).arg("--version").output().is_ok_and(|out| out.status.success());
-    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
-    live
 }
 
 #[test]
@@ -376,7 +364,7 @@ fn a_build_relies_on_a_range_only_after_its_own_proof() {
 
 #[test]
 fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
-    if !live_z3() {
+    if !start::live_z3() {
         eprintln!("skipped: z3 is not on PATH");
         return;
     }
@@ -386,9 +374,7 @@ fn a_licensing_proof_counts_the_wrapped_value_of_an_overflow() {
     p.write("high.dg", source);
     let build = || {
         let mut c = p.cmd();
-        if let Some(z3) = std::env::var_os("DANGER_Z3").filter(|v| !v.is_empty()) {
-            c.env("DANGER_Z3", z3);
-        }
+        c.env("DANGER_Z3", start::real_z3());
         c.args(["build", "high.dg", "--release", "--prove"]).output().unwrap()
     };
     let out = build();

@@ -1,13 +1,12 @@
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn danger_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_danger")
-}
 
 fn write_temp_dg(name: &str, body: &str) -> PathBuf {
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -19,7 +18,7 @@ fn write_temp_dg(name: &str, body: &str) -> PathBuf {
 }
 
 fn run_check(path: &PathBuf, extra_args: &[&str]) -> Output {
-    let mut cmd = Command::new(danger_bin());
+    let mut cmd = start::prover();
     cmd.arg("check").arg(path);
     for arg in extra_args {
         cmd.arg(arg);
@@ -37,13 +36,6 @@ fn combined_of(out: &Output) -> String {
 
 fn stdout_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-/// CI installs Z3, so its absence there is a failure.
-fn live_z3() -> bool {
-    let live = Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success());
-    assert!(live || std::env::var_os("CI").is_none(), "CI runs the solver cases: put z3 on PATH");
-    live
 }
 
 #[test]
@@ -179,7 +171,7 @@ fn e2e_csl_framing_pass_and_fail() {
 
 #[test]
 fn e2e_smt_induction_pass_and_fail() {
-    let available = live_z3();
+    let available = start::live_z3();
     let good = write_temp_dg(
         "smt_good",
         r#"
@@ -234,7 +226,7 @@ fn e2e_tv_bv_equiv_pass_and_fail() {
     );
     let out_good = run_check(&good, &["--prove", "--verbose"]);
     let txt_good = combined_of(&out_good);
-    if !live_z3() {
+    if !start::live_z3() {
         assert!(!out_good.status.success() && txt_good.contains("Z3"), "{txt_good}");
         return;
     }
@@ -334,7 +326,7 @@ fn formal_errors_and_module_selection_agree_in_human_and_json_results() {
         proc a { store @relaxed x = 1; let u = load @relaxed y; }
         proc b { store @relaxed y = 1; let v = load @relaxed x; }
         expect [] => pass;").unwrap();
-    let run = |args: &[&str]| Command::new(danger_bin()).current_dir(root)
+    let run = |args: &[&str]| start::prover().current_dir(root)
         .env("DANGER_TARGET_DIR", root.join("cache"))
         .args(["check", "--arch=aarch64", "--explorer=local"]).args(args).output().unwrap();
     let good = run(&["--json", "--module=good"]);

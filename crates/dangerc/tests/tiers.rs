@@ -1,8 +1,10 @@
 //! What a check or a build reuses or leaves out to be quick, through the real command.
 
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct Dir(PathBuf);
 
@@ -15,7 +17,7 @@ impl Dir {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_danger")).current_dir(&self.0).env("DANGER_TARGET_DIR", self.0.join("cache")).env_remove("DANGER_SHARED_DIR").args(args).output().unwrap();
+        let out = start::danger().current_dir(&self.0).env("DANGER_TARGET_DIR", self.0.join("cache")).env_remove("DANGER_SHARED_DIR").args(args).output().unwrap();
         (out.status.code().unwrap(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
     }
 

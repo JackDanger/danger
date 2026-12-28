@@ -1,6 +1,8 @@
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 struct Project(PathBuf);
 
@@ -19,9 +21,8 @@ impl Project {
     }
 
     fn invoke(&self, args: &[&str]) -> String {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_danger"));
+        let mut cmd = start::danger();
         cmd.current_dir(&self.0)
-            .env_remove("DANGER_HOME")
             .env("DANGER_TARGET_DIR", self.0.join("cache"))
             .env("DANGER_BUILD_HOST", "exit 37");
         let doctor = args.first() == Some(&"doctor");

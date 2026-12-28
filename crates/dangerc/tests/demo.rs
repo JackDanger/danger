@@ -1,12 +1,13 @@
-use std::process::Command;
+#[path = "support/start.rs"]
+mod start;
+
 
 #[test]
 fn demo_shows_the_collision_and_keeps_the_full_trace_optional() {
     let cache = std::env::temp_dir().join(format!("danger-demo-{}", std::process::id()));
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_danger"));
+    let mut cmd = start::danger();
     cmd.arg("demo")
-        .env("DANGER_TARGET_DIR", &cache)
-        .env_remove("DANGER_HOME");
+        .env("DANGER_TARGET_DIR", &cache);
     let summary = cmd.output().unwrap();
     assert!(
         summary.status.success(),

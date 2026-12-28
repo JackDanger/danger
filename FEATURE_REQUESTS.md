@@ -387,8 +387,3 @@ Where one does not hold yet, the gap is a request below.
   several times faster (not measured exactly). Done when such a call folds to its value.
 - **Shift by a variable.** `x << k` with `k` a local is refused, though the explorer runs it.
   Done when a shift by a value proved below the width lowers to a bit-vector shift.
-- **One clean environment for every CLI test.** `tests/prove.rs` stubbed z3 on PATH, but an
-  inherited `DANGER_Z3` outranked the stub, so five tests failed on a machine that set it. Each of
-  `cli.rs`, `lifeline.rs`, `prove.rs` and `progress.rs` strips its own list of variables, and
-  `claims.rs` looks for z3 on PATH only. Done when one helper runs `danger` with every `DANGER_*`
-  and solver variable cleared, and a test opts back in to the real solver by name.

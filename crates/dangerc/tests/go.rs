@@ -1,11 +1,12 @@
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn danger() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_danger"));
-    cmd.env_remove("DANGER_HOME");
-    cmd
+    start::danger()
 }
 
 fn repo_root() -> PathBuf {

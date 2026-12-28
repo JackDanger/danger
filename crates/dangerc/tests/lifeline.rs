@@ -3,6 +3,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -40,10 +43,7 @@ impl Project {
     }
 
     fn start(&self, command: &str) -> Child {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
-        for k in ["DANGER_TOOLCHAIN", "DANGER_BUILD_HOST", "RATTLE", "RATTLE_SOURCES", "DANGER_FORK_ROOT", "DANGER_LIFELINE"] {
-            c.env_remove(k);
-        }
+        let mut c = start::danger();
         c.env("DANGER_HOME", self.0.join("runtime"))
             .current_dir(&self.0)
             .args([command, "slow.dg"])

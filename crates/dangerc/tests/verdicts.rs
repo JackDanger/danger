@@ -1,12 +1,15 @@
+#[path = "support/start.rs"]
+mod start;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name)
 }
 
 fn danger(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_danger")).args(args).output().expect("danger runs")
+    start::prover().args(args).output().expect("danger runs")
 }
 
 fn expectations_hold(name: &str) {

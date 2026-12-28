@@ -1,21 +1,10 @@
+#[path = "support/start.rs"]
+mod start;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn cli() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_danger"));
-    for k in [
-        "DANGER_HOME",
-        "DANGER_TOOLCHAIN",
-        "DANGER_BUILD_HOST",
-        "RATTLE",
-        "RATTLE_SOURCES",
-        "DANGER_FORK_ROOT",
-    ] {
-        c.env_remove(k);
-    }
-    c
-}
 /// What a toolchain prints whose explorer passed the comparison.
 const RULES: &str = "- this explorer runs models by version 1 of Danger's rules";
 
@@ -43,7 +32,7 @@ impl Project {
         fs::write(path, contents).unwrap();
     }
     fn cmd(&self) -> Command {
-        let mut c = cli();
+        let mut c = start::danger();
         #[cfg(unix)]
         {
             c.env("DANGER_HOME", self.0.with_extension("runtime"));

@@ -1,7 +1,9 @@
 //! `danger audit` through the real command line.
 #![cfg(unix)]
+#[path = "support/start.rs"]
+mod start;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct Suite(PathBuf);
 
@@ -15,7 +17,7 @@ impl Suite {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String) {
-        let output = Command::new(env!("CARGO_BIN_EXE_danger"))
+        let output = start::danger()
             .args(args)
             .current_dir(&self.0)
             .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
