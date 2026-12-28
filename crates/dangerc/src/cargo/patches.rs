@@ -22,7 +22,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("ndarray", &["0.17.2"]),
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
-    ("rayon", &["1.12.0"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
@@ -1001,30 +1000,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             (
                 "pub struct f16(u16);",
                 "pub struct f16(u16);\nunsafe impl zerocopy::KnownLayout for f16 {}\nunsafe impl zerocopy::Immutable for f16 {}\nunsafe impl zerocopy::TryFromBytes for f16 {}\nunsafe impl zerocopy::FromZeros for f16 {}\nunsafe impl zerocopy::FromBytes for f16 {}\nunsafe impl zerocopy::IntoBytes for f16 {}",
-            ),
-        ],
-    },
-    CrateRewrite {
-        package: "rayon",
-        markers: &[
-            "fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
-        ],
-        replacements: &[
-            (
-                "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self>;",
-                "    fn consume_chunk_by<F: Folder<Self>>(self, pred: &impl Fn(&T, &T) -> bool, folder: F) -> F;",
-            ),
-            (
-                "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self> {\n        self.chunk_by(pred)\n    }",
-                "    fn consume_chunk_by<F: Folder<Self>>(self, pred: &impl Fn(&T, &T) -> bool, folder: F) -> F {\n        folder.consume_iter(self.chunk_by(pred))\n    }",
-            ),
-            (
-                "    fn chunk_by(self, pred: &impl Fn(&T, &T) -> bool) -> impl Iterator<Item = Self> {\n        self.chunk_by_mut(pred)\n    }",
-                "    fn consume_chunk_by<F: Folder<Self>>(self, pred: &impl Fn(&T, &T) -> bool, folder: F) -> F {\n        folder.consume_iter(self.chunk_by_mut(pred))\n    }",
-            ),
-            (
-                "            folder = folder.consume_iter(slice.chunk_by(pred));",
-                "            folder = slice.consume_chunk_by(pred, folder);",
             ),
         ],
     },
