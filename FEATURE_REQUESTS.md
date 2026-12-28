@@ -124,10 +124,6 @@ Where one does not hold yet, the gap is a request below.
 - **Follow a local through `&mut` in the MIR explorer.** Only a `let` at the top of a process and plain
   assignments record a local, so `unseen.rs` refuses a pass of a claim whose local changes otherwise.
   Done when such a claim gets a verdict.
-- **Check a model whose Rust code keeps state in a `static`.** `danger check`, `test` and `prove` refuse
-  it, and only `--explorer mir --fine` gives a verdict. An atomic `static` could count as `shared` state.
-  Done when the local checker finds the failure in the test
-  `state_that_only_rust_code_knows_is_never_passed_over` in place of refusing the program.
 - **Store what a lock guards in one statement.** `lock g = m { store x = *g; }` ends in `cannot find value
   g in this scope`, though the program is valid. `let v: u8 = *g; store x = v;` works. Done when the
   first form checks, builds and proves as the second does.

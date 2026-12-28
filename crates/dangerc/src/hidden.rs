@@ -107,7 +107,7 @@ mod tests {
     fn a_static_that_rust_code_can_change_is_refused() {
         for items in [
             "static M: std::sync::Mutex<u8> = std::sync::Mutex::new(0);",
-            "static A: AtomicU8 = AtomicU8::new(0);",
+            "static A: AtomicU8 = AtomicU8::new(0);\nfn next() -> u8 { A.fetch_add(1, SeqCst) }",
             "static A: [std::sync::atomic::AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];",
             "static mut N: u8 = 0;",
             "static C: std::sync::OnceLock<u8> = std::sync::OnceLock::new();",

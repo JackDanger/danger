@@ -58,9 +58,12 @@ overrides in the model build only. `#[model]` and `#[native]` keep an item, `pro
 one build, for helpers that differ in whole. Bug variants are Cargo-style features, read with
 `cfg!(feature = "..")` and `#[cfg(feature = "..")]`.
 
-A `static` may only hold a value that nobody can change. `danger check` and `danger prove` refuse a
+An atomic `static` of the file counts as `shared` state if each use is a `load`, `store`, `swap`, `fetch_and`,
+`fetch_or`, `fetch_xor` or `compare_exchange` with a written ordering, so `M.store(1, SeqCst)` is
+`store M = 1`. `fetch_add` wraps where `fetch M += 1` stops, so declare a counter `shared`.
+Any other `static` may only hold a value that nobody can change. `danger check` and `danger prove` refuse a
 model whose Rust code has a `static mut`, a thread-local value or a `static` of another type than those
-known to be fixed, such as an atomic or a `Mutex`, since they see only `shared`, `aux` and local state.
+known to be fixed, such as a `Mutex`, since they see only `shared`, `aux` and local state.
 Files, the environment, a dependency's own statics and what a leaked or raw pointer leads to are state
 too. After its search `danger check` takes some steps again, a few for each place in the
 program, and ends in `REFUSED` with `HIDDEN STATE` if one does not end as it did before.

@@ -44,6 +44,7 @@ mod quick;
 mod search;
 mod sema;
 mod spec_proof;
+mod statics;
 mod sugar;
 mod suite;
 mod symmetry;

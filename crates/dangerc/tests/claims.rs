@@ -413,6 +413,19 @@ fn a_pass_of_the_mir_explorer_stands_only_for_what_was_compared() {
 fn state_that_only_rust_code_knows_is_never_passed_over() {
     let source = "use std::sync::atomic::{AtomicU8, Ordering::SeqCst};\nstatic M: AtomicU8 = AtomicU8::new(0);\nshared x: u8 = 0;\nproc p { M.store(1, SeqCst); M.store(2, SeqCst); }\nproc q { let n: u8 = M.load(SeqCst); store x = n; }\ninvariant c: x != 1;\nexpect [] => pass;\n";
     let p = Project::new("hidden");
+    // An atomic counts as `shared` state, and the search finds the run in which `q` reads the 1.
+    for args in [&["check", "--json"][..], &["check", "--json", "--fine"], &["check", "--json", "--prove"]] {
+        let run = p.run(source, args);
+        assert_eq!((run.code, run.claim("c").as_str()), (1, "broken broken"), "{args:?}: {}", run.text);
+    }
+    assert_eq!(p.run(source, &["test"]).code, 1);
+    assert_ne!(p.run(source, &["prove"]).code, 0);
+    let fixed = p.run(&source.replace("M.store(1, SeqCst); ", ""), &["check", "--json"]);
+    assert_eq!((fixed.code, fixed.claim("c").as_str()), (0, "settled checked"), "{}", fixed.text);
+    let helped = source.replace("proc q { let n: u8 = M.load(SeqCst);", "fn read() -> u8 { M.load(SeqCst) }\nproc q { let n: u8 = read();");
+    assert_eq!(p.run(&helped, &["check"]).code, 1);
+    // A sum wraps, which no operation on `shared` state does.
+    let source = &source.replace("M.store(1, SeqCst); M.store(2, SeqCst);", "M.fetch_add(1, SeqCst); M.fetch_add(1, SeqCst);");
     for args in [&["check"][..], &["check", "--fine"], &["check", "--prove"], &["test"], &["prove"]] {
         let run = p.run(source, args);
         assert!(run.code != 0 && run.text.contains("m.dg:2") && run.text.contains("declare it `shared`") && !run.text.contains("PASS"), "{args:?}: {}", run.text);

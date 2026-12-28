@@ -50,6 +50,14 @@ struct Clause {
 }
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+    let shared = crate::statics::as_shared(&tokens).and_then(|tokens| written(tokens).ok());
+    match shared.filter(crate::statics::stands) {
+        Some(program) => Ok(program),
+        None => written(tokens),
+    }
+}
+
+fn written(tokens: Vec<Token>) -> Result<Program> {
     reject_reserved_and_v2(&tokens)?;
     let tokens = flatten(tokens)?;
     let functions = Rc::new(Functions::of(&tokens));
