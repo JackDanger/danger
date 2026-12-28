@@ -1,0 +1,135 @@
+use driver::Session;
+use std::collections::HashMap;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[never_panics]
+#[unconfined]
+pub fn resolve_missing(
+    session: &mut Session,
+    expanders: &[(String, String)],
+) -> Result<bool, String> {
+    let missing = session.take_missing_proc_macros();
+    if missing.is_empty() {
+        return Ok(false);
+    }
+    let mut by_package: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (package, name, input) in missing {
+        by_package.entry(package).or_default().push((name, input));
+    }
+    let mut results = Vec::new();
+    let mut expansion_id: usize = 1;
+    for (package, calls) in by_package {
+        let Some(program) = find_expander(expanders, &package) else {
+            return Err(format!(
+                "error: no procedural macro expander registered for `{package}`"
+            ));
+        };
+        let mut payload = String::new();
+        for (name, input) in &calls {
+            payload.push_str(&format!(
+                "bang {name} {expansion_id} 0 {}\n{input}",
+                input.len()
+            ));
+            expansion_id = expansion_id.saturating_add(1);
+        }
+        let stdout = run_expander(program, &payload)?;
+        let outputs = parse_responses(&stdout, &package, &calls)?;
+        for ((name, input), output) in calls.into_iter().zip(outputs) {
+            results.push(((package.clone(), name, input), output));
+        }
+    }
+    session.add_proc_macro_results(results);
+    Ok(true)
+}
+
+#[never_panics]
+#[unconfined]
+pub fn resolve_missing_refs(
+    session: &mut Session,
+    expanders: &[(&str, &str)],
+) -> Result<bool, String> {
+    let owned: Vec<(String, String)> = expanders
+        .iter()
+        .map(|&(package, path)| (String::from(package), String::from(path)))
+        .collect();
+    resolve_missing(session, &owned)
+}
+
+#[never_panics]
+fn find_expander<'a>(expanders: &'a [(String, String)], package: &str) -> Option<&'a str> {
+    for (name, path) in expanders {
+        if name.as_str() == package {
+            return Some(path.as_str());
+        }
+    }
+    None
+}
+
+#[never_panics]
+#[unconfined]
+fn run_expander(program: &str, payload: &str) -> Result<Vec<u8>, String> {
+    let mut child = Command::new(program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("error: cannot start proc-macro expander `{program}`: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("error: cannot write to proc-macro expander `{program}`: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("error: proc-macro expander `{program}` failed: {e}"))?;
+    Ok(output.stdout)
+}
+
+#[never_panics]
+fn parse_responses(
+    bytes: &[u8],
+    package: &str,
+    calls: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    let mut outputs = Vec::with_capacity(calls.len());
+    let mut cursor = 0usize;
+    for (name, _) in calls {
+        let rest = bytes
+            .get(cursor..)
+            .ok_or_else(|| format!("error: proc-macro `{package}::{name}` returned truncated output"))?;
+        let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
+            return Err(format!(
+                "error: proc-macro `{package}::{name}` returned malformed header"
+            ));
+        };
+        let header_bytes = rest.get(..nl).unwrap_or(&[]);
+        let header = core::str::from_utf8(header_bytes)
+            .map_err(|_| format!("error: proc-macro `{package}::{name}` header is not UTF-8"))?;
+        let Some((status, len_str)) = header.trim_end().split_once(' ') else {
+            return Err(format!(
+                "error: proc-macro `{package}::{name}` header has no length"
+            ));
+        };
+        let Ok(len) = len_str.parse::<usize>() else {
+            return Err(format!(
+                "error: proc-macro `{package}::{name}` header has invalid length"
+            ));
+        };
+        let body_start = cursor.saturating_add(nl).saturating_add(1);
+        let body_end = body_start.saturating_add(len);
+        let body_bytes = bytes
+            .get(body_start..body_end)
+            .ok_or_else(|| format!("error: proc-macro `{package}::{name}` body is truncated"))?;
+        let text = core::str::from_utf8(body_bytes)
+            .map_err(|_| format!("error: proc-macro `{package}::{name}` output is not UTF-8"))?;
+        if status != "ok" {
+            return Err(format!(
+                "error: proc-macro `{package}::{name}` failed: {text}"
+            ));
+        }
+        outputs.push(String::from(text));
+        cursor = body_end;
+    }
+    Ok(outputs)
+}

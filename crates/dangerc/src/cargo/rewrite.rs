@@ -965,15 +965,23 @@ fn strip_cfg_test_mods(text: String, cfg: &Cfg) -> String {
     out
 }
 
-fn exported_use_name(tokens: &Tokens, start: usize, end: usize) -> Option<String> {
+fn exported_use_pair(tokens: &Tokens, start: usize, end: usize) -> Option<(String, String)> {
     if start >= end {
         return None;
     }
     let last = end - 1;
-    if tokens.kind(last) == Some(Kind::Ident) {
-        return Some(tokens.spelling(last).trim_start_matches("r#").to_string());
+    if tokens.kind(last) != Some(Kind::Ident) {
+        return None;
     }
-    None
+    let exported = tokens.spelling(last).trim_start_matches("r#").to_string();
+    if end >= start + 3
+        && tokens.is_ident(end - 2, "as")
+        && tokens.kind(end - 3) == Some(Kind::Ident)
+    {
+        let original = tokens.spelling(end - 3).trim_start_matches("r#").to_string();
+        return Some((exported, original));
+    }
+    Some((exported.clone(), exported))
 }
 
 pub struct Rewriter<'a> {
@@ -1213,7 +1221,7 @@ impl Rewriter<'_> {
         if !tokens.is_path_separator(after_root) {
             return String::new();
         }
-        let mut names = Vec::new();
+        let mut names: Vec<(String, String)> = Vec::new();
         let next = after_root + 2;
         if tokens.is_punct(next, b'*') {
             if let Some(entries) = self.scope.reach.get(crate_name) {
@@ -1221,7 +1229,7 @@ impl Rewriter<'_> {
                     if *distance == 0 {
                         if let Some(mc) = self.macros.get(package) {
                             for def in &mc.definitions {
-                                names.push(def.name.clone());
+                                names.push((def.name.clone(), def.name.clone()));
                             }
                         }
                     }
@@ -1242,27 +1250,52 @@ impl Rewriter<'_> {
                     }
                     cursor += 1;
                 }
-                if let Some(exported) = exported_use_name(tokens, start, cursor) {
-                    names.push(exported);
+                if let Some(pair) = exported_use_pair(tokens, start, cursor) {
+                    names.push(pair);
                 }
                 if cursor < close {
                     cursor += 1;
                 }
             }
-        } else if let Some(exported) = exported_use_name(tokens, next, last) {
-            names.push(exported);
+        } else if let Some(pair) = exported_use_pair(tokens, next, last) {
+            names.push(pair);
         }
         let mut out = String::new();
-        for ident in names {
+        for (ident, original) in names {
             if ident == "_" || ident == "self" || tokens.text.contains(&format!("macro_rules! {ident}")) {
                 continue;
             }
             super::files::reads_another();
             if self.emitted_macro_stubs.insert(ident.clone()) {
-                out.push_str(&format!("#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ () => {{}}; }}\n"));
+                if let Some(package) = self.direct_bang_proc_macro(crate_name, &original) {
+                    let key = super::host::digest(&[package]);
+                    out.push_str(&format!(
+                        "#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ ($($__t:tt)*) => {{ builtin # proc_macro {key:?} {original:?} }}; }}\n"
+                    ));
+                } else {
+                    out.push_str(&format!("#[macro_export] #[doc(hidden)] macro_rules! {ident} {{ () => {{}}; }}\n"));
+                }
             }
         }
         out
+    }
+
+    fn direct_bang_proc_macro(&self, crate_name: &str, macro_name: &str) -> Option<&str> {
+        for (distance, package) in self.scope.reach.get(crate_name)? {
+            if *distance != 0 {
+                continue;
+            }
+            if let Some(mc) = self.macros.get(package) {
+                if mc
+                    .definitions
+                    .iter()
+                    .any(|def| def.kind == MacroKind::Bang && def.name == macro_name)
+                {
+                    return Some(package.as_str());
+                }
+            }
+        }
+        None
     }
 
     fn is_direct_proc_macro(&self, name: &str) -> bool {
@@ -1886,5 +1919,60 @@ fn f() {}
         let input = "extern {\n    fn c();\n}\n#[no_mangle]\n#[inline(never)]\npub(crate) unsafe fn hot() {}\n#[no_mangle]\npub extern \"C\" fn kept() {}\n";
         let out = normalize_exports(input.to_string()).unwrap();
         assert_eq!(out, "extern \"C\" {\n    fn c();\n}\n\n#[inline(never)]\npub(crate) unsafe fn hot() {}\n#[no_mangle]\npub extern \"C\" fn kept() {}\n");
+    }
+
+    #[test]
+    fn pub_use_bang_proc_macro_emits_builtin_proc_macro_stub() {
+        let mut scope = Scope::default();
+        let pkg = "registry+https://example.invalid#my_macros@1.0.0".to_string();
+        scope.reach.insert("my_macros".to_string(), vec![(0, pkg.clone())]);
+        let mut macros = HashMap::new();
+        macros.insert(
+            pkg.clone(),
+            super::super::host::MacroCrate {
+                definitions: vec![
+                    MacroDef {
+                        kind: MacroKind::Bang,
+                        name: "gen_enum".to_string(),
+                        function: "gen_enum".to_string(),
+                        helpers: Vec::new(),
+                    },
+                    MacroDef {
+                        kind: MacroKind::Derive,
+                        name: "MyDerive".to_string(),
+                        function: "my_derive".to_string(),
+                        helpers: Vec::new(),
+                    },
+                ],
+                expander: PathBuf::from("/tmp/expander"),
+            },
+        );
+        let mut expanders = HashMap::new();
+        let mut rewriter = Rewriter {
+            scope: &scope,
+            macros: &macros,
+            expanders: &mut expanders,
+            expansions: 0,
+            emitted_macro_stubs: HashSet::new(),
+        };
+        let input = "pub use my_macros::gen_enum;\npub use my_macros::gen_enum as renamed_gen;\npub use my_macros::MyDerive;\n";
+        let rewritten = rewriter.file(input, Path::new(".")).unwrap();
+        let key = super::super::host::digest(&[&pkg]);
+        assert!(
+            rewritten.contains(&format!(
+                "macro_rules! gen_enum {{ ($($__t:tt)*) => {{ builtin # proc_macro {key:?} \"gen_enum\" }}; }}"
+            )),
+            "missing bang proc-macro stub:\n{rewritten}"
+        );
+        assert!(
+            rewritten.contains(&format!(
+                "macro_rules! renamed_gen {{ ($($__t:tt)*) => {{ builtin # proc_macro {key:?} \"gen_enum\" }}; }}"
+            )),
+            "missing aliased bang proc-macro stub:\n{rewritten}"
+        );
+        assert!(
+            rewritten.contains("macro_rules! MyDerive { () => {}; }"),
+            "derive stub should stay empty:\n{rewritten}"
+        );
     }
 }

@@ -15,6 +15,7 @@ use base::Name;
 use cli::arguments::{Arguments, Target};
 use cli::disk;
 use cli::header::Kind;
+use cli::proc_macro;
 use codegen::Unit;
 use driver::{KeptBodies, Scratches, Session};
 use engine::Mode;
@@ -60,6 +61,7 @@ pub struct Kept {
     pub versions: Versions,
     pub object: Option<Arc<Object>>,
     pub specialized: Option<Specialized>,
+    pub proc_macros: Vec<(String, String)>,
     /// Present only for `--target arm64-macos | aarch64-linux` incremental builds.
     pub arm64: Option<Arm64Kept>,
 }
@@ -143,6 +145,7 @@ impl Kept {
                     _ => None,
                 }
             },
+            proc_macros: listed.proc_macros.clone(),
             arm64: is_arm64.then(Arm64Kept::new),
         }
     }
@@ -268,7 +271,7 @@ impl Kept {
     #[unconfined]
     fn export(&mut self, pool: &Pool) -> Result<Interfaces, String> {
         match &mut self.origin {
-            Origin::Source(session) => jobs::export(session, pool),
+            Origin::Source(session) => jobs::export(session, &self.proc_macros, pool),
             Origin::Built(files) => Interfaces::open(&files.stem),
         }
     }
@@ -277,9 +280,11 @@ impl Kept {
     #[unconfined]
     fn compile(&mut self, pool: &Pool) -> Result<(), String> {
         let (mut versions, object) = match (&mut self.origin, &mut self.specialized) {
-            (Origin::Source(session), None) => (Versions::none(), object_of(session, pool)?),
+            (Origin::Source(session), None) => {
+                (Versions::none(), object_of(session, &self.proc_macros, pool)?)
+            }
             (Origin::Source(session), Some(specialized)) => {
-                self.object = take_bodies(session, specialized, pool)?;
+                self.object = take_bodies(session, &self.proc_macros, specialized, pool)?;
                 return Ok(());
             }
             (Origin::Built(files), None) => files.read_object("rto", pool)?,
@@ -322,7 +327,16 @@ impl Kept {
         };
         match &mut self.origin {
             Origin::Source(session) => {
-                let outcome = session.bodies_again(&mut arm64.by_batch, pool);
+                let mut outcome = session.bodies_again(&mut arm64.by_batch, pool);
+                for _ in 0..64 {
+                    if outcome.is_err()
+                        && proc_macro::resolve_missing(session, &self.proc_macros)?
+                    {
+                        outcome = session.bodies_again(&mut arm64.by_batch, pool);
+                        continue;
+                    }
+                    break;
+                }
                 let edited = jobs::worded(session, outcome)?;
                 let new_foreign = edited.rest.foreign().to_vec();
                 if edited.changes.is_empty()
@@ -358,19 +372,40 @@ impl Kept {
 
 /// Gives the last object, if the crate's own MIR is as it was.
 #[never_panics]
+#[unconfined]
 fn take_bodies(
     session: &mut Session,
+    expanders: &[(String, String)],
     specialized: &mut Specialized,
     pool: &Pool,
 ) -> Result<Option<Arc<Object>>, String> {
-    let outcome = session.bodies_again(&mut specialized.by_batch, pool);
+    let mut outcome = session.bodies_again(&mut specialized.by_batch, pool);
+    for _ in 0..64 {
+        if outcome.is_err() && proc_macro::resolve_missing(session, expanders)? {
+            outcome = session.bodies_again(&mut specialized.by_batch, pool);
+            continue;
+        }
+        break;
+    }
     specialized.take_edit(jobs::worded(session, outcome)?);
     Ok(specialized.object())
 }
 
 #[never_panics]
-fn object_of(session: &mut Session, pool: &Pool) -> Result<Object, String> {
-    let outcome = session.object(pool);
+#[unconfined]
+fn object_of(
+    session: &mut Session,
+    expanders: &[(String, String)],
+    pool: &Pool,
+) -> Result<Object, String> {
+    let mut outcome = session.object(pool);
+    for _ in 0..64 {
+        if outcome.is_err() && proc_macro::resolve_missing(session, expanders)? {
+            outcome = session.object(pool);
+            continue;
+        }
+        break;
+    }
     jobs::worded(session, outcome)
 }
 

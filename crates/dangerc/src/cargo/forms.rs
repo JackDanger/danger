@@ -3495,7 +3495,7 @@ fn scan_pin_box_dyn_impls(tokens: &Tokens, text: &str, edits: &mut Vec<(usize, u
                 "\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + '__dg>> {{{body}}}\n\n{alloc_cfg}impl<{gen_params}> {trait_name} for Pin<{box_path}<dyn {trait_name}{dyn_args} + Send + Sync + '__dg>> {{{body}}}"
             ));
         }
-        if !raw_body.contains("(**self).") {
+        if !raw_body.contains("(**self).") && !raw_body.contains("(self)") {
             let ref_gen_params = format!("'__dg_ref, {gen_params}");
             companion.push_str(&format!(
                 "\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + '__dg)> {{{body}}}\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + Send + '__dg)> {{{body}}}\n\nimpl<{ref_gen_params}> {trait_name} for Pin<&'__dg_ref mut (dyn {trait_name}{dyn_args} + Send + Sync + '__dg)> {{{body}}}"

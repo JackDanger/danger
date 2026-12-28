@@ -1543,6 +1543,16 @@ fn prepare_units(
             add("--no-debug-assertions", name.clone());
         }
     }
+    let mut bang_macros: Vec<(&String, &host::MacroCrate)> = macros
+        .iter()
+        .filter(|(_, mc)| mc.definitions.iter().any(|def| def.kind == host::MacroKind::Bang))
+        .collect();
+    bang_macros.sort_by_key(|(package, _)| package.as_str());
+    for (package, mc) in bang_macros {
+        let key = host::digest(&[package]);
+        options.push("--proc-macro".to_string());
+        options.push(format!("{key}={}", mc.expander.display()));
+    }
     if let Ok(entries) = std::fs::read_dir(dir.join("units")) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
