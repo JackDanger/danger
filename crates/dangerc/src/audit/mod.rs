@@ -142,7 +142,7 @@ fn request(args: &[OsString]) -> Result<Request, String> {
         let arg = arg?;
         let mut value = |what: &str| args.next().transpose()?.map(str::to_string).ok_or(format!("{arg} takes {what}"));
         match arg {
-            "--json" => request.json = true,
+            "--json" | "--brief" => request.json = true,
             "--verbose" | "-v" => request.verbose = true,
             "--variant" => request.variants.push(value("a name")?),
             "--model" => request.model = Some(value("a name")?),
@@ -167,7 +167,7 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     if args.iter().any(|a| a == "--mutate") {
         return mutate::run(args);
     }
-    let json = args.iter().any(|a| a == "--json");
+    let json = args.iter().filter_map(|a| a.to_str()).any(crate::cli::brief::asks_for_json);
     let audited = request(args).and_then(|request| {
         let source = Source::load(&request.file)?;
         let audit = audit(&source, &request)?;

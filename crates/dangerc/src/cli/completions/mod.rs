@@ -44,7 +44,7 @@ const SHELLS: &str = "bash zsh fish powershell";
 const EXAMPLES: &str = "counter bank alternating_bit epoch_reclamation even gzippy_ring lemma_decomposition mpmc_queue paxos peterson postgres_fastpath postgres_group postgres_lmgr postgres_releaseprocess quorum_ack s3_cleanup stale_generation termination three_counters two_phase_commit unwind_linear unwind_worker";
 const CARGO: &str = "--cargo --go --manifest-path --package --bin --features --no-default-features --all-features --locked --offline --frozen --target-dir --quiet --verbose --release";
 const BUILD: &str = "--backend --target --target-cpu --edition --output --variant --verdict --trust-deps --unproved --prove";
-const CHECK: &str = "--explorer --module --fine --max-states --no-liveness --no-symmetry --allow-slow-storage --json --lib --edition --workspace --all-targets";
+const CHECK: &str = "--explorer --module --fine --max-states --no-liveness --no-symmetry --allow-slow-storage --json --brief --lib --edition --workspace --all-targets";
 const VALUES: &[(&str, &str)] = &[
     ("--backend", "rustc go rattle rattle-o3 llvm"),
     ("--explorer", "local mir"),
@@ -59,9 +59,9 @@ fn flags(cmd: &str) -> String {
         "run" => format!("{CARGO} {BUILD} --rattle-deps --on-host"),
         "check" => format!("{CARGO} {CHECK} --rattle-deps --model --variant --spec"),
         "test" => format!("{CARGO} {CHECK} --quick --list --no-run --no-fail-fast"),
-        "prove" => "--try --variant --model --check --fresh --json".into(),
+        "prove" => "--try --variant --model --check --fresh --json --brief".into(),
         "new" | "init" => "--rattle --model --go --lib --bin --edition --name --vcs --offline".into(),
-        "audit" => "--variant --model --max-states --json --verbose".into(),
+        "audit" => "--variant --model --max-states --json --brief --verbose".into(),
         "demo" => "--source --trace".into(),
         "emit" => "--go --model --variant --output".into(),
         "doctor" => "--backend --probe --json".into(),

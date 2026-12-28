@@ -143,9 +143,6 @@ Where one does not hold yet, the gap is a request below.
   names none and suggests a larger `--max-states`. Done when it names each word to bound.
 - **Give a process a local array of more than 32 elements.** `let s: [bool; 40] = [false; 40];` that lives
   across a step ends in Rust's `[bool; 40]: Default is not satisfied`, though the program is valid.
-- **Answer an agent in fewer words.** One round of `test`, `audit` and `prove` with `--json` on a model of
-  70 lines printed about 40 KB. A `--brief` form could give each claim's outcome and `next`, and leave
-  traces and states to a second call.
 - **Show Danger's own errors for whole projects.** A type error in a project check can still point
   at generated Rust (`crates/dangerc/src/cargo/checkers.rs`).
 - **Say when a break only takes behavior away.** `danger audit` calls a broken program the same if it

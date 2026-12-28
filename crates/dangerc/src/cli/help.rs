@@ -74,6 +74,7 @@ it and the break does not.
   --model NAME       Audit under another model block
   --max-states N     Search further before giving up on a break
   --json             Print the same facts as one JSON object
+  --brief            The same, cut to what is left to do
   -v, --verbose      Show build and run times
   --mutate f,g       Change one comparison, `&&`, `||`, boolean or number
                      of these functions at a time instead, and report each
@@ -101,6 +102,7 @@ Usage: danger prove FILE.dg [OPTIONS]
   --check          Write nothing, and ask only whether the saved proof is current
   --fresh          Ignore the saved facts and search again
   --json           Print one JSON object
+  --brief          The same, cut to what is left to do
 
 The facts go to FILE.proof beside the model, or FILE.SPEC.proof for a spec.
 Commit it. danger check --prove proves them again from the program, so a wrong
@@ -257,6 +259,7 @@ Model options
                     taken over a minute and most of the time. The
                     checker stops there otherwise.
   --json            Emit one result for a model, Cargo or standalone type check
+  --brief           The same, cut to what is left to do
   -v, --verbose     Show compiler timings
 
 A model check answers each claim by name: every invariant, transition,
@@ -324,6 +327,7 @@ Model options
   --allow-slow-storage
                     Go on when reading states back from disk takes most of the time
   --json            Emit one JSON object with all results and counts
+  --brief           The same, cut to the cases that do not match
   -v, --verbose     Show compiler and test timings
 
   danger test --workspace

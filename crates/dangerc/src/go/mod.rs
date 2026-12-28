@@ -1170,7 +1170,7 @@ fn drive_go_module(
                 i += 1;
             }
             "--verbose" => verbose = true,
-            "--json" => json = true,
+            "--json" | "--brief" => json = true,
             "--list" => list = true,
             "--quick" => quick = true,
             "--fine" => fine = true,

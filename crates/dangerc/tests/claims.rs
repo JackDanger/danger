@@ -739,7 +739,7 @@ fn a_check_does_not_wait_for_the_search_of_another() {
     let source = "shared x: u64 = 0;\nvariant two;\nmodel small { constraint x < 5; }\nproc p[i in 0..2] { loop { fetch x += if two { 2 } else { 1 }; } }\ninvariant c: x != 9 || !two;\n";
     let p = Project::new("beside");
     fs::write(p.0.join("m.dg"), source).unwrap();
-    let mut first = Command::new(env!("CARGO_BIN_EXE_danger"))
+    let mut first = start::prover()
         .current_dir(&p.0)
         .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .env("DANGER_TARGET_DIR", p.0.join("cache"))
@@ -756,4 +756,35 @@ fn a_check_does_not_wait_for_the_search_of_another() {
     assert!(first.try_wait().unwrap().is_none(), "the first search is still on");
     first.kill().unwrap();
     first.wait().unwrap();
+}
+
+/// One round of the loop that AGENTS.md describes, on a model with a broken claim and on its repair.
+#[test]
+fn a_brief_round_is_a_few_lines_and_names_what_is_open() {
+    let p = Project::new("brief");
+    let source = |step: &str, more: &str| {
+        format!(
+            "shared n: u32 = 0;\nshared m: Mutex<u8> = 0;\nproc p[i in 0..2] {{ {step} lock g = m {{ *g += 1; }} }}\n\
+             invariant few: *m <= 2;\ninvariant all: !(p[0].done() && p[1].done()) || n == 2 && *m == 2;\nexpect [] => pass;\n{more}"
+        )
+    };
+    let lost = source("let t = load n; store n = t + 1;", "");
+    let broken = p.run(&lost, &["check", "--brief"]);
+    let report = broken.text.lines().next().unwrap();
+    assert!(broken.code == 1 && report.contains(r#""open":[{"id":"all","line":5,"outcome":"broken""#) && report.contains(r#""full":"danger check m.dg --json""#), "{report}");
+    assert!(!report.contains(r#""id":"few""#) && report.len() < 900, "{report}");
+    let test = p.run(&lost, &["test", "--brief"]);
+    let report = test.text.lines().next().unwrap();
+    assert!(test.code == 1 && report.contains(r#""cases":[{"mode":"coarse","expected":"pass""#), "{report}");
+    let fixed = source("fetch n += 1;", "");
+    let mut round = 0;
+    for command in ["check", "test", "audit", "prove"] {
+        let run = p.run(&fixed, &[command, "--brief"]);
+        let report = run.text.lines().next().unwrap();
+        assert!(report.starts_with(&format!(r#"{{"version":1,"command":"{command}""#)) && report.ends_with('}'), "{}", run.text);
+        round += report.len();
+    }
+    assert!(round < 4000, "{round} bytes");
+    let refused = p.run("proc {", &["prove", "--brief"]);
+    assert!(refused.code == 4 && refused.text.starts_with('{'), "{}", refused.text);
 }

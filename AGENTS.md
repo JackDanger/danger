@@ -22,17 +22,19 @@ Learn the syntax from `danger help language` and the examples, not from memory: 
 
 | Step | Command | Go on when |
 |---|---|---|
-| 1. Check while you edit | `danger check FILE.dg --json` | it exits 0 |
-| 2. Find what your claims miss | `danger audit FILE.dg --json` | it exits 0 |
-| 3. Cover runs of every length | `danger prove FILE.dg --json` | it exits 0, or you report what is open |
-| 4. Keep it true | `danger test FILE.dg --json`, in CI | every `expect` line matches |
+| 1. Check while you edit | `danger check FILE.dg --brief` | it exits 0 |
+| 2. Find what your claims miss | `danger audit FILE.dg --brief` | it exits 0 |
+| 3. Cover runs of every length | `danger prove FILE.dg --brief` | it exits 0, or you report what is open |
+| 4. Keep it true | `danger test FILE.dg --brief`, in CI | every `expect` line matches |
 
-The answer is in `claims[]`. Each claim has an `outcome`, a `reason` and what to do `next`.
+The answer is one JSON object. `open` lists each claim that needs work, with its `outcome`, a `reason` and
+what to do `next`. For the traces and every other detail, run the command in `full`, which has `--json` in
+place of `--brief`.
 
 | Exit | Meaning | Do |
 |---|---|---|
 | 0 | Every claim is settled | Go to the next step |
-| 1 | A claim is broken, and its `trace` is a real run | Fix the program, not the claim |
+| 1 | A claim is broken, and its `trace` in the full report is a real run | Fix the program, not the claim |
 | 2 | Undecided | Follow `next`. This is never a pass |
 | 3 | Refused: the program does something the checker can't follow | Read the reason |
 | 4 | Invalid input, or a missing tool | Fix the line that it names |

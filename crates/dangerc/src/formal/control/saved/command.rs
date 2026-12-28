@@ -11,11 +11,12 @@ use danger_rt::claims::{Claims, Outcome, Status};
 use super::super::{alongside, entire, relates_weak, stated, Effort, Fate, Halt, Job, Offer, Report, BUDGET, OFFERING, REDUCING};
 use super::{beside, clause, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
+use crate::cli::brief;
 use crate::ast::{Only, Program};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
-const USAGE: &str = "usage: danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json]";
+const USAGE: &str = "usage: danger prove FILE.dg [--spec NAME] [--try 'FACT']... [--variant NAME]... [--model NAME] [--check] [--fresh] [--json | --brief]";
 
 /// How many characters of a reason the list of unproved claims keeps.
 const MOST_REASON: usize = 160;
@@ -70,7 +71,7 @@ fn parse(args: &[OsString]) -> Result<Request, String> {
             "--spec" => out.spec = Some(value("a name")?),
             "--check" => out.check = true,
             "--fresh" => out.fresh = true,
-            "--json" => out.json = true,
+            "--json" | "--brief" => out.json = true,
             _ if arg.starts_with('-') => return Err(format!("unknown option `{arg}`. {USAGE}")),
             _ if out.file.as_os_str().is_empty() => out.file = PathBuf::from(arg),
             _ => return Err(format!("one file at a time. {USAGE}")),
@@ -148,7 +149,7 @@ fn listed(claims: impl IntoIterator<Item = impl std::fmt::Display>) -> String {
 
 pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
     let (json, answer) = match parse(args) {
-        Err(why) => (args.iter().any(|a| a == "--json"), Err(why)),
+        Err(why) => (args.iter().filter_map(|a| a.to_str()).any(brief::asks_for_json), Err(why)),
         Ok(request) => (request.json, answer(&request)),
     };
     let mut answer = answer.unwrap_or_else(|why| Answer { code: INVALID, headline: why, ..Answer::default() });
@@ -156,7 +157,7 @@ pub fn run(args: &[OsString]) -> Result<ExitCode, String> {
         answer.in_words_of(spec);
     }
     if json {
-        println!("{}", answer.json());
+        brief::emit(&answer.json());
     } else if answer.code == INVALID {
         eprintln!("danger: {}", answer.headline);
     } else {

@@ -164,6 +164,8 @@ danger test counter.dg --json > results.json &&
 
 Compiler locations from a Rattle host refer to local files. If preprocessing changed a file, the diagnostic points to the prepared copy so the line and column still match.
 
+`check`, `test`, `audit` and `prove` also take `--brief`: the same JSON object cut to what is left to do. `settled` counts the claims that need nothing more. `open` lists the others, `cases` the expected verdicts that did not match, `breaks` what the claims miss, and `unproved` what has no proof. `full` is the command that prints the whole report, with its traces.
+
 For model commands `version: 1` identifies the report format. `next` lists the commands that test a pass further, and `not_checked` names the lemmas, which only `danger prove` reads. `warnings` lists faults in how the model is written, each with a `line` and a `text`, such as `aux` code that is not one step with the lock before it. A `replay` array is a complete argument vector for `danger check`. Pass it directly to a subprocess from the same directory. To request JSON as well, insert `--json` before the first `--` separator or at the end if there is none. For example, this replays the first deliberately broken counter case.
 
 ```python

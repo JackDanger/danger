@@ -32,7 +32,7 @@ fn verdict(audit: &Audit) -> (&'static str, u8) {
 
 pub fn error(json: bool, message: &str) {
     if json {
-        println!("{{\"version\":1,\"command\":\"audit\",\"outcome\":\"error\",\"exit_code\":4,\"error\":{}}}", quoted(message));
+        crate::cli::brief::emit(&format!("{{\"version\":1,\"command\":\"audit\",\"outcome\":\"error\",\"exit_code\":4,\"error\":{}}}", quoted(message)));
     }
     eprintln!("error: {message}");
 }
@@ -84,7 +84,7 @@ fn count(audit: &Audit, status: Status) -> usize {
 pub fn print(request: &Request, audit: &Audit) -> ExitCode {
     let (outcome, code) = verdict(audit);
     if request.json {
-        println!("{}", json(request, audit, outcome, code));
+        crate::cli::brief::emit(&json(request, audit, outcome, code));
     } else {
         text(request, audit, outcome);
     }

@@ -1,4 +1,5 @@
 //! User-facing commands that do not need to compile an input project.
+pub(crate) mod brief;
 mod completions;
 mod doctor;
 pub(crate) mod examples;

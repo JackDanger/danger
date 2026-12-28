@@ -22,14 +22,14 @@ pub(crate) fn error(message: &str) {
         .unwrap_or_default();
     let name = super::projects::alias(command.to_str().unwrap_or(""));
     if matches!(name, "check" | "test" | "doctor")
-        && args.take_while(|v| v != "--").any(|v| v == "--json")
+        && args.take_while(|v| v != "--").any(|v| v.to_str().is_some_and(super::brief::asks_for_json))
     {
-        println!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":{INVALID},\"error\":{}}}", quoted(name), quoted(message));
+        super::brief::emit(&format!("{{\"version\":1,\"command\":{},\"outcome\":\"error\",\"verdict\":null,\"exit_code\":{INVALID},\"error\":{}}}", quoted(name), quoted(message)));
     }
     eprintln!("error: {message}");
 }
 
-fn command_text(argv: &[String]) -> String {
+pub(crate) fn command_text(argv: &[String]) -> String {
     argv.iter()
         .map(|arg| {
             if !arg.is_empty()
@@ -534,8 +534,8 @@ pub(crate) fn start_analysis(
     }
     let failure = failure?;
     if inv.json {
-        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"outcome\":\"refused\",\"verdict\":null,\"exit_code\":{REFUSED},\"error\":{},\"formal\":{}}}",
-            quoted(&inv.file.to_string_lossy()), quoted(&failure), analysis.report.to_json());
+        super::brief::emit(&format!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"outcome\":\"refused\",\"verdict\":null,\"exit_code\":{REFUSED},\"error\":{},\"formal\":{}}}",
+            quoted(&inv.file.to_string_lossy()), quoted(&failure), analysis.report.to_json()));
     } else {
         println!("\nRESULT: REFUSED, a static analysis finds fault with the program\n  {}", failure.replace('\n', "\n  "));
     }
@@ -592,8 +592,8 @@ pub(crate) fn checked_model(
     let further = output.report.as_ref().map_or_else(Vec::new, |report| further(inv, explorer, &result, report));
     if inv.json {
         let commands: Vec<String> = further.into_iter().map(|(command, _)| command).collect();
-        println!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"trace\":{},\"fine\":{},\"options\":[{}],{}{details},\"next\":[{}] }}",
-            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),string(inv.trace.as_ref().map(|p| p.to_string_lossy()).as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true),list(&commands));
+        super::brief::emit(&format!("{{\"version\":1,\"command\":\"check\",\"input\":{},\"explorer\":{},\"variants\":[{}],\"model\":{},\"module\":{},\"spec\":{},\"trace\":{},\"fine\":{},\"options\":[{}],{}{details},\"next\":[{}] }}",
+            quoted(&inv.file.to_string_lossy()),quoted(explorer),list(&inv.variants),string(inv.model.as_deref()),string(inv.module.as_deref()),string(inv.spec.as_deref()),string(inv.trace.as_ref().map(|p| p.to_string_lossy()).as_deref()),inv.fine,list(&inv.passthrough),result.json(&output,true),list(&commands)));
         return ExitCode::from(result.code);
     }
     match &output.report {
@@ -897,8 +897,8 @@ impl<'a> Report<'a> {
         };
         if inv.json {
             let verdict = if exit == 0 { Some("pass") } else { None };
-            println!("{{\"version\":1,\"command\":\"check\",\"kind\":\"model_checks\",\"input\":{},\"explorer\":{},\"outcome\":{},\"verdict\":{},\"states\":null,\"exit_code\":{exit},\"passed\":{passed},\"failed\":{failed},\"complete\":{complete},\"results\":[{}]{details}}}",
-                quoted(&inv.file.to_string_lossy()),quoted(self.explorer),quoted(status),string(verdict),self.results.join(","));
+            super::brief::emit(&format!("{{\"version\":1,\"command\":\"check\",\"kind\":\"model_checks\",\"input\":{},\"explorer\":{},\"outcome\":{},\"verdict\":{},\"states\":null,\"exit_code\":{exit},\"passed\":{passed},\"failed\":{failed},\"complete\":{complete},\"results\":[{}]{details}}}",
+                quoted(&inv.file.to_string_lossy()),quoted(self.explorer),quoted(status),string(verdict),self.results.join(",")));
         } else {
             println!("\n{passed} of {total} models passed within the checked bounds.");
             if exit == 0 {
@@ -1086,8 +1086,8 @@ impl<'a> Report<'a> {
     pub fn finish(self) -> ExitCode {
         if self.inv.list {
             if self.inv.json {
-                println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"planned\":{},\"skipped\":{},\"deferred\":{},\"cases\":[{}]}}",
-                    quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.total,self.skipped,self.deferred,self.results.join(","));
+                super::brief::emit(&format!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"planned\":{},\"skipped\":{},\"deferred\":{},\"cases\":[{}]}}",
+                    quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.total,self.skipped,self.deferred,self.results.join(",")));
             } else {
                 println!(
                     "{} planned, {} skipped, {} deferred. No checks were run.",
@@ -1099,9 +1099,9 @@ impl<'a> Report<'a> {
         let passed = self.total - self.failed;
         let complete = self.missing_verdicts == 0 && self.skipped == 0 && self.deferred == 0;
         if self.inv.json {
-            println!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"complete\":{complete},\"audit\":{},\"results\":[{}]}}",
+            super::brief::emit(&format!("{{\"version\":1,\"command\":\"test\",\"input\":{},\"explorer\":{},\"passed\":{passed},\"failed\":{},\"skipped\":{},\"deferred\":{},\"complete\":{complete},\"audit\":{},\"results\":[{}]}}",
                 quoted(&self.inv.file.to_string_lossy()),quoted(self.explorer),self.failed,self.skipped,self.deferred,
-                self.audit.as_ref().map_or("null", |a| a.json.as_str()),self.results.join(","));
+                self.audit.as_ref().map_or("null", |a| a.json.as_str()),self.results.join(",")));
         } else {
             let mut summary = format!("{passed} matched, {} failed", self.failed);
             if self.skipped > 0 {

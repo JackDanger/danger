@@ -217,6 +217,7 @@ fn danger_options(
             | "--verbose"
             | "--watch"
             | "--json"
+            | "--brief"
             | "--fine"
             | "--optimize"
             | "--synthesize-orderings"
@@ -362,9 +363,9 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
             }
             // A report format alone must not select a different checker.
             // Leave args intact so a source or model still sees --json.
-            "--json" if cmd == "check" && inline.is_none() => {
+            "--json" | "--brief" if cmd == "check" && inline.is_none() => {
                 if check_json {
-                    return Err("pass --json only once".into());
+                    return Err("pass --json or --brief only once".into());
                 }
                 check_json = true;
                 continue;
@@ -375,7 +376,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
             }
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
             | "--model" | "-o" | "--output" | "-w" | "--watch" | "--module" | "--explorer" | "--spec" | "--fine"
-            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--no-symmetry" | "--allow-slow-storage" | "--edition" | "--json"
+            | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--no-symmetry" | "--allow-slow-storage" | "--edition" | "--json" | "--brief"
             | "--on-host" | "--rattle-deps" | "--arch" | "--memory-model" | "--strict"
             | "--optimize" | "--synthesize-orderings" => {
                 danger = true;
