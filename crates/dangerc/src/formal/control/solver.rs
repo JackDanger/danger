@@ -23,7 +23,7 @@ const LADDER: [(&str, u64); 5] = [
 ];
 /// The same for a division of long words by one that is not a number, which has too many bits to
 /// blast.
-const DIVIDING: [(&str, u64); 3] = [(INTEGERS, 1_000_000), ("(check-sat-using smt)", 3_000_000), ("(check-sat)", 1_000_000)];
+const DIVIDING: [(&str, u64); 3] = [(INTEGERS, 1_000_000), ("(check-sat)", 1_000_000), ("(check-sat-using smt)", 3_000_000)];
 /// Every work limit of a proof, times [`scale`]: `DANGER_PROVE_WORK` is the work of one claim that
 /// reads only params, [`DEFAULT_WORK`] unless it is set, and every other limit grows with it. Each
 /// limit counts z3's own units, so a verdict does not depend on how busy the machine is.
@@ -93,10 +93,13 @@ fn dump(script: &str, tried: &[(&str, u64)], outcome: &str) {
 }
 
 /// The same for a question put to z3 by itself, for which it simplifies the whole problem first.
-/// The first [`SHORT`] are cheap.
-const ALONE: [(&str, u64); 9] = [
+/// The first [`SHORT`] are cheap. [`SPLIT`] comes after the others: it settles few questions that
+/// they do not, and takes the longest by far to give up.
+const ALONE: [(&str, u64); 11] = [
     ("(check-sat)", 100_000),
+    (EXPANDED, 1_000_000),
     (BIT_BLAST, 3_000_000),
+    ("(check-sat)", 3_000_000),
     (SPLIT, 1_000_000),
     (EXPANDED, 3_000_000),
     ("(check-sat)", 12_000_000),
@@ -109,7 +112,7 @@ const ALONE: [(&str, u64); 9] = [
 const REST: u64 = u64::MAX;
 /// The same for whether many guesses hold at once.
 const MANY: [(&str, u64); 3] = [(SMT, 400_000), (SMT, 3_000_000), (BIT_BLAST, 3_000_000)];
-const SHORT: usize = 3;
+const SHORT: usize = 5;
 /// Goes through the cases of a few clauses, and simplifies each case.
 const SPLIT: &str = "(check-sat-using (then simplify propagate-values solve-eqs (repeat (then split-clause simplify propagate-values solve-eqs) 4) smt))";
 const SMT: &str = "(check-sat-using smt)";
