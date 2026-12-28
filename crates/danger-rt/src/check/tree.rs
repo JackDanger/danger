@@ -384,7 +384,7 @@ impl Tree {
         let mut edge = [0u64; LEAF];
         for at in 0..self.leaves {
             let (first, last) = ((at * LEAF).max(1) - 1, ((at + 1) * LEAF - 1).min(row.len()));
-            let block: &[u64] = if at > 0 && last - first == LEAF {
+            let block: &[u64] = if at > 0 && last == first + LEAF {
                 &row[first..last]
             } else {
                 edge.fill(0);
