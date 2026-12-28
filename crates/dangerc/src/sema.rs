@@ -542,32 +542,40 @@ fn type_pattern(pattern: &[Token], ty: &str, types: &mut BTreeMap<String, String
     }
 }
 
+/// The names that the destructuring `let` at `i` binds, and the first place that reads one of them after
+/// an interleaving point.
+pub(crate) fn read_later(stmts: &[Stmt], i: usize) -> Option<(Vec<String>, Token)> {
+    let StmtKind::Rust(tokens) = &stmts[i].kind else { return None };
+    let names = binders(let_pattern(tokens)?);
+    let mut interleaved = false;
+    for later in &stmts[i + 1..] {
+        let mut read: Tokens = Vec::new();
+        let same_step = matches!(later.kind, StmtKind::If { .. } | StmtKind::Match { .. } | StmtKind::For { .. });
+        if interleaved || (later.needs_lowering() && !same_step) {
+            read.extend(later.tokens().into_iter().flatten().cloned());
+        }
+        interleaved |= later.needs_lowering();
+        if interleaved {
+            for child in later.children() {
+                walk(child, &mut |inner| read.extend(inner.tokens().into_iter().flatten().cloned()));
+            }
+        }
+        if let Some(t) = free_identifiers(&read).into_iter().find(|t| names.contains(&t.text)) {
+            return Some((names, t.clone()));
+        }
+    }
+    None
+}
+
 /// The model keeps locals by name, so a name that a destructuring `let` binds reaches no step
-/// after the one that binds it.
+/// after the one that binds it, unless `unpack` could turn the pattern into names of their own.
 fn check_destructured(stmts: &[Stmt]) -> Result<()> {
     for (i, s) in stmts.iter().enumerate() {
-        let StmtKind::Rust(tokens) = &s.kind else { continue };
-        let Some(pattern) = let_pattern(tokens) else { continue };
-        let names = binders(pattern);
-        let mut interleaved = false;
-        for later in &stmts[i + 1..] {
-            let mut read: Tokens = Vec::new();
-            let same_step = matches!(later.kind, StmtKind::If { .. } | StmtKind::Match { .. } | StmtKind::For { .. });
-            if interleaved || (later.needs_lowering() && !same_step) {
-                read.extend(later.tokens().into_iter().flatten().cloned());
-            }
-            interleaved |= later.needs_lowering();
-            if interleaved {
-                for child in later.children() {
-                    walk(child, &mut |inner| read.extend(inner.tokens().into_iter().flatten().cloned()));
-                }
-            }
-            if let Some(t) = free_identifiers(&read).into_iter().find(|t| names.contains(&t.text)) {
-                return Err(Error::at(
-                    s.line,
-                    format!("`{0}` is bound by a pattern and read at line {1}, after an interleaving point: bind it with its own `let {0}: T = ..;`", t.text, t.line),
-                ));
-            }
+        if let Some((_, t)) = read_later(stmts, i) {
+            return Err(Error::at(
+                s.line,
+                format!("`{0}` is bound by a pattern and read at line {1}, after an interleaving point: bind it with its own `let {0}: T = ..;`, or write the types of a tuple, as in `let (a, b): (u8, bool) = ..;`", t.text, t.line),
+            ));
         }
     }
     Ok(())

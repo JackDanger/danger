@@ -1705,6 +1705,9 @@ impl<'w> Eval<'w> {
                 };
                 Ok(Val::Words { elem: (**elem).clone(), len, words: self.terms.constant_array(item) })
             }
+            (ExprKind::Tuple(parts), Ty::Tuple(types)) if parts.len() == types.len() && !parts.is_empty() => {
+                Ok(Val::Tuple(parts.iter().zip(types).map(|(e, ty)| self.typed(e, ty)).collect::<Result<_>>()?))
+            }
             (ExprKind::Closure(var, body), Ty::Array(elem, len)) => {
                 let shape = self.array_len(len)?;
                 if let Err(n) = shape {
@@ -2385,7 +2388,7 @@ impl<'w> Eval<'w> {
                     s.scopes.last_mut().unwrap().insert(name.clone(), v);
                     Ok(())
                 }
-                Item::Unpack { pattern, value, line } => s.unpack(pattern, value, *line),
+                Item::Unpack { pattern, ty, value, line } => s.unpack(pattern, ty.as_deref(), value, *line),
                 Item::Expr(e) => s.expr(e).map(|_| ()),
             }))?;
         }
@@ -2398,9 +2401,12 @@ impl<'w> Eval<'w> {
         self.branch(active, value.line, |s| s.maybe_typed(value, ty), |_| Ok(Val::Never))
     }
 
-    /// `let PATTERN = VALUE;` in the innermost scope.
-    fn unpack(&mut self, pattern: &Pattern, value: &Expr, line: u32) -> Result<()> {
-        let v = self.expr(value)?;
+    /// `let PATTERN: TYPE = VALUE;` in the innermost scope.
+    fn unpack(&mut self, pattern: &Pattern, ty: Option<&[Token]>, value: &Expr, line: u32) -> Result<()> {
+        let v = match ty {
+            Some(ty) => self.typed(value, &parse_ty(&render(ty)))?,
+            None => self.expr(value)?,
+        };
         let mut bound = BTreeMap::new();
         self.fits(pattern, &v, &mut bound, line)?;
         match self.scopes.last_mut() {
@@ -3012,9 +3018,13 @@ impl<'w> Eval<'w> {
                 Ok(())
             }
             StmtKind::Rust(tokens) => {
+                if let Some((name, ty)) = tokens.first().filter(|t| t.text.starts_with(crate::unpack::WHOLE)).and_then(|t| types.get_key_value(&t.text)) {
+                    let empty = self.zero(ty, name);
+                    return self.set_local(name, empty, line);
+                }
                 let b = statements(tokens, line)?;
-                if let ([Item::Unpack { pattern, value, .. }], None) = (b.stmts.as_slice(), &b.value) {
-                    return self.unpack(pattern, value, line);
+                if let ([Item::Unpack { pattern, ty, value, .. }], None) = (b.stmts.as_slice(), &b.value) {
+                    return self.unpack(pattern, ty.as_deref(), value, line);
                 }
                 self.block(&b, None).map(|_| ())
             }

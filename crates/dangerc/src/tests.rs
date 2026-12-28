@@ -1538,6 +1538,7 @@ fn control_flow_the_model_cannot_follow_is_refused() {
 fn a_destructured_name_does_not_cross_an_interleaving_point() {
     rejected_with("shared x: u64 = 0;\nproc p { let v: u64 = 1; let (v, w) = (2u64, 3u64); store x = v; }", "`v` is bound by a pattern and read at line 2, after an interleaving point");
     compiles("shared x: u64 = 0;\nproc p { let (v, w) = (2u64, 3u64); let sum: u64 = v + w; store x = sum; }");
+    compiles("shared x: u64 = 0;\nproc p { let ((mut v, _), w): ((u64, bool), u8) = ((2, true), 3); store x = 0; v += w as u64; store x = v; }");
 }
 
 #[test]

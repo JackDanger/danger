@@ -1633,3 +1633,30 @@ fn a_branch_of_a_variant_that_is_not_chosen_does_nothing() {
         assert!(!proves(&source("!bad"), &[]), "{}", source("!bad"));
     }
 }
+
+/// A pattern of names is one `let` for each, in a function, a step, a claim and across steps.
+#[test]
+fn a_tuple_is_taken_apart_wherever_a_let_stands() {
+    if !live_z3() {
+        return;
+    }
+    let source = |body: &str, claim: &str| {
+        format!(
+            "fn both(x: u64) -> (u64, u64) {{ let (a, b): (u64, u64) = (x, x + 1); let (c, _) = (b, a); (c, a) }}
+shared x: u64 = 0; shared y: u64 = 0;
+proc p[i in 0..2] {{ let v = load x; {body} }}
+invariant c: {claim};"
+        )
+    };
+    for (body, claim) in [
+        ("let (a, b): (u64, u64) = both(v); if b == 0 { store y = a; }", "y <= 1"),
+        ("let (mut a, b): (u64, u64) = (v, 1); a += b; store x = 0; store y = a;", "y <= 1"),
+        ("let ((a, _), mut b): ((u64, bool), u8) = ((v, true), 1); if v == 0 { b += 1; store y = a + b as u64; }", "y == 0 || y == 2"),
+        ("if v == 0 { let (q, r): (u64, u64) = (v, 1); store y = q + r; store y = r; }", "y <= 1"),
+        ("store y = 1;", "{ let (m, n): (u64, u64) = (x, y); m + n <= 1 }"),
+    ] {
+        assert!(proves(&source(body, claim), &[]), "{body}");
+        assert!(!proves(&source(body, "y == 0"), &[]), "{body}");
+    }
+    refused(&source("let (a, b): (u64, u8) = (v, 300); if b == 0 { store y = 0; }", "y == 0"), 3, "does not fit a 8-bit integer");
+}

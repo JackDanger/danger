@@ -298,8 +298,6 @@ Where one does not hold yet, the gap is a request below.
 - **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.
-- **Destructure tuples in `let`.** `let (a, b): (u64, u64) = ...;` is refused by the prover, which
-  leaves a whole model unproved for one helper. Done when tuple patterns lower like two `let`s.
 - **Prove a finite deterministic loop.** A single process that walks a literal range, such as a
   truth-table driver `loop { ..; if i == 127 { break; } i = i + 1; }`, is refused as "a loop that
   can repeat without an interleaving point", although the explorer runs it to the end. Done when

@@ -48,6 +48,7 @@ mod statics;
 mod sugar;
 mod suite;
 mod symmetry;
+mod unpack;
 mod covered;
 #[cfg(test)]
 mod tests;

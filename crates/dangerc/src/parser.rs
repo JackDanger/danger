@@ -218,6 +218,7 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
         walk_mut(&mut proc.body, &mut |s| announce_to(s, &monitors))?;
     }
     program.procs.iter_mut().for_each(unshadow);
+    crate::unpack::tuples(&mut program);
     for proc in &program.procs {
         if !proc.hot_states.is_empty() {
             program.properties.push(hot_property(proc));

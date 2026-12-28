@@ -18,7 +18,7 @@ pub struct Block {
 pub enum Item {
     Let { line: u32, name: String, ty: Option<Vec<Token>>, value: Option<Expr> },
     /// `let PATTERN = VALUE;`, where the pattern is not one name.
-    Unpack { line: u32, pattern: Pattern, value: Expr },
+    Unpack { line: u32, pattern: Pattern, ty: Option<Vec<Token>>, value: Expr },
     Expr(Expr),
 }
 
@@ -237,10 +237,11 @@ impl<'a> Parser<'a> {
                 self.eat("mut");
                 if self.nth(1) == "::" || !self.tokens.get(self.at).is_some_and(Token::is_ident) {
                     let pattern = self.single_pattern()?;
+                    let ty = if self.eat(":") { Some(self.until(&["=", ";"])) } else { None };
                     self.expect("=")?;
                     let value = self.expr(true)?;
                     self.expect(";")?;
-                    stmts.push(Item::Unpack { line, pattern, value });
+                    stmts.push(Item::Unpack { line, pattern, ty, value });
                     continue;
                 }
                 let name = self.ident()?;
@@ -636,7 +637,10 @@ impl<'a> Parser<'a> {
             return self.path_pattern(t.text.clone());
         }
         let plain = t.is_ident() && t.text.chars().next().is_some_and(|c| c.is_lowercase() || c == '_');
-        if plain && matches!(self.peek(), "=>" | "if" | ")" | "," | "|" | "}" | "=" | "from" | "") {
+        if t.is("mut") && self.tokens.get(self.at).is_some_and(Token::is_ident) {
+            return self.single_pattern();
+        }
+        if plain && matches!(self.peek(), "=>" | "if" | ")" | "," | "|" | "}" | "=" | ":" | "from" | "") {
             return Ok(Pattern::Bind(t.text.clone()));
         }
         refuse(line, format!("the pattern at `{}`", t.text))

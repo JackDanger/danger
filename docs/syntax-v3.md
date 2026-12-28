@@ -1058,7 +1058,8 @@ transition. Lipton reduction for the coarse steps is proved in `proofs/src/Reduc
   may not use `mut` or `ref`. A `let` condition joined by `&&` may not guard an interleaving point.
 - `break`, `continue`, `return` and `?` inside an expression, as in
   `let v = match o { Some(v) => v, None => continue };`, are refused: write them as statements.
-- A name bound by a destructuring `let` may not be read after a later interleaving point.
+- A name bound by a destructuring `let` may be read after a later interleaving point only if the
+  pattern is a tuple and its types are written: `let (a, b): (u64, bool) = both(x);`.
 - A local that lives across an interleaving point needs a type when its initializer does not
   show one: an integer literal, `None`, a `match`, or most method calls. A local that shadows an
   outer one appears in traces as `NAME__2`, and a predicate that reads `NAME` reads the outer one.
