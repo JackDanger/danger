@@ -190,7 +190,8 @@ fn a_solver_and_a_go_checker_end_with_their_danger() {
     fs::write(project.0.join("m.go"), "package main\n\nfunc main() {}\n").unwrap();
     for (command, file) in [("prove", "m.dg"), ("check", "m.go")] {
         for sig in ["KILL", "INT"] {
-            let mut client = Command::new(&danger)
+            let mut command_line = Command::new(&danger);
+            command_line
                 .env("DANGER_HOME", project.0.join("runtime"))
                 .env("DANGER_Z3", project.0.join("z3"))
                 .env("DANGER_PROVE_ANSWERS", "off")
@@ -199,9 +200,15 @@ fn a_solver_and_a_go_checker_end_with_their_danger() {
                 .args([command, file])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::null());
+            // A process that another test starts holds the new copy open for writing until it runs its
+            // own program.
+            let mut client = loop {
+                match command_line.spawn() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
+                    client => break client.unwrap(),
+                }
+            };
             let _client = Reap(client.id());
             let children = |named: &str| -> Vec<u32> {
                 processes().into_iter().filter(|(_, parent, _, line)| *parent == client.id() && line.contains(named)).map(|(pid, ..)| pid).collect()
