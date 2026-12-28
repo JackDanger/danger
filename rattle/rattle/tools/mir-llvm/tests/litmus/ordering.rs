@@ -25,14 +25,43 @@ struct Shared {
     x: Vec<Line>,
     y: Vec<Line>,
     seen: [Vec<Line>; 4],
+    /// How many of the racing threads have come to each cell, over all rounds.
+    ready: Vec<Line>,
     arrived: AtomicUsize,
+}
+
+fn wait(done: impl Fn() -> bool) {
+    let mut spins = 0u32;
+    while !done() {
+        spins += 1;
+        if spins % 4096 == 0 { thread::yield_now() } else { std::hint::spin_loop() }
+    }
 }
 
 impl Shared {
     fn meet(&self, all: usize, at: usize) {
         self.arrived.fetch_add(1, Ordering::SeqCst);
-        while self.arrived.load(Ordering::SeqCst) < all * at {
-            std::hint::spin_loop();
+        wait(|| self.arrived.load(Ordering::SeqCst) >= all * at);
+    }
+
+    /// Brings the threads to cell `i` at once, give or take a random delay. Each first takes some of
+    /// the cell's lines into its cache or out of the other's, since an access that hits can overtake
+    /// one that misses.
+    fn line_up(&self, i: usize, all: u32, round: u32, random: &mut u32) {
+        *random ^= *random << 13;
+        *random ^= *random >> 17;
+        *random ^= *random << 5;
+        for (cell, how) in [(x(self, i), *random >> 8), (y(self, i), *random >> 16)] {
+            match how % 4 {
+                0 => cell.store(0, Ordering::Relaxed),
+                1 | 2 => drop(std::hint::black_box(cell.load(Ordering::Relaxed))),
+                _ => {}
+            }
+        }
+        self.ready[i].0.fetch_add(1, Ordering::SeqCst);
+        wait(|| self.ready[i].0.load(Ordering::SeqCst) >= all * (round + 1));
+        for k in 0..*random % 32 {
+            std::hint::black_box(k);
         }
     }
 }
@@ -57,17 +86,21 @@ fn race(rounds: usize, bodies: &[Body], shows: fn(&Shared, usize) -> bool) -> us
         x: lines(),
         y: lines(),
         seen: [lines(), lines(), lines(), lines()],
+        ready: lines(),
         arrived: AtomicUsize::new(0),
     });
     let all = bodies.len() + 1;
     let threads: Vec<_> = bodies
         .iter()
-        .map(|&body| {
+        .zip(1u32..)
+        .map(|(&body, seed)| {
             let s = Arc::clone(&shared);
             thread::spawn(move || {
+                let mut random = seed.wrapping_mul(0x9E37_79B9);
                 for round in 0..rounds {
                     s.meet(all, 2 * round + 1);
                     for i in 0..CELLS {
+                        s.line_up(i, all as u32 - 1, round as u32, &mut random);
                         body(&s, i);
                     }
                     s.meet(all, 2 * round + 2);
