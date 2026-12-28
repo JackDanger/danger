@@ -454,6 +454,8 @@ struct Attempts<'t, 'j> {
     promise: Option<response::Promise>,
     /// Keep the order of messages from one sender.
     ordered: bool,
+    /// Whether an attempt at every claim ran out of work.
+    tired: bool,
 }
 
 impl<'t, 'j> Attempts<'t, 'j> {
@@ -478,7 +480,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false, tired: false })
     }
 
     /// The same, with these goals and with the steps of `promise` counted.
@@ -513,7 +515,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered } = self;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered, tired: _ } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
         format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
@@ -833,6 +835,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
                 Ok(tried) => tried,
                 Err(Halt::Clock) => return Err(Halt::Clock),
                 Err(halt) => {
+                    self.tired |= matches!(halt, Halt::Work);
                     let reason = match halt {
                         Halt::Failed(reason) => reason,
                         _ => SPENT.into(),
@@ -1171,7 +1174,7 @@ fn in_order(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
         Ok(report) => !report.proved && !report.broken,
         Err(halt) => !matches!(halt, Halt::Clock),
     };
-    if !left || all.ordered || all.job.search == Effort::None || !mail::in_order(all.job.program) {
+    if !left || all.tired || all.ordered || all.job.search == Effort::None || !mail::in_order(all.job.program) {
         return first;
     }
     let kept = (std::mem::take(&mut all.refuted), std::mem::take(&mut all.helpers));
