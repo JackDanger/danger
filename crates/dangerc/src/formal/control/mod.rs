@@ -476,7 +476,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut terms = Terms::default();
         let (witnesses, most) = if let Source::Witnessed(_, most) = plan.source { (true, most) } else { (false, None) };
         let asked = self.asked(seeds);
-        let mut system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses, asked: &asked, facts: worded(program, seeds), most }, &mut terms)?;
+        let mut system = steps::build(&Setup { program, selected, unlimited: self.unlimited, pinned, offsets: &self.offsets, witnesses, asked: &asked, facts: worded(program, seeds), most }, &mut terms)?;
         let limited = system.stated > 0;
         if self.unlimited {
             system.shape.drain(..system.stated);
@@ -601,7 +601,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// part of a merged fact stands on its own.
     fn adapted(&self, seeds: &Seeds) -> Option<Seeds> {
         let Job { program, selected, .. } = *self.job;
-        let system = steps::build(&Setup { program, selected, pinned: &[], offsets: &self.offsets, witnesses: false, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default()).ok()?;
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &self.offsets, witnesses: false, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default()).ok()?;
         let places = system.world.procs.iter().map(|p| (p.name.clone(), p.places.iter().filter(|p| p.label.is_none()).map(|p| p.statement.clone()).collect()));
         let followed = seeds.follow(&places.collect());
         let split = followed.as_ref().unwrap_or(seeds).split();
@@ -645,7 +645,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let started = seeds.map_or(&[][..], |s| &s.facts);
         let mut terms = Terms::default();
         let asked = self.asked(seeds);
-        let system = steps::build(&Setup { program, selected, pinned, offsets: &self.offsets, witnesses: false, asked: &asked, facts: worded(program, seeds), most: None }, &mut terms)?;
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, asked: &asked, facts: worded(program, seeds), most: None }, &mut terms)?;
         let (goals, places) = posed(program, &self.goals, &system, &mut terms, seeds);
         let suggested: Vec<usize> = started.iter().zip(&places).filter(|(f, _)| f.tried).filter_map(|(_, p)| p.as_ref().ok().copied()).collect();
         let stuck = |g: usize| tried.failed.get(&g).filter(|f| !f.real && f.stuck.is_some()).map(|f| (f.round, g));

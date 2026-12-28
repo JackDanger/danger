@@ -197,6 +197,8 @@ pub struct World {
     pub functions: BTreeMap<String, Function>,
     /// Params, variants and constants.
     pub constants: BTreeMap<String, Val>,
+    /// The most that a param may be, where a constraint says so.
+    pub limits: BTreeMap<T, u64>,
     pub auxes: Vec<String>,
     pub procs: Vec<ProcShape>,
     /// Shared items some access reaches with an ordering weaker than `seqcst`, or `#[model(havoc)]`.
@@ -302,6 +304,8 @@ pub struct Eval<'w> {
     /// The message that the step receives.
     pub incoming: Option<super::mail::Incoming>,
     pub(super) scopes: Vec<BTreeMap<String, Val>>,
+    /// How many `while` and `loop` it is in, whose end the limits of the params may decide.
+    repeating: usize,
     pub(super) in_function: usize,
     /// The `&mut` parameters of each function being followed, the innermost last.
     borrowed: Vec<BTreeSet<String>>,
@@ -346,6 +350,7 @@ const UNROLL: usize = 512;
 /// The most iterations of a `for` over a literal range, which is unrolled: enough to walk an array
 /// of a few thousand words, such as a model's whole world, word by word.
 const FOR_UNROLL: i128 = 4096;
+const ENDLESS: &str = "a loop without an interleaving point that may take more than 512 turns: its bound has to be a literal, or a param that a `constraint` keeps below one, as in `constraint N <= 8;`";
 /// How many values a choice may have whose integer type is not written.
 const UNTYPED: i128 = 32;
 
@@ -433,6 +438,7 @@ impl<'w> Eval<'w> {
             partial: false,
             incoming: None,
             scopes: Vec::new(),
+            repeating: 0,
             in_function: 0,
             borrowed: Vec::new(),
             direct: false,
@@ -2328,7 +2334,8 @@ impl<'w> Eval<'w> {
         then: impl FnOnce(&mut Self) -> Result<Val>,
         otherwise: impl FnOnce(&mut Self) -> Result<Val>,
     ) -> Result<Val> {
-        match self.terms.as_bool(cond) {
+        let known = self.terms.as_bool(cond);
+        match known.or_else(|| (self.repeating > 0).then(|| self.limited(cond)).flatten()) {
             Some(true) => return then(self),
             Some(false) => return otherwise(self),
             None => {}
@@ -2345,6 +2352,12 @@ impl<'w> Eval<'w> {
         );
         let not = self.terms.not(cond);
         let b = self.under(not, true, otherwise)?;
+        self.rejoin(cond, after, line)?;
+        self.merge(cond, a, b, line)
+    }
+
+    /// Where `cond` holds, the run is at `after` instead of here.
+    fn rejoin(&mut self, cond: T, after: Paused, line: u32) -> Result<()> {
         let other = std::mem::take(&mut self.state);
         self.state = self.merge_state(cond, after.0, other, line)?;
         let others = std::mem::take(&mut self.scopes);
@@ -2357,7 +2370,7 @@ impl<'w> Eval<'w> {
         self.returned = self.terms.ite(cond, after.4, self.returned);
         let value = std::mem::replace(&mut self.value, Val::Never);
         self.value = self.merge(cond, after.5, value, line)?;
-        self.merge(cond, a, b, line)
+        Ok(())
     }
 
     fn when_active(&mut self, line: u32, run: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
@@ -2367,11 +2380,21 @@ impl<'w> Eval<'w> {
     }
 
     fn leave_unless(&mut self, cond: T) {
+        let cond = self.limited(cond).map_or(cond, |b| self.terms.bool(b));
         let not = self.terms.not(cond);
         self.stop = self.terms.or(&[self.stop, not]);
     }
 
     fn repeat(&mut self, line: u32, body: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
+        if !self.world.limits.is_empty() {
+            let (path, sure) = (self.path.len(), self.sure.len());
+            self.repeating += 1;
+            let out = self.repeat_apart(line, body);
+            self.repeating -= 1;
+            self.path.truncate(path);
+            self.sure.truncate(sure);
+            return out;
+        }
         let (stop, skip) = (self.stop, self.skip);
         for _ in 0..UNROLL {
             self.when_active(line, body)?;
@@ -2382,7 +2405,7 @@ impl<'w> Eval<'w> {
                 return Ok(());
             }
         }
-        refuse(line, "a loop without an interleaving point whose bound is not a literal")
+        refuse(line, ENDLESS)
     }
 
     fn for_loop(&mut self, var: &str, range: Val, line: u32, body: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
@@ -2393,7 +2416,7 @@ impl<'w> Eval<'w> {
                 let (ty, a, b) = self.range(a, b, line)?;
                 let Ty::Int(_, signed) = ty else { unreachable!() };
                 let (Some(a), Some(b)) = (self.constant(a, signed), self.constant(b, signed)) else {
-                    return refuse(line, "a `for` without an interleaving point whose range is not literal");
+                    return if signed { refuse(line, ENDLESS) } else { self.for_up_to(var, (ty, a, b, inclusive), line, body) };
                 };
                 (Some(ty), a, b, Need::default())
             }
@@ -2418,6 +2441,118 @@ impl<'w> Eval<'w> {
         }
         self.stop = stop;
         Ok(())
+    }
+
+    /// A loop that goes on from the states that do not leave it alone, so that what it counts stays a
+    /// literal, which the limits of the params can be compared with.
+    fn repeat_apart(&mut self, line: u32, body: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
+        let (stop, skip) = (self.stop, self.skip);
+        let mut left: Vec<(T, Paused)> = Vec::new();
+        for _ in 0..UNROLL {
+            self.when_active(line, body)?;
+            self.skip = skip;
+            let leaves = self.terms.or(&[self.stop, self.returned]);
+            match self.terms.as_bool(leaves) {
+                Some(false) => continue,
+                Some(true) => {
+                    for (cond, after) in left.into_iter().rev() {
+                        self.rejoin(cond, after, line)?;
+                    }
+                    self.stop = stop;
+                    return Ok(());
+                }
+                None => {}
+            }
+            left.push((leaves, (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.value.clone())));
+            let no = self.terms.bool(false);
+            (self.stop, self.returned) = (no, no);
+            let on = self.terms.not(leaves);
+            let locals = self.me.and_then(|me| self.state.slots.get_mut(me)).map(|slot| &mut slot.locals);
+            for v in self.scopes.iter_mut().chain(locals).flat_map(|m| m.values_mut()) {
+                if let Val::Int { t, .. } = v {
+                    while let Some(("ite", [cond, then, otherwise])) = self.terms.applied(*t) {
+                        *t = match *cond {
+                            c if c == on => *then,
+                            c if c == leaves => *otherwise,
+                            _ => break,
+                        };
+                    }
+                }
+            }
+            self.path.push(on);
+            self.sure.push(on);
+        }
+        refuse(line, ENDLESS)
+    }
+
+    /// The turns of a `for` that the limits of the params allow, each only if the range has it.
+    fn for_up_to(&mut self, var: &str, (ty, lo, hi, inclusive): (Ty, T, T, bool), line: u32, body: &mut dyn FnMut(&mut Self) -> Result<()>) -> Result<()> {
+        let from = self.terms.as_bv(lo).unwrap_or(0);
+        let to = self.most(hi).filter(|to| to.saturating_sub(from) < UNROLL as u64);
+        let Some(to) = to else { return refuse(line, ENDLESS) };
+        let width = self.terms.width(hi);
+        let (stop, skip) = (self.stop, self.skip);
+        for n in from..=to {
+            let n = self.terms.bv(width, n);
+            let after = self.terms.cmp("bvule", lo, n);
+            let before = self.terms.cmp(if inclusive { "bvule" } else { "bvult" }, n, hi);
+            let inside = self.terms.and(&[after, before]);
+            let v = self.coerce(Val::Int { signed: false, t: n }, &ty, line)?;
+            self.when_active(line, &mut |s| {
+                s.branch(inside, line, |s| {
+                    s.scopes.push(BTreeMap::from([(var.to_owned(), v.clone())]));
+                    let out = body(s);
+                    s.scopes.pop();
+                    out.map(|()| Val::Unit)
+                }, |_| Ok(Val::Unit)).map(|_| ())
+            })?;
+            self.skip = skip;
+        }
+        self.stop = stop;
+        Ok(())
+    }
+
+    /// The most that an unsigned word can be, from the limits of the params in it.
+    fn most(&self, t: T) -> Option<u64> {
+        if let Some(n) = self.terms.as_bv(t).or_else(|| self.world.limits.get(&t).copied()) {
+            return Some(n);
+        }
+        let (op, args) = self.terms.applied(t)?;
+        let ones = |w: u32| if w >= 64 { u64::MAX } else { (1 << w) - 1 };
+        match (op, args) {
+            ("ite", [_, a, b]) => Some(self.most(*a)?.max(self.most(*b)?)),
+            ("bvand", [a, b]) => match (self.most(*a), self.most(*b)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            ("bvudiv", [a, b]) if self.terms.as_bv(*b).is_some_and(|b| b > 0) => Some(self.most(*a)? / self.terms.as_bv(*b)?),
+            ("bvadd", [a, b]) => self.most(*a)?.checked_add(self.most(*b)?).filter(|n| *n <= ones(self.terms.width(t))),
+            ("bvmul", [a, b]) => self.most(*a)?.checked_mul(self.most(*b)?).filter(|n| *n <= ones(self.terms.width(t))),
+            (op, [a]) if op.starts_with("(_ zero_extend") => self.most(*a),
+            (op, [a]) if op.starts_with("(_ extract") && op.ends_with(" 0)") => self.most(*a).filter(|n| *n <= ones(self.terms.width(t))),
+            _ => None,
+        }
+    }
+
+    /// Whether the limits of the params decide `cond`, a comparison of a number with a word.
+    fn limited(&self, cond: T) -> Option<bool> {
+        match self.terms.applied(cond)? {
+            ("not", [c]) => self.limited(*c).map(|b| !b),
+            (op @ ("bvult" | "bvule"), [a, b]) => {
+                let or_equal = op == "bvule";
+                let under = |x: u64, y: u64| x < y || or_equal && x == y;
+                match (self.terms.as_bv(*a), self.terms.as_bv(*b)) {
+                    (Some(n), _) => (!under(n, self.most(*b)?)).then_some(false),
+                    (_, Some(n)) => under(self.most(*a)?, n).then_some(true),
+                    _ => None,
+                }
+            }
+            ("=", [a, b]) => {
+                let (n, word) = if let Some(n) = self.terms.as_bv(*a) { (n, *b) } else { (self.terms.as_bv(*b)?, *a) };
+                (n > self.most(word)?).then_some(false)
+            }
+            _ => None,
+        }
     }
 
     fn block(&mut self, b: &Block, ty: Option<&Ty>) -> Result<Val> {
@@ -3224,6 +3359,10 @@ fn slides(e: &Expr) -> bool {
         _ => false,
     }
 }
+
+/// What a run knows where it leaves a block: the state, the names in scope, whether it has stopped the
+/// loop, skipped the turn or returned, and with what value.
+type Paused = (State, Vec<BTreeMap<String, Val>>, T, T, T, Val);
 
 /// Whether `e` is a literal that takes the type it is cast to, or a block that ends in one.
 fn written(e: &Expr) -> bool {

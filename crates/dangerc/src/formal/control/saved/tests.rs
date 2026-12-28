@@ -311,7 +311,7 @@ fn a_fact_that_no_text_states_says_what_it_is_about() {
         let source = format!("#[derive(Clone, Copy)]\nenum Msg {{ A }}\nproc sink daemon mailbox<Msg>{kind} {{ loop {{ receive {{ Msg::A => {{}} }} }} }}\nproc p[i in 0..2] {{ send to sink: Msg::A; }}\ninvariant few: waiting(Msg::A to sink) <= 2;");
         let program = model(&source);
         let mut terms = Terms::default();
-        let setup = Setup { program: &program, selected: &[], pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new() };
+        let setup = Setup { program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new() };
         let system = build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
         let count = Word::Local(0, "__waiting(Msg::A to sink) by sender set, sender".into());
         let fact = Clause::new(vec![Who::Slot(1)], Vec::new(), vec![Atom::Compare(Order::Eq, count, Word::Number(0))]);

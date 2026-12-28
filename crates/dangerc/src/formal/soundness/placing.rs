@@ -89,6 +89,8 @@ pub struct Placed {
     claims: Vec<Cond>,
     /// Whether there are `N` processes, or two.
     many: bool,
+    /// Whether the params have limits, and each use of one counts up to it in a loop.
+    looped: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -130,8 +132,8 @@ impl Term {
             Term::X => "x".into(),
             Term::Y => "y".into(),
             Term::V => "v".into(),
-            Term::M => "M".into(),
-            Term::N => "N as u64".into(),
+            Term::M => "MM".into(),
+            Term::N => "NN".into(),
             Term::J => "j".into(),
             Term::Number(n) => n.to_string(),
             Term::Elem => "a[j]".into(),
@@ -402,12 +404,12 @@ impl Placed {
                 Cond::random(rng, Place::Claim, deep)
             })
             .collect();
-        Placed { start: [rng.pick(&[0, 1, 2, 3]), rng.pick(&[0, 1])], byte: rng.pick(&[0, 1, 254]), constraint, steps, claims, many: rng.chance(50) }
+        Placed { start: [rng.pick(&[0, 1, 2, 3]), rng.pick(&[0, 1])], byte: rng.pick(&[0, 1, 254]), constraint, steps, claims, many: rng.chance(50), looped: rng.chance(35) }
     }
 
     pub fn source(&self) -> String {
         let mut out = format!(
-            "param N: usize = 2;\nparam M: u64 = 1;\nmodel {{ constraint N > 0; constraint {}; }}\nshared x: u64 = {};\nshared y: u64 = {};\nshared b: bool = false;\nshared a: [u8; N] = [{}; N];\n\
+            "param N: usize = 2;\nparam M: u64 = 1;\nmodel {{ constraint N > 0; constraint {};LIMITS }}\nshared x: u64 = {};\nshared y: u64 = {};\nshared b: bool = false;\nshared a: [u8; N] = [{}; N];\n\
              proc p[w in 0..PROCS] {{\n    let mut v: u64 = 0;\n    let mut h: u8 = 0;\n    let mut k: bool = false;\n",
             self.constraint.text(),
             self.start[0],
@@ -421,13 +423,18 @@ impl Placed {
         for (k, text) in self.claims.iter().map(Cond::text).enumerate() {
             writeln!(out, "invariant c{k}: {text};").unwrap();
         }
-        out.replace("PROCS", if self.many { "N" } else { "2" })
+        let (limits, m, n) = if self.looped { (" constraint N < 9; constraint M <= 5;", "reach(M)", "turns(N as u64)") } else { ("", "M", "N as u64") };
+        if self.looped {
+            out.push_str("fn turns(n: u64) -> u64 { let mut c: u64 = 0; for i in 0..n { if i == 40 { break; } c += 1; } c }\n");
+            out.push_str("fn reach(n: u64) -> u64 { let mut i: u64 = 0; loop { if i >= n { return i; } i += 1; } }\n");
+        }
+        out.replace("PROCS", if self.many { "N" } else { "2" }).replace("LIMITS", limits).replace("MM", m).replace("NN", n)
     }
 
     /// Whether the params may have these values.
     fn allows(&self, n: usize, m: u64) -> bool {
         let state = State { words: [0, 0], flag: false, bytes: vec![0; n], procs: Vec::new(), ended: [false; 2] };
-        self.constraint.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }).unwrap_or(false)
+        (!self.looped || n < 9 && m <= 5) && self.constraint.holds(&Env { state: &state, v: 0, h: 0, m, j: 0 }).unwrap_or(false)
     }
 
     pub fn starts(&self) -> bool {

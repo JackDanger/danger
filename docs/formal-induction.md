@@ -308,6 +308,9 @@ two processes of a set of unknown size. A refusal proves nothing. For an `exists
 whose bounds are not literals, the proof tries the cells that the step and the
 state before it name.
 
+A loop without an interleaving point is unrolled, for up to 512 turns. Its bound is a literal, or a
+param that a constraint keeps below one, as in `constraint N <= 8;`.
+
 Outside a claim, `any`, `all`, `exists` and `forall` need a range with literal
 bounds. `assert!` may also say that `all` of any range hold. In a claim, join
 such a quantifier to the rest with `&&`, `||`, `!`, or in a branch of `if`. Do not

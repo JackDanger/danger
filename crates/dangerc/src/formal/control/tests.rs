@@ -1689,3 +1689,60 @@ fn a_shift_moves_by_a_variable() {
     assert!(!overflows("store x = (1 << (v + 28)) as u64;"));
     assert!(overflows("store x = (1 << (v + 29)) as u64;"));
 }
+
+/// Literals decide every turn of the loop, though the last one has an interleaving point.
+#[test]
+fn a_loop_whose_turns_are_literal_runs_to_its_end() {
+    if !live_z3() {
+        return;
+    }
+    let source = |end: u32, claim: &str| {
+        format!(
+            "shared x: u32 = 0; shared y: u32 = 0;
+proc driver {{ let mut i: u32 = 0; let mut n: u32 = 0; loop {{ if i & 1 != 0 {{ n += 1; }} if i == {end} {{ store y = n; break; }} i = i + 1; }} store x = i; }}
+invariant c: {claim};"
+        )
+    };
+    assert!(proves(&source(127, "(x == 0 || x == 127) && (y == 0 || y == 64)"), &[]));
+    assert!(!proves(&source(127, "x == 0 || x == 126"), &[]));
+    refused(&source(5000, "x <= 5000"), 2, "a loop that can repeat without an interleaving point");
+}
+
+/// A constraint that keeps a param small bounds the loops up to it.
+#[test]
+fn a_function_loops_up_to_a_param() {
+    if !live_z3() {
+        return;
+    }
+    let source = |limit: &str, claim: &str| {
+        format!(
+            "param N: usize = 2; param K: u32 = 3;
+model {{ {limit} }}
+fn sum(n: usize) -> u64 {{ let mut s: u64 = 0; for i in 0..n {{ s += i as u64; }} s }}
+fn upto(n: usize) -> u64 {{ let mut s: u64 = 0; for i in 1..=n {{ s += i as u64; }} s }}
+fn bits(k: u32) -> u64 {{ let mut s: u64 = 0; let mut i: u32 = 0; while i < k {{ s = s * 2 + 1; i += 1; }} s }}
+fn last(k: u32) -> u32 {{ let mut i: u32 = 0; loop {{ if i >= k {{ return i; }} i += 1; }} }}
+fn half(n: usize) -> usize {{ let mut c: usize = 0; for i in n / 2..n {{ if i == 5 {{ break; }} c += 1; }} c }}
+shared x: u64 = 0;
+proc p {{ store x = sum(N); }}
+invariant c: {claim};"
+        )
+    };
+    let limit = "constraint N > 0 && N <= 8; constraint 9 > K;";
+    for claim in [
+        "sum(N) == (N as u64) * (N as u64 - 1) / 2",
+        "x == 0 || x == sum(N)",
+        "x <= 28 && upto(N) <= 36",
+        "bits(K) + 1 == 1 << K",
+        "last(K) == K",
+        "half(N) <= 4",
+    ] {
+        assert!(proves(&source(limit, claim), &[]), "{claim}");
+    }
+    for claim in ["sum(N) <= 27", "x <= 27", "upto(N) <= 35", "bits(K) <= 254", "last(K) < 8", "half(N) <= 2"] {
+        assert!(attempt(&source(limit, claim), &[]).is_ok_and(|r| !r.proved), "{claim}");
+    }
+    for limit in ["", "constraint N > 0; constraint K < 9;", "constraint N <= 8 || K < 9;", "constraint N <= 600; constraint K < 9;", "constraint N + K as usize <= 8;"] {
+        refused(&source(limit, "x <= 28"), 3, "a loop without an interleaving point that may take more than 512 turns");
+    }
+}

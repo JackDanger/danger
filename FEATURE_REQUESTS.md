@@ -250,6 +250,10 @@ Where one does not hold yet, the gap is a request below.
   `crates/dangerc/src/moments.rs` finds that nobody can tell. Done when the proof counts.
 - **Prove that no transfer waits for ever in a long array of locks.** An array of up to 8 locks has a
   known holder for each. In a longer one, or one whose length is a param, `deadlock` stays open.
+- **Unroll a loop from a stop inside it.** `loop { if i == 9 { store y = 1; } if i == 127 { break; } i += 1; }`
+  is refused as "a loop that can repeat without an interleaving point": after the `store` the proof
+  no longer knows that `i` is 9. A function that loops up to a param without a limit is refused too.
+  Done when both prove, or a fact about the loop does.
 - **Follow a second name for a mutable reference.** `let s = r; *s -= 1;`, where `r` is a lock's data or
   a `&mut` parameter, is refused by name. So is `let (from, to) = if down { (high, low) } else { (low, high) };`,
   the natural way to write a transfer between two locks.
@@ -298,11 +302,6 @@ Where one does not hold yet, the gap is a request below.
 - **One solver for every mutant.** `audit --mutate` proves each mutant afresh: new z3 processes, the
   whole script sent again, though only one function changed. Not measured. Done when mutants share one
   session with `push`/`pop` and the terms of everything the change does not reach.
-- **Prove a finite deterministic loop.** A single process that walks a literal range, such as a
-  truth-table driver `loop { ..; if i == 127 { break; } i = i + 1; }`, is refused as "a loop that
-  can repeat without an interleaving point", although the explorer runs it to the end. Done when
-  such a loop with literal bounds is unrolled or summarized instead of refused. A pure function
-  whose loop bound is a parameter is refused the same way.
 - **State a cost budget as one claim.** `budget reads <= c * acked + d;` over ghost counters is
   what a protocol's performance shape needs. Today it has to be split into linear invariants by
   hand, because z3 gives up on the nonlinear amortized lemma. Done when a budget form proves

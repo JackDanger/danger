@@ -23,6 +23,8 @@ use crate::sugar::split_top;
 const REPRESENTATIVES: usize = 3;
 const EXPLICIT: u64 = 6;
 const PATHS: usize = 4096;
+/// How often a step may repeat a loop whose every turn its literals decide.
+const REPEATS: usize = 1024;
 
 enum Code<'a> {
     Stmt(&'a Stmt),
@@ -353,6 +355,8 @@ pub fn tally(name: &str) -> String {
 pub struct Setup<'a> {
     pub program: &'a Program,
     pub selected: &'a [String],
+    /// Leave out the model's constraints on its params.
+    pub unlimited: bool,
     /// Params fixed at the model's value instead of standing for every value of their type.
     pub pinned: &'a [String],
     pub offsets: &'a [String],
@@ -877,6 +881,9 @@ fn constants(setup: &Setup<'_>, world: &mut World, terms: &mut Terms, stated: &m
         }
         world.constants.insert(p.name.clone(), v);
     }
+    if !setup.unlimited {
+        world.limits = limits(program, &symbolic);
+    }
     let params: Vec<&str> = program.params.iter().map(|p| p.name.as_str()).collect();
     for c in program.models.iter().filter(|m| m.name.is_none()).flat_map(|m| &m.constraints) {
         let free = named(c);
@@ -915,6 +922,42 @@ fn met(terms: &Terms, params: &[(String, T, Option<u64>)], t: T) -> bool {
         Value::Word(0)
     });
     holds.word() == 1 && !unknown
+}
+
+/// The most that each param may be, from constraints that only compare params with literals. Those say so
+/// whatever else is evaluated.
+fn limits(program: &Program, params: &[(String, T, Option<u64>)]) -> BTreeMap<T, u64> {
+    fn parts(e: &Expr, out: &mut Vec<(String, u64)>) -> Option<()> {
+        let ExprKind::Binary(op, a, b) = &*e.kind else { return None };
+        match (op.as_str(), &*a.kind, &*b.kind) {
+            ("&&", ..) => {
+                parts(a, out)?;
+                parts(b, out)?;
+            }
+            ("<=" | "==", ExprKind::Name(p), ExprKind::Int(n, _)) | (">=" | "==", ExprKind::Int(n, _), ExprKind::Name(p)) => {
+                out.push((p.clone(), u64::try_from(*n).ok()?));
+            }
+            ("<", ExprKind::Name(p), ExprKind::Int(n, _)) | (">", ExprKind::Int(n, _), ExprKind::Name(p)) => {
+                out.push((p.clone(), u64::try_from(*n).ok()?.checked_sub(1)?));
+            }
+            (">" | ">=" | "!=", ExprKind::Name(_), ExprKind::Int(..)) | ("<" | "<=" | "!=", ExprKind::Int(..), ExprKind::Name(_)) => {}
+            _ => return None,
+        }
+        Some(())
+    }
+    let unsigned = |p: &str| program.params.iter().any(|q| q.name == p && matches!(parse_ty(&render(&q.ty)), Ty::Int(_, false)));
+    let mut out = BTreeMap::new();
+    for c in program.models.iter().filter(|m| m.name.is_none()).flat_map(|m| &m.constraints) {
+        let mut found = Vec::new();
+        let whole = super::syntax::expression(c, 0).ok().and_then(|e| parts(&e, &mut found));
+        for (p, n) in found.into_iter().filter(|(p, _)| whole.is_some() && unsigned(p)) {
+            if let Some((_, t, _)) = params.iter().find(|(name, ..)| *name == p) {
+                let most = out.entry(*t).or_insert(n);
+                *most = n.min(*most);
+            }
+        }
+    }
+    out
 }
 
 /// `holds`, or one of `sites` ends the run before that is known.
@@ -1210,7 +1253,9 @@ struct Path {
     at: usize,
     when: Vec<T>,
     state: State,
-    visits: BTreeMap<usize, usize>,
+    /// For each location, how often the path got there, and after how many branches that depend on
+    /// the state it first did.
+    visits: BTreeMap<usize, (usize, usize)>,
 }
 
 impl Run<'_, '_> {
@@ -1247,9 +1292,10 @@ impl Run<'_, '_> {
                 return refuse(location.line, "a step with too many paths");
             }
             let l = &self.locations[path.at];
-            let visits = path.visits.entry(path.at).or_default();
+            let open = path.when.len();
+            let (visits, first) = path.visits.entry(path.at).or_insert((0, open));
             *visits += 1;
-            if *visits > 64 {
+            if *visits > 64 && *first != open || *visits > REPEATS {
                 return refuse(l.line, "a loop that can repeat without an interleaving point");
             }
             e.state = path.state;
@@ -1259,7 +1305,7 @@ impl Run<'_, '_> {
             for code in &l.code {
                 self.code(&mut e, code)?;
             }
-            let mut arrive = |e: &mut Eval<'_>, to: usize, when: Vec<T>, state: State, visits: BTreeMap<usize, usize>| {
+            let mut arrive = |e: &mut Eval<'_>, to: usize, when: Vec<T>, state: State, visits: BTreeMap<usize, (usize, usize)>| {
                 if to == self.locations.len() || self.locations[to].boundary {
                     let mut state = state;
                     state.slots[self.slot].pc = e.terms.bv(16, to as u64);
@@ -1288,7 +1334,9 @@ impl Run<'_, '_> {
                             continue;
                         }
                         let mut when = path.when.clone();
-                        when.push(cond);
+                        if e.terms.as_bool(cond).is_none() {
+                            when.push(cond);
+                        }
                         arrive(&mut e, to, when, state.clone(), path.visits.clone());
                     }
                 }
