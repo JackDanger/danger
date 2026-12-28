@@ -10,7 +10,6 @@ use super::metadata::Package;
 
 /// Every patched package, with the versions whose source its patches match.
 const PATCHED: &[(&str, &[&str])] = &[
-    ("bytemuck", &["1.25.2"]),
     ("half", &["2.7.1"]),
     ("icu_collections", &["2.1.1", "2.2.0", "2.3.0", "2.4.0"]),
     ("icu_properties", &["2.1.2", "2.2.0", "2.3.0", "2.4.0"]),
@@ -99,26 +98,6 @@ fn rewrite_half_zerocopy(text: String) -> String {
 
 fn patch_blocks(package: &str, mut out: String) -> String {
     match package {
-        "bytemuck" => {
-            if out.contains("pub unsafe trait TransparentWrapper<Inner: ?Sized>") {
-                out = out.replace(
-                    "pub unsafe trait TransparentWrapper<Inner: ?Sized>",
-                    "pub unsafe trait TransparentWrapper<Inner>",
-                );
-            }
-            if out.contains("pub trait TransparentWrapperAlloc<Inner: ?Sized>:") {
-                out = out.replace(
-                    "pub trait TransparentWrapperAlloc<Inner: ?Sized>:",
-                    "pub trait TransparentWrapperAlloc<Inner>:",
-                );
-            }
-            if out.contains("impl<I: ?Sized, T: ?Sized + TransparentWrapper<I>> TransparentWrapperAlloc<I>") {
-                out = out.replace(
-                    "impl<I: ?Sized, T: ?Sized + TransparentWrapper<I>> TransparentWrapperAlloc<I>",
-                    "impl<I, T: TransparentWrapper<I>> TransparentWrapperAlloc<I>",
-                );
-            }
-        }
         "icu_collections" => {
             if out.contains(" # [ repr ( C , packed ) ] # [ doc = \"[`VarULE`](zerovec::ule::VarULE) type for [`CodePointInversionList") {
                 out = out
@@ -827,8 +806,8 @@ mod tests {
 
     #[test]
     fn a_patch_runs_only_on_the_package_it_names() {
-        let text = "pub unsafe trait TransparentWrapper<Inner: ?Sized>";
-        assert_ne!(apply("bytemuck", text), text);
+        let text = "self.str_list.binary_search(s).is_ok()";
+        assert_ne!(apply("icu_collections", text), text);
         assert_eq!(apply("serde", text), text);
     }
 
