@@ -126,6 +126,28 @@ Where one does not hold yet, the gap is a request below.
   past 50M states (`retire_at_cover.dg`, first form). Folding every actor into one `world` process with a
   single `choose(0..63)` per step brought the default to 428,659 states. Done when a value chosen and
   read in the same step is not stored, and dead locals are dropped at each step.
+- **Reduce partial orders and symmetry in the checker.** Models do it by hand: Lipton movers, zxid
+  ranks and dead-word zeroing in `canon` (tmp newengine `env.dg`, `model.dg`). Without them
+  newengine `model.dg --model merge` (one fault) passes 2M states unfinished, and statemin `sm.dg`
+  4M. `--symmetry` also turns off the threads' invariant checks (`expand_from`). Done when stubborn
+  sets and relabeling are built in and those models finish in minutes.
+- **Keep fewer bytes for each state.** The tree store holds each state as hash-consed 16-word leaves:
+  pl.dg `--model insert` takes 168 MB at 1M states (168 B a state, against 85 B for the replay log it
+  replaced, which was 2.4x slower). The discovery log still has 41 B records and bucket heads beside the
+  tree's root index. Done when the log keeps only parent, choice and process and a state costs under 64 B.
+- **Expand while the search commits.** The threads expand a round of 256 states each, then wait while
+  this thread decides each step in order (`Explorer::search`), so 8 threads run pl.dg 2.3x faster than
+  one, not 8x. Done when expansion of the next round overlaps the commit of this one.
+- **Keep the tree under a memory budget.** `DANGER_STATE_MEMORY_MB` (and a full machine, through
+  `memory::has_room_for`) turns the tree off, and the search goes back to replaying states from the root,
+  about 2.4x slower. Done when the tree spills to disk as the discovery log does.
+- **Finish pl.dg's insert scenario.** `--model insert --no-liveness` is past 37M states, at about 90 B a
+  state, unfinished. Done when it finishes in minutes on 8 cores, with reduction or a smaller model.
+- **Check a spec's variants.** `danger check --spec S --variant V` on a file with only specs is
+  "unsupported option", so a variant of a spec runs only under `danger prove --variant`. Done when
+  `check` takes it.
+- **Name a spec's claims in `expect`.** `expect [] => violates safe` is "unknown rule" for a spec's
+  claim, and `ObjectLife.safe` does not parse. Done when either form names it.
 
 ### Prover
 

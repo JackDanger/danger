@@ -177,6 +177,21 @@ points. [LocalOracle.antt](../proofs/src/LocalOracle.antt) proves that
 splitting preserves the ordered choices and that exhausting the step
 budget yields no verdict.
 
+When every type in a model's state has a fixed word form (integers, `bool`, `char`, arrays,
+tuples, `Vec`, `Option`, `Box`, `BTreeSet` and messages of those), the generated program also
+writes each state as a row of 64-bit words (`check/rows.rs`) and keeps it in a tree
+(`check/tree.rs`). A row is cut into 16-word leaves under a complete binary tree. Equal leaves and
+equal nodes are stored once, so two states are equal exactly when their roots are, and a step that
+changes a few words adds a few nodes. The fingerprint is a sum over leaves, so a step's is the
+parent's with its changed leaves taken out and put back. A table from root to state number answers
+"seen before?" without the discovery log, and a state to expand is read back from its root instead
+of replayed. Threads (`DANGER_CHECK_THREADS`, one per core by default) take 256 states each per
+round. They step them, cut the rows and check the invariants, and this thread then decides each step
+in breadth-first order, so state numbers, counts and traces are the same for any number of threads.
+A state with more than 4,096 steps goes on in this thread, so a search still stops at its bound or
+first failure inside one wide `choose`. `DANGER_STATE_ROWS=0`, `DANGER_STATE_MEMORY_MB`, or a
+machine without room for the tree, turns it off and the checker replays as below.
+
 A hash selects a bucket. For every matching fingerprint, the checker
 compares the full state with `Eq`, reconstructing it if necessary. A
 collision costs another comparison. Models must obey Rust's `Hash` and

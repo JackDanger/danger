@@ -137,3 +137,46 @@ pub enum Pending<M> {
     Send(usize, M),
     Unlock(usize),
 }
+
+impl<M: crate::check::rows::Words + Ord> crate::check::rows::Words for Net<M> {
+    fn put(&self, out: &mut Vec<u64>) {
+        self.boxes.put(out);
+        self.history.put(out);
+    }
+    fn take(input: &mut crate::check::rows::Take<'_>) -> Option<Self> {
+        Some(Net { boxes: crate::check::rows::Words::take(input)?, history: crate::check::rows::Words::take(input)? })
+    }
+}
+
+impl<M: crate::check::rows::Words + Ord> crate::check::rows::Words for History<M> {
+    fn put(&self, out: &mut Vec<u64>) {
+        self.sent.put(out);
+        self.received.put(out);
+    }
+    fn take(input: &mut crate::check::rows::Take<'_>) -> Option<Self> {
+        Some(History { sent: crate::check::rows::Words::take(input)?, received: crate::check::rows::Words::take(input)? })
+    }
+}
+
+impl<M: crate::check::rows::Words> crate::check::rows::Words for Pending<M> {
+    fn put(&self, out: &mut Vec<u64>) {
+        match self {
+            Pending::Send(to, message) => {
+                out.push(0);
+                to.put(out);
+                message.put(out);
+            }
+            Pending::Unlock(lock) => {
+                out.push(1);
+                lock.put(out);
+            }
+        }
+    }
+    fn take(input: &mut crate::check::rows::Take<'_>) -> Option<Self> {
+        match input.word()? {
+            0 => Some(Pending::Send(crate::check::rows::Words::take(input)?, crate::check::rows::Words::take(input)?)),
+            1 => Some(Pending::Unlock(crate::check::rows::Words::take(input)?)),
+            _ => None,
+        }
+    }
+}

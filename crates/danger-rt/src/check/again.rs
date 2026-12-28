@@ -45,13 +45,18 @@ fn ends<M: Model>(state: &M::State, pid: usize, claims: &[Invariant<M::State>]) 
     all.finish()
 }
 
-impl<S> Again<S> {
+impl<S: Clone> Again<S> {
     pub(super) fn new() -> Self {
         Again { taken: Vec::new(), due: HashMap::new() }
     }
 
+    /// Whether `note` looks at the state numbered `at`.
+    pub(super) fn wants(&self, at: usize) -> bool {
+        self.taken.len() < MOST && (at < EVERY || at.is_multiple_of(STRIDE))
+    }
+
     /// Takes the steps from the state numbered `at` that will be taken again.
-    pub(super) fn note<M: Model<State = S>>(&mut self, state: &Rc<S>, at: usize, processes: usize, claims: &[Invariant<S>]) {
+    pub(super) fn note<M: Model<State = S>>(&mut self, state: &S, at: usize, processes: usize, claims: &[Invariant<S>]) {
         if at >= EVERY && !at.is_multiple_of(STRIDE) {
             return;
         }
@@ -62,7 +67,7 @@ impl<S> Again<S> {
             let due = self.due.entry((pid, fingerprint(&M::location(state, pid)))).or_insert(at);
             if at >= *due {
                 *due = 2 * at + 1;
-                self.taken.push(Taken { state: Rc::clone(state), pid, ends: ends::<M>(state, pid, claims) });
+                self.taken.push(Taken { state: Rc::new(state.clone()), pid, ends: ends::<M>(state, pid, claims) });
             }
         }
     }

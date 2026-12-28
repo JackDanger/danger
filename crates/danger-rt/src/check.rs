@@ -19,6 +19,9 @@ use graph::{Flags, GoalCuts, Graph};
 #[doc(hidden)]
 pub mod erased;
 pub mod packed;
+pub mod rows;
+mod tree;
+mod pool;
 #[cfg(test)]
 mod tests;
 use history::History;
@@ -697,6 +700,10 @@ pub trait Model {
     fn weak_orderings() -> bool {
         false
     }
+    /// How to write the state as a row of words and read it back, if the model can: see [`rows`].
+    fn rows() -> Option<rows::Rows<Self::State>> {
+        None
+    }
 }
 
 pub struct Options {
@@ -1245,6 +1252,177 @@ impl<'a, M: Model + 'a> Iterator for Successors<'a, M> {
 
 /// Produce a single successor at a time. Even the first step of a model
 /// may branch more ways than can be kept in memory at once.
+/// How many states one thread takes at a time, and how many each thread gets in one round.
+const SHARE: usize = 16;
+const BATCH: usize = 256;
+
+/// The threads that expand states: `DANGER_CHECK_THREADS`, or one for each core.
+fn threads() -> usize {
+    std::env::var("DANGER_CHECK_THREADS").ok().and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .clamp(1, 256)
+}
+
+/// Moves what a thread made to the thread that waits for it. See `Explorer::expand_from`.
+struct Sent<T>(T);
+unsafe impl<T> Send for Sent<T> {}
+
+/// A model's rows, the tree of every state kept and the root of each, which states 0 up to its
+/// length have.
+struct Kept<S> {
+    rows: rows::Rows<S>,
+    tree: tree::Tree,
+    roots: Vec<u32>,
+    /// The state of each root.
+    index: tree::Index,
+}
+
+/// A state, when the search needs more of it than its row, and all that its steps did, in the
+/// order of processes and their choices.
+pub(crate) struct Expansion<S> {
+    state: Option<Box<S>>,
+    events: Vec<Event<S>>,
+    /// Where the steps go on, when the state had more than `WIDE`.
+    rest: Option<Rest>,
+}
+
+/// The most steps of one state that a thread takes before it hands them on. A wider state, such
+/// as one that chooses among 2^64 values, goes on in this thread, `WIDE` steps at a time, so the
+/// search can stop at its bound or its first failure as it would with one step at a time.
+const WIDE: usize = 4096;
+
+/// Where the steps of a wide state go on: the process, the ordinal of its next step, and its
+/// choices.
+pub(crate) struct Rest {
+    pid: usize,
+    choice: usize,
+    prefix: Vec<usize>,
+}
+
+/// What the thread that expands a state hands on with it. See `Explorer::expand_from`.
+struct Hand<'a, S> {
+    rows: Option<(&'a rows::Rows<S>, &'a tree::Tree)>,
+    symmetry: &'a Symmetry,
+    processes: usize,
+    /// Whether the state before relabeling goes with each step.
+    raw: bool,
+    /// Whether each step's state goes with it, and the state expanded.
+    states: bool,
+    here: bool,
+}
+
+/// What the invariants say of a state: which hold, and which answered instead of panicking.
+#[derive(Clone, Copy)]
+pub(crate) struct Judged {
+    holds: u64,
+    answered: u64,
+}
+
+impl Judged {
+    /// Whether asking the invariants again, as the search does, would find nothing.
+    fn clean(self, asked: &[Asked]) -> bool {
+        asked.iter().enumerate().all(|(k, asked)| match asked {
+            Asked::Nothing => true,
+            Asked::Panics => self.answered >> k & 1 == 1,
+            Asked::All => self.holds >> k & 1 == 1,
+        })
+    }
+}
+
+fn judge<S>(invariants: &[Invariant<S>], state: &S) -> Judged {
+    let mut judged = Judged { holds: 0, answered: 0 };
+    for (k, invariant) in invariants.iter().enumerate() {
+        if let Ok(holds) = ask("invariant", &invariant.name, || (invariant.holds)(state)) {
+            judged.answered |= 1 << k;
+            judged.holds |= u64::from(holds) << k;
+        }
+    }
+    judged
+}
+
+pub(crate) struct Event<S> {
+    pid: usize,
+    choice: usize,
+    /// The first race on a weak access that the step made.
+    race: Option<String>,
+    what: What<S>,
+}
+
+pub(crate) enum What<S> {
+    Ran(Ran<S>),
+    Stopped(Status),
+    StepLimit,
+    Panic { message: String, choices: Vec<usize> },
+}
+
+/// A step's state as kept, its state before relabeling when a refinement needs it, its
+/// fingerprints and packed row, and what fairness reads.
+pub(crate) struct Ran<S> {
+    /// Only when the search needs it: else the packed row says it all.
+    next: Option<Box<S>>,
+    raw: Option<Box<S>>,
+    /// What the invariants say of it, asked by the thread that took the step.
+    judged: Option<Judged>,
+    prints: (u64, u64),
+    /// What the tree already has of the state, for a model that writes rows and a row that fits.
+    shape: Option<tree::Shape>,
+    sender: u16,
+    spurious: bool,
+}
+
+/// Takes every step of every process from `state`. With `invariants`, asks them of each step's state.
+fn expand<M: Model>(
+    state: &M::State, from: Option<(&tree::Read, (u64, u64))>, hand: &Hand<'_, M::State>, invariants: Option<&[Invariant<M::State>]>,
+    start: Option<Rest>,
+) -> (Vec<Event<M::State>>, Option<Rest>) {
+    let mut events = Vec::new();
+    let mut words = Vec::new();
+    let (first, mut start) = match start {
+        Some(Rest { pid, choice, prefix }) => (pid, Some((choice, prefix))),
+        None => (0, None),
+    };
+    for pid in first..hand.processes {
+        let (mut choice, prefix) = start.take().unwrap_or((0, Vec::new()));
+        let mut steps = Successors::<M> { state, pid, prefix: Some(prefix) };
+        loop {
+            if events.len() >= WIDE {
+                match steps.prefix.take() {
+                    Some(prefix) => return (events, Some(Rest { pid, choice, prefix })),
+                    None => break,
+                }
+            }
+            let Some(stepped) = steps.next() else { break };
+            let race = crate::hb::take();
+            let what = match stepped {
+                Ok(Step::Ran(Successor { state: next, sender, spurious })) => {
+                    let raw = hand.raw.then(|| Box::new(next.clone()));
+                    let next = if hand.symmetry.is_none() { next } else { hand.symmetry.canonical::<M>(next).0 };
+                    let (shape, prints) = match hand.rows {
+                        None => (None, fingerprint_pair(&next)),
+                        Some((rows, tree)) => {
+                            words.clear();
+                            rows.encode(&next, &mut words);
+                            match tree.shape(&words, from) {
+                                Some((shape, prints)) => (Some(shape), prints),
+                                None => (None, tree::prints(&words, tree.leaves())),
+                            }
+                        }
+                    };
+                    let judged = invariants.map(|all| judge(all, &next));
+                    let next = (hand.states || judged.is_none() || shape.is_none()).then(|| Box::new(next));
+                    What::Ran(Ran { next, raw, judged, prints, shape, sender, spurious })
+                }
+                Ok(Step::Stopped(status)) => What::Stopped(status),
+                Err(StepError::StepLimit) => What::StepLimit,
+                Err(StepError::Panic { message, choices }) => What::Panic { message, choices },
+            };
+            events.push(Event { pid, choice, race, what });
+            choice += 1;
+        }
+    }
+    (events, None)
+}
+
 pub(crate) fn successors<'a, M: Model + 'a>(
     state: &'a M::State, pid: usize,
 ) -> impl Iterator<Item = Result<Step<M::State>, StepError>> + 'a {
@@ -1299,6 +1477,11 @@ struct Explorer<M: Model> {
     /// The search ends at this many states.
     limit: usize,
     widths: Widths,
+    /// The packed row of each state, for a model that writes rows. Its fingerprints are then those
+    /// of the packed row.
+    rows: Option<Kept<M::State>>,
+    /// The threads that expand states, once there are enough to share.
+    pool: std::cell::OnceCell<pool::Pool>,
 }
 
 /// A last step to show after the path to a state: the process, the state it reached, and which of
@@ -1355,7 +1538,138 @@ impl<M: Model> Explorer<M> {
             race: None,
             symmetry: if options.symmetry && !checks_liveness { Symmetry::of::<M>() } else { Symmetry::none() },
             found: RefCell::default(),
+            rows: Self::writes_rows().map(|(rows, width)| {
+                // A budget of its own is for the discovery log alone, and states are then replayed.
+                let may_take: fn(u64) -> bool = match std::env::var_os("DANGER_STATE_MEMORY_MB") {
+                    None => memory::has_room_for,
+                    Some(_) => |_| false,
+                };
+                Kept { rows, tree: tree::Tree::new(width, may_take), roots: Vec::new(), index: tree::Index::new() }
+            }),
+            pool: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Whether the model writes its states as rows that read back the same, which the initial state
+    /// is asked to show. `DANGER_STATE_ROWS=0` turns rows off.
+    fn writes_rows() -> Option<(rows::Rows<M::State>, usize)> {
+        if std::env::var_os("DANGER_STATE_ROWS").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let rows = M::rows()?;
+        let init = M::init();
+        let mut words = Vec::new();
+        rows.encode(&init, &mut words);
+        let width = words.len();
+        rows.decode(&words).is_some_and(|back| back == init).then_some((rows, width))
+    }
+
+    /// The fingerprints of a state.
+    fn fingerprints(&self, state: &M::State) -> (u64, u64) {
+        match &self.rows {
+            None => fingerprint_pair(state),
+            Some(kept) => {
+                let mut words = Vec::new();
+                kept.rows.encode(state, &mut words);
+                tree::prints(&words, kept.tree.leaves())
+            }
+        }
+    }
+
+    /// Keeps the packed row of the state just admitted, or else the state itself among the recent ones.
+    fn keep(&mut self, state: Option<Box<M::State>>, root: Option<u32>, step: (usize, usize, usize), cursor: usize) -> io::Result<()> {
+        if let (Some(kept), Some(root)) = (&mut self.rows, root) {
+            let id = kept.roots.len();
+            if id + 1 == self.history.len() && kept.roots.try_reserve(1).is_ok() && kept.index.add(root, id, &kept.roots, kept.tree.may_take()) {
+                kept.roots.push(root);
+                return Ok(());
+            }
+        }
+        let state = state.unwrap_or_else(|| self.stepped(step.0, step.1, step.2));
+        self.remember(*state, cursor)
+    }
+
+    /// Expands the states from `first` on that are ready to: as many as the threads share well, read
+    /// from their rows, or else `first` alone.
+    /// Where the round of states to expand from `first` on ends: as many as the threads share well,
+    /// of those whose trees are kept, or else `first` alone.
+    fn batch_end(&self, first: usize, threads: usize) -> usize {
+        match self.rows.as_ref().filter(|kept| first < kept.roots.len()) {
+            Some(kept) => kept.roots.len().min(self.history.len()).min(first + BATCH * threads.max(1)),
+            None => first + 1,
+        }
+    }
+
+    fn hand(&self) -> Hand<'_, M::State> {
+        Hand {
+            rows: self.rows.as_ref().map(|kept| (&kept.rows, &kept.tree)),
+            symmetry: &self.symmetry,
+            processes: self.processes,
+            raw: !self.symmetry.is_none() && !self.refinements.is_empty(),
+            states: self.liveness.is_some() || !self.refinements.is_empty(),
+            here: !self.constraints.is_empty() || !self.refinements.is_empty(),
+        }
+    }
+
+    /// The next steps of a state wider than `WIDE`, taken in this thread.
+    fn expand_rest(&self, state: &M::State, rest: Rest) -> (Vec<Event<M::State>>, Option<Rest>) {
+        expand::<M>(state, None, &self.hand(), None, Some(rest))
+    }
+
+    fn expand_from(&self, first: usize, end: usize, threads: usize) -> io::Result<Vec<(usize, Expansion<M::State>)>> {
+        let hand = self.hand();
+        // Relabeled states are asked about each relabeling, which only the search does.
+        let judges = self.symmetry.is_none() && self.invariants.len() <= 64;
+        let Some(kept) = self.rows.as_ref().filter(|kept| first < kept.roots.len()) else {
+            let state = self.state(first)?;
+            let (events, rest) = expand::<M>(&state, None, &hand, None, None);
+            return Ok(vec![(first, Expansion { state: Some(Box::new((*state).clone())), events, rest })]);
+        };
+        let mut prints = Vec::with_capacity(end - first);
+        for id in first..end {
+            let record = self.history.record(id)?;
+            prints.push((record.hash, record.hash2));
+        }
+        let one = |id: usize, invariants: Option<&[Invariant<M::State>]>| -> (usize, Expansion<M::State>) {
+            let read = kept.tree.read(kept.roots[id]).unwrap_or_else(|| replay_diverged());
+            let state = Box::new(kept.rows.decode(read.words()).unwrap_or_else(|| replay_diverged()));
+            let (events, rest) = expand::<M>(&state, Some((&read, prints[id - first])), &hand, invariants, None);
+            // A wide state goes on from where its thread stopped, so the search needs it.
+            let state = (hand.here || rest.is_some()).then_some(state);
+            (id, Expansion { state, events, rest })
+        };
+        if threads <= 1 || end - first < 2 * SHARE {
+            let invariants = judges.then(M::invariants);
+            return Ok((first..end).map(|id| one(id, invariants.as_deref())).collect());
+        }
+        // This thread takes a share too, so the pool has one thread fewer.
+        let pool = self.pool.get_or_init(|| pool::Pool::new(threads - 1));
+        let next = std::sync::atomic::AtomicUsize::new(first);
+        let done: std::sync::Mutex<Vec<(usize, Sent<Vec<(usize, Expansion<M::State>)>>)>> = std::sync::Mutex::new(Vec::new());
+        let share = || {
+            let invariants = judges.then(M::invariants);
+            let mut mine = Vec::new();
+            loop {
+                let from = next.fetch_add(SHARE, std::sync::atomic::Ordering::Relaxed);
+                if from >= end {
+                    break;
+                }
+                // SAFETY: `Rows` is only made for a `Send` state, see `rows::Rows::of`, and an
+                // expansion holds nothing but states, strings and numbers.
+                mine.push((from, Sent((from..(from + SHARE).min(end)).map(|id| one(id, invariants.as_deref())).collect())));
+            }
+            done.lock().unwrap_or_else(|e| e.into_inner()).append(&mut mine);
+        };
+        pool.run(&share, &share);
+        let mut shares = done.into_inner().unwrap_or_else(|e| e.into_inner());
+        shares.sort_unstable_by_key(|(from, _)| *from);
+        Ok(shares.into_iter().flat_map(|(_, expansions)| expansions.0).collect())
+    }
+
+    /// The state of a step that the search kept only as its tree.
+    fn stepped(&self, current: usize, pid: usize, choice: usize) -> Box<M::State> {
+        let from = self.state(current).unwrap_or_else(|_| replay_diverged());
+        Box::new(self.canonical(replay_choice::<M>(&from, pid, choice)).0)
     }
 
     /// Records the claim that the lines just printed show to be broken.
@@ -1602,6 +1916,10 @@ impl<M: Model> Explorer<M> {
     }
 
     fn state(&self, id: usize) -> io::Result<Rc<M::State>> {
+        if let Some(kept) = self.rows.as_ref().filter(|kept| id < kept.roots.len()) {
+            let read = kept.tree.read(kept.roots[id]).unwrap_or_else(|| replay_diverged());
+            return Ok(Rc::new(kept.rows.decode(read.words()).unwrap_or_else(|| replay_diverged())));
+        }
         let first = self.cached_end - self.recent.len();
         if (first..self.cached_end).contains(&id) {
             return Ok(Rc::clone(&self.recent[id - first]));
@@ -1613,7 +1931,7 @@ impl<M: Model> Explorer<M> {
         // Reconstruct the state without consulting the visited table, so
         // this still works when every single hash is identical.
         let state = self.replay(&self.history.moves(id)?, &mut |_, _| {});
-        if fingerprint(&state) != self.history.record(id)?.hash { replay_diverged() }
+        if self.fingerprints(&state).0 != self.history.record(id)?.hash { replay_diverged() }
         Ok(Rc::new(state))
     }
 
@@ -1661,7 +1979,13 @@ impl<M: Model> Explorer<M> {
             self.symmetry.groups.iter().map(|g| (M::process_name(g.start), M::process_name(g.end - 1), g.len())).collect();
         words::opening(&self.name, counts, fair, &groups);
         let init = M::init();
-        let (init_fp, init_fp2) = fingerprint_pair(&init);
+        let (init_fp, init_fp2) = self.fingerprints(&init);
+        let init_root = self.rows.as_mut().and_then(|kept| {
+            let mut words = Vec::new();
+            kept.rows.encode(&init, &mut words);
+            let (shape, _) = kept.tree.shape(&words, None)?;
+            kept.tree.finish(shape)
+        });
         self.admit(init_fp, init_fp2, ROOT, 0, 0)?;
         if let Err(why) = self.record_properties(&init) {
             self.unanswered(&why, 0, None)?;
@@ -1689,19 +2013,44 @@ impl<M: Model> Explorer<M> {
             return Ok(Verdict::Fail);
         }
 
-        self.remember(init, 0)?;
+        self.keep(Some(Box::new(init)), init_root, (0, 0, 0), 0)?;
         let begun = Instant::now();
         let mut cursor = 0;
         let mut transitions: u64 = 0;
         let mut cut = 0;
         let show_progress = std::env::var_os("DANGER_CHECK_PROGRESS").is_some();
+        let threads = threads();
+        let mut ready: VecDeque<(usize, Expansion<M::State>)> = VecDeque::new();
         while cursor < self.history.len() {
             let current = cursor;
             self.widths.expand(current, self.history.len());
             cursor += 1;
-            let state_rc = self.state(current)?;
-            let state: &M::State = &state_rc;
-            let within = match first_broken("constraint", &self.constraints, state) {
+            if ready.front().is_none_or(|(id, _)| *id != current) {
+                let end = self.batch_end(current, threads);
+                // The steps to take again are taken before the state's own, as the search always did,
+                // so a step that reads a file sees it as the search left it.
+                for id in current..end {
+                    if self.again.wants(id) {
+                        let state = self.state(id)?;
+                        if id == 0 || matches!(first_broken("constraint", &self.constraints, &state), Ok(None)) {
+                            self.again.note::<M>(&state, id, self.processes, &self.invariants);
+                        }
+                    }
+                }
+                ready = self.expand_from(current, end, threads)?.into();
+            }
+            let (_, Expansion { state: shipped, mut events, mut rest }) = ready.pop_front().expect("the state to expand was expanded");
+            // The state expanded, read from its row only when it is needed.
+            let mut here: Option<Rc<M::State>> = shipped.map(|state| Rc::new(*state));
+            macro_rules! here {
+                () => {{
+                    if here.is_none() {
+                        here = Some(self.state(current)?);
+                    }
+                    &**here.as_ref().unwrap()
+                }};
+            }
+            let within = self.constraints.is_empty() || match first_broken("constraint", &self.constraints, here!()) {
                 Ok(broken) => broken.is_none(),
                 Err(why) => {
                     self.unanswered(&why, current, None)?;
@@ -1716,105 +2065,139 @@ impl<M: Model> Explorer<M> {
                 }
                 continue;
             }
-            self.again.note::<M>(&state_rc, current, self.processes, &self.invariants);
             if let Some(live) = &mut self.liveness {
                 live.cuts.begin_row(current, &live.q);
             }
             let mut enabled = 0u64;
             let mut waiting_on_lock = Vec::new();
             let mut crashed = false;
-            for pid in 0..self.processes {
-                for (choice, stepped) in successors::<M>(state, pid).enumerate() {
-                    if let Some(race) = crate::hb::take() {
-                        self.race.get_or_insert((race, current, pid));
-                    }
-                    let Successor { state: next, sender, spurious } = match stepped {
-                        Ok(Step::Ran(next)) => next,
-                        Ok(Step::Stopped(status)) => {
-                            if status == Status::BlockedOnLock && waiting_on_lock.last() != Some(&pid) {
-                                waiting_on_lock.push(pid);
-                            }
-                            continue;
+            loop {
+                for Event { pid, choice, race, what } in std::mem::take(&mut events) {
+                    {
+                        if let Some(race) = race {
+                            self.race.get_or_insert((race, current, pid));
                         }
-                        Err(StepError::StepLimit) => {
-                            words::step_limit(self.history.len(), &M::process_name(pid), &M::location(state, pid));
-                            return Ok(Verdict::StepLimit);
-                        }
-                        Err(StepError::Panic { message, choices }) => {
-                            crashed = true;
-                            let overflow = is_overflow(&message);
-                            let claim = if overflow { Kind::Overflow } else { Kind::Panic };
-                            self.found.get_mut().crash(claim);
-                            self.found.get_mut().crashers.insert(pid);
-                            if self.knows(claim.slug()) {
+                        let Ran { mut next, raw, judged, prints: (fp, fp2), shape, sender, spurious } = match what {
+                            What::Ran(ran) => ran,
+                            What::Stopped(status) => {
+                                if status == Status::BlockedOnLock && waiting_on_lock.last() != Some(&pid) {
+                                    waiting_on_lock.push(pid);
+                                }
                                 continue;
                             }
-                            let who = self.shown_name(current, None, pid, &|_, _| true)?;
-                            let at = M::location(state, pid);
-                            words::panic(overflow, &who, &at, &message, &choices);
-                            self.print_trace(current, None)?;
-                            words::panic_end(&who, &at);
-                            self.broke(claim, claim.slug(), line_of(&at), format!("{who}: {message}"));
+                            What::StepLimit => {
+                                words::step_limit(self.history.len(), &M::process_name(pid), &M::location(here!(), pid));
+                                return Ok(Verdict::StepLimit);
+                            }
+                            What::Panic { message, choices } => {
+                                crashed = true;
+                                let overflow = is_overflow(&message);
+                                let claim = if overflow { Kind::Overflow } else { Kind::Panic };
+                                self.found.get_mut().crash(claim);
+                                self.found.get_mut().crashers.insert(pid);
+                                if self.knows(claim.slug()) {
+                                    continue;
+                                }
+                                let who = self.shown_name(current, None, pid, &|_, _| true)?;
+                                let at = M::location(here!(), pid);
+                                words::panic(overflow, &who, &at, &message, &choices);
+                                self.print_trace(current, None)?;
+                                words::panic_end(&who, &at);
+                                self.broke(claim, claim.slug(), line_of(&at), format!("{who}: {message}"));
+                                if self.found_enough() {
+                                    return Ok(Verdict::Fail);
+                                }
+                                continue;
+                            }
+                        };
+                        enabled |= 1 << pid;
+                        transitions += 1;
+                        // The tree takes the step's state now, and so names it: kept states are the same
+                        // as it exactly when their roots are.
+                        let root = match (&mut self.rows, shape) {
+                            (Some(kept), Some(shape)) => kept.tree.finish(shape),
+                            _ => None,
+                        };
+                        if root.is_none() && next.is_none() {
+                            next = Some(self.stepped(current, pid, choice));
+                        }
+                        // While every state has a root, the roots alone say which state this is, and the
+                        // discovery log, which may be on disk, is not read.
+                        let whole = self.rows.as_ref().filter(|kept| kept.roots.len() == self.history.len());
+                        let known = if let (Some(kept), Some(root)) = (whole, root) {
+                            kept.index.find(root, &kept.roots)
+                        } else { self.history.find(fp, fp2, |id| {
+                            if let (Some(root), Some(&kept)) = (root, self.rows.as_ref().and_then(|kept| kept.roots.get(id))) {
+                                return Ok(root == kept);
+                            }
+                            let next = match &next {
+                                Some(next) => std::borrow::Cow::Borrowed(&**next),
+                                None => std::borrow::Cow::Owned(*self.stepped(current, pid, choice)),
+                            };
+                            if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next, &self.history)) {
+                                return Ok(same);
+                            }
+                            Ok(*self.state(id)? == *next)
+                        })? };
+                        let target = match known {
+                            Some(id) => id,
+                            None => {
+                                // Re-visiting the last admitted state is still allowed at the limit.
+                                if self.history.len() >= self.limit {
+                                    words::bound(self.history.len(), self.failed());
+                                    return Ok(Verdict::Incomplete);
+                                }
+                                let id = self.admit(fp, fp2, current, pid, choice)?;
+                                let clean = judged.is_some_and(|judged| judged.clean(&self.asked_invariants));
+                                if next.is_none() && (self.liveness.is_some() || !clean) {
+                                    next = Some(self.stepped(current, pid, choice));
+                                }
+                                if let Some(next) = &next {
+                                    if let Err(why) = self.record_properties(next) {
+                                        self.unanswered(&why, id, None)?;
+                                        return Ok(Verdict::Fail);
+                                    }
+                                }
+                                if !clean {
+                                    self.ask_invariants(next.as_deref().expect("read from its row"), id, transitions)?;
+                                }
+                                if self.found_enough() {
+                                    return Ok(Verdict::Fail);
+                                }
+                                if self.history.len().is_multiple_of(1_000_000) {
+                                    words::progress(&self.name, self.history.len(), self.history.len() - cursor, show_progress);
+                                }
+                                id
+                            }
+                        };
+                        if !self.refinements.is_empty() {
+                            let next = next.as_deref().expect("a step's state goes with it when a refinement is checked");
+                            self.ask_refinements(here!(), raw.as_deref().unwrap_or(next), current, (pid, target, choice))?;
                             if self.found_enough() {
                                 return Ok(Verdict::Fail);
                             }
-                            continue;
                         }
-                    };
-                    enabled |= 1 << pid;
-                    transitions += 1;
-                    let raw = (!self.symmetry.is_none() && !self.refinements.is_empty()).then(|| next.clone());
-                    let next = self.canonical(next).0;
-                    let (fp, fp2) = fingerprint_pair(&next);
-                    let known = self.history.find(fp, fp2, |id| {
-                        if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next, &self.history)) {
-                            return Ok(same);
+                        if known.is_none() {
+                            self.keep(next, root, (current, pid, choice), cursor)?;
+                            if !options.allow_slow_storage
+                                && self.history.spilled_records() > 0
+                                && (options.slow_storage)(self.history.reading(), begun)
+                            {
+                                words::slow_storage(self.history.len(), self.history.spilled_records(), self.history.reading());
+                                return Ok(Verdict::SlowStorage);
+                            }
                         }
-                        Ok(*self.state(id)? == next)
-                    })?;
-                    let target = match known {
-                        Some(id) => id,
-                        None => {
-                            // Re-visiting the last admitted state is still allowed at the limit.
-                            if self.history.len() >= self.limit {
-                                words::bound(self.history.len(), self.failed());
-                                return Ok(Verdict::Incomplete);
-                            }
-                            let id = self.admit(fp, fp2, current, pid, choice)?;
-                            if let Err(why) = self.record_properties(&next) {
-                                self.unanswered(&why, id, None)?;
-                                return Ok(Verdict::Fail);
-                            }
-                            self.ask_invariants(&next, id, transitions)?;
-                            if self.found_enough() {
-                                return Ok(Verdict::Fail);
-                            }
-                            if self.history.len().is_multiple_of(1_000_000) {
-                                words::progress(&self.name, self.history.len(), self.history.len() - cursor, show_progress);
-                            }
-                            id
+                        if let Some(live) = &mut self.liveness {
+                            let edge = Edge { to: target, pid: pid as u16, sender, spurious };
+                            live.cuts.observe(current, edge, &live.q);
+                            live.edges.push(edge)?;
                         }
-                    };
-                    self.ask_refinements(state, raw.as_ref().unwrap_or(&next), current, (pid, target, choice))?;
-                    if self.found_enough() {
-                        return Ok(Verdict::Fail);
-                    }
-                    if known.is_none() {
-                        self.remember(next, cursor)?;
-                        if !options.allow_slow_storage
-                            && self.history.spilled_records() > 0
-                            && (options.slow_storage)(self.history.reading(), begun)
-                        {
-                            words::slow_storage(self.history.len(), self.history.spilled_records(), self.history.reading());
-                            return Ok(Verdict::SlowStorage);
-                        }
-                    }
-                    if let Some(live) = &mut self.liveness {
-                        let edge = Edge { to: target, pid: pid as u16, sender, spurious };
-                        live.cuts.observe(current, edge, &live.q);
-                        live.edges.push(edge)?;
                     }
                 }
+                let Some(more) = rest.take() else { break };
+                let _ = here!();
+                let state = Rc::clone(here.as_ref().expect("a wide state goes with its steps"));
+                (events, rest) = self.expand_rest(&state, more);
             }
             if let Some(live) = &mut self.liveness {
                 if enabled & live.fair == 0 && live.edges.no_strong_action() {
@@ -1829,6 +2212,7 @@ impl<M: Model> Explorer<M> {
             }
             // A process whose step panicked could move, though not to a state.
             if enabled == 0 && !crashed {
+                let state = here!();
                 let unfinished: Vec<usize> =
                     (0..self.processes).filter(|&pid| !M::is_daemon(pid) && !M::is_done(state, pid)).collect();
                 let stuck = !waiting_on_lock.is_empty() || !unfinished.is_empty();
