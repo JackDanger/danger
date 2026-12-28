@@ -34,7 +34,7 @@ const INEXACT: &str = "a quantifier over a range whose bounds are not literals, 
 pub const MISTYPED: &str = "a value whose integer type is not the one declared for where it goes: annotate its `let`";
 pub const UNWRITTEN: &str = "a value whose integer type is not written: annotate its `let`";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     Unit,
     Never,
@@ -156,7 +156,7 @@ pub fn refers(v: &Val) -> bool {
 
 const ESCAPES: &str = "a mutable reference that leaves the block that names it";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Slot {
     pub set: usize,
     pub index: T,
@@ -166,7 +166,7 @@ pub struct Slot {
     pub locals: BTreeMap<String, Val>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub globals: BTreeMap<String, Val>,
     pub slots: Vec<Slot>,
@@ -272,6 +272,37 @@ pub struct Site {
     pub reached: Reached,
 }
 
+/// The keys at which hypotheses are instantiated, by group, and the groups that an evaluation asked
+/// for. It would be the same with any others that agree on those.
+#[derive(Default)]
+pub struct Offered {
+    keys: BTreeMap<String, Vec<Vec<T>>>,
+    read: BTreeSet<String>,
+}
+
+impl Offered {
+    pub fn new(keys: &BTreeMap<String, Vec<Vec<T>>>) -> Offered {
+        Offered { keys: keys.clone(), read: BTreeSet::new() }
+    }
+
+    pub fn at(&mut self, group: &str) -> Vec<Vec<T>> {
+        self.read.insert(group.to_owned());
+        self.keys.get(group).cloned().unwrap_or_default()
+    }
+
+    /// Each group that was asked for, with its keys.
+    pub fn read(self) -> Vec<(String, Vec<Vec<T>>)> {
+        let Offered { mut keys, read } = self;
+        read
+            .into_iter()
+            .map(|group| {
+                let at = keys.remove(&group).unwrap_or_default();
+                (group, at)
+            })
+            .collect()
+    }
+}
+
 /// How a predicate is read: as something to prove, or as a hypothesis with the index terms at
 /// which its quantifiers are instantiated.
 #[derive(Clone, Debug)]
@@ -314,7 +345,7 @@ pub struct Eval<'w> {
     pub facts: Vec<T>,
     pub reading: Reading,
     /// The keys at which a hypothesis about messages or a set is instantiated.
-    pub known: BTreeMap<String, Vec<Vec<T>>>,
+    pub known: Offered,
     /// The arbitrary values at which a claim is judged.
     pub skolems: Vec<T>,
     /// Those of an earlier reading of the same claim, to be used again in the same order. The values
@@ -473,7 +504,7 @@ impl<'w> Eval<'w> {
             drawn: false,
             facts: Vec::new(),
             reading: Reading::Claim(Vec::new()),
-            known: BTreeMap::new(),
+            known: Offered::default(),
             skolems: Vec::new(),
             again: VecDeque::new(),
             sought: false,

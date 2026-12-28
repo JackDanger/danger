@@ -133,6 +133,7 @@ impl Search<'_, '_> {
             generic: Default::default(),
             unknown: Set::default(),
             rested: Default::default(),
+            heard: Vec::new(),
         }
     }
 

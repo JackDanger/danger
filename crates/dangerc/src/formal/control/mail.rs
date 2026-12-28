@@ -1528,7 +1528,7 @@ impl<'w> Eval<'w> {
             vec![key.map(|(n, s)| self.skolem(&format!("{} {}", f.path, part_name(world, f, n)), s)).collect()]
         } else {
             self.partial |= !matches!(self.reading, Reading::Assume(_));
-            self.known.get(&group(k)).cloned().unwrap_or_default()
+            self.known.at(&group(k))
         };
         let mut ends: Vec<(usize, Option<String>, usize)> = Vec::new();
         for (end, at) in [(&asked.to, 0), (&asked.from, 2)] {

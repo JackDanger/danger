@@ -27,6 +27,13 @@ pub enum Seq {
     Count(Val),
 }
 
+/// Two that were built apart count as different.
+impl PartialEq for Seq {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
 /// The names that a closure sees.
 #[derive(Clone, Debug)]
 pub struct Captured {
@@ -831,7 +838,7 @@ impl<'w> Eval<'w> {
         let mut keys = if generic {
             vec![self.arbitrary_key(key, name, line)?]
         } else {
-            let mut keys = self.known.get(name).cloned().unwrap_or_default();
+            let mut keys = self.known.at(name);
             if let (Some(reach), Some(key)) = (self.reached.clone(), scalars(world, key)) {
                 keys.extend(self.within_reach(&reach, &key));
                 let mut seen = BTreeSet::new();

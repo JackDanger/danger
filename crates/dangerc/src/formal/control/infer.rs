@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 pub use self::builtin::{breaks, Builtin, Gap, Id};
 use super::cover::{Cover, Implied, Stated};
-use super::eval::{Eval, Kind, Reached, Reading, Site, State, Val};
+use super::eval::{Eval, Kind, Offered, Reached, Reading, Site, State, Val};
 use super::facts::{cell_choices, choices, view, watched, Atom, Cells, Fact, Keys, Order, Reader, Row, Told, View, Word};
 use super::mail::{group, Seen};
 use super::saved::reduce::{self, Kept, Written};
@@ -243,6 +243,7 @@ struct Letter {
 }
 
 /// What a claim says of `state`, and where evaluating it overflows.
+#[derive(Clone)]
 pub struct Claim {
     pub holds: T,
     /// Those that a proof must rule out or assume away.
@@ -255,6 +256,15 @@ pub struct Claim {
     pub sought: bool,
     pub partial: bool,
     pub panics: Vec<Site>,
+    /// The messages at which it was read, of each group that it asks for.
+    pub read: Vec<(String, Vec<Vec<T>>)>,
+}
+
+impl Claim {
+    /// Whether a reading at `keys` would find the same messages.
+    fn at(&self, keys: &Keys) -> bool {
+        self.read.iter().all(|(group, read)| keys.get(group).map_or(&[][..], Vec::as_slice) == read.as_slice())
+    }
 }
 
 /// The messages at which a claim is read, and the values of its quantifiers from an earlier reading.
@@ -265,7 +275,7 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
     let mut e = Eval::new(&system.world, terms, on.0.clone());
     e.old = on.1.cloned();
     e.reading = reading;
-    e.known.clone_from(keys);
+    e.known = Offered::new(keys);
     e.again = again.iter().copied().collect();
     let assumed = matches!(e.reading, Reading::Assume(_));
     e.lenient = !assumed && !goal.helper && overflow == Overflow::Excluded && quantifiers(system, goal) > 0;
@@ -292,8 +302,8 @@ pub fn claim(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>
             all.push(e.terms.not(s.when));
         }
     }
-    let (skolems, sought, partial) = (std::mem::take(&mut e.skolems), e.sought, e.partial);
-    Ok(Claim { holds: e.terms.and(&all), overflows, spared, panics, skolems, sought, partial })
+    let (skolems, sought, partial, read) = (std::mem::take(&mut e.skolems), e.sought, e.partial, std::mem::take(&mut e.known).read());
+    Ok(Claim { holds: e.terms.and(&all), overflows, spared, panics, skolems, sought, partial, read })
 }
 
 fn quantifiers(system: &System<'_>, goal: &Goal<'_>) -> usize {
@@ -386,7 +396,21 @@ pub struct Search<'s, 'a> {
     unknown: Set,
     /// The hypotheses that sufficed for a claim, by the place of the step and of the claim.
     pub rested: BTreeMap<(usize, usize), Vec<T>>,
+    /// What the goals said lately as hypotheses.
+    heard: Vec<Heard>,
 }
+
+/// The goals as hypotheses of one state. The questions of a step read them again and again at the
+/// same cells and messages.
+struct Heard {
+    state: State,
+    overflow: Overflow,
+    /// Each goal with the cells at which it was read.
+    goals: Vec<(usize, Vec<T>, Claim)>,
+}
+
+/// How many states are kept: a step reads the one before it and the one after it.
+const HEARD: usize = 2;
 
 /// Where an attempt gets its helper facts. The solver proves them in any case.
 #[derive(Clone, Debug)]
@@ -540,7 +564,7 @@ impl<'s, 'a> Search<'s, 'a> {
             .iter()
             .map(|g| expression(g.expr, g.line).ok().filter(|_| !g.step && !mail).and_then(|e| Stated::of(&mut terms, system, &now, &e)))
             .collect();
-        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new() }
+        Search { system, terms, goals, meter, names: Names::new(system), generic, covers, seeks: false, solvers: Mutex::new(Vec::new()), reached: States::default(), unknown: Set::default(), rested: BTreeMap::new(), heard: Vec::new() }
     }
 }
 
@@ -910,6 +934,23 @@ impl Search<'_, '_> {
         at
     }
 
+    /// What goal `g` says as a hypothesis of `state`.
+    fn heard(&mut self, state: &State, g: usize, at: &[T], keys: &Keys, overflow: Overflow) -> Parsed<Claim> {
+        let place = self.heard.iter().position(|h| h.overflow == overflow && h.state == *state).unwrap_or_else(|| {
+            if self.heard.len() == HEARD {
+                self.heard.remove(0);
+            }
+            self.heard.push(Heard { state: state.clone(), overflow, goals: Vec::new() });
+            self.heard.len() - 1
+        });
+        if let Some((.., c)) = self.heard[place].goals.iter().find(|(of, cells, c)| *of == g && cells == at && c.at(keys)) {
+            return Ok(c.clone());
+        }
+        let c = claim(self.system, &mut self.terms, (state, None), &self.goals[g], Reading::Assume(at.to_vec()), overflow, (keys, &[]))?;
+        self.heard[place].goals.push((g, at.to_vec(), c.clone()));
+        Ok(c)
+    }
+
     /// The claims and the network at `pre`, read at the messages in `keys` and at those that they
     /// name in turn.
     fn assumed(&mut self, pre: &State, roots: &[T], keys: &mut Keys, at: &[T], overflow: Overflow) -> Result<Assumed, Halt> {
@@ -928,7 +969,7 @@ impl Search<'_, '_> {
                 known.push(if goal.step {
                     None
                 } else {
-                    match claim(system, &mut self.terms, (pre, None), goal, Reading::Assume(at.to_vec()), overflow, (keys, &[])) {
+                    match self.heard(pre, g, at, keys, overflow) {
                         Ok(c) => {
                             members.extend(c.skolems.into_iter().take(WITNESSES));
                             let mut holds = vec![c.holds];
@@ -1005,9 +1046,9 @@ impl Search<'_, '_> {
                     says = self.exact(c, overflow, goal, &mut case.given, &mut case.spilled);
                 }
                 let mut stated = Vec::new();
-                for earlier in &self.goals[..g] {
+                for (e, earlier) in self.goals[..g].iter().enumerate() {
                     stated.push(if earlier.lemma {
-                        Some(claim(system, &mut self.terms, (&step.next, None), earlier, Reading::Assume(at.clone()), overflow, (&keys, &[]))?.holds)
+                        Some(self.heard(&step.next, e, &at, &keys, overflow)?.holds)
                     } else {
                         None
                     });
@@ -1053,7 +1094,7 @@ impl Search<'_, '_> {
     fn stated_by(&mut self, state: &State, old: Option<&State>, goal: &Goal<'_>, reading: Reading, overflow: Overflow, at: At<'_>) -> Result<Claim, Halt> {
         match claim(self.system, &mut self.terms, (state, old), goal, reading, overflow, at) {
             Ok(c) => Ok(c),
-            Err(_) if goal.helper => Ok(Claim { holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), panics: Vec::new(), skolems: Vec::new(), sought: false, partial: false }),
+            Err(_) if goal.helper => Ok(Claim { read: Vec::new(), holds: self.terms.bool(false), overflows: Vec::new(), spared: Vec::new(), panics: Vec::new(), skolems: Vec::new(), sought: false, partial: false }),
             Err(refusal) => Err(refusal.into()),
         }
     }
