@@ -231,6 +231,19 @@ fn a_proof_that_counts_processes_is_current_once_saved() {
     assert!(dir.prove(&["--check"], 0).contains("m.proof is current"));
 }
 
+/// A ghost word that only `aux` blocks add to counts like a shared word they fetch: facts read
+/// `total(word)` and `w[a].added(word)` over what the blocks did, and the file stays current.
+#[test]
+fn a_proof_that_counts_a_ghost_word_is_current_once_saved() {
+    let ghost = "aux done: u64 = 0;\nproc w[i in 0..2] { aux { done += 1 }; }\ninvariant bounded: total(done) <= 2;\n";
+    let dir = Dir::new("ghost", ghost);
+    let first = dir.prove(&[], 0);
+    assert!(first.contains("every claim is proved"), "{first}");
+    let saved = dir.proof().unwrap_or_else(|| panic!("{first}"));
+    assert!(saved.contains("total(done)") && saved.contains("added(done)"), "{saved}");
+    assert!(dir.prove(&["--check"], 0).contains("m.proof is current"));
+}
+
 /// No search finds `n % 2 == 0` for this program, so only what the file says can complete the proof.
 #[test]
 fn a_search_starts_from_the_saved_facts_that_still_hold() {

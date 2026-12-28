@@ -1199,11 +1199,37 @@ impl<'w> Eval<'w> {
                 }
             }
             if self.world.auxes.iter().any(|a| a == name) {
+                self.tally_ghost_write(name, &v)?;
                 self.state.globals.insert(name.to_owned(), v);
                 return Ok(());
             }
         }
         refuse(line, format!("a write to `{name}`"))
+    }
+
+    /// `aux { k += v; }` — the ghost write: like the fetch of a shared word, a change of a counted
+    /// ghost word books the same change in the running process's ledger, so facts read what `aux`
+    /// blocks did to a word the way they read what processes fetched into it.
+    fn tally_ghost_write(&mut self, name: &str, v: &Val) -> Result<()> {
+        if !self.ghost || !self.world.tallied.contains_key(name) {
+            return Ok(());
+        }
+        let Some(me) = self.me else { return Ok(()) };
+        let old = match self.state.globals.get(name) {
+            Some(Val::Int { t, .. }) => *t,
+            _ => return Ok(()),
+        };
+        let new = match v {
+            Val::Int { t, .. } => *t,
+            _ => return Ok(()),
+        };
+        let delta = self.terms.bin("bvsub", new, old);
+        let ledger = super::steps::tally(name);
+        let Some(Val::Int { signed, t }) = self.state.slots.get(me).and_then(|s| s.locals.get(&ledger)) else { return Ok(()) };
+        let (signed, t) = (*signed, *t);
+        let added = self.terms.bin("bvadd", t, delta);
+        self.state.slots[me].locals.insert(ledger, Val::Int { signed, t: added });
+        Ok(())
     }
 
     fn place(&mut self, e: &Expr) -> Result<(String, Vec<Step>)> {

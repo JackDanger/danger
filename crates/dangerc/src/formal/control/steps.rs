@@ -585,6 +585,32 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
                     entry.1 = false;
                 }
             }
+            // An `aux { k += 1; }` block is token soup compiled only when it runs, so scan it for
+            // the plain `k += ..` and `k -= ..` it computes, which keep a ghost word fit for
+            // counting, and a plain `k = ..`, which fills it again instead of adding to it.
+            if let StmtKind::Aux(tokens) = &s.kind {
+                for (i, t) in tokens.iter().enumerate() {
+                    if !t.is_ident() || program.auxes.iter().all(|a| a.name != t.text) || (i > 0 && matches!(tokens[i - 1].text.as_str(), "." | "*")) {
+                        continue;
+                    }
+                    match tokens.get(i + 1).map(|t| t.text.as_str()) {
+                        Some("+=" | "-=") => {
+                            let entry = writers.entry(t.text.clone()).or_insert((true, true));
+                            if world.procs[k].symbolic {
+                                entry.1 = false;
+                            }
+                        }
+                        Some("=") => {
+                            let entry = writers.entry(t.text.clone()).or_insert((true, true));
+                            entry.0 = false;
+                            if world.procs[k].symbolic {
+                                entry.1 = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         });
     }
     let tallied: Vec<String> = program
@@ -593,6 +619,18 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         .filter(|s| matches!(&s.kind, SharedKind::Atomic { prim } if prim != "bool") && !world.weak.contains(&s.name))
         .filter(|s| writers.get(&s.name) == Some(&(true, true)))
         .map(|s| s.name.clone())
+        // a ghost word that only `aux` blocks add to and subtract from counts like one they fetch
+        .chain(
+            program
+                .auxes
+                .iter()
+                .filter(|a| {
+                    let ty = render(&a.ty);
+                    crate::parser::ATOMIC_PRIMS.contains(&ty.as_str()) && ty != "bool" && !world.sets.derived.contains_key(&a.name)
+                })
+                .filter(|a| writers.get(&a.name) == Some(&(true, true)))
+                .map(|a| a.name.clone()),
+        )
         .collect();
 
     let (mut init, start_sites, start_drawn) = initial(program, &world, terms, &types, &tallied, &mut shape, setup.witnesses)?;
