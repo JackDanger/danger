@@ -1866,7 +1866,7 @@ impl<'w> Eval<'w> {
                 let b = if matches!(op.as_str(), "<<" | ">>") { self.amount_of(y)? } else { self.typed(y, ty)? };
                 self.binary(op, a, b, e.line)
             }
-            (ExprKind::Unary('!', inner), Ty::Int(..)) if slides(inner) => {
+            (ExprKind::Unary('!', inner), Ty::Int(..)) if slides(e) => {
                 let v = self.typed(inner, ty)?;
                 self.flipped(v, e.line)
             }
@@ -2088,7 +2088,7 @@ impl<'w> Eval<'w> {
                 let b = self.truth(b, line)?;
                 Ok(Val::Bool(if op == "&&" { self.terms.and(&[a, b]) } else { self.terms.or(&[a, b]) }))
             }
-            ExprKind::Binary(..) if slides(e) && loose(e) && !compares(e) => refuse(line, "a literal moved by a number that is not one, where nothing says its integer type: write it, as in `1u64 << k`"),
+            ExprKind::Binary(..) if shifted(e) && loose(e) && !compares(e) => refuse(line, "a literal moved by a number that is not one, where nothing says its integer type: write it, as in `1u64 << k`"),
             ExprKind::Binary(op, x, y) => {
                 let (a, b) = self.unsigned(|s| s.operands(op, x, y))?;
                 let untyped = matches!((&a, &b), (Val::Lit(..), Val::Lit(..)));
@@ -3723,15 +3723,27 @@ fn ends(b: &Block, is: fn(&Expr) -> bool) -> bool {
     b.value.as_ref().is_some_and(is)
 }
 
-/// Whether an operand in `e` is a literal, moved by a number that is not one: only the type of the
-/// whole says how wide it is.
+/// Whether an operand in `e` is a literal whose value only the type of the whole says: one moved by a
+/// number that is not one, or the bitwise `!` of a literal, as the `!255` of `x & !255`, which is
+/// `0xff00` in a `u16` and `-256` in an `i32`.
 fn slides(e: &Expr) -> bool {
+    sized_by_context(e, true)
+}
+
+/// `slides`, for a literal moved by a number that is not one alone.
+fn shifted(e: &Expr) -> bool {
+    sized_by_context(e, false)
+}
+
+fn sized_by_context(e: &Expr, flips: bool) -> bool {
+    let inner = |e: &Expr| sized_by_context(e, flips);
     match &*e.kind {
-        ExprKind::Unary('!' | '-', e) => slides(e),
-        ExprKind::Binary(op, a, b) if matches!(op.as_str(), "<<" | ">>") => slides(a) || loose(a) && !loose(b),
-        ExprKind::Binary(op, a, b) => !COMPARES.contains(&op.as_str()) && (slides(a) || slides(b)),
-        ExprKind::If(_, then, Some(otherwise)) => ends(then, slides) || slides(otherwise),
-        ExprKind::Block(b) => ends(b, slides),
+        ExprKind::Unary('!', e) => inner(e) || flips && loose(e),
+        ExprKind::Unary('-', e) => inner(e),
+        ExprKind::Binary(op, a, b) if matches!(op.as_str(), "<<" | ">>") => inner(a) || loose(a) && !loose(b),
+        ExprKind::Binary(op, a, b) => !COMPARES.contains(&op.as_str()) && (inner(a) || inner(b)),
+        ExprKind::If(_, then, Some(otherwise)) => then.value.as_ref().is_some_and(|v| inner(v)) || inner(otherwise),
+        ExprKind::Block(b) => b.value.as_ref().is_some_and(|v| inner(v)),
         _ => false,
     }
 }

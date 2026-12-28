@@ -375,3 +375,51 @@ fn proofs_about_typed_rust_hold_in_the_checker() {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
 }
+
+/// The bitwise `!` of a literal takes the type of its use, as rustc gives it: `!255` is `0xff00` in a
+/// `u16` and `-256` in an `i32`. `prove` once read it as the literal -256 wherever it stood and
+/// refused `x & !255` on an unsigned `x`; it now settles each claim as `check` does.
+#[test]
+fn the_bitwise_not_of_a_literal_is_read_alike_by_check_and_prove() {
+    start::needs_z3();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("bitwise_not");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let programs = [
+        // `x` is 0 and then 256: `(0 + 300) & 0xff00`.
+        "shared x: u16 = 0;\nshared y: i32 = 0;\nproc p { let v = load x; store x = (v + 300) & !255; store y = !255; }\n\
+         invariant low_clear: (x & 255) == 0;\ninvariant masked: x == 0 || x == 256;\ninvariant wrong: x != 256;\n\
+         invariant signed: y == 0 || y == -256;\ninvariant wide_mask: x != 0 || (x | !255) == 65280;\n\
+         invariant narrow_mask: x != 0 || (x | !255) == 255;\n",
+        // The shape of the SharedMergeTree model that met it: a mask inside an `if` inside an `|`.
+        "shared x: u64 = 0;\nshared reset: bool = false;\nproc p { let v = load x; let c = load reset; store x = 1 | (if c { 0 } else { (v + 1000) & !255 }); }\n\
+         invariant top: x == 0 || x == 769;\ninvariant flat: x != 769;\ninvariant every_bit: x != 0 || !0 == 18446744073709551615u64;\n",
+        "shared x: u8 = 0;\nproc p { let v = load x; store x = v | !15; }\n\
+         invariant high: x == 0 || x == 240;\ninvariant low: x == 0 || x == 15;\n",
+        "shared x: i64 = 0;\nproc p { let v = load x; store x = (v - 3) & !1; }\n\
+         invariant even: x & 1 == 0;\ninvariant reached: x == 0 || x == -4;\ninvariant above: x >= 0;\n",
+    ];
+    for (k, source) in programs.iter().enumerate() {
+        let path = dir.join(format!("not{k}.dg"));
+        std::fs::write(&path, source).unwrap();
+        let out = start::prover().args(["check", "--json"]).arg(&path).output().unwrap();
+        let seen = String::from_utf8_lossy(&out.stdout).into_owned();
+        let out = start::prover().args(["prove", "--fresh", "--json"]).arg(&path).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_ne!(out.status.code(), Some(3), "prove refused\n{said}\n{source}");
+        let claims = source.lines().filter_map(|line| line.strip_prefix("invariant ")?.split(':').next());
+        let mut compared = 0;
+        for id in claims {
+            let checked = outcome(&seen, id);
+            let finding = said.split(&format!("\"claim\":\"{id}\"")).nth(1).unwrap_or_else(|| panic!("no `{id}` in {said}"));
+            let proved = finding.split("\"message\":\"").nth(1).unwrap().split('"').next().unwrap();
+            match checked {
+                "settled" => assert!(proved.contains("proved for runs of every length"), "`{id}`: check settles it, prove says {proved}\n{source}"),
+                "broken" => assert!(proved.contains("a run reaches a state that violates it"), "`{id}`: a run breaks it, prove says {proved}\n{source}"),
+                other => panic!("`{id}`: check says {other}\n{seen}"),
+            }
+            compared += 1;
+        }
+        assert!(compared >= 2, "{source}");
+    }
+}
