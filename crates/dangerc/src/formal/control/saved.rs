@@ -116,7 +116,7 @@ fn about_messages(asked: &Asked) -> Parsed<()> {
     let ends = [&asked.from, &asked.to].into_iter().flatten().filter_map(|end| end.index.clone());
     let values = asked.fields().0.into_iter().map(|(_, value)| value);
     let body = [asked.body.clone()].into_iter();
-    let parts: Vec<Tokens> = if asked.how == How::Is { ends.chain(values.filter(|v| !matches!(v.as_slice(), [one] if one.is("_")))).collect() } else { body.collect() };
+    let parts: Vec<Tokens> = if matches!(asked.how, How::Is | How::Behind) { ends.chain(values.filter(|v| !matches!(v.as_slice(), [one] if one.is("_")))).collect() } else { body.collect() };
     parts.iter().try_for_each(|part| expression(part, asked.line).and_then(|e| plain(&e)))
 }
 

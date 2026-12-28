@@ -86,6 +86,7 @@ impl Search<'_, '_> {
         }
         let (real, reason) = match (system.world.weak.is_empty(), system.world.mail.reorders) {
             (true, false) => (true, "a run reaches a state that violates it"),
+            (true, true) if !system.world.mail.behind.is_empty() => (false, "the proof lets a message overtake another of its kind, and it fails where one does"),
             (true, true) => (false, "the proof lets messages overtake each other, and it fails where they do"),
             _ => (false, "it fails if a read weaker than `seqcst` returns any value"),
         };

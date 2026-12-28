@@ -403,6 +403,8 @@ pub struct Setup<'a> {
     pub promise: Option<&'a super::response::Promise>,
     /// Saved or suggested facts, which may count messages in ways that no claim does.
     pub facts: Vec<&'a Tokens>,
+    /// Keep the order of messages from one sender.
+    pub ordered: bool,
 }
 
 fn at<X>(line: u32) -> impl FnOnce(crate::diag::Error) -> Result<X> {
@@ -540,7 +542,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         info.hoisted.iter().map(|h| (h.name.clone(), ty(h))).collect()
     };
     let mut types: Vec<BTreeMap<String, Ty>> = infos.iter().enumerate().map(typed).collect();
-    world.mail = Mail::of(&live, &world, &setup.facts)?;
+    world.mail = Mail::of(&live, &world, &setup.facts, setup.ordered)?;
     world.sets = Sets::of(&live, &world, terms);
     let mut linked = linked(program);
     for ((late, types), linked) in lates.iter().zip(&mut types).zip(&mut linked) {

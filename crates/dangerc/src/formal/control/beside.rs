@@ -172,7 +172,7 @@ fn beside(all: &mut Attempts<'_, '_>, seeds: Option<&Seeds>) -> Result<Answers, 
     let mut found = Answers::default();
     let Job { program, selected, budget, .. } = *all.job;
     all.left = budget / SHARE;
-    let build = |witnesses: bool, terms: &mut Terms| steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &all.offsets, witnesses, promise: None, asked: &[], most: None, facts: Vec::new() }, terms);
+    let build = |witnesses: bool, terms: &mut Terms| steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &all.offsets, witnesses, promise: None, asked: &[], most: None, facts: Vec::new(), ordered: all.ordered }, terms);
     let meter = Meter::new(all.left / 4, all.guard);
     let mut terms = Terms::default();
     let system = build(false, &mut terms)?;

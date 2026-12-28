@@ -257,6 +257,10 @@ invariant one: waiting(Msg::Vote { yes: true, .. } to coordinator) <= 1;
 - `M` is a message, then optionally `from PROC` and `to PROC`. Each field is an expression to
   compare with. `..`, a field `_`, a variant without its fields, a missing `from` or `to`, and a
   process set without an index each stand for anything.
+- `behind(K, L)` is true while a message of kind `K` waits behind one of kind `L` from the same sender
+  to the same receiver. Both are variants of one message type, written without fields, and `from` and
+  `to` follow `L`: `!behind(Msg::Data, Msg::End from reader[k] to writer)`. An `unordered` mailbox has no
+  order to ask for.
 - `forall M in sent { BODY }`, and `exists`, or `in received` or `in waiting`, go through every such
   message. Here `M` is a pattern, as in a `receive` arm, and `from voter[k]` binds `k`.
 - An `unordered` mailbox forgets who sent a message, so `received` and `waiting` refuse `from` for

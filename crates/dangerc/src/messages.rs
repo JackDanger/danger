@@ -4,6 +4,8 @@
 //! ran, `received(..)` whether some process ever took such a message, and `waiting(..)` counts those
 //! sent and not yet received. What is left out may be anything. `forall Msg::Vote { ballot, .. }
 //! from acceptor[a] in sent { .. }` binds every name in the pattern, as a `match` arm does.
+//! `behind(Msg::Stop, Msg::Vote from acceptor[a] to proposer[p])` says whether some message of the
+//! first kind waits behind one of the second from the same sender, in a mailbox that keeps the order.
 //!
 //! `sugar::quantify` turns each into `__dg_messages!(HOW SEEN; MESSAGE; FROM; TO; BODY)`, which the
 //! explorer and the prover each give the same meaning.
@@ -49,6 +51,8 @@ impl Seen {
 pub enum How {
     /// A message with these fields.
     Is,
+    /// A message of this kind behind one of the kind that the body names.
+    Behind,
     Forall,
     Exists,
 }
@@ -88,6 +92,7 @@ impl Asked {
         let [head, message, from, to, body] = parts.as_slice() else { return None };
         let how = match head.first()?.text.as_str() {
             "is" => How::Is,
+            "behind" => How::Behind,
             "forall" => How::Forall,
             _ => How::Exists,
         };
@@ -102,6 +107,11 @@ impl Asked {
             body: body.clone(),
             line,
         })
+    }
+
+    /// Whether what stands between the brackets of its ends is a value, and not a name to bind.
+    fn is_exact(&self) -> bool {
+        matches!(self.how, How::Is | How::Behind)
     }
 
     pub fn type_name(&self) -> &str {
@@ -222,6 +232,17 @@ pub fn sugar(tokens: &[Token], at: usize) -> Result<Option<(Tokens, usize)>> {
         let written = Written { message: fields(&written.message)?, from: quantify(&written.from)?, to: quantify(&written.to)?, end };
         return Ok(Some((marker("is", &t.text, &written, &[], t.line), end)));
     }
+    if t.is("behind") && is(at + 1, "(") && is(at + 3, "::") {
+        let end = path_end(tokens, at + 2).filter(|end| is(*end, ","));
+        let found = end.and_then(|end| Some((tokens[at + 2..end].to_vec(), message(tokens, end + 1)?)));
+        let Some((later, written)) = found.filter(|(_, w)| is(w.end, ")") && !w.message.last().is_some_and(|t| t.is("}") || t.is(")"))) else {
+            return Err(Error::at(t.line, "`behind(..)` takes two kinds of message, without their fields, as in `behind(Msg::Stop, Msg::Vote from voter[k] to counter)`"));
+        };
+        let end = written.end + 1;
+        let earlier = written.message;
+        let written = Written { message: later, from: quantify(&written.from)?, to: quantify(&written.to)?, end };
+        return Ok(Some((marker("behind", "waiting", &written, &earlier, t.line), end)));
+    }
     if !(t.is("forall") || t.is("exists")) {
         return Ok(None);
     }
@@ -313,7 +334,7 @@ fn check_one(program: &Program, asked: &Asked) -> Result<()> {
             return fail(format!("`{}` is one process: write it without an index", end.name));
         }
         let binds = end.index.as_ref().is_none_or(|i| i.len() == 1 && i[0].is_ident());
-        if asked.how != How::Is && !binds {
+        if !asked.is_exact() && !binds {
             return fail(format!("the brackets after `{}` bind a name for its index here: compare that name in the body", end.name));
         }
     }
@@ -321,6 +342,16 @@ fn check_one(program: &Program, asked: &Asked) -> Result<()> {
     if found.is_empty() {
         let whose = asked.to.as_ref().map_or_else(|| "no process".to_owned(), |to| format!("not `{}`", to.name));
         return fail(format!("`{}` is not the message type of a mailbox: {whose} receives it", asked.type_name()));
+    }
+    if asked.how == How::Behind {
+        if let Some((proc, _)) = found.iter().find(|(_, m)| m.unordered) {
+            return fail(format!("`behind(..)` asks for the order of messages, and the `unordered` mailbox of `{}` has none", proc.name));
+        }
+        let earlier = Asked { how: How::Is, message: asked.body.clone(), path: asked.body.iter().map(|t| t.text.as_str()).collect(), body: Vec::new(), ..asked.clone() };
+        if earlier.type_name() != asked.type_name() {
+            return fail(format!("`{}` and `{}` are not kinds of one message type", asked.path, earlier.path));
+        }
+        check_one(program, &earlier)?;
     }
     if asked.from.is_some() && asked.seen != Seen::Sent {
         if let Some((proc, _)) = found.iter().find(|(_, m)| m.unordered) {
@@ -434,7 +465,7 @@ fn member(program: &Program, name: &str, pid: &str) -> String {
 }
 
 fn code(program: &Program, asked: &Asked) -> String {
-    let exact = asked.how == How::Is;
+    let exact = asked.is_exact();
     let to: Vec<String> = boxes(program, asked)
         .iter()
         .map(|(p, _)| belongs(program, "__to", Some(&End { name: p.name.clone(), index: asked.to.as_ref().and_then(|t| t.index.clone()) }), exact))
@@ -446,6 +477,13 @@ fn code(program: &Program, asked: &Asked) -> String {
         Seen::Received => "__s.net.received()",
         Seen::Waiting => "__waiting(__s).into_iter()",
     };
+    if asked.how == How::Behind {
+        let is = |m: &str, path: &str| format!("matches!(<{} as __Envelope>::peek({m}), {path} {{ .. }})", asked.type_name());
+        let (later, earlier) = (is("__m", &asked.path), is("__n", &render(&asked.body)));
+        return format!(
+            "(__s.net.boxes.iter().enumerate().any(|(__to, __all)| __all.iter().enumerate().any(|(__at, &(__from, ref __m))| {ends} && {later} && __all[..__at].iter().any(|(__other, __n)| *__other == __from && {earlier}))))"
+        );
+    }
     if exact {
         let (fields, _) = asked.fields();
         let mut binds = String::new();
@@ -489,7 +527,7 @@ impl Remembered {
         for asked in claims(program).into_iter().flat_map(|c| asked(c)) {
             let Some(k) = types.iter().position(|t| t == asked.type_name()) else { continue };
             let kind = (asked.seen, k, asked.path.clone());
-            out.waiting |= asked.seen == Seen::Waiting;
+            out.waiting |= asked.seen == Seen::Waiting && asked.how != How::Behind;
             if asked.seen != Seen::Waiting && !out.kinds.contains(&kind) {
                 out.kinds.push(kind);
             }
@@ -558,6 +596,7 @@ proc voter[i in 0..2] mailbox<Msg> { send to counter: Msg::Vote { ballot: 1, yes
     fn a_claim_about_messages_reads_as_written() {
         for claim in [
             "sent(Msg::Stop to voter[1])",
+            "!behind(Msg::Stop, Msg::Vote from counter to voter[0])",
             "!received(Msg::Vote { ballot: 1 + 1, .. } to counter)",
             "waiting(Msg::Vote { ballot: _, yes: true } to counter) <= 2",
             "forall Msg::Vote { ballot, yes } from voter[k] to counter in sent { yes && ballot <= 1 && k < 2 }",
@@ -588,6 +627,9 @@ proc voter[i in 0..2] mailbox<Msg> { send to counter: Msg::Vote { ballot: 1, yes
 
     #[test]
     fn a_wrong_claim_about_messages_is_named() {
+        refused("!behind(Msg::Stop, Msg::Vote to counter)", "has none");
+        refused("!behind(Msg::Stop, Msg::Halt to voter[0])", "no variant");
+        refused("!behind(Msg::Stop, Msg::Vote { yes: true, .. } to voter[0])", "without their fields");
         refused("sent(Msg::Go { .. })", "no variant `Go`");
         refused("sent(Msg::Vote { round: 1, .. })", "no field `round`");
         refused("sent(Msg::Vote { ballot: 1 })", "leaves out `yes`");

@@ -2,7 +2,8 @@
 //!
 //! The network is a count, for each message with its sender and receiver, of the copies that wait
 //! to be received. A receive takes any waiting message, so messages overtake each other even in a
-//! mailbox that the explorer keeps in order, and a proof covers every order. Loss and duplication
+//! mailbox that the explorer keeps in order, and a proof covers every order. Where a proof asks for it,
+//! the state also says which kinds of message may wait behind which others from the same sender. Loss and duplication
 //! choose how many copies a send adds. Beside the counts, the state remembers which messages were
 //! ever sent and received: that is what a claim about messages reads, and what most helper facts
 //! speak of.
@@ -30,6 +31,12 @@ pub const KEPT: &str = "__dg_received_";
 /// The receiver's index, the sender's set and the sender's index come before a message's fields.
 pub const HEADER: usize = 3;
 
+/// The parts of a key that say between which processes a message goes.
+const CHANNEL: [usize; HEADER] = [0, 1, 2];
+
+/// What a claim calls the order of two messages.
+pub const BEHIND: &str = "behind";
+
 /// The messages of one variant to one process set.
 #[derive(Debug)]
 pub struct Family {
@@ -53,10 +60,26 @@ pub struct Tracked {
     pub keep: Vec<usize>,
 }
 
+/// Two kinds of message to one ordered mailbox. For each sender and receiver the state says whether
+/// one of `later` may wait behind one of `earlier`: it never says no when one does.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Behind {
+    pub later: usize,
+    pub earlier: usize,
+}
+
+/// A process that an end of a channel is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Sender,
+    Receiver,
+}
+
 #[derive(Debug, Default)]
 pub struct Mail {
     pub families: Vec<Family>,
     pub tracked: Vec<Tracked>,
+    pub behind: Vec<Behind>,
     /// Some mailbox keeps its messages in order, which the proof forgets.
     pub reorders: bool,
 }
@@ -126,6 +149,23 @@ pub fn group(family: usize) -> String {
     format!("message {family}")
 }
 
+/// Whether a word of a process says that one message may wait behind another.
+pub fn orders(name: &str) -> bool {
+    name.strip_prefix("__").and_then(|n| n.strip_prefix(BEHIND)).is_some_and(|n| n.starts_with('('))
+}
+
+/// Whether some process may send two kinds of message to a mailbox that keeps their order.
+pub fn in_order(program: &Program) -> bool {
+    program.procs.iter().enumerate().any(|(to, proc)| {
+        let Some(mailbox) = proc.mailbox.as_ref().filter(|m| !m.unordered) else { return false };
+        let name = render(&mailbox.message);
+        let item = program.rust_items.iter().find(|i| i.keyword == "enum" && i.name.as_deref() == Some(&name));
+        let kinds = item.and_then(|i| crate::messages::variants(&i.body)).unwrap_or_default();
+        let paths: Vec<String> = kinds.iter().map(|v| format!("{name}::{}", v.name)).collect();
+        (0..program.procs.len()).any(|k| paths.iter().filter(|p| sends(program, k, to, Some(p))).count() > 1)
+    })
+}
+
 fn slot(seen: Seen, family: usize) -> String {
     format!("{} {family}", seen.word())
 }
@@ -137,7 +177,9 @@ impl Mail {
         may_send(program, s, f.to, f.variant.map(|_| f.path.as_str()))
     }
 
-    pub fn of(program: &Program, world: &World, facts: &[&Tokens]) -> Result<Self> {
+    /// With `ordered`, the state keeps the order of every two kinds of message. If not, only that of those
+    /// that a claim or a fact names.
+    pub fn of(program: &Program, world: &World, facts: &[&Tokens], ordered: bool) -> Result<Self> {
         let mut out = Self::default();
         for (to, proc) in program.procs.iter().enumerate() {
             let Some(mailbox) = &proc.mailbox else { continue };
@@ -185,10 +227,34 @@ impl Mail {
         for fact in facts {
             out.track(world, fact)?;
         }
+        if ordered {
+            for later in 0..out.families.len() {
+                (0..out.families.len()).for_each(|earlier| out.order(later, earlier));
+            }
+        }
+        for k in 0..out.families.len() {
+            if out.behind.iter().any(|b| b.later == k || b.earlier == k) {
+                out.tracked.push(Tracked { family: k, seen: Seen::Waiting, keep: CHANNEL.to_vec() });
+            }
+        }
         Ok(out)
     }
 
+    /// Keeps the order of these two, if one process may send both to a mailbox that has one.
+    fn order(&mut self, later: usize, earlier: usize) {
+        let (a, b) = (&self.families[later], &self.families[earlier]);
+        let found = Behind { later, earlier };
+        if later != earlier && a.to == b.to && a.signed && a.senders.iter().any(|s| b.senders.contains(s)) && !self.behind.contains(&found) {
+            self.behind.push(found);
+        }
+    }
+
     fn track(&mut self, world: &World, tokens: &[Token]) -> Result<()> {
+        for asked in crate::messages::asked(tokens).iter().filter(|a| a.how == How::Behind) {
+            for (later, earlier) in self.pairs(world, asked) {
+                self.order(later, earlier);
+            }
+        }
         for asked in crate::messages::asked(tokens).iter().filter(|a| a.how == How::Is) {
             for (k, f) in self.families.iter().enumerate() {
                 if !names(world, asked, f) {
@@ -201,6 +267,54 @@ impl Mail {
             }
         }
         Ok(())
+    }
+
+    /// The two kinds that `behind(..)` names, for each mailbox that it speaks of.
+    fn pairs(&self, world: &World, asked: &Asked) -> Vec<(usize, usize)> {
+        let earlier: String = asked.body.iter().map(|t| t.text.as_str()).collect();
+        let of = |k: usize| (0..self.families.len()).filter(|e| self.families[*e].to == self.families[k].to && self.families[*e].path == earlier).map(move |e| (k, e)).collect::<Vec<_>>();
+        (0..self.families.len()).filter(|k| names(world, asked, &self.families[*k])).flat_map(of).collect()
+    }
+
+    /// What the state calls the order `k`.
+    pub fn line(&self, world: &World, k: usize) -> String {
+        let (later, earlier) = (&self.families[self.behind[k].later], &self.families[self.behind[k].earlier]);
+        format!("{BEHIND}({}, {} to {})", later.path, earlier.path, world.procs[later.to].name)
+    }
+
+    /// What a process at one end calls the order `k` of its own messages.
+    pub fn line_beside(&self, world: &World, k: usize, side: Side) -> String {
+        format!("__{} by {}", self.line(world, k), if side == Side::Sender { "sender" } else { "receiver" })
+    }
+
+    fn may_wait(&self, terms: &mut Terms, state: &State, world: &World, k: usize, channel: &[T]) -> T {
+        match state.globals[&self.line(world, k)] {
+            Val::Map(map) => terms.get(map, channel),
+            _ => unreachable!("an order is a map"),
+        }
+    }
+
+    /// How many messages of a kind wait between two processes.
+    fn between(&self, terms: &mut Terms, state: &State, world: &World, family: usize, channel: &[T]) -> Option<T> {
+        let k = self.tracked.iter().position(|t| (t.family, t.seen, t.keep.as_slice()) == (family, Seen::Waiting, &CHANNEL))?;
+        Some(self.read(world, terms, state, k, channel))
+    }
+
+    /// Whether one of the messages of order `k` may wait behind the other, from the process in slot
+    /// `from` or to the one in slot `to`, or between any two if both are left out.
+    fn some_behind(&self, world: &World, terms: &mut Terms, state: &State, k: usize, ends: &dyn Fn(&mut Terms, usize, usize) -> T) -> T {
+        let b = &self.behind[k];
+        let (to, senders) = (self.families[b.later].to, &self.families[b.later].senders);
+        let mut any = Vec::new();
+        for (from, sender) in state.slots.iter().enumerate().filter(|(_, s)| senders.contains(&s.set)) {
+            for (at, receiver) in state.slots.iter().enumerate().filter(|(_, s)| s.set == to) {
+                let set = terms.bv(8, sender.set as u64);
+                let may = self.may_wait(terms, state, world, k, &[receiver.index, set, sender.index]);
+                let asked = ends(terms, from, at);
+                any.push(terms.and(&[sender.exists, receiver.exists, asked, may]));
+            }
+        }
+        terms.or(&any)
     }
 
     /// What the state calls the total `k`.
@@ -229,6 +343,10 @@ impl Mail {
                 _ => Val::Map(terms.constant_map(blank(t.seen))),
             };
             state.globals.insert(self.name(world, k), v);
+        }
+        for k in 0..self.behind.len() {
+            let none = terms.constant_map(no);
+            state.globals.insert(self.line(world, k), Val::Map(none));
         }
     }
 
@@ -304,7 +422,84 @@ impl Mail {
                 }
             }
         }
+        out.extend(self.lined_up(world, terms, state, known));
         out.retain(|t| terms.as_bool(*t) != Some(true));
+        out
+    }
+
+    /// What the counts and the orders say of each other between the processes that the messages in
+    /// `known` name, and between any two. A message that is never lost was received or still waits.
+    fn lined_up(&self, world: &World, terms: &mut Terms, state: &State, known: &Keys) -> Vec<T> {
+        let mut out = Vec::new();
+        if self.behind.is_empty() {
+            return out;
+        }
+        let zero = terms.bv(64, 0);
+        let mut channels: BTreeSet<(usize, Vec<T>)> = BTreeSet::new();
+        for (f, family) in self.families.iter().enumerate() {
+            for key in known.get(&group(f)).into_iter().flatten() {
+                channels.insert((family.to, key[..HEADER].to_vec()));
+                if !family.copies.contains(&0) {
+                    let [sent, received, waiting] = Seen::ALL.map(|seen| terms.get(self.map(state, seen, f), key));
+                    let none = terms.eq(waiting, zero);
+                    let some = terms.not(none);
+                    let there = terms.or(&[received, some]);
+                    out.push(terms.implies(sent, there));
+                }
+            }
+            for sender in state.slots.iter().filter(|s| family.senders.contains(&s.set)) {
+                let set = terms.bv(8, sender.set as u64);
+                channels.extend(state.slots.iter().filter(|r| r.set == family.to).map(|r| (family.to, vec![r.index, set, sender.index])));
+            }
+        }
+        for (to, channel) in channels {
+            for (k, b) in self.behind.iter().enumerate().filter(|(_, b)| self.families[b.later].to == to) {
+                let may = self.may_wait(terms, state, world, k, &channel);
+                for family in [b.later, b.earlier] {
+                    let Some(all) = self.between(terms, state, world, family, &channel) else { continue };
+                    let none = terms.eq(all, zero);
+                    let some = terms.not(none);
+                    out.push(terms.implies(may, some));
+                    for (total, _) in self.tracked.iter().enumerate().filter(|(_, t)| t.family == family && t.seen == Seen::Waiting && t.keep.len() < HEADER && t.keep.iter().all(|p| *p < HEADER)) {
+                        let more = self.read(world, terms, state, total, &channel);
+                        out.push(terms.cmp("bvule", all, more));
+                    }
+                }
+            }
+        }
+        out.extend(self.shared_out(world, terms, state));
+        out
+    }
+
+    /// The count of a process's messages is the sum over those at the other end.
+    fn shared_out(&self, world: &World, terms: &mut Terms, state: &State) -> Vec<T> {
+        let mut out = Vec::new();
+        for (family, f) in self.families.iter().enumerate() {
+            let ends = |sets: &[usize]| state.slots.iter().filter(|s| sets.contains(&s.set)).map(|s| (s.set, s.index)).collect::<Vec<_>>();
+            if f.senders.iter().chain([&f.to]).any(|s| world.procs[*s].symbolic) {
+                continue;
+            }
+            let (senders, receivers) = (ends(&f.senders), ends(&[f.to]));
+            for (keep, mine, theirs) in [(&[0][..], &receivers, &senders), (&[1, 2], &senders, &receivers)] {
+                let Some(k) = self.tracked.iter().position(|t| (t.family, t.seen, t.keep.as_slice()) == (family, Seen::Waiting, keep)) else { continue };
+                for me in mine {
+                    let mut sum = terms.bv(64, 0);
+                    let mut whole = Vec::new();
+                    for other in theirs {
+                        let (from, to) = if keep == [0] { (other, me) } else { (me, other) };
+                        let set = terms.bv(8, from.0 as u64);
+                        let channel = [to.1, set, from.1];
+                        let Some(count) = self.between(terms, state, world, family, &channel) else { break };
+                        sum = terms.bin("bvadd", sum, count);
+                        whole = channel.to_vec();
+                    }
+                    if !whole.is_empty() {
+                        let all = self.read(world, terms, state, k, &whole);
+                        out.push(terms.eq(all, sum));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -329,6 +524,18 @@ impl Mail {
             if known {
                 let v = self.read(world, terms, state, k, &[index, mine, index]);
                 out.push((self.beside(world, k), v));
+            }
+        }
+        for (k, b) in self.behind.iter().enumerate() {
+            let f = &self.families[b.later];
+            if f.senders.iter().chain([&f.to]).any(|s| world.procs[*s].symbolic) {
+                continue;
+            }
+            for (side, is) in [(Side::Sender, f.senders.contains(&set)), (Side::Receiver, f.to == set)] {
+                if is {
+                    let mine = |terms: &mut Terms, from: usize, to: usize| terms.bool(slot == if side == Side::Sender { from } else { to });
+                    out.push((self.line_beside(world, k, side), self.some_behind(world, terms, state, k, &mine)));
+                }
             }
         }
         out
@@ -376,16 +583,21 @@ impl Mail {
     }
 
     /// Every total over some messages that `roots` reads is above zero only if one of them is. That
-    /// message, unknown until now, joins `known`. `told` holds the totals already seen.
+    /// message, unknown until now, joins `known`. `told` holds the totals already seen. Where the state
+    /// keeps an order, one that a process sent matters even if nothing reads that, since it was received or
+    /// still waits.
     pub fn witnesses(&self, world: &World, terms: &mut Terms, state: &State, roots: &[T], known: &mut Keys, told: &mut BTreeSet<(usize, Vec<T>)>) -> Vec<T> {
         let read = terms.keys(roots);
         let mut out = Vec::new();
         for (k, t) in self.tracked.iter().enumerate() {
-            let common = matches!((t.seen, t.keep.as_slice()), (Seen::Waiting, [] | [0] | [1, 2]) | (Seen::Sent, [1, 2]) | (Seen::Received, [0]));
+            let f = &self.families[t.family];
+            let posted = t.seen == Seen::Sent && t.keep == [1, 2] && !f.copies.contains(&0) && self.behind.iter().any(|b| b.later == t.family || b.earlier == t.family);
+            let common = !posted && matches!((t.seen, t.keep.as_slice()), (Seen::Waiting, [] | [0] | [1, 2] | [0, 1, 2]) | (Seen::Sent, [1, 2]) | (Seen::Received, [0]));
             if common {
                 continue;
             }
             let parts: Vec<Vec<T>> = match state.globals[&self.name(world, k)] {
+                _ if posted => state.slots.iter().filter(|s| f.senders.contains(&s.set)).map(|s| vec![terms.bv(8, s.set as u64), s.index]).collect(),
                 Val::Map(map) => read.iter().filter(|(m, _)| *m == map).map(|(_, key)| key.clone()).collect(),
                 _ => vec![Vec::new()],
             };
@@ -885,6 +1097,14 @@ impl<'w> Eval<'w> {
             }
         };
         let yes = self.terms.bool(true);
+        let zero = self.terms.bv(64, 0);
+        for (k, b) in mail.behind.iter().enumerate().filter(|(_, b)| b.later == family) {
+            let Some(before) = mail.between(self.terms, &self.state, world, b.earlier, key) else { continue };
+            let (lost, none) = (self.terms.eq(copies, zero), self.terms.eq(before, zero));
+            let (arrives, some) = (self.terms.not(lost), self.terms.not(none));
+            let when = self.terms.and(&[when, arrives, some]);
+            self.line_up(k, key, when, yes);
+        }
         for seen in [Seen::Sent, Seen::Waiting] {
             let map = mail.map(&self.state, seen, family);
             let value = if seen == Seen::Sent {
@@ -912,6 +1132,34 @@ impl<'w> Eval<'w> {
             };
             mail.write(world, self.terms, &mut self.state, k, key, (when, value));
         }
+    }
+
+    fn line_up(&mut self, k: usize, key: &[T], when: T, may: T) {
+        let name = self.world.mail.line(self.world, k);
+        let Val::Map(map) = self.state.globals[&name] else { unreachable!("an order is a map") };
+        let put = self.terms.put(map, &key[..HEADER], may);
+        let map = self.terms.ite(when, put, map);
+        self.state.globals.insert(name, Val::Map(map));
+    }
+
+    /// Whether a pattern may match some message of a kind.
+    fn deferrable(&mut self, family: usize, defers: &[Tokens], line: u32) -> Result<bool> {
+        let f = &self.world.mail.families[family];
+        let key: Vec<T> = sorts(self.world, f).into_iter().map(|s| self.terms.fresh("any message", Sort::Scalar(s))).collect();
+        let mut parts = key[HEADER..].iter().copied();
+        let mut values = Vec::new();
+        for (_, ty) in &f.fields {
+            values.push(self.unflatten(ty, &mut parts, line)?);
+        }
+        let message = self.message(f, values);
+        for defer in defers {
+            let pattern = message_pattern(defer, line)?;
+            let deferred = self.fits(&pattern, &message, &mut BTreeMap::new(), line)?;
+            if self.terms.as_bool(deferred) != Some(false) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// No memory holds 2^64 messages, so a count of them never wraps.
@@ -977,6 +1225,19 @@ impl<'w> Eval<'w> {
             let deferred = self.fits(&pattern, &message, &mut BTreeMap::new(), line)?;
             let wanted = self.terms.not(deferred);
             when.push(self.terms.implies(took, wanted));
+        }
+        for (k, b) in world.mail.behind.iter().enumerate().filter(|(_, b)| world.mail.families[b.earlier].to == mine) {
+            let Some((_, key, here)) = keys.iter().find(|(family, ..)| *family == b.earlier) else { continue };
+            if self.deferrable(b.later, defers, line)? {
+                continue;
+            }
+            let Some(others) = world.mail.between(self.terms, &self.state, world, b.later, key) else { continue };
+            let zero = self.terms.bv(64, 0);
+            let none = self.terms.eq(others, zero);
+            let may = world.mail.may_wait(self.terms, &self.state, world, k, &key[..HEADER]);
+            let first = self.terms.or(&[none, may]);
+            let this = self.terms.and(&[took, *here]);
+            when.push(self.terms.implies(this, first));
         }
         self.path.clone_from(when);
         for (k, key, here) in keys {
@@ -1057,6 +1318,13 @@ impl<'w> Eval<'w> {
             };
             mail.write(world, self.terms, &mut self.state, k, key, (when, value));
         }
+        let (no, zero) = (self.terms.bool(false), self.terms.bv(64, 0));
+        for k in (0..mail.behind.len()).filter(|k| [mail.behind[*k].later, mail.behind[*k].earlier].contains(&family)) {
+            let Some(left) = mail.between(self.terms, &self.state, world, family, key) else { continue };
+            let none = self.terms.eq(left, zero);
+            let when = self.terms.and(&[when, none]);
+            self.line_up(k, key, when, no);
+        }
     }
 
     /// Whether `arm` takes a message, with what it binds.
@@ -1127,6 +1395,9 @@ impl<'w> Eval<'w> {
         if asked.how == How::Is {
             return self.whether(&asked, &families, line);
         }
+        if asked.how == How::Behind {
+            return self.any_behind(&asked, line);
+        }
         let all = asked.how == How::Forall;
         if self.positive.is_none() {
             let mut any = |s: &mut Self| {
@@ -1140,6 +1411,54 @@ impl<'w> Eval<'w> {
             self.read_at_each(&asked, k, &mut found, line)?;
         }
         Ok(Val::Bool(if all { self.terms.and(&found) } else { self.terms.or(&found) }))
+    }
+
+    /// The state knows only which messages may wait behind others, so a claim can say that none does.
+    fn any_behind(&mut self, asked: &Asked, line: u32) -> Result<Val> {
+        let world = self.world;
+        if matches!(self.reading, Reading::Claim(_)) && self.positive != Some(false) {
+            return refuse(line, "`behind(..)` where a claim needs it to be true: a proof only shows that no message waits behind another");
+        }
+        let mut wanted = [None, None];
+        for (end, wanted) in [&asked.from, &asked.to].into_iter().zip(&mut wanted) {
+            let Some(end) = end else { continue };
+            let index = match &end.index {
+                Some(index) => {
+                    let v = self.unsigned(|s| s.tokens(index, line))?;
+                    Some(self.int(v, 64, line)?)
+                }
+                None => None,
+            };
+            *wanted = Some((set_of(world, end, line)?, index));
+        }
+        let mut found = Vec::new();
+        let pairs = world.mail.pairs(world, asked);
+        if pairs.is_empty() {
+            return refuse(line, "`behind(..)` for kinds of message that no mailbox takes");
+        }
+        for (later, earlier) in pairs {
+            if later == earlier {
+                return refuse(line, "`behind(..)` for two messages of one kind");
+            }
+            let Some(k) = world.mail.behind.iter().position(|b| *b == Behind { later, earlier }) else { continue };
+            let f = &world.mail.families[later];
+            if f.senders.iter().chain([&f.to]).any(|s| world.procs[*s].symbolic) {
+                return refuse(line, "`behind(..)` for a process set of unknown size");
+            }
+            let slots: Vec<(usize, T)> = self.state.slots.iter().map(|s| (s.set, s.index)).collect();
+            let is = |terms: &mut Terms, slot: usize, end: Option<(usize, Option<T>)>| match end {
+                None => terms.bool(true),
+                Some((set, _)) if set != slots[slot].0 => terms.bool(false),
+                Some((_, None)) => terms.bool(true),
+                Some((_, Some(index))) => terms.eq(slots[slot].1, index),
+            };
+            let ends = |terms: &mut Terms, from: usize, to: usize| {
+                let both = [is(terms, from, wanted[0]), is(terms, to, wanted[1])];
+                terms.and(&both)
+            };
+            found.push(world.mail.some_behind(world, self.terms, &self.state, k, &ends));
+        }
+        Ok(Val::Bool(self.terms.or(&found)))
     }
 
     fn whether(&mut self, asked: &Asked, families: &[usize], line: u32) -> Result<Val> {

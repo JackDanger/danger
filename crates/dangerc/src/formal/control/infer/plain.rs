@@ -43,6 +43,7 @@ impl Guesses<'_> {
         let mut out = Vec::new();
         for (a, shape) in words {
             match shape {
+                Shape::Bool if matches!(a, Word::Local(_, n) if super::super::mail::orders(n)) => out.push(Atom::Is(a.clone(), false)),
                 Shape::Bool => out.extend([true, false].map(|wanted| Atom::Is(a.clone(), wanted))),
                 Shape::Int(width, _) => {
                     let counts = messages::unit(self.system, a) == messages::Unit::Messages;

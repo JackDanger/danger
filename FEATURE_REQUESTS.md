@@ -214,10 +214,10 @@ Where one does not hold yet, the gap is a request below.
   overflows there, and leaves `panic` and `deadlock` to the search. Both rest on who was asked and who was
   told, which the counters of the coordinator's loops say only until the loop ends. Done when a few
   lemmas about messages settle both.
-- **Prove what depends on the order of messages.** A proof lets messages in an ordered mailbox
-  overtake each other. After `send A; send B` to a default mailbox, `check` settles that B is not
-  received first, and `--prove` does not. Done when a proof knows which of two messages from one
-  sender waits first.
+- **Prove what depends on the order of messages of one kind.** A proof keeps the order of two kinds of
+  message from one sender, and lets two of one kind overtake each other. After `send Msg::Data { n: 1 };
+  send Msg::Data { n: 2 }` to a default mailbox, `check` settles that 2 is not received first, and
+  `--prove` does not. Done when a receiver of numbered messages is proved to see the numbers rise.
 - **Prove protocols for any number of nodes.** With mailboxes the size of every process set stays at
   the model's value. Done when a claim about a majority holds for every size, from a proved fact
   that two majorities share a member.

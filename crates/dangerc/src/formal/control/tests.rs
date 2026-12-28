@@ -1555,6 +1555,47 @@ fn a_walk_says_nothing_of_a_word_it_cannot_follow() {
     }
 }
 
+/// What one process sends first arrives first, unless the network loses it or the receiver defers it.
+#[test]
+fn a_proof_keeps_the_order_of_two_kinds_of_message() {
+    if !live_z3() {
+        return;
+    }
+    let program = |senders: &str, sends: &str, kind: &str, defer: &str, claim: &str| {
+        format!(
+            "#[derive(Clone, Copy)]\nenum Msg {{ A, B {{ n: u8 }} }}\nproc p{senders} {{ {sends} }}\n\
+             proc q daemon mailbox<Msg>{kind} {{ loop {{ receive {{ Msg::A => {{}} Msg::B {{ .. }} => {{}} {defer} }} }} }}\ninvariant c: {claim};"
+        )
+    };
+    let (ab, ba) = ("send to q: Msg::A; send to q: Msg::B { n: 1 };", "send to q: Msg::B { n: 1 }; send to q: Msg::A;");
+    let (first, line) = ("!received(Msg::B) || received(Msg::A)", "!behind(Msg::A, Msg::B from p to q)");
+    let each = "forall Msg::B { .. } from p[i] in received { received(Msg::A from p[i]) }";
+    for source in [
+        program("", ab, "", "", first),
+        program("", ab, "", "", line),
+        program("", ab, "(duplicating)", "", first),
+        program("[i in 0..2]", ab, "", "", each),
+        program("[i in 0..2]", ab, "", "", "!behind(Msg::A, Msg::B to q)"),
+        program("", ab, "(lossy)", "", line),
+    ] {
+        assert!(proves(&source, &[]), "{source}");
+    }
+    let again = "send to q: Msg::A; send to q: Msg::B { n: 1 }; send to q: Msg::A;";
+    for source in [
+        program("", ba, "", "", first),
+        program("", ba, "", "", line),
+        program("", again, "", "", line),
+        program("", ab, "(lossy)", "", first),
+        program("", ab, "(unordered)", "", first),
+        program("", ab, "", "defer Msg::A;", first),
+        program("[i in 0..2]", ab, "", "", "!received(Msg::B from p[1]) || received(Msg::A from p[0])"),
+        program("", ab, "", "", "behind(Msg::B, Msg::A) || !sent(Msg::B) || received(Msg::A)"),
+        program("", ab, "", "", "!behind(Msg::A, Msg::A)"),
+    ] {
+        assert!(!proves_unseen(&source), "{source}");
+    }
+}
+
 /// A step is read at every message that it can take, and a `receive` waits only for one that it does not defer.
 #[test]
 fn builtin_claims_are_settled_beside_messages_and_sets() {
@@ -1981,7 +2022,7 @@ fn a_call_with_literals_folds_to_its_value() {
         let source = format!("{functions}\nshared x: u64 = 0; shared y: u64 = 0;\nproc p {{ let v = load x; store y = {call}; }}\ninvariant any: true;");
         let program = model(&source);
         let mut terms = super::term::Terms::default();
-        let setup = super::steps::Setup { program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new() };
+        let setup = super::steps::Setup { program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new(), ordered: false };
         let system = super::steps::build(&setup, &mut terms).unwrap_or_else(|e| panic!("{call}: {}", e.what));
         let before = &system.state.globals["y"];
         let stored = system.transitions.iter().map(|t| &t.next.globals["y"]).find(|y| format!("{y:?}") != format!("{before:?}"));

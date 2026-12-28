@@ -97,6 +97,10 @@ enum Claim {
     Never(&'static str, Shape),
     Waiting(Shape, u8),
     Follows(Shape, Shape),
+    /// None of the first kind waits behind one of the second, between the ends of the first.
+    Behind(Shape, usize),
+    /// None of the first is received before one of the second.
+    Before(Shape, Shape),
     Told(usize, u8, Shape),
     Each(&'static str, Shape, &'static str, u8),
     Own(Shape, u8),
@@ -222,7 +226,7 @@ impl Maker<'_> {
         let maker = self;
         let n = maker.rng.below(3) as u8;
         let set = maker.rng.below(maker.counts.len());
-        let mut claim = match maker.rng.below(12) {
+        let mut claim = match maker.rng.below(if ordered { 15 } else { 12 }) {
             0 => Claim::Ghost(maker.rng.pick(&["<=", "!=", "=="]), n),
             1 | 2 => Claim::Done(set, maker.rng.below(2), maker.rng.pick(&["==", "!=", "<="]), n),
             3 => Claim::Pair(set, n, maker.rng.below(maker.counts.len()), maker.rng.below(3) as u8),
@@ -237,6 +241,12 @@ impl Maker<'_> {
                 let seen = maker.rng.pick(&["sent", "received", "waiting"]);
                 Claim::Each(seen, Shape { number: None, variant: maker.rng.below(2), ..maker.shape(seen, ordered) }, maker.rng.pick(&["==", "!=", "<="]), n)
             }
+            12 | 13 => {
+                let later = maker.shape("waiting", ordered);
+                let earlier = (later.variant + 1 + maker.rng.below(2)) % VARIANTS.len();
+                Claim::Behind(Shape { number: None, flag: None, ..later }, earlier)
+            }
+            14 => Claim::Before(maker.shape("received", ordered), maker.shape("received", ordered)),
             _ => Claim::Own(Shape { number: None, variant: maker.rng.below(2), from: Some((set, None)), ..maker.shape("sent", ordered) }, n),
         };
         if let Claim::Each(_, shape, ..) | Claim::Own(shape, _) = &mut claim {
@@ -461,6 +471,37 @@ impl Program {
         program
     }
 
+    /// One or two processes that send a few messages to one that keeps their order, with every claim about
+    /// the order of two kinds.
+    #[allow(dead_code)]
+    pub fn lining_up(rng: &mut Rng) -> Vec<Program> {
+        let counts = vec![1 + rng.below(2), 1];
+        let mut maker = Maker { rng, counts: counts.clone(), points: 0 };
+        let send = |maker: &mut Maker<'_>| Stmt::Send(1, Index::Const(0), maker.rng.below(3), Expr::Num(0), true);
+        let mut sends: Vec<Stmt> = (0..4 - counts[0]).map(|_| send(&mut maker)).collect();
+        if maker.rng.chance(30) {
+            let last = sends.pop().unwrap();
+            sends.push(Stmt::If((0, "==", maker.rng.below(2) as u8), vec![last], vec![send(&mut maker)]));
+        }
+        let any = |variant| Arm { pattern: Pattern { variant, number: Number::Any, flag: None }, guard: None, body: Vec::new() };
+        let mut takes = Vec::new();
+        for _ in 0..1 + maker.rng.below(2) {
+            let arms = if maker.rng.chance(50) { vec![any(Some(maker.rng.below(3))), any(None)] } else { vec![any(None)] };
+            takes.push(Stmt::Receive(arms, maker.rng.chance(40).then(|| maker.rng.below(3)), maker.rng.chance(20).then(Vec::new)));
+        }
+        if maker.rng.chance(60) {
+            takes = vec![Stmt::Loop(takes)];
+        }
+        let (lossy, duplicating) = (maker.rng.chance(25), maker.rng.chance(25));
+        let quiet = Proc { count: counts[0], unordered: false, lossy: false, duplicating: false, body: sends };
+        let procs = vec![quiet, Proc { count: 1, unordered: false, lossy, duplicating, body: takes }];
+        let from = maker.rng.chance(50).then_some((0, None));
+        let shape = |variant| Shape { variant, number: None, flag: None, from, to: Some((1, None)) };
+        let pairs = (0..9).map(|k| (k / 3, k % 3)).filter(|(a, b)| a != b);
+        let claims = pairs.flat_map(|(a, b)| [Claim::Behind(shape(a), b), Claim::Before(shape(a), shape(b))]);
+        claims.map(|claim| Program { procs: procs.clone(), claim }).collect()
+    }
+
     /// The same program with other claims, each beside its text.
     pub fn claiming(&self, rng: &mut Rng, count: usize) -> Vec<(String, Program)> {
         let ordered = self.procs.iter().all(|p| !p.unordered);
@@ -504,6 +545,11 @@ impl Program {
             Claim::Never(seen, shape) => !past(if *seen == "sent" { &s.sent } else { &s.received }, shape),
             Claim::Waiting(shape, n) => waiting(shape) <= usize::from(*n),
             Claim::Follows(a, b) => !past(&s.received, a) || past(&s.sent, b),
+            Claim::Before(a, b) => !past(&s.received, a) || past(&s.received, b),
+            Claim::Behind(shape, earlier) => s.boxes.iter().enumerate().all(|(to, all)| {
+                let first = |from: usize, k: usize| all[..k].iter().any(|(other, m)| *other == from && m.0 == *earlier);
+                all.iter().enumerate().all(|(k, (from, m))| !(self.fits(shape, to, *from, m) && first(*from, k)))
+            }),
             Claim::Told(set, n, shape) => of(*set).all(|p| s.procs[p].1[0] != *n || past(&s.sent, shape)),
             Claim::Each(seen, shape, op, n) => {
                 let bad = |m: &Message| !holds(m.1, op, *n);
@@ -836,6 +882,12 @@ impl Program {
             Claim::Never(seen, shape) => format!("!{seen}({})", self.shape(shape, None, None)),
             Claim::Waiting(shape, n) => format!("waiting({}) <= {n}", self.shape(shape, None, None)),
             Claim::Follows(a, b) => format!("!received({}) || sent({})", self.shape(a, None, None), self.shape(b, None, None)),
+            Claim::Before(a, b) => format!("!received({}) || received({})", self.shape(a, None, None), self.shape(b, None, None)),
+            Claim::Behind(shape, earlier) => {
+                let text = self.shape(shape, None, None);
+                let (kind, ends) = (format!("Msg::{}", VARIANTS[shape.variant]), &text[text.find(" }").unwrap() + 2..]);
+                format!("!behind({kind}, Msg::{}{ends})", VARIANTS[*earlier])
+            }
             Claim::Told(set, n, shape) => format!("forall p in p{set} {{ p.a != {n} || sent({}) }}", self.shape(shape, None, None)),
             Claim::Each(seen, shape, op, n) => format!("forall {} in {seen} {{ n {op} {n} }}", self.shape(shape, Some("n"), None)),
             Claim::Own(shape, n) => {

@@ -361,9 +361,14 @@ A `lossy` mailbox gets no copy of a send or one, and a `duplicating` one gets on
 The proof takes the same steps as the explorer: a `send` is a step of its own where anyone can
 tell ([when claims are judged](syntax.md#when-claims-are-judged)).
 
-The proof forgets the order in which messages wait, so a receive may take any of them. This covers
-every run of an ordered mailbox, and also runs that it does not have. A claim that depends on the
-order stays undecided, and its stuck step says so.
+The proof first forgets the order in which messages wait, so a receive may take any of them. This
+covers every run of an ordered mailbox, and also runs that it does not have. If a claim is left, a
+second attempt keeps the order of each two kinds of message that one process sends to an ordered
+mailbox: a `receive` takes a message only when none of the other kind has to come first, unless it may
+defer that one. The fact that carries such a proof is `!behind(Msg::A, Msg::B from p to q)`, which a lemma
+can state too. A proof can show that no message waits behind another, and never that one does. Two
+messages of one kind still overtake each other, and a claim that depends on their order stays
+undecided.
 
 The report of a stuck step lists the messages that matter in it, and which one the step takes. State
 the missing fact as a `lemma` with a [claim about messages](syntax.md#claims-about-messages). A lemma

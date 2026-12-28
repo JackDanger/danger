@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use super::super::eval::{ProcShape, Val};
 use super::super::facts::{choices, view, Arith, Atom, End, Fact, Order, Said, Shape, View, Who, Word};
-use super::super::mail::{readings, scalars, words, Family, Seen, HEADER};
+use super::super::mail::{readings, scalars, words, Family, Seen, Side, BEHIND, HEADER};
 use super::super::steps::witness::ghostly;
 use super::super::steps::System;
 use super::super::term::{signed, Scalar, Terms};
@@ -162,7 +162,8 @@ pub fn under(when: &[String], body: Option<&str>) -> String {
 
 /// Whether a process has the word `name` from the network, and not from its own code.
 fn of_network(name: &str) -> bool {
-    Seen::ALL.iter().any(|s| name.strip_prefix("__").and_then(|n| n.strip_prefix(s.word())).is_some_and(|n| n.starts_with('(')))
+    let words = Seen::ALL.iter().map(|s| s.word()).chain([BEHIND]);
+    words.into_iter().any(|s| name.strip_prefix("__").and_then(|n| n.strip_prefix(s)).is_some_and(|n| n.starts_with('(')))
 }
 
 struct Writer<'w, 'a> {
@@ -261,6 +262,16 @@ impl Writer<'_, '_> {
     fn total(&self, name: &str, who: Option<&str>) -> Option<String> {
         let world = &self.system.world;
         let mail = &world.mail;
+        if let Some(who) = who {
+            for (k, b) in mail.behind.iter().enumerate() {
+                let (later, earlier, to) = (&mail.families[b.later].path, &mail.families[b.earlier].path, &world.procs[mail.families[b.later].to].name);
+                for (side, ends) in [(Side::Sender, format!("from {who} to {to}")), (Side::Receiver, format!("to {who}"))] {
+                    if mail.line_beside(world, k, side) == name {
+                        return Some(format!("{BEHIND}({later}, {earlier} {ends})"));
+                    }
+                }
+            }
+        }
         let k = (0..mail.tracked.len()).find(|k| if who.is_some() { mail.beside(world, *k) == name } else { mail.name(world, *k) == name })?;
         let t = &mail.tracked[k];
         let f = &mail.families[t.family];
@@ -488,6 +499,7 @@ fn texts(terms: &Terms, system: &System<'_>, names: &Names, fact: &Fact) -> Opti
                 let place = standing(&system.world.procs[system.state.slots[slot].set], &names.process(terms, system, slot, *role), *at);
                 if *here { any.push(place) } else { w.when.push(place) }
             }
+            Atom::Is(Word::Local(_, name), true) if super::super::mail::orders(name) => return None,
             Atom::Is(word, wanted) => {
                 let text = w.word(word, None)?;
                 any.push(if *wanted { text } else { format!("!{text}") });

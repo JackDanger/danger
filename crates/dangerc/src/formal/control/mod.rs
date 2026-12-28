@@ -432,6 +432,8 @@ struct Attempts<'t, 'j> {
     counts: Vec<crate::ast::Tokens>,
     /// The promise whose steps are counted.
     promise: Option<response::Promise>,
+    /// Keep the order of messages from one sender.
+    ordered: bool,
 }
 
 impl<'t, 'j> Attempts<'t, 'j> {
@@ -456,7 +458,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new(), promise: None })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new(), promise: None, ordered: false })
     }
 
     /// The same, with these goals and with the steps of `promise` counted.
@@ -491,10 +493,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise } = self;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise, ordered } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
-        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
+        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{ordered}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
     }
 
     fn anew(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
@@ -502,7 +504,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut terms = Terms::default();
         let (witnesses, most) = if let Source::Witnessed(_, most) = plan.source { (true, most) } else { (false, None) };
         let asked = self.asked(seeds);
-        let mut system = steps::build(&Setup { program, selected, unlimited: self.unlimited, pinned, offsets: &self.offsets, witnesses, promise: self.promise.as_ref(), asked: &asked, facts: worded(program, seeds), most }, &mut terms)?;
+        let mut system = steps::build(&Setup { program, selected, unlimited: self.unlimited, pinned, offsets: &self.offsets, witnesses, promise: self.promise.as_ref(), asked: &asked, facts: worded(program, seeds), most, ordered: self.ordered }, &mut terms)?;
         let limited = system.stated > 0;
         if self.unlimited {
             system.shape.drain(..system.stated);
@@ -629,7 +631,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// part of a merged fact stands on its own.
     fn adapted(&self, seeds: &Seeds) -> Option<Seeds> {
         let Job { program, selected, .. } = *self.job;
-        let system = steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &self.offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default()).ok()?;
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &self.offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new(), ordered: self.ordered }, &mut Terms::default()).ok()?;
         let places = system.world.procs.iter().map(|p| (p.name.clone(), p.places.iter().filter(|p| p.label.is_none()).map(|p| p.statement.clone()).collect()));
         let followed = seeds.follow(&places.collect());
         let split = followed.as_ref().unwrap_or(seeds).split();
@@ -673,7 +675,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let started = seeds.map_or(&[][..], |s| &s.facts);
         let mut terms = Terms::default();
         let asked = self.asked(seeds);
-        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, promise: None, asked: &asked, facts: worded(program, seeds), most: None }, &mut terms)?;
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, promise: None, asked: &asked, facts: worded(program, seeds), most: None, ordered: self.ordered }, &mut terms)?;
         let (goals, places) = posed(program, &self.goals, &system, &mut terms, seeds);
         let suggested: Vec<usize> = started.iter().zip(&places).filter(|(f, _)| f.tried).filter_map(|(_, p)| p.as_ref().ok().copied()).collect();
         let stuck = |g: usize| tried.failed.get(&g).filter(|f| !f.real && f.stuck.is_some()).map(|f| (f.round, g));
@@ -726,7 +728,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         if program.procs.iter().any(|p| p.mailbox.is_some()) {
             return Ok(None);
         }
-        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default())?;
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new(), ordered: self.ordered }, &mut Terms::default())?;
         let counts: Vec<crate::ast::Tokens> = saved::written::counts(&system).iter().take(COUNTED).filter_map(|t| Fact::parse(t).ok()).map(|f| f.expr).collect();
         let sources = [(counts, false), (Vec::new(), true)];
         for (counts, all) in sources {
@@ -1082,14 +1084,14 @@ fn alongside(job: &Job<'_>) -> Vec<Finding> {
 /// Proves the declared claims: at once those that read only params, and the others by induction.
 fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     if all.decided.is_empty() {
-        return induct(all);
+        return in_order(all);
     }
     let job = all.job;
     let bare = || Report { findings: Vec::new(), proved: true, broken: false, facts: job.reduce.map(|_| ByClaim::new()), unsaved: None, held: Vec::new(), fates: Vec::new(), offer: None, next: None };
     let mut report = if all.goals.is_empty() && job.seeds.is_none_or(|s| s.facts.is_empty()) {
         bare()
     } else {
-        match induct(all) {
+        match in_order(all) {
             Err(halt @ (Halt::Failed(_) | Halt::Work)) if job.search == Effort::Full => {
                 let reason = if let Halt::Failed(reason) = halt { reason } else { SPENT.into() };
                 Report { findings: all.nothing(&reason).findings, proved: false, facts: None, ..bare() }
@@ -1103,6 +1105,32 @@ fn search(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
     report.proved &= all.decided.iter().all(|d| d.proved);
     report.broken |= all.decided.iter().any(|d| d.refuted.as_ref().is_some_and(|f| f.real));
     Ok(report)
+}
+
+/// Proves the claims that take an induction: without the order of messages, which most proofs do not
+/// need, and with it if some claim is left.
+fn in_order(all: &mut Attempts<'_, '_>) -> Result<Report, Halt> {
+    let first = induct(all);
+    let left = match &first {
+        Ok(report) => !report.proved && !report.broken,
+        Err(halt) => !matches!(halt, Halt::Clock),
+    };
+    if !left || all.ordered || all.job.search == Effort::None || !mail::in_order(all.job.program) {
+        return first;
+    }
+    let kept = (std::mem::take(&mut all.refuted), std::mem::take(&mut all.helpers));
+    all.ordered = true;
+    all.left = all.job.budget;
+    let passed = |report: &Report| report.findings.iter().filter(|f| f.severity == super::Severity::Pass).count();
+    match induct(all) {
+        Ok(second) if second.proved || first.as_ref().map_or(true, |first| passed(&second) > passed(first)) => Ok(second),
+        Err(Halt::Clock) => Err(Halt::Clock),
+        _ => {
+            all.ordered = false;
+            (all.refuted, all.helpers) = kept;
+            first
+        }
+    }
 }
 
 /// Proves the claims that take an induction.

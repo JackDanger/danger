@@ -148,6 +148,9 @@ pub fn obvious(system: &System<'_>, terms: &Terms, f: &Fact) -> bool {
             _ => false,
         };
     }
+    if matches!(rest.as_slice(), [Atom::Is(Word::Local(_, n), false)] if super::super::mail::orders(n)) {
+        return true;
+    }
     let ([who], Some(at)) = (f.who.as_slice(), place) else { return false };
     let set = match who {
         Who::Slot(k) => system.state.slots[*k].set,

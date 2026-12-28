@@ -112,6 +112,35 @@ fn message_proofs_hold_in_every_run() {
     assert!(broken * 3 > count && accepted * 10 > holding && fine * 10 > holding, "too few to mean anything: {broken} broken, {accepted} of {holding} proved");
 }
 
+/// Every claim about the order of two kinds of message, over programs where the order decides most of
+/// them.
+#[test]
+fn order_proofs_hold_in_every_run() {
+    let count = setting("DANGER_SOUNDNESS_ORDERS", 6);
+    let first = setting("DANGER_SOUNDNESS_SEED", 6000);
+    let budget = setting("DANGER_SOUNDNESS_BUDGET", 40_000_000);
+    let (mut broken, mut holding, mut accepted) = (0, 0, 0);
+    for seed in first..first + count {
+        for program in messages::Program::lining_up(&mut Rng::new(seed)) {
+            let source = program.source();
+            match program.run(20_000) {
+                messages::Outcome::Broken => {
+                    broken += 1;
+                    assert!(!control::proves_blind(&parse(&source), budget), "order, seed {seed}: proved, and a run breaks it\n{source}");
+                    assert!(!control::proves_blind(&split(&source), budget), "order, seed {seed}: proved with fine steps, and a run breaks it\n{source}");
+                }
+                messages::Outcome::Holds { .. } => {
+                    holding += 1;
+                    accepted += u64::from(control::proves(&parse(&source), budget).is_some());
+                }
+                messages::Outcome::Unfinished => {}
+            }
+        }
+    }
+    println!("order: {count} programs, {broken} broken claims refused, {accepted} of {holding} others proved");
+    assert!(broken > count && accepted * 3 > holding, "too few to mean anything: {broken} broken, {accepted} of {holding} proved");
+}
+
 #[test]
 fn scalar_proofs_hold_in_every_run() {
     let count = setting("DANGER_SOUNDNESS_PROGRAMS", 5000);
