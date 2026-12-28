@@ -15,7 +15,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("cmov", &["0.5.4"]),
     ("deadpool-postgres", &["0.14.2"]),
     ("digest", &["0.11.3"]),
-    ("dyn-clone", &["1.0.20"]),
     ("dyn-hash", &["1.0.0"]),
     ("erased-serde", &["0.4.10"]),
     ("flagset", &["0.4.7"]),
@@ -55,7 +54,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("tokio-util", &["0.7.18", "0.7.20"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
-    ("tract-hir", &["0.23.8"]),
     ("tract-linalg", &["0.23.8"]),
     ("tract-nnef", &["0.23.8"]),
     ("unicode-bidi", &["0.3.18"]),
@@ -1740,20 +1738,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         ],
     },
     CrateRewrite {
-        package: "dyn-clone",
-        markers: &["pub type Box<T> = alloc::boxed::Box<T>;", "$crate::clone_box(&**self)"],
-        replacements: &[
-            (
-                "pub type Box<T> = alloc::boxed::Box<T>;",
-                "pub type Box<T> = alloc::boxed::Box<T>;\n    #[doc(hidden)]\n    pub use crate::sealed::Private;",
-            ),
-            (
-                "        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                $crate::clone_box(&**self)\n            }\n        }\n\n        #[allow(unknown_lints, non_local_definitions)]\n        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + $crate::__private::Send + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                $crate::clone_box(&**self)\n            }\n        }\n\n        #[allow(unknown_lints, non_local_definitions)]\n        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + $crate::__private::Sync + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                $crate::clone_box(&**self)\n            }\n        }\n\n        #[allow(unknown_lints, non_local_definitions)]\n        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + $crate::__private::Send + $crate::__private::Sync + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                $crate::clone_box(&**self)\n            }\n        }",
-                "        impl<'clone, $($generics)*> $crate::__private::Clone for $crate::__private::Box<dyn $($path)* + 'clone> where $($bound)* {\n            fn clone(&self) -> Self {\n                let mut fat_ptr: *mut (dyn $($path)* + 'clone) = (&**self) as *const (dyn $($path)* + 'clone) as *mut (dyn $($path)* + 'clone);\n                unsafe {\n                    let data_ptr = core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ();\n                    *data_ptr = $crate::DynClone::__clone_box(&**self, $crate::__private::Private);\n                    $crate::__private::Box::from_raw(fat_ptr)\n                }\n            }\n        }",
-            ),
-        ],
-    },
-    CrateRewrite {
         package: "ndarray",
         markers: &[
             "type Output = <[Ix] as Index<J>>::Output;",
@@ -1944,36 +1928,8 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
     },
     CrateRewrite {
         package: "tract-linalg",
-        markers: &[
-            "    T: LADatum,",
-            "PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end }",
-            "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
-            "dyn_clone::clone_box(&*self.format)",
-            "dyn_clone::clone_box(self.values[0].exotic_fact())",
-        ],
-        replacements: &[
-            ("    T: LADatum,", "    T: LADatum + 'static,"),
-            (
-                "WeightType::BlockQuant(dyn_clone::clone_box(&*pbqf.bq))",
-                "WeightType::BlockQuant(pbqf.bq.clone())",
-            ),
-            (
-                "dyn_clone::clone_box(&*self.format)",
-                "self.format.clone()",
-            ),
-            (
-                "PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end }",
-                "let mut fat_ptr: *mut (dyn BlockQuant + 'static) = bq as *const dyn BlockQuant as *mut (dyn BlockQuant + 'static); let bq = unsafe { *(core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(bq, dyn_clone::__private::Private); Box::from_raw(fat_ptr) }; PackedBlockQuantFormat { bq, r, zip, scales_at_end }",
-            ),
-            (
-                "dyn_clone::clone_box(self.values[0].exotic_fact())",
-                "{ let ef = self.values[0].exotic_fact(); let mut fat_ptr: *mut (dyn ExoticFact + 'static) = ef as *const dyn ExoticFact as *mut (dyn ExoticFact + 'static); unsafe { *(core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(ef, dyn_clone::__private::Private); Box::from_raw(fat_ptr) } }",
-            ),
-            (
-                "dyn_clone::clone_box(v.exotic_fact())",
-                "{ let ef = v.exotic_fact(); let mut fat_ptr: *mut (dyn ExoticFact + 'static) = ef as *const dyn ExoticFact as *mut (dyn ExoticFact + 'static); unsafe { *(core::ptr::addr_of_mut!(fat_ptr) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(ef, dyn_clone::__private::Private); Box::from_raw(fat_ptr) } }",
-            ),
-        ],
+        markers: &["    T: LADatum,"],
+        replacements: &[("    T: LADatum,", "    T: LADatum + 'static,")],
     },
     CrateRewrite {
         package: "tract-core",
@@ -1987,8 +1943,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
             "output.slice_mut(slice_info.as_ref()).assign(&input);",
             "std::mem::transmute(Cow::Borrowed(c))",
             "<Graph<F, O>>::is_source(",
-            "dyn_clone::clone_box(",
-            "clone_box(*p)",
         ],
         replacements: &[
             (
@@ -2033,30 +1987,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "<Graph<F, O>>::is_source(",
                 "<Graph<F, O> as SpecialOps<F, O>>::is_source(",
             ),
-            (
-                "dyn_clone::clone_box(&*mmm.packings()[packing].1)",
-                "mmm.packings()[packing].1.clone()",
-            ),
-            (
-                "dyn_clone::clone_box(self.geometry.out_format())",
-                "{ let __v: &dyn tract_linalg::mmm::MMMInputFormat = self.geometry.out_format(); let mut __fp: *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static) = __v as *const dyn tract_linalg::mmm::MMMInputFormat as *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
-            ),
-            (
-                "dyn_clone::clone_box(bqs.format())",
-                "{ let __v: &dyn tract_linalg::block_quant::BlockQuant = bqs.format(); let mut __fp: *mut (dyn tract_linalg::block_quant::BlockQuant + 'static) = __v as *const dyn tract_linalg::block_quant::BlockQuant as *mut (dyn tract_linalg::block_quant::BlockQuant + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
-            ),
-            (
-                "clone_box(*p)",
-                "{ let __v: &dyn tract_linalg::mmm::MMMInputFormat = *p; let mut __fp: *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static) = __v as *const dyn tract_linalg::mmm::MMMInputFormat as *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
-            ),
-            (
-                "dyn_clone::clone_box(konst.try_storage_as::<PackedMatrixStorage>()?.value())",
-                "{ let __v: &dyn tract_linalg::mmm::MMMInputValue = konst.try_storage_as::<PackedMatrixStorage>()?.value(); let mut __fp: *mut (dyn tract_linalg::mmm::MMMInputValue + 'static) = __v as *const dyn tract_linalg::mmm::MMMInputValue as *mut (dyn tract_linalg::mmm::MMMInputValue + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
-            ),
-            (
-                "dyn_clone::clone_box(format)",
-                "{ let __v: &dyn tract_linalg::mmm::MMMInputFormat = format; let mut __fp: *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static) = __v as *const dyn tract_linalg::mmm::MMMInputFormat as *mut (dyn tract_linalg::mmm::MMMInputFormat + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = dyn_clone::DynClone::__clone_box(__v, dyn_clone::__private::Private); Box::from_raw(__fp) } }",
-            ),
         ],
     },
     CrateRewrite {
@@ -2064,7 +1994,6 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
         markers: &[
             "map(tag(\"complex\"), |_| TypeName::Complex),",
             "named_args.push((name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
-            "tract_core::dyn_clone::clone_box(bqs.format())",
         ],
         replacements: &[
             (
@@ -2072,27 +2001,10 @@ const CRATE_REWRITES: &[CrateRewrite] = &[
                 "",
             ),
             (
-                "clone_box(ew)",
-                "{ let __v: &dyn ElementWiseMiniOp = ew; let mut __fp: *mut (dyn ElementWiseMiniOp + 'static) = __v as *const dyn ElementWiseMiniOp as *mut (dyn ElementWiseMiniOp + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = tract_core::dyn_clone::DynClone::__clone_box(__v, tract_core::dyn_clone::__private::Private); Box::from_raw(__fp) } }",
-            ),
-            (
-                "clone_box(op)",
-                "{ let __v: &dyn BinMiniOp = op; let mut __fp: *mut (dyn BinMiniOp + 'static) = __v as *const dyn BinMiniOp as *mut (dyn BinMiniOp + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = tract_core::dyn_clone::DynClone::__clone_box(__v, tract_core::dyn_clone::__private::Private); Box::from_raw(__fp) } }",
-            ),
-            (
                 "named_args.push((name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
                 "named_args.push((*name, (*ast.mapping[&node.inputs[3 + ix]]).clone()));",
             ),
-            (
-                "tract_core::dyn_clone::clone_box(bqs.format())",
-                "{ let __v: &dyn tract_core::tract_linalg::block_quant::BlockQuant = bqs.format(); let mut __fp: *mut (dyn tract_core::tract_linalg::block_quant::BlockQuant + 'static) = __v as *const dyn tract_core::tract_linalg::block_quant::BlockQuant as *mut (dyn tract_core::tract_linalg::block_quant::BlockQuant + 'static); unsafe { *(core::ptr::addr_of_mut!(__fp) as *mut *mut ()) = tract_core::dyn_clone::DynClone::__clone_box(__v, tract_core::dyn_clone::__private::Private); Box::from_raw(__fp) } }",
-            ),
         ],
-    },
-    CrateRewrite {
-        package: "tract-hir",
-        markers: &["tract_core::dyn_clone::clone_box(it.as_ref())"],
-        replacements: &[("tract_core::dyn_clone::clone_box(it.as_ref())", "it.clone()")],
     },
 ];
 

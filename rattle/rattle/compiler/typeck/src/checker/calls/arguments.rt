@@ -14,11 +14,13 @@ ghost { from RattleLemmas.Options use IfSome };
 use super::{OpenCall, Site, is_unsafe};
 use crate::checker::Checker;
 use crate::checker::closures::is_checked_late;
+use crate::checker::methods::dyn_form;
 use crate::checker::steps::{Rest, Step, done};
 use crate::context::Context;
 use crate::tree::Filling;
 use crate::{Callee, Error, Expr, ExprKind, Run};
 use base::{ItemId, SmallVec, Span};
+use traits::Implements;
 use types::{Access, Head, Implementation, IntTy, LangItem, Scalar, Ty};
 
 impl<'src> Checker<'src> {
@@ -225,7 +227,7 @@ impl<'src> Checker<'src> {
                     result = changed_result;
                     parameters = changed_params;
                     let passed = self.lend_comparand(callee, value, wanted);
-                    operands = self.add_argument(callee, operands, passed, wanted);
+                    operands = self.add_argument(callee, operands, passed, wanted, result);
                 }
                 None if is_checked_late(site.arguments, index) => {
                     operands = self.add_placeholder(operands, source, ty)
@@ -242,8 +244,10 @@ impl<'src> Checker<'src> {
                             self.cx.as_reference(ty),
                             Some((_, pointee)) if matches!(self.cx.head(pointee), Head::Unknown(_))
                         );
+                    let is_open_maybe_sized = self.is_open_maybe_sized_param(callee, ty);
                     let expected = if (index == 0 && self.is_box_into_raw(callee))
                         || is_open_trait_receiver
+                        || is_open_maybe_sized
                     {
                         None
                     } else {
@@ -348,7 +352,7 @@ impl<'src> Checker<'src> {
             site.expected,
         );
         let passed = self.lend_comparand(callee, value, wanted);
-        let operands = self.add_argument(callee, begun.operands, passed, wanted);
+        let operands = self.add_argument(callee, begun.operands, passed, wanted, result);
         self.next_argument(
             site,
             OpenCall {
@@ -1478,12 +1482,295 @@ impl<'src> Checker<'src> {
         false
     }
 
-    fn add_argument(&mut self, callee: Callee, operands: Filling, value: Expr, ty: Ty) -> Filling
+    fn is_open_maybe_sized_param(&self, callee: Callee, ty: Ty) -> bool
+        requires { HasCallee self.now.cx callee × HasTy self.now.cx ty }
+    {
+        if !self.cx.settings().unsized_syntax {
+            return false;
+        }
+        let Callee::Item(id, run) = callee else {
+            return false;
+        };
+        let maybe_sized = self.cx.item(id).generics().maybe_sized();
+        if maybe_sized.is_empty() {
+            return false;
+        }
+        let pointee = match self.cx.as_reference(ty) {
+            Some((Access::Shared, p)) => Some(p),
+            _ => match self.cx.head(ty) {
+                Head::Named(nid)
+                    if dyn_form(self.cx.items(), nid).is_some()
+                        && !self.cx.children(ty).is_empty() =>
+                {
+                    Some(self.cx.child(ty, 0))
+                }
+                _ => None,
+            },
+        };
+        let Some(pointee) = pointee else {
+            return false;
+        };
+        if !matches!(self.cx.head(pointee), Head::Unknown(_)) {
+            return false;
+        }
+        let pointee_resolved = self.cx.resolve(pointee);
+        let args = self.cx.types(run);
+        for &p_idx in maybe_sized {
+            if let Some(&arg) = args.get(p_idx as usize)
+                && self.cx.resolve(arg) == pointee_resolved
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn param_bound_traits(&self, id: ItemId, p_idx: u32) -> SmallVec<ItemId> {
+        let item = self.cx.item(id);
+        let parameters = item.generics().parameters();
+        let table = item.table();
+        let mut traits = SmallVec::new();
+        for index in 0..parameters.len() {
+            if let &types::Parameter::Witness(bound) = &parameters[index]
+                && let Head::Bound { trait_id, .. } = table.head_at(bound)
+            {
+                let children = table.children_at(bound);
+                if let Some(&first) = children.first()
+                    && table.head_at(first) == Head::Parameter(p_idx)
+                {
+                    traits.push(trait_id);
+                }
+            }
+        }
+        traits
+    }
+
+    fn dyn_satisfies_param_bounds(&mut self, id: ItemId, p_idx: u32, object: Ty) -> bool
+        requires { HasTy self.old.cx object }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let traits = self.param_bound_traits(id, p_idx);
+        for &trait_id in traits.as_slice() {
+            if self.cx.dyn_bounds(object, trait_id).is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn wide_satisfies_param_bounds(&mut self, id: ItemId, p_idx: u32, wide_ty: Ty) -> bool
+        requires { HasTy self.old.cx wide_ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let traits = self.param_bound_traits(id, p_idx);
+        if traits.is_empty() {
+            return false;
+        }
+        for &trait_id in traits.as_slice() {
+            if !self.cx.is_trait(trait_id)
+                || self.cx.probe(trait_id, wide_ty) == Implements::No
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn open_or_borrow_unsized_arg(
+        &mut self,
+        callee: Callee,
+        value: Expr,
+        expected: Ty,
+        result_ty: Ty,
+    ) -> Expr
+        requires {
+            HasCallee self.old.cx callee
+            × HasExpr self.old.cx value
+            × HasTy self.old.cx expected
+            × HasTy self.old.cx result_ty
+        }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if !self.cx.settings().unsized_syntax {
+            return value;
+        }
+        let Callee::Item(id, run) = callee else {
+            return value;
+        };
+        let maybe_sized = self.cx.item(id).generics().maybe_sized();
+        if maybe_sized.is_empty() {
+            return value;
+        }
+        let (expected_kind, pointee) = match self.as_reference(expected) {
+            Some((Access::Shared, p)) => (0u8, p),
+            Some((Access::Unique, p)) => (1u8, p),
+            _ => match self.head(expected) {
+                Head::Named(nid)
+                    if dyn_form(self.cx.items(), nid).is_some()
+                        && dyn_form(self.cx.items(), nid) == self.cx.lang(LangItem::BoxDyn)
+                        && !self.cx.children(expected).is_empty() =>
+                {
+                    (2u8, self.cx.child(expected, 0))
+                }
+                _ => return value,
+            },
+        };
+        if !matches!(self.head(pointee), Head::Unknown(_)) {
+            return value;
+        }
+        let pointee_resolved = self.cx.resolve(pointee);
+        let mut matched_param: Option<u32> = None;
+        let args = self.cx.types(run);
+        for &p_idx in maybe_sized {
+            if let Some(&arg) = args.get(p_idx as usize)
+                && self.cx.resolve(arg) == pointee_resolved
+            {
+                matched_param = Some(p_idx);
+                break;
+            }
+        }
+        let Some(p_idx) = matched_param else {
+            return value;
+        };
+
+        let given = self.cx.resolve(self.cx.ty(value));
+        let given_lang = self.lang_of(given);
+
+        let result_mentions_param = self.cx.any_part(&[result_ty], |part| {
+            self.cx.resolve(part) == pointee_resolved
+        });
+
+        if expected_kind == 0
+            && !result_mentions_param
+            && matches!(given_lang, Some(LangItem::RefStr | LangItem::RefSlice))
+            && self.wide_satisfies_param_bounds(id, p_idx, given)
+        {
+            return self.borrow(Access::Shared, value);
+        }
+
+        let (opener_lang, is_held, object, target_val) = match expected_kind {
+            0 => match given_lang {
+                Some(LangItem::RefDyn) => (LangItem::OpenRef, false, self.cx.child(given, 0), value),
+                Some(LangItem::MutDyn) => {
+                    let obj = self.cx.child(given, 0);
+                    let Some(wide) = self.wide_type(LangItem::RefDyn, obj) else {
+                        return value;
+                    };
+                    (LangItem::OpenRef, false, obj, self.coerce(value, wide))
+                }
+                _ => return value,
+            },
+            1 => match given_lang {
+                Some(LangItem::MutDyn) => (LangItem::OpenMut, false, self.cx.child(given, 0), value),
+                _ => return value,
+            },
+            2 => match given_lang {
+                Some(LangItem::BoxDyn) => (LangItem::OpenBox, true, self.cx.child(given, 0), value),
+                _ => return value,
+            },
+            _ => return value,
+        };
+
+        let object = self.cx.resolve(object);
+        if self.cx.head(object) != Head::Dyn {
+            return value;
+        }
+
+        if expected_kind == 0
+            && given_lang == Some(LangItem::RefDyn)
+            && !result_mentions_param
+            && !self.dyn_satisfies_param_bounds(id, p_idx, object)
+            && self.wide_satisfies_param_bounds(id, p_idx, given)
+        {
+            return self.borrow(Access::Shared, value);
+        }
+
+        if self.is_constant || self.cx.frame().is_async || self.bars_hidden_type(object).is_some() {
+            return value;
+        }
+
+        self.solve();
+        if self.cx.has_unknown(object) || self.cx.has_error(object) {
+            return value;
+        }
+
+        let arg_span = self.cx.span(value);
+        let Some((hidden, copy)) = self.cx.open(arg_span, None, object) else {
+            self.report(arg_span, Error::AnnotationNeeded);
+            let err = self.error_type();
+            self.cx.unify(pointee, err);
+            return value;
+        };
+        self.cx.unify(pointee, hidden);
+        match self.open_now(arg_span, (opener_lang, is_held), target_val, hidden, copy) {
+            Some(opened) => opened,
+            None => value,
+        }
+    }
+
+    fn rebox_opened_result(&mut self, call_span: Span, callee: Callee, call: Expr) -> Expr
+        requires { HasCallee self.old.cx callee × HasExpr self.old.cx call }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if self.cx.must_open(call_span) {
+            return call;
+        }
+        let Callee::Item(id, _) = callee else {
+            return call;
+        };
+        if self.cx.item(id).generics().maybe_sized().is_empty() {
+            return call;
+        }
+        let res_ty = self.cx.resolve(self.cx.ty(call));
+        let wide = match self.as_reference(res_ty) {
+            Some((Access::Shared, inner)) => {
+                let inner = self.cx.resolve(inner);
+                let Some(object) = self.cx.hider_of(inner) else {
+                    return call;
+                };
+                self.wide_type(LangItem::RefDyn, object)
+            }
+            Some((Access::Unique, inner)) => {
+                let inner = self.cx.resolve(inner);
+                let Some(object) = self.cx.hider_of(inner) else {
+                    return call;
+                };
+                self.wide_type(LangItem::MutDyn, object)
+            }
+            _ => match self.head(res_ty) {
+                Head::Named(nid)
+                    if !self.cx.children(res_ty).is_empty()
+                        && let Some(form) = dyn_form(self.cx.items(), nid) =>
+                {
+                    let inner = self.cx.resolve(self.cx.child(res_ty, 0));
+                    let Some(object) = self.cx.hider_of(inner) else {
+                        return call;
+                    };
+                    Some(self.cx.make(Head::Named(form), &[], &[object]))
+                }
+                _ => None,
+            },
+        };
+        let Some(wide) = wide else {
+            return call;
+        };
+        self.from_sized(call, wide).unwrap_or(call)
+    }
+
+    fn add_argument(
+        &mut self,
+        callee: Callee,
+        operands: Filling,
+        value: Expr,
+        ty: Ty,
+        result_ty: Ty,
+    ) -> Filling
         requires {
             HasCallee self.old.cx callee
             × HasFilling self.old.cx Column.exprs operands
             × HasExpr self.old.cx value
             × HasTy self.old.cx ty
+            × HasTy self.old.cx result_ty
         }
         ensures { Grows self.old.cx self.new.cx × HasFilling self.new.cx Column.exprs result }
     {
@@ -1492,6 +1779,7 @@ impl<'src> Checker<'src> {
         let written = self.as_stand_in(callee, filled, written);
         let written = self.argument_as_query(callee, written, ty);
         let written = self.borrow_dyn_for_fmt(callee, written, ty);
+        let written = self.open_or_borrow_unsized_arg(callee, written, ty, result_ty);
         let coerced = self.coerce(written, ty);
 
         // An implicit reborrow has two phases, so `f(x, *x)` works.
@@ -1511,7 +1799,8 @@ impl<'src> Checker<'src> {
         let call = if self.cx.frame().is_async && self.cx.must_open(site.span) {
             self.call_in_closure(site.span, begun.callee, begun.operands.run(), begun.result)
         } else {
-            self.add_call(site.span, begun.callee, begun.operands.run(), begun.result)
+            let call = self.add_call(site.span, begun.callee, begun.operands.run(), begun.result);
+            self.rebox_opened_result(site.span, begun.callee, call)
         };
         self.end_call(site, call)
     }
