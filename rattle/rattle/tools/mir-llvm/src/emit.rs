@@ -1223,11 +1223,12 @@ impl<'p> Module<'p> {
                 image.write_pointer(at, name);
             }
             Constant::Static(id, offset) => {
-                if unwrap_fn_ptrs && *offset == 0 {
-                    if let Some(target) = self.unwrap_fn_pointer_static(*id)? {
-                        image.write_pointer(at, target);
-                        return Ok(());
-                    }
+                if unwrap_fn_ptrs
+                    && *offset == 0
+                    && let Some(target) = self.unwrap_fn_pointer_static(*id)?
+                {
+                    image.write_pointer(at, target);
+                    return Ok(());
                 }
                 let name = self.static_for(*id);
                 image.write_pointer(at, format!("getelementptr (i8, ptr {name}, i64 {offset})"));
