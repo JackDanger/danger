@@ -916,6 +916,8 @@ fn only(request: &Request, program: Program) -> Result<Program, String> {
         return Err(format!("--assume {name}: assume an invariant or a lemma"));
     }
     let kept = |name: &str| request.only.iter().chain(&request.assume).any(|n| n == name);
+    let left = program.invariants.iter().chain(&program.lemmas).filter(|c| !kept(&c.name)).map(|c| (c.name.clone(), c.expr.first().map_or(1, |t| t.line), c.expr.clone()));
+    let _ = super::super::cases::LEFT.set(left.collect());
     let mut out = program;
     let first = out.invariants.first().or(out.lemmas.first()).cloned();
     out.invariants.retain(|c| kept(&c.name));

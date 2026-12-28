@@ -70,6 +70,18 @@ pub(crate) struct Cti {
     pub changed: Vec<(String, u64, u64)>,
     /// The step's arithmetic overflows and wraps in this state.
     pub wraps: bool,
+    /// The claims this proof did not assume that would keep the step from breaking it, each with
+    /// why it was not assumed.
+    pub rescued: Vec<(String, Left)>,
+}
+
+/// Why a claim of the file was not assumed in a proof.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Left {
+    /// `--only` left it out.
+    Out,
+    /// It is not proved: a step breaks it.
+    Broken,
 }
 
 /// The name of the word that says whether a step overflows.
@@ -88,7 +100,15 @@ impl Cti {
         let before = listed(self.before.iter().map(|(n, v)| format!("{n} = {v}")).collect());
         let changed = listed(self.changed.iter().map(|(n, a, b)| format!("{n}: {a} -> {b}")).collect());
         let wraps = if self.wraps { format!("\n{indent}its arithmetic overflows here, which a lemma that bounds the words it computes with rules out") } else { String::new() };
-        format!("{indent}step: {}\n{indent}before (words that are not 0): {before}\n{indent}the step changes: {changed}{wraps}", self.step)
+        let rescued: String = self
+            .rescued
+            .iter()
+            .map(|(name, why)| match why {
+                Left::Out => format!("\n{indent}`{name}` rules this step's counterexamples out, and --only left it out: add `--assume {name}` once it is proved"),
+                Left::Broken => format!("\n{indent}`{name}` rules this step's counterexamples out, and is not proved, so it was not assumed: settle `{name}` first"),
+            })
+            .collect();
+        format!("{indent}step: {}\n{indent}before (words that are not 0): {before}\n{indent}the step changes: {changed}{wraps}{rescued}", self.step)
     }
 }
 
@@ -385,6 +405,28 @@ fn built<'p>(program: &'p Program, terms: &mut Terms) -> Result<System<'p>, Stri
 /// The lemmas that `--assume` names, which an earlier run proved: assumed, never proved here.
 static EXTRA: std::sync::OnceLock<Vec<(String, u32, crate::ast::Tokens)>> = std::sync::OnceLock::new();
 
+/// The invariants and lemmas of the file that `--only` left out of the proof.
+pub(crate) static LEFT: std::sync::OnceLock<Vec<(String, u32, crate::ast::Tokens)>> = std::sync::OnceLock::new();
+
+/// At most this many claims that were not assumed are tried on a counterexample, to name the one
+/// that rules it out.
+const RESCUERS: usize = 16;
+
+/// The claims that a proof did not assume, each as it reads in `state`, with why it was left out.
+fn unassumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goal<'_>], alive: &[bool]) -> Result<Vec<(String, Left, Vec<T>)>, String> {
+    let mut out = Vec::new();
+    let left = LEFT.get().into_iter().flatten().map(|(name, line, expr)| (name.as_str(), *line, expr, Left::Out));
+    let broken = goals.iter().zip(alive).filter(|(_, a)| !**a).map(|(g, _)| (g.name, g.line, g.expr, Left::Broken));
+    for (name, line, expr, why) in left.chain(broken).take(RESCUERS) {
+        let goal = Goal { name, line, expr, step: false, lemma: true, helper: false, given: false };
+        let c = infer::claim(system, terms, (state, None), &goal, Reading::Assume(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
+        let mut holds = vec![c.holds];
+        holds.extend(c.overflows.iter().map(|s| terms.not(s.when)));
+        out.push((name.to_owned(), why, holds));
+    }
+    Ok(out)
+}
+
 fn assumed(system: &System<'_>, terms: &mut Terms, state: &State, goals: &[Goal<'_>], alive: &[bool]) -> Result<Vec<T>, String> {
     let mut out = system.shape.clone();
     for (name, line, expr) in EXTRA.get().into_iter().flatten() {
@@ -491,6 +533,7 @@ fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Optio
         let overflow = terms.or(&overflows);
         after.push((OVERFLOWS.to_owned(), overflow));
         let words: Vec<(String, T)> = before.iter().chain(&after).cloned().collect();
+        let others = unassumed(&system, &mut terms, &system.state, goals, alive)?;
         let all: Vec<T> = wanted.iter().map(|(_, w)| *w).collect();
         let every = terms.and(&all);
         if solver::labelled(&label, || refuted(z3, &terms, &given, every))? == Verdict::Unsat {
@@ -515,7 +558,15 @@ fn case(program: &Program, base: &Program, plan: &Plan, k: usize, enabled: Optio
                     let (pre, post) = values.split_at(before.len());
                     let wraps = post.last().is_some_and(|v| *v != 0);
                     let post = &post[..post.len() - 1];
-                    let cti = Cti { step: shown_case.clone(), before: nonzero(&before, pre), changed: changes(&before, pre, post), wraps };
+                    let mut rescued = Vec::new();
+                    for (name, why, holds) in &others {
+                        let mut with = given.clone();
+                        with.extend(holds);
+                        if solver::labelled(&label, || refuted(z3, &terms, &with, w))? == Verdict::Unsat {
+                            rescued.push((name.clone(), *why));
+                        }
+                    }
+                    let cti = Cti { step: shown_case.clone(), before: nonzero(&before, pre), changed: changes(&before, pre, post), wraps, rescued };
                     if solver::tracing() {
                         let what = match g {
                             Want::Claim(g) => format!("`{}`", goals[g].name),

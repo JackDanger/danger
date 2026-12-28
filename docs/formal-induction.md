@@ -480,7 +480,11 @@ A proof by cases keeps no facts: what it needs goes into the spec as a
 induction for each action: the case, the words of the state before that are
 not 0 (as few as z3 allows), and what the step changes. Its arithmetic wraps,
 so a proof holds whether or not a step overflows, and a counterexample says
-when it rests on an overflow. `DANGER_PROVE_JOBS` (2 by default) proves that
+when it rests on an overflow. A counterexample also names each claim of the
+file that the proof did not assume and that would rule out the step's
+counterexamples: one that `--only` left out (assume it with `--assume`), or
+one that is broken itself, which is settled first, since a claim that breaks
+is not assumed by the round that proves the rest again. `DANGER_PROVE_JOBS` (2 by default) proves that
 many cases at once, and `DANGER_PROVE_TRACE` prints a line for each.
 
 A proof by cases also answers for the built-in claims. `panic` and `overflow`

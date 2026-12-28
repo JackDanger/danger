@@ -241,6 +241,15 @@ fn a_claim_that_is_not_inductive_by_cases_has_a_small_counterexample() {
 }
 
 #[test]
+fn a_counterexample_names_the_broken_claim_that_would_rule_it_out() {
+    let spec = "param N: u64 = 5;\n\nspec Order {\n    var a: u64 = 0;\n    var b: u64 = 0;\n    var c: u64 = 0;\n    action up() when a < N { a += 1; b = a; }\n    action bump() when b < a { b += 1; }\n    action odd() when c == 7 { a = N + 1; }\n    lemma bound: b <= N;\n    lemma small: a <= N;\n}\n";
+    let dir = Dir::new("rescued", spec);
+    let text = dir.prove(&["--cases"], 2);
+    assert!(text.contains("lemma `small` is not proved: it is not inductive"), "{text}");
+    assert!(text.contains("`small` rules this step's counterexamples out, and is not proved, so it was not assumed: settle `small` first"), "{text}");
+}
+
+#[test]
 fn only_one_claim_is_proved_with_the_lemmas_it_assumes() {
     // A text that no earlier run proved, since the record of proved claims outlives the run.
     let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -253,6 +262,7 @@ fn only_one_claim_is_proved_with_the_lemmas_it_assumes() {
     assert!(text.contains("`le` is proved"), "{text}");
     let text = dir.prove(&["--only", "le"], 2);
     assert!(text.contains("invariant `le` is not proved: it is not inductive"), "without `same`: {text}");
+    assert!(text.contains("`same` rules this step's counterexamples out, and --only left it out: add `--assume same`"), "names the lemma it needs: {text}");
     let fresh = format!("{fresh}-alone");
     let alone = Dir::new("only-alone", &format!("{}// {fresh}\n", TWO.replace("invariant le: y <= N;", "invariant le: y <= N;\n    lemma same: x == y;")));
     alone.prove(&["--only", "same"], 0);
