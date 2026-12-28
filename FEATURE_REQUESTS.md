@@ -216,8 +216,9 @@ Where one does not hold yet, the gap is a request below.
   each step rests on once a proof is found (`saved/reduce.rs`). A repeated recheck takes 0.01 CPU-seconds
   for `gzippy_ring.dg`, 0.1 for `mpmc_queue.dg` and 3 for `termination.dg` and `two_phase_commit.dg`: each
   attempt builds the model and reads every claim at every step again, though z3 is not asked. Tried
-  without gain: ending a step at the first guess it refutes. Asking z3 for a core first without mailboxes
-  is faster by a third, but repeats facts between claims. Done when finding takes under 10 s and
+  without gain: ending a step at the first guess it refutes. Asking z3 for a core
+  first without mailboxes finds the proof of `mpmc_queue.dg` a fifth to a third sooner, but it repeats
+  facts between claims, and each recheck from scratch then takes a twentieth longer. Done when finding takes under 10 s and
   checking under 1 s on an idle machine.
 - **Prove claims that read state in parallel.** Claims tried by themselves, once all together are too
   much, go four at a time. The attempts before that still take all claims at once and share one
