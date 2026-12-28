@@ -3006,6 +3006,14 @@ impl<'w> Eval<'w> {
                     None => refuse(line, format!("`.added({word})`, which needs a word that only `fetch +=` and `fetch -=` of a fixed set of processes change")),
                 };
             }
+            // `p.end("round")` reads a `for round in ..` loop's own hoisted end: the bound the loop's
+            // body keeps running against, which a loop-bound fact compares the counter with.
+            ("end", [ExprKind::Name(var)]) => {
+                return match slot.locals.get(&format!("__end_{var}")) {
+                    Some(v) => Ok(v.clone()),
+                    None => refuse(line, format!("`.end({var})`, which needs a `for {var}` loop the checker lowers (a `for` whose range is literal or whose body has an interleaving point)")),
+                };
+            }
             ("at", [ExprKind::Text(text)]) => (text, None),
             ("at", [ExprKind::Text(text), ExprKind::Int(n, _)]) => (text, usize::try_from(*n).ok()),
             _ => return refuse(line, format!("`.{name}(..)` with these arguments")),
