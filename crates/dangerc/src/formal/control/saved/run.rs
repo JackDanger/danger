@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::super::eval::Val;
 use super::super::facts::{reads, unknown, view, View};
 use super::super::steps::{System, Transition};
-use super::super::term::{Env, Scalar, Sort, Terms, Value, T};
+use super::super::term::{Env, Known as _, Memo, Scalar, Sort, Terms, Value, T};
 use super::stuck;
 use super::written::Names;
 
@@ -92,6 +92,7 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         seed ^= seed << 17;
         seed
     };
+    let mut scratch = Memo::new(terms.len());
     for round in 0..4u64 {
         let mut fixed = Env::default();
         for (n, (_, t, given)) in system.params.iter().enumerate() {
@@ -144,37 +145,37 @@ pub fn reach(terms: &Terms, system: &System<'_>, names: &Names, bad: T) -> Optio
         if system.shape.iter().any(|t| terms.word(*t, &mut here, &mut pick) == 0) {
             continue;
         }
-        let mut seen: HashSet<String> = HashSet::from([format!("{start:?}")]);
+        let mut seen: HashSet<Vec<Option<Value>>> = HashSet::from([start.clone()]);
         let mut nodes = vec![Node { state: start, from: None }];
         let mut queue = VecDeque::from([0]);
         while let Some(n) = queue.pop_front() {
-            let mut env = fixed.clone();
-            for (var, v) in vars.iter().zip(&nodes[n].state) {
-                if let (Some(var), Some(v)) = (var, v) {
-                    env.insert(*var, v.clone());
-                }
-            }
+            // What the state says comes before the mark, and every step is tried from there.
+            scratch.clear();
+            let said = vars.iter().zip(&nodes[n].state).filter_map(|(var, v)| Some(((*var)?, v.clone()?)));
+            let env: Env = fixed.iter().map(|(t, v)| (*t, v.clone())).chain(said).collect();
+            env.iter().for_each(|(t, v)| scratch.put(*t, v.clone()));
+            let mark = scratch.mark();
             let mut unsure = false;
             let mut guess = |s: Sort| {
                 unsure = true;
                 pick(s)
             };
-            if terms.word(bad, &mut env.clone(), &mut guess) == 1 && !unsure {
+            if terms.word(bad, &mut scratch, &mut guess) == 1 && !unsure {
                 return Some(retrace(terms, system, names, &nodes, n, &steps, &env));
             }
             for (k, (step, after)) in steps.iter().enumerate() {
                 for _ in 0..DRAWS {
-                    let mut here = env.clone();
+                    scratch.back(mark);
                     let mut drew = false;
                     let mut choose = |s: Sort| {
                         drew = true;
                         pick(s)
                     };
-                    let runs = step.when.iter().all(|t| terms.word(*t, &mut here, &mut choose) == 1)
-                        && !step.drawn && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut here, &mut choose) == 1);
+                    let runs = step.when.iter().all(|t| terms.word(*t, &mut scratch, &mut choose) == 1)
+                        && !step.drawn && !step.sites.iter().any(|s| s.kind.ends() && terms.word(s.when, &mut scratch, &mut choose) == 1);
                     if runs && nodes.len() < STATES {
-                        let state: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut here, &mut choose))).collect();
-                        if seen.insert(format!("{state:?}")) {
+                        let state: Vec<Option<Value>> = after.iter().map(|t| t.map(|t| terms.value(t, &mut scratch, &mut choose))).collect();
+                        if seen.insert(state.clone()) {
                             queue.push_back(nodes.len());
                             nodes.push(Node { state, from: Some((n, k)) });
                         }
