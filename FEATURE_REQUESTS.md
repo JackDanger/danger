@@ -138,8 +138,6 @@ Where one does not hold yet, the gap is a request below.
 - **Find every failure in one run of the MIR explorer.** The local checker goes on past a failure
   and gives each broken claim a trace. The MIR explorer stops at its first, so an agent needs one
   run per bug there.
-- **Give a process a local array of more than 32 elements.** `let s: [bool; 40] = [false; 40];` that lives
-  across a step ends in Rust's `[bool; 40]: Default is not satisfied`, though the program is valid.
 - **Say when a break only takes behavior away.** `danger audit` calls a broken program the same if it
   reaches nothing new. With `proc a[i in 0..2] { loop { let mine: u8 = fetch t ^= 1; } }` it reports
   that dropping the `fetch` makes no difference and says STRONG, though `t` then never changes. Done

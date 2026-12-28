@@ -323,9 +323,11 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
 
     let n = &proc.name;
     let mut out = String::new();
+    let plain = info.hoisted.iter().all(|h| blank(&h.ty) == "Default::default()");
+    let derived = if plain { ", Default" } else { "" };
     writeln!(
         out,
-        "#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]\npub struct __{n}Locals {{\n    pub pc: u32,\n    pub __pending: Vec<danger_rt::Pending<__Message>>,"
+        "#[derive(Clone, PartialEq, Eq, Hash, Debug{derived})]\npub struct __{n}Locals {{\n    pub pc: u32,\n    pub __pending: Vec<danger_rt::Pending<__Message>>,"
     )
     .unwrap();
     for h in &info.hoisted {
@@ -335,6 +337,16 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
         out.push_str("    /// Whether this wait's first failed load is recorded: on hardware the wait spins, and a failed\n    /// load can race with the store that ends it.\n    pub __waited: bool,\n");
     }
     out.push_str("}\n\n");
+
+    if !plain {
+        let waited = if symbols.weak_orderings() { "__waited: false, " } else { "" };
+        let fields: String = info
+            .hoisted
+            .iter()
+            .map(|h| format!("{}: {}, ", h.name, if saved_type(&h.ty) == h.ty { blank(&h.ty) } else { "Default::default()".into() }))
+            .collect();
+        writeln!(out, "impl Default for __{n}Locals {{\n    fn default() -> Self {{ Self {{ pc: 0, __pending: Vec::new(), {waited}{fields}}} }}\n}}\n").unwrap();
+    }
 
     writeln!(out, "impl __{n}Locals {{").unwrap();
     out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE }\n");
@@ -405,7 +417,9 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     out.push_str("    if __L.pc == __DONE { return __Status::Done; }\n    let mut __pc = __L.pc;\n    let mut __step_acquired: u64 = 0;\n");
     for h in &info.hoisted {
         let unwrap = if saved_type(&h.ty) == h.ty { "" } else { ".0" };
-        writeln!(out, "    {2}let mut {0}: {1} = std::mem::take(&mut __L.{0}){unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
+        let empty = blank(&h.ty);
+        let taken = if empty == "Default::default()" { format!("std::mem::take(&mut __L.{})", h.name) } else { format!("std::mem::replace(&mut __L.{}, {empty})", h.name) };
+        writeln!(out, "    {2}let mut {0}: {1} = {taken}{unwrap};", h.name, h.ty, line_mark(h.line)).unwrap();
     }
     out.push_str("    let mut __first = true;\n    let __status = 'run: loop {\n        __o.tick();\n        match __pc {\n");
     for (id, b) in lowerer.blocks.iter().enumerate() {
@@ -455,12 +469,44 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     Ok((out.replace("__dg_choose (", "__o.choose_range ("), stops))
 }
 
-fn empty_value(ty: &str) -> &'static str {
+fn empty_value(ty: &str) -> String {
     if saved_type(ty) == ty {
-        "Default::default()"
+        blank(ty)
     } else {
-        "Err(Default::default())"
+        "Err(Default::default())".into()
     }
+}
+
+/// A value of the type before the program gives it one. Rust has no `Default` for a long array.
+fn blank(ty: &str) -> String {
+    let ty = ty.trim();
+    let within = |open: char, close: char| ty.strip_prefix(open).and_then(|rest| rest.strip_suffix(close));
+    if let Some((element, _)) = within('[', ']').and_then(|inner| inner.rsplit_once(';')) {
+        return format!("std::array::from_fn(|_| {})", blank(element));
+    }
+    match within('(', ')').filter(|_| ty.contains('[')) {
+        Some(inner) => format!("({},)", top_level(inner).into_iter().map(blank).collect::<Vec<_>>().join(", ")),
+        None => "Default::default()".into(),
+    }
+}
+
+/// The parts between the commas outside of any brackets.
+fn top_level(list: &str) -> Vec<&str> {
+    let (mut depth, mut from, mut parts) = (0, 0, Vec::new());
+    for (at, c) in list.char_indices() {
+        match c {
+            '(' | '[' | '<' | '{' => depth += 1,
+            ')' | ']' | '>' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&list[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&list[from..]);
+    parts.retain(|part| !part.trim().is_empty());
+    parts
 }
 
 /// How a hoisted local is kept between steps: a `Result` has no default, so it is kept in an

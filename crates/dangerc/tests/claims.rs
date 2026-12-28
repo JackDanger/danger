@@ -912,3 +912,15 @@ fn what_is_settled_past_a_panic_holds_when_the_process_goes_on() {
     }
     assert!(settled >= 10 && open >= 10 && would_break >= 3, "{settled} {open} {would_break}");
 }
+
+#[test]
+fn a_long_array_lives_across_steps() {
+    let p = Project::new("long");
+    let source = "const N: usize = 40;\nshared x: u8 = 0;\nproc p[i in 0..2] {\n    let mut s: [bool; 40] = [false; 40];\n    let mut t: [[u8; N]; 2] = [[0; N]; 2];\n    let mut u: ([u8; 33], u8) = ([0; 33], 0);\n    let v = fetch x += 1;\n    s[39] = true;\n    t[1][v as usize] = 7;\n    u.0[32] = v;\n    store x = 5;\n    assert!(s[39] && t[1][v as usize] == 7 && u.0[32] == v);\n}\ninvariant kept: forall k in 0..2 { !p[k].done() || p[k].s[39] };\ninvariant fresh: forall k in 0..2 { p[k].t[0][39] == 0 };\n";
+    for args in [&["check"][..], &["check", "--fine"]] {
+        let run = p.run(source, args);
+        assert_eq!(run.code, 0, "{args:?}: {}", run.text);
+    }
+    let run = p.run(&source.replace("!p[k].done() || p[k].s[39]", "!p[k].s[39]"), &["check"]);
+    assert_eq!(run.code, 1, "{}", run.text);
+}
