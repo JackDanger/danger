@@ -77,7 +77,7 @@ struct Ruling {
 pub(super) fn decide<'j>(job: &Job<'j>, goals: &[Goal<'j>], offsets: &[String], guard: Instant) -> Result<Vec<Decided<'j>>, Halt> {
     let Job { program, selected, .. } = *job;
     let mut terms = Terms::default();
-    let setup = Setup { program, selected, unlimited: false, pinned: &[], offsets, witnesses: false, asked: &[], most: None, facts: Vec::new() };
+    let setup = Setup { program, selected, unlimited: false, pinned: &[], offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new() };
     let Ok(system) = steps::build(&setup, &mut terms) else { return Ok(Vec::new()) };
     let params: Set = system.params.iter().map(|(_, t, _)| *t).collect();
     let questions: Vec<Question> = goals.iter().enumerate().filter_map(|(place, goal)| question(&system, &mut terms, &params, place, goal)).collect();

@@ -226,7 +226,8 @@ fairness for the count: if another process can go round a loop meanwhile, no `K`
 line of a trace, as with `--fine`: an access of shared state, a `lock`, an unlock, a `send`, a `receive` or a
 `start`, and one for each process to come to its first of these. `danger check` uses these small steps for the
 whole file, so that no other claim changes the count, and names the most that a run needs. `K` is made of
-literals, `param`s and `const`s. `danger prove` does not prove it yet.
+literals, `param`s and `const`s. `danger prove` proves it for runs of every length: see
+[Bounds on steps](formal-induction.md#bounds-on-steps).
 
 **Fairness**
 

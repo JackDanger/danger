@@ -243,9 +243,11 @@ Where one does not hold yet, the gap is a request below.
   what a protocol's performance shape needs. Today it has to be split into linear invariants by
   hand, because z3 gives up on the nonlinear amortized lemma. Done when a budget form proves
   amortized bounds over `aux` counters, ideally without the "until the first overflow" scope.
-- **Prove a bounded response.** `danger check` decides `P leads_to Q within K`, and `danger prove` leaves
-  it out. With a counter of the steps since the oldest `P` that no `Q` has met, it is the invariant
-  that the counter stays at `K` or below, so an induction can prove it. Done when `danger prove` settles one.
+- **Prove more bounds on steps.** `danger prove` settles `P leads_to Q within K` for single processes and
+  small sets that share memory (`formal/control/response.rs`). Of random programs with a bound it proves about
+  a third (`tests/soundness.rs`): long loops beside locks run out of work, since each combination of
+  places gets its own guesses. Mailboxes, weak reads and sets of any size are declined. Done when `K` may grow
+  with a `param`, such as `within 3 * N`.
 - **Prove `property` claims.** `danger prove` leaves every `property` (`eventually`, `~>`) to
   the explorer, so a protocol's liveness (SharedMergeTree `part_lifecycle.dg`: `retired`,
   `debts_drain`, `blobs_freed`) holds only at the model's size. Done when one with weak fairness

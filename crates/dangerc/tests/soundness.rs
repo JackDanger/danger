@@ -85,6 +85,50 @@ fn proofs_hold_in_the_checker() {
     }
 }
 
+/// The checker counts the most steps that a run needs. A proof with one less is false, whichever
+/// of the two miscounts.
+#[test]
+fn a_bound_on_steps_is_never_proved_one_too_low() {
+    start::needs_z3();
+    let dir = std::env::temp_dir().join(format!("danger_bounds_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let path = dir.join("random.dg");
+    let wanted = setting("DANGER_SOUNDNESS_BOUNDS", 4);
+    let first = setting("DANGER_SOUNDNESS_SEED", 1);
+    let (mut proved, mut tight, mut tried) = (0, 0, 0);
+    for seed in first..first + 40 * wanted {
+        if proved >= wanted {
+            break;
+        }
+        let source = Program::random(&mut Rng::new(seed), true).source();
+        let plain: String = source.lines().filter(|l| !l.starts_with("invariant ")).map(|l| format!("{l}\n")).collect();
+        let done = if source.contains("proc p0[") { "p0[0].done()" } else { "p0.done()" };
+        let form = ["eventually DONE", "x != 0 leads_to DONE", "always eventually DONE"][seed as usize % 3].replace("DONE", done);
+        let says = |most: usize, command: &str| {
+            std::fs::write(&path, format!("{plain}property soon: {form} within {most};\n")).unwrap();
+            let out = start::prover().arg(command).arg(&path).output().unwrap();
+            format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+        };
+        let report = says(60, "check");
+        let Some(most) = report.split("liveness `soon` holds within ").nth(1).and_then(|r| r.split(' ').next()?.parse::<usize>().ok()) else { continue };
+        if most == 0 {
+            continue;
+        }
+        tried += 1;
+        let holds = |report: &str| report.contains("`soon`: proved");
+        let short = says(most - 1, "prove");
+        assert!(!holds(&short), "seed {seed}: proved with {}, and a run takes {most}\n{short}\n{plain}{form}", most - 1);
+        tight += u64::from(holds(&says(most, "prove")));
+        proved = tight;
+    }
+    println!("{tight} of {tried} bounds proved at the most that a run takes");
+    assert!(proved >= wanted.min(2), "too few to mean anything: {proved} of {tried}");
+    for name in ["random.dg", "Cargo.toml"] {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+}
+
 /// Without this the proofs would be held against the wrong meaning of a network.
 #[test]
 fn message_runs_agree_with_the_checker() {

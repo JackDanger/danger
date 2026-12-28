@@ -13,7 +13,7 @@ use super::clause::general::{general, Reach, Set};
 use super::{beside, clause, package, sorted, write, Block, Book, ByClaim, Fact, Seeds};
 use super::super::solver::scale;
 use crate::cli::brief;
-use crate::ast::{Only, Program};
+use crate::ast::{Only, Program, Temporal};
 use crate::cli::quoted;
 use crate::formal::{claims, translation_val, unbounded, Finding, Severity};
 
@@ -152,16 +152,18 @@ fn rests(program: &Program, variants: &[String], findings: &[Finding]) -> Rest {
         }
         all.add(claim);
     }
-    let declared = program.invariants.iter().chain(&program.transitions).map(|c| &c.name);
+    let bounded = bounded(program);
+    let declared = program.invariants.iter().chain(&program.transitions).map(|c| c.name.as_str()).chain(bounded.iter().copied());
+    let missing = |claim| if bounded.contains(&claim) { "no proof shows that it comes within its steps" } else { "nothing proves it" };
     let open = declared.filter(|c| all.outcome(c) >= Outcome::Undecided).map(|claim| Open {
-        claim: claim.clone(),
+        claim: claim.to_owned(),
         given: on.get(claim).into_iter().flatten().filter(|g| all.settled(g).is_none()).cloned().collect(),
-        why: all.telling(claim).map_or_else(|| "nothing proves it".to_owned(), |c| c.reason.clone()),
+        why: all.telling(claim).map_or_else(|| missing(claim).to_owned(), |c| c.reason.clone()),
     });
     let open = open.collect();
     let proves = |kind| matches!(kind, Kind::Invariant | Kind::Transition);
     let accepted = |id: &str| program.acceptances.iter().any(|a| a.claim == id);
-    let others = crate::claims::declared(program, None).into_iter().filter(|c| !proves(c.kind) && !accepted(&c.id));
+    let others = crate::claims::declared(program, None).into_iter().filter(|c| !proves(c.kind) && !bounded.contains(&c.id.as_str()) && !accepted(&c.id));
     let not_checked = others.filter(|c| all.outcome(&c.id) == Outcome::Undecided).map(|c| c.id).collect();
     Rest { on, open, not_checked }
 }
@@ -240,8 +242,8 @@ fn decide(request: &Request, module: &str, program: &Program) -> Result<Answer, 
     let file = beside(&request.file);
     let book = Book::load(&request.file);
     let goals = stated(program);
-    if goals.is_empty() {
-        return Err(format!("{} declares no invariant, lemma or transition to prove", request.file.display()));
+    if goals.is_empty() && bounded(program).is_empty() {
+        return Err(format!("{} declares no invariant, lemma, transition or bound on steps to prove", request.file.display()));
     }
     let asks = |tokens: &crate::ast::Tokens| !crate::messages::asked(tokens).is_empty();
     if let Some(fact) = request.tries.iter().find(|f| asks(&f.expr)).filter(|_| !crate::messages::claims(program).into_iter().any(asks)) {
@@ -388,6 +390,11 @@ fn checked(request: &Request, job: &Job<'_>, book: Option<&Book>) -> Answer {
     Answer { code: SETTLED, headline: format!("{} is current", file.display()), findings: report.findings, saved: Some("current"), open, not_checked, ..Answer::default() }
 }
 
+/// Each `property` that bounds its steps.
+fn bounded(program: &Program) -> Vec<&str> {
+    program.properties.iter().filter(|p| matches!(p.formula, Temporal::Within { .. })).map(|p| p.name.as_str()).collect()
+}
+
 /// Says whether `findings`, which prove every claim, also settle it.
 fn concluded(request: &Request, out: &mut Answer, program: &Program, findings: Vec<Finding>) {
     Rest { open: out.open, not_checked: out.not_checked, .. } = rests(program, &request.variants, &findings);
@@ -398,7 +405,8 @@ fn concluded(request: &Request, out: &mut Answer, program: &Program, findings: V
         out.headline = format!("every {} is proved", if out.not_checked.is_empty() { "claim" } else { some });
     } else {
         out.code = UNDECIDED;
-        out.headline = "every claim has a proof, but not every claim is settled".into();
+        let proved = out.open.iter().all(|o| !o.given.is_empty());
+        out.headline = if proved { "every claim has a proof, but not every claim is settled" } else { "not every claim is proved" }.into();
     }
     if out.open.is_empty() && out.not_checked.is_empty() {
         return;
@@ -616,7 +624,7 @@ impl Answer {
         }
         if !self.not_checked.is_empty() {
             let all: Vec<String> = self.not_checked.iter().map(|c| format!("`{c}`")).collect();
-            out.push_str(&format!("not checked: {}, since this command answers only for invariants, lemmas and transitions\n", all.join(", ")));
+            out.push_str(&format!("not checked: {}, since this command answers only for invariants, lemmas, transitions and bounds on steps\n", all.join(", ")));
         }
         if let Some(Offer { fact, holds }) = &self.offer {
             let worth = if *holds { "it holds, but does not complete the proof" } else { "no run tried contradicts it, but it is not proved" };

@@ -1065,6 +1065,23 @@ property ends: eventually (a.done() && b.done()) within 6;
     // A name of its own stays one.
     let named = source.replace("got", "within");
     assert_eq!(project.run(&named.replace("a.done() within LONG", "within >= 1"), &["check"]).code, 0);
-    let proved = project.run(&format!("{source}invariant told: got <= 2;\n"), &["prove"]);
-    assert!(proved.text.contains("`told`") && proved.text.contains("not checked: `quick`, `ends`, since"), "{}", proved.text);
+    // The proof counts the same steps, also of a program that claims nothing else.
+    for claim in ["", "invariant told: got <= 2;\n"] {
+        let proved = project.run(&format!("{source}{claim}"), &["prove"]);
+        assert!(proved.code == 0 && proved.text.contains("`quick`: proved") && proved.text.contains("`ends`: proved"), "{}", proved.text);
+        assert!(proved.text.contains("every claim is proved"), "{}", proved.text);
+        let short = project.run(&format!("{}{claim}", source.replace("= 4", "= 3").replace("within 6", "within 5")), &["prove"]);
+        assert!(short.code == 2 && short.text.contains("open: `quick`, no proof shows") && short.text.contains("open: `ends`, no proof shows"), "{}", short.text);
+    }
+}
+
+/// A process is done once its last step is over, and with small steps a release is one.
+#[test]
+fn a_release_is_the_last_step_of_a_process() {
+    let project = Project::new("last-release");
+    let source = "shared m: Mutex<u32> = 0;\nproc q { lock g = m { *g = 1; } }\nproperty ends: eventually q.done() within 3;\n";
+    for command in ["check", "prove"] {
+        assert_eq!(project.run(source, &[command]).code, 0, "{command}");
+        assert_ne!(project.run(&source.replace("within 3", "within 2"), &[command]).code, 0, "{command}");
+    }
 }

@@ -351,6 +351,8 @@ pub struct System<'a> {
     pub bounds: Vec<String>,
     /// How many of `shape` are the model's constraints on its params.
     pub stated: usize,
+    /// The limit of a promise whose steps are counted, if it is a number.
+    pub limit: Option<u64>,
     /// Predicates that only the explorer judges, but whose evaluation must not fail either.
     pub watched: Vec<(String, Tokens)>,
     /// Declarations that only the explorer evaluates.
@@ -379,6 +381,10 @@ pub fn tally(name: &str) -> String {
     format!("__added_{name}")
 }
 
+/// The word that counts the steps since the oldest request without an answer, from one. It is zero
+/// while nothing waits.
+pub const LATE: &str = "__late";
+
 pub struct Setup<'a> {
     pub program: &'a Program,
     pub selected: &'a [String],
@@ -393,6 +399,8 @@ pub struct Setup<'a> {
     pub asked: &'a [&'a [Token]],
     /// Assume at most this many processes in each set of symbolic size.
     pub most: Option<u64>,
+    /// The promise whose steps to count.
+    pub promise: Option<&'a super::response::Promise>,
     /// Saved or suggested facts, which may count messages in ways that no claim does.
     pub facts: Vec<&'a Tokens>,
 }
@@ -603,6 +611,16 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
     }
     witnesses.begin(&world, terms, &mut init);
     witnesses.assemble(&world, terms, &mut init)?;
+    let mut limit = None;
+    if let Some(promise) = setup.promise {
+        let other = [!program.fine, !world.weak.is_empty(), !program.recoveries.is_empty(), program.procs.iter().any(|p| p.mailbox.is_some()), world.procs.iter().any(|p| p.symbolic)];
+        if other.contains(&true) {
+            return refuse(promise.line, "a bound on steps, except between single processes and sets of a fixed size that share memory in one order");
+        }
+        limit = promise.limit(&world, terms, &init)?;
+        let late = promise.late(&world, terms, &init, None)?;
+        init.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
+    }
     let state = arbitrary(program, &world, terms, &types, &tallied, &init)?;
     shape.extend(witnesses.counted(&world, terms, &state));
     for slot in &state.slots {
@@ -630,6 +648,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
                     tallied: &tallied,
                     witnesses: &witnesses,
                     index_var,
+                    promise: setup.promise,
                     slot,
                 };
                 let (step, stop) = run.transition(terms, &state, from)?;
@@ -668,6 +687,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>) -
         assumed,
         stated,
         bounds,
+        limit,
         watched: watched(program),
         unread: unread(program),
         indexes,
@@ -1325,6 +1345,7 @@ struct Run<'r, 'a> {
     tallied: &'r [String],
     witnesses: &'r Witnesses,
     index_var: Option<&'r String>,
+    promise: Option<&'r super::response::Promise>,
     slot: usize,
 }
 
@@ -1445,6 +1466,10 @@ impl Run<'_, '_> {
         let stop = Stop { slot: self.slot, from, here: base.clone(), enabled, locked, facts: e.facts.clone(), sites: e.sites.clone(), drawn: e.drawn };
         let Some((guard, mut next)) = merged else { return Ok((None, stop)) };
         self.witnesses.step(self.world, e.terms, state, &mut next, self.slot, from, self.takes(from).as_deref());
+        if let (Some(promise), Val::Int { t: before, .. }) = (self.promise, state.globals.get(LATE).unwrap_or(&Val::Unit)) {
+            let late = promise.late(self.world, e.terms, &next, Some(*before))?;
+            next.globals.insert(LATE.to_owned(), Val::Int { signed: false, t: late });
+        }
         let moved = next.slots.iter().zip(&state.slots).any(|(a, b)| self.fixed(a) != self.fixed(b));
         if moved {
             return refuse(location.line, "a write to the process index");

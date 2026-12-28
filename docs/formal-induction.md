@@ -339,6 +339,19 @@ Several claims are proved together, and may rest on each other. If that takes to
 much, each gets an equal part of the work. A claim that needs no helper fact is
 proved again beside each later one, which may rest on it.
 
+### Bounds on steps
+
+`property retired: released leads_to retired within K;` and `eventually P within K` become an invariant. The
+proof adds a word that counts the steps since the oldest request without an answer, and shows that it stays at
+`K` or below and that some process can step while it runs. No fairness is assumed. The steps are those of
+`--fine`, so the least `K` that proves is the one that `danger check` counts.
+
+The bound needs facts about where all processes are together. The prover reads them off small runs: the
+combinations of places that none reaches, and at each other one the most steps that any took to come there, also by
+the value of a word that takes few. It declines a set of more than a few processes or of any size, a mailbox, a
+read weaker than `seqcst`, a `recovery`, and predicates that can panic. `danger prove` then lists the
+property as open.
+
 ### Messages
 
 The engine follows sends and receives in mailboxes of every kind, and in machines. For each kind of

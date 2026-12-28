@@ -16,6 +16,7 @@ mod pump;
 mod relevance;
 mod rows;
 mod states;
+mod timed;
 mod walk;
 
 pub use ask::parts;
@@ -60,6 +61,8 @@ const BUILT: u64 = 10;
 const CELLS: u64 = 4;
 /// How far the walks go that a cheap first attempt and a search take.
 const FEW: usize = 24_000;
+/// The places of a fact by which the states that may contradict it are looked up.
+const LOOKED_UP: usize = 2;
 const MANY: usize = 60_000;
 /// The values of a word that tells cases apart. A word that takes more counts something.
 const KINDS: usize = 6;
@@ -401,6 +404,9 @@ pub enum Source {
     Measured { all: bool },
     /// These.
     Given(Vec<Fact>),
+    /// These, plain ones, and how late every place is, for a claim that counts steps. It also needs that
+    /// some process can step while the count runs.
+    Timed(Vec<Fact>),
     /// These, plain ones, and what the witnesses in the system say. The attempt also decides the
     /// claims that every program makes, for at most this many processes in each set.
     Witnessed(Vec<Fact>, Option<u64>),
@@ -569,6 +575,22 @@ impl Search<'_, '_> {
                 pool
             }
             Source::Given(facts) => facts.clone(),
+            Source::Timed(facts) => {
+                let mut pool = plain::guesses(&mut self.terms, system, true);
+                pool.extend(builtin::exclusion(system));
+                self.walk(FEW, &mut failures)?;
+                #[cfg(test)]
+                if super::is_blind() {
+                    failures.clear();
+                }
+                if failures.keys().any(|g| !self.goals[*g].helper) {
+                    return Ok(Outcome { failures, helpers: Vec::new(), open: BTreeSet::new(), facts: None, builtins: Vec::new() });
+                }
+                pool.extend(self.timed(system.limit)?);
+                self.unrefuted(&mut pool)?;
+                pool.extend(facts.iter().filter(|f| builtin::fits(system, f)).cloned());
+                pool
+            }
             Source::Witnessed(facts, _) => {
                 let mail = !system.world.mail.families.is_empty();
                 let mut pool = plain::guesses(&mut self.terms, system, mail);
@@ -635,6 +657,11 @@ impl Search<'_, '_> {
             round += 1;
         }
         let alive = standing(&alive, &covers);
+        if matches!(plan.source, Source::Timed(_)) && !failures.keys().any(|g| !self.goals[*g].helper) && !self.moves(&builtin::Known { pool: &pool, alive: &alive, proving: &proving })? {
+            let last = self.goals.len() - 1;
+            let reason = "nothing shows that some process can step before the answer".to_owned();
+            failures.insert(last, Failure { round, real: false, reached: false, reason, example: None, values: Vec::new(), movers: Vec::new(), stuck: None });
+        }
         let builtins = if matches!(plan.source, Source::Witnessed(..)) { self.builtins(&start, &cases, &pool, &alive, &proving, overflow)? } else { Vec::new() };
         let open = if builtins.is_empty() {
             self.open(&start, &cases, &alive, &proving)?
@@ -1569,7 +1596,8 @@ impl Search<'_, '_> {
         let mut kept = 0;
         let cells: Vec<T> = (0..CELLS).map(|k| self.terms.bv(64, k)).collect();
         pool.retain(|g| {
-            let (places, rest): (Vec<Atom>, Vec<Atom>) = g.any.iter().cloned().partition(|a| matches!(a, Atom::Here(_, _, false)));
+            let (mut places, mut rest): (Vec<Atom>, Vec<Atom>) = g.any.iter().cloned().partition(|a| matches!(a, Atom::Here(_, _, false)));
+            rest.extend(places.drain(LOOKED_UP.min(places.len())..));
             let bare = Fact { any: rest, ..g.clone() };
             let Some(all) = instances(&mut self.terms, system, (&now, &system.state), &bare, &cells, &self.generic) else { return false };
             if all.iter().all(|t| self.terms.as_bool(*t) == Some(true)) {

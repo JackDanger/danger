@@ -87,7 +87,7 @@ fn whos(system: &System<'_>) -> Vec<(usize, Who)> {
     system.state.slots.iter().map(|s| s.set).enumerate().map(who).filter(|w| seen.insert(*w)).collect()
 }
 
-fn places(system: &System<'_>, set: usize) -> Vec<u64> {
+pub(super) fn places(system: &System<'_>, set: usize) -> Vec<u64> {
     let boundary = system.locations[set].iter().enumerate().filter(|(_, l)| l.boundary).map(|(k, _)| k as u64);
     boundary.chain([system.world.procs[set].done]).collect()
 }
@@ -351,10 +351,10 @@ pub(super) fn telling(system: &System<'_>, guess: &Fact, overflow: Overflow) -> 
 }
 
 /// What the finished induction says of a state.
-struct Known<'k> {
-    pool: &'k [Fact],
-    alive: &'k [bool],
-    proving: &'k [bool],
+pub(super) struct Known<'k> {
+    pub(super) pool: &'k [Fact],
+    pub(super) alive: &'k [bool],
+    pub(super) proving: &'k [bool],
 }
 
 /// The places where a process waits for a message with nothing else to do.
@@ -448,7 +448,7 @@ impl Search<'_, '_> {
     }
 
     /// Everything proved of `state`, with the claims' quantifiers read at the indexes in `roots`.
-    fn holds(&mut self, state: &State, known: &Known<'_>, roots: &[T]) -> Result<Vec<T>, Halt> {
+    pub(super) fn holds(&mut self, state: &State, known: &Known<'_>, roots: &[T]) -> Result<Vec<T>, Halt> {
         let system = self.system;
         let mut out = system.shape.clone();
         let now = view(&self.terms, state);

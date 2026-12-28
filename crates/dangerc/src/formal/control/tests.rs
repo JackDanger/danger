@@ -1981,7 +1981,7 @@ fn a_call_with_literals_folds_to_its_value() {
         let source = format!("{functions}\nshared x: u64 = 0; shared y: u64 = 0;\nproc p {{ let v = load x; store y = {call}; }}\ninvariant any: true;");
         let program = model(&source);
         let mut terms = super::term::Terms::default();
-        let setup = super::steps::Setup { program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, asked: &[], most: None, facts: Vec::new() };
+        let setup = super::steps::Setup { program: &program, selected: &[], unlimited: false, pinned: &[], offsets: &[], witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new() };
         let system = super::steps::build(&setup, &mut terms).unwrap_or_else(|e| panic!("{call}: {}", e.what));
         let before = &system.state.globals["y"];
         let stored = system.transitions.iter().map(|t| &t.next.globals["y"]).find(|y| format!("{y:?}") != format!("{before:?}"));

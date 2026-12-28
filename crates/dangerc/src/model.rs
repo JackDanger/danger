@@ -362,7 +362,7 @@ fn process(audit: bool, proc: &Proc, info: &ProcInfo, symbols: &Symbols, remembe
     }
 
     writeln!(out, "impl __{n}Locals {{").unwrap();
-    out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE }\n");
+    out.push_str("    pub fn done(&self) -> bool { self.pc == __DONE && self.__pending.is_empty() }\n");
     writeln!(out, "    pub fn started(&self) -> bool {{ self.pc != {entry} }}").unwrap();
     out.push_str("    pub fn panicked(&self) -> bool { false }\n");
 

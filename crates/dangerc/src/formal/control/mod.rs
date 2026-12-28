@@ -11,6 +11,7 @@ mod facts;
 mod infer;
 mod mail;
 mod pure;
+mod response;
 mod saved;
 mod sets;
 mod sizes;
@@ -107,6 +108,8 @@ pub(super) fn settle(
         (scalar, false)
     };
     join(program, &mut findings, beside::settle(&mut all, job.seeds));
+    let told = response::settle(&job, &findings);
+    findings.extend(told);
     let problems = book.iter().flat_map(|b| &b.problems);
     findings.extend(problems.map(|(line, why)| {
         let file = saved::beside(path);
@@ -427,6 +430,8 @@ struct Attempts<'t, 'j> {
     unlimited: bool,
     /// Counts of the processes at each place, for facts that a claim does not lead to.
     counts: Vec<crate::ast::Tokens>,
+    /// The promise whose steps are counted.
+    promise: Option<response::Promise>,
 }
 
 impl<'t, 'j> Attempts<'t, 'j> {
@@ -451,7 +456,13 @@ impl<'t, 'j> Attempts<'t, 'j> {
             place += 1;
             !decided.iter().any(|d| d.place + 1 == place)
         });
-        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new() })
+        Ok(Attempts { job, goals, decided: Arc::new(decided), offsets, guard, left: job.budget, pins, refuted: BTreeMap::new(), helpers: Vec::new(), unlimited: false, counts: Vec::new(), promise: None })
+    }
+
+    /// The same, with these goals and with the steps of `promise` counted.
+    fn promised(&self, goals: Vec<Goal<'j>>, promise: &response::Promise) -> Attempts<'t, 'j> {
+        let (counts, promise) = (self.counts.clone(), Some(promise.clone()));
+        Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: self.helpers.clone(), counts, promise, ..*self }
     }
 
     /// What the claims and `seeds` say.
@@ -480,10 +491,10 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// All that the outcome of an attempt depends on, apart from the programs that make it.
     fn worded(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> String {
         // Every field by name, so that a new one has to be thought of here.
-        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts } = self;
+        let Attempts { job, goals, decided, offsets, guard: _, left: _, pins: _, refuted, helpers: _, unlimited, counts, promise } = self;
         let Job { module: _, path: _, program, selected, budget: _, seeds: _, reduce, search: _, most: _, model: _ } = job;
         let lemmas: Vec<&Goal<'_>> = decided.iter().filter(|d| d.whole && d.goal.lemma).map(|d| &d.goal).collect();
-        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
+        format!("{program:?}\n{selected:?}\n{reduce:?}\n{goals:?}\n{lemmas:?}\n{offsets:?}\n{refuted:?}\n{unlimited}\n{counts:?}\n{promise:?}\n{pinned:?}\n{plan:?}\n{overflow:?}\n{seeds:?}\n{}", meter.left())
     }
 
     fn anew(&self, pinned: &[String], plan: &Plan, overflow: Overflow, seeds: Option<&Seeds>, meter: &Meter) -> Result<Tried, Halt> {
@@ -491,7 +502,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let mut terms = Terms::default();
         let (witnesses, most) = if let Source::Witnessed(_, most) = plan.source { (true, most) } else { (false, None) };
         let asked = self.asked(seeds);
-        let mut system = steps::build(&Setup { program, selected, unlimited: self.unlimited, pinned, offsets: &self.offsets, witnesses, asked: &asked, facts: worded(program, seeds), most }, &mut terms)?;
+        let mut system = steps::build(&Setup { program, selected, unlimited: self.unlimited, pinned, offsets: &self.offsets, witnesses, promise: self.promise.as_ref(), asked: &asked, facts: worded(program, seeds), most }, &mut terms)?;
         let limited = system.stated > 0;
         if self.unlimited {
             system.shape.drain(..system.stated);
@@ -618,7 +629,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     /// part of a merged fact stands on its own.
     fn adapted(&self, seeds: &Seeds) -> Option<Seeds> {
         let Job { program, selected, .. } = *self.job;
-        let system = steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &self.offsets, witnesses: false, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default()).ok()?;
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned: &[], offsets: &self.offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default()).ok()?;
         let places = system.world.procs.iter().map(|p| (p.name.clone(), p.places.iter().filter(|p| p.label.is_none()).map(|p| p.statement.clone()).collect()));
         let followed = seeds.follow(&places.collect());
         let split = followed.as_ref().unwrap_or(seeds).split();
@@ -662,7 +673,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         let started = seeds.map_or(&[][..], |s| &s.facts);
         let mut terms = Terms::default();
         let asked = self.asked(seeds);
-        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, asked: &asked, facts: worded(program, seeds), most: None }, &mut terms)?;
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, promise: None, asked: &asked, facts: worded(program, seeds), most: None }, &mut terms)?;
         let (goals, places) = posed(program, &self.goals, &system, &mut terms, seeds);
         let suggested: Vec<usize> = started.iter().zip(&places).filter(|(f, _)| f.tried).filter_map(|(_, p)| p.as_ref().ok().copied()).collect();
         let stuck = |g: usize| tried.failed.get(&g).filter(|f| !f.real && f.stuck.is_some()).map(|f| (f.round, g));
@@ -715,7 +726,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
         if program.procs.iter().any(|p| p.mailbox.is_some()) {
             return Ok(None);
         }
-        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default())?;
+        let system = steps::build(&Setup { program, selected, unlimited: false, pinned, offsets: &self.offsets, witnesses: false, promise: None, asked: &[], most: None, facts: Vec::new() }, &mut Terms::default())?;
         let counts: Vec<crate::ast::Tokens> = saved::written::counts(&system).iter().take(COUNTED).filter_map(|t| Fact::parse(t).ok()).map(|f| f.expr).collect();
         let sources = [(counts, false), (Vec::new(), true)];
         for (counts, all) in sources {
@@ -829,7 +840,7 @@ impl<'t, 'j> Attempts<'t, 'j> {
     fn beside<'p>(&self, carried: &[Goal<'j>], next: &[Goal<'j>], attempts: &[(&'p [String], Plan)], seeds: Option<&Seeds>) -> VecDeque<Result<(Best<'p>, u64), Halt>> {
         let alone = |goal: Goal<'j>| {
             let goals = carried.iter().copied().chain([goal]).collect();
-            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), ..*self };
+            let mut own = Attempts { goals, decided: self.decided.clone(), offsets: self.offsets.clone(), pins: self.pins.clone(), refuted: BTreeMap::new(), helpers: Vec::new(), counts: self.counts.clone(), promise: None, ..*self };
             own.first(attempts, seeds).map(|(best, _)| (best, own.left))
         };
         if let [goal] = next {
@@ -1054,13 +1065,18 @@ fn entire(job: &Job<'_>) -> Result<Report, Halt> {
             all.helpers.clear();
         }
         join(job.program, &mut report.findings, beside::settle(&mut all, kept.as_ref().or(job.seeds)));
+        let told = response::settle(job, &report.findings);
+        report.findings.extend(told);
     }
     Ok(report)
 }
 
-/// What is proved of the claims that every program makes when another engine proves the declared ones.
+/// What is proved of the claims that every program makes, and of each bound on steps, when another
+/// engine proves the declared ones.
 fn alongside(job: &Job<'_>) -> Vec<Finding> {
-    Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None))
+    let mut findings = Attempts::new(job).map_or_else(|_| Vec::new(), |mut all| beside::settle(&mut all, None));
+    findings.extend(response::settle(job, &findings));
+    findings
 }
 
 /// Proves the declared claims: at once those that read only params, and the others by induction.
