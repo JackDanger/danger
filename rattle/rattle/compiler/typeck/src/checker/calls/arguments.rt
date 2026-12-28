@@ -393,6 +393,12 @@ impl<'src> Checker<'src> {
         {
             return (changed_callee, changed_param, changed_result, parameters);
         }
+        if index == 0
+            && let Some((changed_callee, changed_param, changed_result)) =
+                self.box_from_unsize(span, callee, self.cx.ty(value), ty)
+        {
+            return (changed_callee, changed_param, changed_result, parameters);
+        }
         if ((index == 0 && self.cx.types(parameters).len() == 1)
             || (index == 1 && self.cx.types(parameters).len() == 2))
             && matches!(self.cx.head(ty), Head::Reference(_))
@@ -433,8 +439,9 @@ impl<'src> Checker<'src> {
         }
         if index == 0
             && matches!(self.cx.head(ty), Head::Reference(_))
-            && let Some((Access::Shared, pointee)) = self.cx.as_reference(self.cx.ty(value))
-            && self.lang_of(pointee) == Some(LangItem::RefDyn)
+            && let Some((access, pointee)) = self.cx.as_reference(self.cx.ty(value))
+            && ((access == Access::Shared && self.lang_of(pointee) == Some(LangItem::RefDyn))
+                || (access == Access::Pinned && self.lang_of(pointee) == Some(LangItem::BoxDyn)))
             && let Some((changed_callee, changed_param)) =
                 self.path_through_dyn(span, callee, pointee)
         {
@@ -1148,6 +1155,55 @@ impl<'src> Checker<'src> {
         let item = self.cx.item(id);
         matches!(item.name(), "into_raw" | "from_raw")
             && item.path().as_str().starts_with("alloc::boxed::")
+    }
+
+    fn box_from_unsize(
+        &mut self,
+        span: Span,
+        callee: Callee,
+        given: Ty,
+        expected_param: Ty,
+    ) -> Option<(Callee, Ty, Ty)>
+        requires { HasCallee self.old.cx callee × HasTy self.old.cx given × HasTy self.old.cx expected_param }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfSome result (λ it. HasCallee self.new.cx it.0 × HasTy self.new.cx it.1 × HasTy self.new.cx it.2)
+        }
+    {
+        let Callee::Item(id, _) = callee else {
+            return None;
+        };
+        if self.cx.item(id).path().as_str() != "core::convert::From::from" {
+            return None;
+        }
+        self.head(expected_param);
+        if self.lang_of(expected_param) != Some(LangItem::BoxDyn) {
+            return None;
+        }
+        let box_id = ItemId::root("alloc").child("boxed").child("Box");
+        let global_id = ItemId::root("alloc").child("alloc").child("Global");
+        let allocator_trait = ItemId::root("core")
+            .child("alloc")
+            .child("allocator")
+            .child("Allocator");
+        let from_trait = ItemId::root("core").child("convert").child("From");
+        self.cx.items().find_known(box_id)?;
+        self.cx.items().find_known(global_id)?;
+        self.cx.items().find_known(allocator_trait)?;
+        self.cx.items().find_known(from_trait)?;
+        self.head(given);
+        if self.lang_of(given) == Some(LangItem::BoxDyn)
+            || self.cx.head(given) == Head::Named(box_id)
+            || matches!(self.cx.head(given), Head::Unknown(_))
+        {
+            return None;
+        }
+        let global_ty = self.cx.make(Head::Named(global_id), &[], &[]);
+        let alloc_witness = self.require_trait(span, allocator_trait, &[global_ty]);
+        let box_r = self.cx.make(Head::Named(box_id), &[], &[given, global_ty, alloc_witness]);
+        let witness = self.require_trait(span, from_trait, &[box_r, given]);
+        let run = self.cx.add_types(&[box_r, given, witness]);
+        Some((Callee::Item(id, run), given, box_r))
     }
 
     fn box_into_raw_wide(
