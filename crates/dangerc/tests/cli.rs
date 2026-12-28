@@ -2631,7 +2631,6 @@ exec "$real_cargo" "$@"
     fs::set_permissions(p.0.join("tools/cargo"), fs::Permissions::from_mode(0o755)).unwrap();
     let mut paths = vec![p.0.join("tools")];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    // Cargo is needed only to say what is wrong with a checker.
     let run = |command: &str, cargo: &str| {
         let log = p.0.join("calls");
         fs::write(&log, "").unwrap();
@@ -2660,13 +2659,12 @@ exec "$real_cargo" "$@"
         "src/in/count.dg",
         &format!("fn invalid() -> usize {{ false }}\n{counter}"),
     );
-    let failure = run("check", "build\n");
+    let failure = run("check", "");
     assert_eq!(failure.status.code(), Some(4), "{failure:?}");
     let json = String::from_utf8(failure.stdout).unwrap();
     assert!(
         json.contains(r#""passed":1,"failed":1,"complete":false"#)
-            && json.contains("could not compile the checker")
-            && json.contains("count.dg"),
+            && json.contains("src/in/count.dg:1: mismatched types"),
         "{json}"
     );
     p.file("src/in/count.dg", counter);
