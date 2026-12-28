@@ -27,9 +27,9 @@ frame aborts.
 - **Only the LLVM back end unwinds.** `rattle`, `rattle-o3`, `danger fast`
   and `--verdict` refuse a program with the setting.
 - **A program that links native libraries** cannot unwind yet.
-- **The payload of `panic!("text")` is a `String`,** where Rust's is a
-  `&'static str` when the text has no arguments. Code that tries both
-  types works. Code that tries only `&str` gets `None`.
+- **The payload is Rust's,** a `&'static str` when the text has no
+  arguments and else a `String`. A panic of the library's core, such as
+  `unwrap()` on `None` or an overflow, still carries `()`.
 - **Without the setting,** Danger warns when the workspace's own code calls
   `catch_unwind` or looks at the result of a thread's `join`. It does not
   report dependencies, so check for it if you use a server framework that
