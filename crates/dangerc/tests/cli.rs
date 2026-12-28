@@ -595,6 +595,20 @@ fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
     );
 }
 
+/// Its native source is generated, so the refusal has to survive that step.
+#[test]
+fn a_model_that_asks_for_unwinding_is_refused_where_a_panic_aborts() {
+    let p = Project::new("asks_to_unwind");
+    p.file(
+        "caught.dg",
+        "#![panic(unwind)]\nshared x: u8 = 0;\nproc p { let caught: bool = std::panic::catch_unwind(|| panic!(\"on purpose\")).is_err(); if caught { store x = 1; } }\n",
+    );
+    for backend in ["rattle", "rattle-o3"] {
+        let said = error(p.run(&["build", "caught.dg", "--backend", backend, "--unproved"]));
+        assert!(said.contains("asks for unwinding") && said.contains("Use --backend llvm"), "{said}");
+    }
+}
+
 #[test]
 fn like_named_sources_have_independent_generated_crates_and_executables() {
     let p = Project::new("parallel");

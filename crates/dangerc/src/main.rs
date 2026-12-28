@@ -433,14 +433,17 @@ impl Source {
     }
 
     /// Write a standalone crate with both the native and model builds.
-    fn generate(&self, model: Option<&str>) -> Result<bool, String> {
+    fn generate(&self, model: Option<&str>, backend: Backend) -> Result<bool, String> {
         let generated = self.lower(model, true)?;
         let src = self.crate_dir.join("src");
         std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
         let package = self.checker_package(&format!("dg_{}", self.stem), &format!("{}-{}-check", self.stem, self.key));
         let manifest = format!("{package}[workspace]\n\n{CHECKER_PROFILE}");
         write_if_changed(&self.crate_dir.join("Cargo.toml"), &manifest)?;
-        write_if_changed(&self.native_source(), generated.native.as_deref().expect("native lowering requested"))?;
+        let native = generated.native.expect("native lowering requested");
+        // rustc refuses the attribute, and unwinds without it.
+        let asks = self.program.unwinds && backend != Backend::Rustc;
+        write_if_changed(&self.native_source(), &if asks { format!("#![panic(unwind)] {native}") } else { native })?;
         write_if_changed(&src.join("check.rs"), &generated.checker)?;
         Ok(generated.weak)
     }
@@ -597,7 +600,7 @@ impl Source {
     /// never takes its place.
     fn checker(&self, model: Option<&str>, variants: &[String], tier: Tier) -> Result<PathBuf, String> {
         let _lock = home::lock(&self.crate_dir)?;
-        self.generate(model)?;
+        self.generate(model, Backend::Rustc)?;
         self.build_checker(variants, tier)
     }
 
@@ -1146,7 +1149,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
     };
     if invocation.command != "check" {
         let lock = home::lock(&source.crate_dir)?;
-        source.generate(invocation.model.as_deref()).map_err(explained)?;
+        source.generate(invocation.model.as_deref(), invocation.backend.unwrap_or(Backend::Rustc)).map_err(explained)?;
         if invocation.command == "emit" {
             println!("{}", source.crate_dir.display());
             return Ok(ExitCode::SUCCESS);

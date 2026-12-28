@@ -61,7 +61,11 @@ Where one does not hold yet, the gap is a request below.
 - **Every crate builds unchanged.** `crates/dangerc/src/cargo/patches.rs` edits the source of
   listed third-party crates so that they build. Each patch marks a Rust feature Danger lacks. Done
   when that table is empty.
-- **Unwinding on every back end.** `panic = "unwind"` works with LLVM only. The others refuse it.
+- **Unwinding on every back end (blocked: needs a decision from Jack to change it).** The decision is that
+  only LLVM unwinds, and only for a program that asks (`docs/unwinding.md`). The other back ends refuse such
+  a program, name the setting that asked, and say to use `--backend llvm`. If the decision changes, the
+  Rattle back ends need landing pads and unwind tables, and their proofs a rule for a caught panic. Done when
+  `tools/mir-llvm/tests/programs/unwind_*.rs` run alike with each.
 - **A panic of the library's core carries its text.** `unwrap()` and `expect(..)` on `None`, an index out
   of range and an overflow unwind with `()` as the payload (`report` in `core/src/panicking.rt`), where
   Rust's is a `&str` or a `String`. Done when `unwind_payloads.rs` covers each, and prints what rustc's build does.
