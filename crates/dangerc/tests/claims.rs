@@ -924,3 +924,26 @@ fn a_long_array_lives_across_steps() {
     let run = p.run(&source.replace("!p[k].done() || p[k].s[39]", "!p[k].s[39]"), &["check"]);
     assert_eq!(run.code, 1, "{}", run.text);
 }
+
+#[test]
+fn a_claim_in_brackets_is_made_only_with_its_variants() {
+    let p = Project::new("brackets");
+    let source = "shared x: u8 = 0;\nvariant twice;\nproc p { store x = 1; if twice { store x = 2; } }\ninvariant [!twice] one: x < 2;\ninvariant [twice] two: x < 3;\ntransition [twice] up: old.x <= x;\ninvariant all: x < 9;\nexpect [] => pass;\nexpect [twice] => pass;\n";
+    let has = |run: &Run, id: &str| run.text.contains(&format!(r#"{{"id":"{id}","#));
+    let plain = p.run(source, &["check", "--json"]);
+    assert_eq!((plain.code, has(&plain, "one"), has(&plain, "two"), has(&plain, "up"), has(&plain, "all")), (0, true, false, false, true), "{}", plain.text);
+    let twice = p.run(source, &["check", "--json", "--variant", "twice"]);
+    assert_eq!((twice.code, has(&twice, "one"), has(&twice, "two"), has(&twice, "up"), has(&twice, "all")), (0, false, true, true, true), "{}", twice.text);
+    assert_eq!(p.run(source, &["test"]).code, 0);
+    let broken = source.replace("two: x < 3", "two: x < 2");
+    assert_eq!(p.run(&broken, &["check"]).code, 0);
+    assert_eq!(p.run(&broken, &["check", "--variant", "twice"]).code, 1);
+    let unknown = p.run(&source.replace("[twice] two", "[thrice] two"), &["check"]);
+    assert!(unknown.code == 4 && unknown.text.contains("m.dg:5") && unknown.text.contains("`thrice`, which is no `variant`"), "{}", unknown.text);
+    if start::live_z3() {
+        let proved = p.run(source, &["check", "--json", "--prove", "--variant", "twice"]);
+        assert_eq!((proved.code, proved.claim("two").as_str(), has(&proved, "one")), (0, "settled proved", false), "{}", proved.text);
+        let refuted = p.run(&broken, &["check", "--json", "--prove", "--variant", "twice"]);
+        assert_eq!((refuted.code, refuted.claim("two").as_str()), (1, "broken broken"), "{}", refuted.text);
+    }
+}

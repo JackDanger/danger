@@ -106,13 +106,13 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 let lemma = p.named_predicate()?;
                 program.lemmas.push(lemma);
             }
-            "invariant" | "transition" if next_is_ident => {
+            "invariant" | "transition" if next_is_ident || p.peek_at_is(1, "[") => {
                 let inductive = render(&attrs) == "# [ inductive ]";
                 if !attrs.is_empty() && !(inductive && word == "invariant") {
                     return Err(Error::at(line, format!("a `{word}` takes no attribute but `#[inductive]` on an invariant")));
                 }
                 p.bump();
-                let invariant = p.named_predicate()?;
+                let invariant = p.claim()?;
                 if word == "invariant" {
                     program.invariants.push(invariant);
                 } else {
@@ -124,7 +124,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
                 p.expect_attrs_empty(&attrs, &word)?;
                 p.bump();
                 p.bump();
-                let invariant = p.named_predicate()?;
+                let invariant = p.claim()?;
                 program.invariant_scopes.push((invariant.name.clone(), scope));
                 program.invariants.push(invariant);
             }
@@ -1045,7 +1045,40 @@ impl Parser {
         self.expect(":")?;
         let expr = quantify(&self.until(&[";"])?)?;
         self.expect(";")?;
-        Ok(Invariant { name, expr })
+        Ok(Invariant { name, expr, when: Vec::new() })
+    }
+
+    /// The same behind `[VARIANT, !VARIANT]`, if that stands there.
+    fn claim(&mut self) -> Result<Invariant> {
+        let line = self.line();
+        let mut when: Vec<(String, bool)> = Vec::new();
+        if self.eat("[") {
+            while !self.eat("]") {
+                let wanted = !self.eat("!");
+                let variant = self.ident()?;
+                if when.iter().any(|(known, _)| *known == variant) {
+                    return Err(Error::at(line, format!("`{variant}` stands twice in the brackets of this claim")));
+                }
+                when.push((variant, wanted));
+                if !self.peek_is("]") {
+                    self.expect(",")?;
+                }
+            }
+            if when.is_empty() {
+                return Err(Error::at(line, "name a variant in the brackets, or leave them out: `invariant [VARIANT] NAME: ..;`"));
+            }
+        }
+        let mut claim = self.named_predicate()?;
+        if !when.is_empty() {
+            let unless = when.iter().map(|(variant, wanted)| format!("{}{variant} || ", if *wanted { "!" } else { "" })).collect::<String>();
+            let mut expr = crate::lexer::lex(&format!("{unless}("))?;
+            expr.extend(claim.expr);
+            expr.extend(crate::lexer::lex(")")?);
+            let line = expr.iter().map(|t| t.line).max().unwrap_or(line);
+            expr.iter_mut().filter(|t| t.line <= 1).for_each(|t| t.line = line);
+            claim = Invariant { name: claim.name, expr, when };
+        }
+        Ok(claim)
     }
 
     fn property(&mut self) -> Result<Property> {

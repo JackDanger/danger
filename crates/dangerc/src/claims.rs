@@ -125,6 +125,12 @@ pub(crate) fn distinct(program: &Program) -> Result<()> {
             }
         }
     }
+    for claim in program.invariants.iter().chain(&program.transitions) {
+        if let Some((name, _)) = claim.when.iter().find(|(name, _)| !program.variants.iter().any(|v| v.name == *name)) {
+            let line = first(&claim.expr).unwrap_or(1);
+            return Err(Error::at(line, format!("`{}` is claimed by `{name}`, which is no `variant` of this program", claim.name)));
+        }
+    }
     let claims = declared(program, None);
     for (k, accept) in program.acceptances.iter().enumerate() {
         // `danger audit` answers for these two: a break it makes, and a variant no `expect` runs.
@@ -203,6 +209,8 @@ pub(crate) struct Report {
     spec: bool,
     /// The lemmas, which a search does not read.
     lemmas: Vec<String>,
+    /// The claims that this selection of variants does not make.
+    off: BTreeSet<String>,
     /// Faults in how the model is written, each with its line, that break no claim by themselves.
     warnings: Vec<(u32, String)>,
 }
@@ -219,11 +227,15 @@ fn listed(ids: &[&str]) -> String {
 
 impl Report {
     /// The claims of a `.dg` program under one selection, all still open.
-    pub(crate) fn of(program: &Program, file: &str, spec: Option<&str>, default: bool) -> Self {
+    pub(crate) fn of(program: &Program, file: &str, spec: Option<&str>, variants: &[String], default: bool) -> Self {
         let mut report = Report { file: file.to_owned(), default: default && spec.is_none(), spec: spec.is_some(), ..Report::default() };
         report.lemmas = program.lemmas.iter().map(|l| l.name.clone()).collect();
         if spec.is_none() {
             report.warnings = crate::apart::warnings(program);
+        }
+        if spec.is_none() {
+            let off = program.invariants.iter().chain(&program.transitions).filter(|c| !c.claimed(variants));
+            report.off = off.map(|c| c.name.clone()).collect();
         }
         for mut claim in declared(program, spec) {
             if spec.is_none() {
@@ -242,6 +254,9 @@ impl Report {
     }
 
     fn add(&mut self, claim: Claim) {
+        if self.off.contains(&claim.id) && !matches!(claim.status, Status::Broken { .. }) {
+            return;
+        }
         if !self.order.contains(&claim.id) {
             self.order.push(claim.id.clone());
         }

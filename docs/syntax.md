@@ -43,6 +43,7 @@ at the end.
 | `proc NAME[i in LO..HI] MODIFIERS { BODY }` | A set of processes indexed by `i` (`proc NAME { .. }` for one) |
 | `machine NAME[i in LO..HI] MODIFIERS { .. }` | A P-style state machine |
 | `invariant NAME: EXPR;` | Holds in every reachable state |
+| `invariant [VARIANT, !VARIANT] NAME: EXPR;` | The same, claimed only while the first variant is on and the second off. A `transition` takes brackets too |
 | `transition NAME: EXPR;` | Holds across every step: bare names are the state after the step, `old.NAME` the state before |
 | `property NAME [for i in DOMAIN]: TEMPORAL;` | A liveness property, one instance per `i` with `for` |
 | `spec NAME { .. }` | An abstract transition system, TLA+-style |

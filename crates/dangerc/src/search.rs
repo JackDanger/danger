@@ -111,7 +111,7 @@ fn relay(from: impl Read) -> String {
 pub(crate) fn open(source: &Source, case: &Case) -> Report {
     let program = source.program.for_build(Only::Model);
     let default = case.variants.is_empty() && case.model.is_none();
-    Report::of(&program, &source.display, case.spec.as_deref(), default)
+    Report::of(&program, &source.display, case.spec.as_deref(), &case.variants, default)
 }
 
 /// The states that an unoptimized checker explores before an optimized one is built, and how long it
@@ -318,7 +318,7 @@ pub(crate) fn broken_at(source: &Source, inv: &Invocation, values: &[(String, u6
         program.invariants = vec![claim.clone()];
         program.transitions.clear();
     }
-    program.invariants.extend(fact.map(|fact| Invariant { name: SUGGESTED.into(), expr: fact.clone() }));
+    program.invariants.extend(fact.map(|fact| Invariant { name: SUGGESTED.into(), expr: fact.clone(), when: Vec::new() }));
     let chosen = program.models.iter().find(|m| m.name == inv.model).cloned();
     let mut chosen = chosen.unwrap_or(ModelConfig { name: None, values: Vec::new(), constraints: Vec::new(), line: 0 });
     for (name, v) in values {

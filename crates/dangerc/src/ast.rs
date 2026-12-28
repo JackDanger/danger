@@ -260,6 +260,16 @@ pub struct Mailbox {
 pub struct Invariant {
     pub name: String,
     pub expr: Tokens,
+    /// `invariant [a, !b] NAME: ..;`: the variants that must be on, or off, for the claim to be made.
+    /// `expr` says so too, so an engine that does not look here judges no more than is claimed.
+    pub when: Vec<(String, bool)>,
+}
+
+impl Invariant {
+    /// Whether the claim is made when these variants are on.
+    pub fn claimed(&self, on: &[String]) -> bool {
+        self.when.iter().all(|(variant, wanted)| on.contains(variant) == *wanted)
+    }
 }
 
 #[derive(Debug, Clone)]
