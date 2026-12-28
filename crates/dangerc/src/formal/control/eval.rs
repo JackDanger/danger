@@ -2997,7 +2997,7 @@ impl<'w> Eval<'w> {
     /// The first value of `word` and everything that the processes added to it.
     fn total(&mut self, word: &str, line: u32) -> Result<Val> {
         let Some(first) = self.world.tallied.get(word) else {
-            return refuse(line, format!("`total({word})`, which needs a word that only `fetch +=` and `fetch -=` of a fixed set of processes change"));
+            return refuse(line, format!("`total({word})`, which needs a word that only `fetch +=` and `fetch -=` of a fixed set of processes change, or that only the `aux` blocks add to and subtract from"));
         };
         let (mut sum, ledger) = (*first, super::steps::tally(word));
         let mut of_sign = false;
@@ -3029,7 +3029,7 @@ impl<'w> Eval<'w> {
             ("added", [ExprKind::Name(word)]) => {
                 return match slot.locals.get(&super::steps::tally(word)) {
                     Some(v) => Ok(v.clone()),
-                    None => refuse(line, format!("`.added({word})`, which needs a word that only `fetch +=` and `fetch -=` of a fixed set of processes change")),
+                    None => refuse(line, format!("`.added({word})`, which needs a word that only `fetch +=` and `fetch -=` of a fixed set of processes change, or that only the `aux` blocks add to and subtract from")),
                 };
             }
             // `p.end("round")` reads a `for round in ..` loop's own hoisted end: the bound the loop's
