@@ -1026,3 +1026,37 @@ refines Count { n: n }
     // What the program does not reach is searched as well, as far as the search goes.
     assert_eq!(project.run(&source.replace("2_000_000", "50"), &["check", "--spec", "Count"]).code, 1);
 }
+
+#[test]
+fn a_bound_on_steps_is_the_most_that_a_run_needs() {
+    let project = Project::new("bound");
+    let source = "shared flag: u32 = 0;
+shared got: u32 = 0;
+const LONG: u32 = 4;
+proc a { store flag = 1; store got = 1; }
+proc b { store got = 2; load flag until |v| v == 1; }
+property quick: flag == 1 leads_to a.done() within LONG;
+property ends: eventually (a.done() && b.done()) within 6;
+";
+    let run = project.run(source, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("quick").as_str(), run.claim("ends").as_str()), (0, "settled checked", "settled checked"), "{}", run.text);
+    // One step less, and a run is late. Another claim does not change the count.
+    for (short, broken) in [(source.replace("= 4", "= 3"), "quick"), (source.replace("within 6", "within 5"), "ends")] {
+        for claim in ["", "invariant told: got <= 2;\ntransition stays: old.flag <= flag;\n"] {
+            let run = project.run(&format!("{short}{claim}"), &["check", "--json"]);
+            assert!(run.code == 1 && run.claim(broken) == "broken broken", "{broken}: {}", run.text);
+        }
+    }
+    // Fairness ends the wait of a process, and counts nothing.
+    let spins = source.replace("proc b {", "proc c daemon { loop { load got; } }\nproc b {");
+    let run = project.run(&spins, &["check", "--json"]);
+    assert_eq!((run.code, run.claim("quick").as_str()), (1, "broken broken"), "{}", run.text);
+    assert_eq!(project.run(&spins.replace(" within LONG", "").replace(" within 6", ""), &["check"]).code, 0);
+    let wrong = project.run(&source.replace("within LONG", "within flag"), &["check"]);
+    assert!(wrong.code == 4 && wrong.text.contains("`flag` is none of these"), "{}", wrong.text);
+    // A name of its own stays one.
+    let named = source.replace("got", "within");
+    assert_eq!(project.run(&named.replace("a.done() within LONG", "within >= 1"), &["check"]).code, 0);
+    let proved = project.run(&format!("{source}invariant told: got <= 2;\n"), &["prove"]);
+    assert!(proved.text.contains("`told`") && !proved.text.contains("`quick`"), "the prover says nothing of it: {}", proved.text);
+}

@@ -7,6 +7,7 @@ use std::mem::size_of;
 use std::rc::Rc;
 
 mod again;
+mod bounded;
 #[doc(hidden)]
 pub mod audit;
 mod graph;
@@ -258,6 +259,19 @@ pub(crate) mod words {
         say!("  {why}");
     }
 
+    #[inline(never)]
+    pub fn in_time(name: &str, triggers: usize, latest: usize, most: usize) {
+        say!("liveness `{name}` holds within {latest} steps, of the {most} it allows (triggered in {triggers} states)");
+    }
+
+    #[inline(never)]
+    pub fn late(name: &str, most: usize, since: usize, cycle: bool) {
+        say!("\nLIVENESS VIOLATED: `{name}`: the goal does not hold within {most} steps");
+        let since = if since == 0 { "at first".to_owned() } else { format!("after step {since}") };
+        let how = if cycle { "the run can go round for ever without it" } else { "each later step shown is one without it" };
+        say!("  The left side holds {since}, and {how}. A bound on steps assumes no fairness.");
+    }
+
     /// A process that never moves in the cycle just printed, though it could. `stop` is the step
     /// after which it cannot, and who takes it.
     #[inline(never)]
@@ -489,6 +503,8 @@ pub struct LeadsTo<S> {
     pub name: String,
     pub p: Box<dyn Fn(&S) -> bool>,
     pub q: Box<dyn Fn(&S) -> bool>,
+    /// `within K`: `q` holds at most this many steps after `p`, on every run, fair or not.
+    pub within: Option<usize>,
 }
 
 /// A property of every step, checked on each edge of the explored graph: a refinement mapping or a
@@ -729,6 +745,12 @@ static FINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// before it.
 pub fn fine() -> bool {
     FINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Makes the steps those of `--fine`, whose number no other claim changes, for a program with a
+/// bound on steps.
+pub fn count_steps() {
+    FINE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 static SPLITS_LOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1876,7 +1898,11 @@ impl<M: Model> Explorer<M> {
                 Some(k) => (self.persistence[k].name.clone(), self.check_eventually_always(k)?),
             };
             if let Some(waits) = broken {
-                self.broke(Kind::LeadsTo, family(&name), None, format!("a fair run never reaches what it promises{}", waits.reason));
+                let reason = match waits.late {
+                    Some(most) => format!("a run does not reach what it promises within {most} steps"),
+                    None => format!("a fair run never reaches what it promises{}", waits.reason),
+                };
+                self.broke(Kind::LeadsTo, family(&name), None, reason);
                 if let Some(claim) = self.found.get_mut().broken.last_mut() {
                     claim.next = waits.next;
                 }
@@ -2036,15 +2062,43 @@ impl<M: Model> Explorer<M> {
     }
 
     fn check_leads_to(&self, k: usize) -> io::Result<Option<Waits>> {
+        let never = self.check_eventually(k)?;
+        match self.properties[k].within {
+            Some(most) if never.is_none() => self.check_within(k, most),
+            _ => Ok(never),
+        }
+    }
+
+    fn check_within(&self, k: usize, most: usize) -> io::Result<Option<Waits>> {
         let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
-        let name = &self.properties[k].name;
+        let (name, p, q) = (&self.properties[k].name, &live.p[k], &live.q[k]);
+        let steps = bounded::latest(&live.edges, p, q)?;
+        let starts = || (0..steps.len()).filter(|&id| p.get(id) && !q.get(id));
+        let Some(start) = starts().find(|&id| steps[id] as usize > most) else {
+            words::in_time(name, starts().count(), starts().map(|id| steps[id] as usize).max().unwrap_or(0), most);
+            return Ok(None);
+        };
+        let mut run = self.path_from_root(start)?;
+        let since = run.len();
+        let (late, back) = bounded::longest(&live.edges, q, &steps, start, most)?;
+        run.extend(late);
+        words::late(name, most, since, back.is_some());
+        self.print_behavior(&run, back.map(|step| since + step))?;
+        Ok(Some(Waits { late: Some(most), ..Waits::default() }))
+    }
+
+    fn check_eventually(&self, k: usize) -> io::Result<Option<Waits>> {
+        let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
+        let LeadsTo { name, within: bound, .. } = &self.properties[k];
         let (p, q) = (&live.p[k], &live.q[k]);
         let count = self.history.len();
         let triggers = p.count_without(q);
         // A bad suffix must be able to stutter or complete a cycle
         // avoiding the goal, including the path back after a return.
         if triggers == 0 || (live.goals_at_rest[k] && live.cuts.covers_returns(k)) {
-            words::holds(name, Some(triggers));
+            if bound.is_none() {
+                words::holds(name, Some(triggers));
+            }
             return Ok(None);
         }
         let pending = live.edges.pending(p, q, None)?;
@@ -2102,7 +2156,9 @@ impl<M: Model> Explorer<M> {
             self.print_behavior(&steps, Some(loop_from))?;
             return self.who_waits(name, entry, &steps, loop_from, &|id| pending.get(id), None).map(Some);
         }
-        words::holds(name, Some(triggers));
+        if bound.is_none() {
+            words::holds(name, Some(triggers));
+        }
         Ok(None)
     }
 }
@@ -2150,6 +2206,8 @@ impl<M: Model> Explorer<M> {
 /// What a broken liveness claim adds to its reason, and what to do about it.
 #[derive(Default)]
 struct Waits {
+    /// The bound on steps that a run does not keep, though every fair run gets there.
+    late: Option<usize>,
     reason: String,
     next: String,
 }
@@ -2201,6 +2259,7 @@ impl<M: Model> Explorer<M> {
         let (who, one) = (who.join(" and "), who.len() == 1);
         words::settles(claim, &phrased("without", "with"));
         Ok(Waits {
+            late: None,
             reason: format!(": {who} {} for ever", if one { "waits" } else { "wait" }),
             next: format!(
                 "change the program so that {who} {} a turn, or {} if the real locks and scheduler promise that",

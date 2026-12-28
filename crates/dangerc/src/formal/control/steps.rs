@@ -14,7 +14,7 @@ use super::saved::written::standing;
 use super::sets::Sets;
 use super::syntax::{refuse, Refusal, Result};
 use super::term::{Env, Scalar, Sort, Terms, Value, T};
-use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Temporal, Timeout, Tokens};
+use crate::ast::{FetchOp, InvariantScope, Op, Place, Program, ReceiveArm, Rhs, SharedKind, Stmt, StmtKind, Timeout, Tokens};
 use crate::lexer::{render, Token};
 use crate::sugar::split_top;
 
@@ -622,11 +622,7 @@ fn named(tokens: &Tokens) -> Vec<&Token> {
 fn watched(program: &Program) -> Vec<(String, Tokens)> {
     let mut out = Vec::new();
     for p in &program.properties {
-        let parts = match &p.formula {
-            Temporal::LeadsTo { p, q } => vec![p, q],
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
-        };
-        out.extend(parts.into_iter().map(|expr| {
+        out.extend(p.formula.parts().into_iter().map(|expr| {
             let expr = match (&p.forall, expr.first()) {
                 (Some((var, range)), Some(t)) => crate::sugar::toks(&format!("({}).all(|{var}| {{ {} }})", render(range), render(expr)), t.line),
                 _ => expr.clone(),

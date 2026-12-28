@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::ast::{Program, Temporal, Tokens};
+use crate::ast::{Program, Tokens};
 use crate::diag::{Error, Result};
 use crate::lexer::{Kind, Token};
 
@@ -64,10 +64,7 @@ fn owner<'p>(program: &'p Program, tokens: &[Token], k: usize) -> Option<&'p str
 }
 
 fn claims(program: &mut Program) -> impl Iterator<Item = &mut Tokens> {
-    let formulas = program.properties.iter_mut().flat_map(|p| match &mut p.formula {
-        Temporal::LeadsTo { p, q } => vec![p, q],
-        Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
-    });
+    let formulas = program.properties.iter_mut().flat_map(|p| p.formula.parts_mut());
     let fields = program.refinements.iter_mut().flat_map(|r| r.fields.iter_mut().map(|(_, e)| e));
     program.invariants.iter_mut().chain(&mut program.lemmas).map(|c| &mut c.expr).chain(formulas).chain(fields)
 }

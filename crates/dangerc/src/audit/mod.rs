@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use crate::ast::{Expectation, Only, Program, Property, StmtKind, Temporal, Tokens, Verdict};
+use crate::ast::{Expectation, Only, Program, Property, StmtKind, Tokens, Verdict};
 use crate::lexer::render;
 use crate::sema::{self, free_identifiers};
 use crate::{helpers, lexer, located, quick, write_if_changed, Source, CHECKER_PROFILE};
@@ -551,10 +551,7 @@ fn remarks(program: &Program) -> Vec<Remark> {
         }
     }
     for Property { name, formula, .. } in &program.properties {
-        let goal = match formula {
-            Temporal::LeadsTo { q, .. } => q,
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => p,
-        };
+        let goal = formula.goal();
         if still(goal) {
             constant(name, line(goal), "nothing its goal reads is ever written by a process, so no run can change it".into());
         }

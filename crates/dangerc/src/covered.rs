@@ -150,8 +150,8 @@ fn uncovered(program: &Program) -> Option<String> {
                 let Property { name, forall, formula } = p;
                 let one = |t: &Tokens| claim(name, t);
                 named(forall.is_some(), &format!("the `for` of `{name}`")).or_else(|| match formula {
-                    Temporal::LeadsTo { p, q } => one(p).or_else(|| one(q)),
-                    Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => one(p),
+                    Temporal::Within { .. } => Some(format!("the bound on steps of `{name}`")),
+                    _ => formula.parts().into_iter().find_map(one),
                 })
             };
             let maps = |r: &Refines| {

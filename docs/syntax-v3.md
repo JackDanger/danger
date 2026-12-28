@@ -102,10 +102,11 @@ timeout     := "else" ["after" expr] "=>" block
 invariant   := "invariant" IDENT ":" expr ";"
 transition  := "transition" IDENT ":" expr ";"
 property    := "property" IDENT ["for" IDENT "in" expr] ":" temporal ";"
-temporal    := expr "leads_to" expr
+temporal    := promise ["within" expr]
+             | "eventually" "always" expr
+promise     := expr "leads_to" expr
              | "eventually" expr
              | "always" "eventually" expr
-             | "eventually" "always" expr
 fair        := "fair" ("weak" | "strong") action_path ";"
 action_path := IDENT ["[" expr "]"] ["." IDENT]
 
@@ -234,7 +235,7 @@ valid Rattle. "`.dg` only" means the sequence is a valid, if useless, Rattle exp
 | `aux` | word, then `let` or `{` | statement start; `aux let` anywhere, `aux {` `.dg` only |
 | `receive`, `choose` | word, then `{` | statement or expression start, `.dg` only |
 | `forall`, `exists` | word, then an identifier, then `in` | expression start, anywhere |
-| `until`, `leads_to`, `from`, `when`, `observes`, `level`, `reply`, `after` | word, at a point where an expression or type has just ended | inside a Danger form |
+| `until`, `leads_to`, `within`, `from`, `when`, `observes`, `level`, `reply`, `after` | word, at a point where an expression or type has just ended | inside a Danger form |
 | `invariant`, `measure` | word, then `{`, after a loop's head | loop clause, anywhere |
 | `daemon`, `unfair`, `dormant`, `mailbox`, `var`, `state`, `start`, `hot`, `entry`, `on`, `defer`, `action`, `always`, `eventually`, `constraint`, `weak`, `strong`, the orderings, the disciplines, the verdicts | word | inside a Danger form whose grammar is not Rattle's block grammar |
 

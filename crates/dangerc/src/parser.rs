@@ -399,6 +399,24 @@ fn shared_kind(ty: &[Token], line: u32) -> Result<SharedKind> {
     ))
 }
 
+/// Takes `within STEPS` off the end of a property. `within` is a word of its own only behind an
+/// expression and before another.
+fn bound(body: &mut Tokens) -> Option<Tokens> {
+    let mut depth = 0;
+    let ends = |t: &Token| t.kind != Kind::Punct || [")", "]", "}"].iter().any(|c| t.is(c));
+    let begins = |t: &Token| t.kind != Kind::Punct || t.is("(");
+    let at = body.iter().enumerate().rev().find_map(|(at, t)| {
+        if t.kind == Kind::Punct {
+            depth += i32::from([")", "]", "}"].iter().any(|c| t.is(c))) - i32::from(["(", "[", "{"].iter().any(|c| t.is(c)));
+        }
+        let word = depth == 0 && t.is("within") && at > 0 && ends(&body[at - 1]) && !body[at - 1].is("leads_to");
+        (word && body.get(at + 1).is_some_and(begins)).then_some(at)
+    })?;
+    let steps = body.split_off(at + 1);
+    body.pop();
+    Some(steps)
+}
+
 fn literal_u32(token: Option<&Token>, line: u32, what: &str) -> Result<u32> {
     token
         .filter(|t| t.kind == Kind::Literal)
@@ -1100,8 +1118,9 @@ impl Parser {
         }
         self.expect(":")?;
         let line = self.line();
-        let body = self.until(&[";"])?;
+        let mut body = self.until(&[";"])?;
         self.expect(";")?;
+        let steps = bound(&mut body);
         let starts = |a: &str, b: &str| body.first().is_some_and(|t| t.is(a)) && body.get(1).is_some_and(|t| t.is(b));
         let formula = if starts("always", "eventually") {
             Temporal::AlwaysEventually { p: quantify(&body[2..])? }
@@ -1121,6 +1140,13 @@ impl Parser {
                 ));
             }
             Temporal::LeadsTo { p: quantify(&sides[0])?, q: quantify(&sides[1])? }
+        };
+        let formula = match steps {
+            Some(_) if matches!(formula, Temporal::EventuallyAlways { .. }) => {
+                return Err(Error::at(line, format!("property `{name}`: `eventually always P` has no `within`, as it promises no one state")));
+            }
+            Some(steps) => Temporal::Within { formula: Box::new(formula), steps },
+            None => formula,
         };
         Ok(Property { name, forall, formula })
     }

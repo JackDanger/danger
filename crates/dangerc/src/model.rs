@@ -290,7 +290,11 @@ pub fn generated(
         out.push_str(audit);
         return Ok(out);
     }
-    out.push_str("fn main() {\n    let options = danger_rt::Options::from_args();\n    match std::env::var(\"DANGER_SPEC\").ok().as_deref() {\n        None => {\n");
+    out.push_str("fn main() {\n    let options = danger_rt::Options::from_args();\n");
+    if program.properties.iter().any(|p| matches!(p.formula, Temporal::Within { .. })) {
+        out.push_str("    if options.trace.is_none() {\n        danger_rt::check::count_steps();\n    }\n");
+    }
+    out.push_str("    match std::env::var(\"DANGER_SPEC\").ok().as_deref() {\n        None => {\n");
     for r in &program.refinements {
         let spec = program.specs.iter().find(|s| s.name == r.spec).expect("sema checked the spec");
         if spec.actions.iter().any(|a| a.fair.is_some()) {
@@ -1333,7 +1337,7 @@ fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constrai
         if m.states.iter().any(|s| s.hot) {
             writeln!(
                 out,
-                "        all.push(__LeadsTo {{ name: \"{0}\".to_string(), p: Box::new(|_: &__State| true), q: Box::new(|__s: &__State| !__s.g.{0}.hot()) }});",
+                "        all.push(__LeadsTo {{ name: \"{0}\".to_string(), p: Box::new(|_: &__State| true), q: Box::new(|__s: &__State| !__s.g.{0}.hot()), within: None }});",
                 m.name
             )
             .unwrap();
@@ -1401,16 +1405,20 @@ fn instance_range(range: &[Token]) -> String {
 fn properties_code(properties: &[Property], view: &str, state: &str) -> String {
     let mut out = String::new();
     for prop in properties {
-        let (p, q) = match &prop.formula {
+        let (formula, within) = match &prop.formula {
+            Temporal::Within { formula, steps } => (&**formula, format!("Some(usize::try_from({}).expect(\"a number of steps\"))", render(steps))),
+            formula => (formula, "None".to_owned()),
+        };
+        let (p, q) = match formula {
             Temporal::LeadsTo { p, q } => (render(p), render(q)),
             Temporal::AlwaysEventually { p } => ("true".to_string(), render(p)),
             Temporal::Eventually { p } => ("__is_initial(__s)".to_string(), render(p)),
-            Temporal::EventuallyAlways { .. } => continue,
+            Temporal::EventuallyAlways { .. } | Temporal::Within { .. } => continue,
         };
         let (open, close, label) = instances(prop);
         writeln!(
             out,
-            "        {open} all.push(__LeadsTo {{ name: {label}, p: Box::new(move |__s: &{state}| {{ {view} {p} }}), q: Box::new(move |__s: &{state}| {{ {view} {q} }}) }}); {close}"
+            "        {open} all.push(__LeadsTo {{ name: {label}, p: Box::new(move |__s: &{state}| {{ {view} {p} }}), q: Box::new(move |__s: &{state}| {{ {view} {q} }}), within: {within} }}); {close}"
         )
         .unwrap();
     }

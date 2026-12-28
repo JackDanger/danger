@@ -1,7 +1,7 @@
 //! Warns of `aux` code behind a lock that a claim takes to be one step with the lock's block.
 use std::collections::BTreeSet;
 
-use crate::ast::{Program, Rhs, Stmt, StmtKind, Temporal, Tokens};
+use crate::ast::{Program, Rhs, Stmt, StmtKind, Tokens};
 use crate::lexer::Token;
 use crate::rename::group_end;
 
@@ -27,11 +27,7 @@ pub fn warnings(program: &Program) -> Vec<(u32, String)> {
     let stated = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas);
     let mut claims: Vec<(&str, Vec<&Tokens>)> = stated.map(|c| (c.name.as_str(), vec![&c.expr])).collect();
     claims.extend(program.properties.iter().map(|p| {
-        let read = match &p.formula {
-            Temporal::LeadsTo { p, q } => vec![p, q],
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
-        };
-        (p.name.as_str(), read)
+        (p.name.as_str(), p.formula.parts())
     }));
     claims.extend(program.refinements.iter().map(|r| (r.spec.as_str(), r.fields.iter().map(|(_, e)| e).collect())));
     let mut finder = Finder { program, claims, found: Vec::new() };

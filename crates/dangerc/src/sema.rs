@@ -250,13 +250,24 @@ fn check_expectations(program: &Program) -> Result<()> {
 pub fn predicates(program: &Program) -> Vec<&Tokens> {
     let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.transitions).chain(&program.lemmas).map(|p| &p.expr).collect();
     for p in &program.properties {
-        match &p.formula {
-            Temporal::LeadsTo { p, q } => all.extend([p, q]),
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => all.push(p),
-        }
+        all.extend(p.formula.parts());
     }
     all.extend(program.refinements.iter().flat_map(|r| r.fields.iter().map(|(_, e)| e)));
     all
+}
+
+/// A bound on steps is one number for the whole search.
+fn check_bounds(program: &Program) -> Result<()> {
+    let consts = program.rust_items.iter().filter(|i| i.keyword == "const").filter_map(|i| i.name.as_deref());
+    let fixed: Vec<&str> = consts.chain(program.params.iter().map(|p| p.name.as_str())).collect();
+    for p in program.properties.iter().chain(program.specs.iter().flat_map(|s| &s.properties)) {
+        let Temporal::Within { steps, .. } = &p.formula else { continue };
+        let own = p.forall.as_ref().map(|(var, _)| var.as_str());
+        if let Some(t) = free_identifiers(steps).into_iter().find(|t| !t.is("as") && !crate::gen::is_copy_prim(&t.text) && !fixed.contains(&t.text.as_str()) && own != Some(&t.text)) {
+            return Err(Error::at(t.line, format!("`within` takes a number of steps made of literals, `param`s and `const`s, and `{}` is none of these", t.text)));
+        }
+    }
+    Ok(())
 }
 
 /// A process answers a predicate only through its locals and `at(LABEL)`, `started()`, `done()`
@@ -282,6 +293,7 @@ fn check_process_methods(program: &Program) -> Result<()> {
 }
 
 fn check_predicates(program: &Program) -> Result<()> {
+    check_bounds(program)?;
     check_process_methods(program)?;
     let proc_names: BTreeSet<&str> = program.procs.iter().map(|p| p.name.as_str()).collect();
     for t in &program.transitions {

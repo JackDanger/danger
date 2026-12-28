@@ -16,7 +16,7 @@
 //! them. A `transition` and a refinement speak of steps, so with one of these both take the same.
 use std::collections::BTreeSet;
 
-use crate::ast::{Program, Rhs, Stmt, StmtKind, Temporal};
+use crate::ast::{Program, Rhs, Stmt, StmtKind};
 use crate::lexer::{Kind, Token};
 
 /// Functions that code after a `send` may call without any risk of a panic.
@@ -83,10 +83,7 @@ pub fn place(program: &mut Program, lemmas: Lemmas) {
     program.refinements.iter().flat_map(|r| &r.fields).for_each(|(_, e)| read(e));
     program.rust_items.iter().filter(|i| i.keyword == "fn").for_each(|i| read(&i.body));
     for p in &program.properties {
-        match &p.formula {
-            Temporal::LeadsTo { p, q } => [p, q].into_iter().for_each(|t| read(t)),
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => read(p),
-        }
+        p.formula.parts().into_iter().for_each(|t| read(t));
     }
     for p in &program.procs {
         crate::ast::walk(&p.body, &mut |s| {

@@ -198,7 +198,7 @@ impl<M: Model<State: 'static>> Table for Of<M> {
     }
 
     fn properties(&self) -> Vec<LeadsTo<State>> {
-        M::properties().into_iter().map(|l| LeadsTo { name: l.name, p: predicate(l.p), q: predicate(l.q) }).collect()
+        M::properties().into_iter().map(|l| LeadsTo { name: l.name, p: predicate(l.p), q: predicate(l.q), within: l.within }).collect()
     }
 
     fn refinements(&self) -> Vec<Box<dyn Refinement<State>>> {

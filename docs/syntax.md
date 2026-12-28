@@ -210,12 +210,21 @@ braces give the body a visible extent.
 
 | `property` form | TLA+ | Checked as |
 |---|---|---|
-| `P ~> Q` | `P ~> Q` | No fair behavior reaches `P` and then avoids `Q` forever |
+| `P leads_to Q` | `P ~> Q` | No fair behavior reaches `P` and then avoids `Q` forever |
 | `always eventually P` | `[]<>P` | `true ~> P` |
 | `eventually P` | `<>P` | From the initial state, every fair behavior reaches `P` |
+| `eventually always P` | `<>[]P` | No fair behavior leaves `P` again and again |
+| any of the first three, then `within K` | | It holds, and every behavior gets there in at most `K` steps |
 
-`property starvation_free for i in 0..2: worker[i].at(idle) ~> worker[i].at(cs);` checks one
+`property starvation_free for i in 0..2: worker[i].at(idle) leads_to worker[i].at(cs);` checks one
 instance per index, named `starvation_free[i]`.
+
+`property retired: released leads_to retired within 6;` counts the steps of all processes, and assumes no
+fairness for the count: if another process can go round a loop meanwhile, no `K` is enough. A step is one
+line of a trace, as with `--fine`: an access of shared state, a `lock`, an unlock, a `send`, a `receive` or a
+`start`, and one for each process to come to its first of these. `danger check` uses these small steps for the
+whole file, so that no other claim changes the count, and names the most that a run needs. `K` is made of
+literals, `param`s and `const`s. `danger prove` does not prove it yet.
 
 **Fairness**
 
@@ -420,7 +429,6 @@ These are in the design ([DESIGN.md](../DESIGN.md)) or the review, but not yet i
 - `prophecy` variables;
 - `symmetric` process sets;
 - weak-memory orderings such as `load(acquire) S`;
-- `eventually always P`;
 - per-action fairness inside programs (`fair strong link.deliver`);
 - `with { }` anchoring blocks;
 - `param` constants;

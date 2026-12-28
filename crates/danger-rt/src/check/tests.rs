@@ -161,7 +161,7 @@ impl<const FAIR: bool, const BYPASS: bool> Model for Ring<FAIR, BYPASS> {
     fn describe(s: &usize) -> Vec<(String, String)> { vec![("counter".into(), s.to_string())] }
     fn invariants() -> Vec<Invariant<usize>> { Vec::new() }
     fn properties() -> Vec<LeadsTo<usize>> {
-        vec![LeadsTo { name: "midpoint".into(), p: Box::new(|_| true), q: Box::new(|&s| s == 2) }]
+        vec![LeadsTo { name: "midpoint".into(), p: Box::new(|_| true), q: Box::new(|&s| s == 2), within: None }]
     }
     fn refinements() -> Vec<Box<dyn Refinement<usize>>> { Vec::new() }
 }
@@ -780,6 +780,7 @@ impl Model for ParkedRelease {
             name: "released".into(),
             p: Box::new(|s: &Self::State| s.2 == 1),
             q: Box::new(|s: &Self::State| s.2 == 3 || s.3 == 2),
+            within: None,
         }]
     }
     fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
@@ -824,7 +825,7 @@ impl<const STRONG: bool> Model for LockedRelease<STRONG> {
     fn describe(s: &Self::State) -> Vec<(String, String)> { vec![("part".into(), s.0.to_string())] }
     fn invariants() -> Vec<Invariant<Self::State>> { Vec::new() }
     fn properties() -> Vec<LeadsTo<Self::State>> {
-        vec![LeadsTo { name: "released".into(), p: Box::new(|s: &Self::State| s.2 == 1), q: Box::new(|s: &Self::State| s.2 == 3) }]
+        vec![LeadsTo { name: "released".into(), p: Box::new(|s: &Self::State| s.2 == 1), q: Box::new(|s: &Self::State| s.2 == 3), within: None }]
     }
     fn refinements() -> Vec<Box<dyn Refinement<Self::State>>> { Vec::new() }
 }

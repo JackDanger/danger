@@ -4,7 +4,7 @@
 //! process not marked `unfair`, `fair strong` items, and every `recovery`
 //! block the goal may wait for.
 
-use crate::ast::{Fairness, Proc, Program, Temporal, Tokens};
+use crate::ast::{Fairness, Proc, Program, Tokens};
 
 use super::Finding;
 
@@ -57,10 +57,7 @@ pub(super) fn analyze(module: &str, program: &Program, liveness_checked: bool, m
         .properties
         .iter()
         .map(|property| {
-            let line = match &property.formula {
-                Temporal::LeadsTo { p, .. } | Temporal::AlwaysEventually { p } => p.first().map(|t| t.line),
-                Temporal::Eventually { p: goal } | Temporal::EventuallyAlways { p: goal } => goal.first().map(|t| t.line),
-            };
+            let line = property.formula.parts()[0].first().map(|t| t.line);
             if !liveness_checked {
                 return Finding::error(
                     module,

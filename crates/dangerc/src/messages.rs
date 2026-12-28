@@ -10,7 +10,7 @@
 
 use std::fmt::Write as _;
 
-use crate::ast::{Mailbox, Proc, Program, Temporal, Tokens};
+use crate::ast::{Mailbox, Proc, Program, Tokens};
 use crate::diag::{Error, Result};
 use crate::lexer::{render, Token};
 use crate::sugar::{matching_close, quantify, split_top, toks};
@@ -363,10 +363,7 @@ pub fn fits(program: &Program, tokens: &[Token]) -> Result<()> {
 pub fn claims(program: &Program) -> Vec<&Tokens> {
     let mut all: Vec<&Tokens> = program.invariants.iter().chain(&program.lemmas).map(|p| &p.expr).collect();
     for p in &program.properties {
-        match &p.formula {
-            Temporal::LeadsTo { p, q } => all.extend([p, q]),
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => all.push(p),
-        }
+        all.extend(p.formula.parts());
     }
     all
 }
@@ -394,12 +391,8 @@ pub fn expand(program: &Program) -> Program {
         inv.expr = expanded(program, &inv.expr);
     }
     for p in &mut out.properties {
-        match &mut p.formula {
-            Temporal::LeadsTo { p, q } => {
-                *p = expanded(program, p);
-                *q = expanded(program, q);
-            }
-            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => *p = expanded(program, p),
+        for part in p.formula.parts_mut() {
+            *part = expanded(program, part);
         }
     }
     out

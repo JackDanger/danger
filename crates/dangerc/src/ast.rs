@@ -285,6 +285,31 @@ pub enum Temporal {
     AlwaysEventually { p: Tokens },
     Eventually { p: Tokens },
     EventuallyAlways { p: Tokens },
+    /// `FORMULA within STEPS`, for a formula that promises one state.
+    Within { formula: Box<Temporal>, steps: Tokens },
+}
+
+impl Temporal {
+    /// The predicates over states, with the goal last.
+    pub fn parts(&self) -> Vec<&Tokens> {
+        match self {
+            Temporal::LeadsTo { p, q } => vec![p, q],
+            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
+            Temporal::Within { formula, .. } => formula.parts(),
+        }
+    }
+
+    pub fn parts_mut(&mut self) -> Vec<&mut Tokens> {
+        match self {
+            Temporal::LeadsTo { p, q } => vec![p, q],
+            Temporal::AlwaysEventually { p } | Temporal::Eventually { p } | Temporal::EventuallyAlways { p } => vec![p],
+            Temporal::Within { formula, .. } => formula.parts_mut(),
+        }
+    }
+
+    pub fn goal(&self) -> &Tokens {
+        self.parts().pop().expect("every formula has a goal")
+    }
 }
 
 #[derive(Debug, Clone)]

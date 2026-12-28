@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use danger_rt::claims::{Answers, Claim, Claims, Growing, Kind, Outcome, Scope, Status};
 
-use crate::ast::{Program, Temporal, Verdict};
+use crate::ast::{Program, Verdict};
 use crate::cli::quoted;
 use crate::diag::{Error, Result};
 use crate::lexer::Token;
@@ -77,13 +77,7 @@ fn first(tokens: &[Token]) -> Option<u32> {
 /// Every claim of the program, or of its specification `spec`, before anything is known.
 pub(crate) fn declared(program: &Program, spec: Option<&str>) -> Vec<Claim> {
     let property = |p: &crate::ast::Property| {
-        let expr = match &p.formula {
-            Temporal::LeadsTo { p, .. }
-            | Temporal::AlwaysEventually { p }
-            | Temporal::Eventually { p }
-            | Temporal::EventuallyAlways { p } => p,
-        };
-        unanswered(Kind::LeadsTo, &p.name, first(expr))
+        unanswered(Kind::LeadsTo, &p.name, first(p.formula.parts()[0]))
     };
     let mut out = Vec::new();
     match spec {

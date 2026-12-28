@@ -314,8 +314,9 @@ Where one does not hold yet, the gap is a request below.
 - **Fold `if VARIANT` inside a process for the prover.** The relation folds variant branches only
   in some positions, so a candidate design written as a variant must act through function values.
   Done when any `if variant` in a process body selects one side in the proof.
-- **Bounded response.** "retired within k steps of the last release" has no claim form. Done when
-  a bounded `leads_to` can be checked and proved.
+- **Prove a bounded response.** `danger check` decides `P leads_to Q within K`, and `danger prove` leaves
+  it out. With a counter of the steps since the oldest `P` that no `Q` has met, it is the invariant
+  that the counter stays at `K` or below, so an induction can prove it. Done when `danger prove` settles one.
 - **Type literals that only meet each other.** `(1 << 40) == 0`, whose literals nothing types,
   is proved, but rustc makes them `i32` and rejects the shift. A step whose need exceeds what the
   compared values show is refused, so the gap is only where the values do not fit `i32` either
