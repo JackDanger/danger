@@ -885,16 +885,38 @@ fn namespaces_of(fields: Fields<'_>) -> &'static [Namespace] {
 }
 
 fn unsized_ref_param<'s>(written: syntax::Impl<'s>) -> Option<&'s str> {
-    if written.trait_path().is_none() {
-        return None;
-    }
-    let syntax::TypeKind::Reference { target, .. } = written.self_type().kind() else {
-        return None;
+    let trait_path = written.trait_path()?;
+    let (param, found_is_self_ref) = if let syntax::TypeKind::Reference { target, .. } =
+        written.self_type().kind()
+        && let syntax::TypeKind::Path(path) = target.kind()
+        && let Some(ident) = path.as_ident()
+    {
+        (ident.as_str(), true)
+    } else {
+        let segments = trait_path.segments();
+        if segments.len() == 0 {
+            return None;
+        }
+        let syntax::SegmentArguments::Angle(args) =
+            segments.element(segments.len() - 1).arguments()
+        else {
+            return None;
+        };
+        let mut found = None;
+        for index in 0..args.len() {
+            if let syntax::GenericArgument::Type(arg_ty) = args.element(index)
+                && let syntax::TypeKind::Reference { target, .. } = arg_ty.kind()
+                && let syntax::TypeKind::Path(path) = target.kind()
+                && let Some(ident) = path.as_ident()
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ident.as_str());
+            }
+        }
+        (found?, false)
     };
-    let syntax::TypeKind::Path(path) = target.kind() else {
-        return None;
-    };
-    let param = path.as_ident()?.as_str();
 
     let mut has_question_sized = false;
     let mut found_param = false;
@@ -936,11 +958,133 @@ fn unsized_ref_param<'s>(written: syntax::Impl<'s>) -> Option<&'s str> {
             return None;
         }
     }
+    if !found_is_self_ref
+        && (!only_ref_in_predicates(written.predicates(), param)
+            || members_mention_param(written.members(), param))
+    {
+        return None;
+    }
     if has_question_sized {
         Some(param)
     } else {
         None
     }
+}
+
+fn members_mention_param(members: syntax::List<'_, syntax::Item<'_>>, param: &str) -> bool {
+    for index in 0..members.len() {
+        match members.element(index).kind() {
+            syntax::ItemKind::Function(func) => {
+                if let Some(body) = func.body()
+                    && contains_ident(body.as_str(), param)
+                {
+                    return true;
+                }
+            }
+            syntax::ItemKind::TypeAlias { ty: Some(ty), .. } => {
+                if !only_ref_in_type(ty, param, false) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = ident.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        if &h[i..i + n.len()] == n {
+            let before_ok = i == 0 || !is_ident_byte(h[i - 1]);
+            let after_ok = i + n.len() == h.len() || !is_ident_byte(h[i + n.len()]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn only_ref_in_predicates(
+    predicates: syntax::List<'_, syntax::Predicate<'_>>,
+    param: &str,
+) -> bool {
+    for index in 0..predicates.len() {
+        if let syntax::Predicate::Bounded { subject, bounds, .. } = predicates.element(index) {
+            if let syntax::GenericArgument::Type(ty) = subject
+                && !only_ref_in_type(ty, param, false)
+            {
+                return false;
+            }
+            for b in 0..bounds.len() {
+                if let syntax::Bound::Trait { path, .. } = bounds.element(b)
+                    && !only_ref_in_path(path, param, false)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn only_ref_in_type(ty: syntax::Type<'_>, param: &str, under_ref: bool) -> bool {
+    match ty.kind() {
+        syntax::TypeKind::Path(path) => {
+            if let Some(ident) = path.as_ident()
+                && ident.as_str() == param
+            {
+                return under_ref;
+            }
+            only_ref_in_path(path, param, false)
+        }
+        syntax::TypeKind::Reference { target, .. } => only_ref_in_type(target, param, true),
+        syntax::TypeKind::Pointer { target, .. } => only_ref_in_type(target, param, true),
+        syntax::TypeKind::Tuple(elems) => {
+            for i in 0..elems.len() {
+                if !only_ref_in_type(elems.element(i), param, false) {
+                    return false;
+                }
+            }
+            true
+        }
+        syntax::TypeKind::Slice(elem) | syntax::TypeKind::Array { element: elem, .. } => {
+            only_ref_in_type(elem, param, false)
+        }
+        _ => true,
+    }
+}
+
+fn only_ref_in_path(path: syntax::Path<'_>, param: &str, under_ref: bool) -> bool {
+    let segments = path.segments();
+    for i in 0..segments.len() {
+        if let syntax::SegmentArguments::Angle(args) = segments.element(i).arguments() {
+            for j in 0..args.len() {
+                match args.element(j) {
+                    syntax::GenericArgument::Type(t)
+                    | syntax::GenericArgument::AssociatedType { ty: t, .. }
+                    | syntax::GenericArgument::GenericAssociatedType { ty: t, .. } => {
+                        if !only_ref_in_type(t, param, under_ref) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
 }
 
 fn check_unsized_only_bounds(

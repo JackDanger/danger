@@ -147,6 +147,218 @@ impl<'src> Checker<'src> {
         done(self.reject(site.span, Error::WrongConstructor))
     }
 
+    pub(super) fn defer_as_ref_value(
+        &mut self,
+        span: Span,
+        path: Path<'src>,
+        expected: Option<Ty>,
+    ) -> Option<Expr>
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let segments = path.segments();
+        if expected.is_none() || segments.len() < 2 {
+            return None;
+        }
+        if segments.element(segments.len() - 1).name().as_str() != "as_ref" {
+            return None;
+        }
+        let as_ref = ItemId::root("core")
+            .child("convert")
+            .child("references")
+            .child("AsRef");
+        let is_as_ref = self.cx.open_origin(path) == Some(as_ref)
+            || matches!(
+                self.cx.resolve_value(path),
+                Ok(Value::Item(id, _))
+                    if matches!(
+                        self.cx.item(id).kind(),
+                        ItemKind::Function(sig) if sig.owner().enclosing_trait() == Some(as_ref)
+                    )
+            );
+        self.cx.drop_new_goals();
+        if !is_as_ref {
+            return None;
+        }
+        self.solve();
+        let expectation = self.expectation(expected)?;
+        let ret = expectation.result?;
+        if !matches!(self.head(ret), Head::Unknown(_)) {
+            return None;
+        }
+        let &first_param = self.cx.children(expectation.parameters).first()?;
+        let ty = self.cx.fresh(UnknownKind::Any);
+        let expr = self.cx.add(crate::ExprKind::Unreachable, ty, span);
+        self.late_as_ref.push((expr, span, first_param, ret));
+        Some(expr)
+    }
+
+    pub(super) fn settle_late_as_ref(&mut self)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if self.late_as_ref.is_empty() {
+            return;
+        }
+        let ref_path = ItemId::root("std").child("path").child("RefPath");
+        let ref_os_str = ItemId::root("std")
+            .child("ffi")
+            .child("os_string")
+            .child("RefOsStr");
+        let entries = std::mem::take(&mut self.late_as_ref);
+        for (expr, span, first_param, ret) in entries {
+            let receiver = match self.cx.as_reference(first_param) {
+                Some((_, pointee)) => pointee,
+                None => first_param,
+            };
+            let expr_ty = self.cx.ty(expr);
+            let mut resolved_ret = ret;
+            if matches!(self.head(resolved_ret), Head::Unknown(_))
+                && let Some(exp) = self.expectation(Some(expr_ty))
+                && let Some(r) = exp.result
+                && !matches!(self.head(r), Head::Unknown(_))
+            {
+                resolved_ret = r;
+            }
+            if matches!(self.head(resolved_ret), Head::Unknown(_))
+                && let Some(r) = self.expected_iterator_item_for_fn(expr_ty)
+            {
+                resolved_ret = r;
+            }
+            let (method, extra): (ItemId, Option<Ty>) =
+                if self.lang_of(resolved_ret) == Some(LangItem::RefStr) {
+                    (
+                        ItemId::root("core")
+                            .child("convert")
+                            .child("references")
+                            .child("AsStr")
+                            .child("as_ref"),
+                        None,
+                    )
+                } else if let Some((types::Access::Shared, elem)) = self.cx.as_slice(resolved_ret) {
+                    (
+                        ItemId::root("core")
+                            .child("convert")
+                            .child("references")
+                            .child("AsSlice")
+                            .child("as_ref"),
+                        Some(elem),
+                    )
+                } else if self.cx.head(resolved_ret) == Head::Named(ref_path) {
+                    (
+                        ItemId::root("std")
+                            .child("fs")
+                            .child("arguments")
+                            .child("AsPath")
+                            .child("as_ref"),
+                        None,
+                    )
+                } else if self.cx.head(resolved_ret) == Head::Named(ref_os_str) {
+                    (
+                        ItemId::root("std")
+                            .child("ffi")
+                            .child("views")
+                            .child("AsOsStr")
+                            .child("as_ref"),
+                        None,
+                    )
+                } else {
+                    (
+                        ItemId::root("core")
+                            .child("convert")
+                            .child("references")
+                            .child("AsRef")
+                            .child("as_ref"),
+                        None,
+                    )
+                };
+            if let Some(item) = self.cx.items().find_known(method) {
+                let mut terms = SmallVec::from_slice(&[receiver]);
+                if let Some(e) = extra {
+                    terms.push(e);
+                }
+                while terms.len() < item.generics().parameters().len() {
+                    terms.push(self.cx.fresh(UnknownKind::Any));
+                }
+                let built = self.item(span, method, terms.as_slice());
+                let kind = self.cx.kind(built);
+                self.cx.set_kind(expr, kind);
+                self.cx
+                    .set_written_instance(expr, self.cx.written_instance(built));
+                self.cx.unify(expr_ty, self.cx.ty(built));
+            } else {
+                self.report(span, Error::AnnotationNeeded);
+                self.cx.set_kind(expr, crate::ExprKind::Unreachable);
+                let err_ty = self.error_type();
+                self.cx.unify(expr_ty, err_ty);
+            }
+        }
+        self.wake_goals();
+        self.solve();
+    }
+
+    fn expected_iterator_item_for_fn(&self, fn_ty: Ty) -> Option<Ty>
+        requires { HasTy self.now.cx fn_ty }
+    {
+        for &(_, goal) in self.cx.pending() {
+            if let types::Goal::Holds { bound, witness } = goal
+                && let Head::Bound {
+                    trait_id, binds, ..
+                } = self.cx.head(bound)
+            {
+                let children = self.cx.children(bound);
+                if children.is_empty() {
+                    continue;
+                }
+                let subject = children[0];
+                if self.cx.kind_of_call(trait_id).is_some()
+                    && self.cx.are_equal(subject, fn_ty)
+                {
+                    if binds >= 1 && children.len() >= 3 {
+                        let out_ty = self.cx.child(children[2], 0);
+                        if !matches!(self.cx.head(out_ty), Head::Unknown(_)) {
+                            return Some(out_ty);
+                        }
+                    }
+                    for &(_, g2) in self.cx.pending() {
+                        if let types::Goal::Part {
+                            witness: w2, ty, ..
+                        } = g2
+                            && self.cx.are_equal(w2, witness)
+                            && !matches!(self.cx.head(ty), Head::Unknown(_))
+                        {
+                            return Some(ty);
+                        }
+                    }
+                }
+                if self.cx.is_lang(trait_id, LangItem::Iterator)
+                    && self
+                        .cx
+                        .children(subject)
+                        .iter()
+                        .any(|&child| self.cx.are_equal(child, fn_ty))
+                {
+                    if binds >= 1 && children.len() >= 2 {
+                        let item_ty = self.cx.child(children[1], 0);
+                        if !matches!(self.cx.head(item_ty), Head::Unknown(_)) {
+                            return Some(item_ty);
+                        }
+                    }
+                    for &(_, g2) in self.cx.pending() {
+                        if let types::Goal::Part {
+                            witness: w2, ty, ..
+                        } = g2
+                            && self.cx.are_equal(w2, witness)
+                            && !matches!(self.cx.head(ty), Head::Unknown(_))
+                        {
+                            return Some(ty);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// For a path that isn't called.
     #[inline(never)]
     pub(super) fn value_in_any_form(

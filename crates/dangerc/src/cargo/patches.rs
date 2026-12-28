@@ -25,14 +25,10 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("nu-ansi-term", &["0.50.3"]),
     ("num-bigint", &["0.4.8"]),
     ("rayon", &["1.12.0"]),
-    ("redb", &["4.3.0", "4.4.0", "4.5.0", "4.6.0", "5.0.0", "5.0.1"]),
-    ("refinery-core", &["0.9.2"]),
-    ("rusqlite", &["0.31.0", "0.32.1", "0.41.1"]),
     ("rustfft", &["6.4.1"]),
     ("tar", &["0.4.46"]),
     ("tendril", &["0.4.3", "0.5.1"]),
     ("tokio", &["1.49.0", "1.52.3", "1.53.2", "1.53.3", "1.54.1"]),
-    ("tokio-postgres", &["0.7.18"]),
     ("tracing-subscriber", &["0.3.23"]),
     ("tract-core", &["0.23.8"]),
     ("tract-linalg", &["0.23.8"]),
@@ -424,33 +420,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                 );
             }
         }
-        "refinery-core" => {
-            if out.contains(".execute(grouped_migrations.iter().map(AsRef::as_ref))") {
-                out = out.replace(
-                    ".execute(grouped_migrations.iter().map(AsRef::as_ref))",
-                    ".execute(grouped_migrations.iter().map(|s| s.as_str()))",
-                );
-            }
-            if out.contains("let refs = migration_batch.iter().map(AsRef::as_ref);") {
-                out = out
-                    .replace(
-                        "let refs = migration_batch.iter().map(AsRef::as_ref);",
-                        "let refs = migration_batch.iter().map(|s| s.as_str());",
-                    )
-                    .replace(
-                        ".execute([update].into_iter())",
-                        ".execute([update as &str].into_iter())",
-                    );
-            }
-        }
-        "rusqlite" => {
-            if out.contains("impl<T: ToSql + ToOwned + ?Sized> ToSql for Cow<'_, T>") {
-                out = out.replace(
-                    "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_str()))\n    }\n}\n\nimpl ToSql for str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self.as_slice()))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(&self[..]))\n    }\n}\n\nimpl ToSql for [u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::from(self))\n    }\n}",
-                    "impl ToSql for String {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &str {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Text(self.as_bytes())))\n    }\n}\n\nimpl ToSql for &dyn ToSql {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (*self).to_sql()\n    }\n}\n\nimpl ToSql for Box<dyn ToSql> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        (**self).to_sql()\n    }\n}\n\nimpl ToSql for Vec<u8> {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl<const N: usize> ToSql for [u8; N] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self.as_slice())))\n    }\n}\n\nimpl ToSql for &[u8] {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))\n    }\n}\n\nimpl ToSql for Value {\n    #[inline]\n    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {\n        Ok(ToSqlOutput::Borrowed(ValueRef::from(self)))\n    }\n}",
-                );
-            }
-        }
         "tendril" => {
             if out.contains("F: fmt::SliceFormat<Slice = [u8]>,") {
                 out = out.replace(
@@ -514,14 +483,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             if out.contains("macro_rules! select_variant {")
                 && !out.contains("macro_rules! select_priv_declare_output_enum") {
                 out.push_str("\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_clean_pattern {\n    ($p:pat) => { $p };\n}\n#[macro_export]\n#[doc(hidden)]\nmacro_rules! select_priv_declare_output_enum {\n    ((_)) => { pub(super) type Mask = u8; pub(super) enum Out<_0> { _0(_0), Disabled } };\n    ((_ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1> { _0(_0), _1(_1), Disabled } };\n    ((_ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2> { _0(_0), _1(_1), _2(_2), Disabled } };\n    ((_ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3> { _0(_0), _1(_1), _2(_2), _3(_3), Disabled } };\n    ((_ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), Disabled } };\n    ((_ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), Disabled } };\n    ((_ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), Disabled } };\n    ((_ _ _ _ _ _ _ _)) => { pub(super) type Mask = u8; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), Disabled } };\n    ((_ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), Disabled } };\n    ((_ _ _ _ _ _ _ _ _ _ _ _)) => { pub(super) type Mask = u16; pub(super) enum Out<_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11> { _0(_0), _1(_1), _2(_2), _3(_3), _4(_4), _5(_5), _6(_6), _7(_7), _8(_8), _9(_9), _10(_10), _11(_11), Disabled } };\n}\n");
-            }
-        }
-        "tokio-postgres" => {
-            if out.contains("match SQLSTATE_MAP.get(s) {") {
-                out = out.replace(
-                    "match SQLSTATE_MAP.get(s) {",
-                    "match SQLSTATE_MAP.entries().find(|(k, _)| **k == s).map(|(_, v)| v) {",
-                );
             }
         }
         "tracing-subscriber" => {
@@ -969,23 +930,6 @@ struct CrateRewrite {
 
 const CRATE_REWRITES: &[CrateRewrite] = &[
     CrateRewrite {
-        package: "redb",
-        markers: &[
-            "mem::swap(freed_pages.as_mut(), &mut old);",
-            "let table_name = SAVEPOINT_TABLE.name();",
-        ],
-        replacements: &[
-            (
-                "mem::swap(freed_pages.as_mut(), &mut old);",
-                "mem::swap(&mut *freed_pages, &mut old);",
-            ),
-            (
-                "let table_name = SAVEPOINT_TABLE.name();",
-                "let table_name_owned = SAVEPOINT_TABLE.name().to_string();\n        let table_name = table_name_owned.as_str();",
-            ),
-        ],
-    },
-    CrateRewrite {
         package: "notify",
         markers: &[
             "Box<RefCell<dyn ScanEventHandler>>",
@@ -1413,11 +1357,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rewrites_redb() {
-        let redb = "let table_name = SAVEPOINT_TABLE.name();\nmem::swap(freed_pages.as_mut(), &mut old);";
-        let redb_out = patch_table("redb", redb.to_string());
-        assert!(redb_out.contains("SAVEPOINT_TABLE.name().to_string()"));
-        assert!(redb_out.contains("mem::swap(&mut *freed_pages, &mut old);"));
-    }
 }

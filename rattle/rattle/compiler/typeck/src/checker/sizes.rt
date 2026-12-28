@@ -273,14 +273,14 @@ impl<'src> Checker<'src> {
         ensures { Builds self.old.cx self.new.cx result }
     {
         let given = self.cx.ty(value);
-        if let Some(shared) = self.stand_in_type(callee, place, given) {
+        if let Some((shared, is_scoped)) = self.stand_in_type(callee, place, given) {
             let lent = if shared == given {
                 value
             } else {
                 self.coerce(value, shared)
             };
             let borrowed = self.borrow(Access::Shared, lent);
-            return self.split_stand_in_lifetime(callee, borrowed, shared);
+            return self.split_stand_in_lifetime(callee, borrowed, shared, is_scoped);
         }
         if let Callee::Item(id, _) = callee
             && self.cx.settings().unsized_syntax
@@ -293,7 +293,13 @@ impl<'src> Checker<'src> {
         value
     }
 
-    fn split_stand_in_lifetime(&mut self, callee: Callee, borrowed: Expr, shared: Ty) -> Expr
+    fn split_stand_in_lifetime(
+        &mut self,
+        callee: Callee,
+        borrowed: Expr,
+        shared: Ty,
+        is_scoped: bool,
+    ) -> Expr
         requires { HasCallee self.old.cx callee × HasExpr self.old.cx borrowed × HasTy self.old.cx shared }
         ensures { Builds self.old.cx self.new.cx result }
     {
@@ -308,6 +314,20 @@ impl<'src> Checker<'src> {
         }
         let span = self.cx.span(borrowed);
         if let Some((Access::Shared, elem)) = self.cx.as_slice(shared) {
+            if is_scoped {
+                let target = ItemId::root("core").child("slice").child("stand_in_slice_scoped");
+                if self.cx.items().find_known(target).is_some()
+                    && let Some(slice_id) = self.cx.lang(LangItem::RefSlice)
+                {
+                    let re_callee = Callee::Item(target, self.cx.add_types(&[elem]));
+                    let operands = self.cx.add_exprs(&[borrowed]);
+                    let fresh = self
+                        .cx
+                        .make(Head::Named(slice_id), &[types::Lifetime::Inferred], &[elem]);
+                    let ty = self.cx.reference(Access::Shared, fresh);
+                    return self.cx.add(ExprKind::Call(re_callee, operands), ty, span);
+                }
+            }
             let target = ItemId::root("core").child("slice").child("stand_in_slice");
             if self.cx.items().find_known(target).is_some() {
                 let re_callee = Callee::Item(target, self.cx.add_types(&[elem]));
@@ -317,6 +337,20 @@ impl<'src> Checker<'src> {
             }
         }
         if self.lang_of(shared) == Some(LangItem::RefStr) {
+            if is_scoped {
+                let target = ItemId::root("core").child("str").child("stand_in_str_scoped");
+                if self.cx.items().find_known(target).is_some()
+                    && let Some(str_id) = self.cx.lang(LangItem::RefStr)
+                {
+                    let re_callee = Callee::Item(target, self.cx.add_types(&[]));
+                    let operands = self.cx.add_exprs(&[borrowed]);
+                    let fresh = self
+                        .cx
+                        .make(Head::Named(str_id), &[types::Lifetime::Inferred], &[]);
+                    let ty = self.cx.reference(Access::Shared, fresh);
+                    return self.cx.add(ExprKind::Call(re_callee, operands), ty, span);
+                }
+            }
             let target = ItemId::root("core").child("str").child("stand_in_str");
             if self.cx.items().find_known(target).is_some() {
                 let re_callee = Callee::Item(target, self.cx.add_types(&[]));
@@ -376,9 +410,9 @@ impl<'src> Checker<'src> {
     }
 
     #[inline]
-    fn stand_in_type(&mut self, callee: Callee, place: u32, given: Ty) -> Option<Ty>
+    fn stand_in_type(&mut self, callee: Callee, place: u32, given: Ty) -> Option<(Ty, bool)>
         requires { HasCallee self.old.cx callee × HasTy self.old.cx given }
-        ensures { Grows self.old.cx self.new.cx × IfSome result (HasTy self.new.cx) }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (λ it. HasTy self.new.cx it.0) }
     {
         let Callee::Item(id, run) = callee else {
             return None;
@@ -386,17 +420,20 @@ impl<'src> Checker<'src> {
         let (function, signature) = self.cx.signature(id);
         if signature.owner().enclosing_trait().is_some() && self.cx.settings().unsized_syntax {
             let arguments = SmallVec::from_slice(self.cx.types(run));
-            let found = self.stand_in_for_trait(function, arguments.as_slice(), place, given);
-            if found.is_some() {
-                return found;
+            if let Some(found) = self.stand_in_for_trait(function, arguments.as_slice(), place, given) {
+                return Some((found, false));
             }
         }
 
         self.wide_access(given)?;
         let shared = self.as_shared(given);
-        (self.cx.takes_stand_in(function, place, self.cx.head(shared))
-            || self.cx.takes_into_stand_in(function, place, self.cx.head(shared)))
-            .then_some(shared)
+        if self.cx.takes_stand_in(function, place, self.cx.head(shared)) {
+            let is_scoped = !param_lifetime_escapes_to_result(function, place);
+            return Some((shared, is_scoped));
+        }
+        self.cx
+            .takes_into_stand_in(function, place, self.cx.head(shared))
+            .then_some((shared, false))
     }
 
     /// As in `Display::fmt(text, f)`. If the path names the type, as `<str as Display>::fmt` does, another
@@ -910,4 +947,28 @@ fn owner_of(item: &Item) -> Owner {
         (_, Some((owner, _))) => owner,
         _ => Owner::Module,
     }
+}
+
+fn param_lifetime_escapes_to_result(function: &Item, place: u32) -> bool {
+    let ItemKind::Function(signature) = function.kind() else {
+        return true;
+    };
+    let table = function.table();
+    let parts = table.children_at(signature.ty());
+    let param_pos = (place as usize).saturating_add(1);
+    if parts.is_empty() || param_pos >= parts.len() {
+        return true;
+    }
+    let param_ty = parts[param_pos];
+    let Some(&param_lt) = table.lifetimes_at(param_ty).first() else {
+        return true;
+    };
+    let mut walk = Preorder::new(parts[0]);
+    while let Some(part) = walk.next() {
+        if table.lifetimes_at(part).contains(&param_lt) {
+            return true;
+        }
+        walk.enter(table.children_at(part));
+    }
+    false
 }
