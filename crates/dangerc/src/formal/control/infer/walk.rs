@@ -1,13 +1,14 @@
 //! Real runs of small instances, whose states no fact may exclude.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::super::eval::{Reading, State};
 use super::super::facts::{reads, unknown, view, Row, View};
 use super::super::solver::Halt;
 use super::super::steps::Transition;
-use super::super::term::{Flat, Known, Memo, Numbered, Scalar, Sort, Value, T};
+use super::super::term::{Known, Memo, Scalar, Sort, Value, T};
+use super::states::States;
 use super::{messages, words, Failure, Keys, Search};
 
 const LENGTH: usize = 240;
@@ -140,7 +141,11 @@ impl Search<'_, '_> {
             if ended || system.shape.iter().any(|t| terms.word(*t, &mut memo, &mut |s| dice.pick(s)) == 0) {
                 continue;
             }
-            let mut seen: HashSet<Vec<Option<Value>>, Numbered> = HashSet::default();
+            if self.reached.iter().next().is_none() {
+                let order: Vec<T> = fixed.iter().map(|(t, _)| *t).chain(vars.iter().flatten().copied()).collect();
+                self.reached = States::of(&order);
+            }
+            self.reached.forget();
             let most = steps * (round + 1) / ROUNDS;
             while taken < most {
                 taken += 1;
@@ -151,10 +156,11 @@ impl Search<'_, '_> {
                 let mut order: Vec<usize> = (0..system.state.slots.len()).collect();
                 dice.shuffle(&mut order);
                 for _ in 0..LENGTH {
-                    let known = vars.iter().zip(&state).filter_map(|(var, v)| Some(((*var)?, v.clone()?)));
-                    let here = Flat::new(fixed.iter().cloned().chain(known));
+                    let known = vars.iter().zip(&state).filter(|(var, _)| var.is_some()).map(|(_, v)| v.clone());
+                    let (k, fresh) = self.reached.insert(fixed.iter().map(|(_, v)| Some(v.clone())).chain(known));
+                    let here = self.reached.get(k);
                     here.show(&mut memo);
-                    if seen.insert(state.clone()) {
+                    if fresh {
                         for (g, t, unreadable) in &claims {
                             if !failures.contains_key(g) && terms.word(*t, &mut memo, &mut |s| dice.pick(s)) == 0 {
                                 let mut example = self.shown(&here.env());
@@ -165,7 +171,6 @@ impl Search<'_, '_> {
                                 failures.insert(*g, Failure { round: 0, real, reached: true, reason: reason.into(), example: Some(example), values, stuck: None });
                             }
                         }
-                        self.reached.push(here);
                     }
                     let turn = dice.roll() % 16;
                     if matches!(schedule, Schedule::Uniform) || turn == 0 {

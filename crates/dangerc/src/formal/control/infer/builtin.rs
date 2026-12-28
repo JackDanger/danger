@@ -686,8 +686,8 @@ impl Search<'_, '_> {
                 Sort::Map(_) => unreachable!("[`super::super::beside`] answers for such programs"),
             }
         };
-        for row in &self.reached {
-            let env = row.env();
+        for state in self.reached.iter() {
+            let env = state.env();
             let mut now = env.clone();
             let whole = system.world.procs.iter().enumerate().filter(|(_, p)| p.symbolic).all(|(set, shape)| {
                 let mut end = |t: T| self.terms.word(t, &mut now, &mut pick);

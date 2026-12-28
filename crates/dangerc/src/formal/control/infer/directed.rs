@@ -18,6 +18,7 @@ use super::super::term::{Memo, Set, Terms, Value, T};
 use super::plain::spans;
 use super::relevance::{Kinds, Live};
 use super::rows::Rows;
+use super::states::State;
 use super::{all_instances, shown, Case, Search, PAIRED, WORKERS};
 
 /// The queries answered at once, whatever the number of workers.
@@ -570,10 +571,9 @@ impl Family {
     }
 
     /// Adds what is seen at `points` to the states that every clause must allow. Many points differ
-    /// only in words that no atom here depends on, so each choice of the others is looked at once.
-    fn learn(&mut self, points: &[Point]) {
-        let sources = self.sources();
-        let mut met = Rows::default();
+    /// only in words that no atom here depends on, the `sources`, so each choice of these is looked
+    /// at once: `met` has those that were.
+    fn learn(&mut self, points: &[Point], sources: &[Read], met: &mut Rows) {
         let mut key: Vec<u64> = Vec::new();
         for point in points {
             let cells = self.cells(point);
@@ -1050,23 +1050,30 @@ impl<'d, 's, 'a> Directed<'d, 's, 'a> {
         let at: Vec<T> = (0..SEEN).map(|k| search.terms.bv(64, k)).collect();
         let seen = layout(&mut search.terms, system, &now, &now, &at);
         let mut memo = Memo::new(search.terms.len());
-        let points = std::mem::take(&mut search.reached).into_iter().map(|row| {
-            row.show(&mut memo);
+        let mut point = |state: State<'_>| {
+            state.show(&mut memo);
             let values: Vec<u64> = seen.asked.iter().map(|(t, _)| search.terms.word(*t, &mut memo, &mut Value::zero)).collect();
             seen.point(&search.terms, &values, &live)
-        });
-        let points: Vec<Point> = points.collect();
-        let left = Mutex::new(families.iter_mut());
-        std::thread::scope(|scope| {
-            for _ in 0..std::thread::available_parallelism().map_or(1, usize::from).min(BATCH) {
-                scope.spawn(|| loop {
-                    let Some(family) = left.lock().unwrap().next() else { return };
-                    family.learn(&points);
-                    family.real.shrink();
-                    family.reached = family.real.len();
-                });
-            }
-        });
+        };
+        let mut pupils: Vec<(Vec<Read>, Rows, &mut Family)> = families.iter_mut().map(|f| (f.sources(), Rows::default(), f)).collect();
+        // A point takes far more memory than the state it comes from, so there are never many.
+        for part in std::mem::take(&mut search.reached).split() {
+            let some: Vec<Point> = part.iter().map(&mut point).collect();
+            drop(part);
+            let left = Mutex::new(pupils.iter_mut());
+            std::thread::scope(|scope| {
+                for _ in 0..std::thread::available_parallelism().map_or(1, usize::from).min(BATCH) {
+                    scope.spawn(|| loop {
+                        let Some((sources, met, family)) = left.lock().unwrap().next() else { return };
+                        family.learn(&some, sources, met);
+                    });
+                }
+            });
+        }
+        for (_, _, family) in pupils {
+            family.real.shrink();
+            family.reached = family.real.len();
+        }
         let claims = (0..search.goals.len()).filter(|g| !search.goals[*g].helper && proving[*g]).collect();
         Ok(Directed {
             claims,
