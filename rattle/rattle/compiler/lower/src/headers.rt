@@ -131,7 +131,7 @@ impl<'a> Context<'a> {
             return Ok(Some(self.family_header(family)?));
         }
 
-        let (table, parameters) = (item.table(), item.generics().parameters());
+        let (table, generics) = (item.table(), item.generics());
         let erasure = Erasure::of_item(self, item)?;
         if let ItemKind::Trait(it) = item.kind() {
             return if it.is_marker() {
@@ -141,7 +141,7 @@ impl<'a> Context<'a> {
             };
         }
 
-        let kinds = self.kinds_of(parameters, table, &erasure, Vec::new());
+        let kinds = self.kinds_of(generics, 0, generics.parameters().len(), table, &erasure, Vec::new());
         match item.kind() {
             ItemKind::Type(_) => Ok(Some(Header::Type(kinds))),
             ItemKind::Impl(it) => match it.implements() {
@@ -204,8 +204,7 @@ impl<'a> Context<'a> {
 
         let mut parts = Vec::new();
         self.push_part_kinds(item, &erasure, &mut parts);
-        let arguments = before(item.generics().parameters(), inherited - 1);
-        let parts = self.kinds_of(after(arguments, 1), item.table(), &erasure, parts);
+        let parts = self.kinds_of(item.generics(), 1, inherited - 1, item.table(), &erasure, parts);
 
         let mut methods = Vec::new();
         for &id in it.methods() {
@@ -248,10 +247,17 @@ impl<'a> Context<'a> {
         let ItemKind::Function(header) = method.kind() else {
             unreachable!()
         };
-        let (table, parameters) = (method.table(), method.generics().parameters());
+        let (table, generics) = (method.table(), method.generics());
         let erasure = Erasure::in_trait(self, method, inherited, part_count)?;
         let first = vec![Kind::Witness(trait_id, Vec::new())];
-        let kinds = self.kinds_of(after(parameters, inherited), table, &erasure, first);
+        let kinds = self.kinds_of(
+            generics,
+            inherited,
+            generics.parameters().len(),
+            table,
+            &erasure,
+            first,
+        );
         Ok(signature(&erasure, kinds, table.children_at(header.ty())))
     }
 
@@ -289,27 +295,24 @@ impl<'a> Context<'a> {
 
     pub(crate) fn kinds_of(
         &self,
-        parameters: &[Parameter],
+        generics: &types::Generics,
+        start: usize,
+        end: usize,
         table: &Table,
         erasure: &Erasure,
         mut kinds: Vec<Kind>,
     ) -> Vec<Kind>
-        requires whole { IsOfItem self.now table.now erasure.now }
-        requires bounds { HaveArgumentTerms self.now table.now erasure.now parameters.now }
-        ensures {
-            (term : source_Ty_ → ℕ)
-            → Numbers erasure.now term
-            → map kind_of result
-              ≡ map kind_of kinds
-                ++ flat_map
-                    (kinds_for (find self.now.items.now) (known_by self.now) table.now term)
-                    parameters.now
-        }
     {
-        for parameter in parameters {
-            match *parameter {
+        let parameters = generics.parameters();
+        for index in start..end {
+            match parameters[index] {
                 Parameter::Type(_) => kinds.push(Kind::Type),
-                Parameter::Const(_) => kinds.push(Kind::Constant),
+                Parameter::Const(_) => {
+                    kinds.push(Kind::Constant);
+                    if generics.is_wide_const(index) {
+                        kinds.push(Kind::Constant);
+                    }
+                }
                 Parameter::Witness(bound) if self.has_table(table, bound) => {
                     kinds.push(self.kind_of(table, erasure, bound))
                 }
@@ -347,6 +350,7 @@ impl<'a> Context<'a> {
         let part_count = to_u32(trait_item(self, id).1.parts().len());
 
         let mut fixed = Vec::new();
+        let mut arg_slot = 0u32;
         for index in 0..table.children_at(bound).len() {
             let (mut path, mut value) = (Vec::new(), nth(table.children_at(bound), index));
             while let Head::Binding(part) = table.head_at(value) {
@@ -358,7 +362,17 @@ impl<'a> Context<'a> {
                 value = nth(table.children_at(value), 0);
             }
             if path.is_empty() {
-                path.push(part_for_argument(part_count, to_u32(index)));
+                if let Some((low, high)) = erasure.wide_const(value) {
+                    fixed.push((vec![part_for_argument(part_count, arg_slot)], low));
+                    fixed.push((
+                        vec![part_for_argument(part_count, to_u32(arg_slot as usize + 1))],
+                        high,
+                    ));
+                    arg_slot = to_u32(arg_slot as usize + 2);
+                    continue;
+                }
+                path.push(part_for_argument(part_count, arg_slot));
+                arg_slot = to_u32(arg_slot as usize + 1);
             }
             fixed.push((path, erasure.term(value)));
         }

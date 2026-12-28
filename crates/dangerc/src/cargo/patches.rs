@@ -14,7 +14,6 @@ const PATCHED: &[(&str, &[&str])] = &[
     ("bytemuck", &["1.25.2"]),
     ("cmov", &["0.5.4"]),
     ("deadpool-postgres", &["0.14.2"]),
-    ("deranged", &["0.5.8", "0.5.9"]),
     ("digest", &["0.11.3"]),
     ("dyn-clone", &["1.0.20"]),
     ("dyn-hash", &["1.0.0"]),
@@ -355,29 +354,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                         "impl<T, const N: usize> CmovEq for [T; N]\nwhere\n    [T]: CmovEq,\n{\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        self.as_slice().cmovne(rhs, input, output);\n    }\n}",
                         "impl<T: CmovEq, const N: usize> CmovEq for [T; N] {\n    #[inline]\n    fn cmovne(&self, rhs: &Self, input: Condition, output: &mut Condition) {\n        let mut i = 0;\n        while i < N {\n            self[i].cmovne(&rhs[i], input, output);\n            i += 1;\n        }\n    }\n}",
                     );
-            }
-        }
-        "deranged" => {
-            if out.contains("RangedU128") && out.contains("impl_ranged!") {
-                let mut kept = Vec::new();
-                let mut skip_depth: usize = 0;
-                for line in out.lines() {
-                    if skip_depth > 0 {
-                        skip_depth += line.matches('{').count();
-                        skip_depth = skip_depth.saturating_sub(line.matches('}').count());
-                        continue;
-                    }
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("RangedU128 {") || trimmed.starts_with("RangedI128 {") {
-                        skip_depth = line.matches('{').count().saturating_sub(line.matches('}').count());
-                        continue;
-                    }
-                    if trimmed.contains("RangedU128") || trimmed.contains("RangedI128") {
-                        continue;
-                    }
-                    kept.push(line);
-                }
-                out = kept.join("\n");
             }
         }
         "digest" => {
@@ -1063,12 +1039,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
             }
         }
         "time" => {
-            if out.contains("pub type DoNotRelyOnWhatThisIs = u128;") {
-                out = out.replace(
-                    "pub type DoNotRelyOnWhatThisIs = u128;",
-                    "pub type DoNotRelyOnWhatThisIs = u64;",
-                );
-            }
             if out.contains("validate_version!(VERSION);") {
                 out = out.replace("validate_version!(VERSION);", "debug_assert!(VERSION <= 2);");
             }
@@ -1077,22 +1047,6 @@ fn patch_blocks(package: &str, mut out: String) -> String {
                     "fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        items.as_slice().into()\n    }",
                     "fn from(items: Vec<BorrowedFormatItem<'_>>) -> Self {\n        Self::Compound(items.iter().map(|item| Self::from(item.clone())).collect::<alloc::vec::Vec<_>>().into_boxed_slice())\n    }",
                 );
-            }
-            if out.contains("unix_timestamp_nanos: OptionRangedI128<") {
-                out = out
-                    .replace("OptionRangedI128, ", "")
-                    .replace("RangedI128, ", "")
-                    .replace("unix_timestamp_nanos: OptionRangedI128::None,", "unix_timestamp_nanos: None,")
-                    .replace("self.unix_timestamp_nanos.get_primitive()", "self.unix_timestamp_nanos")
-                    .replace(
-                        "self.unix_timestamp_nanos = OptionRangedI128::Some(const_try_opt!(RangedI128::new(value)));",
-                        "self.unix_timestamp_nanos = Some(value);",
-                    );
-                if let Some(i) = out.find("unix_timestamp_nanos: OptionRangedI128<") {
-                    if let Some(rel_end) = out[i..].find(">,") {
-                        out.replace_range(i..i + rel_end + 2, "unix_timestamp_nanos: Option<i128>,");
-                    }
-                }
             }
             if out.contains("impl Parsable for [BorrowedFormatItem<'_>] {}")
                 && !out.contains("pub(crate) struct SliceFormat") {

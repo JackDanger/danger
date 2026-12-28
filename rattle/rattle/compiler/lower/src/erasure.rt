@@ -25,7 +25,7 @@ pub(crate) use forms::{is_marker, shown_by, trait_in, trait_item};
 use forms::{past_bindings, scalar_for};
 pub(crate) use library_drops::{in_core_ops, library_arguments, library_impl};
 use mir::{Term, TermBuf, TermIndex};
-use types::{Access, Family, Head, Item, LangItem, Parameter, Scalar, Table, Ty};
+use types::{Access, Family, Generics, Head, Item, LangItem, Parameter, Scalar, Table, Ty};
 
 const UNIT: Head = Head::Scalar(Scalar::Unit);
 
@@ -41,6 +41,7 @@ enum Erased {
     /// MIR can write this type without a term, so it gets one only as an argument.
     Scalar(mir::Ty),
     Term(TermIndex, mir::Ty),
+    WideConst(TermIndex, TermIndex),
     Marker,
 }
 
@@ -146,7 +147,7 @@ impl Erasure {
         }
     {
         let mut it = Erasure::empty();
-        it.start_declaration(cx, item.generics().parameters(), item.table())?;
+        it.start_declaration(cx, item.generics(), item.table())?;
         it.visit_all(cx, item.table())?;
         Ok(it)
     }
@@ -174,7 +175,7 @@ impl Erasure {
                 ⊎ PointsToIntrinsic known f error)
         }
     {
-        self.start(cx, function.generics().parameters(), function.table())?;
+        self.start(cx, function.generics(), 0, function.table())?;
         self.visit_function(cx, function)
     }
 
@@ -246,7 +247,7 @@ impl Erasure {
         }
     {
         let (mut it, table) = (Erasure::empty(), coroutine.function().table());
-        it.start_declaration(cx, coroutine.function().generics().parameters(), table)?;
+        it.start_declaration(cx, coroutine.function().generics(), table)?;
         it.visit_function(cx, coroutine.function())?;
         it.visit(cx, table, coroutine.frame())?;
         it.visit(cx, table, coroutine.poll())?;
@@ -300,31 +301,29 @@ impl Erasure {
     pub(crate) fn start_declaration(
         &mut self,
         cx: &Context<'_>,
-        parameters: &[Parameter],
+        generics: &Generics,
         table: &Table,
     ) -> Result<(), Error>
-        requires { CanStartOn cx.now parameters.now table.now }
-        ensures ready { OnOk result (IsStartedFor cx.now parameters.now table.now self.new) }
+        requires { CanStartOn cx.now generics.now.parameters table.now }
+        ensures ready { OnOk result (IsStartedFor cx.now generics.now.parameters table.now self.new) }
         ensures fills {
             let known = known_of cx.now.items.now cx.now.local.now in
-            let uses = bounds_among known table.now parameters.now in
-            (generics : Generics)
-            → generics.parameters ≡ parameters.now
-            → MatchResult result
-                (λ _. Fills known generics table.now uses self.new)
-                (ExplainsTerms known generics table.now
-                  (reached_from known generics table.now uses))
+            let uses = bounds_among known table.now generics.now.parameters in
+            MatchResult result
+                (λ _. Fills known generics.now table.now uses self.new)
+                (ExplainsTerms known generics.now table.now
+                  (reached_from known generics.now table.now uses))
         }
         ensures follows {
             let known = known_by cx.now in
             (item : Header) (spare : ℕ)
             → item.table ≡ table.now
-            → item.generics.parameters ≡ parameters.now
+            → item.generics.parameters ≡ generics.now.parameters
             → OnOk result (Follows known item (start known item spare) self.new)
         }
     {
-        self.start(cx, parameters, table)?;
-        for parameter in parameters {
+        self.start(cx, generics, 0, table)?;
+        for parameter in generics.parameters() {
             if let Parameter::Witness(bound) = *parameter
                 && !is_marker(cx, trait_in(table, bound))
             {
@@ -360,15 +359,25 @@ impl Erasure {
     {
         let argument_count = inherited - 1;
         let mut it = Erasure::empty();
-        it.start(
-            cx,
-            after(item.generics().parameters(), argument_count),
-            item.table(),
-        )?;
+        it.start(cx, item.generics(), argument_count, item.table())?;
 
         let mut parameters = Vec::new();
-        for index in 0..to_u32(argument_count) {
-            parameters.push((it.part(0, part_for_argument(part_count, index)), None));
+        let mut slot = 0u32;
+        for index in 0..argument_count {
+            if matches!(item.generics().parameters()[index], Parameter::Const(_))
+                && item.generics().is_wide_const(index)
+            {
+                let low = it.make_term(Head::Part(part_for_argument(part_count, slot)), &[0]);
+                let high = it.make_term(
+                    Head::Part(part_for_argument(part_count, to_u32(slot as usize + 1))),
+                    &[0],
+                );
+                parameters.push((Erased::WideConst(low, high), None));
+                slot = to_u32(slot as usize + 2);
+            } else {
+                parameters.push((it.part(0, part_for_argument(part_count, slot)), None));
+                slot = to_u32(slot as usize + 1);
+            }
         }
         append(&mut parameters, &it.parameters);
         it.parameters = parameters;
@@ -400,13 +409,33 @@ impl Erasure {
         let (table, generics) = (family.item().table(), family.item().generics());
         let mut it = Erasure::empty();
         let own = generics.parameters().len() - 1;
-        it.start(cx, after(generics.parameters(), own), table)?;
+        it.start(cx, generics, own, table)?;
 
         let outer = it.make_term(Head::Part(argument_count(cx, family.item())), &[0]);
         let part_count = to_u32(trait_item(cx, family.outer().id()).1.parts().len());
         let mut parameters = Vec::new();
-        for index in 0..generics.inherited() - 1 {
-            parameters.push((it.part(outer, part_for_argument(part_count, index)), None));
+        let mut outer_slot = 0u32;
+        for index in 0..(generics.inherited() as usize - 1) {
+            if matches!(generics.parameters()[index], Parameter::Const(_))
+                && generics.is_wide_const(index)
+            {
+                let low = it.make_term(
+                    Head::Part(part_for_argument(part_count, outer_slot)),
+                    &[outer],
+                );
+                let high = it.make_term(
+                    Head::Part(part_for_argument(part_count, to_u32(outer_slot as usize + 1))),
+                    &[outer],
+                );
+                parameters.push((Erased::WideConst(low, high), None));
+                outer_slot = to_u32(outer_slot as usize + 2);
+            } else {
+                parameters.push((
+                    it.part(outer, part_for_argument(part_count, outer_slot)),
+                    None,
+                ));
+                outer_slot = to_u32(outer_slot as usize + 1);
+            }
         }
         parameters.push((
             Erased::Term(outer, mir::Ty::Term(outer)),
@@ -414,10 +443,16 @@ impl Erasure {
         ));
 
         let mut next = 0;
-        for parameter in &generics.parameters()[generics.inherited() as usize..own] {
+        for index in generics.inherited() as usize..own {
+            let parameter = &generics.parameters()[index];
             let shows = shown_by(table, parameter);
             if is_marker(cx, shows) {
                 parameters.push((Erased::Marker, shows));
+            } else if matches!(parameter, Parameter::Const(_)) && generics.is_wide_const(index) {
+                let low = it.make_term(Head::Part(next), &[0]);
+                let high = it.make_term(Head::Part(to_u32(next as usize + 1)), &[0]);
+                parameters.push((Erased::WideConst(low, high), shows));
+                next = to_u32(next as usize + 2);
             } else {
                 parameters.push((it.part(0, next), shows));
                 next = to_u32(next as usize + 1);
@@ -466,21 +501,20 @@ impl Erasure {
     pub(crate) fn start(
         &mut self,
         cx: &Context<'_>,
-        parameters: &[Parameter],
+        generics: &Generics,
+        first: usize,
         table: &Table,
     ) -> Result<(), Error>
-        requires { AreAsked cx.now table.now parameters.now }
-        ensures empty { OnOk result (IsEmptyFor cx.now parameters.now table.now self.new) }
+        requires { AreAsked cx.now table.now (drop first generics.now.parameters) }
+        ensures empty { OnOk result (IsEmptyFor cx.now (drop first generics.now.parameters) table.now self.new) }
         ensures ready {
-            CanStartOn cx.now parameters.now table.now
-            → OnOk result (IsStartedFor cx.now parameters.now table.now self.new)
+            CanStartOn cx.now (drop first generics.now.parameters) table.now
+            → OnOk result (IsStartedFor cx.now (drop first generics.now.parameters) table.now self.new)
         }
         ensures fills {
-            (generics : Generics)
-            → generics.parameters ≡ parameters.now
-            → MatchResult result
-                (λ _. Fills (known_by cx.now) generics table.now [] self.new)
-                (ExplainsTerms (known_by cx.now) generics table.now [])
+            MatchResult result
+                (λ _. Fills (known_by cx.now) generics.now table.now [] self.new)
+                (ExplainsTerms (known_by cx.now) generics.now table.now [])
         }
     {
         self.non_null = cx.items.lang(LangItem::NonNull);
@@ -494,10 +528,18 @@ impl Erasure {
         self.arguments.clear();
         start_chains(&mut self.chains, table.len());
 
-        for parameter in parameters {
+        let slice = after(generics.parameters(), first);
+        for offset in 0..slice.len() {
+            let index = first + offset;
+            let parameter = &slice[offset];
             let shows = shown_by(table, parameter);
             if is_marker(cx, shows) {
                 self.parameters.push((Erased::Marker, shows));
+            } else if matches!(parameter, Parameter::Const(_)) && generics.is_wide_const(index) {
+                let low = self.parameter_count;
+                let high = to_u32(low as usize + 1);
+                self.parameters.push((Erased::WideConst(low, high), shows));
+                self.parameter_count = to_u32(high as usize + 1);
             } else {
                 let term = self.parameter_count;
                 self.parameters
@@ -610,6 +652,14 @@ impl Erasure {
         }
     }
 
+    #[inline]
+    pub fn wide_const(&self, ty: Ty) -> Option<(TermIndex, TermIndex)> {
+        match nth(&self.entries, ty.index() as usize) {
+            Erased::WideConst(low, high) => Some((low, high)),
+            _ => None,
+        }
+    }
+
     /// A marker's witness has none.
     pub fn parameter_term(&self, index: u32) -> Option<TermIndex> {
         self.term_of_parameter(index as usize)
@@ -620,6 +670,14 @@ impl Erasure {
     {
         match self.parameters.get(index)?.0 {
             Erased::Term(term, _) => Some(term),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parameter_end(&self, index: usize) -> Option<TermIndex> {
+        match self.parameters.get(index)?.0 {
+            Erased::Term(term, _) => Some(term),
+            Erased::WideConst(_, high) => Some(high),
             _ => None,
         }
     }
@@ -680,6 +738,10 @@ impl Erasure {
     {
         match self.entry(ty) {
             Erased::Term(_, mir::Ty::Term(term)) => term < self.first_sealed.unwrap_or(u32::MAX),
+            Erased::WideConst(low, high) => {
+                let limit = self.first_sealed.unwrap_or(u32::MAX);
+                low < limit && high < limit
+            }
             Erased::Term(..) | Erased::Scalar(_) => true,
             Erased::Unvisited | Erased::Marker => false,
         }
@@ -738,7 +800,7 @@ impl Erasure {
         requires { KnowsEntry self.now ty }
         ensures { HasEntry self.now ty (λ it. IsTrue result ↔ IsVisited it) }
     {
-        matches!(self.entry(ty), Erased::Term(..) | Erased::Marker)
+        matches!(self.entry(ty), Erased::Term(..) | Erased::WideConst(..) | Erased::Marker)
     }
 
     fn are_visited(&self, types: &[Ty]) -> bool
@@ -767,7 +829,9 @@ impl Erasure {
         };
         let mut found = to_u32(index as usize + 1);
         for &ty in own {
-            if !self.is_marker(ty) {
+            if self.wide_const(ty).is_some() {
+                found = to_u32(found as usize + 2);
+            } else if !self.is_marker(ty) {
                 found = to_u32(found as usize + 1);
             }
         }
